@@ -46,7 +46,7 @@ mintswarm/
 │   │       ├── watch/v1/   # watch events gRPC stream
 │   │       └── runner/v1/  # runner ⇄ plane gRPC stream
 │   ├── openapi/            # OpenAPI generated from proto
-│   └── schemas/            # generated JSON Schemas
+│   └── schemas/            # generated JSON Schemas; tenets/ in YAML
 │
 ├── crates/                 # Rust workspace members
 │   ├── domain/             # shared types and traits

@@ -1,0 +1,158 @@
+# Generated from crates/domain/src/tenets by `cargo xtask schemas`; do not edit.
+$defs:
+  Conventions:
+    additionalProperties: false
+    description: |-
+      The repository's own instruction documents, and which wins where they and a tenet disagree.
+      The order an agent follows is: the overrides here, then the winner, then the other, then
+      memories. A stage follows the winner and reports each conflict it finds.
+    properties:
+      paths:
+        description: |-
+          Globs over the repository's instruction documents (`AGENTS.md`, `CONTRIBUTING.md`,
+          `docs/conventions/**`…).
+        items:
+          type: string
+        minItems: 1
+        type: array
+      precedence:
+        $ref: "#/$defs/Precedence"
+        description: "Which side wins; required, with no default."
+    required:
+      - paths
+      - precedence
+    type: object
+  Override:
+    additionalProperties: false
+    properties:
+      reason:
+        description: "Why; required when skipping, and when the strength is lower than the declared one."
+        minLength: 1
+        type: string
+      skip:
+        const: true
+        description: "`true`: the tenet isn't applied at all."
+        type: boolean
+      strength:
+        $ref: "#/$defs/Strength"
+        description: The strength the tenet applies at.
+    type: object
+  PackName:
+    description: "`@<org>/<repo>:<pack>`, a pack's name."
+    pattern: "^@[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*:[a-z][a-z0-9-]*$"
+    type: string
+  Precedence:
+    description: "Which side wins where a repository's own conventions and a tenet disagree."
+    oneOf:
+      - const: tenets
+        description: The tenets win.
+        type: string
+      - const: conventions
+        description: The conventions win.
+        type: string
+  Scalar:
+    anyOf:
+      - description: A boolean.
+        type: boolean
+      - description: An integer.
+        format: int64
+        type: integer
+      - description: A string.
+        type: string
+    description: "A parameter's or setting's value."
+  Source:
+    additionalProperties: false
+    allOf:
+      - else:
+          oneOf:
+            - required:
+                - tag
+            - required:
+                - hash
+        if:
+          properties:
+            from:
+              const: self
+        then:
+          not:
+            anyOf:
+              - required:
+                  - tag
+              - required:
+                  - hash
+    properties:
+      bias:
+        description: "How strongly the pack weighs against others, from 0 to 1."
+        format: double
+        maximum: 1.0
+        minimum: 0.0
+        type: number
+      enabled:
+        description: "Whether the pack applies; `true` unless set."
+        type: boolean
+      from:
+        description: |-
+          `https://…`, `git+https://…` or `git+ssh://…` for another repository's packs; `self`
+          for this repository's own, read at the job's base commit and located by its manifest.
+        pattern: "^(https://|git\\+https://|git\\+ssh://|self$)"
+        type: string
+      hash:
+        description: "The commit or `sha256:` archive digest an external pack is pinned to."
+        pattern: "^(sha256:[0-9a-f]{64}|[0-9a-f]{40}|[0-9a-f]{64})$"
+        type: string
+      pack:
+        $ref: "#/$defs/PackName"
+        description: "The pack, `@<org>/<repo>:<pack>`."
+      parameters:
+        additionalProperties: false
+        description: Values for parameters the repository records nowhere else.
+        patternProperties:
+          "^[a-z][a-z0-9_]*$":
+            $ref: "#/$defs/Scalar"
+        type: object
+      reason:
+        description: "Why this repository imports another repository's internal pack."
+        minLength: 1
+        type: string
+      tag:
+        description: The release tag an external pack is pinned to.
+        minLength: 1
+        type: string
+      tenets:
+        additionalProperties: false
+        description: "Overrides, keyed by the tenet's slug within the pack."
+        patternProperties:
+          "^[a-z][a-z0-9-]*$":
+            $ref: "#/$defs/Override"
+        type: object
+    required:
+      - pack
+      - from
+    type: object
+  Strength:
+    description: What breaking a tenet costs.
+    oneOf:
+      - const: must
+        description: A blocker finding in review and a hard trigger at landing.
+        type: string
+      - const: should
+        description: A major finding; the change says why it departs.
+        type: string
+      - const: may
+        description: "A preference: a minor finding at most."
+        type: string
+$id: "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/tenets/v1/settings.schema.yaml"
+$schema: "https://json-schema.org/draft/2020-12/schema"
+additionalProperties: false
+description: "The `tenets` section of `.mintswarm/config.yaml`."
+properties:
+  conventions:
+    $ref: "#/$defs/Conventions"
+    description: "The repository's own instruction documents and their precedence."
+  sources:
+    description: "The imported packs, in order."
+    items:
+      $ref: "#/$defs/Source"
+    type: array
+title: Tenet settings
+type: object

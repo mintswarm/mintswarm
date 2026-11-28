@@ -1,0 +1,59 @@
+# Generated from crates/domain/src/tenets by `cargo xtask schemas`; do not edit.
+$defs:
+  ExportedPack:
+    additionalProperties: false
+    description: One exported pack.
+    properties:
+      intent:
+        $ref: "#/$defs/Intent"
+        description: What the author promises.
+      path:
+        description: "The pack's directory, relative to the repository root."
+        minLength: 1
+        type: string
+    required:
+      - path
+      - intent
+    type: object
+  Intent:
+    description: "What a pack's author promises its importers."
+    oneOf:
+      - const: public
+        description: |-
+          Ids stay stable, tags follow semver, tenets are deprecated before removal, and a strength
+          is raised only in a minor or major release.
+        type: string
+      - const: internal
+        description: |-
+          No promise: the pack may change or go at any time. Another repository importing it gives
+          a reason.
+        type: string
+  Namespace:
+    description: "`@<org>/<repo>`, the part of every id a repository exports before the pack name."
+    pattern: "^@[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*$"
+    type: string
+$id: "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/tenets/v1/manifest.schema.yaml"
+$schema: "https://json-schema.org/draft/2020-12/schema"
+additionalProperties: false
+description: |-
+  `.mintswarm/tenets.yaml`, at that path in every tenet source: a git commit, or the root of
+  an https archive. It is the export declaration; the `tenets` section of
+  `.mintswarm/config.yaml` is the import configuration.
+properties:
+  namespace:
+    $ref: "#/$defs/Namespace"
+    description: |-
+      The `@<org>/<repo>` part of every id in these packs. Declared rather than read from the
+      source's URL, so a mirror, a fork or an archive serves the same ids.
+  packs:
+    additionalProperties: false
+    description: "The exported packs, keyed by pack name; a pack's id is `<namespace>:<name>`."
+    patternProperties:
+      "^[a-z][a-z0-9-]*$":
+        $ref: "#/$defs/ExportedPack"
+    type: object
+required:
+  - namespace
+  - packs
+title: Tenet manifest
+type: object

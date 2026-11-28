@@ -43,10 +43,9 @@
 //! `activity` module checks with the same schema as the runner's default activity rules,
 //! described on [`ActivityRule`].
 //!
-//! `tenets` is accepted as any mapping. Its format is still settling in mintswarm/tenets, whose
-//! `schemas/settings.schema.yaml` defines the section and whose validator checks it; the schema
-//! and the validator move into this repository once the format is done, and the loader checks the
-//! section then.
+//! `tenets` is the import configuration of tenet packs, deserialised into
+//! [`mintswarm_domain::tenets::Settings`], whose types define it and from which its schema is
+//! generated. What needs the imported packs themselves is checked by `crates/tenets`.
 
 use std::collections::BTreeMap;
 
@@ -54,6 +53,7 @@ use mintswarm_domain::field::{
     FieldMap, FieldMapError, FieldMapSpec, FieldSource, LabelPattern, OptionSpec, SourceSpec,
 };
 use mintswarm_domain::role::{Role, RoleDescriptor, roles};
+use mintswarm_domain::tenets::{Conventions, Settings, Source};
 use mintswarm_domain::tracker::Login;
 use serde_json::{Map, Value};
 
@@ -217,6 +217,7 @@ pub struct RepoConfig {
     state: Option<StateSettings>,
     actions: ActionTable,
     activity_rules: Vec<ActivityRule>,
+    tenets: Settings,
 }
 
 /// The lowest, and default, `pipeline.plan_approval.min_confidence`, and the lowest landing one.
@@ -318,9 +319,7 @@ impl RepoConfig {
             formatters,
         } = check_gates(top.get("gates"), &root.key("gates"))?;
         let activity_rules = check_metrics(top.get("metrics"), &root.key("metrics"))?;
-        if let Some(tenets) = top.get("tenets") {
-            mapping(tenets, &root.key("tenets"))?;
-        }
+        let tenets = check_tenets(top.get("tenets"), &root.key("tenets"))?;
 
         Ok(RepoConfig {
             value,
@@ -335,6 +334,7 @@ impl RepoConfig {
             state,
             actions,
             activity_rules,
+            tenets,
         })
     }
 
@@ -396,6 +396,11 @@ impl RepoConfig {
     /// `metrics.activity.rules`, the project's activity rules in file order, empty when absent.
     pub fn activity_rules(&self) -> &[ActivityRule] {
         &self.activity_rules
+    }
+
+    /// The `tenets` section, the import configuration of tenet packs; empty when absent.
+    pub fn tenets(&self) -> &Settings {
+        &self.tenets
     }
 
     /// The role's map from `tracker.fields.<role>`, `None` when the entry is absent or `off`.
@@ -498,6 +503,44 @@ fn bounded(value: &Value, path: &Path, low: u64, high: Option<u64>) -> Result<u6
 }
 
 /// `metrics`: only `activity`, checked as the activity rules are; no rules when either is absent.
+/// Deserialises `tenets` into its domain type, locating an error at `conventions` or at the
+/// source it is in.
+fn check_tenets(value: Option<&Value>, path: &Path) -> Result<Settings, Error> {
+    let Some(value) = value else {
+        return Ok(Settings::default());
+    };
+    let map = mapping(value, path)?;
+    known(map, path, &["conventions", "sources"])?;
+    let conventions = match map.get("conventions") {
+        None => None,
+        Some(value) => Some(
+            serde_json::from_value::<Conventions>(value.clone())
+                .map_err(|e| Error::schema(&path.key("conventions"), e.to_string()))?,
+        ),
+    };
+    let sources = match map.get("sources") {
+        None => Vec::new(),
+        Some(Value::Array(list)) => list
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                serde_json::from_value::<Source>(entry.clone())
+                    .map_err(|e| Error::schema(&path.key("sources").index(index), e.to_string()))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(other) => {
+            return Err(Error::schema(
+                &path.key("sources"),
+                format!("must be a list, not {}", kind(other)),
+            ));
+        }
+    };
+    Ok(Settings {
+        conventions,
+        sources,
+    })
+}
+
 fn check_metrics(value: Option<&Value>, path: &Path) -> Result<Vec<ActivityRule>, Error> {
     let Some(value) = value else {
         return Ok(Vec::new());

@@ -1299,6 +1299,7 @@ dependencies = [
  "schemars",
  "serde_json",
  "tempfile",
+ "yaml-rust2",
 ]
 
 [[package]]

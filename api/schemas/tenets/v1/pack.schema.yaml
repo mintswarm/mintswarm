@@ -1,0 +1,370 @@
+# Generated from crates/domain/src/tenets by `cargo xtask schemas`; do not edit.
+$defs:
+  Applies:
+    additionalProperties: false
+    description: |-
+      Where a tenet applies. An axis left out means any. In a tenet, a field given replaces the
+      pack's field of the same name and must be narrower; a field left out keeps the pack's.
+    properties:
+      domain:
+        description: The domains it is written for.
+        items:
+          $ref: "#/$defs/Domain"
+        type: array
+      kind:
+        description: The artefact kinds it governs.
+        items:
+          $ref: "#/$defs/Kind"
+        minItems: 1
+        type: array
+      paths:
+        description: |-
+          Globs over the paths it governs: a change's files, or a plan's footprint entries. Not
+          consulted for artefacts without paths, such as a design. A filter, not an axis.
+        items:
+          type: string
+        minItems: 1
+        type: array
+      system:
+        additionalProperties: false
+        description: |-
+          Named target-system dimensions (lang, tier, runtime, framework, engine…), each a list of
+          values. A tenet matches when every dimension it names matches.
+        patternProperties:
+          "^[a-z][a-z0-9_]*$":
+            items:
+              $ref: "#/$defs/SystemValue"
+            type: array
+        type: object
+    type: object
+  DeriveSource:
+    additionalProperties: false
+    description: "A place in the repository that records a parameter's value."
+    properties:
+      file:
+        description: "The file, relative to the repository root."
+        minLength: 1
+        type: string
+      format:
+        $ref: "#/$defs/FileFormat"
+        description: Its format.
+      key:
+        description: The dot-separated key path to the value.
+        minLength: 1
+        type: string
+    required:
+      - file
+      - format
+      - key
+    type: object
+  Domain:
+    description: "A domain, such as `payments` or `automotive`."
+    pattern: "^[a-z0-9][a-z0-9._-]*$"
+    type: string
+  FileFormat:
+    description: A file format a parameter is read from.
+    oneOf:
+      - const: toml
+        description: TOML.
+        type: string
+      - const: yaml
+        description: YAML.
+        type: string
+      - const: json
+        description: JSON.
+        type: string
+      - const: ini
+        description: INI.
+        type: string
+  Gate:
+    additionalProperties: false
+    description: |-
+      A deterministic command whose output the pack's checks interpret. Exit 0 means clean, 1
+      means findings, anything else means the gate itself failed. Whether it runs is the
+      repository's gate configuration.
+    properties:
+      id:
+        $ref: "#/$defs/Slug"
+        description: "Its id, named by tenets' checks."
+      output:
+        $ref: "#/$defs/Output"
+        description: How it reports.
+      report:
+        description: "Where a sarif gate writes its report, when not to stdout; may use `${TMPDIR}`."
+        type: string
+      run:
+        $ref: "#/$defs/Run"
+        description: The command.
+      uses:
+        description: "The ids of the pack's tools the command runs."
+        items:
+          $ref: "#/$defs/Slug"
+        minItems: 1
+        type: array
+    required:
+      - id
+      - run
+      - output
+    type: object
+  Ident:
+    description: "A parameter or target-system dimension name: lower-case letters, digits and `_`, starting with a letter."
+    pattern: "^[a-z][a-z0-9_]*$"
+    type: string
+  Installable:
+    additionalProperties: false
+    description: "One installable tool: its package, companions and the lowest version the pack relies on."
+    properties:
+      minimum:
+        description: "The lowest version the pack's tenets rely on."
+        type: string
+      package:
+        $ref: "#/$defs/Package"
+        description: How it is installed and found.
+      with:
+        description: "Companion packages installed alongside it (plugins, presets, report formatters)."
+        items:
+          $ref: "#/$defs/Package"
+        minItems: 1
+        type: array
+    required:
+      - package
+    type: object
+  Kind:
+    description: "An artefact kind, the axis that decides which stages a tenet reaches."
+    oneOf:
+      - const: design
+        description: A design document.
+        type: string
+      - const: plan
+        description: An implementation plan.
+        type: string
+      - const: decomposition
+        description: A decomposition into child issues.
+        type: string
+      - const: code
+        description: A code change.
+        type: string
+      - const: test
+        description: Tests.
+        type: string
+      - const: docs
+        description: Documentation.
+        type: string
+      - const: pr
+        description: "A pull request's title and description."
+        type: string
+  Line:
+    pattern: "^[^\\n]+$"
+    type: string
+  Output:
+    description: How a gate reports.
+    oneOf:
+      - const: sarif
+        description: "SARIF, on stdout or in the gate's `report` file; tenets map to its rule ids."
+        type: string
+      - const: text
+        description: "Text, read as a whole: tenets map to the gate's result."
+        type: string
+  Package:
+    description: How a tool is installed and found.
+    oneOf:
+      - additionalProperties: false
+        description: An npm package.
+        properties:
+          npm:
+            type: string
+        required:
+          - npm
+        type: object
+      - additionalProperties: false
+        description: A cargo package.
+        properties:
+          cargo:
+            type: string
+        required:
+          - cargo
+        type: object
+      - additionalProperties: false
+        description: A rustup toolchain component.
+        properties:
+          rustup:
+            type: string
+        required:
+          - rustup
+        type: object
+      - additionalProperties: false
+        description: "An executable on `PATH`."
+        properties:
+          binary:
+            type: string
+        required:
+          - binary
+        type: object
+  Parameter:
+    additionalProperties: false
+    description: |-
+      A choice the repository makes that the pack depends on: formatting, layout, where output
+      goes. Its value comes from the repository's own files whenever they record it.
+    properties:
+      choices:
+        description: "The values it may take, if limited."
+        items:
+          $ref: "#/$defs/Scalar"
+        minItems: 1
+        type: array
+      default:
+        $ref: "#/$defs/Scalar"
+        description: "The value when nothing is derived or set; for a tool setting, the tool's own default."
+      derive:
+        description: Ordered sources in the repository; the first that exists and has the key gives the value.
+        items:
+          $ref: "#/$defs/DeriveSource"
+        minItems: 1
+        type: array
+      description:
+        description: What it is.
+        type: string
+      name:
+        $ref: "#/$defs/Ident"
+        description: "Its name, used as `{{ name }}` in statements and context lines."
+      type:
+        $ref: "#/$defs/ParameterType"
+        description: Its type.
+    required:
+      - name
+      - type
+    type: object
+  ParameterType:
+    description: "A parameter's type."
+    oneOf:
+      - const: string
+        description: A string.
+        type: string
+      - const: integer
+        description: An integer.
+        type: string
+      - const: boolean
+        description: A boolean.
+        type: string
+  RoleTool:
+    additionalProperties: false
+    description: |-
+      A role that interchangeable tools fill. The choice in use is the one whose package the
+      repository depends on or has installed; exactly one must be.
+    properties:
+      choices:
+        additionalProperties: false
+        description: "The interchangeable tools, by name; at least two."
+        patternProperties:
+          "^[a-z][a-z0-9-]*$":
+            $ref: "#/$defs/Installable"
+        type: object
+      id:
+        $ref: "#/$defs/Slug"
+        description: "Its id, named by gates' `uses`."
+    required:
+      - id
+      - choices
+    type: object
+  Run:
+    anyOf:
+      - description: One command.
+        type: string
+      - additionalProperties: false
+        description: One command per choice of the role the gate uses.
+        patternProperties:
+          "^[a-z][a-z0-9-]*$":
+            type: string
+        type: object
+    description: "A gate's command: one command, or one per choice of the role it uses."
+  Scalar:
+    anyOf:
+      - description: A boolean.
+        type: boolean
+      - description: An integer.
+        format: int64
+        type: integer
+      - description: A string.
+        type: string
+    description: "A parameter's or setting's value."
+  SingleTool:
+    additionalProperties: false
+    description: "One tool, with its id."
+    properties:
+      id:
+        $ref: "#/$defs/Slug"
+        description: "Its id, named by gates' `uses`."
+      minimum:
+        description: "The lowest version the pack's tenets rely on."
+        type: string
+      package:
+        $ref: "#/$defs/Package"
+        description: How it is installed and found.
+      with:
+        description: "Companion packages installed alongside it (plugins, presets, report formatters)."
+        items:
+          $ref: "#/$defs/Package"
+        minItems: 1
+        type: array
+    required:
+      - id
+      - package
+    type: object
+  Slug:
+    description: "A pack, tenet, tool, gate or choice name: lower-case letters, digits and `-`, starting with a letter."
+    pattern: "^[a-z][a-z0-9-]*$"
+    type: string
+  SystemValue:
+    description: "A target-system value, such as `ts`, `backend` or `react`."
+    pattern: "^[a-z0-9][a-z0-9._+-]*$"
+    type: string
+  Tool:
+    anyOf:
+      - $ref: "#/$defs/SingleTool"
+        description: One tool.
+      - $ref: "#/$defs/RoleTool"
+        description: A role.
+    description: "A tool the pack's gates need: one tool, or a role."
+$id: "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/tenets/v1/pack.schema.yaml"
+$schema: "https://json-schema.org/draft/2020-12/schema"
+additionalProperties: false
+description: "A pack's own description, `<pack directory>/pack.yaml`."
+properties:
+  applies:
+    $ref: "#/$defs/Applies"
+    description: Defaults for every tenet in the pack.
+  context:
+    description: "Lines rendered once, ahead of the pack's tenets; may use `{{ parameter }}`."
+    items:
+      $ref: "#/$defs/Line"
+    type: array
+  description:
+    description: What it covers.
+    type: string
+  gates:
+    description: "The commands the pack's checks interpret."
+    items:
+      $ref: "#/$defs/Gate"
+    type: array
+  id:
+    $ref: "#/$defs/Slug"
+    description: "The pack's name, equal to its key in `.mintswarm/tenets.yaml`."
+  name:
+    description: Its display name.
+    minLength: 1
+    type: string
+  parameters:
+    description: "The repository's choices the pack depends on."
+    items:
+      $ref: "#/$defs/Parameter"
+    type: array
+  tools:
+    description: "The tools the pack's gates and tenets need."
+    items:
+      $ref: "#/$defs/Tool"
+    type: array
+required:
+  - id
+  - name
+title: Pack
+type: object

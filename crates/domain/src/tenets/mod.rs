@@ -1,0 +1,29 @@
+//! The tenet format: the types that define it, from which `cargo xtask schemas` generates the
+//! YAML schemas in `api/schemas/tenets/v1/`.
+//!
+//! - [`Manifest`] is a repository's export declaration, `.mintswarm/tenets.yaml`.
+//! - [`Pack`] is a pack's own description, `pack.yaml`, with its parameters, tools and gates.
+//! - [`FrontMatter`] heads each tenet, `tenets/<slug>.md`.
+//! - [`Settings`] is the import configuration, the `tenets` section of `.mintswarm/config.yaml`.
+//! - [`names`] holds the name types, each defined once by a grammar that gives both its schema
+//!   pattern and its matcher.
+//!
+//! The rules that span documents (ids match their files, gates use declared tools, a tenet
+//! narrows its pack) are checked by `crates/tenets`, not here.
+
+mod manifest;
+pub mod names;
+mod pack;
+mod settings;
+mod tenet;
+
+pub use manifest::{ExportedPack, Intent, Manifest};
+pub use pack::{
+    DeriveSource, FileFormat, Gate, Installable, Output, Pack, Package, Parameter, ParameterType,
+    RoleTool, Run, Scalar, SingleTool, Tool,
+};
+pub use settings::{
+    Conventions, HASH_PATTERN, Origin, Override, Pin, Precedence, RuleError, Settings, Source,
+    is_hash,
+};
+pub use tenet::{Applies, Check, FrontMatter, Kind, Line, LineError, Strength};

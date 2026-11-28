@@ -1,12 +1,14 @@
 //! `cargo xtask`: repository tasks.
 //!
-//! - `schemas` writes the JSON Schemas generated from Rust types under `api/schemas/`;
+//! - `schemas` writes the schemas generated from Rust types under `api/schemas/` (the tenet
+//!   ones as YAML);
 //!   `schemas --check` fails when a committed schema differs from the generated one.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod schemas;
+mod tenet_schemas;
 
 const USAGE: &str = "usage: cargo xtask schemas [--check]";
 

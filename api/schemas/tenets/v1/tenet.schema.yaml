@@ -1,0 +1,147 @@
+# Generated from crates/domain/src/tenets by `cargo xtask schemas`; do not edit.
+$defs:
+  Applies:
+    additionalProperties: false
+    description: |-
+      Where a tenet applies. An axis left out means any. In a tenet, a field given replaces the
+      pack's field of the same name and must be narrower; a field left out keeps the pack's.
+    properties:
+      domain:
+        description: The domains it is written for.
+        items:
+          $ref: "#/$defs/Domain"
+        type: array
+      kind:
+        description: The artefact kinds it governs.
+        items:
+          $ref: "#/$defs/Kind"
+        minItems: 1
+        type: array
+      paths:
+        description: |-
+          Globs over the paths it governs: a change's files, or a plan's footprint entries. Not
+          consulted for artefacts without paths, such as a design. A filter, not an axis.
+        items:
+          type: string
+        minItems: 1
+        type: array
+      system:
+        additionalProperties: false
+        description: |-
+          Named target-system dimensions (lang, tier, runtime, framework, engine…), each a list of
+          values. A tenet matches when every dimension it names matches.
+        patternProperties:
+          "^[a-z][a-z0-9_]*$":
+            items:
+              $ref: "#/$defs/SystemValue"
+            type: array
+        type: object
+    type: object
+  Check:
+    additionalProperties: false
+    description: |-
+      How a tenet is checked: a gate of its pack, and the SARIF rule ids in its output that are
+      about this tenet. Without rules, the whole gate result is.
+    properties:
+      gate:
+        $ref: "#/$defs/Slug"
+        description: "The id of a gate in the pack's `pack.yaml`."
+      rules:
+        description: "SARIF `ruleId`s in the gate's output that map to this tenet."
+        items:
+          type: string
+        minItems: 1
+        type: array
+    required:
+      - gate
+    type: object
+  Domain:
+    description: "A domain, such as `payments` or `automotive`."
+    pattern: "^[a-z0-9][a-z0-9._-]*$"
+    type: string
+  Kind:
+    description: "An artefact kind, the axis that decides which stages a tenet reaches."
+    oneOf:
+      - const: design
+        description: A design document.
+        type: string
+      - const: plan
+        description: An implementation plan.
+        type: string
+      - const: decomposition
+        description: A decomposition into child issues.
+        type: string
+      - const: code
+        description: A code change.
+        type: string
+      - const: test
+        description: Tests.
+        type: string
+      - const: docs
+        description: Documentation.
+        type: string
+      - const: pr
+        description: "A pull request's title and description."
+        type: string
+  Line:
+    pattern: "^[^\\n]+$"
+    type: string
+  Slug:
+    description: "A pack, tenet, tool, gate or choice name: lower-case letters, digits and `-`, starting with a letter."
+    pattern: "^[a-z][a-z0-9-]*$"
+    type: string
+  Strength:
+    description: What breaking a tenet costs.
+    oneOf:
+      - const: must
+        description: A blocker finding in review and a hard trigger at landing.
+        type: string
+      - const: should
+        description: A major finding; the change says why it departs.
+        type: string
+      - const: may
+        description: "A preference: a minor finding at most."
+        type: string
+  SystemValue:
+    description: "A target-system value, such as `ts`, `backend` or `react`."
+    pattern: "^[a-z0-9][a-z0-9._+-]*$"
+    type: string
+  TenetId:
+    description: "`@<org>/<repo>:<pack>/<slug>`, a tenet's canonical id."
+    pattern: "^@[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*:[a-z][a-z0-9-]*/[a-z][a-z0-9-]*$"
+    type: string
+$id: "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/tenets/v1/tenet.schema.yaml"
+$schema: "https://json-schema.org/draft/2020-12/schema"
+additionalProperties: false
+description: |-
+  The YAML front matter of `<pack>/tenets/<slug>.md`. The Markdown after it holds the
+  Rationale, Implications, Exceptions, Compliant and Contradicting sections.
+properties:
+  applies:
+    $ref: "#/$defs/Applies"
+    description: "Where it applies, narrowing its pack's defaults."
+  check:
+    $ref: "#/$defs/Check"
+    description: "How it is checked, if a gate can decide it."
+  id:
+    $ref: "#/$defs/TenetId"
+    description: |-
+      The canonical id, `<namespace>:<pack>/<slug>`: the namespace from the manifest, the
+      pack's name and the file's name.
+  refines:
+    $ref: "#/$defs/TenetId"
+    description: |-
+      A more general tenet this one makes concrete, often with a check the general one can't
+      carry.
+  statement:
+    $ref: "#/$defs/Line"
+    description: "One line, imperative; what a stage is told. May use `{{ parameter }}` for variants."
+  strength:
+    $ref: "#/$defs/Strength"
+    description: What breaking it costs.
+required:
+  - id
+  - statement
+  - strength
+title: Tenet front matter
+type: object

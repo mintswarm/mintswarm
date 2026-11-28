@@ -1,4 +1,5 @@
-//! The `schemas` task: `api/schemas/fact.schema.json`, generated from `domain::facts::Fact`.
+//! The `schemas` task: `api/schemas/fact.schema.json`, generated from `domain::facts::Fact`,
+//! and the tenet schemas from `domain::tenets` (`tenet_schemas`).
 //!
 //! schemars derives the schema with every subschema inlined; this module then reduces it to the
 //! keyword subset the Python validator reads (`type`, `enum`, `const`, `required`,
@@ -71,26 +72,39 @@ pub fn fact_schema() -> String {
     text
 }
 
-/// Writes the fact schema under `root`.
-pub fn write(root: &Path) -> Result<(), Error> {
-    let path = root.join(FACT_SCHEMA);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.to_path_buf(), e))?;
-    }
-    std::fs::write(&path, fact_schema()).map_err(|e| Error::Io(path, e))
+/// Every generated schema: its path, relative to the workspace root, and its text.
+fn generated() -> Vec<(String, String)> {
+    let mut files = vec![(FACT_SCHEMA.to_owned(), fact_schema())];
+    files.extend(crate::tenet_schemas::generated());
+    files
 }
 
-/// Compares the fact schema under `root` with the generated one.
-pub fn check(root: &Path) -> Result<(), Error> {
-    let path = root.join(FACT_SCHEMA);
-    match std::fs::read_to_string(&path) {
-        Ok(text) if text == fact_schema() => Ok(()),
-        Ok(_) => Err(Error::Drift(PathBuf::from(FACT_SCHEMA))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Err(Error::Drift(PathBuf::from(FACT_SCHEMA)))
+/// Writes every generated schema under `root`.
+pub fn write(root: &Path) -> Result<(), Error> {
+    for (relative, text) in generated() {
+        let path = root.join(&relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.to_path_buf(), e))?;
         }
-        Err(e) => Err(Error::Io(path, e)),
+        std::fs::write(&path, text).map_err(|e| Error::Io(path, e))?;
     }
+    Ok(())
+}
+
+/// Compares every schema under `root` with the generated one.
+pub fn check(root: &Path) -> Result<(), Error> {
+    for (relative, text) in generated() {
+        let path = root.join(&relative);
+        match std::fs::read_to_string(&path) {
+            Ok(committed) if committed == text => {}
+            Ok(_) => return Err(Error::Drift(PathBuf::from(relative))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::Drift(PathBuf::from(relative)));
+            }
+            Err(e) => return Err(Error::Io(path, e)),
+        }
+    }
+    Ok(())
 }
 
 fn is_null_schema(schema: &Value) -> bool {
