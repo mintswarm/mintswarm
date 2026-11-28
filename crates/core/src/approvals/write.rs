@@ -340,13 +340,17 @@ async fn fill_shadow<T: CommentEdits>(
 }
 
 /// The number of the artefact `link` names, when it is exactly
-/// `https://github.com/{repository}/issues/{issue}/artifacts/{number}`.
+/// `https://github.com/{repository}/issues/{issue}/artifacts/{number}`, the host and repository
+/// in any ASCII case.
 fn artifact_number(link: &str, repository: &str, issue: &IssueNumber) -> Option<u64> {
-    let prefix = format!(
-        "https://github.com/{repository}/issues/{}/artifacts/",
-        issue.0
-    );
-    let number = link.strip_prefix(&prefix)?;
+    // GitHub takes owner and repository names in any case, so that part is compared ignoring
+    // ASCII case; the issue and artefact numbers are compared as written.
+    let repo = format!("https://github.com/{repository}/issues/");
+    let rest = link
+        .get(..repo.len())
+        .filter(|head| head.eq_ignore_ascii_case(&repo))
+        .and_then(|_| link.get(repo.len()..))?;
+    let number = rest.strip_prefix(&format!("{}/artifacts/", issue.0))?;
     let digits = !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit());
     if !digits || number.starts_with('0') {
         return None;
@@ -419,6 +423,14 @@ mod tests {
         let issue = IssueNumber(7);
         let base = "https://github.com/o/r/issues/7/artifacts/";
         assert_eq!(artifact_number(&format!("{base}3"), "o/r", &issue), Some(3));
+        assert_eq!(
+            artifact_number("https://github.com/O/R/issues/7/artifacts/3", "o/r", &issue),
+            Some(3)
+        );
+        assert_eq!(
+            artifact_number("https://GitHub.com/o/R/issues/7/artifacts/4", "O/r", &issue),
+            Some(4)
+        );
         for link in [
             format!("{base}03"),
             base.to_owned(),
@@ -426,6 +438,8 @@ mod tests {
             format!("{base}3#x"),
             "https://github.com/o/r/issues/8/artifacts/3".to_owned(),
             "https://github.com/o/other/issues/7/artifacts/3".to_owned(),
+            "https://github.com/O/R/issues/7/Artifacts/3".to_owned(),
+            "https://github.com/o/r/issues/7/artifacts/3x".to_owned(),
         ] {
             assert_eq!(artifact_number(&link, "o/r", &issue), None, "{link}");
         }
