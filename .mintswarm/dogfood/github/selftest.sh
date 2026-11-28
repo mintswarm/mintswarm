@@ -86,7 +86,7 @@ unset MSW_REPO MSW_TOKEN MSW_PUSH_URL GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN 
       MSW_KEY_STORE DBUS_SESSION_BUS_ADDRESS PASSWORD_STORE_DIR GNUPGHOME CREDENTIALS_DIRECTORY \
       MSW_STUB_UNAME MSW_STUB_SYSTEMD_VERSION MSW_STUB_SECRET_TOOL_HANG MSW_KEY_STORE_TIMEOUT \
       MSW_KEEPER_CONFIG MSW_MANIFEST_TIMEOUT MSW_STUB_CONV_SLUG MSW_STUB_CONV_MANIFEST MSW_STUB_CURL_FAIL \
-      MSW_STUB_BOT_LOGIN MSW_STUB_BOT_TYPE MSW_STUB_BOT_ID \
+      MSW_STUB_BOT_LOGIN MSW_STUB_BOT_TYPE MSW_STUB_BOT_ID MSW_STUB_BOT_FAIL \
       MSW_STUB_SECURITY_READ_FAIL MSW_STUB_SECURITY_WRITE_FAIL MSW_LAND_RETRY_DELAY
 export HOME="$sandbox/home"
 export TMPDIR="$sandbox/tmp"
@@ -348,7 +348,8 @@ cat > "$stubs/curl" <<'EOF'
 # by default), owner mintswarm, and the permissions and events of the manifest
 # named by $MSW_STUB_CONV_MANIFEST, when set. users/SLUG%5Bbot%5D answers the login
 # $MSW_STUB_BOT_LOGIN (SLUG[bot] by default), the type $MSW_STUB_BOT_TYPE (Bot) and
-# the id $MSW_STUB_BOT_ID (359856778), only when no Authorization header is sent.
+# the id $MSW_STUB_BOT_ID (359856778), only when no Authorization header is sent,
+# and fails when $MSW_STUB_BOT_FAIL is set.
 import json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from stublib import STATE, record, record_stdin, opt
@@ -377,6 +378,9 @@ if url == "https://api.github.com/repos/mintswarm/mintswarm/installation" and au
     print(json.dumps({"id": 4242}))
 elif url == "https://api.github.com/app/installations/4242/access_tokens" and authed:
     print(json.dumps({"token": os.environ["MSW_STUB_MINTED"], "expires_at": "2026-11-22T13:00:00Z"}))
+elif bot_user and os.environ.get("MSW_STUB_BOT_FAIL"):
+    print("curl: (22) The requested URL returned error: 500", file=sys.stderr)
+    sys.exit(22)
 elif bot_user and not headers and opt(argv, "-X") is None:
     ident = os.environ.get("MSW_STUB_BOT_ID", "359856778")
     print(json.dumps({"login": os.environ.get("MSW_STUB_BOT_LOGIN", bot_user.group(1) + "[bot]"),
@@ -1385,19 +1389,35 @@ check "and says to delete it" present "delete it (organisation settings, GitHub 
 check "and writes no config" test ! -e "$sandbox/mis/keeper-app.json"
 check "and stores no key" cmp "$sandbox/keychain.before" "$MSW_STUB_STATE/keychain.json"
 
-# A bot user answer that is not the App's bot stores nothing.
-m_bu="$(manifest_copy mintswarm-dev-keeper)"
-lport="$(port_of "$m_bu")"
-cp "$MSW_STUB_STATE/keychain.json" "$sandbox/keychain.before"
-check "create whose bot user answer is not a Bot: the listener starts" \
-  start_create c-bu env MSW_KEEPER_CONFIG="$sandbox/bu/keeper-app.json" MSW_STUB_CONV_SLUG=mintswarm-dev-keeper \
-  MSW_STUB_BOT_TYPE=User MSW_STUB_CONV_MANIFEST="$m_bu" "$S" create keeper "$m_bu"
-state="$(create_state)" || state=""
-check "its redirect is accepted" accept bu
-check "it fails, saying the answer is not the bot user" failed_saying "is not that bot user: nothing was stored"
-check "and says the App exists and its key was not stored" present "exists on GitHub, but its key was not stored." "$create_out.err"
-check "and writes no config" test ! -e "$sandbox/bu/keeper-app.json"
-check "and stores no key" cmp "$sandbox/keychain.before" "$MSW_STUB_STATE/keychain.json"
+# The key and the config are stored first: a failed bot user lookup leaves a config without bot_user_id,
+# with a warning and the bot-id command to run next.
+bu_case() {  # bu_case NAME STUB_ENV: a keeper create whose users call is answered as STUB_ENV says
+  local name="$1" stub="$2" m
+  m="$(manifest_copy mintswarm-dev-keeper)"
+  lport="$(port_of "$m")"
+    check "create with $name: the listener starts" \
+    start_create "c-$name" env MSW_KEEPER_CONFIG="$sandbox/$name/keeper-app.json" MSW_STUB_CONV_SLUG=mintswarm-dev-keeper \
+    "$stub" MSW_STUB_CONV_MANIFEST="$m" "$S" create keeper "$m"
+  state="$(create_state)" || state=""
+  check "its redirect is accepted" accept "$name"
+  check "it succeeds" created
+  check "and warns that the config has no bot_user_id" \
+    present "so $sandbox/$name/keeper-app.json has no bot_user_id" "$create_out.err"
+  check "and prints the bot-id command to run next" \
+    present "next: MSW_APP_CONFIG=$sandbox/$name/keeper-app.json $here/store-credentials.sh bot-id" "$create_out.out"
+  check "and writes the config with every identifier but bot_user_id" \
+    eq "$(jq -c 'keys' "$sandbox/$name/keeper-app.json")" '["app_id","client_id","key_confirm","key_fingerprint","key_store","keychain_service","slug"]'
+  check "and stores the key under the keeper's service" \
+    eq "$(jq -r --arg k "mintswarm-dev-keeper-private-key/$CLIENT_ID" '.[$k]' "$MSW_STUB_STATE/keychain.json")" "$key1_b64"
+  check "after which bot-id records the id" \
+    sh -c 'MSW_APP_CONFIG="$1" "$2" bot-id >/dev/null && test "$(jq -c .bot_user_id "$1")" = 359856778' \
+    sh "$sandbox/$name/keeper-app.json" "$S"
+}
+bu_case users-fail MSW_STUB_BOT_FAIL=1
+check "the failure is named in the warning" present "cannot read the bot user mintswarm-dev-keeper[bot] from GitHub" "$create_out.err"
+bu_case users-user MSW_STUB_BOT_TYPE=User
+check "an answer that is not a Bot is named in the warning" \
+  present "GitHub's answer for mintswarm-dev-keeper[bot] is not that bot user" "$create_out.err"
 
 # Permissions that differ from the manifest only warn: the key can be taken only once.
 m_warn="$(manifest_copy mintswarm-dev-bee)"

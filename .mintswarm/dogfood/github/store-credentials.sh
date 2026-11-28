@@ -21,13 +21,16 @@
 #       listener takes the first redirect whose state matches and hands the code over on a pipe; curl
 #       exchanges it for the App's credentials, reading the URL from its stdin
 #       (-K -). The App must come back with the manifest's name as slug and
-#       the organisation as owner, or nothing is stored. The App's bot user
-#       id is then looked up as bot-id does, and nothing is stored when that
-#       fails. The private key goes to the App's own key-store item
+#       the organisation as owner, or nothing is stored. The private key goes
+#       to the App's own key-store item
 #       (key-store.sh put: $MSW_KEY_STORE, or the first available), without
 #       per-use confirmation, and the public
-#       identifiers, bot_user_id included, to the role's config, with
-#       key_confirm none. The client secret and webhook secret are discarded.
+#       identifiers to the role's config, with key_confirm none. The client
+#       secret and webhook secret are discarded. Once both are stored, the
+#       App's bot user id is looked up as bot-id does and written to the config
+#       as bot_user_id; when that lookup fails, the config is written without
+#       it, create warns and prints the bot-id command to run next, and still
+#       exits 0, since the key and the config are stored and usable.
 #   store-credentials.sh bot-id
 #       Record the bot user id of the App whose config $MSW_APP_CONFIG names
 #       (default ~/.config/mintswarm/bee-app.json) as bot_user_id in that
@@ -79,18 +82,26 @@ check_word() {  # check_word WHAT VALUE: VALUE must be a plain word
 key_label() { printf '%s GitHub App private key\n' "$1"; }  # key_label SLUG
 
 BOT_USER_ID=""
-lookup_bot_id() {  # lookup_bot_id SLUG: sets BOT_USER_ID from GitHub's public answer for SLUG[bot]
+LOOKUP_ERROR=""
+lookup_bot_id() {  # lookup_bot_id SLUG: BOT_USER_ID from GitHub's public answer for SLUG[bot], or 1 with LOOKUP_ERROR
   local slug="$1" answer id
   BOT_USER_ID=""
+  LOOKUP_ERROR=""
   check_word "slug" "$slug"
-  answer="$(curl -q -fsS -H "Accept: application/vnd.github+json" "https://api.github.com/users/$slug%5Bbot%5D")" \
-    || msw_die "cannot read the bot user ${slug}[bot] from GitHub: nothing was stored"
+  answer="$(curl -q -fsS -H "Accept: application/vnd.github+json" "https://api.github.com/users/$slug%5Bbot%5D")" || {
+    LOOKUP_ERROR="cannot read the bot user ${slug}[bot] from GitHub"
+    return 1
+  }
   printf '%s' "$answer" | jq -e --arg login "${slug}[bot]" \
-      'type == "object" and .login == $login and .type == "Bot"' >/dev/null 2>&1 \
-    || msw_die "GitHub's answer for ${slug}[bot] is not that bot user: nothing was stored"
+      'type == "object" and .login == $login and .type == "Bot"' >/dev/null 2>&1 || {
+    LOOKUP_ERROR="GitHub's answer for ${slug}[bot] is not that bot user"
+    return 1
+  }
   id="$(printf '%s' "$answer" | jq -r '.id | numbers | tostring' 2>/dev/null)" || id=""
   case "$id" in
-    ''|*[!0-9]*) msw_die "GitHub's answer for ${slug}[bot] holds no numeric id: nothing was stored" ;;
+    ''|*[!0-9]*)
+      LOOKUP_ERROR="GitHub's answer for ${slug}[bot] holds no numeric id"
+      return 1 ;;
   esac
   BOT_USER_ID="$id"
 }
@@ -261,11 +272,12 @@ create() {
   [ "$events_ok" = true ] \
     || printf '%s\n' "warning: $slug's events differ from the manifest's; check them in the App's settings" >&2
 
-  lookup_bot_id "$slug"
-
   store="$("$MSW_HERE/key-store.sh" backend "$service" "$client_id")" || exit 1
   import_key "$service" "$client_id" "$pem" "$store" "$label"
   pem=""
+
+  # The key and the config are stored whatever the lookup gives: a missing id is recorded later with bot-id.
+  lookup_bot_id "$slug" || true
 
   mkdir -p "$(dirname "$cfg")"
   # noclobber: the config was checked to be absent before the flow started.
@@ -273,15 +285,24 @@ create() {
     jq -n --arg id "$id" --arg slug "$slug" --arg client_id "$client_id" \
           --arg keychain_service "$service" --arg key_store "$store" \
           --arg fingerprint "SHA256:$KEY_FINGERPRINT" --arg key_confirm none --arg bot_user_id "$BOT_USER_ID" \
-          '{app_id: ($id|tonumber), slug: $slug, client_id: $client_id, keychain_service: $keychain_service, key_store: $key_store, key_fingerprint: $fingerprint, bot_user_id: ($bot_user_id|tonumber), key_confirm: $key_confirm}' \
+          '{app_id: ($id|tonumber), slug: $slug, client_id: $client_id, keychain_service: $keychain_service, key_store: $key_store, key_fingerprint: $fingerprint}
+           + (if $bot_user_id == "" then {} else {bot_user_id: ($bot_user_id|tonumber)} end) + {key_confirm: $key_confirm}' \
       > "$cfg"
   ) || msw_die "cannot write $cfg"
   PENDING=""
 
-  printf '%s\n' "created: app $slug (id $id, client $client_id, bot user $BOT_USER_ID)"
+  if [ -n "$BOT_USER_ID" ]; then
+    printf '%s\n' "created: app $slug (id $id, client $client_id, bot user $BOT_USER_ID)"
+  else
+    printf '%s\n' "created: app $slug (id $id, client $client_id, no bot user id)"
+  fi
   printf '%s\n' "key in the $store key store, confirmation: none"
   printf '%s\n' "key fingerprint SHA256:$KEY_FINGERPRINT (compare with the App's settings page)"
   printf '%s\n' "identifiers: $cfg"
+  if [ -z "$BOT_USER_ID" ]; then
+    printf '%s\n' "warning: $LOOKUP_ERROR, so $cfg has no bot_user_id and the bot's e-mail cannot be derived yet" >&2
+    printf '%s\n' "next: MSW_APP_CONFIG=$cfg $MSW_HERE/store-credentials.sh bot-id"
+  fi
   case "$role" in
     keeper)
       printf '%s\n' "next: the maintainer's admin steps in $MSW_HERE/README.md, Keeper (install it; the bypass on the work branch)" ;;
@@ -295,7 +316,7 @@ create() {
 bot_id() {
   local slug updated
   slug="$(msw_config_slug "$MSW_APP_CONFIG")" || exit 1
-  lookup_bot_id "$slug"
+  lookup_bot_id "$slug" || msw_die "$LOOKUP_ERROR: nothing was stored"
   updated="$(jq --arg id "$BOT_USER_ID" '.bot_user_id = ($id|tonumber)' "$MSW_APP_CONFIG")" \
     || msw_die "cannot read $MSW_APP_CONFIG"
   printf '%s\n' "$updated" > "$MSW_APP_CONFIG"
