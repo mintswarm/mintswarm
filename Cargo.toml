@@ -5,6 +5,7 @@ members = [
     "crates/github",
     "crates/proto",
     "crates/rules",
+    "crates/tenets",
     "crates/core",
     "crates/server",
     "crates/steward",

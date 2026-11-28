@@ -1292,6 +1292,17 @@ name = "mintswarm-steward"
 version = "0.1.0"
 
 [[package]]
+name = "mintswarm-tenets"
+version = "0.1.0"
+dependencies = [
+ "mintswarm-config",
+ "mintswarm-domain",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mintswarm-xtask"
 version = "0.1.0"
 dependencies = [

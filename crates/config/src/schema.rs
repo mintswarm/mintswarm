@@ -513,10 +513,14 @@ fn check_tenets(value: Option<&Value>, path: &Path) -> Result<Settings, Error> {
     known(map, path, &["conventions", "sources"])?;
     let conventions = match map.get("conventions") {
         None => None,
-        Some(value) => Some(
-            serde_json::from_value::<Conventions>(value.clone())
-                .map_err(|e| Error::schema(&path.key("conventions"), e.to_string()))?,
-        ),
+        Some(value) => {
+            // A struct deserialises from a list too, field by field: require the mapping.
+            mapping(value, &path.key("conventions"))?;
+            Some(
+                serde_json::from_value::<Conventions>(value.clone())
+                    .map_err(|e| Error::schema(&path.key("conventions"), e.to_string()))?,
+            )
+        }
     };
     let sources = match map.get("sources") {
         None => Vec::new(),
@@ -524,8 +528,10 @@ fn check_tenets(value: Option<&Value>, path: &Path) -> Result<Settings, Error> {
             .iter()
             .enumerate()
             .map(|(index, entry)| {
+                let at = path.key("sources").index(index);
+                mapping(entry, &at)?;
                 serde_json::from_value::<Source>(entry.clone())
-                    .map_err(|e| Error::schema(&path.key("sources").index(index), e.to_string()))
+                    .map_err(|e| Error::schema(&at, e.to_string()))
             })
             .collect::<Result<_, _>>()?,
         Some(other) => {

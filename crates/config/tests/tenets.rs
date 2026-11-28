@@ -139,6 +139,14 @@ fn malformed_sections_are_refused_where_they_break() {
         (json!({ "packs": [] }), "tenets.packs"),
         (json!({ "sources": {} }), "tenets.sources"),
         (
+            json!({ "sources": [["@mintswarm/tenets:rust", "self"]] }),
+            "tenets.sources[0]",
+        ),
+        (
+            json!({ "conventions": [["AGENTS.md"], "tenets"] }),
+            "tenets.conventions",
+        ),
+        (
             json!({ "conventions": { "paths": ["AGENTS.md"] } }),
             "tenets.conventions",
         ),

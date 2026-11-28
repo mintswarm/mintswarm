@@ -1,0 +1,17 @@
+[package]
+name = "mintswarm-tenets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mintswarm-config = { path = "../config" }
+mintswarm-domain = { path = "../domain" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
