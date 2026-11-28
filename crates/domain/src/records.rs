@@ -304,6 +304,51 @@ pub struct DecisionRecord {
     pub judged_decision: Decision,
     pub decision: Decision,
     pub reasons: Vec<String>,
+    /// The maintainer's decision, which the plane appends as the last key once the package is
+    /// decided; never written by `decision.py`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintainer: Option<MaintainerDecision>,
+}
+
+/// How a decision went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ruling {
+    /// The package is approved.
+    Approved,
+    /// The package is rejected.
+    Rejected,
+}
+
+impl Ruling {
+    /// Every ruling.
+    pub const ALL: [Ruling; 2] = [Ruling::Approved, Ruling::Rejected];
+
+    /// The ruling as a word: `approved` or `rejected`, as the marker and the shadow line write it
+    /// and the record serialises it.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Ruling::Approved => "approved",
+            Ruling::Rejected => "rejected",
+        }
+    }
+}
+
+/// The maintainer's decision on a plan package, in its `Plan approval decision` record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintainerDecision {
+    /// How the maintainer decided.
+    pub ruling: Ruling,
+    /// The login of the command's author.
+    pub approver: String,
+    /// When, in RFC 3339: the command comment's `created_at`.
+    pub time: String,
+    /// Whether the ruling agrees with the record's `judged_decision`: an approval with `auto`, a
+    /// rejection with `human`.
+    pub agrees: bool,
+    /// The decision record comment's URL.
+    pub record: String,
 }
 
 impl DecisionRecord {

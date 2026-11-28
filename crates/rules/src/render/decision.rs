@@ -10,7 +10,9 @@
 //! - [`merge_ready`] and [`merge_refused`]: the merge records on a pull request, for a head of
 //!   40 or 64 lowercase hexadecimal characters only;
 //! - [`shadow_line`] and [`decide_shadow`]: the maintainer's decision in a shadow record, in
-//!   place of [`PENDING_DECISION`].
+//!   place of [`PENDING_DECISION`];
+//! - [`decide_artifact`]: the maintainer's decision appended to the `Plan approval decision`
+//!   record, every other byte kept.
 //!
 //! User text (a note, a reason, a login, a check name, a hint's token, a head) goes in a
 //! [`span`] or, for the note, in a fence longer than any backtick run it holds, so it carries no
@@ -20,11 +22,13 @@
 //! `<!-- mintswarm: steer -->` line: on a pull request that line withdraws an approval.
 
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::records::Decision;
+pub use mintswarm_domain::records::Ruling;
+use mintswarm_domain::records::{Decision, Json, MaintainerDecision};
 use mintswarm_domain::tracker::{CheckState, Login, Review};
 
 use super::{commands, span};
 use crate::command::{Command, Hint, PackageKind};
+use crate::json::{self, Style};
 use crate::markdown::py_strip;
 
 /// The start of the shadow record's maintainer decision row, before its value.
@@ -61,28 +65,6 @@ const MERGE_REFUSED: &str = "merge refused ";
 
 /// The fewest backticks of the note's fence.
 const MIN_FENCE: usize = 3;
-
-/// How a decision went.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Ruling {
-    /// The package is approved.
-    Approved,
-    /// The package is rejected.
-    Rejected,
-}
-
-impl Ruling {
-    /// Every ruling.
-    pub const ALL: [Ruling; 2] = [Ruling::Approved, Ruling::Rejected];
-
-    /// The ruling as a word: `approved` or `rejected`, as the marker and the shadow line write it.
-    pub const fn word(self) -> &'static str {
-        match self {
-            Ruling::Approved => "approved",
-            Ruling::Rejected => "rejected",
-        }
-    }
-}
 
 /// The opening marker of a record.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -470,6 +452,53 @@ pub fn decide_shadow(
         }
     }
     Some(out)
+}
+
+/// The key of the maintainer's decision in a decision record.
+const MAINTAINER_KEY: &str = "maintainer";
+
+/// What [`decide_artifact`] makes of a decision record's body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArtifactDecision {
+    /// The body with the maintainer's decision appended as its last key.
+    Written(String),
+    /// The record already holds a maintainer's decision; nothing is written.
+    AlreadyDecided,
+    /// The body does not parse as strict JSON, or parses to something other than an object.
+    NotJsonObject,
+    /// The body is a JSON object but not in Python's disk form (`indent=2, ensure_ascii=False`),
+    /// so appending would rewrite other bytes.
+    NotCanonical,
+}
+
+/// The decision record `body` with `maintainer` appended as its last key, in Python's disk form
+/// and with the body's final newline, or its absence, kept.
+///
+/// The body is read as a generic JSON tree, so a record of any version is taken, and written
+/// only when re-rendering the unchanged tree gives the body back, ignoring a final newline:
+/// every byte but the new member then stays.
+pub fn decide_artifact(body: &str, maintainer: &MaintainerDecision) -> ArtifactDecision {
+    let Ok(Json::Object(mut entries)) = json::read(body) else {
+        return ArtifactDecision::NotJsonObject;
+    };
+    if entries.iter().any(|(key, _)| key == MAINTAINER_KEY) {
+        return ArtifactDecision::AlreadyDecided;
+    }
+    let (text, newline) = match body.strip_suffix('\n') {
+        Some(text) => (text, "\n"),
+        None => (body, ""),
+    };
+    if json::dumps(&Json::Object(entries.clone()), Style::DISK) != text {
+        return ArtifactDecision::NotCanonical;
+    }
+    // A decision of strings and a bool always serialises; a failure leaves the body alone.
+    let Ok(member) = json::to_json(maintainer) else {
+        return ArtifactDecision::NotCanonical;
+    };
+    entries.push((MAINTAINER_KEY.to_owned(), member));
+    let mut out = json::dumps(&Json::Object(entries), Style::DISK);
+    out.push_str(newline);
+    ArtifactDecision::Written(out)
 }
 
 #[cfg(test)]

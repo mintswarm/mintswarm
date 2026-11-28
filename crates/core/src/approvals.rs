@@ -7,9 +7,14 @@
 //!   steward, on the state-sync queue.
 //! - [`judge`]: the pure judge of the approve, reject and help comments of an issue.
 //! - [`evaluate`]: one approvals evaluation from fresh reads, which the state-sync queue's
-//!   worker runs after state-sync; it judges and logs, and writes nothing.
+//!   worker runs after state-sync; it judges, carries out the verdicts through [`write`], and
+//!   logs.
+//! - [`write`]: the effects of a decision in design #548 §6.4's order, with the record as the
+//!   commit point and a completion pass that finishes them after a crash, and the answers to
+//!   refusals, help and near misses.
 
 pub mod approver;
 pub mod evaluate;
 pub mod judge;
 pub mod trigger;
+pub mod write;

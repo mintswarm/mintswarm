@@ -6,14 +6,16 @@ use std::fs;
 use std::path::Path;
 
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::records::Decision;
+use mintswarm_domain::records::{Decision, Json, MaintainerDecision};
 use mintswarm_domain::tracker::{CheckState, Login, Review};
 use mintswarm_rules::command::{self, Command, Hint, PackageKind};
+use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::markdown::scan_fences;
 use mintswarm_rules::render::commands;
 use mintswarm_rules::render::decision::{
-    Marker, PENDING_DECISION, Record, Ruling, agrees, answer_of, decide_shadow, help, hint,
-    merge_ready, merge_refused, pr_hint, read, record, refusal, set_back, shadow_line,
+    ArtifactDecision, Marker, PENDING_DECISION, Record, Ruling, agrees, answer_of, decide_artifact,
+    decide_shadow, help, hint, merge_ready, merge_refused, pr_hint, read, record, refusal,
+    set_back, shadow_line,
 };
 use serde_json::Value;
 
@@ -481,4 +483,101 @@ fn the_shadow_line_replaces_pending_in_session_records() {
         decide_shadow(&indented, Ruling::Approved, Decision::Auto, url),
         None
     );
+}
+
+fn maintainer() -> MaintainerDecision {
+    MaintainerDecision {
+        ruling: Ruling::Approved,
+        approver: "zmij".to_owned(),
+        time: "2026-11-28T10:00:00Z".to_owned(),
+        agrees: true,
+        record: "https://github.com/o/r/issues/5#issuecomment-90".to_owned(),
+    }
+}
+
+/// A decision record in Python's disk form, non-ASCII text included, with a final newline.
+const DISK_BODY: &str = "{\n  \"tool\": \"mintswarm-approval-decision\",\n  \"version\": 3,\n  \"reasons\": [\n    \"größer — safe\"\n  ],\n  \"layers\": {}\n}\n";
+
+/// `text` read back with its last key removed, in disk form.
+fn without_last_key(text: &str) -> String {
+    let Ok(Json::Object(mut entries)) = json::read(text) else {
+        panic!("not a JSON object: {text}");
+    };
+    let (key, _) = entries.pop().expect("a last key");
+    assert_eq!(key, "maintainer");
+    json::to_file_text(&Json::Object(entries), Style::DISK)
+}
+
+#[test]
+fn the_maintainer_is_appended_last_and_every_other_byte_kept() {
+    let ArtifactDecision::Written(out) = decide_artifact(DISK_BODY, &maintainer()) else {
+        panic!("not written");
+    };
+    assert_eq!(without_last_key(&out), DISK_BODY);
+    let head = DISK_BODY.strip_suffix("\n}\n").expect("the closing brace");
+    assert!(
+        out.starts_with(&format!("{head},\n  \"maintainer\": {{\n")),
+        "{out}"
+    );
+    assert!(out.ends_with("\n  }\n}\n"), "{out}");
+    assert!(out.contains("\"ruling\": \"approved\""), "{out}");
+    assert_eq!(
+        decide_artifact(&out, &maintainer()),
+        ArtifactDecision::AlreadyDecided
+    );
+}
+
+#[test]
+fn a_body_without_a_final_newline_stays_without_one() {
+    let body = DISK_BODY.strip_suffix('\n').expect("a final newline");
+    let ArtifactDecision::Written(out) = decide_artifact(body, &maintainer()) else {
+        panic!("not written");
+    };
+    assert!(out.ends_with('}'), "{out}");
+    assert_eq!(without_last_key(&out), DISK_BODY);
+}
+
+#[test]
+fn a_version_2_record_is_written() {
+    let body = "{\n  \"tool\": \"mintswarm-approval-decision\",\n  \"version\": 2,\n  \"approval\": \"plan\",\n  \"inputs\": {\n    \"plan\": \"plan.md\"\n  },\n  \"decision\": \"human\"\n}\n";
+    let ArtifactDecision::Written(out) = decide_artifact(body, &maintainer()) else {
+        panic!("not written");
+    };
+    assert_eq!(without_last_key(&out), body);
+}
+
+#[test]
+fn a_body_that_is_no_json_object_is_not_written() {
+    for body in ["Plan approval decision: human", "[\n  1\n]\n", "{\"a\": 1"] {
+        assert_eq!(
+            decide_artifact(body, &maintainer()),
+            ArtifactDecision::NotJsonObject,
+            "{body:?}"
+        );
+    }
+}
+
+#[test]
+fn a_decided_record_is_not_written_again() {
+    let body = "{\n  \"tool\": \"x\",\n  \"maintainer\": null\n}\n";
+    assert_eq!(
+        decide_artifact(body, &maintainer()),
+        ArtifactDecision::AlreadyDecided
+    );
+}
+
+#[test]
+fn a_body_not_in_disk_form_is_not_written() {
+    for body in [
+        "{\"tool\": \"x\", \"version\": 3}\n",
+        "{\n    \"tool\": \"x\"\n}\n",
+        "{\n  \"tool\": \"\\u00e9\"\n}\n",
+        "{\n  \"tool\": \"x\"\n}\n\n",
+    ] {
+        assert_eq!(
+            decide_artifact(body, &maintainer()),
+            ArtifactDecision::NotCanonical,
+            "{body:?}"
+        );
+    }
 }

@@ -19,9 +19,9 @@ use mintswarm_core::watch::WEBHOOK_KIND;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
-    Collaborators, Comment, Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead,
-    IssueType, Issues, Link, LinkKind, Links, Login, ParentIssue, RepoRole, Statuses, SubItem,
-    TrackerBase,
+    Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits,
+    Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead, IssueType, Issues, Link,
+    LinkKind, Links, Login, ParentIssue, Reactions, RepoRole, Statuses, SubItem, TrackerBase,
 };
 use mintswarm_proto::watch::v1::{
     GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
@@ -463,6 +463,48 @@ impl Fields for Stalling {
     }
 }
 
+impl Assignments for Stalling {
+    async fn assign(
+        &self,
+        _: IssueNumber,
+        _: Vec<Login>,
+        _: AssignmentReason,
+    ) -> Result<(), Self::Error> {
+        self.stall().await
+    }
+
+    async fn release(&self, _: IssueNumber) -> Result<(), Self::Error> {
+        self.stall().await
+    }
+}
+
+impl Reactions for Stalling {
+    async fn react_plus_one(&self, _: u64) -> Result<(), Self::Error> {
+        self.stall().await
+    }
+}
+
+impl CommentEdits for Stalling {
+    async fn edit_comment(&self, _: u64, _: String) -> Result<Comment, Self::Error> {
+        self.stall().await
+    }
+
+    async fn update_artifact(
+        &self,
+        _: IssueNumber,
+        _: u64,
+        _: String,
+    ) -> Result<Artifact, Self::Error> {
+        self.stall().await
+    }
+}
+
+impl ArtifactReads for Stalling {
+    async fn read_artifact(&self, _: IssueNumber, _: u64) -> Result<Artifact, Self::Error> {
+        self.stall().await
+    }
+}
+
 #[test]
 fn on_delivery_never_calls_the_tracker() {
     let tracker = Arc::new(Stalling::default());
@@ -513,7 +555,16 @@ struct Plane<T> {
 
 fn plane<T>(fake: T) -> Plane<T>
 where
-    T: Issues + Links + Fields + Statuses + Comments + Collaborators,
+    T: Issues
+        + Links
+        + Fields
+        + Statuses
+        + Comments
+        + Collaborators
+        + Assignments
+        + Reactions
+        + CommentEdits
+        + ArtifactReads,
 {
     let fake = Arc::new(fake);
     let lines = Arc::new(Mutex::new(Vec::new()));
@@ -741,6 +792,52 @@ impl Fields for FailFirstBlocking {
     }
 }
 
+impl Assignments for FailFirstBlocking {
+    async fn assign(
+        &self,
+        issue: IssueNumber,
+        who: Vec<Login>,
+        reason: AssignmentReason,
+    ) -> Result<(), Self::Error> {
+        self.inner.assign(issue, who, reason).await
+    }
+
+    async fn release(&self, issue: IssueNumber) -> Result<(), Self::Error> {
+        self.inner.release(issue).await
+    }
+}
+
+impl Reactions for FailFirstBlocking {
+    async fn react_plus_one(&self, comment_id: u64) -> Result<(), Self::Error> {
+        self.inner.react_plus_one(comment_id).await
+    }
+}
+
+impl CommentEdits for FailFirstBlocking {
+    async fn edit_comment(&self, comment_id: u64, body: String) -> Result<Comment, Self::Error> {
+        self.inner.edit_comment(comment_id, body).await
+    }
+
+    async fn update_artifact(
+        &self,
+        issue: IssueNumber,
+        number: u64,
+        body: String,
+    ) -> Result<Artifact, Self::Error> {
+        self.inner.update_artifact(issue, number, body).await
+    }
+}
+
+impl ArtifactReads for FailFirstBlocking {
+    async fn read_artifact(
+        &self,
+        issue: IssueNumber,
+        number: u64,
+    ) -> Result<Artifact, Self::Error> {
+        self.inner.read_artifact(issue, number).await
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_fan_out_is_retried_by_the_settle_repeat() {
     let inner = tracker();
@@ -933,10 +1030,12 @@ async fn state_sync_runs_before_approvals_for_one_number() {
     assert_eq!(lines[1]["judged"][0]["comment"], 11);
     assert_eq!(lines[1]["judged"][0]["verdict"], "refused");
     assert_eq!(lines[1]["judged"][0]["check"], 5);
+    assert_eq!(lines[1]["wrote"], json!(["answer"]));
+    assert_eq!(posts(&plane.fake.writes(), 4), 1);
 }
 
 #[tokio::test]
-async fn an_awaiting_issue_with_an_approve_is_judged_without_writes() {
+async fn an_awaiting_issue_with_an_approve_writes_its_decision() {
     let fake = tracker();
     seed(&fake, 4, true, AWAITING_APPROVAL, &[]);
     fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
@@ -952,7 +1051,27 @@ async fn an_awaiting_issue_with_an_approve_is_judged_without_writes() {
     assert_eq!(lines[0]["state"], AWAITING_APPROVAL);
     assert_eq!(lines[0]["package"], plan_package(10, 4).url);
     assert_eq!(lines[0]["judged"][0]["verdict"], "approve");
-    assert!(plane.fake.writes().is_empty());
+    // Status is off, and the fake has no own logins, so nothing is released; the package has
+    // no Mode line, so no shadow line or artefact is written.
+    let writes = plane.fake.writes();
+    assert_eq!(writes.len(), 3, "{writes:?}");
+    assert_eq!(writes[0], FakeWrite::React { comment: 11 });
+    assert!(
+        matches!(&writes[1], FakeWrite::PostComment { issue, body }
+            if issue.0 == 4 && body.starts_with("<!-- mintswarm: plan approved -->")),
+        "{writes:?}"
+    );
+    assert_eq!(
+        writes[2],
+        FakeWrite::SetField {
+            issue: IssueNumber(4),
+            field: field_source(),
+            option: Some(mintswarm_config::PLAN_APPROVED.to_owned()),
+        }
+    );
+    assert_eq!(lines[0]["release_called"], true);
+    assert_eq!(lines[0]["wrote"], json!(["react", "record", "value"]));
+    assert_eq!(lines[0]["outcome"], "judged");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1024,6 +1143,7 @@ async fn the_owner_and_role_are_read_only_for_an_approve() {
     plane.sync.on_delivery(&comment_event(9));
     plane.worker.drain().await;
     assert_eq!(plane.approvals_lines()[0]["judged"][0]["verdict"], "help");
+    assert_eq!(plane.approvals_lines()[0]["wrote"], json!(["answer"]));
     assert_eq!(plane.fake.permission_reads(), 0);
     assert_eq!(plane.fake.parent_reads(), 0);
 
@@ -1033,7 +1153,10 @@ async fn the_owner_and_role_are_read_only_for_an_approve() {
     plane.sync.on_delivery(&comment_event(9));
     plane.worker.drain().await;
     let lines = plane.approvals_lines();
-    assert_eq!(lines[1]["judged"][1]["verdict"], "approve");
+    // The help is answered, so only the approve is judged again.
+    assert_eq!(lines[1]["judged"].as_array().map(Vec::len), Some(1));
+    assert_eq!(lines[1]["judged"][0]["verdict"], "approve");
+    assert_eq!(lines[1]["outcome"], "judged");
     assert_eq!(plane.fake.permission_reads(), 1);
     assert_eq!(plane.fake.parent_reads(), 1);
 }

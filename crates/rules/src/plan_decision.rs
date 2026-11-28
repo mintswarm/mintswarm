@@ -257,6 +257,7 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
         judged_decision: judged,
         decision,
         reasons,
+        maintainer: None,
     };
     let text = json::to_json(&record)
         .map(|tree| json::to_file_text(&tree, Style::DISK))

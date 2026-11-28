@@ -200,6 +200,54 @@ pub(crate) fn value_of(
     Ok(name)
 }
 
+/// What [`repair_status`] read and wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatusRepair {
+    /// The status read; `None` when the issue has none.
+    pub(crate) before: Option<String>,
+    /// The status after the repair.
+    pub(crate) after: Option<String>,
+    /// Whether the status was written.
+    pub(crate) wrote: bool,
+}
+
+/// Under `status: issue_status`, sets `issue`'s status to the one the value `name` sets, when
+/// the status read differs. `None` when nothing is read: under `status: off`, or when the value
+/// sets no status. An error is the failure's detail.
+pub(crate) async fn repair_status<T: Statuses>(
+    tracker: &T,
+    state: &StateSettings,
+    issue: &IssueNumber,
+    name: &str,
+) -> Result<Option<StatusRepair>, String> {
+    if state.status != StatusMode::IssueStatus {
+        return Ok(None);
+    }
+    let Some(status) = state.option(name).and_then(|option| option.status.clone()) else {
+        return Ok(None);
+    };
+    let before = tracker
+        .read_status(issue.clone())
+        .await
+        .map_err(|error| format!("status read: {error}"))?;
+    if before.as_deref() == Some(status.as_str()) {
+        return Ok(Some(StatusRepair {
+            after: before.clone(),
+            before,
+            wrote: false,
+        }));
+    }
+    tracker
+        .set_status(issue.clone(), status.clone())
+        .await
+        .map_err(|error| format!("status write: {error}"))?;
+    Ok(Some(StatusRepair {
+        before,
+        after: Some(status),
+        wrote: true,
+    }))
+}
+
 /// Evaluates `issue` for `cause` from fresh reads, writing only what differs.
 pub async fn evaluate<T>(
     tracker: &T,
@@ -306,30 +354,20 @@ where
         }
 
         // Step 6.
-        if settings.state.status == StatusMode::IssueStatus {
-            let target = written.or_else(|| {
-                [QUEUED, BLOCKED, DONE]
-                    .into_iter()
-                    .find(|name| *name == current)
-            });
-            let status = target
-                .and_then(|name| settings.state.option(name))
-                .and_then(|option| option.status.clone());
-            if let Some(status) = status {
-                let now = tracker
-                    .read_status(issue.clone())
-                    .await
-                    .map_err(|error| Stop::Failed(format!("status read: {error}")))?;
-                line.status_before.clone_from(&now);
-                line.status_after.clone_from(&now);
-                if now.as_deref() != Some(status.as_str()) {
-                    tracker
-                        .set_status(issue.clone(), status.clone())
-                        .await
-                        .map_err(|error| Stop::Failed(format!("status write: {error}")))?;
-                    line.wrote.push("status");
-                    line.status_after = Some(status);
-                }
+        let target = written.or_else(|| {
+            [QUEUED, BLOCKED, DONE]
+                .into_iter()
+                .find(|name| *name == current)
+        });
+        if let Some(name) = target
+            && let Some(repair) = repair_status(tracker, &settings.state, issue, name)
+                .await
+                .map_err(Stop::Failed)?
+        {
+            line.status_before = repair.before;
+            line.status_after = repair.after;
+            if repair.wrote {
+                line.wrote.push("status");
             }
         }
 

@@ -1,0 +1,703 @@
+//! The effects of approvals on `FakeTracker`, design #548 §6.4: their order on a plan approval,
+//! the values each decision sets, duplicates, completion after a crash, the answers, and the
+//! event on each decision's line.
+// Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
+#![cfg(test)]
+
+use mintswarm_config::{
+    AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, NONE, PLAN_APPROVED,
+    PLANNING, People, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+};
+use mintswarm_core::approvals::evaluate::evaluate;
+use mintswarm_core::approvals::trigger::ApprovalCause;
+use mintswarm_core::state_sync::Settings;
+use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
+use mintswarm_domain::field::FieldSource;
+use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::job::Event;
+use mintswarm_domain::records::Decision;
+use mintswarm_domain::records::Json;
+use mintswarm_domain::tracker::{Artifact, Comment, Issue, IssueType, Login, RepoRole};
+use mintswarm_github::AssignedEvent;
+use mintswarm_rules::command::PackageKind;
+use mintswarm_rules::json::{self, Style};
+use mintswarm_rules::render::commands;
+use mintswarm_rules::render::decision::{
+    self, Marker, PENDING_DECISION, Record, Ruling, shadow_line,
+};
+use serde_json::{Value, json};
+
+const REPO: &str = "mintswarm/mintswarm";
+const BOT: &str = "bee[bot]";
+const KEEPER: &str = "keeper[bot]";
+const MAINTAINER: &str = "maintainer";
+const COLLEAGUE: &str = "colleague";
+const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const IN_PROGRESS: &str = "In progress";
+const WAITING: &str = "Waiting";
+
+/// The plan artefact's number on every issue.
+const PLAN_ARTIFACT: u64 = 2;
+/// The decision artefact's number on every issue.
+const DECISION_ARTIFACT: u64 = 3;
+/// The package comment's id.
+const PACKAGE: u64 = 10;
+/// The shadow record comment's id.
+const SHADOW: u64 = 9;
+/// The command comment's id.
+const COMMAND: u64 = 11;
+
+fn field_source() -> FieldSource {
+    FieldSource::Field {
+        name: "msw-state".to_owned(),
+    }
+}
+
+fn settings() -> Settings {
+    let owner = ActionTrust {
+        people: People::IssueOwner,
+        apps: Vec::new(),
+    };
+    Settings {
+        repository: REPO.to_owned(),
+        bot: Login(BOT.to_owned()),
+        peer_logins: vec![Login(KEEPER.to_owned())],
+        trust: Trust {
+            labels: vec!["mintswarm".to_owned()],
+            authors: vec![Login(MAINTAINER.to_owned())],
+            r#match: TrustMatch::Any,
+        },
+        state: StateSettings {
+            source: field_source(),
+            status: StatusMode::IssueStatus,
+            options: REQUIRED_OPTIONS
+                .iter()
+                .map(|name| StateOption {
+                    name: (*name).to_owned(),
+                    status: match *name {
+                        AWAITING_APPROVAL => Some(WAITING.to_owned()),
+                        PLAN_APPROVED | PLANNING => Some(IN_PROGRESS.to_owned()),
+                        _ => None,
+                    },
+                })
+                .collect(),
+        },
+        actions: ActionTable::default()
+            .with(Action::ApprovePlan, owner.clone())
+            .with(Action::ApproveDesign, owner.clone())
+            .with(Action::ApproveDecomposition, owner),
+    }
+}
+
+fn time(minute: u32) -> String {
+    format!("2026-11-24T10:{minute:02}:00Z")
+}
+
+fn comment_url(number: u64, id: u64) -> String {
+    format!("https://github.com/{REPO}/issues/{number}#issuecomment-{id}")
+}
+
+fn artifact_url(number: u64, artifact: u64) -> String {
+    format!("https://github.com/{REPO}/issues/{number}/artifacts/{artifact}")
+}
+
+/// A comment on `number`, by `login`, at `minute`.
+fn comment_on(id: u64, number: u64, login: &str, minute: u32, body: &str) -> Comment {
+    Comment {
+        id,
+        author: Login(login.to_owned()),
+        author_is_bot: login.ends_with("[bot]"),
+        body: body.to_owned(),
+        created_at: time(minute),
+        updated_at: time(minute),
+        url: comment_url(number, id),
+    }
+}
+
+/// The package of `kind` on `number`; a plan's carries a Mode line linking the decision
+/// artefact and the shadow record.
+fn package(number: u64, kind: PackageKind) -> Comment {
+    let mut body = format!("{}\n{}\n\n", kind.marker(), kind.digest_line(SHA));
+    if kind == PackageKind::Plan {
+        body.push_str(&format!(
+            "- **Mode `shadow`:** decision **human**, `judged_decision` **auto** \
+             ([decision]({}), [shadow record]({})).\n",
+            artifact_url(number, DECISION_ARTIFACT),
+            comment_url(number, SHADOW)
+        ));
+    }
+    comment_on(PACKAGE, number, BOT, 1, &body)
+}
+
+/// The shadow record, its decision still pending.
+fn shadow(number: u64) -> Comment {
+    let body = format!("## Shadow record\n\n{PENDING_DECISION}\n- **Reason:** none\n");
+    comment_on(SHADOW, number, BOT, 0, &body)
+}
+
+/// A decision record in Python's disk form.
+fn decision_body() -> String {
+    let tree = Json::Object(vec![
+        (
+            "tool".to_owned(),
+            Json::String("mintswarm-approval-decision".to_owned()),
+        ),
+        ("version".to_owned(), Json::Int(3)),
+        ("decision".to_owned(), Json::String("human".to_owned())),
+        (
+            "reasons".to_owned(),
+            Json::Array(vec![Json::String("größer".to_owned())]),
+        ),
+    ]);
+    json::to_file_text(&tree, Style::DISK)
+}
+
+/// A fake with the plane's own logins, an issue `number` at `value` with a `kind` package, and
+/// for a plan the shadow record, the plan and decision artefacts, and two assignments, one by
+/// an own login and one by a person.
+fn issue(number: u64, value: &str, kind: PackageKind) -> FakeTracker {
+    let fake = FakeTracker::new(Login(BOT.to_owned()))
+        .with_own_logins(vec![Login(BOT.to_owned()), Login(KEEPER.to_owned())]);
+    fake.add_issue(Issue {
+        number: IssueNumber(number),
+        title: format!("Issue {number}"),
+        body: String::new(),
+        state: "open".to_owned(),
+        labels: vec!["mintswarm".to_owned()],
+        issue_type: Some(IssueType::Implementation),
+        author: Login(MAINTAINER.to_owned()),
+        author_is_bot: false,
+        url: format!("https://github.com/{REPO}/issues/{number}"),
+        sub_issues: 0,
+        blocked_by: 0,
+    });
+    fake.put_field(&IssueNumber(number), field_source(), value);
+    fake.put_status(&IssueNumber(number), WAITING);
+    fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
+    fake.set_role(Login(COLLEAGUE.to_owned()), RepoRole::Write);
+    fake.set_now("2026-11-24T11:00:00Z");
+    if kind == PackageKind::Plan {
+        fake.add_comment(&IssueNumber(number), shadow(number));
+        fake.add_artifact(
+            &IssueNumber(number),
+            PLAN_ARTIFACT,
+            Artifact {
+                name: "Plan".to_owned(),
+                body: "# Plan\n".to_owned(),
+            },
+        );
+        fake.add_artifact(
+            &IssueNumber(number),
+            DECISION_ARTIFACT,
+            Artifact {
+                name: "Plan approval decision".to_owned(),
+                body: decision_body(),
+            },
+        );
+    }
+    fake.add_comment(&IssueNumber(number), package(number, kind));
+    for (assignee, by, id) in [("reviewer", BOT, 1), ("person", MAINTAINER, 2)] {
+        fake.seed_assignment(
+            &IssueNumber(number),
+            AssignedEvent {
+                assignee: Login(assignee.to_owned()),
+                actor: Some(Login(by.to_owned())),
+                assigner: Some(Login(by.to_owned())),
+                app: None,
+                created_at: Some(time(0)),
+                id: Some(id),
+            },
+        );
+    }
+    fake
+}
+
+fn command(fake: &FakeTracker, number: u64, id: u64, login: &str, minute: u32, body: &str) {
+    fake.add_comment(
+        &IssueNumber(number),
+        comment_on(id, number, login, minute, body),
+    );
+}
+
+async fn run(fake: &FakeTracker, number: u64) -> Value {
+    evaluate(
+        fake,
+        &settings(),
+        IssueNumber(number),
+        ApprovalCause::Triggered,
+    )
+    .await
+}
+
+/// The record the plane would post for the command `COMMAND` at minute 5.
+fn record_body(number: u64, kind: PackageKind, ruling: Ruling) -> String {
+    let approver = Login(MAINTAINER.to_owned());
+    decision::record(&Record {
+        kind,
+        ruling,
+        answer: Some(COMMAND),
+        approver: &approver,
+        time: &time(5),
+        package_url: &comment_url(number, PACKAGE),
+        sha256: SHA,
+        note: "",
+    })
+}
+
+fn set_field(number: u64, value: &str) -> FakeWrite {
+    FakeWrite::SetField {
+        issue: IssueNumber(number),
+        field: field_source(),
+        option: Some(value.to_owned()),
+    }
+}
+
+fn set_status(number: u64) -> FakeWrite {
+    FakeWrite::SetStatus {
+        issue: IssueNumber(number),
+        status: IN_PROGRESS.to_owned(),
+    }
+}
+
+fn release(number: u64) -> FakeWrite {
+    FakeWrite::Release {
+        issue: IssueNumber(number),
+        logins: vec![Login("reviewer".to_owned())],
+    }
+}
+
+fn is_post(write: &FakeWrite) -> bool {
+    matches!(write, FakeWrite::PostComment { .. })
+}
+
+/// The kinds of `writes`, by name.
+fn kinds(writes: &[FakeWrite]) -> Vec<&'static str> {
+    writes
+        .iter()
+        .map(|write| match write {
+            FakeWrite::SetField { .. } => "SetField",
+            FakeWrite::SetStatus { .. } => "SetStatus",
+            FakeWrite::PostComment { .. } => "PostComment",
+            FakeWrite::Assign { .. } => "Assign",
+            FakeWrite::Release { .. } => "Release",
+            FakeWrite::React { .. } => "React",
+            FakeWrite::EditComment { .. } => "EditComment",
+            FakeWrite::UpdateArtifact { .. } => "UpdateArtifact",
+            FakeWrite::Merge { .. } => "Merge",
+        })
+        .collect()
+}
+
+/// The decision artefact's body, read back as a tree.
+fn decided_artifact(fake: &FakeTracker, number: u64) -> Json {
+    let body = fake
+        .artifact(&IssueNumber(number), DECISION_ARTIFACT)
+        .unwrap()
+        .body;
+    json::read(&body).unwrap()
+}
+
+fn key<'a>(tree: &'a Json, name: &str) -> Option<&'a Json> {
+    let Json::Object(entries) = tree else {
+        return None;
+    };
+    entries.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+}
+
+#[tokio::test]
+async fn a_plan_approve_writes_every_effect_in_order() {
+    let fake = issue(4, AWAITING_APPROVAL, PackageKind::Plan);
+    command(&fake, 4, COMMAND, MAINTAINER, 5, "approve");
+    let line = run(&fake, 4).await;
+
+    let writes = fake.writes();
+    assert_eq!(
+        kinds(&writes),
+        [
+            "React",
+            "PostComment",
+            "SetField",
+            "SetStatus",
+            "Release",
+            "EditComment",
+            "UpdateArtifact"
+        ],
+        "{line}"
+    );
+    assert_eq!(writes[0], FakeWrite::React { comment: COMMAND });
+    let FakeWrite::PostComment { body, .. } = &writes[1] else {
+        panic!("no record");
+    };
+    assert_eq!(body, &record_body(4, PackageKind::Plan, Ruling::Approved));
+    assert_eq!(
+        decision::read(body),
+        Some(Marker::Decision {
+            kind: PackageKind::Plan,
+            ruling: Ruling::Approved,
+            answer: Some(COMMAND),
+        })
+    );
+    assert_eq!(writes[2], set_field(4, PLAN_APPROVED));
+    assert_eq!(writes[3], set_status(4));
+    assert_eq!(writes[4], release(4));
+    assert_eq!(
+        fake.assignees(&IssueNumber(4)),
+        [Login("person".to_owned())]
+    );
+
+    let record = fake
+        .comments(&IssueNumber(4))
+        .into_iter()
+        .find(|comment| comment.body == *body)
+        .unwrap();
+    let FakeWrite::EditComment { comment, body } = &writes[5] else {
+        panic!("no shadow edit");
+    };
+    assert_eq!(*comment, SHADOW);
+    assert!(
+        body.contains(&shadow_line(Ruling::Approved, Decision::Auto, &record.url)),
+        "{body}"
+    );
+    assert!(!body.contains(PENDING_DECISION), "{body}");
+
+    let FakeWrite::UpdateArtifact { number, .. } = &writes[6] else {
+        panic!("no artefact write");
+    };
+    assert_eq!(*number, DECISION_ARTIFACT);
+    let tree = decided_artifact(&fake, 4);
+    let maintainer = key(&tree, "maintainer").unwrap();
+    assert_eq!(
+        key(maintainer, "ruling"),
+        Some(&Json::String("approved".to_owned()))
+    );
+    assert_eq!(
+        key(maintainer, "approver"),
+        Some(&Json::String(MAINTAINER.to_owned()))
+    );
+    assert_eq!(key(maintainer, "time"), Some(&Json::String(time(5))));
+    assert_eq!(key(maintainer, "agrees"), Some(&Json::Bool(true)));
+    assert_eq!(key(maintainer, "record"), Some(&Json::String(record.url)));
+    // The plan artefact is never written.
+    assert_eq!(
+        fake.artifact(&IssueNumber(4), PLAN_ARTIFACT).unwrap().body,
+        "# Plan\n"
+    );
+
+    assert_eq!(line["outcome"], "judged", "{line}");
+    assert_eq!(
+        line["wrote"],
+        json!(["react", "record", "value", "status", "shadow", "artifact"])
+    );
+    assert_eq!(line["release_called"], true);
+}
+
+#[tokio::test]
+async fn design_and_decomposition_approvals_set_planning() {
+    for kind in [PackageKind::Design, PackageKind::Decomposition] {
+        let fake = issue(5, AWAITING_APPROVAL, kind);
+        command(&fake, 5, COMMAND, MAINTAINER, 5, "Approve");
+        let line = run(&fake, 5).await;
+        let writes = fake.writes();
+        assert_eq!(
+            kinds(&writes),
+            ["React", "PostComment", "SetField", "SetStatus", "Release"],
+            "{kind:?}: {line}"
+        );
+        assert_eq!(writes[2], set_field(5, PLANNING));
+        assert_eq!(line["outcome"], "judged", "{line}");
+    }
+}
+
+#[tokio::test]
+async fn every_reject_sets_none() {
+    for kind in PackageKind::ALL {
+        let fake = issue(6, AWAITING_APPROVAL, kind);
+        command(&fake, 6, COMMAND, MAINTAINER, 5, "reject");
+        let line = run(&fake, 6).await;
+        let writes = fake.writes();
+        assert!(
+            writes.contains(&FakeWrite::PostComment {
+                issue: IssueNumber(6),
+                body: record_body(6, kind, Ruling::Rejected),
+            }),
+            "{kind:?}: {writes:?}"
+        );
+        assert!(writes.contains(&set_field(6, NONE)), "{kind:?}: {writes:?}");
+        assert!(
+            !writes
+                .iter()
+                .any(|write| matches!(write, FakeWrite::SetStatus { .. })),
+            "`none` sets no status: {writes:?}"
+        );
+        assert_eq!(line["outcome"], "judged", "{line}");
+        assert_eq!(line["event"], Event::Reject.as_str());
+    }
+}
+
+#[tokio::test]
+async fn an_old_design_record_does_nothing_after_a_decomposition_package() {
+    let fake = issue(7, AWAITING_APPROVAL, PackageKind::Design);
+    command(&fake, 7, COMMAND, MAINTAINER, 5, "approve");
+    command(
+        &fake,
+        7,
+        12,
+        BOT,
+        6,
+        &record_body(7, PackageKind::Design, Ruling::Approved),
+    );
+    let later = PackageKind::Decomposition;
+    command(
+        &fake,
+        7,
+        13,
+        BOT,
+        7,
+        &format!("{}\n{}\n", later.marker(), later.digest_line(SHA)),
+    );
+    let line = run(&fake, 7).await;
+    assert!(fake.writes().is_empty(), "{line}");
+    assert_eq!(line["outcome"], "judged");
+    assert_eq!(line["event"], Value::Null);
+
+    // A record after a package that is not current does nothing either.
+    let fake = issue(7, AWAITING_APPROVAL, PackageKind::Design);
+    command(
+        &fake,
+        7,
+        13,
+        BOT,
+        3,
+        &format!("{}\nno digest\n", PackageKind::Design.marker()),
+    );
+    command(&fake, 7, COMMAND, MAINTAINER, 5, "approve");
+    command(
+        &fake,
+        7,
+        12,
+        BOT,
+        6,
+        &record_body(7, PackageKind::Design, Ruling::Approved),
+    );
+    let line = run(&fake, 7).await;
+    assert!(fake.writes().is_empty(), "{line}");
+}
+
+#[tokio::test]
+async fn a_duplicate_delivery_writes_nothing_new() {
+    let fake = issue(8, AWAITING_APPROVAL, PackageKind::Plan);
+    command(&fake, 8, COMMAND, MAINTAINER, 5, "approve");
+    command(&fake, 8, 12, MAINTAINER, 6, "help");
+    run(&fake, 8).await;
+    let first = fake.writes();
+    assert_eq!(first.iter().filter(|write| is_post(write)).count(), 2);
+
+    let line = run(&fake, 8).await;
+    assert_eq!(fake.writes(), first, "{line}");
+    assert_eq!(line["event"], Value::Null);
+    assert_eq!(line["approval_matches"], Value::Null);
+    assert_eq!(line["wrote"], json!([]));
+    assert_eq!(line["outcome"], "judged");
+}
+
+/// The state a crash after the record leaves: the command answered by the plane's record,
+/// `msw-state` still at `value`.
+fn crashed(number: u64, value: &str) -> FakeTracker {
+    let fake = issue(number, value, PackageKind::Plan);
+    command(&fake, number, COMMAND, MAINTAINER, 5, "approve");
+    command(
+        &fake,
+        number,
+        12,
+        BOT,
+        6,
+        &record_body(number, PackageKind::Plan, Ruling::Approved),
+    );
+    fake
+}
+
+#[tokio::test]
+async fn a_record_without_its_field_is_completed() {
+    let fake = crashed(12, AWAITING_APPROVAL);
+    let line = run(&fake, 12).await;
+    let writes = fake.writes();
+    assert_eq!(
+        kinds(&writes),
+        [
+            "SetField",
+            "SetStatus",
+            "Release",
+            "EditComment",
+            "UpdateArtifact"
+        ],
+        "{line}"
+    );
+    assert_eq!(writes[0], set_field(12, PLAN_APPROVED));
+    let tree = decided_artifact(&fake, 12);
+    let maintainer = key(&tree, "maintainer").unwrap();
+    assert_eq!(
+        key(maintainer, "record"),
+        Some(&Json::String(comment_url(12, 12)))
+    );
+    assert_eq!(line["outcome"], "judged");
+    assert_eq!(line["event"], Event::Approved.as_str());
+
+    // A later stage's value is outside the window: nothing is read or written. The decision
+    // artefact is removed, so a read of it would fail the line.
+    let fake = issue_without_artifacts(13, AWAITING_MERGE);
+    let line = run(&fake, 13).await;
+    assert!(fake.writes().is_empty(), "{line}");
+    assert_eq!(line["outcome"], "judged", "{line}");
+    assert_eq!(line["release_called"], false);
+
+    // The value moves out of the window between the two reads: no write, and a deferral.
+    let fake = crashed(14, AWAITING_APPROVAL);
+    fake.script_field_changes(
+        &IssueNumber(14),
+        field_source(),
+        vec![Some(AWAITING_MERGE.to_owned())],
+    );
+    let line = run(&fake, 14).await;
+    assert!(fake.writes().is_empty(), "{line}");
+    assert_eq!(line["outcome"], "deferred", "{line}");
+}
+
+/// [`crashed`], with no artefacts seeded.
+fn issue_without_artifacts(number: u64, value: &str) -> FakeTracker {
+    let fake = FakeTracker::new(Login(BOT.to_owned()))
+        .with_own_logins(vec![Login(BOT.to_owned()), Login(KEEPER.to_owned())]);
+    let seeded = crashed(number, value);
+    fake.add_issue(Issue {
+        number: IssueNumber(number),
+        title: format!("Issue {number}"),
+        body: String::new(),
+        state: "open".to_owned(),
+        labels: vec!["mintswarm".to_owned()],
+        issue_type: Some(IssueType::Implementation),
+        author: Login(MAINTAINER.to_owned()),
+        author_is_bot: false,
+        url: format!("https://github.com/{REPO}/issues/{number}"),
+        sub_issues: 0,
+        blocked_by: 0,
+    });
+    for comment in seeded.comments(&IssueNumber(number)) {
+        fake.add_comment(&IssueNumber(number), comment);
+    }
+    fake.put_field(&IssueNumber(number), field_source(), value);
+    fake.seed_assignee(&IssueNumber(number), Login("reviewer".to_owned()));
+    fake
+}
+
+#[tokio::test]
+async fn a_deleted_command_still_completes_state_and_release() {
+    let seeded = crashed(15, AWAITING_APPROVAL);
+    let fake = issue(15, AWAITING_APPROVAL, PackageKind::Plan);
+    fake.add_comment(
+        &IssueNumber(15),
+        seeded
+            .comments(&IssueNumber(15))
+            .into_iter()
+            .find(|comment| comment.id == 12)
+            .unwrap(),
+    );
+    let line = run(&fake, 15).await;
+    assert_eq!(
+        kinds(&fake.writes()),
+        ["SetField", "SetStatus", "Release", "EditComment"],
+        "{line}"
+    );
+    assert_eq!(line["outcome"], "failed");
+    assert!(
+        line["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("command comment {COMMAND} not found")),
+        "{line}"
+    );
+}
+
+/// The answers among `writes`, each with the comment it answers.
+fn answers(writes: &[FakeWrite]) -> Vec<(u64, String)> {
+    writes
+        .iter()
+        .filter_map(|write| match write {
+            FakeWrite::PostComment { body, .. } => match decision::read(body) {
+                Some(Marker::Answer(id)) => Some((id, body.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn refusals_help_and_hints_answer_once() {
+    let fake = issue(16, AWAITING_APPROVAL, PackageKind::Plan);
+    command(&fake, 16, 20, COLLEAGUE, 5, "approve");
+    let mut edited = comment_on(21, 16, MAINTAINER, 6, "approve");
+    edited.updated_at = time(7);
+    fake.add_comment(&IssueNumber(16), edited);
+    command(&fake, 16, 22, MAINTAINER, 8, "help");
+    command(&fake, 16, 23, MAINTAINER, 9, "aprove");
+    let line = run(&fake, 16).await;
+    let writes = fake.writes();
+    assert!(writes.iter().all(is_post), "{writes:?}");
+    let answered = answers(&writes);
+    assert_eq!(
+        answered.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [20, 21, 22, 23],
+        "{line}"
+    );
+    assert!(
+        answered[0]
+            .1
+            .contains("the sender is not the issue's owner")
+    );
+    assert!(answered[1].1.contains("it was edited after it was posted"));
+    let section = commands(PackageKind::Plan);
+    assert!(answered[2].1.contains(&section), "{}", answered[2].1);
+    assert!(answered[3].1.contains(&section), "{}", answered[3].1);
+    assert!(answered[3].1.contains("Did you mean `approve`?"));
+    assert_eq!(line["event"], Value::Null);
+
+    let line = run(&fake, 16).await;
+    assert_eq!(fake.writes(), writes, "{line}");
+
+    // An approve while the issue is not awaiting approval.
+    let fake = issue(17, PLANNING, PackageKind::Plan);
+    command(&fake, 17, 20, MAINTAINER, 5, "approve");
+    run(&fake, 17).await;
+    let answered = answers(&fake.writes());
+    assert_eq!(fake.writes().len(), 1);
+    assert_eq!(answered.len(), 1);
+    assert!(
+        answered[0]
+            .1
+            .contains("the issue is not awaiting approval (msw-state planning)"),
+        "{}",
+        answered[0].1
+    );
+}
+
+#[tokio::test]
+async fn each_decision_logs_its_event() {
+    let fake = issue(18, AWAITING_APPROVAL, PackageKind::Plan);
+    command(&fake, 18, COMMAND, MAINTAINER, 5, "approve");
+    let line = run(&fake, 18).await;
+    assert_eq!(line["event"], Event::Approved.as_str());
+    assert_eq!(line["approval_matches"], true);
+    assert_eq!(line["evaluator"], "approvals");
+
+    let fake = issue(19, AWAITING_APPROVAL, PackageKind::Design);
+    command(&fake, 19, COMMAND, MAINTAINER, 5, "reject");
+    let line = run(&fake, 19).await;
+    assert_eq!(line["event"], Event::Reject.as_str());
+    assert_eq!(line["approval_matches"], true);
+
+    // At the target with every step done: the release is called, and no event is logged.
+    let line = run(&fake, 19).await;
+    assert_eq!(line["event"], Value::Null, "{line}");
+    assert_eq!(line["approval_matches"], Value::Null);
+    assert_eq!(line["release_called"], true);
+    assert_eq!(line["wrote"], json!([]));
+}

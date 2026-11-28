@@ -22,7 +22,8 @@ use mintswarm_config::PLAN_APPROVED;
 use mintswarm_domain::field::{FieldSource, LabelPattern};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
-    Collaborators, Comments, Direction, Fields, Issues, Links, Statuses,
+    ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Direction, Fields, Issues,
+    Links, Reactions, Statuses,
 };
 use mintswarm_proto::watch::v1::WatchEvent;
 use tokio::sync::Notify;
@@ -292,7 +293,16 @@ pub struct Worker<T> {
 
 impl<T> Worker<T>
 where
-    T: Issues + Links + Fields + Statuses + Comments + Collaborators,
+    T: Issues
+        + Links
+        + Fields
+        + Statuses
+        + Comments
+        + Collaborators
+        + Assignments
+        + Reactions
+        + CommentEdits
+        + ArtifactReads,
 {
     /// The worker writing each evaluation's line to `sink` instead of the default `tracing` event.
     #[must_use]

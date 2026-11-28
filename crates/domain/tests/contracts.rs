@@ -19,7 +19,7 @@ use mintswarm_domain::plane::{
     RecordKind, RunnerInfo, RunnerMode, StepStatus, Work,
 };
 use mintswarm_domain::records::{
-    Bound, DecisionRecord, FactsRecord, FloorRecord, Json, LandingFloorRecord, RoundRecord,
+    Bound, DecisionRecord, FactsRecord, FloorRecord, Json, LandingFloorRecord, RoundRecord, Ruling,
 };
 use mintswarm_domain::work::{
     Cost, InputFile, Limit, OutcomeStatus, StageJob, StageOutcome, StepJob, StepKind, Usage,
@@ -104,6 +104,64 @@ fn records_match_python_fixtures() {
     for tool in TOOLS {
         assert!(seen.iter().any(|t| t == tool), "no fixture for {tool}");
     }
+}
+
+/// The first decision record among the fixtures, as a tree.
+fn decision_fixture() -> Json {
+    let text = std::fs::read_to_string(fixtures()).expect("the fixtures are readable");
+    text.lines()
+        .map(|line| serde_json::from_str::<Json>(line).expect("the fixture is JSON"))
+        .find(|tree| *field(tree, "tool") == Json::String(DecisionRecord::TOOL.to_owned()))
+        .expect("a decision record fixture")
+}
+
+/// `tree` with `key` appended last.
+fn with_key(tree: Json, key: &str, value: Json) -> Json {
+    let Json::Object(mut entries) = tree else {
+        panic!("the record is not an object");
+    };
+    entries.push((key.to_owned(), value));
+    Json::Object(entries)
+}
+
+fn maintainer(extra: Option<(&str, Json)>) -> Json {
+    let mut entries = vec![
+        ("ruling".to_owned(), Json::String("approved".to_owned())),
+        ("approver".to_owned(), Json::String("maintainer".to_owned())),
+        (
+            "time".to_owned(),
+            Json::String("2026-11-28T10:00:00Z".to_owned()),
+        ),
+        ("agrees".to_owned(), Json::Bool(true)),
+        (
+            "record".to_owned(),
+            Json::String("https://github.com/o/r/issues/1#issuecomment-2".to_owned()),
+        ),
+    ];
+    if let Some((key, value)) = extra {
+        entries.push((key.to_owned(), value));
+    }
+    Json::Object(entries)
+}
+
+#[test]
+fn a_decision_record_with_the_maintainer_round_trips() {
+    let tree = with_key(decision_fixture(), "maintainer", maintainer(None));
+    let line = serde_json::to_string(&tree).expect("the tree serialises");
+    let record: DecisionRecord = serde_json::from_str(&line).expect("the record deserialises");
+    let maintainer = record.maintainer.as_ref().expect("the maintainer is read");
+    assert_eq!(maintainer.ruling, Ruling::Approved);
+    assert!(maintainer.agrees);
+    let again = through::<DecisionRecord>(&line, record.version, DecisionRecord::VERSION);
+    assert_eq!(again, tree);
+}
+
+#[test]
+fn an_unknown_key_in_the_maintainer_is_rejected() {
+    let extra = Some(("note", Json::String("x".to_owned())));
+    let tree = with_key(decision_fixture(), "maintainer", maintainer(extra));
+    let line = serde_json::to_string(&tree).expect("the tree serialises");
+    assert!(serde_json::from_str::<DecisionRecord>(&line).is_err());
 }
 
 fn round_trip<T>(value: T)
