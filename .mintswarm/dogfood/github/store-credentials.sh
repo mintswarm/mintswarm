@@ -22,15 +22,15 @@
 #       exchanges it for the App's credentials, reading the URL from its stdin
 #       (-K -). The App must come back with the manifest's name as slug and
 #       the organisation as owner, or nothing is stored. The private key goes
-#       to the App's own key-store item
-#       (key-store.sh put: $MSW_KEY_STORE, or the first available), without
-#       per-use confirmation, and the public
-#       identifiers to the role's config, with key_confirm none. The client
-#       secret and webhook secret are discarded. Once both are stored, the
-#       App's bot user id is looked up as bot-id does and written to the config
-#       as bot_user_id; when that lookup fails, the config is written without
-#       it, create warns and prints the bot-id command to run next, and still
-#       exits 0, since the key and the config are stored and usable.
+#       first to the App's own key-store item (key-store.sh put:
+#       $MSW_KEY_STORE, or the first available), without per-use
+#       confirmation. Then the App's bot user id is looked up as bot-id does,
+#       and then the public identifiers are written to the role's config, with
+#       key_confirm none and the id as bot_user_id. When the lookup fails, the
+#       config is written without bot_user_id, create warns and prints the
+#       bot-id command to run next, and still exits 0, since the key and the
+#       config are stored and usable. The client secret and webhook secret are
+#       discarded.
 #   store-credentials.sh bot-id
 #       Record the bot user id of the App whose config $MSW_APP_CONFIG names
 #       (default ~/.config/mintswarm/bee-app.json) as bot_user_id in that
