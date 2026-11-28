@@ -25,7 +25,7 @@ const CREATED_RECORD: &str = include_str!("fixtures/comments/created-record.json
 const SINCE_RECORD: &str = include_str!("fixtures/comments/since-record.json");
 /// The answer line that keys a decision record answering the command comment 8800.
 const ANSWER_KEY: &str = "<!-- mintswarm: answer 8800 -->";
-const BOT: &str = "mintswarm-dev[bot]";
+const BOT: &str = "mintswarm-dev-bee[bot]";
 const KEY: &str = "<!-- mintswarm: blockers open=12 unreadable= -->";
 /// 2026-11-26T12:00:00Z.
 const NOW: u64 = 1_795_694_400;
