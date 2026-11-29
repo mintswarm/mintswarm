@@ -94,28 +94,34 @@ design:
 
 # A component may list reviewers: GitHub logins, bare (no "@"), requested on PRs that
 # change its paths, for example `reviewers: [alice]`. Without them, pipeline.review.reviewers.
-components:
+components:                          # system and domain: the profile tenets' applies.system and applies.domain match
   api:
     description: "contracts: proto definitions, generated OpenAPI and JSON Schemas, generated Rust code"
     paths: ["api/**", "crates/proto/**"]
+    system: { lang: ["rust"] }
   domain:
     description: "shared model and configuration types used by control plane and runner"
     paths: ["crates/domain/**", "crates/config/**", "crates/rules/**", "crates/github/**", "crates/tenets/**"]
+    system: { lang: ["rust"] }
   core:
     description: "control plane: store, scheduler, ingest, event log, tracker adapters, HTTP transcoding, server binary"
     paths: ["crates/core/**", "crates/server/**"]
+    system: { lang: ["rust"] }
   runner:
     description: "runner daemon: stream client, worktrees, harness adapters, job MCP, gates, pusher; built-in probes, language-server definitions and default activity rules"
     paths: ["crates/runner/**", "defaults/probes/**", "defaults/lsp/**", "defaults/activity/**"]
+    system: { lang: ["rust"] }
   console-mcp:
     description: "console MCP server used from people's own agent sessions"
     paths: ["crates/console-mcp/**"]
   cli:
     description: "the mintswarm command-line client"
     paths: ["crates/cli/**"]
+    system: { lang: ["rust"] }
   web:
     description: "web UI and its generated API client"
     paths: ["web/**"]
+    system: { lang: ["ts"], framework: ["react"] }
   agents:
     description: "stage agent definitions, stage conventions, local tenets, prompt templates and the dogfooding glue"
     paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/tenets.yaml", ".mintswarm/tenets/**", ".mintswarm/dogfood/**", "defaults/prompts/**", "defaults/packs/**", ".claude/skills/**"]
@@ -125,6 +131,7 @@ components:
   tooling:
     description: "repository tasks, CI workflows and end-to-end tests"
     paths: ["xtask/**", ".github/**", "tests/**", "Makefile"]
+    system: { lang: ["rust"] }
   docs:
     description: "architecture documents, guides and the repository's top-level documents"
     paths: ["docs/**", "README.md", "CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md", "LICENSE.md"]

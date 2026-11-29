@@ -99,6 +99,14 @@ fn drop_null(schema: &mut Value) {
 
 /// A JSON value as YAML text, with a header comment and a trailing newline.
 fn yaml_text(value: &Value) -> String {
+    format!(
+        "# Generated from crates/domain/src/tenets (`mintswarm-tenets schema`); do not edit.\n{}",
+        yaml(value)
+    )
+}
+
+/// A JSON value as a YAML document, without the `---` marker, ending in a newline.
+pub(crate) fn yaml(value: &Value) -> String {
     let mut out = String::new();
     {
         let mut emitter = YamlEmitter::new(&mut out);
@@ -108,9 +116,7 @@ fn yaml_text(value: &Value) -> String {
             .expect("emitting YAML into a String never fails");
     }
     let body = out.strip_prefix("---\n").unwrap_or(&out);
-    format!(
-        "# Generated from crates/domain/src/tenets (`mintswarm-tenets schema`); do not edit.\n{body}\n"
-    )
+    format!("{body}\n")
 }
 
 fn to_yaml(value: &Value) -> Yaml {

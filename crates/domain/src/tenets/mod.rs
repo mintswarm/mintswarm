@@ -6,6 +6,8 @@
 //! - [`Pack`] is a pack's own description, `pack.yaml`, with its parameters, tools and gates.
 //! - [`FrontMatter`] heads each tenet, `tenets/<slug>.md`.
 //! - [`Settings`] is the import configuration, the `tenets` section of `.mintswarm/config.yaml`.
+//! - [`Selection`] is what a stage renders its tenets for, and [`Profile`] the target system
+//!   and domains a repository declares for a component.
 //! - [`names`] holds the name types, each defined once by a grammar that gives both its schema
 //!   pattern and its matcher.
 //!
@@ -15,6 +17,7 @@
 mod manifest;
 pub mod names;
 mod pack;
+mod selection;
 mod settings;
 mod tenet;
 
@@ -23,6 +26,7 @@ pub use pack::{
     DeriveSource, FileFormat, Gate, Installable, Output, Pack, Package, Parameter, ParameterType,
     RoleTool, Run, Scalar, SingleTool, Tool,
 };
+pub use selection::{Profile, Selection};
 pub use settings::{
     Conventions, HASH_PATTERN, Origin, Override, Pin, Precedence, RuleError, Settings, Source,
     is_hash,

@@ -249,3 +249,50 @@ fn overrides_and_pins_load() {
         Some(Override::Skip { reason }) if reason == "routes need defaults"
     ));
 }
+
+/// The snapshot with `system` and `domain` set on the `web` component.
+fn load_with_web_profile(
+    system: Value,
+    domain: Value,
+) -> Result<mintswarm_config::RepoConfig, mintswarm_config::Error> {
+    let mut config: Value = serde_json::from_str(REPO_JSON).expect("repo-config.json is JSON");
+    config["components"]["web"]["system"] = system;
+    config["components"]["web"]["domain"] = domain;
+    let text = serde_json::to_string_pretty(&config).expect("a JSON value serialises");
+    load_repo_config(&text)
+}
+
+#[test]
+fn a_components_system_and_domain_are_its_profile() {
+    let config = load_with_web_profile(
+        json!({ "lang": ["ts"], "framework": ["react"] }),
+        json!(["accessibility"]),
+    )
+    .expect("the config loads");
+    let web = &config.components()["web"];
+    assert_eq!(web.paths, ["web/**"]);
+    let profile = serde_json::to_value(&web.profile).expect("a profile serialises");
+    assert_eq!(
+        profile,
+        json!({ "system": { "framework": ["react"], "lang": ["ts"] }, "domain": ["accessibility"] })
+    );
+    assert!(config.components()["docs"].profile.system.is_empty());
+}
+
+#[test]
+fn a_malformed_profile_is_refused_at_its_component() {
+    for (system, domain) in [
+        (json!(["ts"]), json!([])),
+        (json!({ "lang": "ts" }), json!([])),
+        (json!({ "Lang": ["ts"] }), json!([])),
+        (json!({}), json!("accessibility")),
+    ] {
+        let error = load_with_web_profile(system.clone(), domain.clone())
+            .expect_err(&format!("{system} {domain} is refused"));
+        assert!(
+            error.path().starts_with("components.web"),
+            "{system} {domain}: {}",
+            error.path()
+        );
+    }
+}

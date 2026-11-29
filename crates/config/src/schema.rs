@@ -53,7 +53,7 @@ use mintswarm_domain::field::{
     FieldMap, FieldMapError, FieldMapSpec, FieldSource, LabelPattern, OptionSpec, SourceSpec,
 };
 use mintswarm_domain::role::{Role, RoleDescriptor, roles};
-use mintswarm_domain::tenets::{Conventions, Settings, Source};
+use mintswarm_domain::tenets::{Conventions, Profile, Settings, Source};
 use mintswarm_domain::tracker::Login;
 use serde_json::{Map, Value};
 
@@ -218,6 +218,16 @@ pub struct RepoConfig {
     actions: ActionTable,
     activity_rules: Vec<ActivityRule>,
     tenets: Settings,
+    components: BTreeMap<String, Component>,
+}
+
+/// One entry of `components`: the paths it owns and the profile its tenets are selected by.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Component {
+    /// Globs over the paths it owns.
+    pub paths: Vec<String>,
+    /// Its target system and domains (`system`, `domain`); empty when neither is set.
+    pub profile: Profile,
 }
 
 /// The lowest, and default, `pipeline.plan_approval.min_confidence`, and the lowest landing one.
@@ -289,7 +299,8 @@ impl RepoConfig {
         if let Some(design) = top.get("design") {
             strings_only(design, &root.key("design"), &["store"], &[])?;
         }
-        let components = check_components(top.get("components"), &root.key("components"))?;
+        let (components, parsed_components) =
+            check_components(top.get("components"), &root.key("components"))?;
         optional_string_list(top.get("shared"), &root.key("shared"))?;
         if let Some(agents) = top.get("agents") {
             check_agents(agents, &root.key("agents"))?;
@@ -335,6 +346,7 @@ impl RepoConfig {
             actions,
             activity_rules,
             tenets,
+            components: parsed_components,
         })
     }
 
@@ -401,6 +413,11 @@ impl RepoConfig {
     /// The `tenets` section, the import configuration of tenet packs; empty when absent.
     pub fn tenets(&self) -> &Settings {
         &self.tenets
+    }
+
+    /// The components, by name.
+    pub fn components(&self) -> &BTreeMap<String, Component> {
+        &self.components
     }
 
     /// The role's map from `tracker.fields.<role>`, `None` when the entry is absent or `off`.
@@ -970,28 +987,54 @@ fn field_map_error(error: &FieldMapError, role: &Path) -> Error {
     Error::schema(&path, error.to_string())
 }
 
-/// The component names, after checking each component as `validate_config` does.
+/// The raw `components` map and its parsed entries.
+type CheckedComponents<'a> = (&'a Map<String, Value>, BTreeMap<String, Component>);
+
+/// The components, checked as `validate_config` checks them: the raw map, which the pipeline
+/// checks look names up in, and the parsed entries.
 fn check_components<'a>(
     value: Option<&'a Value>,
     path: &Path,
-) -> Result<&'a Map<String, Value>, Error> {
+) -> Result<CheckedComponents<'a>, Error> {
     let components = match value {
         Some(value) => mapping(value, path)?,
         None => return Err(Error::schema(path, "is missing")),
     };
+    let mut parsed = BTreeMap::new();
     for (name, spec) in components {
         let spec_path = path.key(name);
         let map = mapping(spec, &spec_path)?;
-        known(map, &spec_path, &["description", "paths", "reviewers"])?;
+        known(
+            map,
+            &spec_path,
+            &["description", "paths", "reviewers", "system", "domain"],
+        )?;
         if let Some(description) = map.get("description") {
             string(description, &spec_path.key("description"))?;
         }
-        optional_string_list(map.get("paths"), &spec_path.key("paths"))?;
+        let paths = optional_string_list(map.get("paths"), &spec_path.key("paths"))?;
         if let Some(reviewers) = map.get("reviewers") {
             string_list(reviewers, &spec_path.key("reviewers"))?;
         }
+        let profile = check_profile(map, &spec_path)?;
+        parsed.insert(name.clone(), Component { paths, profile });
     }
-    Ok(components)
+    Ok((components, parsed))
+}
+
+/// A component's `system` and `domain`, decoded as [`Profile`].
+fn check_profile(map: &Map<String, Value>, path: &Path) -> Result<Profile, Error> {
+    let mut profile = Map::new();
+    for key in ["system", "domain"] {
+        if let Some(value) = map.get(key) {
+            if key == "system" {
+                // A struct deserialises from a list too, field by field: require the mapping.
+                mapping(value, &path.key(key))?;
+            }
+            profile.insert(key.to_owned(), value.clone());
+        }
+    }
+    serde_json::from_value(Value::Object(profile)).map_err(|e| Error::schema(path, e.to_string()))
 }
 
 fn check_agents(value: &Value, path: &Path) -> Result<(), Error> {

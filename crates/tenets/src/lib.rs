@@ -1,4 +1,5 @@
-//! Tenets: validating the packs a repository exports and the packs it imports.
+//! Tenets: validating the packs a repository exports and the packs it imports, printing their
+//! schemas ([`schemas`]), and rendering the tenets a stage follows ([`render`]).
 //!
 //! The format is defined by the types in `mintswarm_domain::tenets`, which also give the
 //! schemas. This crate checks what a single document's type can't: the rules that span
@@ -10,6 +11,7 @@
 //! fails to parse is reported, and its cross-checks are skipped, since they assume the shape its
 //! type guarantees.
 
+pub mod render;
 pub mod schemas;
 
 use std::collections::{BTreeMap, BTreeSet};

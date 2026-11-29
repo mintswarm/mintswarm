@@ -6,13 +6,22 @@
 //! - `schema NAME` prints the YAML schema of one document: `manifest` (`.mintswarm/tenets.yaml`),
 //!   `pack` (`pack.yaml`), `tenet` (a tenet's front matter) or `settings` (the `tenets` section
 //!   of `.mintswarm/config.yaml`). It exits 2 on any other name.
+//! - `render --kind KIND [--component NAME]... [--path PATH]... [--root DIR] [--at REV]
+//!   [--clone URL=DIR]... [--record]` builds the selection a stage renders for, the same one the
+//!   runner builds from a job, and prints the index for it, or with `--record` how it was chosen.
+//!   It reads the repository at DIR (the current directory), as checked out or at REV, and each
+//!   external pack from the local clone of its URL at its pin. It exits 0 when it renders, 1
+//!   with one problem per line on stderr, and 2 on a usage error.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use mintswarm_domain::tenets::{Kind, Selection};
+use mintswarm_tenets::render::{GitTree, Tree, WorkTree, render};
 use mintswarm_tenets::schemas;
 
-const USAGE: &str = "usage: mintswarm-tenets validate [ROOT]\n       mintswarm-tenets schema manifest|pack|tenet|settings";
+const USAGE: &str = "usage: mintswarm-tenets validate [ROOT]\n       mintswarm-tenets schema manifest|pack|tenet|settings\n       mintswarm-tenets render --kind KIND [--component NAME]... [--path PATH]... [--root DIR] [--at REV] [--clone URL=DIR]... [--record]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -20,6 +29,7 @@ fn main() -> ExitCode {
         [command] if command == "validate" => validate(PathBuf::from(".")),
         [command, root] if command == "validate" => validate(PathBuf::from(root)),
         [command, name] if command == "schema" => schema(name),
+        [command, rest @ ..] if command == "render" => render_command(rest),
         _ => usage(),
     }
 }
@@ -52,5 +62,84 @@ fn schema(name: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         None => usage(),
+    }
+}
+
+/// `render`'s flags.
+#[derive(Default)]
+struct RenderArgs {
+    kind: Option<Kind>,
+    components: Vec<String>,
+    paths: Vec<String>,
+    root: Option<PathBuf>,
+    at: Option<String>,
+    clones: BTreeMap<String, PathBuf>,
+    record: bool,
+}
+
+fn render_args(args: &[String]) -> Option<RenderArgs> {
+    let mut out = RenderArgs::default();
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--record" => out.record = true,
+            "--kind" => {
+                let name = args.next()?;
+                out.kind = Some(serde_json::from_value(name.as_str().into()).ok()?);
+            }
+            "--component" => out.components.push(args.next()?.clone()),
+            "--path" => out.paths.push(args.next()?.clone()),
+            "--root" => out.root = Some(PathBuf::from(args.next()?)),
+            "--at" => out.at = Some(args.next()?.clone()),
+            "--clone" => {
+                let (url, dir) = args.next()?.split_once('=')?;
+                out.clones.insert(url.to_owned(), PathBuf::from(dir));
+            }
+            _ => return None,
+        }
+    }
+    out.kind?;
+    Some(out)
+}
+
+fn render_command(args: &[String]) -> ExitCode {
+    let Some(args) = render_args(args) else {
+        return usage();
+    };
+    let root = args.root.unwrap_or_else(|| PathBuf::from("."));
+    if !root.is_dir() {
+        eprintln!("mintswarm-tenets: {} is not a directory", root.display());
+        return ExitCode::from(2);
+    }
+    let tree: Box<dyn Tree> = match &args.at {
+        None => Box::new(WorkTree(root)),
+        Some(revision) => match GitTree::at(&root, revision) {
+            Ok(tree) => Box::new(tree),
+            Err(error) => {
+                eprintln!("mintswarm-tenets: {error}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let selection = Selection {
+        kind: args.kind.expect("render_args requires --kind"),
+        components: args.components,
+        paths: args.paths,
+    };
+    match render(tree.as_ref(), &selection, &args.clones) {
+        Ok(rendered) if args.record => {
+            print!("{}", rendered.record.yaml());
+            ExitCode::SUCCESS
+        }
+        Ok(rendered) => {
+            print!("{}", rendered.index);
+            ExitCode::SUCCESS
+        }
+        Err(problems) => {
+            for problem in &problems {
+                eprintln!("{problem}");
+            }
+            ExitCode::FAILURE
+        }
     }
 }
