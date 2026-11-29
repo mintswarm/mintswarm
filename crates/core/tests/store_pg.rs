@@ -16,13 +16,15 @@ use tokio_postgres::NoTls;
 /// A pool of up to `max_size` connections on a fresh database holding the fixture table. A
 /// checkout waits at most 5 seconds, so a lost permit fails instead of hanging.
 async fn pool(max_size: usize) -> Pool {
-    let (db, _) = pg::migrated_database(FIXTURE_TREE).await.unwrap();
+    let (db, _) = pg::migrated_database(FIXTURE_TREE)
+        .await
+        .expect("the fixture tree applies");
     Pool::builder(Manager::new(db.config().clone(), NoTls))
         .max_size(max_size)
         .wait_timeout(Some(Duration::from_secs(5)))
         .runtime(Runtime::Tokio1)
         .build()
-        .unwrap()
+        .expect("the pool settings are valid")
 }
 
 async fn postgres() -> PgStore {

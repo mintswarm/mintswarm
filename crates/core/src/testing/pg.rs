@@ -201,20 +201,20 @@ async fn wait_ready(
 ) -> Result<(), PgHarnessError> {
     let begun = Instant::now();
     loop {
-        if let Ok(client) = connect(config).await {
-            if client.simple_query("SELECT 1").await.is_ok() {
-                return Ok(());
-            }
+        if let Ok(client) = connect(config).await
+            && client.simple_query("SELECT 1").await.is_ok()
+        {
+            return Ok(());
         }
-        if let Some(server) = server.as_deref_mut() {
-            if let Some(status) = server.try_wait()? {
-                let log = dir.map(|dir| dir.join("postgres.log")).unwrap_or_default();
-                return Err(PgHarnessError::CommandFailed {
-                    program: "postgres".to_owned(),
-                    status,
-                    output: std::fs::read_to_string(log).unwrap_or_default(),
-                });
-            }
+        if let Some(server) = server.as_deref_mut()
+            && let Some(status) = server.try_wait()?
+        {
+            let log = dir.map(|dir| dir.join("postgres.log")).unwrap_or_default();
+            return Err(PgHarnessError::CommandFailed {
+                program: "postgres".to_owned(),
+                status,
+                output: std::fs::read_to_string(log).unwrap_or_default(),
+            });
         }
         if let Some(container) = container.cloned() {
             tokio::task::spawn_blocking(move || container.ensure_running())

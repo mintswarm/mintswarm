@@ -62,10 +62,10 @@ impl Environment {
 /// from `pg_config --bindir` (run only when `pg_config` is on `PATH`), all skipped as root;
 /// then `docker`, then `podman` on `PATH`.
 pub(crate) fn discover(env: &Environment) -> Result<Backend, PgHarnessError> {
-    if !env.is_root {
-        if let Some(bindir) = find_binaries(env) {
-            return Ok(Backend::Binaries { bindir });
-        }
+    if !env.is_root
+        && let Some(bindir) = find_binaries(env)
+    {
+        return Ok(Backend::Binaries { bindir });
     }
     for runtime in ["docker", "podman"] {
         if let Some(runtime) = find_on_path(env.path.as_ref(), runtime) {
