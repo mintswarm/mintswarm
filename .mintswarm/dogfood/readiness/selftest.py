@@ -244,34 +244,36 @@ def ready_config() -> dict:
             "tooling": {"paths": [".github/**"]},
         },
         "shared": [CONFIG],
-        "agents": {
-            "default": {"harness": "claude", "model": "opus"},
-            "stages": {"assess": {"model": "sonnet"}},
-        },
         "pipeline": {
-            "plan_approval": {
-                "mode": "shadow",
-                "require_human": {
-                    "components": ["agents"],
-                    "paths": [CONFIG, "tests/**", "AGENTS.md", "CLAUDE.md"],
+            "agent": {"harness": "claude", "model": "opus"},
+            "clear": "major",
+            "reviewers": ["owner"],
+            "plan": {
+                "approval": {
+                    "mode": "shadow",
+                    "require_human": {
+                        "components": ["agents"],
+                        "paths": [CONFIG, "tests/**", "AGENTS.md", "CLAUDE.md"],
+                    },
+                    "limits": {"files": 10, "lines": 300, "new_files": 3},
                 },
-                "limits": {"files": 10, "lines": 300, "new_files": 3},
+            },
+            "assess": {"agent": {"model": "sonnet"}},
+            "gates": {
+                "tests": "unit",
+                "run": [
+                    {"name": "unit", "command": "python3 tests/test_ok.py"},
+                    {"name": "drift", "command": f"python3 {RENDERER_PATH} --check"},
+                    {"name": "shell", "command": "true && test -d src"},
+                ],
+                "report": {"formats": ["ctrf", "junit"]},
             },
             "landing": {
                 "mode": "always",
                 "require_human": {"paths": [".mintswarm/**", ".claude/**", "AGENTS.md", "CLAUDE.md"]},
                 "footprint": {"lines_factor": 1.5},
             },
-            "review": {"max_rounds": 3, "reviewers": ["owner"], "clear": "major"},
-        },
-        "gates": {
-            "tests": "unit",
-            "run": [
-                {"name": "unit", "command": "python3 tests/test_ok.py"},
-                {"name": "drift", "command": f"python3 {RENDERER_PATH} --check"},
-                {"name": "shell", "command": "true && test -d src"},
-            ],
-            "report": {"formats": ["ctrf", "junit"]},
+            "review": {"max_rounds": 3},
         },
     }
 
@@ -298,7 +300,7 @@ def as_json(config: dict) -> bytes:
 
 
 def set_gates(config: dict, gates: list) -> None:
-    config["gates"]["run"] = gates
+    config["pipeline"]["gates"]["run"] = gates
 
 
 # Gate scripts for --run-gates, so the gate commands stay inside the reader's grammar (no `$`).
@@ -327,7 +329,7 @@ GATE_SCRIPTS = {
 
 
 def with_gates(gates: list):
-    """A mutation that sets gates.run and adds the gate scripts they name."""
+    """A mutation that sets pipeline.gates.run and adds the gate scripts they name."""
 
     def mutate(config, files):
         set_gates(config, gates)
@@ -519,6 +521,15 @@ def m_del(*keys):
     return mutate
 
 
+def m_old_shape(config, files):
+    """The config in the shape before the stage blocks, whose signals name only the new paths it lacks."""
+    pipeline = config["pipeline"]
+    config["agents"] = {"default": pipeline.pop("agent"), "stages": {"assess": pipeline.pop("assess")["agent"]}}
+    config["gates"] = pipeline.pop("gates")
+    pipeline["plan_approval"] = pipeline.pop("plan")["approval"]
+    pipeline["review"].update(reviewers=pipeline.pop("reviewers"), clear=pipeline.pop("clear"))
+
+
 def m_file(path, data):
     def mutate(config, files):
         files[path] = data
@@ -528,7 +539,7 @@ def m_file(path, data):
 
 def m_gate(command, name="unit"):
     def mutate(config, files):
-        for gate in config["gates"]["run"]:
+        for gate in config["pipeline"]["gates"]["run"]:
             if gate["name"] == name:
                 gate["command"] = command
 
@@ -536,11 +547,11 @@ def m_gate(command, name="unit"):
 
 
 def m_web(*paths):
-    """Track each path, with web/** in component code and in pipeline.plan_approval.require_human."""
+    """Track each path, with web/** in component code and in pipeline.plan.approval.require_human."""
 
     def mutate(config, files):
         config["components"]["code"]["paths"].append("web/**")
-        config["pipeline"]["plan_approval"]["require_human"]["paths"].append("web/**")
+        config["pipeline"]["plan"]["approval"]["require_human"]["paths"].append("web/**")
         for path in paths:
             files[path] = b"x\n"
 
@@ -589,13 +600,15 @@ TYPESCRIPT_GATES = {
 def m_typescript_gates(config, files):
     m_web("web/pnpm-lock.yaml", "web/apps/ui/index.ts")(config, files)
     files[".mintswarm/dogfood/web-install.sh"] = b"exit 0\n"
-    config["gates"]["run"] += [{"name": name, "command": command} for name, command in TYPESCRIPT_GATES.items()]
+    config["pipeline"]["gates"]["run"] += [
+        {"name": name, "command": command} for name, command in TYPESCRIPT_GATES.items()
+    ]
 
 
 def m_typescript_gates_direct(config, files):
     """The repository's TypeScript gates, running web-install.sh as the command word rather than through bash."""
     m_typescript_gates(config, files)
-    for gate in config["gates"]["run"]:
+    for gate in config["pipeline"]["gates"]["run"]:
         if gate["name"] in TYPESCRIPT_GATES:
             gate["command"] = gate["command"].replace("bash .mintswarm/dogfood/", "./.mintswarm/dogfood/")
 
@@ -610,12 +623,12 @@ def m_all(*mutations):
 
 def m_no_renderer(config, files):
     files[RENDERER_PATH] = None
-    config["gates"]["run"] = [g for g in config["gates"]["run"] if g["name"] != "drift"]
+    config["pipeline"]["gates"]["run"] = [g for g in config["pipeline"]["gates"]["run"] if g["name"] != "drift"]
 
 
 def m_no_tests(config, files):
     files["tests/test_ok.py"] = None
-    config["gates"]["run"] = [g for g in config["gates"]["run"] if g["name"] != "unit"]
+    config["pipeline"]["gates"]["run"] = [g for g in config["pipeline"]["gates"]["run"] if g["name"] != "unit"]
 
 
 def m_overlap(config, files):
@@ -632,7 +645,7 @@ def m_move_codeowners(config, files):
 
 
 def m_rh_plan(config, files):
-    config["pipeline"]["plan_approval"]["require_human"]["paths"].remove("tests/**")
+    config["pipeline"]["plan"]["approval"]["require_human"]["paths"].remove("tests/**")
 
 
 def m_rh_landing(config, files):
@@ -640,7 +653,7 @@ def m_rh_landing(config, files):
 
 
 def m_duplicate_gate(config, files):
-    config["gates"]["run"].append({"name": "unit", "command": "true"})
+    config["pipeline"]["gates"]["run"].append({"name": "unit", "command": "true"})
 
 
 def m_rename_docs(config, files):
@@ -702,7 +715,7 @@ GAP_CASES = [
     ),
     (
         "no default reviewers",
-        m_set("pipeline", "review", "reviewers", []),
+        m_set("pipeline", "reviewers", []),
         {"reviewers"},
         {"reviewers": ".claude/agents/msw-probe.md has no reviewer"},
     ),
@@ -714,8 +727,8 @@ GAP_CASES = [
     ),
     *[
         (
-            f"pipeline.review.clear {value!r}",
-            m_set("pipeline", "review", "clear", value),
+            f"pipeline.clear {value!r}",
+            m_set("pipeline", "clear", value),
             {"review-config"},
             {"review-config": "is not blocker, major, minor or nit"},
         )
@@ -782,7 +795,12 @@ GAP_CASES = [
         {"agents-drift"},
         {"agents-drift": "includes fragment `shared`, but .mintswarm/stages/fragments/shared.md does not exist"},
     ),
-    ("no gates", m_set("gates", "run", []), {"gates-run", "tests-gated"}, {"gates-run": "gates.run is empty"}),
+    (
+        "no gates",
+        m_set("pipeline", "gates", "run", []),
+        {"gates-run", "tests-gated"},
+        {"gates-run": "pipeline.gates.run is empty"},
+    ),
     ("a gate name used twice", m_duplicate_gate, {"gates-run"}, {"gates-run": "the name unit is used twice"}),
     (
         "bash -c",
@@ -1633,54 +1651,65 @@ GAP_CASES = [
     ),
     (
         "a format without a converter",
-        m_set("gates", "report", "formats", ["ctrf", "sarif"]),
+        m_set("pipeline", "gates", "report", "formats", ["ctrf", "sarif"]),
         {"report-formats"},
         {"report-formats": "no converter for sarif"},
     ),
     (
         "plan approval limits without lines",
-        m_del("pipeline", "plan_approval", "limits", "lines"),
+        m_del("pipeline", "plan", "approval", "limits", "lines"),
         {"plan-approval-config"},
         {"plan-approval-config": "limits must have exactly"},
     ),
     (
         "plan approval limits for an undefined component",
-        m_set("pipeline", "plan_approval", "limits_by_component", {"nowhere": {"lines": 600}}),
+        m_set("pipeline", "plan", "approval", "limits_by_component", {"nowhere": {"lines": 600}}),
         {"plan-approval-config"},
         {"plan-approval-config": "limits_by_component.nowhere names an undefined component"},
     ),
     (
         "plan approval limits with an unknown key",
-        m_set("pipeline", "plan_approval", "limits_by_component", {"code": {"size": 600}}),
+        m_set("pipeline", "plan", "approval", "limits_by_component", {"code": {"size": 600}}),
         {"plan-approval-config"},
-        {"plan-approval-config": "unknown keys in pipeline.plan_approval.limits_by_component.code: size"},
+        {"plan-approval-config": "unknown keys in pipeline.plan.approval.limits_by_component.code: size"},
+    ),
+    (
+        "a config in the shape before the stage blocks",
+        m_old_shape,
+        {"assess-model", "gates-run", "plan-approval-config", "require-human-plan", "reviewers", "tests-gated"},
+        {
+            "plan-approval-config": "config: pipeline.plan.approval is missing, so the plan floor cannot run",
+            "gates-run": "pipeline.gates.run is empty",
+            "assess-model": "pipeline.assess.agent or pipeline.agent",
+            "require-human-plan": "pipeline.plan.approval is null, not a mapping",
+        },
     ),
     ("no docs component", m_rename_docs, {"docs-component"}, {"docs-component": "components.docs has no paths"}),
     ("no tests", m_no_tests, {"tests-exist"}, {"tests-exist": "no test file is tracked"}),
     (
-        "gates.tests none",
-        m_set("gates", "tests", "none"),
+        "pipeline.gates.tests none",
+        m_set("pipeline", "gates", "tests", "none"),
         {"tests-declared"},
         {
-            "tests-declared": "gates.tests: none while 1 test file exists, so every plan outside the docs component "
-            "goes to a human"
+            "tests-declared": "pipeline.gates.tests: none while 1 test file exists, so every plan outside the docs "
+            "component goes to a human"
         },
     ),
     (
         "a gate script outside plan require_human",
         m_rh_plan,
         {"require-human-plan"},
-        {"require-human-plan": "tests/test_ok.py is not covered by pipeline.plan_approval.require_human"},
+        {"require-human-plan": "tests/test_ok.py is not covered by pipeline.plan.approval.require_human"},
     ),
     (
         "assess on the plan model",
-        m_set("agents", "stages", "assess", "model", "opus"),
+        m_set("pipeline", "assess", "agent", "model", "opus"),
         {"assess-model"},
         {"assess-model": "both run on opus"},
     ),
     (
         "no plan model",
-        m_del("agents", "default", "model"),
+        m_del("pipeline", "agent", "model"),
         {"assess-model"},
         {"assess-model": "no model is set for the plan stage"},
     ),
@@ -1706,11 +1735,8 @@ GAP_CASES = [
 
 READY_CASES = [
     # (name, mutation, {signal: reason fragment of a pass})
-    *[
-        (f"pipeline.review.clear: {value}", m_set("pipeline", "review", "clear", value), {})
-        for value in ("blocker", "minor", "nit")
-    ],
-    ("no pipeline.review.clear", m_del("pipeline", "review", "clear"), {}),
+    *[(f"pipeline.clear: {value}", m_set("pipeline", "clear", value), {}) for value in ("blocker", "minor", "nit")],
+    ("no pipeline.clear", m_del("pipeline", "clear"), {}),
     ("CODEOWNERS under docs/", m_move_codeowners, {}),
     ("CLAUDE.md as a symlink to AGENTS.md", m_file("CLAUDE.md", (SYMLINK, b"AGENTS.md")), {}),
     ("a gate with redirections and arguments after the script", m_gate(PASS_GATE), {}),
@@ -1740,8 +1766,8 @@ READY_CASES = [
     (
         "partial per-component limits and non_production globs",
         m_all(
-            m_set("pipeline", "plan_approval", "limits_by_component", {"code": {"lines": 600}}),
-            m_set("pipeline", "plan_approval", "non_production", ["**/tests/**", "**/fixtures/**"]),
+            m_set("pipeline", "plan", "approval", "limits_by_component", {"code": {"lines": 600}}),
+            m_set("pipeline", "non_production", ["**/tests/**", "**/fixtures/**"]),
         ),
         {},
     ),
@@ -2083,7 +2109,7 @@ def check_run_gates(sb: Sandbox, ready: str) -> None:
     )
     check_git_environment(sb, before)
 
-    commit = sb.fixture(m_set("gates", "run", []))
+    commit = sb.fixture(m_set("pipeline", "gates", "run", []))
     proc, data = sb.run(["--ref", commit, "--run-gates"])
     problems = shape_problems(sb, proc, data, commit, commit, [("gates", "gate-run")])
     found = failing(data)
@@ -2212,7 +2238,7 @@ def main() -> int:
         no_config = check_no_config(sb)
         check_unusable(sb, ready)
         check_worktree(sb, ready, first)
-        gaps = sb.fixture(m_all(m_file("stray.txt", b"x\n"), m_set("gates", "tests", "none"), m_rh_landing))
+        gaps = sb.fixture(m_all(m_file("stray.txt", b"x\n"), m_set("pipeline", "gates", "tests", "none"), m_rh_landing))
         check_determinism(
             sb, [("the ready fixture", ready), ("a gaps fixture", gaps), ("a ref without a config", no_config)]
         )

@@ -17,9 +17,9 @@ would take the formatted files while the index kept them unformatted.
    part of it.
 2. Refuses, naming each path and committing nothing, an unmerged path and a
    staged path that also has unstaged changes.
-3. Reads the formatters from `gates.format` in HEAD:.mintswarm/config.yaml,
+3. Reads the formatters from `pipeline.gates.format` in HEAD:.mintswarm/config.yaml,
    or from PATH with --config, through `yq -p=yaml -o=json`. Without HEAD,
-   without the config or without `gates.format` no formatter runs. Each
+   without the config or without `pipeline.gates.format` no formatter runs. Each
    entry has a `name`, a whole-tree `command` and the `paths` globs it
    covers (the plan floor's glob semantics, from
    plan-approval/floor.py). Only the formatters with a glob matching a
@@ -147,13 +147,14 @@ def load_floor():
 
 
 def parse_formatters(config: dict) -> list:
-    """The `gates.format` entries of a config, as dicts with name, command and paths."""
-    gates = config.get("gates") if isinstance(config, dict) else None
+    """The `pipeline.gates.format` entries of a config, as dicts with name, command and paths."""
+    pipeline = config.get("pipeline") if isinstance(config, dict) else None
+    gates = pipeline.get("gates") if isinstance(pipeline, dict) else None
     entries = gates.get("format") if isinstance(gates, dict) else None
     if entries is None:
         return []
     if not isinstance(entries, list):
-        raise GitError("gates.format is not a list")
+        raise GitError("pipeline.gates.format is not a list")
     formatters = []
     for index, entry in enumerate(entries):
         ok = (
@@ -164,7 +165,7 @@ def parse_formatters(config: dict) -> list:
             and all(isinstance(p, str) for p in entry["paths"])
         )
         if not ok:
-            raise GitError(f"gates.format[{index}] needs a string name and command and a list of paths")
+            raise GitError(f"pipeline.gates.format[{index}] needs a string name and command and a list of paths")
         formatters.append({"name": entry["name"], "command": entry["command"], "paths": entry["paths"]})
     return formatters
 

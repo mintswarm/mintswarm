@@ -58,7 +58,7 @@ Runner sequence, in every gates round (the dogfooding session follows it):
 
 1. report-gates.py --check; stop the job on exit 2.
 2. report-gates.py --clean, so that no report from an earlier round is left.
-3. Write inputs/gates.json from gates.run.
+3. Write inputs/gates.json from pipeline.gates.run.
 4. Dispatch the gates stage and save gates.md.
 5. run-gates.py --verdict for the verdict. It fails when the report is
    missing or older than inputs/gates.json.
@@ -123,7 +123,7 @@ def load_config(path: Path) -> dict:
 
 
 def converter(name: str, value) -> dict:
-    where = f"gates.report.converters.{name}"
+    where = f"pipeline.gates.report.converters.{name}"
     if not isinstance(name, str) or not FORMAT_NAME.fullmatch(name):
         raise ConfigError(f"{where}: a format name must match [a-z0-9][a-z0-9-]*")
     if name == "ctrf":
@@ -147,25 +147,26 @@ def converter(name: str, value) -> dict:
 
 def resolve(config: dict) -> list:
     """Return [(format, converter)] for each requested format other than ctrf."""
-    gates = config.get("gates")
+    pipeline = config.get("pipeline")
+    gates = pipeline.get("gates") if isinstance(pipeline, dict) else None
     if gates is None:
         gates = {}
     if not isinstance(gates, dict):
-        raise ConfigError("gates must be a mapping")
+        raise ConfigError("pipeline.gates must be a mapping")
     report = gates.get("report")
     if report is None:
         return []
     if not isinstance(report, dict):
-        raise ConfigError("gates.report must be a mapping")
+        raise ConfigError("pipeline.gates.report must be a mapping")
     unknown = sorted(set(report) - REPORT_KEYS)
     if unknown:
-        raise ConfigError(f"gates.report: unknown keys: {', '.join(unknown)}")
+        raise ConfigError(f"pipeline.gates.report: unknown keys: {', '.join(unknown)}")
     formats = report.get("formats", ["ctrf"])
     if not isinstance(formats, list) or not all(isinstance(f, str) for f in formats):
-        raise ConfigError("gates.report.formats must be a list of format names")
+        raise ConfigError("pipeline.gates.report.formats must be a list of format names")
     declared = report.get("converters") or {}
     if not isinstance(declared, dict):
-        raise ConfigError("gates.report.converters must be a mapping")
+        raise ConfigError("pipeline.gates.report.converters must be a mapping")
     converters = dict(BUILT_INS)
     converters.update({name: converter(name, value) for name, value in declared.items()})
 
@@ -173,14 +174,14 @@ def resolve(config: dict) -> list:
     seen = set()
     for name in formats:
         if not FORMAT_NAME.fullmatch(name):
-            raise ConfigError(f"gates.report.formats: {name!r} must match [a-z0-9][a-z0-9-]*")
+            raise ConfigError(f"pipeline.gates.report.formats: {name!r} must match [a-z0-9][a-z0-9-]*")
         if name in seen:
-            raise ConfigError(f"gates.report.formats: {name} is listed twice")
+            raise ConfigError(f"pipeline.gates.report.formats: {name} is listed twice")
         seen.add(name)
         if name == "ctrf":
             continue
         if name not in converters:
-            raise ConfigError(f"gates.report.formats: no converter for {name}")
+            raise ConfigError(f"pipeline.gates.report.formats: no converter for {name}")
         resolved.append((name, converters[name]))
     return resolved
 

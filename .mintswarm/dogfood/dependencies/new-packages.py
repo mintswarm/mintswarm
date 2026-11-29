@@ -3,11 +3,13 @@
 
     new-packages.py --base <commit> --head <rev> --out <dir>
 
-Run at the worktree root. Reads `pipeline.dependencies.review` from
+Run at the worktree root. Reads `pipeline.review.dependencies` from
 `git show <base>:.mintswarm/config.yaml` through `yq -p=yaml -o=json`; the
-worktree's config is never opened. With the key absent or `off` it prints
-`dependency review: off` and writes nothing; any value other than `agent` or
-`off` exits 2.
+worktree's config is never opened. A config without `pipeline.plan.approval`,
+which every config the loader accepts has, exits 2 naming it, so a base in
+the shape before the stage blocks is never read as `off`. With the key
+absent or `off` it prints `dependency review: off` and writes nothing; any
+value other than `agent` or `off` exits 2.
 
 With `agent`, it lists the dependency-relevant paths `git diff --name-only
 --no-renames <base> <head>` reports: files named Cargo.toml, Cargo.lock,
@@ -110,21 +112,20 @@ def review_mode(base: str) -> str:
     if not isinstance(config, dict):
         raise InputError(f"{CONFIG} at {base} is not a mapping")
     pipeline = config.get("pipeline")
-    if pipeline is None:
+    plan = pipeline.get("plan") if isinstance(pipeline, dict) else None
+    if not isinstance(plan, dict) or "approval" not in plan:
+        raise InputError("config: pipeline.plan.approval is missing")
+    review = pipeline.get("review")
+    if review is None:
         return "off"
-    if not isinstance(pipeline, dict):
-        raise InputError("config: pipeline must be a mapping")
-    dependencies = pipeline.get("dependencies")
-    if dependencies is None:
-        return "off"
-    if not isinstance(dependencies, dict):
-        raise InputError("config: pipeline.dependencies must be a mapping")
-    value = dependencies.get("review")
+    if not isinstance(review, dict):
+        raise InputError("config: pipeline.review must be a mapping")
+    value = review.get("dependencies")
     if value is None or value == "off":
         return "off"
     if value == "agent":
         return "agent"
-    raise InputError(f"config: pipeline.dependencies.review must be agent or off, not {json.dumps(value)}")
+    raise InputError(f"config: pipeline.review.dependencies must be agent or off, not {json.dumps(value)}")
 
 
 def changed_paths(base: str, head: str) -> list:

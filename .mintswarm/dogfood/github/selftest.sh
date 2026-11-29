@@ -2505,7 +2505,7 @@ check "assign-approvers.py compiles" \
   "$A" "$sandbox/assign-approvers.pyc"
 check "assign-approvers.py names no approver" absent zmij "$A"
 check "assign-approvers.py reads no config" absent config.yaml "$A"
-check "assign-approvers.py reads no configured reviewers" absent pipeline.review "$A" "$R"
+check "assign-approvers.py reads no configured reviewers" absent pipeline.reviewers "$A" "$R"
 aa() { python3 -I "$A" "$@"; }
 assignees() { jq -r --arg n "$1" '.[$n].assignees | join(" ")' "$MSW_STUB_STATE/issues.json"; }
 seed() {  # seed N JSON: issue N's state in the gh stub

@@ -59,10 +59,10 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             dropped), or a tracked path gets
                                             none: the union of its components'
                                             reviewers, else
-                                            pipeline.review.reviewers, as
+                                            pipeline.reviewers, as
                                             github/request-review.py resolves
                                             them
-  review              review-config *       pipeline.review.clear is present
+  review              review-config *       pipeline.clear is present
                                             and is not blocker, major, minor
                                             or nit
   agent-instructions  agents-md             AGENTS.md is not a regular file
@@ -87,7 +87,8 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             .mintswarm/dogfood/render-agents.py,
                                             and notes when the ref's renderer
                                             differs from the checker's
-  gates               gates-run *           gates.run is not a non-empty list
+  gates               gates-run *           pipeline.gates.run is not a non-empty
+                                            list
                                             of mappings with non-empty `name`
                                             and `command` strings, the names
                                             unique
@@ -112,23 +113,23 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             before it, as the plan floor's
                                             gate words)
   gate-reports        report-formats *      report-gates.py's resolve rejects
-                                            gates.report
+                                            pipeline.gates.report
   plan-approval       plan-approval-config * the plan floor's validate_config
                                             rejects the config, given all
                                             its components
   plan-approval       docs-component *      components.docs has no paths
   plan-approval       tests-exist           no tracked test file
-  plan-approval       tests-declared *      gates.tests is `none` while test
-                                            files exist
+  plan-approval       tests-declared *      pipeline.gates.tests is `none`
+                                            while test files exist
   plan-approval       require-human-plan *  a protected path is not matched,
                                             case-insensitively, by
-                                            pipeline.plan_approval
+                                            pipeline.plan.approval
                                             .require_human paths or by the
                                             paths of a component it lists
   plan-approval       assess-model *        the assess model (as decision.py's
                                             expected_judge reads it) or the
-                                            plan model (agents.stages.plan
-                                            .model over agents.default.model)
+                                            plan model (pipeline.plan.agent
+                                            .model over pipeline.agent.model)
                                             is not a string, or they are equal
   landing             landing-config *      the landing floor's
                                             validate_landing rejects
@@ -245,7 +246,7 @@ its own code, so a tool that itself runs an inline program (sed's `e`
 command, a git alias, a compiler plugin) is not followed. The tests-gated
 signal reads gate words as the plan floor does, with shlex.split.
 
-With --run-gates, after the static signals, each gate of gates.run that
+With --run-gates, after the static signals, each gate of pipeline.gates.run that
 gates-run accepts (the first of each name), in order, runs as
 `bash -c <command>` in its own session: in a fresh detached worktree of
 the commit, added under a new temporary directory and removed right after
@@ -667,22 +668,22 @@ def matches(compiled: list, path: str) -> bool:
 
 
 def gate_list(config: dict) -> tuple:
-    """(gates.run as a list, or None, and why it is not one)."""
-    gates = config.get("gates")
+    """(pipeline.gates.run as a list, or None, and why it is not one)."""
+    gates = dig(config, "pipeline", "gates")
     if gates is None:
         return [], None
     if not isinstance(gates, dict):
-        return None, f"gates is {brief(gates)}, not a mapping"
+        return None, f"pipeline.gates is {brief(gates)}, not a mapping"
     run = gates.get("run")
     if run is None:
         return [], None
     if not isinstance(run, list):
-        return None, f"gates.run is {brief(run)}, not a list"
+        return None, f"pipeline.gates.run is {brief(run)}, not a list"
     return run, None
 
 
 def gate_commands(config: dict) -> tuple:
-    """([(label, command)] for every gate with a command string, and why gates.run cannot be read)."""
+    """([(label, command)] for every gate with a command string, and why pipeline.gates.run cannot be read)."""
     run, error = gate_list(config)
     if run is None:
         return [], error
@@ -690,7 +691,7 @@ def gate_commands(config: dict) -> tuple:
     for index, gate in enumerate(run):
         if isinstance(gate, dict) and isinstance(gate.get("command"), str):
             name = gate.get("name")
-            commands.append((name if is_text(name) else f"gates.run[{index}]", gate["command"]))
+            commands.append((name if is_text(name) else f"pipeline.gates.run[{index}]", gate["command"]))
     return commands, None
 
 
@@ -727,13 +728,14 @@ def gate_words(config: dict) -> list:
     return words
 
 
-def require_human(config: dict, section: str, globs: dict) -> tuple:
-    """(case-insensitive regexes of pipeline.<section>.require_human, reasons it cannot be read)."""
-    where = f"pipeline.{section}.require_human"
-    pipeline = config.get("pipeline")
-    block = pipeline.get(section) if isinstance(pipeline, dict) else None
+def require_human(config: dict, section: tuple, globs: dict) -> tuple:
+    """(case-insensitive regexes of pipeline.<section>.require_human, reasons it cannot be read); section is
+    the keys under pipeline, ("plan", "approval") or ("landing",)."""
+    block_path = ".".join(("pipeline", *section))
+    where = f"{block_path}.require_human"
+    block = dig(config, "pipeline", *section)
     if not isinstance(block, dict):
-        return [], [f"pipeline.{section} is {brief(block)}, not a mapping"]
+        return [], [f"{block_path} is {brief(block)}, not a mapping"]
     rh = block.get("require_human")
     if rh is None:
         rh = {}
@@ -1083,7 +1085,7 @@ def reviewers(ref: Ref) -> tuple:
     for name, paths in globs.items():
         logins = reviewer_logins(components[name].get("reviewers"), f"components.{name}.reviewers", reasons)
         per_component.append((regexes(paths), logins))
-    default = reviewer_logins(dig(ref.config, "pipeline", "review", "reviewers"), "pipeline.review.reviewers", reasons)
+    default = reviewer_logins(dig(ref.config, "pipeline", "reviewers"), "pipeline.reviewers", reasons)
     for path in ref.paths:
         found = set()
         for compiled, logins in per_component:
@@ -1091,7 +1093,7 @@ def reviewers(ref: Ref) -> tuple:
                 found.update(logins)
         if not found and not default:
             reasons.append(
-                f"{path} has no reviewer: none of its components lists reviewers and pipeline.review.reviewers "
+                f"{path} has no reviewer: none of its components lists reviewers and pipeline.reviewers "
                 "is empty, so a PR changing it requests no review"
             )
     return outcome(reasons)
@@ -1101,14 +1103,11 @@ CLEAR_SEVERITIES = ("blocker", "major", "minor", "nit")
 
 
 def review_config(ref: Ref) -> tuple:
-    clear = dig(ref.config, "pipeline", "review", "clear")
+    clear = dig(ref.config, "pipeline", "clear")
     if clear is None or (isinstance(clear, str) and clear in CLEAR_SEVERITIES):
         return outcome([])
     return outcome(
-        [
-            f"pipeline.review.clear: {brief(clear)} is not blocker, major, minor or nit, so the review stages "
-            "read it as nit"
-        ]
+        [f"pipeline.clear: {brief(clear)} is not blocker, major, minor or nit, so the review stages " "read it as nit"]
     )
 
 
@@ -1236,21 +1235,23 @@ def gates_run(ref: Ref) -> tuple:
     if run is None:
         return outcome([f"{error}, so no gate runs"])
     if not run:
-        return outcome(["gates.run is empty, so no change is checked before review"])
+        return outcome(["pipeline.gates.run is empty, so no change is checked before review"])
     reasons, seen = [], set()
     for index, gate in enumerate(run):
         if not isinstance(gate, dict):
-            reasons.append(f"gates.run[{index}] is not a mapping, so it cannot run")
+            reasons.append(f"pipeline.gates.run[{index}] is not a mapping, so it cannot run")
             continue
         name = gate.get("name")
         if not is_text(name):
-            reasons.append(f"gates.run[{index}] has no name, so its result cannot be reported")
+            reasons.append(f"pipeline.gates.run[{index}] has no name, so its result cannot be reported")
         elif name in seen:
-            reasons.append(f"gates.run[{index}]: the name {name} is used twice, so its results cannot be told apart")
+            reasons.append(
+                f"pipeline.gates.run[{index}]: the name {name} is used twice, so its results cannot be told apart"
+            )
         else:
             seen.add(name)
         if not is_text(gate.get("command")):
-            reasons.append(f"gates.run[{index}] has no command, so it cannot run")
+            reasons.append(f"pipeline.gates.run[{index}] has no command, so it cannot run")
     return outcome(reasons)
 
 
@@ -1355,16 +1356,18 @@ def tests_exist(ref: Ref) -> tuple:
 
 
 def tests_declared(ref: Ref) -> tuple:
-    gates = ref.config.get("gates")
+    gates = dig(ref.config, "pipeline", "gates")
     tests = gates.get("tests") if isinstance(gates, dict) else None
     if gates is not None and not isinstance(gates, dict):
-        return outcome([f"gates is {brief(gates)}, not a mapping, so gates.tests cannot be read"])
+        return outcome([f"pipeline.gates is {brief(gates)}, not a mapping, so pipeline.gates.tests cannot be read"])
     if tests is not None and not isinstance(tests, str):
-        return outcome([f"gates.tests is {brief(tests)}, not a string"])
+        return outcome([f"pipeline.gates.tests is {brief(tests)}, not a string"])
     if tests == "none" and ref.tests:
         count = len(ref.tests)
         files = "1 test file exists" if count == 1 else f"{count} test files exist"
-        return outcome([f"gates.tests: none while {files}, so every plan outside the {DOCS} component goes to a human"])
+        return outcome(
+            [f"pipeline.gates.tests: none while {files}, so every plan outside the {DOCS} component goes to a human"]
+        )
     return outcome([])
 
 
@@ -1380,11 +1383,11 @@ def uncovered(paths: list, compiled: list) -> list:
 
 def require_human_plan(ref: Ref) -> tuple:
     globs, _ = component_globs(ref.config)
-    compiled, reasons = require_human(ref.config, "plan_approval", globs)
+    compiled, reasons = require_human(ref.config, ("plan", "approval"), globs)
     named = [word for word in gate_words(ref.config) if word in ref.blobs]
     protected = [CONFIG, *named, *ref.instructions()]
     reasons += [
-        f"{path} is not covered by pipeline.plan_approval.require_human, "
+        f"{path} is not covered by pipeline.plan.approval.require_human, "
         "so a plan that changes it can be approved without a human"
         for path in uncovered(protected, compiled)
     ]
@@ -1393,17 +1396,16 @@ def require_human_plan(ref: Ref) -> tuple:
 
 def assess_model(ref: Ref) -> tuple:
     assess = D.expected_judge(ref.config)["model"]
-    agents = ref.config.get("agents")
-    agents = agents if isinstance(agents, dict) else {}
-    default = agents.get("default") if isinstance(agents.get("default"), dict) else {}
-    plan = dig(agents, "stages", "plan")
+    default = dig(ref.config, "pipeline", "agent")
+    default = default if isinstance(default, dict) else {}
+    plan = dig(ref.config, "pipeline", "plan", "agent")
     plan = plan if isinstance(plan, dict) else {}
     model = plan.get("model", default.get("model"))
     reasons = []
     if not isinstance(assess, str):
-        reasons.append("no model is set for the assess stage (agents.stages.assess or agents.default)")
+        reasons.append("no model is set for the assess stage (pipeline.assess.agent or pipeline.agent)")
     if not isinstance(model, str):
-        reasons.append("no model is set for the plan stage (agents.stages.plan or agents.default)")
+        reasons.append("no model is set for the plan stage (pipeline.plan.agent or pipeline.agent)")
     if not reasons and assess == model:
         reasons.append(
             f"the assess and plan stages both run on {model}, so a plan is judged by the model that wrote it"
@@ -1422,7 +1424,7 @@ def landing_config(ref: Ref) -> tuple:
 
 def require_human_landing(ref: Ref) -> tuple:
     globs, _ = component_globs(ref.config)
-    compiled, reasons = require_human(ref.config, "landing", globs)
+    compiled, reasons = require_human(ref.config, ("landing",), globs)
     reasons += [
         f"{path} is not covered by pipeline.landing.require_human, so a change to it can land without a human"
         for path in uncovered(ref.instructions(), compiled)
@@ -1604,7 +1606,7 @@ def run_gates(ref: Ref, env: dict) -> list:
         return [signal_entry("gates", "gate-run", "fail", [f"no {CONFIG} at {ref.commit}"])]
     gates = runnable_gates(ref.config)
     if not gates:
-        return [signal_entry("gates", "gate-run", "fail", ["gates.run has no gate that can run"])]
+        return [signal_entry("gates", "gate-run", "fail", ["pipeline.gates.run has no gate that can run"])]
     terminate = Terminate()
     previous = signal.signal(signal.SIGTERM, terminate)
     try:

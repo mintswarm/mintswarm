@@ -22,7 +22,9 @@ non-string checksum among them); the lockfile `checksum` and `integrity`
 of every listed package; a pnpm change (an
 upgraded scoped package, a tarball package, a peer-suffixed key); a
 Cargo.toml without a lockfile change; an unreadable pnpm-lock.yaml; a changed
-.npmrc; an unknown option value and bad arguments; the checkout's own
+.npmrc; an unknown option value, a config without pipeline.plan.approval
+and one in the shape before the stage blocks, each naming
+pipeline.plan.approval, and bad arguments; the checkout's own
 config; identical output on two runs; Python 3.9 syntax and standard-library
 imports only.
 
@@ -71,11 +73,20 @@ T = SelfTest()
 # --- fixtures ---------------------------------------------------------------
 
 
+APPROVAL = {"mode": "always", "limits": {"files": 10, "lines": 500, "new_files": 3}}
+
+
 def config(review=None) -> bytes:
-    pipeline = {"review": {"max_rounds": 3}}
+    pipeline = {"plan": {"approval": APPROVAL}, "review": {"max_rounds": 3}}
     if review is not None:
-        pipeline["dependencies"] = {"review": review}
+        pipeline["review"]["dependencies"] = review
     return json.dumps({"pipeline": pipeline}).encode("utf-8")
+
+
+def old_shape_config() -> bytes:
+    """A config in the shape before the stage blocks, which asks for the dependency review."""
+    pipeline = {"plan_approval": APPROVAL, "dependencies": {"review": "agent"}, "review": {"max_rounds": 3}}
+    return json.dumps({"agents": {"default": {"model": "opus"}}, "pipeline": pipeline}).encode("utf-8")
 
 
 def cargo_package(name: str, version: str, source: str = None, dependencies: list = None) -> str:
@@ -398,8 +409,18 @@ def bad_input(box: Sandbox):
         stale=True,
     )
     T.check("unknown value: exit 2", proc.returncode == 2, text(proc))
-    T.check("unknown value: names the key", b"pipeline.dependencies.review" in proc.stderr)
+    T.check("unknown value: names the key", b"pipeline.review.dependencies" in proc.stderr)
     T.check("unknown value: no output file, the stale one removed", result is None)
+    for label, data in (
+        ("no plan approval", json.dumps({"pipeline": {"review": {"dependencies": "agent"}}}).encode("utf-8")),
+        ("old shape", old_shape_config()),
+    ):
+        proc, result, _, _ = box.diff(
+            {CONFIG: data, "Cargo.lock": CARGO_BASE}, {CONFIG: data, "Cargo.lock": CARGO_HEAD}, stale=True
+        )
+        T.check(f"{label}: exit 2", proc.returncode == 2, text(proc))
+        T.check(f"{label}: names pipeline.plan.approval", b"pipeline.plan.approval is missing" in proc.stderr)
+        T.check(f"{label}: no output file, the stale one removed", result is None)
     head = box.commit({CONFIG: config("agent")})
     for label, args in (
         ("no --base", ["--head", head]),

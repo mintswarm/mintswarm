@@ -34,23 +34,24 @@ HELPER = HERE / "commit.py"
 HOOKS = HERE / "hooks"
 SOURCE = HERE.parent.parent
 UNFORMATTED = "x  =  [1,2 ,\n 3]\n"
-FIXTURE_CONFIG = """gates:
-  run:
-    - name: python-format
-      command: "black --check ."
-  format:
-    - name: python-format
-      command: "black ."
-      paths: ["**/*.py"]
-      gate: python-format
-    - name: broken
-      command: "exit 3"
-      paths: ["fail/**"]
-      gate: python-format
-    - name: web-stub
-      command: "touch '{marker}'"
-      paths: ["web/**"]
-      gate: python-format
+FIXTURE_CONFIG = """pipeline:
+  gates:
+    run:
+      - name: python-format
+        command: "black --check ."
+    format:
+      - name: python-format
+        command: "black ."
+        paths: ["**/*.py"]
+        gate: python-format
+      - name: broken
+        command: "exit 3"
+        paths: ["fail/**"]
+        gate: python-format
+      - name: web-stub
+        command: "touch '{marker}'"
+        paths: ["web/**"]
+        gate: python-format
 """
 
 
@@ -268,11 +269,13 @@ def live_formatters():
 def case_live_config(_: Fixture) -> None:
     helper, formatters = live_formatters()
     names = [f["name"] for f in formatters]
-    expect(sorted(names) == ["python-format", "rust-format", "typescript-format"], f"gates.format names {names}")
+    expect(
+        sorted(names) == ["python-format", "rust-format", "typescript-format"], f"pipeline.gates.format names {names}"
+    )
     config = helper.yaml_to_json((SOURCE / ".mintswarm" / "config.yaml").read_bytes(), "the source config")
-    gates = {gate.get("name") for gate in config["gates"]["run"]}
-    for entry in config["gates"]["format"]:
-        expect(entry.get("gate") in gates, f"{entry.get('name')} names no gates.run entry")
+    gates = {gate.get("name") for gate in config["pipeline"]["gates"]["run"]}
+    for entry in config["pipeline"]["gates"]["format"]:
+        expect(entry.get("gate") in gates, f"{entry.get('name')} names no pipeline.gates.run entry")
 
 
 def case_live_selection(_: Fixture) -> None:
