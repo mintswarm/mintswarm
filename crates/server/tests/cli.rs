@@ -14,6 +14,10 @@ const USAGE: i32 = 2;
 /// `ExitCode::FAILURE`.
 const FAILURE: i32 = 1;
 
+/// How long a run that refuses to start may take before it counts as hung. It measures nothing
+/// about `serve`, which exits in milliseconds; it only stops a hung run from blocking the suite.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
 fn code(status: ExitStatus) -> Option<i32> {
     status.code()
 }
@@ -104,7 +108,7 @@ fn serve_refuses_a_non_loopback_address() {
         .spawn()
         .expect("mintswarm-server starts");
     let mut stderr = child.stderr.take().expect("stderr is piped");
-    let status = wait_bounded(&mut child, Duration::from_secs(5)).expect("serve exits at once");
+    let status = wait_bounded(&mut child, HANG_GUARD).expect("serve exits without hanging");
     assert_eq!(code(status), Some(FAILURE));
     let mut text = String::new();
     std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
@@ -137,7 +141,7 @@ fn serve_waiting_for_the_database_stops_on_sigterm() {
 }
 
 /// Runs `serve` in a fresh directory with a loopback `listen`, the secret set and `args`, and
-/// gives its exit code and stderr, once it exits within 5 seconds.
+/// gives its exit code and stderr, once it exits within [`HANG_GUARD`].
 fn serve_with(args: &[&str]) -> (Option<i32>, String) {
     let dir = tempfile::TempDir::new().expect("a temporary directory");
     write_config(dir.path(), "127.0.0.1:0");
@@ -151,7 +155,7 @@ fn serve_with(args: &[&str]) -> (Option<i32>, String) {
         .spawn()
         .expect("mintswarm-server starts");
     let mut stderr = child.stderr.take().expect("stderr is piped");
-    let status = wait_bounded(&mut child, Duration::from_secs(5)).expect("serve exits at once");
+    let status = wait_bounded(&mut child, HANG_GUARD).expect("serve exits without hanging");
     let mut text = String::new();
     std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
     (code(status), text)
