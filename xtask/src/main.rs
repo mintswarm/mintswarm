@@ -40,3 +40,33 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_root;
+
+    /// The quoted value of `key = "…"` on its own line in a TOML file.
+    fn value(file: &str, key: &str) -> String {
+        let text =
+            std::fs::read_to_string(workspace_root().join(file)).expect("the file is readable");
+        text.lines()
+            .find_map(|line| {
+                let rest = line
+                    .trim()
+                    .strip_prefix(key)?
+                    .trim_start()
+                    .strip_prefix('=')?;
+                Some(rest.trim().trim_matches('"').to_owned())
+            })
+            .unwrap_or_else(|| panic!("{file} has no {key}"))
+    }
+
+    /// `rust-version` repeats the toolchain's channel for Cargo; the two never differ.
+    #[test]
+    fn rust_version_is_the_pinned_toolchain() {
+        assert_eq!(
+            value("Cargo.toml", "rust-version"),
+            value("rust-toolchain.toml", "channel")
+        );
+    }
+}

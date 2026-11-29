@@ -17,6 +17,8 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# Equal to the channel rust-toolchain.toml pins; an xtask test fails when they differ.
+rust-version = "1.89"
 license = "FSL-1.1-ALv2"
 
 [workspace.dependencies]
