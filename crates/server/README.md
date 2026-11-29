@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, `migrate` applies its database migrations, and `webhooks` receives the GitHub App's webhooks and appends each verified delivery to a log file, so a session can watch the log instead of polling GitHub.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; and `webhooks` receives the same webhooks and appends each verified delivery to a log file.
 
 ## Running the control plane
 
@@ -8,18 +8,20 @@ The control-plane server binary. `serve` runs the control plane, `migrate` appli
 mintswarm-server serve --config mintswarm.yaml
 ```
 
-`--config` defaults to `mintswarm.yaml` in the current directory. On start, `serve`:
+`--config` defaults to `mintswarm.yaml` in the current directory; `mintswarm-server serve --help` lists the other options and their defaults. On start, `serve`:
 
-1. loads the settings and refuses a `listen` address that is not loopback (see below);
-2. binds `listen` and prints `mintswarm-server serve: listening on http://<addr>` on stderr;
-3. takes the leader lock, a Postgres session advisory lock held on a connection of its own;
-4. applies the database migrations, as `migrate` does;
-5. makes the `projects` rows match `projects:` in the settings;
-6. starts the readiness probe.
+1. loads the settings and refuses a `listen` or `--watch-listen` address that is not loopback (see below), and a zero retention bound;
+2. loads the webhook secret, as `webhooks` does (see [The webhook secret](#the-webhook-secret));
+3. binds `listen` and `--watch-listen`, and prints `mintswarm-server serve: listening on http://<addr>` and `mintswarm-server serve: serving the watch on http://<addr>` on stderr;
+4. starts receiving webhooks on `listen`, and waits for the watch log's tables, trying every second, then ingests, prunes and serves the watch (see [Webhooks and the watch](#webhooks-and-the-watch));
+5. takes the leader lock, a Postgres session advisory lock held on a connection of its own;
+6. applies the database migrations, as `migrate` does;
+7. makes the `projects` rows match `projects:` in the settings;
+8. starts the readiness probe.
 
-Only one instance leads at a time. A second `serve` against the same database is a standby: it tries for the lock every second and answers `/readyz` with `503` until the leader's database session ends, then takes over and goes through steps 4 to 6. While the database cannot be reached, `serve` keeps trying every second instead of exiting. A leader whose lock session ends or stops answering exits 1, so it must run under a supervisor that restarts it, such as compose with a restart policy; it comes back as a standby.
+Only one instance leads at a time. A second `serve` against the same database is a standby: it tries for the lock every second and answers `/readyz` with `503` until the leader's database session ends, then takes over and goes through steps 6 to 8. A standby still takes part in steps 3 and 4: it receives webhooks, and ingests and serves the watch once the leader's migrations have made the watch log's tables. Until they exist, verified deliveries wait in the receiver's queue and watch calls wait for the listener to start serving. While the database cannot be reached, `serve` keeps trying every second instead of exiting. A leader whose lock session ends or stops answering exits 1, so it must run under a supervisor that restarts it, such as compose with a restart policy; it comes back as a standby.
 
-It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader, then stops serving, releases the lock and exits 0. It exits 1 on a settings error, a refused address, a failed migration or reconciliation, or a lost lock.
+It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops serving HTTP, waiting for the requests in progress for at most twice `--read-timeout`; closes the receiver's queue and drains it into the watch log, for at most twice `--read-timeout` again, after which every delivery still queued is reported on stderr as not stored; stops the watch listener, ending open `Subscribe` streams with `UNAVAILABLE`; releases the lock and exits 0. A stop therefore takes at most four times `--read-timeout`, 40 seconds by default. It exits 1 on a settings error, a missing or empty webhook secret, a refused address or watch address, a zero retention bound, a failed migration or reconciliation, a lost lock, a watch log recreated under it, or a watch listener that fails.
 
 ### Health
 
@@ -28,7 +30,17 @@ It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader, then stops serving,
 
 ### Listening only on loopback
 
-No auth provider exists yet, so nothing could check who calls the plane. `serve` therefore refuses a `listen` address that is not loopback, such as `0.0.0.0:8080`, with `no auth provider is configured, so serve listens only on a loopback address`, and exits 1 before connecting to anything.
+No auth provider exists yet, so nothing could check who calls the plane. `serve` therefore refuses a `listen` address that is not loopback, such as `0.0.0.0:8080`, with `no auth provider is configured, so serve listens only on a loopback address`, and exits 1 before connecting to anything. It refuses a `--watch-listen` address that is not loopback the same way, with a message naming loopback, and there is no override.
+
+### Webhooks and the watch
+
+- **The receiver.** `serve` serves the same receiver as `webhooks` on `listen`, beside the health routes, with the same secret and bounds options: the role paths and `/github/webhook` (see [Receiving webhooks](#receiving-webhooks)), the signature check, `401`, `413`, `408` and `429`, and the unexpected-event warning. A verified delivery is answered `202` at once and queued; `--max-queued` bounds how many wait while the watch log opens or an append is retried.
+- **Ingest.** Each queued delivery is normalised into a `github.webhook` event and appended to the watch log in Postgres in one transaction. An append that fails on a lost connection or another transient database error is retried every second for up to 30 seconds. A delivery not stored after its `202`, because its append failed or its body is not a JSON object, is reported on stderr as one JSON line, such as `{"received_at":"…","error":"the watch log store failed: …","app":"keeper","delivery":"…","event":"…"}`, and must be redelivered by hand; a redelivery is safe, since a delivery id is stored once.
+- **Across instances.** Every instance ingests what it receives; the store's advisory lock orders the appends, and each instance reads the store's head every second, so a watch client on any instance sees what every instance ingested within about a second. Every instance also prunes, under the same lock.
+- **Senders.** Each event's sender is classed SELF when it is one of the `--self-login` logins, compared without case, else APP for a bot and PERSON otherwise. No sender is classed MAINTAINER yet.
+- **The watch listener.** `--watch-listen` serves the watch service, `mintswarm.watch.v1.WatchService`, as gRPC over cleartext HTTP/2, with HTTP/2 keepalive pings every 20 seconds and a 20-second timeout. gRPC is not served on `listen`.
+- **Pruning.** The log is pruned to `--retention-age` and `--retention-events` at start and every 10 minutes. Both bounds must be positive, and there is no unlimited form.
+- **Store reports.** A failed prune, the head reads starting to fail or recovering, and the watch log not opening yet are each one JSON line on stderr, such as `{"at":"…","watch_log":"waiting_to_open","error":"…"}`. A watch log recreated under a running `serve` ends it with exit 1, so its supervisor restarts it on the new store.
 
 ### The settings
 
@@ -71,7 +83,8 @@ It applies the migrations built into the binary to the database of the settings,
 mintswarm-server webhooks --listen 127.0.0.1:8787 --log ~/.local/state/mintswarm/webhooks.jsonl
 ```
 
-- It accepts `POST /github/webhook` and checks `X-Hub-Signature-256` against the webhook secret in constant time.
+- It accepts `POST /github/webhook/bee`, `/github/webhook/keeper` and `/github/webhook/envoy`, one path per GitHub App role, and `POST /github/webhook` as the keeper's. All of them share one webhook secret, and it checks `X-Hub-Signature-256` against it in constant time.
+- The path says which App sent the delivery. Every App is expected to send `installation`, `installation_repositories`, `github_app_authorization` and `ping`, and the keeper also the events of its subscription (see [Setting up the GitHub App](#setting-up-the-github-app)). A verified event its App is not expected to send is still accepted and logged, with one stderr line, as a likely App misconfiguration: `{"received_at":"…","warning":"unexpected_event","app":"bee","delivery":"…","event":"issues"}`.
 - A verified delivery is answered `202` at once and put on a queue as it came; only the signature check runs before the answer. A separate task builds each delivery's JSON line and drains the queue to the `--log` file, one line per delivery. The file is opened in append mode and created if absent; its directory must exist.
 - A missing or bad signature gets `401` and one JSON line on stderr without the body, such as `{"received_at":"…","rejected":"bad_signature","delivery":"…","event":"ping"}`.
 - A body over 25 MiB gets `413` and is not logged.
@@ -80,7 +93,7 @@ mintswarm-server webhooks --listen 127.0.0.1:8787 --log ~/.local/state/mintswarm
   - `--max-in-flight` (default 16): the most requests whose bodies are read and checked at once. A request holds its body, up to 25 MiB, until its signature is checked, so this bounds what callers without the secret can make the receiver hold: 16 x 25 MiB = 400 MiB. GitHub sends each delivery as one request and the receiver answers as soon as the signature is checked, so GitHub's own requests rarely overlap. One request more gets `429 Too Many Requests` before its body is read.
   - `--max-queued` (default 256): the most verified deliveries waiting for the log. Only deliveries with a valid signature are queued, and the writer only falls behind while the disk stalls; 256 covers a burst such as a push that updates many pull requests at once. A verified delivery that finds the queue full gets `429`, plus a stderr line with `"rejected":"queue_full"`, and GitHub shows it as failed, to be redelivered by hand.
   - `--read-timeout` (default 10 seconds): how long a request may take, from taking its place among `--max-in-flight` to its answer, most of which is reading the body. The default is GitHub's own delivery timeout: GitHub gives up on a delivery not answered within 10 seconds and shows it as failed, so a request still arriving after that is either not from GitHub or one GitHub no longer waits for. A slower request gets `408 Request Timeout` and a stderr line with `"rejected":"read_timeout"`, and gives its place back, so callers that send headers and then stall cannot hold every place and make GitHub's deliveries get `429`.
-- Every event is logged, `ping` and unknown ones included.
+- Every verified event is logged, `ping` and unexpected ones included.
 - On start it prints one line on stderr with the address and the log path; on a secret, log or address error it exits 1 before listening. A usage error, such as `--secret-env` with `--key-store` or a bound of 0, exits 2.
 - It runs until Ctrl-C (SIGINT) or SIGTERM. It then stops accepting and waits for the requests in progress, for at most twice `--read-timeout` (20 seconds by default): one `--read-timeout` for a request head still arriving when the stop came, since the read timeout only starts once the head is complete, and one for the body read after it. A second Ctrl-C or SIGTERM ends the wait at once. Requests still open when the wait ends, such as a connection that stalled part-way through its head, are left unanswered; one of them that passes its signature check after that gets `500` and a stderr line with `"error":"the log writer has stopped"`. Either way it then drains the queue, so every delivery answered `202` is in the log, or reported on stderr if its write failed, and exits 0. Its last stderr line says how the stop ended: every request answered, the deadline passed, or a second signal came. If the log writer failed instead, for example by panicking, deliveries it still held were answered `202` but may be missing from the log, and every verified delivery after it failed got `500` and a stderr line with `"error":"the log writer has stopped"`; the stop then ends with a stderr line saying the log writer failed, and exits 1. SIGKILL skips all this: deliveries still queued are lost, and GitHub shows them as delivered.
 - The log is never rotated. To start a new one, stop the receiver, move the file and start it again.
@@ -140,7 +153,7 @@ GitHub must reach the receiver over HTTPS. Use one of these forwarders.
 - **smee.io** (no account). Open <https://smee.io/new> to get a channel URL, then run:
 
   ```sh
-  npx smee-client --url https://smee.io/<channel> --target http://127.0.0.1:8787/github/webhook
+  npx smee-client --url https://smee.io/<channel> --target http://127.0.0.1:8787/github/webhook/keeper
   ```
 
   smee.io sees every payload, and anyone who has the channel URL can read the stream, so the channel URL is the only secret: keep it out of issues, logs and recordings. The signature still protects the receiver from forged deliveries. If every delivery through smee gets `401` while a direct `curl` with a correct signature gets `202`, the forwarder changed the body; switch to ngrok.
@@ -151,7 +164,7 @@ GitHub must reach the receiver over HTTPS. Use one of these forwarders.
   ngrok http 127.0.0.1:8787
   ```
 
-  The webhook URL is the `https://…` forwarding address it prints, followed by `/github/webhook`. Without a reserved domain the address changes on every start, and the App's webhook URL must be updated. With a reserved domain, compose runs the agent and the receiver together; see [Running it with compose](#running-it-with-compose).
+  The webhook URL is the `https://…` forwarding address it prints, followed by `/github/webhook/keeper`. Without a reserved domain the address changes on every start, and the App's webhook URL must be updated. With a reserved domain, compose runs the agent and the receiver together; see [Running it with compose](#running-it-with-compose).
 
 ## Setting up the GitHub App
 
@@ -160,7 +173,7 @@ The webhook goes to the keeper App, the control plane's identity (see `.mintswar
 In the keeper App's settings (**Settings → Developer settings → GitHub Apps → the App → General**):
 
 1. Tick **Active** under **Webhook**.
-2. Set **Webhook URL** to the forwarder's URL ending in `/github/webhook`.
+2. Set **Webhook URL** to the forwarder's URL ending in `/github/webhook/keeper`. A URL ending in `/github/webhook` still works, as the keeper's.
 3. Set **Webhook secret** to the secret the receiver reads.
 4. Under **Permissions & events → Subscribe to events**, subscribe to:
    - Issues
