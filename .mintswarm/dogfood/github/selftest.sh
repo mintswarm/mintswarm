@@ -3064,16 +3064,17 @@ glossary_fixture() {  # glossary_fixture N [PULL_JQ [FILES_JSON [COMMENTS_JQ]]]:
   fixture "$n" "map(. + {user: {login: \"mintswarm-dev-bee[bot]\"}, created_at: \"2026-11-23T12:00:00Z\",
       labels: [{name: \"mintswarm\"}, {name: \"mintswarm:glossary\"}],
       body: \"<!-- mintswarm: glossary -->\nGlossary changes.\n\nSource: https://github.com/mintswarm/mintswarm/issues/7#issuecomment-777\n\"}
-    | .head.ref = \"mintswarm/glossary-$n\") | ${2:-.}" '.' '[]' "${4:-[]}"
+    | .head.ref = \"mintswarm-glossary/$n\") | ${2:-.}" '.' '[]' "${4:-[]}"
   local files='[{"filename": ".mintswarm/glossary.yaml", "status": "modified"}]'
   stub_update pull-files '.[$n] = $f' --arg n "$n" --argjson f "${3:-$files}"
 }
-glossary_merged() {
-  land 170 --sha "$(sha_of 170)" --glossary > "$sandbox/land170.out" 2>&1 || { cat "$sandbox/land170.out"; return 1; }
-  grep -qxF "merged #170 at $(sha_of 170)" "$sandbox/land170.out"
+glossary_merged() {  # glossary_merged N: land.py N --glossary merges it
+  local n="$1"
+  land "$n" --sha "$(sha_of "$n")" --glossary > "$sandbox/land$n.out" 2>&1 || { cat "$sandbox/land$n.out"; return 1; }
+  grep -qxF "merged #$n at $(sha_of "$n")" "$sandbox/land$n.out"
 }
 glossary_fixture 170
-check "land.py --glossary merges a glossary PR with no approval steer" glossary_merged
+check "land.py --glossary merges a glossary PR with no approval steer" glossary_merged 170
 check "with one PUT to pulls/170/merge" eq "$(merge_calls 170)" 1
 glossary_fixture 171
 check "without --glossary the same PR needs an approval steer" \
@@ -3090,9 +3091,15 @@ check "--glossary refuses a source that a bot wrote" \
 glossary_fixture 175 '.' '' '[{id: 600, created_at: "2026-11-23T13:00:00Z", user: {login: "zmij", type: "User"}, body: "wait"}]'
 check "--glossary refuses a PR a person commented on" \
   refused_land "a steer by zmij is on the PR" 175 --glossary
-glossary_fixture 176 'map(.labels = [{name: "mintswarm"}])'
-check "--glossary refuses a PR without the mintswarm:glossary label" \
-  refused_land "the PR has no mintswarm:glossary label" 176 --glossary
+glossary_fixture 177 'map(.labels = [{name: "mintswarm"}])'
+check "--glossary lands a PR without the mintswarm:glossary label: the label is decoration" glossary_merged 177
+check "with one PUT to pulls/177/merge" eq "$(merge_calls 177)" 1
+glossary_fixture 178 'map(.head.ref = "mintswarm/glossary-178")'
+check "--glossary refuses a mintswarm/* head" \
+  refused_land "the head branch 'mintswarm/glossary-178' is not a mintswarm-glossary/* branch" 178 --glossary
+glossary_fixture 179
+check "without --glossary a mintswarm-glossary/* head is refused" \
+  refused_land "the head branch 'mintswarm-glossary/179' is not a mintswarm/* branch" 179
 
 fixture 91
 land_dry() {

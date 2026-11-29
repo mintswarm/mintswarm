@@ -6,13 +6,17 @@
 //!   the repository has no glossary, and 2, with one `glossary: ` line on stderr, on a usage
 //!   error. A file that isn't a glossary is a problem, not a usage error, so every file's
 //!   problems are reported in one run.
-//! - `propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm/glossary-NAME
+//! - `propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME
 //!   --repo OWNER/NAME --source URL [--title TITLE]` applies a set of glossary changes to
 //!   `.mintswarm/glossary.yaml` as it is at the base commit, checks the result, commits it on
 //!   the base without touching the working tree, pushes the branch and opens a ready PR into
 //!   BRANCH labelled `mintswarm:glossary`, citing the source. It prints the PR's URL. The token
 //!   is a short-lived one of the runner App, from `MSW_TOKEN`; the tool never mints one. A
 //!   result that fails the checks prints its problems and exits 1 with nothing committed.
+//!
+//! What qualifies a PR for the glossary workflow is its branch: a ruleset lets only the runner
+//! App write `mintswarm-glossary/*` branches. The label is decoration, so people can tell the
+//! workflow's PRs apart; anyone with triage can add a label, so nothing relies on it.
 //!
 //! The changes file holds `terms`, entries to add or replace (matched by term, ignoring case),
 //! and `remove`, the terms to delete. The file is edited entry by entry, so its comments and
@@ -38,12 +42,13 @@ use serde_json::Value;
 use crate::exec::git::{FileChange, GitStore};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool glossary check\n       mintswarm-runner tool glossary propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm/glossary-NAME --repo OWNER/NAME --source URL [--title TITLE]";
+pub const USAGE: &str = "usage: mintswarm-runner tool glossary check\n       mintswarm-runner tool glossary propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]";
 
-/// The label that marks a PR for the glossary workflow.
+/// The label a proposal's PR carries: decoration, so people can tell the workflow's PRs apart.
+/// Nothing relies on it; the branch, under [`BRANCH_PREFIX`], is what qualifies a PR.
 pub const LABEL: &str = "mintswarm:glossary";
-/// The prefix of every branch a proposal pushes.
-pub const BRANCH_PREFIX: &str = "mintswarm/glossary-";
+/// The prefix of every branch a proposal pushes: a namespace only the runner App can write.
+pub const BRANCH_PREFIX: &str = "mintswarm-glossary/";
 /// The marker line every proposal's PR body carries.
 pub const MARKER: &str = "<!-- mintswarm: glossary -->";
 
@@ -705,7 +710,7 @@ mod tests {
             "--into",
             "work",
             "--branch",
-            "mintswarm/glossary-x",
+            "mintswarm-glossary/x",
             "--repo",
             "acme/w",
             "--source",

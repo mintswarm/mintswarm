@@ -105,7 +105,7 @@ enum Tool {
     #[command(
         name = "glossary",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool glossary (check | propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm/glossary-NAME --repo OWNER/NAME --source URL [--title TITLE])"
+        override_usage = "mintswarm-runner tool glossary (check | propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE])"
     )]
     Glossary {
         /// The tool's arguments, checked by the tool itself

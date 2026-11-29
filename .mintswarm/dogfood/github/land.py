@@ -60,7 +60,8 @@ bytecode) from the project-setup.yaml beside it.
 Checks, all made with the keeper's token; every failure is collected and
 printed on stderr, and nothing is merged unless all of them hold:
 
-- pulls/PR: open, not a draft, base the work branch, head ref mintswarm/*, head repo
+- pulls/PR: open, not a draft, base the work branch, head ref mintswarm/* (in
+  glossary mode, mintswarm-glossary/* instead), head repo
   mintswarm/mintswarm, head sha equal to SHA; no label named hold; mergeable
   true and mergeable_state not dirty. While mergeable is null on an open PR,
   pulls/PR is read again up to 5 times, $MSW_LAND_RETRY_DELAY seconds apart
@@ -95,8 +96,12 @@ glossary propose` opens, with no approval steer: its approval is upstream, in th
 source it cites. Every check above still holds except the approval steer, which
 is replaced by these:
 
-- the PR carries the label mintswarm:glossary, was opened by the bee, and its
-  head branch is mintswarm/glossary-*;
+- the head branch is mintswarm-glossary/*, in place of mintswarm/*: the
+  mintswarm-glossary-branches ruleset lets only the bee create, update or
+  delete such a branch, so the branch namespace is what qualifies a glossary
+  PR. The label mintswarm:glossary that the tool adds is decoration and is
+  not checked;
+- the PR was opened by the bee;
 - pulls/PR/files, every page: every file (and a rename's previous name) is
   .mintswarm/glossary.yaml or under .mintswarm/glossary/;
 - the body's first line is <!-- mintswarm: glossary -->, and a line
@@ -135,8 +140,7 @@ OWNER, NAME = REPO.split("/")
 BASE = ""
 BRANCH_PREFIX = "mintswarm/"
 HOLD_LABEL = "hold"
-GLOSSARY_LABEL = "mintswarm:glossary"
-GLOSSARY_BRANCH_PREFIX = "mintswarm/glossary-"
+GLOSSARY_BRANCH_PREFIX = "mintswarm-glossary/"
 GLOSSARY_MARKER = "<!-- mintswarm: glossary -->"
 GLOSSARY_FILE = ".mintswarm/glossary.yaml"
 GLOSSARY_DIR = ".mintswarm/glossary/"
@@ -336,8 +340,9 @@ def work_branch() -> str:
         raise UsageError(f"cannot read the work branch: {err}") from None
 
 
-def check_pull(data: dict, sha: str) -> list:
+def check_pull(data: dict, sha: str, glossary: bool = False) -> list:
     reasons = []
+    prefix = GLOSSARY_BRANCH_PREFIX if glossary else BRANCH_PREFIX
     head = data.get("head") or {}
     base = data.get("base") or {}
     head_repo = (head.get("repo") or {}).get("full_name")
@@ -347,8 +352,8 @@ def check_pull(data: dict, sha: str) -> list:
         reasons.append("the PR is a draft")
     if base.get("ref") != BASE:
         reasons.append(f"the PR targets {base.get('ref')!r}, not {BASE}")
-    if not str(head.get("ref") or "").startswith(BRANCH_PREFIX):
-        reasons.append(f"the head branch {head.get('ref')!r} is not a {BRANCH_PREFIX}* branch")
+    if not str(head.get("ref") or "").startswith(prefix):
+        reasons.append(f"the head branch {head.get('ref')!r} is not a {prefix}* branch")
     if head_repo != REPO:
         reasons.append(f"the head branch is in {head_repo!r}, not {REPO}")
     if head.get("sha") != sha:
@@ -533,15 +538,9 @@ def is_glossary_path(name) -> bool:
 def check_glossary(keeper: Keeper, pr: int, data: dict) -> list:
     """The glossary workflow's own conditions, in place of an approval steer."""
     reasons = []
-    labels = [label.get("name") for label in data.get("labels") or [] if isinstance(label, dict)]
-    if GLOSSARY_LABEL not in labels:
-        reasons.append(f"the PR has no {GLOSSARY_LABEL} label")
     opener = str((data.get("user") or {}).get("login") or "")
     if opener != bee_login():
         reasons.append(f"the PR was opened by {opener!r}, not {bee_login()}")
-    head_ref = str((data.get("head") or {}).get("ref") or "")
-    if not head_ref.startswith(GLOSSARY_BRANCH_PREFIX):
-        reasons.append(f"the head branch {head_ref!r} is not a {GLOSSARY_BRANCH_PREFIX}* branch")
     files = []
     for page in keeper.pages(f"repos/{{owner}}/{{repo}}/pulls/{pr}/files"):
         files.extend(page or [])
@@ -614,7 +613,7 @@ def snapshot(data: dict) -> dict:
 def recheck(keeper: Keeper, pr: int, sha: str, before: dict, glossary: bool = False) -> list:
     """Read the PR, its checks, threads and steers again right before the merge: a bypass actor's merge is not re-checked."""
     after = pull(keeper, pr)
-    reasons = check_pull(after, sha)
+    reasons = check_pull(after, sha, glossary)
     old, new = snapshot(before), snapshot(after)
     for field in old:
         if old[field] != new[field]:
@@ -684,7 +683,7 @@ def main(argv: list) -> int:
         config = keeper_config(args.base)
         keeper = Keeper(config, mint(config))
         data = pull_settled(keeper, args.pr, delay)
-        reasons = check_pull(data, args.sha)
+        reasons = check_pull(data, args.sha, args.glossary)
         reasons += check_runs(keeper, args.sha)
         reasons += check_statuses(keeper, args.sha)
         reasons += check_threads(keeper, args.pr)
