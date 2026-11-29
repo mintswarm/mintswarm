@@ -979,6 +979,31 @@ async fn labels_mode_a_later_approve_is_already_decided() {
 }
 
 #[tokio::test]
+async fn labels_mode_an_earlier_colleagues_approve_does_not_hold_the_label_back() {
+    let source = labels_source();
+    let fake = issue(51, PLAN_APPROVED, PackageKind::Plan, &source);
+    add(&fake, 51, COMMAND, COLLEAGUE, 5, "approve");
+    let owner = sender(MAINTAINER, 6);
+    let line = run(&fake, 51, &source, ApprovalCause::Triggered, Some(&owner)).await;
+    let writes = fake.writes();
+    assert_eq!(
+        posts(&writes),
+        [
+            record_body(51, PackageKind::Plan, Ruling::Approved, None, 6),
+            decision::refusal(COMMAND, "the sender is not the issue's owner"),
+        ],
+        "{line}"
+    );
+    assert!(set_backs(&writes).is_empty(), "{line}");
+    assert_eq!(
+        fake.field(&IssueNumber(51), &source).as_deref(),
+        Some(PLAN_APPROVED)
+    );
+    assert_eq!(line["judged"][0]["verdict"], "refused", "{line}");
+    assert_eq!(line["event"], Event::Approved.as_str(), "{line}");
+}
+
+#[tokio::test]
 async fn labels_mode_sets_back_a_label_on_a_design_package() {
     let source = labels_source();
     let mut settings = settings(&source);

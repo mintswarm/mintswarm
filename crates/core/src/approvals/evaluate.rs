@@ -14,9 +14,11 @@
 //!    a carried label sender that passes [`judge::judge_label`] records the approval and runs the
 //!    shared steps; otherwise the value is set back with one set-back answer per current
 //!    package, and under [`ApprovalCause::Opened`] the owner is assigned as on opening. The
-//!    label and the open commands are taken in time order: when a person's `approve` or
+//!    label and the open commands are taken in time order: when the owner's `approve` or
 //!    `reject` still to answer predates the label's delivery, the label is not judged, the value
-//!    is set back, and the commands decide.
+//!    is set back, and the commands decide. A command by anyone else could never decide, so it
+//!    does not hold the label back. The delivery's time is when the plane received it, an upper
+//!    bound on when the label was set.
 //! 5. Only when [`judge::needs_approver`] says a person's `approve` or `reject` is still to
 //!    answer, or a label is judged, read the issue's owner up its parent chain, then the owner's
 //!    role; each is read once.
@@ -340,11 +342,9 @@ where
         } else {
             let reason = match label {
                 None => Some(UNREAD_SENDER.to_owned()),
-                Some(sender) if judge::decision_before(comments, &self_logins, &sender.at) => {
-                    Some(COMMAND_FIRST.to_owned())
-                }
                 Some(sender) => {
                     let approver = reads.approver(tracker, &read.issue).await?;
+                    let owner = approver.as_ref().map(|(login, _)| login);
                     let facts = Facts {
                         issue: &read.issue,
                         comments,
@@ -354,7 +354,9 @@ where
                         actions: &settings.actions,
                         self_logins: &self_logins,
                     };
+                    let first = judge::decision_before(comments, &self_logins, owner, &sender.at);
                     match judge::judge_label(&facts, sender).map_err(|error| error.to_string())? {
+                        _ if first => Some(COMMAND_FIRST.to_owned()),
                         Err(refusal) => Some(refusal.reason()),
                         Ok(binding) => {
                             let package = comments

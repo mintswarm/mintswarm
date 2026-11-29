@@ -300,13 +300,25 @@ pub fn needs_approver(comments: &[Comment], self_logins: &[Login]) -> bool {
         .any(|(_, reading, bot)| !bot && is_decision(reading))
 }
 
-/// Whether a person's `approve` or `reject` still to answer was posted before `at`, the RFC 3339
-/// strings compared: such a command, not a label set after it, decides the package.
-pub fn decision_before(comments: &[Comment], self_logins: &[Login], at: &str) -> bool {
+/// Whether an `approve` or `reject` that could decide is still to answer and was posted before
+/// `at`, the RFC 3339 strings compared: such a command, not a label set after it, decides the
+/// package. Only a person's command by `approver`, the issue's owner, compared ASCII
+/// case-insensitively, can decide; with no owner, none can.
+pub fn decision_before(
+    comments: &[Comment],
+    self_logins: &[Login],
+    approver: Option<&Login>,
+    at: &str,
+) -> bool {
+    let Some(approver) = approver else {
+        return false;
+    };
     open_commands(comments, self_logins)
         .iter()
         .any(|(comment, reading, bot)| {
-            !bot && is_decision(reading) && comment.created_at.as_str() < at
+            !bot && is_decision(reading)
+                && comment.author.0.eq_ignore_ascii_case(&approver.0)
+                && comment.created_at.as_str() < at
         })
 }
 

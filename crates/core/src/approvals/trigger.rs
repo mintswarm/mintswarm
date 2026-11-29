@@ -53,7 +53,7 @@ pub struct Sender {
     /// Whether the actor is anything but a person's account.
     pub is_bot: bool,
     /// When the plane received the delivery, in RFC 3339 to the whole second, as a comment's
-    /// `created_at` is given.
+    /// `created_at` is given: the receipt time, an upper bound on when the label was set.
     pub at: String,
 }
 
