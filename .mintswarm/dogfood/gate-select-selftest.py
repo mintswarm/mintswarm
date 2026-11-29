@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+"""Self-test for the merge-base helper gate-select.sh, run by the gate-select-selftest gate.
+
+    gate-select-selftest.py
+
+Each case builds a scratch git repository under build/gate-select-selftest/<run>/<case>/ of this
+repository, with `/build/` in its .gitignore, and runs .mintswarm/dogfood/gate-select.sh in it
+with stub `cargo` and `rustup` first on PATH. The environment is neutral: no GIT_* variables, no
+global or system git config, pinned identities, and HOME and TMPDIR inside the case's directory.
+
+The stubs, written once per run under <run>/bin, are Python scripts that count their calls and take their behaviour from files in the
+case's control directory: `<stub>.block` and `<stub>.grandchild` list the calls that wait for a
+`<stub>.release.<n>` file or start a long-lived grandchild, `<stub>.exit` holds an exit code. Each
+call writes `<stub>.pid.<n>`, then `<stub>.started.<n>`, which the cases wait on as handshakes,
+never on sleeps. Stub `cargo` writes $CARGO_TARGET_DIR/debug/mintswarm-runner, a stub tool that
+prints the commit it was built from, its working directory and its arguments on stdout, one fixed
+line on stderr, and exits with the code in `tool.exit` (0 when absent).
+
+The cases cover the helper's protocol, pass-through, locks, bounded steps, crash leftovers and
+pruning. After each case the scratch repository shows nothing outside build/ in
+`git status --porcelain --untracked-files=all`; every process a case started is reaped or killed
+by process group. Prints one line per case; exits 0 only when every case passes, the whole run
+takes under 120 s and this repository's `git status --porcelain --untracked-files=all` is the
+same afterwards, 1 otherwise. The run directory is removed when every case passes. Needs git,
+bash, ps and python3 on PATH.
+"""
+
+import fcntl
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+HELPER = HERE / "gate-select.sh"
+SOURCE = HERE.parent.parent
+TOOL = "gate-select-selftest"
+LIMIT = 120
+WAIT = 60
+
+sys.dont_write_bytecode = True  # leave no __pycache__ next to errors.py
+_spec = importlib.util.spec_from_file_location("msw_dogfood_errors", HERE / "errors.py")
+errors = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(errors)
+
+STUB = """#!{python}
+import fcntl, os, subprocess, sys, time
+
+TOOL = {tool}
+name = os.path.basename(sys.argv[0])
+ctl = os.environ["GATE_SELECT_STUB_DIR"]
+
+
+def path(leaf):
+    return os.path.join(ctl, leaf)
+
+
+def setting(key, default):
+    try:
+        with open(path(name + "." + key)) as handle:
+            return handle.read().split()
+    except FileNotFoundError:
+        return default
+
+
+def write(leaf, text):
+    with open(path(leaf), "w") as handle:
+        handle.write(text)
+
+
+with open(path(name + ".count"), "a+") as count:
+    fcntl.flock(count, fcntl.LOCK_EX)
+    count.seek(0)
+    call = len(count.read().splitlines()) + 1
+    count.write(" ".join(sys.argv[1:]) + "\\n")
+write(name + ".pid." + str(call), str(os.getpid()))
+if str(call) in setting("grandchild", []):
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(600)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    write(name + ".grandchild." + str(call), str(child.pid))
+write(name + ".started." + str(call), "")
+if str(call) in setting("block", []):
+    deadline = time.monotonic() + 300
+    while not os.path.exists(path(name + ".release." + str(call))) and time.monotonic() < deadline:
+        time.sleep(0.01)
+code = int(setting("exit", ["0"])[0])
+if code:
+    sys.exit(code)
+if name == "rustup":
+    sys.exit(0 if sys.argv[1:] == ["toolchain", "install"] else 9)
+if sys.argv[1:] != ["build", "--locked", "-p", "mintswarm-runner"]:
+    sys.exit(9)
+commit = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+debug = os.path.join(os.environ["CARGO_TARGET_DIR"], "debug")
+os.makedirs(debug, exist_ok=True)
+binary = os.path.join(debug, "mintswarm-runner")
+with open(binary + ".new", "w") as handle:
+    handle.write(TOOL.replace("@COMMIT@", commit))
+os.chmod(binary + ".new", 0o755)
+os.replace(binary + ".new", binary)
+"""
+
+TOOL_STUB = """#!{python}
+import json, os, sys
+
+sys.stdout.write("commit=@COMMIT@\\ncwd=" + os.getcwd() + "\\nargs=" + json.dumps(sys.argv[1:]) + "\\n")
+sys.stderr.write("stub tool stderr\\n")
+try:
+    with open(os.path.join(os.environ["GATE_SELECT_STUB_DIR"], "tool.exit")) as handle:
+        code = int(handle.read())
+except FileNotFoundError:
+    code = 0
+sys.exit(code)
+"""
+
+
+class Failed(errors.DomainError):
+    """A case's expectation does not hold."""
+
+
+def expect(condition: bool, message: str) -> None:
+    if not condition:
+        raise Failed(message)
+
+
+def gone(pid: int) -> bool:
+    """Whether pid has exited, a zombie counting as exited; waits up to 10 s."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+        ).stdout.strip()
+        if not state or state.startswith("Z"):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def kill_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+class Run:
+    """One helper process, in its own session, with stdout and stderr in files."""
+
+    def __init__(self, case, args, extra_env, cwd):
+        case.runs += 1
+        stem = case.base / f"run{case.runs}"
+        self.out_path = Path(f"{stem}.out")
+        self.err_path = Path(f"{stem}.err")
+        env = dict(case.env)
+        env.update(extra_env or {})
+        with open(self.out_path, "wb") as out, open(self.err_path, "wb") as err:
+            self.proc = subprocess.Popen(
+                ["bash", str(HELPER), *args],
+                cwd=cwd or case.repo,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                start_new_session=True,
+            )
+        self.started = time.monotonic()
+        case.started.append(self)
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def finish(self, timeout=WAIT) -> tuple:
+        try:
+            code = self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            kill_group(self.proc.pid)
+            self.proc.wait()
+            raise Failed(f"the helper did not finish within {timeout} s") from exc
+        return code, self.out_path.read_bytes(), self.err_path.read_bytes()
+
+
+class Case:
+    """A scratch repository with linear commits c[0] to c[5], stubs and a control directory."""
+
+    def __init__(self, base: Path, stubs: Path):
+        self.base = base
+        self.repo = base / "repo"
+        self.ctl = base / "ctl"
+        self.stubs = stubs
+        self.runs = 0
+        self.started = []
+        self.held = []
+        home = base / "home"
+        tmp = base / "tmp"
+        for directory in (self.repo, self.ctl, home, tmp):
+            directory.mkdir(parents=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "MSW_GATE_SELECT_", "CARGO_"))}
+        env.update(
+            PATH=f"{self.stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+            HOME=str(home),
+            TMPDIR=str(tmp),
+            XDG_CONFIG_HOME=str(home / ".config"),
+            XDG_CACHE_HOME=str(home / ".cache"),
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_EDITOR="true",
+            PYTHONDONTWRITEBYTECODE="1",
+            GIT_AUTHOR_NAME="Self Test",
+            GIT_AUTHOR_EMAIL="selftest@example.invalid",
+            GIT_AUTHOR_DATE="2026-01-01T00:00:00Z",
+            GIT_COMMITTER_NAME="Self Test",
+            GIT_COMMITTER_EMAIL="selftest@example.invalid",
+            GIT_COMMITTER_DATE="2026-01-01T00:00:00Z",
+            GATE_SELECT_STUB_DIR=str(self.ctl),
+        )
+        self.env = env
+        self.git("init", "-q", "-b", "trunk")
+        self.write(".gitignore", "/build/\n")
+        self.write("sub/keep", "kept\n")
+        self.c = []
+        for n in range(6):
+            self.write("file.txt", f"{n}\n")
+            self.git("add", ".gitignore", "sub/keep", "file.txt")
+            self.git("commit", "-q", "-m", f"c{n}")
+            self.c.append(self.head())
+        self.root = self.repo / "build" / "gate-select"
+
+    def write(self, name: str, text: str) -> None:
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def git(self, *args, cwd=None) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd or self.repo,
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise Failed(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+        return proc.stdout
+
+    def head(self) -> str:
+        return self.git("rev-parse", "HEAD").strip()
+
+    def start(self, *args, extra_env=None, cwd=None) -> Run:
+        return Run(self, args, extra_env, cwd)
+
+    def helper(self, *args, extra_env=None, cwd=None) -> tuple:
+        return self.start(*args, extra_env=extra_env, cwd=cwd).finish()
+
+    def select(self, commit: str, *rest, extra_env=None) -> Run:
+        return self.start("--protocol", "1", "--base", commit, "--head", commit, *rest, extra_env=extra_env)
+
+    def control(self, leaf: str, text: str) -> None:
+        (self.ctl / leaf).write_text(text)
+
+    def release(self, stub: str, call: int) -> None:
+        self.control(f"{stub}.release.{call}", "")
+
+    def calls(self, stub: str) -> int:
+        path = self.ctl / f"{stub}.count"
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
+    def pid(self, stub: str, kind: str, call: int) -> int:
+        return int((self.ctl / f"{stub}.{kind}.{call}").read_text())
+
+    def wait_for(self, leaf: str, run: Run) -> None:
+        """Handshake: wait for the control file leaf, failing as soon as run exits."""
+        path = self.ctl / leaf
+        deadline = time.monotonic() + WAIT
+        while not path.exists():
+            if not run.alive():
+                raise Failed(f"the helper exited before {leaf}: {run.err_path.read_text()!r}")
+            if time.monotonic() > deadline:
+                raise Failed(f"no {leaf} within {WAIT} s")
+            time.sleep(0.01)
+
+    def hold(self, name: str):
+        """Hold locks/<name> from this process until the case ends."""
+        (self.root / "locks").mkdir(parents=True, exist_ok=True)
+        handle = open(self.root / "locks" / name, "a")
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        self.held.append(handle)
+
+    def mb(self, commit: str) -> Path:
+        return self.root / commit
+
+    def worktrees(self) -> str:
+        return self.git("worktree", "list", "--porcelain")
+
+    def cleanup(self) -> None:
+        for run in self.started:
+            kill_group(run.proc.pid)
+            run.proc.wait()
+        for path in self.ctl.glob("*.pid.*"):
+            kill_group(int(path.read_text()))
+        for path in self.ctl.glob("*.grandchild.*"):
+            try:
+                os.kill(int(path.read_text()), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for handle in self.held:
+            handle.close()
+
+
+def expect_tool(f: Case, out: bytes, commit: str, args, cwd=None) -> None:
+    where = os.path.realpath(cwd or f.repo)
+    argv = json.dumps(["tool", "gate-select", *args])
+    expected = f"commit={commit}\ncwd={where}\nargs={argv}\n".encode()
+    expect(out == expected, f"tool stdout {out!r}, expected {expected!r}")
+
+
+def case_protocol(f: Case) -> None:
+    code, out, err = f.helper("--protocol")
+    expect((code, out, err) == (0, b"1\n", b""), f"--protocol gave {code}, {out!r}, {err!r}")
+
+
+def case_unknown_protocol(f: Case) -> None:
+    code, out, _ = f.helper("--protocol", "2", "--base", f.c[1])
+    expect((code, out) == (3, b""), f"--protocol 2 gave {code}, {out!r}")
+    expect(f.calls("cargo") == 0, "an unknown protocol built")
+
+
+def case_refusals(f: Case) -> None:
+    for args in ((), ("--base", f.c[1]), ("--protocol", "1"), ("--protocol", "1", "--head", f.c[1])):
+        code, out, err = f.helper(*args)
+        expect(code == 2 and out == b"", f"{args} gave {code}, {out!r}")
+        expect(err.startswith(b"gate-select.sh: ") and err.count(b"\n") == 1, f"{args}: stderr {err!r}")
+    code, _, _ = f.helper("--protocol", "1", "--base", f.c[1], extra_env={"MSW_GATE_SELECT_BACKSTOP": "soon"})
+    expect(code == 2, f"a non-numeric backstop gave {code}")
+
+
+def case_passthrough(f: Case) -> None:
+    sub = f.repo / "sub"
+    args = ["--base", f.c[2], "--head", "HEAD", "--tree", f.c[5], "--all"]
+    code, out, _ = f.helper("--protocol", "1", *args, cwd=sub)
+    expect(code == 0, f"first run exited {code}")
+    expect_tool(f, out, f.c[2], args, cwd=sub)
+    f.control("tool.exit", "5")
+    code, out, err = f.helper("--protocol", "1", *args, cwd=sub)
+    expect(code == 5, f"the tool's exit code 5 came back as {code}")
+    expect_tool(f, out, f.c[2], args, cwd=sub)
+    expect(err == b"stub tool stderr\n", f"stderr on an installed-binary run: {err!r}")
+    expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
+
+
+def case_sigkill_release(f: Case) -> None:
+    f.control("cargo.block", "1")
+    holder = f.select(f.c[3])
+    f.wait_for("cargo.started.1", holder)
+    waiter = f.select(f.c[3])
+    expect(waiter.alive(), "the waiter did not wait for the holder")
+    holder.proc.send_signal(signal.SIGKILL)
+    holder.proc.wait()
+    kill_group(holder.proc.pid)
+    kill_group(f.pid("cargo", "pid", 1))
+    code, out, err = waiter.finish()
+    expect(code == 0, f"the waiter exited {code} after the holder died: {err!r}")
+    expect_tool(f, out, f.c[3], ["--base", f.c[3], "--head", f.c[3]])
+    expect(f.calls("cargo") == 2, f"{f.calls('cargo')} builds, expected the waiter's own")
+
+
+def case_take_turns(f: Case) -> None:
+    f.control("cargo.block", "1")
+    first = f.select(f.c[3])
+    f.wait_for("cargo.started.1", first)
+    second = f.select(f.c[3])
+    expect(second.alive(), "the second acquirer did not wait")
+    f.release("cargo", 1)
+    for run in (first, second):
+        code, out, err = run.finish()
+        expect(code == 0, f"an acquirer exited {code}: {err!r}")
+        expect_tool(f, out, f.c[3], ["--base", f.c[3], "--head", f.c[3]])
+    expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
+
+
+def case_two_merge_bases(f: Case) -> None:
+    f.control("cargo.block", "1")
+    first = f.select(f.c[1])
+    f.wait_for("cargo.started.1", first)
+    second = f.select(f.c[2])
+    f.wait_for("rustup.started.2", second)
+    expect(f.calls("cargo") == 1, "the second build did not wait for the target lock")
+    f.release("cargo", 1)
+    for run, commit in ((first, f.c[1]), (second, f.c[2])):
+        code, out, err = run.finish()
+        expect(code == 0, f"the build of {commit} exited {code}: {err!r}")
+        expect_tool(f, out, commit, ["--base", commit, "--head", commit])
+        expect((f.mb(commit) / "mintswarm-runner").is_file(), f"no binary installed for {commit}")
+    expect(f.calls("cargo") == 2, f"{f.calls('cargo')} builds for two merge bases")
+
+
+def case_backstop(f: Case) -> None:
+    f.control("cargo.block", "1")
+    holder = f.select(f.c[3])
+    f.wait_for("cargo.started.1", holder)
+    waiter = f.select(f.c[3], extra_env={"MSW_GATE_SELECT_BACKSTOP": "3"})
+    code, out, err = waiter.finish()
+    elapsed = time.monotonic() - waiter.started
+    expect(holder.alive(), "the holder ended before the waiter")
+    expect(code == 2 and out == b"", f"the waiter gave {code}, {out!r}")
+    expect(elapsed >= 2.9, f"the waiter gave up after {elapsed:.1f} s, before the 3 s backstop")
+    expect(b"gave up waiting for the lock" in err, f"the waiter's stderr: {err!r}")
+    f.release("cargo", 1)
+    code, _, err = holder.finish()
+    expect(code == 0, f"the holder exited {code}: {err!r}")
+
+
+def prune_layout(f: Case) -> None:
+    """Merge bases c1 to c4 installed by hand, last-used newest first: c1, c3, c2, c4 (none)."""
+    now = time.time()
+    for commit, age in ((f.c[1], 100), (f.c[2], 400), (f.c[3], 300), (f.c[4], None)):
+        directory = f.mb(commit)
+        directory.mkdir(parents=True)
+        (directory / "mintswarm-runner").write_text("stale\n")
+        if age is not None:
+            (directory / "last-used").write_text("")
+            os.utime(directory / "last-used", (now - age, now - age))
+    f.git("worktree", "add", "-q", "--detach", str(f.mb(f.c[2]) / "src"), f.c[2])
+    (f.root / "locks").mkdir(exist_ok=True)
+    (f.root / "locks" / f.c[2]).write_text("")
+    (f.root / "not-a-commit").mkdir()
+    (f.root / f"{f.c[1]}.sh").write_text("# a launcher copy\n")
+
+
+def expect_kept(f: Case, kept, removed) -> None:
+    for commit in kept:
+        expect(f.mb(commit).is_dir(), f"pruning removed {commit}")
+    for commit in removed:
+        expect(not f.mb(commit).exists(), f"pruning kept {commit}")
+    expect((f.root / "not-a-commit").is_dir(), "pruning removed a directory not named by a commit")
+    expect((f.root / f"{f.c[1]}.sh").is_file(), "pruning removed a launcher copy")
+    expect((f.root / "locks" / f.c[2]).is_file(), "pruning deleted a lock file")
+    expect(str(f.mb(f.c[2]) / "src") not in f.worktrees(), "a pruned worktree is still registered")
+
+
+def case_prune_keeps_three(f: Case) -> None:
+    prune_layout(f)
+    code, _, err = f.select(f.c[5]).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect_kept(f, [f.c[5], f.c[1], f.c[3]], [f.c[2], f.c[4]])
+
+
+def case_prune_skips_held(f: Case) -> None:
+    prune_layout(f)
+    f.hold(f.c[4])
+    code, _, err = f.select(f.c[5]).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect_kept(f, [f.c[5], f.c[1], f.c[3], f.c[4]], [f.c[2]])
+
+
+def capped(f: Case, stub: str, variable: str) -> tuple:
+    f.control(f"{stub}.block", "1")
+    f.control(f"{stub}.grandchild", "1")
+    run = f.select(f.c[2], extra_env={variable: "2"})
+    code, out, err = run.finish()
+    elapsed = time.monotonic() - run.started
+    expect(code == 2 and out == b"", f"a {stub} past its cap gave {code}, {out!r}")
+    expect(b"cap" in err, f"stderr after the {stub} cap: {err!r}")
+    expect(elapsed < 30, f"the {stub} cap took {elapsed:.1f} s")
+    expect(gone(f.pid(stub, "pid", 1)), f"stub {stub} outlived its cap")
+    expect(gone(f.pid(stub, "grandchild", 1)), f"the grandchild of stub {stub} outlived its cap")
+    return code, err
+
+
+def case_rustup_cap(f: Case) -> None:
+    capped(f, "rustup", "MSW_GATE_SELECT_RUSTUP_CAP")
+    expect(f.calls("cargo") == 0, "the helper built after rustup hit its cap")
+
+
+def case_cargo_cap(f: Case) -> None:
+    capped(f, "cargo", "MSW_GATE_SELECT_BUILD_CAP")
+    expect(not (f.mb(f.c[2]) / "src").exists(), "a timed-out build kept src")
+    expect(not (f.mb(f.c[2]) / "mintswarm-runner").exists(), "a timed-out build installed a binary")
+
+
+def case_interrupted_install(f: Case) -> None:
+    f.control("cargo.block", "1")
+    run = f.select(f.c[2])
+    f.wait_for("cargo.started.1", run)
+    run.proc.send_signal(signal.SIGKILL)
+    run.proc.wait()
+    kill_group(run.proc.pid)
+    kill_group(f.pid("cargo", "pid", 1))
+    expect(gone(f.pid("cargo", "pid", 1)), "the interrupted build's stub cargo survived")
+    binary = f.mb(f.c[2]) / "mintswarm-runner"
+    expect(not binary.exists(), "an interrupted install left a mintswarm-runner")
+    (f.mb(f.c[2]) / "mintswarm-runner.tmp.99999").write_text("partial")
+    code, out, err = f.select(f.c[2]).finish()
+    expect(code == 0, f"the run after a stray temporary file exited {code}: {err!r}")
+    expect_tool(f, out, f.c[2], ["--base", f.c[2], "--head", f.c[2]])
+    expect(binary.is_file(), "no binary installed after the interruption")
+
+
+def rebuilt_src(f: Case, spoil) -> None:
+    """Install c[5], spoil its src with spoil(src), remove the binary, and expect src re-added."""
+    commit = f.c[5]
+    code, _, err = f.select(commit).finish()
+    expect(code == 0, f"the first run exited {code}: {err!r}")
+    src = f.mb(commit) / "src"
+    (f.mb(commit) / "mintswarm-runner").unlink()
+    spoil(src)
+    (src / "marker").write_text("from before\n")
+    code, out, err = f.select(commit).finish()
+    expect(code == 0, f"the run after spoiling src exited {code}: {err!r}")
+    expect_tool(f, out, commit, ["--base", commit, "--head", commit])
+    expect(not (src / "marker").exists(), "src was reused, not added again")
+    expect(f.git("rev-parse", "HEAD", cwd=src).strip() == commit, "the re-added src is not at the merge base")
+    toplevel = f.git("rev-parse", "--show-toplevel", cwd=src).strip()
+    expect(os.path.realpath(toplevel) == os.path.realpath(src), "the re-added src is not its own worktree")
+    expect(f.git("status", "--porcelain", "--untracked-files=no", cwd=src) == "", "the re-added src is modified")
+    expect(f.calls("cargo") == 2, f"{f.calls('cargo')} builds, expected two")
+
+
+def case_src_wrong_commit(f: Case) -> None:
+    rebuilt_src(f, lambda src: f.git("checkout", "-q", "--detach", f.c[1], cwd=src))
+
+
+def case_src_modified(f: Case) -> None:
+    rebuilt_src(f, lambda src: (src / "file.txt").write_text("modified\n"))
+
+
+def case_src_not_worktree(f: Case) -> None:
+    def spoil(src: Path) -> None:
+        f.git("worktree", "remove", "--force", str(src))
+        src.mkdir()
+
+    expect(f.head() == f.c[5], "the scratch repository is not at the merge base")
+    rebuilt_src(f, spoil)
+
+
+def case_failed_build_removes_src(f: Case) -> None:
+    f.control("cargo.exit", "1")
+    code, out, err = f.select(f.c[2]).finish()
+    expect(code == 2 and out == b"", f"a failed build gave {code}, {out!r}")
+    expect(err.endswith(b"\n") and err.splitlines()[-1].startswith(b"gate-select.sh: "), f"stderr: {err!r}")
+    src = f.mb(f.c[2]) / "src"
+    expect(not src.exists(), "a failed build kept src")
+    expect(str(src) not in f.worktrees(), "a failed build kept src registered")
+    expect(not (f.mb(f.c[2]) / "mintswarm-runner").exists(), "a failed build installed a binary")
+
+
+def case_reuse_binary(f: Case) -> None:
+    for _ in range(2):
+        code, out, err = f.select(f.c[4]).finish()
+        expect(code == 0, f"a run exited {code}: {err!r}")
+        expect_tool(f, out, f.c[4], ["--base", f.c[4], "--head", f.c[4]])
+    expect((f.calls("cargo"), f.calls("rustup")) == (1, 1), "an installed binary was built again")
+
+
+def case_merge_base_refusals(f: Case) -> None:
+    f.git("checkout", "-q", "-b", "x", f.c[5])
+    f.write("x.txt", "x\n")
+    f.git("add", "x.txt")
+    f.git("commit", "-q", "-m", "x")
+    a = f.head()
+    f.git("checkout", "-q", "-b", "y", f.c[5])
+    f.write("y.txt", "y\n")
+    f.git("add", "y.txt")
+    f.git("commit", "-q", "-m", "y")
+    b = f.head()
+    f.git("checkout", "-q", "x")
+    f.git("merge", "-q", "--no-ff", "-m", "m1", "y")
+    m1 = f.head()
+    f.git("checkout", "-q", "y")
+    f.git("merge", "-q", "--no-ff", "-m", "m2", a)
+    m2 = f.head()
+    bases = sorted(f.git("merge-base", "--all", m1, m2).split())
+    expect(bases == sorted([a, b]), "the fixture does not have two merge bases")
+    tree = f.git("rev-parse", f"{f.c[0]}^{{tree}}").strip()
+    orphan = f.git("commit-tree", tree, "-m", "orphan").strip()
+    for base, head in ((m1, m2), (orphan, f.c[5])):
+        code, out, err = f.helper("--protocol", "1", "--base", base, "--head", head)
+        expect(code == 2 and out == b"", f"{base}..{head} gave {code}, {out!r}")
+        expect(err.startswith(b"gate-select.sh: ") and err.count(b"\n") == 1, f"stderr: {err!r}")
+    expect(f.calls("cargo") == 0, "the helper built without a single merge base")
+
+
+def case_writes_under_build(f: Case) -> None:
+    run_dir = str(f.base)
+    for key in ("HOME", "TMPDIR"):
+        expect(f.env[key].startswith(run_dir), f"{key} is outside the case directory")
+    expect(str(f.base.resolve()).startswith(str((SOURCE / "build").resolve())), "the case is outside build/")
+    code, _, err = f.select(f.c[3]).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect((f.root / "locks" / f.c[3]).is_file() and (f.root / "target").is_dir(), "the layout is not under build/")
+
+
+CASES = [
+    ("protocol", case_protocol),
+    ("unknown-protocol", case_unknown_protocol),
+    ("refusals", case_refusals),
+    ("passthrough", case_passthrough),
+    ("sigkill-release", case_sigkill_release),
+    ("take-turns", case_take_turns),
+    ("two-merge-bases", case_two_merge_bases),
+    ("backstop", case_backstop),
+    ("prune-keeps-three", case_prune_keeps_three),
+    ("prune-skips-held", case_prune_skips_held),
+    ("rustup-cap", case_rustup_cap),
+    ("cargo-cap", case_cargo_cap),
+    ("interrupted-install", case_interrupted_install),
+    ("src-wrong-commit", case_src_wrong_commit),
+    ("src-modified", case_src_modified),
+    ("src-not-worktree", case_src_not_worktree),
+    ("failed-build-removes-src", case_failed_build_removes_src),
+    ("reuse-binary", case_reuse_binary),
+    ("merge-base-refusals", case_merge_base_refusals),
+    ("writes-under-build", case_writes_under_build),
+]
+
+
+def source_status() -> bytes:
+    return subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all", "-z"],
+        cwd=SOURCE,
+        stdout=subprocess.PIPE,
+        check=True,
+    ).stdout
+
+
+def write_stubs(stubs: Path) -> None:
+    """Stub cargo and rustup, written once per run: macOS checks a new executable on its first run,
+    which can take seconds under load."""
+    stubs.mkdir(parents=True)
+    python = sys.executable
+    text = STUB.format(python=python, tool=repr(TOOL_STUB.format(python=python)))
+    for name in ("cargo", "rustup"):
+        stub = stubs / name
+        stub.write_text(text)
+        stub.chmod(0o755)
+
+
+def run_case(case, base: Path, stubs: Path) -> None:
+    f = Case(base, stubs)
+    try:
+        case(f)
+    finally:
+        f.cleanup()
+    status = f.git("status", "--porcelain", "--untracked-files=all")
+    expect(status == "", f"the scratch repository changed outside build/: {status!r}")
+
+
+def main() -> int:
+    for tool in ("git", "bash", "ps"):
+        if shutil.which(tool) is None:
+            print(f"{TOOL}: {tool} is not on PATH", file=sys.stderr)
+            return 1
+    start = time.monotonic()
+    before = source_status()
+    run = SOURCE / "build" / "gate-select-selftest" / f"{os.getpid()}-{time.time_ns()}"
+    failures = 0
+    write_stubs(run / "bin")
+    for name, case in CASES:
+        began = time.monotonic()
+        try:
+            run_case(case, run / name, run / "bin")
+            print(f"ok   {name} ({time.monotonic() - began:.1f} s)")
+        except Failed as exc:
+            failures += 1
+            print(f"FAIL {name}: {exc}")
+        except Exception as exc:
+            failures += 1
+            print(f"FAIL {name}: {errors.crash_line(TOOL, exc)}")
+    elapsed = time.monotonic() - start
+    if elapsed >= LIMIT:
+        failures += 1
+        print(f"FAIL duration: the run took {elapsed:.0f} s, over {LIMIT} s")
+    if source_status() != before:
+        failures += 1
+        print("FAIL source-tree: git status --porcelain --untracked-files=all changed while the self-test ran")
+    print(f"{failures} failure(s) in {len(CASES)} cases, {elapsed:.1f} s")
+    if failures:
+        print(f"the case directories are kept under {run}")
+        return 1
+    shutil.rmtree(run, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
