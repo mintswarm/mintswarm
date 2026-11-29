@@ -59,11 +59,12 @@ components:
 shared:
   - "Cargo.lock"
 pipeline:
-  plan_approval:
-    mode: shadow
-    require_human:
-      paths: ["widgets/secret/**"]
-    limits: { files: 3, lines: 100, new_files: 2 }
+  plan:
+    approval:
+      mode: shadow
+      require_human:
+        paths: ["widgets/secret/**"]
+      limits: { files: 3, lines: 100, new_files: 2 }
   landing:
     mode: never
     footprint: { lines_factor: 1 }
