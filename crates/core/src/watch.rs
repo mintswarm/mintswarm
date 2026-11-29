@@ -4,7 +4,8 @@
 //!
 //! [`normalise`] turns a verified GitHub webhook delivery into a `github.webhook` event, and
 //! [`Senders`] classes its sender (design 5.3, 6.3); [`ProjectSenders`] does it per project, by
-//! the event's repository.
+//! the event's repository, with each project's trust that [`trust_loop`] loads from its work
+//! branch.
 //!
 //! An id is a UUIDv7 that increases in commit order: a store calls [`next_id`] while it holds
 //! its append lock. Byte order is id order, both in Rust (`Uuid`'s `Ord`) and in Postgres (a
@@ -42,6 +43,7 @@ mod postgres;
 mod service;
 mod store;
 mod subscribe;
+mod trust;
 
 pub use filter::Filter;
 pub use github::{
@@ -62,6 +64,11 @@ pub use store::{AppendOutcome, Gap, Page, Pruned, StoreFailure, WatchLog};
 pub use subscribe::{
     HEARTBEAT_DEFAULT_SECONDS, HEARTBEAT_MIN_SECONDS, SUBSCRIBE_STREAMS_MAX,
     SUBSCRIBE_UNREAD_TIMEOUT,
+};
+pub use trust::{
+    BEE_CONFIG_VAR, GitHubTrustSource, KEEPER_CONFIG_VAR, KeeperConfigError, LoadTrustError,
+    PERMANENT_RETRY, TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource, keeper_config,
+    load_error, load_trust, token_error, trust_loop,
 };
 
 /// A watch request or value that breaks the shared rules.

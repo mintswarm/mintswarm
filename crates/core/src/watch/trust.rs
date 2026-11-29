@@ -1,0 +1,570 @@
+//! Each project's trusted authors, read from `tracker.ingest.trusted.authors` in
+//! `.mintswarm/config.yaml` at the head of its work branch, through the keeper App (design 5.3).
+//!
+//! [`load_trust`] reads the config at the work branch's head through any [`RepoReads`], and
+//! [`GitHubTrustSource`] does so on GitHub with an installation token that reads contents and
+//! metadata only. [`trust_loop`] retries a [`TrustSource`] until it loads, waiting
+//! [`TRANSIENT_RETRY_MIN`] or the host's longer `retry_after` after a transient error and
+//! [`PERMANENT_RETRY`] after any other, and then sets the project's entry in a
+//! [`ProjectSenders`]. Until then the project's events are classed with the base senders, so one
+//! project's failure holds back no other.
+//!
+//! [`keeper_config`] finds the keeper App's configuration, through [`KEEPER_CONFIG_VAR`] or
+//! [`AppConfig::keeper_path`], and refuses the bee's. The work branch is never assumed to be the
+//! repository's default branch, and nothing here is persisted: every instance loads its own.
+
+use std::error::Error;
+use std::ffi::OsString;
+use std::fmt;
+use std::future::Future;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use mintswarm_config::{Trust, load_repo_config};
+use mintswarm_domain::hosting::{RepoReadError, RepoReads};
+use mintswarm_domain::tracker::Login;
+use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_github::{
+    AppConfig, ClientError, ConfigError, GitHubReads, GitHubRepoReads, Kinds, TokenError,
+};
+use mintswarm_rules::plan_floor::CONFIG;
+
+use super::ProjectSenders;
+use crate::tracker::github::InstallationTokens;
+
+/// The least wait after a transient error: 30 s, or the host's `retry_after` when longer.
+pub const TRANSIENT_RETRY_MIN: Duration = Duration::from_secs(30);
+
+/// The wait after a permanent error: 10 minutes.
+pub const PERMANENT_RETRY: Duration = Duration::from_secs(600);
+
+/// The variable naming the keeper App's configuration file.
+pub const KEEPER_CONFIG_VAR: &str = "MSW_KEEPER_CONFIG";
+
+/// The variable naming the bee's (the runner App's) configuration file.
+pub const BEE_CONFIG_VAR: &str = "MSW_APP_CONFIG";
+
+/// Why [`load_trust`] could not load the trust.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadTrustError {
+    /// The work branch's head or the config could not be read.
+    #[error(transparent)]
+    Read(RepoReadError),
+    /// There is no config at the work branch's head.
+    #[error("{CONFIG} is missing at the work branch's head")]
+    Missing,
+    /// The config is not UTF-8 text.
+    #[error("{CONFIG} is not UTF-8 text")]
+    NotText,
+    /// The config does not parse or is not valid.
+    #[error("{CONFIG} is not valid: {0}")]
+    Config(mintswarm_config::Error),
+}
+
+/// The trust `.mintswarm/config.yaml` gives at the head of `work_branch`, read only through
+/// [`RepoReads::branch_head`] and [`RepoReads::read_file`] at that commit.
+pub async fn load_trust(
+    reads: &impl RepoReads,
+    work_branch: &BranchName,
+) -> Result<Trust, LoadTrustError> {
+    let head = reads
+        .branch_head(work_branch)
+        .await
+        .map_err(LoadTrustError::Read)?;
+    let path = RepoPath(CONFIG.as_bytes().to_vec());
+    let bytes = reads
+        .read_file(&head, &path)
+        .await
+        .map_err(LoadTrustError::Read)?
+        .ok_or(LoadTrustError::Missing)?;
+    let text = String::from_utf8(bytes).map_err(|_| LoadTrustError::NotText)?;
+    let config = load_repo_config(&text).map_err(LoadTrustError::Config)?;
+    Ok(config.trust().clone())
+}
+
+/// A failed trust load, classed: a transient one is retried after the larger of its
+/// `retry_after` and [`TRANSIENT_RETRY_MIN`], any other after [`PERMANENT_RETRY`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustError {
+    /// A rate limit, a transport failure, a token request whose retries ran out, or a 5xx
+    /// answer to the token request.
+    Transient {
+        /// The error's class, one label per variant.
+        class: &'static str,
+        /// The wait the host asked for, if any.
+        retry_after: Option<Duration>,
+        /// The error, in our words and its sources'.
+        detail: String,
+    },
+    /// Any other error.
+    Permanent {
+        /// The error's class, one label per variant.
+        class: &'static str,
+        /// The error, in our words and its sources'.
+        detail: String,
+    },
+}
+
+impl TrustError {
+    /// The error's class: a change of class is reported, a repeat is not.
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Transient { class, .. } | Self::Permanent { class, .. } => class,
+        }
+    }
+
+    /// How long to wait before the next try.
+    pub fn wait(&self) -> Duration {
+        match self {
+            Self::Transient { retry_after, .. } => {
+                retry_after.map_or(TRANSIENT_RETRY_MIN, |wait| wait.max(TRANSIENT_RETRY_MIN))
+            }
+            Self::Permanent { .. } => PERMANENT_RETRY,
+        }
+    }
+}
+
+impl fmt::Display for TrustError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transient { detail, .. } | Self::Permanent { detail, .. } => f.write_str(detail),
+        }
+    }
+}
+
+impl Error for TrustError {}
+
+/// `error` and its sources, joined by `: `.
+fn chain(error: &dyn Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(next) = source {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        source = next.source();
+    }
+    text
+}
+
+fn transient(class: &'static str, retry_after: Option<Duration>, error: &dyn Error) -> TrustError {
+    TrustError::Transient {
+        class,
+        retry_after,
+        detail: chain(error),
+    }
+}
+
+fn permanent(class: &'static str, error: &dyn Error) -> TrustError {
+    TrustError::Permanent {
+        class,
+        detail: chain(error),
+    }
+}
+
+/// A token request's error, classed: [`TokenError::Exhausted`] and a [`TokenError::Status`]
+/// that is a server error are transient, every other is permanent.
+pub fn token_error(error: &TokenError) -> TrustError {
+    match error {
+        TokenError::Exhausted(_) => transient("token_exhausted", None, error),
+        TokenError::Status { status, .. } if status.is_server_error() => {
+            transient("token_server_error", None, error)
+        }
+        TokenError::Status { .. } => permanent("token_status", error),
+        TokenError::NoPermissions => permanent("token_no_permissions", error),
+        TokenError::InvalidName { .. } => permanent("token_invalid_name", error),
+        TokenError::Config(_) => permanent("token_config", error),
+        TokenError::KeyStore(_) => permanent("token_key_store", error),
+        TokenError::Jwt(_) => permanent("token_jwt", error),
+        TokenError::Client => permanent("token_client", error),
+        TokenError::Response { .. } => permanent("token_response", error),
+    }
+}
+
+/// A [`load_trust`] error, classed: [`RepoReadError::RateLimited`], with its `retry_after`, and
+/// [`RepoReadError::Transport`] are transient, every other is permanent.
+pub fn load_error(error: &LoadTrustError) -> TrustError {
+    match error {
+        LoadTrustError::Read(read) => match read {
+            RepoReadError::RateLimited { retry_after } => {
+                transient("read_rate_limited", *retry_after, error)
+            }
+            RepoReadError::Transport(_) => transient("read_transport", None, error),
+            RepoReadError::Inaccessible => permanent("read_inaccessible", error),
+            RepoReadError::InvalidBranch => permanent("read_invalid_branch", error),
+            RepoReadError::InvalidPath => permanent("read_invalid_path", error),
+            RepoReadError::InvalidRev => permanent("read_invalid_rev", error),
+            RepoReadError::TooLarge => permanent("read_too_large", error),
+            RepoReadError::NotText => permanent("read_not_text", error),
+            RepoReadError::Unexpected => permanent("read_unexpected", error),
+        },
+        LoadTrustError::Missing => permanent("config_missing", error),
+        LoadTrustError::NotText => permanent("config_not_text", error),
+        LoadTrustError::Config(_) => permanent("config_invalid", error),
+    }
+}
+
+/// Where one project's trust comes from.
+pub trait TrustSource: Send + Sync {
+    /// The project's trust, or why it could not be had.
+    fn load(&self) -> impl Future<Output = Result<Trust, TrustError>> + Send;
+}
+
+/// One GitHub project's trust, read as the App whose installation tokens `T` mints.
+#[derive(Debug)]
+pub struct GitHubTrustSource<T> {
+    tokens: Arc<T>,
+    owner: String,
+    repo: String,
+    work_branch: BranchName,
+    reads: GitHubReads,
+}
+
+impl<T: InstallationTokens> GitHubTrustSource<T> {
+    /// The trust of `repository` (`owner/name`) at the head of `work_branch`, read on the API at
+    /// `api_base` with tokens from `tokens`, as the App whose bot login is `bot`.
+    pub fn new(
+        api_base: &str,
+        tokens: Arc<T>,
+        repository: &str,
+        work_branch: BranchName,
+        bot: Login,
+    ) -> Result<Self, ClientError> {
+        let (owner, repo) = repository.split_once('/').unwrap_or((repository, ""));
+        let reads = GitHubReads::new(
+            api_base,
+            owner,
+            repo,
+            Kinds::issue_types([]),
+            Vec::new(),
+            bot,
+        )?;
+        Ok(Self {
+            tokens,
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            work_branch,
+            reads,
+        })
+    }
+}
+
+impl<T: InstallationTokens> TrustSource for GitHubTrustSource<T> {
+    async fn load(&self) -> Result<Trust, TrustError> {
+        let token = self
+            .tokens
+            .token(&self.owner, &self.repo, &GitHubRepoReads::permissions())
+            .await
+            .map_err(|error| token_error(&error))?;
+        load_trust(&self.reads.repo_reads(&token), &self.work_branch)
+            .await
+            .map_err(|error| load_error(&error))
+    }
+}
+
+/// What [`trust_loop`] reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustReport {
+    /// A try failed with a class other than the previous try's.
+    Failing {
+        /// The error's class.
+        class: &'static str,
+        /// The error.
+        error: String,
+    },
+    /// The trust loaded, naming this many trusted authors.
+    Loaded {
+        /// How many trusted authors it names.
+        authors: usize,
+    },
+}
+
+/// Loads `source` until it succeeds, then sets `repository`'s entry in `senders` and ends.
+///
+/// After a failed try it waits [`TrustError::wait`]. It reports [`TrustReport::Failing`] only
+/// when the error's class differs from the previous try's, and [`TrustReport::Loaded`] once, on
+/// success.
+pub async fn trust_loop(
+    source: impl TrustSource,
+    repository: &str,
+    senders: &ProjectSenders,
+    mut report: impl FnMut(TrustReport),
+) {
+    let mut last: Option<&'static str> = None;
+    loop {
+        match source.load().await {
+            Ok(trust) => {
+                senders.set(repository, &trust);
+                report(TrustReport::Loaded {
+                    authors: trust.authors.len(),
+                });
+                return;
+            }
+            Err(error) => {
+                let class = error.class();
+                if last != Some(class) {
+                    report(TrustReport::Failing {
+                        class,
+                        error: error.to_string(),
+                    });
+                    last = Some(class);
+                }
+                tokio::time::sleep(error.wait()).await;
+            }
+        }
+    }
+}
+
+/// Why the keeper App's configuration cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum KeeperConfigError {
+    /// The keeper's path is the bee's.
+    #[error(
+        "the keeper App config {} is the bee's config; set {KEEPER_CONFIG_VAR} to the keeper's",
+        path.display()
+    )]
+    BeePath {
+        /// The keeper's path.
+        path: PathBuf,
+    },
+    /// The keeper's config has the bee's slug.
+    #[error("the keeper App config {} has the bee's slug {slug}", path.display())]
+    BeeSlug {
+        /// The keeper's path.
+        path: PathBuf,
+        /// The slug both have.
+        slug: String,
+    },
+    /// The keeper's config does not load.
+    #[error("cannot use the keeper App config {}", path.display())]
+    Load {
+        /// The keeper's path.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: ConfigError,
+    },
+}
+
+/// The keeper App's configuration file and its contents.
+///
+/// The path is [`KEEPER_CONFIG_VAR`]'s value, as `lookup` gives it, when set and not empty, and
+/// [`AppConfig::keeper_path`] below `home` otherwise. It is refused when it is the bee's: the
+/// same file as [`BEE_CONFIG_VAR`]'s or as [`AppConfig::default_path`] below `home`, compared
+/// canonically, or lexically for a path that does not resolve; or a config with the slug of a
+/// bee config that loads from either of those paths.
+pub fn keeper_config(
+    lookup: impl Fn(&str) -> Option<OsString>,
+    home: &Path,
+) -> Result<(PathBuf, AppConfig), KeeperConfigError> {
+    let set = |name: &str| lookup(name).filter(|value| !value.is_empty());
+    let path = set(KEEPER_CONFIG_VAR).map_or_else(|| AppConfig::keeper_path(home), PathBuf::from);
+    let bee_paths: Vec<PathBuf> = set(BEE_CONFIG_VAR)
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([AppConfig::default_path(home)])
+        .collect();
+    if bee_paths.iter().any(|bee| same_path(bee, &path)) {
+        return Err(KeeperConfigError::BeePath { path });
+    }
+    let config = match AppConfig::load(&path) {
+        Ok(config) => config,
+        Err(source) => return Err(KeeperConfigError::Load { path, source }),
+    };
+    let bee_slug = bee_paths
+        .iter()
+        .filter_map(|bee| AppConfig::load(bee).ok())
+        .any(|bee| bee.slug.eq_ignore_ascii_case(&config.slug));
+    if bee_slug {
+        let slug = config.slug;
+        return Err(KeeperConfigError::BeeSlug { path, slug });
+    }
+    Ok((path, config))
+}
+
+/// Whether `a` and `b` name one file: their canonical paths, or for one that does not resolve,
+/// its [`lexical`] path, are equal.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| lexical(path));
+    canonical(a) == canonical(b)
+}
+
+/// `path` made absolute against the working directory, with `.` segments dropped and each `..`
+/// removing the segment before it, without reading the file system.
+fn lexical(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use mintswarm_domain::hosting::RepoReadError;
+    use mintswarm_domain::retry::{Exhausted, Failure};
+    use mintswarm_github::{AppConfig, ConfigError, JwtError, KeyStoreError, TokenError};
+
+    use super::{
+        KeeperConfigError, LoadTrustError, PERMANENT_RETRY, TRANSIENT_RETRY_MIN, TrustError,
+        keeper_config, lexical, load_error, same_path, token_error,
+    };
+
+    fn is_transient(error: &TrustError) -> bool {
+        matches!(error, TrustError::Transient { .. })
+    }
+
+    #[test]
+    fn every_read_error_is_classed() {
+        let cases = [
+            (
+                RepoReadError::RateLimited {
+                    retry_after: Some(Duration::from_secs(45)),
+                },
+                true,
+            ),
+            (RepoReadError::RateLimited { retry_after: None }, true),
+            (RepoReadError::Transport("reset".to_owned()), true),
+            (RepoReadError::Inaccessible, false),
+            (RepoReadError::InvalidBranch, false),
+            (RepoReadError::InvalidPath, false),
+            (RepoReadError::InvalidRev, false),
+            (RepoReadError::TooLarge, false),
+            (RepoReadError::NotText, false),
+            (RepoReadError::Unexpected, false),
+        ];
+        let mut classes = Vec::new();
+        for (read, transient) in cases {
+            let error = load_error(&LoadTrustError::Read(read.clone()));
+            assert_eq!(is_transient(&error), transient, "{read:?}");
+            classes.push(error.class());
+        }
+        // Both rate limits share a class; every other variant has its own.
+        classes.dedup();
+        assert_eq!(classes.len(), 9, "{classes:?}");
+    }
+
+    #[test]
+    fn a_rate_limit_waits_the_larger_of_its_delay_and_the_floor() {
+        let wait = |retry_after| {
+            load_error(&LoadTrustError::Read(RepoReadError::RateLimited {
+                retry_after,
+            }))
+            .wait()
+        };
+        assert_eq!(wait(Some(Duration::from_secs(45))), Duration::from_secs(45));
+        assert_eq!(wait(Some(Duration::from_secs(10))), TRANSIENT_RETRY_MIN);
+        assert_eq!(wait(None), TRANSIENT_RETRY_MIN);
+    }
+
+    #[test]
+    fn every_config_error_is_permanent() {
+        let invalid = mintswarm_config::load_repo_config("[not a mapping]")
+            .expect_err("a sequence is not a config");
+        for error in [
+            LoadTrustError::Missing,
+            LoadTrustError::NotText,
+            LoadTrustError::Config(invalid),
+        ] {
+            let classed = load_error(&error);
+            assert!(!is_transient(&classed), "{error:?}");
+            assert_eq!(classed.wait(), PERMANENT_RETRY, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn every_token_error_is_classed() {
+        let status = |code: u16| TokenError::Status {
+            endpoint: "POST /app/installations/1/access_tokens".to_owned(),
+            status: code.try_into().expect("a status code"),
+        };
+        let cases = [
+            (
+                TokenError::Exhausted(Exhausted {
+                    endpoint: "GET /repos/o/n/installation".to_owned(),
+                    attempts: 3,
+                    last: Failure::Reset,
+                }),
+                true,
+            ),
+            (status(503), true),
+            (status(500), true),
+            (status(404), false),
+            (status(401), false),
+            (TokenError::NoPermissions, false),
+            (
+                TokenError::InvalidName {
+                    what: "owner",
+                    value: "-o".to_owned(),
+                },
+                false,
+            ),
+            (TokenError::Config(ConfigError::NoKeyStore), false),
+            (TokenError::KeyStore(KeyStoreError::NoHome), false),
+            (TokenError::Jwt(JwtError::Key), false),
+            (TokenError::Client, false),
+            (
+                TokenError::Response {
+                    endpoint: "GET /repos/o/n/installation".to_owned(),
+                    what: "no id",
+                },
+                false,
+            ),
+        ];
+        for (error, transient) in cases {
+            let classed = token_error(&error);
+            assert_eq!(is_transient(&classed), transient, "{error:?}");
+            let wait = if transient {
+                TRANSIENT_RETRY_MIN
+            } else {
+                PERMANENT_RETRY
+            };
+            assert_eq!(classed.wait(), wait, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn paths_that_do_not_exist_compare_lexically() {
+        let a = Path::new("/nonexistent/mintswarm/./x/../bee-app.json");
+        let b = Path::new("/nonexistent/mintswarm/bee-app.json");
+        assert_eq!(lexical(a), b);
+        assert!(same_path(a, b));
+        assert!(!same_path(
+            a,
+            Path::new("/nonexistent/mintswarm/other.json")
+        ));
+    }
+
+    #[test]
+    fn without_the_variable_the_keeper_path_is_below_home() {
+        let home = PathBuf::from("/nonexistent/home");
+        let result = keeper_config(|_: &str| None::<OsString>, &home);
+        match result {
+            Err(KeeperConfigError::Load { path, .. }) => {
+                assert_eq!(path, AppConfig::keeper_path(&home));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_variable_counts_as_unset() {
+        let home = PathBuf::from("/nonexistent/home");
+        let result = keeper_config(|_: &str| Some(OsString::new()), &home);
+        assert!(
+            matches!(&result, Err(KeeperConfigError::Load { path, .. }) if *path == AppConfig::keeper_path(&home)),
+            "{result:?}"
+        );
+    }
+}
