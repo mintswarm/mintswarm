@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::{
-    gate_select, glossary, msw_vcs, plan_decision, plan_floor, pr_labels, save_output,
+    gate_paths, gate_select, glossary, msw_vcs, plan_decision, plan_floor, pr_labels, save_output,
 };
 
 /// The mintswarm runner
@@ -109,6 +109,17 @@ enum Tool {
     )]
     Glossary {
         /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Report the files each gate's command loads that its paths do not cover, at HEAD
+    #[command(
+        name = "gate-paths",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool gate-paths"
+    )]
+    GatePaths {
+        /// The tool's arguments, refused by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -251,6 +262,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Glossary { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             glossary::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::GatePaths { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            gate_paths::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),

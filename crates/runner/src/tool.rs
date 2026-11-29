@@ -4,9 +4,11 @@
 //! ports of `plan-approval/floor.py` and `decision.py`, which share [`plan_args`].
 //! [`pr_labels`] and [`gate_select`] have no Python counterpart: they apply the PR labelling rule
 //! and the gate selection rule to git's history, and share [`changed`], the paths a change
-//! touches.
+//! touches. [`gate_paths`] has none either: it reports the files a gate's command loads at `HEAD`
+//! that the gate's `paths` do not cover.
 
 pub mod changed;
+pub mod gate_paths;
 pub mod gate_select;
 pub mod glossary;
 pub mod msw_vcs;
