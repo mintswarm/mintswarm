@@ -1,4 +1,4 @@
-# Runs every entry of gates.run in .mintswarm/config.yaml as its own check, named after the gate.
+# Runs every entry of pipeline.gates.run in .mintswarm/config.yaml as its own check, named after the gate.
 # It runs on every PR, but a PR from a mintswarm-glossary/* branch runs none of the gates: its
 # matrix is one entry, no gates: glossary PR, whose job skips every step and succeeds, since an
 # empty matrix would fail the workflow. glossary.yml checks such a PR instead.
@@ -37,23 +37,23 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/yq"
           echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
           "$RUNNER_TEMP/bin/yq" --version
-      - name: Read gates.run
+      - name: Read pipeline.gates.run
         id: read
         env:
           HEAD_REF: ${{ github.head_ref }}
         shell: bash
         run: |
           set -euo pipefail
-          gates=$(yq -o=json -I=0 '.gates.run // []' .mintswarm/config.yaml)
+          gates=$(yq -o=json -I=0 '.pipeline.gates.run // []' .mintswarm/config.yaml)
           glossary=false
           if [[ "$HEAD_REF" == mintswarm-glossary/* ]]; then
             glossary=true
           fi
           gates=$(jq -c --argjson glossary "$glossary" '
-            if type != "array" or length == 0 then error("gates.run is missing or empty") else . end
+            if type != "array" or length == 0 then error("pipeline.gates.run is missing or empty") else . end
             | if $glossary then [{name: "no gates: glossary PR", command: "true", skip: true}] else map(. + {skip: false}) end
             | map(
-                if (.name | type) != "string" or .name == "" then error("a gates.run entry has no name") else . end
+                if (.name | type) != "string" or .name == "" then error("a pipeline.gates.run entry has no name") else . end
                 | if .name == "gates-matrix" then error("gate name gates-matrix is reserved for this job") else . end
                 | if .name == "no gates: glossary PR" and (.skip | not) then error("gate name no gates: glossary PR is reserved for a glossary PR") else . end
                 | if (.command | type) != "string" or .command == "" then error("gate \(.name) has no command") else . end
