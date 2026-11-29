@@ -168,7 +168,9 @@ def stop(signum, frame):
 
 
 def watch(read, limit):
-    """The watchdog: reads the child pid, then waits for done, end of file or the limit."""
+    """The watchdog: reads the pid the child sends, then waits for done, end of file or the limit.
+    The child holds the write end until its exec, so a wrapper that dies after the fork still
+    leaves the pid on the pipe."""
     os.setsid()
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
@@ -212,11 +214,18 @@ def done():
         pass
 
 
+def tell():
+    """In the child, after setsid() and before exec: its pid, the group id, to the watchdog."""
+    os.write(write, b"%d\n" % os.getpid())
+
+
 try:
-    proc = subprocess.Popen(argv, cwd=cwd, start_new_session=True)
+    proc = subprocess.Popen(argv, cwd=cwd, start_new_session=True, preexec_fn=tell)
 except OSError:
     done()
     sys.stderr.write("gate-select.sh: cannot run %s\n" % argv[0])
+    sys.exit(1)
+except (Stopped, subprocess.SubprocessError):
     sys.exit(1)
 
 
@@ -228,7 +237,6 @@ def kill_group():
 
 
 try:
-    os.write(write, b"%d\n" % proc.pid)
     code = proc.wait(timeout=cap)
 except subprocess.TimeoutExpired:
     kill_group()

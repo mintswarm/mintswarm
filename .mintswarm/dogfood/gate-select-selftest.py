@@ -11,12 +11,12 @@ global or system git config, pinned identities, and HOME and TMPDIR inside the c
 The stubs, written once per run under <run>/bin, are Python scripts that count their calls and take
 their behaviour from files in the case's control directory: `<stub>.block` and `<stub>.grandchild`
 list the calls that wait for a `<stub>.release.<n>` file or start a long-lived grandchild,
-`<stub>.exit` holds an exit code. Each call writes `<stub>.pid.<n>`, then `<stub>.prior.<n>`,
-whether `<stub>.release.<n-1>` existed when it started, then `<stub>.started.<n>`, which the cases
-wait on as handshakes, never on sleeps. Stub `cargo` writes
-$CARGO_TARGET_DIR/debug/mintswarm-runner, a stub tool that prints the commit it was built from, its
-working directory and its arguments on stdout, one fixed line on stderr, and exits with the code in
-`tool.exit` (0 when absent).
+`<stub>.exit` holds an exit code. Each call writes `<stub>.pid.<n>` and `<stub>.parent.<n>`, the pid
+of the helper's wrapper that started it, then `<stub>.prior.<n>`, whether `<stub>.release.<n-1>`
+existed when it started, then `<stub>.started.<n>`, which the cases wait on as handshakes, never on
+sleeps. Stub `cargo` writes $CARGO_TARGET_DIR/debug/mintswarm-runner, a stub tool that prints the
+commit it was built from, its working directory and its arguments on stdout, one fixed line on
+stderr, and exits with the code in `tool.exit` (0 when absent).
 
 The cases cover the helper's protocol, pass-through, locks, bounded steps, crash leftovers and
 pruning. After each case the scratch repository shows nothing outside build/ in
@@ -81,6 +81,7 @@ with open(path(name + ".count"), "a+") as count:
     call = len(count.read().splitlines()) + 1
     count.write(" ".join(sys.argv[1:]) + "\\n")
 write(name + ".pid." + str(call), str(os.getpid()))
+write(name + ".parent." + str(call), str(os.getppid()))
 if str(call) in setting("grandchild", []):
     child = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(600)"],
@@ -524,6 +525,22 @@ def case_killed_wrapper(f: Case) -> None:
     expect(gone(f.pid("cargo", "grandchild", 1)), "the grandchild of stub cargo outlived the killed helper")
 
 
+def case_killed_wrapper_alone(f: Case) -> None:
+    """Only the bounded() wrapper is signalled, as soon as its child starts."""
+    f.control("cargo.block", "1 2")
+    f.control("cargo.grandchild", "1 2")
+    for call, (commit, number) in enumerate(((f.c[2], signal.SIGKILL), (f.c[3], signal.SIGTERM)), 1):
+        run = f.select(commit)
+        f.wait_for(f"cargo.started.{call}", run)
+        os.kill(f.pid("cargo", "parent", call), number)
+        code, out, err = run.finish()
+        what = f"after {signal.Signals(number).name} to the wrapper"
+        expect(code == 2 and out == b"", f"the helper gave {code}, {out!r} {what}")
+        expect(gone(f.pid("cargo", "pid", call)), f"stub cargo outlived its wrapper {what}")
+        expect(gone(f.pid("cargo", "grandchild", call)), f"the grandchild of stub cargo survived {what}")
+        expect(not (f.mb(commit) / "mintswarm-runner").exists(), f"a binary was installed {what}")
+
+
 def rebuilt_src(f: Case, spoil) -> None:
     """Install c[5], spoil its src with spoil(src), remove the binary, and expect src re-added."""
     commit = f.c[5]
@@ -633,6 +650,7 @@ CASES = [
     ("cargo-cap", case_cargo_cap),
     ("interrupted-install", case_interrupted_install),
     ("killed-wrapper", case_killed_wrapper),
+    ("killed-wrapper-alone", case_killed_wrapper_alone),
     ("src-wrong-commit", case_src_wrong_commit),
     ("src-modified", case_src_modified),
     ("src-not-worktree", case_src_not_worktree),
