@@ -23,13 +23,14 @@
 # MSW_GATE_SELECT_BACKSTOP seconds (3600). Every child runs with those descriptors closed. Lock
 # files are never deleted. `rustup toolchain install` and `cargo build --locked -p
 # mintswarm-runner` run in a new session under MSW_GATE_SELECT_RUSTUP_CAP (900) and
-# MSW_GATE_SELECT_BUILD_CAP (1800) seconds; a cap kills the process group and exits 2.
+# MSW_GATE_SELECT_BUILD_CAP (1800) seconds; a cap kills the process group and exits 2, and a
+# watchdog kills that group when the helper dies first, by any signal.
 #
 # `src` is reused only when it is its own worktree, at the merge base, with clean tracked files;
 # otherwise it is removed and added again, and a failed build removes it. The binary is installed
-# by a temporary copy and a rename. After the tool, the three merge bases with the newest
-# `last-used` are kept, and every other one whose lock is free is removed; pruning is silent and
-# never changes the exit code.
+# by a temporary copy and a rename, after removing the copies an interrupted install left. After
+# the tool, the three merge bases with the newest `last-used` are kept, and every other one whose
+# lock is free is removed; pruning is silent and never changes the exit code.
 #
 # stdout belongs to the tool alone: the output of git, rustup and cargo goes to stderr. Exits with
 # the tool's code, 3 for an unknown protocol and 2 for any failure of the helper itself, with one
@@ -150,10 +151,12 @@ except OSError:
 }
 
 # bounded CAP DIR ARGV...: ARGV in DIR, in a new session, its process group killed at CAP seconds
-# or when the wrapper is interrupted. Exits 0 when ARGV succeeded, 1 when it failed, 2 at the cap.
+# or when the wrapper is interrupted. A watchdog in a session of its own kills that group too when
+# the wrapper dies without saying it is done, even by SIGKILL, or a few seconds past the cap. Exits
+# 0 when ARGV succeeded, 1 when it failed, 2 at the cap.
 bounded() {
     python3 -I -c '
-import os, signal, subprocess, sys
+import os, select, signal, subprocess, sys, time
 
 
 class Stopped(Exception):
@@ -164,12 +167,55 @@ def stop(signum, frame):
     raise Stopped
 
 
+def watch(read, limit):
+    """The watchdog: reads the child pid, then waits for done, end of file or the limit."""
+    os.setsid()
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    deadline = time.monotonic() + limit
+    data = b""
+    while b"done\n" not in data:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([read], [], [], left)[0]:
+            break
+        chunk = os.read(read, 64)
+        if not chunk:
+            break
+        data += chunk
+    lines = data.split(b"\n")
+    if b"done" not in lines and lines[0].isdigit():
+        try:
+            os.killpg(int(lines[0]), signal.SIGKILL)
+        except OSError:
+            pass
+    os._exit(0)
+
+
 cap, cwd, argv = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
+read, write = os.pipe()
+if os.fork() == 0:
+    os.close(write)
+    try:
+        watch(read, cap + 5)
+    finally:
+        os._exit(0)
+os.close(read)
 for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
     signal.signal(number, stop)
+
+
+def done():
+    try:
+        os.write(write, b"done\n")
+    except OSError:
+        pass
+
+
 try:
     proc = subprocess.Popen(argv, cwd=cwd, start_new_session=True)
 except OSError:
+    done()
     sys.stderr.write("gate-select.sh: cannot run %s\n" % argv[0])
     sys.exit(1)
 
@@ -182,16 +228,20 @@ def kill_group():
 
 
 try:
+    os.write(write, b"%d\n" % proc.pid)
     code = proc.wait(timeout=cap)
 except subprocess.TimeoutExpired:
     kill_group()
     proc.wait()
+    done()
     sys.stderr.write("gate-select.sh: %s ran past its %d s cap and was killed\n" % (argv[0], cap))
     sys.exit(2)
 except BaseException:
     kill_group()
     proc.wait()
+    done()
     sys.exit(1)
+done()
 sys.exit(0 if code == 0 else 1)
 ' "$@" 9>&- 8>&- 7>&-
 }
@@ -239,9 +289,16 @@ if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
         remove_src 9>&- 8>&-
         fail "the build of $mb failed"
     fi
+    rm -f "$bin".tmp.* 9>&- 8>&- 7>&- || fail "cannot remove the leftover copies of $bin"
     tmp="$bin.tmp.$$"
-    cp "$root/target/debug/mintswarm-runner" "$tmp" 9>&- 8>&- 7>&- || fail "cannot copy the built binary"
-    mv -f "$tmp" "$bin" 9>&- 8>&- 7>&- || fail "cannot install $bin"
+    if ! cp "$root/target/debug/mintswarm-runner" "$tmp" 9>&- 8>&- 7>&-; then
+        rm -f "$tmp" 9>&- 8>&- 7>&-
+        fail "cannot copy the built binary"
+    fi
+    if ! mv -f "$tmp" "$bin" 9>&- 8>&- 7>&-; then
+        rm -f "$tmp" 9>&- 8>&- 7>&-
+        fail "cannot install $bin"
+    fi
     exec 8>&-
 fi
 

@@ -8,13 +8,15 @@ repository, with `/build/` in its .gitignore, and runs .mintswarm/dogfood/gate-s
 with stub `cargo` and `rustup` first on PATH. The environment is neutral: no GIT_* variables, no
 global or system git config, pinned identities, and HOME and TMPDIR inside the case's directory.
 
-The stubs, written once per run under <run>/bin, are Python scripts that count their calls and take their behaviour from files in the
-case's control directory: `<stub>.block` and `<stub>.grandchild` list the calls that wait for a
-`<stub>.release.<n>` file or start a long-lived grandchild, `<stub>.exit` holds an exit code. Each
-call writes `<stub>.pid.<n>`, then `<stub>.started.<n>`, which the cases wait on as handshakes,
-never on sleeps. Stub `cargo` writes $CARGO_TARGET_DIR/debug/mintswarm-runner, a stub tool that
-prints the commit it was built from, its working directory and its arguments on stdout, one fixed
-line on stderr, and exits with the code in `tool.exit` (0 when absent).
+The stubs, written once per run under <run>/bin, are Python scripts that count their calls and take
+their behaviour from files in the case's control directory: `<stub>.block` and `<stub>.grandchild`
+list the calls that wait for a `<stub>.release.<n>` file or start a long-lived grandchild,
+`<stub>.exit` holds an exit code. Each call writes `<stub>.pid.<n>`, then `<stub>.prior.<n>`,
+whether `<stub>.release.<n-1>` existed when it started, then `<stub>.started.<n>`, which the cases
+wait on as handshakes, never on sleeps. Stub `cargo` writes
+$CARGO_TARGET_DIR/debug/mintswarm-runner, a stub tool that prints the commit it was built from, its
+working directory and its arguments on stdout, one fixed line on stderr, and exits with the code in
+`tool.exit` (0 when absent).
 
 The cases cover the helper's protocol, pass-through, locks, bounded steps, crash leftovers and
 pruning. After each case the scratch repository shows nothing outside build/ in
@@ -86,6 +88,8 @@ if str(call) in setting("grandchild", []):
         stderr=subprocess.DEVNULL,
     )
     write(name + ".grandchild." + str(call), str(child.pid))
+released = os.path.exists(path(name + ".release." + str(call - 1)))
+write(name + ".prior." + str(call), "released" if released else "blocked")
 write(name + ".started." + str(call), "")
 if str(call) in setting("block", []):
     deadline = time.monotonic() + 300
@@ -392,7 +396,6 @@ def case_two_merge_bases(f: Case) -> None:
     f.wait_for("cargo.started.1", first)
     second = f.select(f.c[2])
     f.wait_for("rustup.started.2", second)
-    expect(f.calls("cargo") == 1, "the second build did not wait for the target lock")
     f.release("cargo", 1)
     for run, commit in ((first, f.c[1]), (second, f.c[2])):
         code, out, err = run.finish()
@@ -400,6 +403,8 @@ def case_two_merge_bases(f: Case) -> None:
         expect_tool(f, out, commit, ["--base", commit, "--head", commit])
         expect((f.mb(commit) / "mintswarm-runner").is_file(), f"no binary installed for {commit}")
     expect(f.calls("cargo") == 2, f"{f.calls('cargo')} builds for two merge bases")
+    prior = (f.ctl / "cargo.prior.2").read_text()
+    expect(prior == "released", "the second build started before the first released the target lock")
 
 
 def case_backstop(f: Case) -> None:
@@ -497,11 +502,26 @@ def case_interrupted_install(f: Case) -> None:
     expect(gone(f.pid("cargo", "pid", 1)), "the interrupted build's stub cargo survived")
     binary = f.mb(f.c[2]) / "mintswarm-runner"
     expect(not binary.exists(), "an interrupted install left a mintswarm-runner")
-    (f.mb(f.c[2]) / "mintswarm-runner.tmp.99999").write_text("partial")
+    stray = f.mb(f.c[2]) / "mintswarm-runner.tmp.99999"
+    stray.write_text("partial")
     code, out, err = f.select(f.c[2]).finish()
     expect(code == 0, f"the run after a stray temporary file exited {code}: {err!r}")
     expect_tool(f, out, f.c[2], ["--base", f.c[2], "--head", f.c[2]])
     expect(binary.is_file(), "no binary installed after the interruption")
+    expect(not stray.exists(), "the install kept a stray temporary copy")
+    leftovers = sorted(p.name for p in f.mb(f.c[2]).glob("mintswarm-runner.tmp.*"))
+    expect(not leftovers, f"temporary copies left after the install: {leftovers}")
+
+
+def case_killed_wrapper(f: Case) -> None:
+    f.control("cargo.block", "1")
+    f.control("cargo.grandchild", "1")
+    run = f.select(f.c[2])
+    f.wait_for("cargo.started.1", run)
+    kill_group(run.proc.pid)
+    run.proc.wait()
+    expect(gone(f.pid("cargo", "pid", 1)), "stub cargo outlived the killed helper")
+    expect(gone(f.pid("cargo", "grandchild", 1)), "the grandchild of stub cargo outlived the killed helper")
 
 
 def rebuilt_src(f: Case, spoil) -> None:
@@ -612,6 +632,7 @@ CASES = [
     ("rustup-cap", case_rustup_cap),
     ("cargo-cap", case_cargo_cap),
     ("interrupted-install", case_interrupted_install),
+    ("killed-wrapper", case_killed_wrapper),
     ("src-wrong-commit", case_src_wrong_commit),
     ("src-modified", case_src_modified),
     ("src-not-worktree", case_src_not_worktree),
