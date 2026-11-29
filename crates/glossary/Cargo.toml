@@ -1,0 +1,17 @@
+[package]
+name = "mintswarm-glossary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mintswarm-config = { path = "../config" }
+mintswarm-domain = { path = "../domain" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

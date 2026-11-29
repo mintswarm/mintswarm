@@ -101,11 +101,11 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Check the project's glossary, or propose changes to it as a labelled PR
+    /// Propose changes to the project's glossary as a labelled PR
     #[command(
         name = "glossary",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool glossary (check | propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE])"
+        override_usage = "mintswarm-runner tool glossary propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]"
     )]
     Glossary {
         /// The tool's arguments, checked by the tool itself

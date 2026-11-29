@@ -101,7 +101,7 @@ components:                          # system and domain: the profile tenets' ap
     system: { lang: ["rust"] }
   domain:
     description: "shared model and configuration types used by control plane and runner"
-    paths: ["crates/domain/**", "crates/config/**", "crates/rules/**", "crates/github/**", "crates/tenets/**"]
+    paths: ["crates/domain/**", "crates/config/**", "crates/rules/**", "crates/github/**", "crates/tenets/**", "crates/glossary/**"]
     system: { lang: ["rust"] }
   core:
     description: "control plane: store, scheduler, ingest, event log, tracker adapters, HTTP transcoding, server binary"
@@ -253,7 +253,7 @@ gates:
     - name: tenet-imports
       command: "cargo xtask tenet-imports"
     - name: glossary-check
-      command: "cargo build --locked -p mintswarm-runner && build/target/debug/mintswarm-runner tool glossary check"
+      command: "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check"
     - name: proto-lint
       command: "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto"
     - name: dependencies-selftest

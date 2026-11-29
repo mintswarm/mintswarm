@@ -6,6 +6,7 @@ members = [
     "crates/proto",
     "crates/rules",
     "crates/tenets",
+    "crates/glossary",
     "crates/core",
     "crates/server",
     "crates/runner",

@@ -11,6 +11,7 @@ clap = { workspace = true, features = ["derive"] }
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-github = { path = "../github" }
+mintswarm-glossary = { path = "../glossary" }
 mintswarm-rules = { path = "../rules" }
 rusqlite = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }

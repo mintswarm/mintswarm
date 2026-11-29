@@ -1,4 +1,7 @@
 # Runs every entry of gates.run in .mintswarm/config.yaml as its own check, named after the gate.
+# It runs on every PR, but a PR from a mintswarm-glossary/* branch runs none of the gates: its
+# matrix is one entry, no gates: glossary PR, whose job skips every step and succeeds, since an
+# empty matrix would fail the workflow. glossary.yml checks such a PR instead.
 name: gates
 
 on:
@@ -36,19 +39,27 @@ jobs:
           "$RUNNER_TEMP/bin/yq" --version
       - name: Read gates.run
         id: read
+        env:
+          HEAD_REF: ${{ github.head_ref }}
         shell: bash
         run: |
           set -euo pipefail
           gates=$(yq -o=json -I=0 '.gates.run // []' .mintswarm/config.yaml)
-          gates=$(jq -c '
+          glossary=false
+          if [[ "$HEAD_REF" == mintswarm-glossary/* ]]; then
+            glossary=true
+          fi
+          gates=$(jq -c --argjson glossary "$glossary" '
             if type != "array" or length == 0 then error("gates.run is missing or empty") else . end
+            | if $glossary then [{name: "no gates: glossary PR", command: "true", skip: true}] else map(. + {skip: false}) end
             | map(
                 if (.name | type) != "string" or .name == "" then error("a gates.run entry has no name") else . end
                 | if .name == "gates-matrix" then error("gate name gates-matrix is reserved for this job") else . end
+                | if .name == "no gates: glossary PR" and (.skip | not) then error("gate name no gates: glossary PR is reserved for a glossary PR") else . end
                 | if (.command | type) != "string" or .command == "" then error("gate \(.name) has no command") else . end
                 | (.timeout // 1800) as $t
                 | if ($t | type) != "number" or $t <= 0 then error("gate \(.name) has an invalid timeout") else . end
-                | {name, command, timeout: $t, minutes: (($t / 60 | ceil) + 30)})
+                | {name, command, timeout: $t, minutes: (($t / 60 | ceil) + 30), skip})
             | ([.[].name] | group_by(.) | map(select(length > 1) | .[0])) as $dups
             | if ($dups | length) > 0 then error("duplicate gate names: \($dups | join(", "))") else . end
           ' <<<"$gates")
@@ -65,11 +76,13 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.matrix.outputs.gates) }}
     steps:
-      - uses: actions/checkout@v7
+      - if: ${{ !matrix.skip }}
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: yq ${{ env.YQ_VERSION }}
+        if: ${{ !matrix.skip }}
         shell: bash
         run: |
           set -euo pipefail
@@ -81,7 +94,7 @@ jobs:
           echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
           "$RUNNER_TEMP/bin/yq" --version
       - name: Rust toolchain from rust-toolchain.toml
-        if: hashFiles('rust-toolchain.toml') != ''
+        if: ${{ !matrix.skip && hashFiles('rust-toolchain.toml') != '' }}
         run: |
           set -euo pipefail
           rustup toolchain install
@@ -89,7 +102,7 @@ jobs:
           rustc --version
           cargo --version
       - name: cargo-nextest
-        if: hashFiles('rust-toolchain.toml') != ''
+        if: ${{ !matrix.skip && hashFiles('rust-toolchain.toml') != '' }}
         env:
           # The single source of the cargo-nextest version the gates use. SHA256 covers the release's
           # cargo-nextest-$VERSION-x86_64-unknown-linux-gnu.tar.gz archive.
@@ -106,7 +119,7 @@ jobs:
           echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
           test "$("$RUNNER_TEMP/bin/cargo-nextest" nextest --version | awk 'NR == 1 { print $2 }')" = "$VERSION"
       - name: black at pyproject.toml's required-version
-        if: hashFiles('pyproject.toml') != ''
+        if: ${{ !matrix.skip && hashFiles('pyproject.toml') != '' }}
         run: |
           set -euo pipefail
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb")).get("tool", {}).get("black", {}).get("required-version", ""))')
@@ -115,17 +128,18 @@ jobs:
             black --version
           fi
       - name: Node from web/.node-version
-        if: hashFiles('web/.node-version') != ''
+        if: ${{ !matrix.skip && hashFiles('web/.node-version') != '' }}
         uses: actions/setup-node@v7
         with:
           node-version-file: web/.node-version
           package-manager-cache: false
       - name: pnpm from web/package.json
-        if: hashFiles('web/package.json') != ''
+        if: ${{ !matrix.skip && hashFiles('web/package.json') != '' }}
         uses: pnpm/action-setup@v6
         with:
           package_json_file: web/package.json
       - name: Run the gate
+        if: ${{ !matrix.skip }}
         env:
           GATE_COMMAND: ${{ matrix.command }}
           GATE_TIMEOUT: ${{ matrix.timeout }}

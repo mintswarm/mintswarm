@@ -55,6 +55,7 @@ mintswarm/
 │   ├── github/             # GitHub App client
 │   ├── rules/              # shared pure rules, PR labels
 │   ├── tenets/             # tenet validation, schemas, rendering
+│   ├── glossary/           # glossary checks, `mintswarm-glossary`
 │   ├── proto/              # Rust generated from protos
 │   ├── core/               # control plane library
 │   │   └── migrations/     # append-only SQL migrations

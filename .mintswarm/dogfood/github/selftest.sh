@@ -3059,12 +3059,19 @@ printf '%s\n' '{"777": {"id": 777, "user": {"login": "zmij", "type": "User"}, "a
   "created_at": "2026-11-23T11:00:00Z", "body": "add the term"},
  "778": {"id": 778, "user": {"login": "mintswarm-dev-bee[bot]", "type": "Bot"}, "author_association": "NONE",
   "created_at": "2026-11-23T11:00:00Z", "body": "relayed"}}' > "$MSW_STUB_STATE/issue-comments.json"
-glossary_fixture() {  # glossary_fixture N [PULL_JQ [FILES_JSON [COMMENTS_JQ]]]: glossary PR N, with no approval steer
+# A glossary PR's commit carries the gates workflow's gates-matrix and its one entry, no gates: glossary PR,
+# with no gate, and the glossary workflow's run in its own suite.
+GLOSSARY_RUNS='.check_runs = ([["gates-matrix", 7], ["no gates: glossary PR", 7], ["glossary", 11]]
+    | map({name: .[0], status: "completed", conclusion: "success", app: {slug: "github-actions"}, check_suite: {id: .[1]}}))
+  | .check_suites[0].latest_check_runs_count = 2
+  | .check_suites += [{id: 11, app: {slug: "github-actions"}, status: "completed", conclusion: "success", latest_check_runs_count: 1}]'
+GLOSSARY_RUN='.check_runs[] | select(.name == "glossary")'
+glossary_fixture() {  # glossary_fixture N [PULL_JQ [FILES_JSON [COMMENTS_JQ [COMMIT_JQ]]]]: glossary PR N, with no approval steer
   local n="$1"
   fixture "$n" "map(. + {user: {login: \"mintswarm-dev-bee[bot]\"}, created_at: \"2026-11-23T12:00:00Z\",
       labels: [{name: \"mintswarm\"}, {name: \"mintswarm:glossary\"}],
       body: \"<!-- mintswarm: glossary -->\nGlossary changes.\n\nSource: https://github.com/mintswarm/mintswarm/issues/7#issuecomment-777\n\"}
-    | .head.ref = \"mintswarm-glossary/$n\") | ${2:-.}" '.' '[]' "${4:-[]}"
+    | .head.ref = \"mintswarm-glossary/$n\") | ${2:-.}" "$GLOSSARY_RUNS | ${5:-.}" '[]' "${4:-[]}"
   local files='[{"filename": ".mintswarm/glossary.yaml", "status": "modified"}]'
   stub_update pull-files '.[$n] = $f' --arg n "$n" --argjson f "${3:-$files}"
 }
@@ -3100,6 +3107,22 @@ check "--glossary refuses a mintswarm/* head" \
 glossary_fixture 179
 check "without --glossary a mintswarm-glossary/* head is refused" \
   refused_land "the head branch 'mintswarm-glossary/179' is not a mintswarm/* branch" 179
+glossary_fixture 180 '.' '' '[]' '.check_runs |= map(select(.name != "glossary")) | .check_suites |= map(select(.id != 11))'
+check "--glossary refuses a PR with no glossary run" \
+  refused_land "no completed, successful glossary check run by github-actions" 180 --glossary
+glossary_fixture 181 '.' '' '[]' "($GLOSSARY_RUN).conclusion = \"failure\" | (.check_suites[] | select(.id == 11)).conclusion = \"failure\""
+check "--glossary refuses a glossary run that failed" \
+  refused_land "the check run glossary concluded failure, not success" 181 --glossary
+check "and says no glossary run succeeded" present "no completed, successful glossary check run" "$sandbox/land.out"
+glossary_fixture 182 '.' '' '[]' "($GLOSSARY_RUN).app.slug = \"impostor\""
+check "--glossary refuses a glossary run by another App" \
+  refused_land "no completed, successful glossary check run by github-actions" 182 --glossary
+glossary_fixture 183 '.' '' '[]' '.check_runs |= map(select(.check_suite.id != 7)) | .check_suites |= map(select(.id != 7))'
+check "--glossary refuses a PR with no gates-matrix run" \
+  refused_land "no gates-matrix check run by github-actions" 183 --glossary
+fixture 184 . '.check_runs += [{name: "glossary", status: "completed", conclusion: "success", app: {slug: "github-actions"}, check_suite: {id: 12}}]
+  | .check_suites += [{id: 12, app: {slug: "github-actions"}, status: "completed", conclusion: "success", latest_check_runs_count: 1}]'
+check "without --glossary a PR carrying the glossary workflow's bailed-out run lands (--dry-run)" land 184 --sha "$(sha_of 184)" --dry-run
 
 fixture 91
 land_dry() {

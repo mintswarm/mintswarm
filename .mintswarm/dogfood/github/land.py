@@ -93,14 +93,18 @@ and merged_by.
 
 Glossary mode (--glossary) lands a glossary PR, which `mintswarm-runner tool
 glossary propose` opens, with no approval steer: its approval is upstream, in the
-source it cites. Every check above still holds except the approval steer, which
-is replaced by these:
+source it cites. The gates workflow runs no gate on a glossary PR, only its one
+entry named "no gates: glossary PR", and the glossary workflow checks it instead.
+Every check above still holds except the approval steer, which is replaced by
+these:
 
 - the head branch is mintswarm-glossary/*, in place of mintswarm/*: the
   mintswarm-glossary-branches ruleset lets only the bee create, update or
   delete such a branch, so the branch namespace is what qualifies a glossary
   PR. The label mintswarm:glossary that the tool adds is decoration and is
   not checked;
+- commits/SHA/check-runs: also a run named glossary by the github-actions
+  App, completed with conclusion success;
 - the PR was opened by the bee;
 - pulls/PR/files, every page: every file (and a rename's previous name) is
   .mintswarm/glossary.yaml or under .mintswarm/glossary/;
@@ -148,6 +152,7 @@ SOURCE_RE = re.compile(
     r"^Source: https://github\.com/mintswarm/mintswarm/(?:issues|pull)/[0-9]+#issuecomment-([0-9]+)\s*$"
 )
 REQUIRED_CHECK = "gates-matrix"
+GLOSSARY_CHECK = "glossary"
 ACTIONS_APP = "github-actions"
 STEER_MARKER = "<!-- mintswarm: steer -->"
 APPROVAL_MARKER = "<!-- mintswarm: steer approval -->"
@@ -378,7 +383,7 @@ def suite_id(run: dict):
     return (run.get("check_suite") or {}).get("id")
 
 
-def check_runs(keeper: Keeper, sha: str) -> list:
+def check_runs(keeper: Keeper, sha: str, glossary: bool = False) -> list:
     reasons = []
     runs = []
     for page in keeper.pages(f"repos/{{owner}}/{{repo}}/commits/{sha}/check-runs?filter=latest&per_page=100"):
@@ -388,6 +393,14 @@ def check_runs(keeper: Keeper, sha: str) -> list:
         suites.extend(suite for suite in (page or {}).get("check_suites") or [] if isinstance(suite, dict))
     suites_by_id = {suite.get("id"): suite for suite in suites}
 
+    if glossary and not any(
+        run.get("name") == GLOSSARY_CHECK
+        and app_slug(run) == ACTIONS_APP
+        and run.get("status") == "completed"
+        and run.get("conclusion") == "success"
+        for run in runs
+    ):
+        reasons.append(f"no completed, successful {GLOSSARY_CHECK} check run by {ACTIONS_APP} on {sha}")
     matrices = [run for run in runs if run.get("name") == REQUIRED_CHECK and app_slug(run) == ACTIONS_APP]
     if not matrices:
         reasons.append(f"no {REQUIRED_CHECK} check run by {ACTIONS_APP} on {sha}")
@@ -618,7 +631,7 @@ def recheck(keeper: Keeper, pr: int, sha: str, before: dict, glossary: bool = Fa
     for field in old:
         if old[field] != new[field]:
             reasons.append(f"the PR's {field} changed during the checks, from {old[field]!r} to {new[field]!r}")
-    reasons += check_runs(keeper, sha)
+    reasons += check_runs(keeper, sha, glossary)
     reasons += check_statuses(keeper, sha)
     reasons += check_threads(keeper, pr)
     reasons += check_approval(keeper, pr, sha, after, glossary)
@@ -684,7 +697,7 @@ def main(argv: list) -> int:
         keeper = Keeper(config, mint(config))
         data = pull_settled(keeper, args.pr, delay)
         reasons = check_pull(data, args.sha, args.glossary)
-        reasons += check_runs(keeper, args.sha)
+        reasons += check_runs(keeper, args.sha, args.glossary)
         reasons += check_statuses(keeper, args.sha)
         reasons += check_threads(keeper, args.pr)
         reasons += check_approval(keeper, args.pr, args.sha, data, args.glossary)

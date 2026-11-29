@@ -1222,6 +1222,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mintswarm-glossary"
+version = "0.1.0"
+dependencies = [
+ "mintswarm-config",
+ "mintswarm-domain",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mintswarm-proto"
 version = "0.1.0"
 dependencies = [
@@ -1258,6 +1268,7 @@ dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
  "mintswarm-github",
+ "mintswarm-glossary",
  "mintswarm-rules",
  "rusqlite",
  "rustix",

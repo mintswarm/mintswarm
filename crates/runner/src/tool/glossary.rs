@@ -1,18 +1,18 @@
-//! `mintswarm-runner tool glossary`: the project's glossary (`mintswarm_domain::glossary`).
+//! `mintswarm-runner tool glossary`: proposing changes to the project's glossary
+//! (`mintswarm_domain::glossary`).
 //!
-//! - `check` reads the glossary in the working directory, which is the top of the repository:
-//!   `.mintswarm/glossary.yaml`, or every `*.yaml` under `.mintswarm/glossary/`. It prints one
-//!   problem per line on stdout and exits 1 when there are problems, 0 when there are none or
-//!   the repository has no glossary, and 2, with one `glossary: ` line on stderr, on a usage
-//!   error. A file that isn't a glossary is a problem, not a usage error, so every file's
-//!   problems are reported in one run.
 //! - `propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME
 //!   --repo OWNER/NAME --source URL [--title TITLE]` applies a set of glossary changes to
 //!   `.mintswarm/glossary.yaml` as it is at the base commit, checks the result, commits it on
 //!   the base without touching the working tree, pushes the branch and opens a ready PR into
 //!   BRANCH labelled `mintswarm:glossary`, citing the source. It prints the PR's URL. The token
 //!   is a short-lived one of the runner App, from `MSW_TOKEN`; the tool never mints one. A
-//!   result that fails the checks prints its problems and exits 1 with nothing committed.
+//!   result that fails the checks prints its problems and exits 1 with nothing committed. It
+//!   exits 0 once the PR is open, and 2, with one `glossary: ` line on stderr, on a usage error
+//!   or any other failure.
+//!
+//! Checking a repository's glossary is `mintswarm-glossary check`'s, in its own crate: a runner
+//! tool authors glossary PRs, and the checks it applies to a proposal are that crate's.
 //!
 //! What qualifies a PR for the glossary workflow is its branch: a ruleset lets only the runner
 //! App write `mintswarm-glossary/*` branches. The label is decoration, so people can tell the
@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mintswarm_config::parse_yaml;
-use mintswarm_domain::glossary::{self, DIR, Entry, FILE, Glossary, Problem, key};
+use mintswarm_domain::glossary::{self, Entry, FILE, Glossary, key};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::Credential;
 use mintswarm_domain::tenets::Line;
@@ -42,7 +42,7 @@ use serde_json::Value;
 use crate::exec::git::{FileChange, GitStore};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool glossary check\n       mintswarm-runner tool glossary propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]";
+pub const USAGE: &str = "usage: mintswarm-runner tool glossary propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]";
 
 /// The label a proposal's PR carries: decoration, so people can tell the workflow's PRs apart.
 /// Nothing relies on it; the branch, under [`BRANCH_PREFIX`], is what qualifies a PR.
@@ -51,68 +51,6 @@ pub const LABEL: &str = "mintswarm:glossary";
 pub const BRANCH_PREFIX: &str = "mintswarm-glossary/";
 /// The marker line every proposal's PR body carries.
 pub const MARKER: &str = "<!-- mintswarm: glossary -->";
-
-/// The glossary files of the repository at `root`, each with its path relative to the root, in
-/// path order. Both a single file and a directory is a problem, as is a file that can't be read
-/// or decoded; the files that do decode are returned with the problems.
-pub fn load(root: &Path) -> (Vec<(String, Glossary)>, Vec<Problem>) {
-    let mut paths = Vec::new();
-    let mut problems = Vec::new();
-    let single = root.join(FILE).is_file();
-    let dir = root.join(DIR);
-    if dir.is_dir() {
-        let mut found: Vec<String> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter(|e| e.path().is_file())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| name.ends_with(".yaml"))
-            .map(|name| format!("{DIR}/{name}"))
-            .collect();
-        found.sort();
-        if single && !found.is_empty() {
-            problems.push(Problem {
-                file: FILE.to_owned(),
-                term: None,
-                message: format!("a glossary is one file or the files under {DIR}/, not both"),
-            });
-        }
-        paths.extend(found);
-    }
-    if single {
-        paths.insert(0, FILE.to_owned());
-    }
-    let mut files = Vec::new();
-    for path in paths {
-        match read(root, &path) {
-            Ok(glossary) => files.push((path, glossary)),
-            Err(message) => problems.push(Problem {
-                file: path,
-                term: None,
-                message,
-            }),
-        }
-    }
-    (files, problems)
-}
-
-fn read(root: &Path, path: &str) -> Result<Glossary, String> {
-    let text = std::fs::read_to_string(root.join(path)).map_err(|e| format!("cannot read: {e}"))?;
-    let value = parse_yaml(&text).map_err(|e| format!("not YAML: {e}"))?;
-    // serde lets a struct deserialise from a list, field by field: require the mapping.
-    if !matches!(value, Value::Object(_)) {
-        return Err("must be a mapping with a terms list".to_owned());
-    }
-    serde_json::from_value(value).map_err(|e| e.to_string())
-}
-
-/// Every problem of the glossary at `root`: the files' own, then the rules that span entries.
-pub fn problems(root: &Path) -> Vec<Problem> {
-    let (files, mut problems) = load(root);
-    problems.extend(glossary::check(&files, |path| root.join(path).exists()));
-    problems
-}
 
 /// Runs `tool glossary` with the arguments after it.
 pub fn run(
@@ -130,27 +68,15 @@ pub fn run(
     if args.len() != argv.len() {
         return usage(stderr, USAGE.to_owned());
     }
-    if let ["propose", rest @ ..] = args.as_slice() {
-        return match propose_args(rest) {
-            None => usage(stderr, USAGE.to_owned()),
-            Some(request) => match propose(&request, cwd, stdout) {
-                Ok(verdict) => Ok(verdict),
-                Err(message) => usage(stderr, message),
-            },
-        };
-    }
-    if args != ["check"] {
+    let ["propose", rest @ ..] = args.as_slice() else {
         return usage(stderr, USAGE.to_owned());
-    }
-    let found = problems(cwd);
-    for problem in &found {
-        let _ = writeln!(stdout, "{problem}");
-    }
-    let _ = stdout.flush();
-    if found.is_empty() {
-        Ok(Verdict::Clean)
-    } else {
-        Ok(Verdict::Hit)
+    };
+    match propose_args(rest) {
+        None => usage(stderr, USAGE.to_owned()),
+        Some(request) => match propose(&request, cwd, stdout) {
+            Ok(verdict) => Ok(verdict),
+            Err(message) => usage(stderr, message),
+        },
     }
 }
 
@@ -292,11 +218,7 @@ pub fn apply(text: &str, changes: &Changes) -> Result<(String, Summary), String>
 }
 
 fn decode(text: &str) -> Result<Glossary, String> {
-    let value = parse_yaml(text).map_err(|e| format!("{FILE} is not YAML: {e}"))?;
-    if !matches!(value, Value::Object(_)) {
-        return Err(format!("{FILE} must be a mapping with a terms list"));
-    }
-    serde_json::from_value(value).map_err(|e| format!("{FILE}: {e}"))
+    mintswarm_glossary::parse(text).map_err(|e| format!("{FILE}: {e}"))
 }
 
 /// An entry as a block in the glossary's own style: double-quoted strings, flow lists, and a
@@ -558,76 +480,21 @@ fn identity(top: &Path) -> Result<Identity, String> {
 mod tests {
     use super::*;
 
-    fn write(root: &Path, relative: &str, text: &str) {
-        let path = root.join(relative);
-        std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
-        std::fs::write(path, text).expect("write");
-    }
-
     fn outcome(root: &Path, args: &[&str]) -> (Outcome, String) {
         let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let outcome = run(&argv, root, &mut out, &mut err);
-        (outcome, String::from_utf8(out).expect("UTF-8"))
+        (outcome, String::from_utf8(err).expect("UTF-8"))
     }
 
     #[test]
-    fn no_glossary_is_clean() {
+    fn anything_but_propose_is_a_usage_error() {
         let dir = tempfile::tempdir().expect("a directory");
-        assert_eq!(outcome(dir.path(), &["check"]).0, Ok(Verdict::Clean));
-    }
-
-    #[test]
-    fn a_valid_glossary_is_clean() {
-        let dir = tempfile::tempdir().expect("a directory");
-        write(dir.path(), "docs/k.md", "k\n");
-        write(
-            dir.path(),
-            FILE,
-            "terms:\n  - term: \"keeper\"\n    definition: \"Merges.\"\n    kind: \"project\"\n    refs: [\"docs/k.md\"]\n    replaces: [\"steward\"]\n",
-        );
-        assert_eq!(
-            outcome(dir.path(), &["check"]),
-            (Ok(Verdict::Clean), String::new())
-        );
-    }
-
-    #[test]
-    fn every_file_is_checked_and_problems_are_hits() {
-        let dir = tempfile::tempdir().expect("a directory");
-        write(dir.path(), &format!("{DIR}/a.yaml"), "- not a mapping\n");
-        write(
-            dir.path(),
-            &format!("{DIR}/b.yaml"),
-            "terms:\n  - term: \"bee\"\n    definition: \"Files.\"\n    kind: \"project\"\n    see: [\"nowhere\"]\n",
-        );
-        let (verdict, out) = outcome(dir.path(), &["check"]);
-        assert_eq!(verdict, Ok(Verdict::Hit));
-        assert!(
-            out.contains(".mintswarm/glossary/a.yaml: must be a mapping"),
-            "{out}"
-        );
-        assert!(
-            out.contains(".mintswarm/glossary/b.yaml: bee: see names nowhere"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn a_file_and_a_directory_is_a_problem() {
-        let dir = tempfile::tempdir().expect("a directory");
-        write(dir.path(), FILE, "terms: []\n");
-        write(dir.path(), &format!("{DIR}/a.yaml"), "terms: []\n");
-        let (verdict, out) = outcome(dir.path(), &["check"]);
-        assert_eq!(verdict, Ok(Verdict::Hit));
-        assert!(out.contains("not both"), "{out}");
-    }
-
-    #[test]
-    fn anything_but_check_is_a_usage_error() {
-        let dir = tempfile::tempdir().expect("a directory");
-        assert!(outcome(dir.path(), &[]).0.is_err());
-        assert!(outcome(dir.path(), &["check", "extra"]).0.is_err());
+        for args in [&[][..], &["check"], &["pr-check", "--base", "abc"]] {
+            let (verdict, err) = outcome(dir.path(), args);
+            assert!(verdict.is_err(), "{args:?}");
+            assert!(err.starts_with("glossary: usage:"), "{err}");
+        }
     }
 
     const SEED: &str = "# The vocabulary.\nterms:\n  - term: \"bee\"\n    definition: >-\n      Pushes.\n    kind: \"project\"\n\n  - term: \"keeper\"\n    definition: >-\n      Merges.\n    kind: \"project\"\n    replaces: [\"steward\"]\n";

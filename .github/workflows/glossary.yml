@@ -1,0 +1,70 @@
+# Checks a PR from a mintswarm-glossary/* branch: its change touches only the glossary, and the
+# glossary passes its checks. It runs on every PR; on any other PR its first step finds nothing to
+# check and every later step is skipped, so the job still succeeds.
+name: glossary
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  glossary:
+    name: glossary
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: A glossary PR
+        id: branch
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_REF" == mintswarm-glossary/* ]]; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "run=false" >>"$GITHUB_OUTPUT"
+            echo "$HEAD_REF is not a mintswarm-glossary/* branch, so this is not a glossary PR: there is nothing to check"
+          fi
+      - uses: actions/checkout@v7
+        if: steps.branch.outputs.run == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The change touches only the glossary
+        if: steps.branch.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=$(git diff --name-only --no-renames "origin/$GITHUB_BASE_REF...HEAD")
+          if [ -z "$paths" ]; then
+            echo "::error::the change touches no paths"
+            exit 1
+          fi
+          status=0
+          while IFS= read -r path; do
+            case "$path" in
+              .mintswarm/glossary.yaml | .mintswarm/glossary/*) ;;
+              *)
+                echo "::error::$path is not part of the glossary"
+                status=1
+                ;;
+            esac
+          done <<<"$paths"
+          exit "$status"
+      - name: Rust toolchain from rust-toolchain.toml
+        if: steps.branch.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+      - name: Build mintswarm-glossary
+        if: steps.branch.outputs.run == 'true'
+        run: cargo build --locked -p mintswarm-glossary
+      - name: Check the glossary
+        if: steps.branch.outputs.run == 'true'
+        run: build/target/debug/mintswarm-glossary check

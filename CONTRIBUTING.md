@@ -79,7 +79,7 @@ The repository Admin role may bypass the ruleset for pull requests only; nothing
 
 The repository settings, outside the ruleset, allow squash merge only and delete head branches after merge.
 
-The `gates` workflow (`.github/workflows/gates.yml`) reports one status check per `gates.run` entry in `.mintswarm/config.yaml`, named after the gate. Before any of them runs, the workflow's `gates-matrix` job reads `gates.run` and reports its own check; if it fails, for example on a malformed `gates.run`, no gate runs. The ruleset does not require them yet, nor the branch being up to date with `master`.
+The `gates` workflow (`.github/workflows/gates.yml`) reports one status check per `gates.run` entry in `.mintswarm/config.yaml`, named after the gate. Before any of them runs, the workflow's `gates-matrix` job reads `gates.run` and reports its own check; if it fails, for example on a malformed `gates.run`, no gate runs. It and the `glossary` workflow (`.github/workflows/glossary.yml`) run on every PR, and each bails out on the other kind: `glossary` in its first step, `gates` in the gate list it builds. On a PR from a `mintswarm-glossary/*` branch, `gates-matrix` lists one entry in place of the gates, `no gates: glossary PR`, whose job runs no step and succeeds, so no gate runs, and no `gates.run` entry may take that name; the `glossary` workflow checks such a PR instead, with one check, `glossary`, which fails when the change touches anything but the glossary or the glossary fails `mintswarm-glossary check`. On any other PR, the `glossary` job finds nothing to check, runs no further step and succeeds. The ruleset does not require them yet, nor the branch being up to date with `master`.
 
 ## Releases
 
