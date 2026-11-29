@@ -34,6 +34,8 @@ const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const IN_PROGRESS: &str = "In progress";
 const IN_REVIEW: &str = "In review";
 const UNREAD_SENDER: &str = "`plan approved` was set by hand, and who set it cannot be read";
+const COMMAND_FIRST: &str =
+    "`plan approved` was set by hand after an `approve` or `reject` that decides first";
 
 /// The decision artefact's number on every issue.
 const DECISION_ARTIFACT: u64 = 3;
@@ -886,8 +888,8 @@ async fn labels_mode_sets_back_anyone_elses_label() {
 async fn labels_mode_judges_a_command_after_a_refused_label() {
     let source = labels_source();
     let fake = issue(45, PLAN_APPROVED, PackageKind::Plan, &source);
-    add(&fake, 45, COMMAND, MAINTAINER, 5, "reject");
-    let colleague = sender(COLLEAGUE, 6);
+    add(&fake, 45, COMMAND, MAINTAINER, 6, "reject");
+    let colleague = sender(COLLEAGUE, 5);
     let line = run(
         &fake,
         45,
@@ -901,7 +903,7 @@ async fn labels_mode_judges_a_command_after_a_refused_label() {
         posts(&writes),
         [
             decision::set_back(PACKAGE, "the sender is not the issue's owner"),
-            record_body(45, PackageKind::Plan, Ruling::Rejected, Some(COMMAND), 5),
+            record_body(45, PackageKind::Plan, Ruling::Rejected, Some(COMMAND), 6),
         ],
         "{line}"
     );
@@ -915,6 +917,65 @@ async fn labels_mode_judges_a_command_after_a_refused_label() {
         "{line}"
     );
     assert_eq!(line["event"], Event::Reject.as_str(), "{line}");
+}
+
+#[tokio::test]
+async fn labels_mode_an_earlier_reject_wins_over_the_owners_label() {
+    let source = labels_source();
+    let fake = issue(49, PLAN_APPROVED, PackageKind::Plan, &source);
+    add(&fake, 49, COMMAND, MAINTAINER, 5, "reject");
+    let owner = sender(MAINTAINER, 6);
+    let line = run(&fake, 49, &source, ApprovalCause::Triggered, Some(&owner)).await;
+    let writes = fake.writes();
+    assert_eq!(
+        posts(&writes),
+        [
+            decision::set_back(PACKAGE, COMMAND_FIRST),
+            record_body(49, PackageKind::Plan, Ruling::Rejected, Some(COMMAND), 5),
+        ],
+        "{line}"
+    );
+    let fields: Vec<&FakeWrite> = writes.iter().filter(|write| is_set_field(write)).collect();
+    assert_eq!(
+        fields,
+        [
+            &set_field(49, &source, AWAITING_APPROVAL),
+            &set_field(49, &source, NONE)
+        ],
+        "{line}"
+    );
+    assert_eq!(line["event"], Event::Reject.as_str(), "{line}");
+}
+
+#[tokio::test]
+async fn labels_mode_a_later_approve_is_already_decided() {
+    let source = labels_source();
+    let fake = issue(50, PLAN_APPROVED, PackageKind::Plan, &source);
+    add(&fake, 50, COMMAND, MAINTAINER, 7, "approve");
+    let owner = sender(MAINTAINER, 5);
+    let line = run(&fake, 50, &source, ApprovalCause::Triggered, Some(&owner)).await;
+    let writes = fake.writes();
+    assert_eq!(
+        posts(&writes),
+        [
+            record_body(50, PackageKind::Plan, Ruling::Approved, None, 5),
+            decision::refusal(COMMAND, "the current approval package is already decided"),
+        ],
+        "{line}"
+    );
+    assert!(set_backs(&writes).is_empty(), "{line}");
+    assert!(
+        !writes
+            .iter()
+            .any(|write| matches!(write, FakeWrite::React { .. })),
+        "{line}"
+    );
+    assert_eq!(line["judged"][0]["check"], 9, "{line}");
+    assert_eq!(
+        fake.field(&IssueNumber(50), &source).as_deref(),
+        Some(PLAN_APPROVED)
+    );
+    assert_eq!(line["event"], Event::Approved.as_str(), "{line}");
 }
 
 #[tokio::test]

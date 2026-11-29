@@ -300,6 +300,16 @@ pub fn needs_approver(comments: &[Comment], self_logins: &[Login]) -> bool {
         .any(|(_, reading, bot)| !bot && is_decision(reading))
 }
 
+/// Whether a person's `approve` or `reject` still to answer was posted before `at`, the RFC 3339
+/// strings compared: such a command, not a label set after it, decides the package.
+pub fn decision_before(comments: &[Comment], self_logins: &[Login], at: &str) -> bool {
+    open_commands(comments, self_logins)
+        .iter()
+        .any(|(comment, reading, bot)| {
+            !bot && is_decision(reading) && comment.created_at.as_str() < at
+        })
+}
+
 /// Whether `reading` is an `approve` or a `reject`.
 fn is_decision(reading: &Reading) -> bool {
     matches!(

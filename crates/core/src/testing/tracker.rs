@@ -12,9 +12,9 @@
 //! comment's reactions and edits, or an artifact's updates, as GitHub refuses a change the
 //! installation may not make. It does not model labels, but a test may make a role read as a
 //! labels conflict with [`FakeTracker::put_conflict`]; any [`Fields::set_field`] on that role
-//! clears it, as the labels write leaves one label. A test may script a role's value to change between reads with
-//! [`FakeTracker::script_field_changes`], as a session writing between the plane's read and write
-//! would.
+//! clears it, as the labels write leaves one label. A test may script a role's value to change
+//! between reads with [`FakeTracker::script_field_changes`], as a session writing between the
+//! plane's read and write would.
 //!
 //! Pull requests carry their reviews, review threads, requested reviewers and changed files, and
 //! commits their checks, statuses and files, all seeded by the test. Each pull request has a

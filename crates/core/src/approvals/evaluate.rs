@@ -13,11 +13,17 @@
 //!    record decides, the value goes to another record's target when one decides the package;
 //!    a carried label sender that passes [`judge::judge_label`] records the approval and runs the
 //!    shared steps; otherwise the value is set back with one set-back answer per current
-//!    package, and under [`ApprovalCause::Opened`] the owner is assigned as on opening.
+//!    package, and under [`ApprovalCause::Opened`] the owner is assigned as on opening. The
+//!    label and the open commands are taken in time order: when a person's `approve` or
+//!    `reject` still to answer predates the label's delivery, the label is not judged, the value
+//!    is set back, and the commands decide.
 //! 5. Only when [`judge::needs_approver`] says a person's `approve` or `reject` is still to
 //!    answer, or a label is judged, read the issue's owner up its parent chain, then the owner's
 //!    role; each is read once.
-//! 6. [`judge::judge`] every command comment, with the value steps 3 and 4 left.
+//! 6. [`judge::judge`] every command comment, with the value steps 3 and 4 left. After a label's
+//!    record, the commands are judged with that record among the comments and as the label found
+//!    the issue, `awaiting approval`, so a later `approve` or `reject` is refused as already
+//!    decided (check 9).
 //! 7. Carry out the verdicts in judging order, through [`write`](super::write): a fresh
 //!    `approve` or `reject` reacts `+1`, posts its record, the commit point, and runs the shared
 //!    steps (`msw-state` and the status, the release of the plane's assignments, and for a plan
@@ -49,6 +55,10 @@ use crate::state_sync::Settings;
 
 /// The set-back reason when no one judged who set `plan approved`.
 const UNREAD_SENDER: &str = "`plan approved` was set by hand, and who set it cannot be read";
+
+/// The set-back reason when a command posted before the label decides instead.
+const COMMAND_FIRST: &str =
+    "`plan approved` was set by hand after an `approve` or `reject` that decides first";
 
 /// Evaluates `issue`'s approvals for `cause`, with the sender of a `plan approved` label when
 /// its delivery carried one, carries out its verdicts, and gives its JSON line:
@@ -288,6 +298,8 @@ where
     let mut reads = Reads::default();
     // The value the evaluation carries on with: the first read, then each step's write.
     let mut state = first.clone();
+    // The record a label's sender passed with, which the commands are then judged against.
+    let mut label_record = None;
 
     // Opening the wait.
     if cause == ApprovalCause::Opened
@@ -328,6 +340,9 @@ where
         } else {
             let reason = match label {
                 None => Some(UNREAD_SENDER.to_owned()),
+                Some(sender) if judge::decision_before(comments, &self_logins, &sender.at) => {
+                    Some(COMMAND_FIRST.to_owned())
+                }
                 Some(sender) => {
                     let approver = reads.approver(tracker, &read.issue).await?;
                     let facts = Facts {
@@ -366,7 +381,7 @@ where
                                 package,
                                 command_id: None,
                                 approver: Some((&sender.login, &sender.at)),
-                                record_url: record.url,
+                                record_url: record.url.clone(),
                             };
                             write::complete(
                                 tracker, settings, &issue, comments, &state, &decided, effects,
@@ -375,6 +390,7 @@ where
                             if effects.deferred.is_some() {
                                 return Ok(());
                             }
+                            label_record = Some(record);
                             None
                         }
                     }
@@ -399,19 +415,28 @@ where
         }
     }
 
-    let approver = if needs_approver(comments, &self_logins) {
+    // After a label's record, the commands see it, and are judged as the label found the issue.
+    let with_record: Vec<_>;
+    let (seen, judged_state) = match label_record {
+        Some(record) => {
+            with_record = comments.iter().cloned().chain([record]).collect();
+            (with_record.as_slice(), AWAITING_APPROVAL)
+        }
+        None => (comments.as_slice(), state.as_str()),
+    };
+    let approver = if needs_approver(seen, &self_logins) {
         Some(reads.approver(tracker, &read.issue).await?)
     } else {
         None
     };
     let judged = judge::judge(&Facts {
         issue: &read.issue,
-        comments,
+        comments: seen,
         trust: &settings.trust,
         approver: approver
             .as_ref()
             .map_or(Approver::NotRead, |approver| approver_of(approver.as_ref())),
-        state: &state,
+        state: judged_state,
         actions: &settings.actions,
         self_logins: &self_logins,
     })
