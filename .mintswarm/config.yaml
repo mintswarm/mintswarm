@@ -250,6 +250,8 @@ gates:
       command: "cargo nextest run -p mintswarm-core --features pg-tests"
     - name: schemas-drift
       command: "cargo xtask schemas --check"
+    - name: tenet-imports
+      command: "cargo xtask tenet-imports"
     - name: proto-lint
       command: "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto"
     - name: dependencies-selftest

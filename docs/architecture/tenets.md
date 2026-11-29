@@ -13,6 +13,8 @@ A tenet is one rule a stage follows: a one-line statement, a strength (`must`, `
 
   The schemas are written by `cargo xtask schemas`, and the `schemas-drift` gate keeps the committed files equal to the types.
 
+The pins and the validator move separately: a format change here can refuse a pack that a pinned tag still holds. The `tenet-imports` gate (`cargo xtask tenet-imports`) catches that before the change lands. It keeps a bare clone of each imported repository under `build/tenet-imports/`, fetches its tags, and validates every imported pack at its pin with this workspace's validator. mintswarm/tenets watches the other direction: its required `validate` check uses a pinned mintswarm commit, and its `drift` check, which isn't required, uses mintswarm's `master`.
+
 ## The selection
 
 A stage renders for a `Selection`. `mintswarm-tenets render` builds it from its flags.

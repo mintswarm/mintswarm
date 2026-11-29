@@ -16,14 +16,18 @@ pub mod schemas;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::PathBuf;
 use std::path::{Component, Path};
 
 use mintswarm_config::parse_yaml;
 use mintswarm_domain::tenets::names::Slug;
 use mintswarm_domain::tenets::{
-    FrontMatter, Manifest, Origin, Pack, ParameterType, Run, Scalar, Settings, Tool,
+    ExportedPack, FrontMatter, Manifest, Origin, Pack, ParameterType, Pin, Run, Scalar, Settings,
+    Tool,
 };
 use serde_json::Value;
+
+use crate::render::{GitTree, Tree, WorkTree};
 
 /// The export manifest's path in every tenet source.
 pub const MANIFEST: &str = ".mintswarm/tenets.yaml";
@@ -361,62 +365,92 @@ fn check_tenet(
     }
 }
 
-/// Validates the repository at `root`: the packs it exports and the packs it imports.
+/// Checks one exported pack, `<namespace>:<name>` at `entry`, as read from `tree`. Problems are
+/// reported at `<prefix><path>`, where the prefix names the tree when it isn't the repository
+/// being validated.
+fn check_export(
+    tree: &dyn Tree,
+    namespace: &str,
+    name: &Slug,
+    entry: &ExportedPack,
+    prefix: &str,
+    problems: &mut Vec<Problem>,
+) {
+    let shown_manifest = format!("{prefix}{MANIFEST}");
+    if !inside(&entry.path) {
+        at(shown_manifest, problems).report(format!(
+            "pack {name} path {} is outside the repository",
+            entry.path
+        ));
+        return;
+    }
+    let dir = entry.path.trim_end_matches('/');
+    let pack_file = format!("{dir}/pack.yaml");
+    let text = match tree.read(&pack_file) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            at(shown_manifest, problems).report(format!("pack {name} has no {pack_file}"));
+            return;
+        }
+        Err(error) => {
+            at(format!("{prefix}{pack_file}"), problems).report(error);
+            return;
+        }
+    };
+    let shown_pack = format!("{prefix}{pack_file}");
+    let Some(pack) = parse::<Pack>(&text, &shown_pack, problems) else {
+        return;
+    };
+    let (gates, parameters) = check_pack(&pack, name, &mut at(shown_pack, problems));
+    let tenets_dir = format!("{dir}/tenets");
+    let files = match tree.list(&tenets_dir) {
+        Ok(files) => files,
+        Err(error) => {
+            at(format!("{prefix}{tenets_dir}"), problems).report(error);
+            return;
+        }
+    };
+    for file in files.iter().filter(|f| f.ends_with(".md")) {
+        let stem = file.trim_end_matches(".md");
+        let relative = format!("{tenets_dir}/{file}");
+        let shown = format!("{prefix}{relative}");
+        match tree.read(&relative) {
+            Ok(Some(text)) => check_tenet(
+                &text,
+                &format!("{namespace}:{name}/{stem}"),
+                &pack,
+                &gates,
+                &parameters,
+                &shown,
+                problems,
+            ),
+            Ok(None) => {}
+            Err(error) => at(shown, problems).report(format!("cannot read: {error}")),
+        }
+    }
+}
+
+/// Validates the repository at `root`: the packs it exports and the packs it imports from
+/// itself. Packs imported from other repositories are checked by [`validate_imports`].
 pub fn validate(root: &Path) -> Vec<Problem> {
     let mut problems = Vec::new();
     let mut exported = BTreeSet::new();
+    let tree = WorkTree(root.to_path_buf());
     if root.join(MANIFEST).is_file()
         && let Some(manifest) = read::<Manifest>(root, MANIFEST, &mut problems)
     {
         for (name, entry) in &manifest.packs {
-            if !inside(&entry.path) {
-                at(MANIFEST, &mut problems).report(format!(
-                    "pack {name} path {} is outside the repository",
-                    entry.path
-                ));
-                continue;
+            if inside(&entry.path) {
+                exported.insert(format!("{}:{name}", manifest.namespace));
             }
-            exported.insert(format!("{}:{name}", manifest.namespace));
-            let pack_file = format!("{}/pack.yaml", entry.path.trim_end_matches('/'));
-            if !root.join(&pack_file).is_file() {
-                at(MANIFEST, &mut problems).report(format!("pack {name} has no {pack_file}"));
-                continue;
-            }
-            let Some(pack) = read::<Pack>(root, &pack_file, &mut problems) else {
-                continue;
-            };
-            let (gates, parameters) =
-                check_pack(&pack, name, &mut at(pack_file.clone(), &mut problems));
-            let tenets_dir = root.join(&entry.path).join("tenets");
-            let mut files: Vec<_> = std::fs::read_dir(&tenets_dir)
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "md"))
-                .collect();
-            files.sort();
-            for path in files {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default();
-                let relative = format!("{}/tenets/{stem}.md", entry.path.trim_end_matches('/'));
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => check_tenet(
-                        &text,
-                        &format!("{}:{name}/{stem}", manifest.namespace),
-                        &pack,
-                        &gates,
-                        &parameters,
-                        &relative,
-                        &mut problems,
-                    ),
-                    Err(error) => {
-                        at(relative, &mut problems).report(format!("cannot read: {error}"))
-                    }
-                }
-            }
+            check_export(
+                &tree,
+                manifest.namespace.as_str(),
+                name,
+                entry,
+                "",
+                &mut problems,
+            );
         }
     }
     if root.join(CONFIG).is_file()
@@ -443,4 +477,124 @@ pub fn validate(root: &Path) -> Vec<Problem> {
         }
     }
     problems
+}
+
+/// Validates each pack the repository at `repo` imports from another repository, as that
+/// repository holds it at the pinned tag or hash, with the rules [`validate`] applies to a
+/// repository's own packs. `clones` maps each import URL to a local clone that has the pin;
+/// fetching it is the caller's job. Problems are reported at `<url>@<pin>: <path>`.
+pub fn validate_imports(repo: &dyn Tree, clones: &BTreeMap<String, PathBuf>) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    let settings = match repo.read(CONFIG) {
+        Ok(Some(text)) => match parse_yaml(&text) {
+            Ok(config) => match config.get("tenets").cloned() {
+                Some(section) => match decode::<Settings>(section, CONFIG, &mut problems) {
+                    Some(settings) => settings,
+                    None => return problems,
+                },
+                None => return problems,
+            },
+            Err(error) => {
+                at(CONFIG, &mut problems).report(format!("not YAML: {error}"));
+                return problems;
+            }
+        },
+        Ok(None) => return problems,
+        Err(error) => {
+            at(CONFIG, &mut problems).report(error);
+            return problems;
+        }
+    };
+    for (index, source) in settings.sources.iter().enumerate() {
+        let Origin::External { url, pin } = &source.origin else {
+            continue;
+        };
+        let at_source = format!("{CONFIG}: tenets.sources[{index}]");
+        let revision = match pin {
+            Pin::Tag(tag) => tag,
+            Pin::Hash(hash) if hash.starts_with("sha256:") => {
+                at(at_source, &mut problems).report(format!(
+                    "{} is pinned to an archive digest, which can't be validated yet",
+                    source.pack
+                ));
+                continue;
+            }
+            Pin::Hash(hash) => hash,
+        };
+        let Some(clone) = clones.get(url) else {
+            at(at_source, &mut problems).report(format!(
+                "{} is imported from {url}, which has no local clone",
+                source.pack
+            ));
+            continue;
+        };
+        let tree = match GitTree::at(clone, revision) {
+            Ok(tree) => tree,
+            Err(error) => {
+                at(at_source, &mut problems).report(format!("{}: {error}", source.pack));
+                continue;
+            }
+        };
+        let prefix = format!("{url}@{revision}: ");
+        let shown_manifest = format!("{prefix}{MANIFEST}");
+        let manifest = match tree.read(MANIFEST) {
+            Ok(Some(text)) => parse::<Manifest>(&text, &shown_manifest, &mut problems),
+            Ok(None) => {
+                at(shown_manifest.clone(), &mut problems).report("no such file");
+                None
+            }
+            Err(error) => {
+                at(shown_manifest.clone(), &mut problems).report(error);
+                None
+            }
+        };
+        let Some(manifest) = manifest else {
+            continue;
+        };
+        let (namespace, name) = source
+            .pack
+            .as_str()
+            .rsplit_once(':')
+            .expect("a pack name has a colon");
+        if manifest.namespace.as_str() != namespace {
+            at(shown_manifest, &mut problems).report(format!(
+                "exports namespace {}, not {namespace}",
+                manifest.namespace
+            ));
+            continue;
+        }
+        match manifest.packs.iter().find(|(key, _)| key.as_str() == name) {
+            Some((key, entry)) => {
+                check_export(&tree, namespace, key, entry, &prefix, &mut problems);
+            }
+            None => at(shown_manifest, &mut problems).report(format!("does not export {name}")),
+        }
+    }
+    problems
+}
+
+/// The URLs of the other repositories the repository at `repo` imports packs from, once each,
+/// in import order: what [`validate_imports`] needs clones of.
+pub fn import_urls(repo: &dyn Tree) -> Vec<String> {
+    let Ok(Some(text)) = repo.read(CONFIG) else {
+        return Vec::new();
+    };
+    let Some(section) = parse_yaml(&text)
+        .ok()
+        .and_then(|c| c.get("tenets").cloned())
+    else {
+        return Vec::new();
+    };
+    let Ok(settings) = serde_json::from_value::<Settings>(section) else {
+        return Vec::new();
+    };
+    let mut urls: Vec<String> = Vec::new();
+    for source in &settings.sources {
+        if let Origin::External { url, .. } = &source.origin
+            && !urls.contains(url)
+        {
+            urls.push(url.clone());
+        }
+    }
+    urls
 }

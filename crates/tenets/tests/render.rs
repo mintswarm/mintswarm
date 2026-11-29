@@ -9,6 +9,7 @@ use std::process::Command;
 
 use mintswarm_domain::tenets::{Kind, Selection, Strength};
 use mintswarm_tenets::render::{GitTree, Rendered, WorkTree, render};
+use mintswarm_tenets::{import_urls, validate_imports};
 use serde_json::{Value, json};
 
 const REPO_JSON: &str = include_str!("../../config/tests/conformance/repo-config.json");
@@ -409,5 +410,43 @@ fn a_stage_with_several_kinds_gets_the_tenets_of_each() {
         both.index.contains("this work (plan, code)"),
         "{}",
         both.index
+    );
+}
+
+#[test]
+fn imports_are_validated_at_their_pin() {
+    let s = scratch();
+    let repo = WorkTree(s.repo.clone());
+    assert_eq!(import_urls(&repo), [EXT_URL]);
+    assert!(
+        validate_imports(&repo, &s.clones).is_empty(),
+        "{:#?}",
+        validate_imports(&repo, &s.clones)
+    );
+    // Break the pack after the tag: the pinned commit still validates.
+    let ext = &s.clones[EXT_URL];
+    write(
+        ext,
+        "p/pack.yaml",
+        "id: \"p\"\nname: \"Ext\"\napplies: { system: { lang: [\"ts\"] } }\n",
+    );
+    git(ext, &["commit", "-q", "-am", "abbreviated"]);
+    assert!(validate_imports(&repo, &s.clones).is_empty());
+    // Pin the broken commit: the problem is reported at the pin.
+    git(ext, &["tag", "p/v2"]);
+    reconfigure(&s, |c| c["tenets"]["sources"][0]["tag"] = json!("p/v2"));
+    let problems = validate_imports(&repo, &s.clones);
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert_eq!(problems[0].path, format!("{EXT_URL}@p/v2: p/pack.yaml"));
+    assert!(problems[0].message.contains("write \"typescript\""));
+}
+
+#[test]
+fn an_import_without_a_clone_is_a_problem() {
+    let s = scratch();
+    let problems = validate_imports(&WorkTree(s.repo.clone()), &BTreeMap::new());
+    assert!(
+        problems[0].message.contains("has no local clone"),
+        "{problems:#?}"
     );
 }
