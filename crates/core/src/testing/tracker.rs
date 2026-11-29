@@ -21,6 +21,11 @@
 //! current head, which [`FakeTracker::move_head`] moves, so a test can move it between a check
 //! and a merge. A merge is answered from the pull request's state, or from a script the test
 //! queued with [`FakeTracker::script_merge`], and every merge call is recorded with its token.
+//!
+//! It also implements the sweep's [`Listing`]: each listing is recorded, and answered with the
+//! seeded issues that match its state, labels and creator, dated with the fake's current time.
+//! It ignores `since`, since an [`Issue`] carries no update time. A test may make the following
+//! listings fail with [`FakeTracker::fail_listings`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -39,8 +44,11 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::tracker::{ArtifactReads, AssignmentReason, Assignments};
 use mintswarm_domain::vcs::RepoPath;
-use mintswarm_github::{AssignedEvent, Token, is_commit_id, releasable};
+use mintswarm_github::{
+    AssignedEvent, IssueList, IssueQuery, IssueState, Token, is_commit_id, releasable,
+};
 
+use crate::state_sync::sweep::Listing;
 use crate::tracker::github::comment_key;
 
 /// The time a new fake stamps on comments until [`FakeTracker::set_now`] changes it.
@@ -148,6 +156,9 @@ pub enum FakeTrackerError {
     /// The GitHub tracker does not support the operation yet, so neither does the fake.
     #[error("the fake tracker does not support {operation}")]
     Unsupported { operation: &'static str },
+    /// The test made listings fail.
+    #[error("the listing failed")]
+    ListingFailed,
 }
 
 #[derive(Debug)]
@@ -199,6 +210,10 @@ struct State {
     permission_reads: usize,
     /// How many times [`Collaborators::read_parent`] was called.
     parent_reads: usize,
+    /// Every listing asked for, in order.
+    listings: Vec<IssueQuery>,
+    /// Whether listings fail.
+    fail_listings: bool,
 }
 
 impl State {
@@ -358,6 +373,8 @@ impl FakeTracker {
                 writes: Vec::new(),
                 permission_reads: 0,
                 parent_reads: 0,
+                listings: Vec::new(),
+                fail_listings: false,
             }),
         }
     }
@@ -618,7 +635,8 @@ impl FakeTracker {
         self.state().pulls.get(pr).cloned()
     }
 
-    /// The RFC 3339 time stamped on comments posted or edited from now on.
+    /// The RFC 3339 time stamped on comments posted or edited from now on, and the date of
+    /// every listing.
     pub fn set_now(&self, now: &str) {
         self.state().now = now.to_owned();
     }
@@ -636,6 +654,16 @@ impl FakeTracker {
     /// How many times [`Collaborators::read_parent`] was called.
     pub fn parent_reads(&self) -> usize {
         self.state().parent_reads
+    }
+
+    /// Every listing asked for, in order, the failed ones included.
+    pub fn listings(&self) -> Vec<IssueQuery> {
+        self.state().listings.clone()
+    }
+
+    /// Makes every following listing fail with [`FakeTrackerError::ListingFailed`].
+    pub fn fail_listings(&self) {
+        self.state().fail_listings = true;
     }
 
     /// The raw option name a role's field holds on `issue`.
@@ -676,6 +704,49 @@ impl FakeTracker {
 
 impl TrackerBase for FakeTracker {
     type Error = FakeTrackerError;
+}
+
+impl Listing for FakeTracker {
+    type Error = FakeTrackerError;
+
+    /// The seeded issues open, or of any state, carrying every one of the query's labels
+    /// (compared ASCII case-insensitively) and opened by its creator, by number; `since` is
+    /// ignored.
+    async fn list_issues(&self, query: &IssueQuery) -> Result<IssueList, Self::Error> {
+        let mut state = self.state();
+        state.listings.push(query.clone());
+        if state.fail_listings {
+            return Err(FakeTrackerError::ListingFailed);
+        }
+        let mut issues: Vec<Issue> = state
+            .issues
+            .values()
+            .map(|(issue, _)| issue)
+            .filter(|issue| {
+                query.state == IssueState::All || issue.state.eq_ignore_ascii_case("open")
+            })
+            .filter(|issue| {
+                query.labels.iter().all(|wanted| {
+                    issue
+                        .labels
+                        .iter()
+                        .any(|label| label.eq_ignore_ascii_case(wanted))
+                })
+            })
+            .filter(|issue| {
+                query
+                    .creator
+                    .as_ref()
+                    .is_none_or(|creator| creator.0.eq_ignore_ascii_case(&issue.author.0))
+            })
+            .cloned()
+            .collect();
+        issues.sort_by_key(|issue| issue.number.0);
+        Ok(IssueList {
+            issues,
+            date: state.now.clone(),
+        })
+    }
 }
 
 impl Issues for FakeTracker {

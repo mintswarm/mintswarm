@@ -14,8 +14,15 @@
 //! repeat and the requeue of a deferred evaluation carry the state-sync cause only. A pull
 //! request's cause is queued, but no evaluator runs on it yet. An entry's `label` carries the
 //! sender of a `plan approved` label to the approvals evaluation.
+//!
+//! A sweep queues its issues with [`StateSync::begin_sweep`], each marked with the sweep's
+//! generation. The mark survives a merge and the requeue of a deferred evaluation, and the
+//! worker reports each marked entry's final outcome to the open sweep, which learns whether it
+//! was clean once the last one arrives. A final `failed` or `deferred` state-sync evaluation
+//! goes to a pending set, retried [`PENDING_RETRY`] after it was first filled and at every
+//! sweep. The entries, the open sweep and the pending set live under the queue's one lock.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -27,7 +34,7 @@ use mintswarm_domain::tracker::{
     Links, Reactions, Statuses,
 };
 use mintswarm_proto::watch::v1::WatchEvent;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
 use super::evaluate::{Outcome, Settings, evaluate};
@@ -38,6 +45,9 @@ use crate::approvals::trigger::{self as approvals_trigger, ApprovalCause, Sender
 
 /// How long after a triggered evaluation the issue is evaluated once more.
 pub const SETTLE: Duration = Duration::from_secs(60);
+
+/// How long after the pending set was first filled its evaluations are retried, without a sweep.
+pub const PENDING_RETRY: Duration = Duration::from_secs(300);
 
 /// Where each evaluation's JSON line goes, state-sync's and approvals' alike, told apart by the
 /// line's `evaluator`; by default a `tracing` event of target `state_sync`.
@@ -65,6 +75,9 @@ pub struct Entry {
     pub repeat: bool,
     /// Whether the entry was already queued again after a value that kept moving.
     pub requeued: bool,
+    /// The generation of the sweep the entry reports its final outcome to; `None` when it
+    /// reports to none.
+    pub sweep: Option<u64>,
 }
 
 impl Entry {
@@ -117,6 +130,7 @@ impl Entry {
             fan_out: false,
             repeat: false,
             requeued: false,
+            sweep: None,
         }
     }
 
@@ -128,7 +142,8 @@ impl Entry {
     /// neither is a triggered non-repeat, so a repeat absorbed by a sweep stays a repeat, and
     /// `requeued` is set when either is. The approvals cause is the stronger of the two, and
     /// the PR cause is kept when either side has it. The label's sender is `other`'s when it
-    /// has one, else this entry's, so the later label wins whatever the causes.
+    /// has one, else this entry's, so the later label wins whatever the causes. The sweep mark
+    /// is the later of the two generations.
     pub fn merge(&mut self, other: Entry) {
         let fresh =
             |entry: &Entry| matches!(entry.cause, Some(Cause::Triggered { .. })) && !entry.repeat;
@@ -143,6 +158,7 @@ impl Entry {
         self.fan_out = self.fan_out || other.fan_out;
         self.repeat = repeat;
         self.requeued = self.requeued || other.requeued;
+        self.sweep = self.sweep.max(other.sweep);
     }
 }
 
@@ -177,11 +193,30 @@ fn merge_causes(ours: Cause, theirs: Cause) -> Cause {
     }
 }
 
-/// The queued issues, in arrival order.
+/// The sweep whose marked entries are still being evaluated.
+#[derive(Debug)]
+struct OpenSweep {
+    generation: u64,
+    /// The issues whose final outcome has not been reported yet.
+    outstanding: HashSet<IssueNumber>,
+    /// Whether every outcome reported so far was neither `failed` nor `deferred`.
+    clean: bool,
+    /// Answers `clean` once nothing is outstanding; dropped unanswered, it reads as not clean.
+    done: oneshot::Sender<bool>,
+}
+
+/// The queued issues, in arrival order, with the open sweep and the pending set.
 #[derive(Debug, Default)]
 struct Queue {
     entries: HashMap<IssueNumber, Entry>,
     order: VecDeque<IssueNumber>,
+    /// The last sweep generation given out.
+    generation: u64,
+    sweep: Option<OpenSweep>,
+    /// The evaluations that ended `failed` or `deferred`, each with the state-sync cause only.
+    pending: HashMap<IssueNumber, Entry>,
+    /// When the pending set is retried; `None` when it is empty or was just taken.
+    pending_due: Option<Instant>,
 }
 
 impl Queue {
@@ -202,6 +237,50 @@ impl Queue {
             }
         }
         None
+    }
+
+    /// Takes the whole pending set, by issue number, and clears its deadline.
+    fn take_pending(&mut self) -> Vec<(IssueNumber, Entry)> {
+        self.pending_due = None;
+        let mut pending: Vec<(IssueNumber, Entry)> = self.pending.drain().collect();
+        pending.sort_by_key(|(issue, _)| issue.0);
+        pending
+    }
+
+    /// Adds `entry` to the pending set, merged with the one there, and sets the retry deadline
+    /// when none is set.
+    fn hold(&mut self, issue: IssueNumber, entry: Entry, now: Instant) {
+        match self.pending.get_mut(&issue) {
+            Some(held) => held.merge(entry),
+            None => {
+                self.pending.insert(issue, entry);
+            }
+        }
+        if self.pending_due.is_none() {
+            self.pending_due = Some(now + PENDING_RETRY);
+        }
+    }
+
+    /// Reports `issue`'s final outcome to the sweep of `generation`, if it is the open one and
+    /// still waits for the issue, and answers the sweep once nothing is outstanding.
+    fn report(&mut self, generation: u64, issue: &IssueNumber, clean: bool) {
+        let Some(open) = self
+            .sweep
+            .as_mut()
+            .filter(|open| open.generation == generation)
+        else {
+            return;
+        };
+        if !open.outstanding.remove(issue) {
+            return;
+        }
+        open.clean &= clean;
+        if open.outstanding.is_empty()
+            && let Some(open) = self.sweep.take()
+        {
+            // A sweep no longer waiting has nothing to learn.
+            let _ = open.done.send(open.clean);
+        }
     }
 }
 
@@ -295,6 +374,65 @@ impl StateSync {
     pub fn queued(&self) -> usize {
         self.shared.queue().entries.len()
     }
+
+    /// The repository, `owner/name`, as the settings give it.
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    /// Opens a sweep of `issues`: takes the whole pending set, merges each of its entries with
+    /// a sweep cause, marks them and a sweep entry for each of `issues` with a new generation,
+    /// and queues them. The receiver answers whether every marked entry's final outcome was
+    /// neither `failed` nor `deferred`, at once `true` when there is nothing to evaluate.
+    ///
+    /// A new sweep replaces an open one, whose receiver then reads as not clean.
+    pub(crate) fn begin_sweep(&self, issues: Vec<IssueNumber>) -> oneshot::Receiver<bool> {
+        let (done, receiver) = oneshot::channel();
+        let pushed = {
+            let mut queue = self.shared.queue();
+            let mut entries: Vec<(IssueNumber, Entry)> = queue
+                .take_pending()
+                .into_iter()
+                .map(|(issue, mut entry)| {
+                    entry.merge(Entry::of(Cause::Sweep));
+                    (issue, entry)
+                })
+                .collect();
+            entries.extend(
+                issues
+                    .into_iter()
+                    .map(|issue| (issue, Entry::of(Cause::Sweep))),
+            );
+            queue.generation += 1;
+            let generation = queue.generation;
+            let mut outstanding = HashSet::new();
+            for (issue, entry) in &mut entries {
+                entry.sweep = Some(generation);
+                outstanding.insert(issue.clone());
+            }
+            let pushed = !entries.is_empty();
+            for (issue, entry) in entries {
+                queue.push(issue, entry);
+            }
+            if outstanding.is_empty() {
+                queue.sweep = None;
+                // The receiver is still held here.
+                let _ = done.send(true);
+            } else {
+                queue.sweep = Some(OpenSweep {
+                    generation,
+                    outstanding,
+                    clean: true,
+                    done,
+                });
+            }
+            pushed
+        };
+        if pushed {
+            self.shared.notify.notify_one();
+        }
+        receiver
+    }
 }
 
 /// The one worker of a repository's queue.
@@ -327,8 +465,8 @@ where
         self
     }
 
-    /// Evaluates until nothing is queued and no settle repeat is due at the current time,
-    /// then returns.
+    /// Evaluates until nothing is queued and no settle repeat or pending retry is due at the
+    /// current time, then returns.
     pub async fn drain(&mut self) {
         loop {
             self.release_due(Instant::now());
@@ -340,14 +478,20 @@ where
         }
     }
 
-    /// Drains, then waits for a hand-off or the next settle deadline, for ever.
+    /// Drains, then waits for a hand-off, the next settle deadline or the pending retry, for
+    /// ever.
     pub async fn run(mut self) {
         let shared = Arc::clone(&self.shared);
         loop {
             self.drain().await;
-            match self.settle.front() {
-                Some((deadline, _, _)) => {
-                    let deadline = *deadline;
+            let settle = self.settle.front().map(|(deadline, _, _)| *deadline);
+            let pending = shared.queue().pending_due;
+            let next = match (settle, pending) {
+                (Some(settle), Some(pending)) => Some(settle.min(pending)),
+                (deadline, None) | (None, deadline) => deadline,
+            };
+            match next {
+                Some(deadline) => {
                     tokio::select! {
                         () = shared.notify.notified() => {}
                         () = tokio::time::sleep_until(deadline) => {}
@@ -358,7 +502,8 @@ where
         }
     }
 
-    /// Queues every settle repeat due at `now` as a repeat without a cause.
+    /// Queues every settle repeat due at `now` as a repeat without a cause, and the whole
+    /// pending set when its retry is due.
     fn release_due(&mut self, now: Instant) {
         let mut due = Vec::new();
         while self
@@ -373,9 +518,12 @@ where
                 due.push((issue, entry));
             }
         }
-        if !due.is_empty() {
-            let mut queue = self.shared.queue();
-            for (issue, entry) in due {
+        let mut queue = self.shared.queue();
+        for (issue, entry) in due {
+            queue.push(issue, entry);
+        }
+        if queue.pending_due.is_some_and(|deadline| deadline <= now) {
+            for (issue, entry) in queue.take_pending() {
                 queue.push(issue, entry);
             }
         }
@@ -386,6 +534,9 @@ where
     async fn process(&mut self, issue: IssueNumber, entry: Entry) {
         if let Some(cause) = entry.cause.clone() {
             self.sync(issue.clone(), &entry, cause).await;
+        } else if let Some(generation) = entry.sweep {
+            // Without a state-sync cause there is no outcome to wait for.
+            self.shared.queue().report(generation, &issue, true);
         }
         if let Some(cause) = entry.approvals {
             let line = approvals_evaluate::evaluate(
@@ -401,7 +552,8 @@ where
     }
 
     /// Fans out, evaluates and logs one state-sync cause, then queues its requeue or settle
-    /// repeat, each with the state-sync cause only.
+    /// repeat, each with the state-sync cause only. A final `failed` or `deferred` outcome goes
+    /// to the pending set, and a marked entry's final outcome is reported to its sweep.
     async fn sync(&mut self, issue: IssueNumber, entry: &Entry, cause: Cause) {
         let fan_out = if entry.fan_out {
             Some(self.fan_out(&issue).await)
@@ -422,14 +574,30 @@ where
 
         // A failed fan-out keeps its mark, so the repeat reads the blocked issues again.
         let keep_mark = matches!(fan_out, Some(Err(_)));
-        if evaluation.outcome == Outcome::Deferred {
-            if !entry.requeued {
-                let mut again = Entry::of(cause);
-                again.fan_out = keep_mark;
-                again.repeat = entry.repeat;
-                again.requeued = true;
-                self.shared.push([(issue, again)]);
+        let outcome = evaluation.outcome;
+        if outcome == Outcome::Deferred && !entry.requeued {
+            let mut again = Entry::of(cause);
+            again.fan_out = keep_mark;
+            again.repeat = entry.repeat;
+            again.requeued = true;
+            again.sweep = entry.sweep;
+            self.shared.push([(issue, again)]);
+            return;
+        }
+        let held = matches!(outcome, Outcome::Failed | Outcome::Deferred);
+        {
+            let mut queue = self.shared.queue();
+            if held {
+                let mut pending = Entry::of(cause.clone());
+                pending.fan_out = keep_mark;
+                pending.repeat = entry.repeat;
+                queue.hold(issue.clone(), pending, Instant::now());
             }
+            if let Some(generation) = entry.sweep {
+                queue.report(generation, &issue, !held);
+            }
+        }
+        if outcome == Outcome::Deferred {
             return;
         }
         if matches!(cause, Cause::Triggered { .. }) && !entry.repeat {

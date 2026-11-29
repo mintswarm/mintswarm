@@ -1,7 +1,7 @@
 //! The GitHub tracker: the capability traits the plane uses ([`Issues`], [`Links`], [`Fields`],
 //! [`Statuses`], [`Comments`], [`Assignments`], [`Reactions`], [`CommentEdits`],
 //! [`ArtifactReads`], [`Collaborators`], [`Reviews`], [`CodeOwners`] and [`Merges`]) over the
-//! `mintswarm-github` clients, design §9.
+//! `mintswarm-github` clients, design §9, and the sweep's [`Listing`] of issues.
 //!
 //! A comment is posted as a keyed comment, keyed by its [`comment_key`]: a record's or answer's
 //! `<!-- mintswarm: answer <id> -->` line, else its first key marker, so a retry after a lost
@@ -42,10 +42,13 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_github::{
     CommentClient, CommentError, FieldClient, FieldPass, GitHubFieldCatalogue, GitHubReads,
-    IssueWrites, MergeClient, MergeError, NOTE_MARKER, Permissions, ReadError, STEER_MARKER,
-    StatusClient, StatusError, Token, TokenClient, TokenError, WriteError, releasable,
+    IssueList, IssueQuery, IssueWrites, MergeClient, MergeError, NOTE_MARKER, Permissions,
+    ReadError, STEER_MARKER, StatusClient, StatusError, Token, TokenClient, TokenError, WriteError,
+    releasable,
 };
 use mintswarm_rules::render::decision::{Marker, answer_of};
+
+use crate::state_sync::sweep::Listing;
 
 /// The operator's step for a field whose id cannot be resolved, as the deferral log names it.
 const FIELD_IDS_STEP: &str = "set the field on one issue by hand so its values show the field's \
@@ -276,6 +279,15 @@ impl<T: InstallationTokens> GitHubTracker<T> {
 
 impl<T: InstallationTokens> TrackerBase for GitHubTracker<T> {
     type Error = GitHubTrackerError;
+}
+
+impl<T: InstallationTokens> Listing for GitHubTracker<T> {
+    type Error = GitHubTrackerError;
+
+    async fn list_issues(&self, query: &IssueQuery) -> Result<IssueList, Self::Error> {
+        let token = self.token().await?;
+        Ok(self.clients.reads.list_issues(&token, query).await?)
+    }
 }
 
 impl<T: InstallationTokens> Issues for GitHubTracker<T> {
