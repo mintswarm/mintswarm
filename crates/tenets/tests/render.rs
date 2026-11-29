@@ -326,3 +326,69 @@ fn components_that_disagree_on_a_parameter_are_a_problem() {
         "{problems:#?}"
     );
 }
+
+/// Rewrites the scratch repository's config with `change`.
+fn reconfigure(s: &Scratch, change: impl FnOnce(&mut Value)) {
+    let path = s.repo.join(".mintswarm/config.yaml");
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("config")).expect("JSON");
+    change(&mut config);
+    std::fs::write(path, serde_json::to_string_pretty(&config).expect("JSON")).expect("write");
+}
+
+#[test]
+fn no_tenet_for_the_selection_is_a_problem() {
+    let s = scratch();
+    reconfigure(&s, |c| c["tenets"]["sources"][1]["enabled"] = json!(false));
+    let problems = render(
+        &WorkTree(s.repo.clone()),
+        &selection(Kind::Code, &["runner"], &[]),
+        &s.clones,
+    )
+    .expect_err("runner gets no tenet");
+    assert!(
+        problems[0]
+            .message
+            .contains("no tenet applies to code work in runner"),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn a_repository_importing_nothing_renders_an_index_saying_so() {
+    let s = scratch();
+    reconfigure(&s, |c| {
+        c.as_object_mut().expect("a mapping").remove("tenets");
+    });
+    let r = render(
+        &WorkTree(s.repo.clone()),
+        &selection(Kind::Code, &["runner"], &[]),
+        &BTreeMap::new(),
+    )
+    .unwrap_or_else(|p| panic!("{p:#?}"));
+    assert!(r.index.contains("imports no tenets"), "{}", r.index);
+}
+
+#[test]
+fn a_broken_parameter_blocks_only_the_stages_its_pack_reaches() {
+    let s = scratch();
+    reconfigure(&s, |c| {
+        c["tenets"]["sources"][0]["parameters"] = json!({ "width": "wide" });
+        c["components"]["docs"]["system"] = json!({ "lang": ["ts"] });
+    });
+    std::fs::remove_file(s.repo.join(".prettierrc.json")).expect("remove");
+    let problems = render(
+        &WorkTree(s.repo.clone()),
+        &selection(Kind::Code, &["docs"], &[]),
+        &s.clones,
+    )
+    .expect_err("docs gets ext's tenets, whose width is not an integer");
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.message.contains("not of type integer")),
+        "{problems:#?}"
+    );
+    let r = rendered(&s, &selection(Kind::Code, &["runner"], &[]));
+    assert_eq!(ids(&r), ["@acme/repo:local/everywhere"]);
+}

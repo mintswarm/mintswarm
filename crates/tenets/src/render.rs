@@ -257,8 +257,16 @@ struct Loaded {
 }
 
 /// Renders the tenets for `selection` in the repository `repo`. External packs are read from
-/// `clones`, a local clone for each repository URL the imports name. Every problem found is
-/// returned, and nothing is rendered when there is one.
+/// `clones`, a local clone for each repository URL the imports name.
+///
+/// Every problem found is returned, and nothing is rendered when there is one: a stage is never
+/// given a partial or empty index. A repository that imports packs but gets no tenet for the
+/// selection is a problem too, since that is a misconfiguration; one that imports none renders
+/// an index that says so. The caller reports the problems for the owner to troubleshoot (the
+/// runner, to the control plane) rather than starting the stage. Parameters are resolved only
+/// for packs with tenets for the selection, so a pack that doesn't reach the stage can't block
+/// it; problems in the imports themselves (a missing clone, an override naming no tenet) block
+/// every stage.
 pub fn render(
     repo: &dyn Tree,
     selection: &Selection,
@@ -308,16 +316,6 @@ pub fn render(
             record.packs.push(pack.record);
             continue;
         }
-        let dirs = derive_dirs(&pack.pack, &config, &record.components);
-        let values = parameters(&pack.pack, source, repo, &dirs, &at_source, &mut problems);
-        pack.record.parameters = values
-            .iter()
-            .map(|(name, (value, from))| ParameterRecord {
-                name: name.clone(),
-                value: value.clone(),
-                from: from.clone(),
-            })
-            .collect();
         let slugs: BTreeSet<&Slug> = pack.tenets.iter().map(|(slug, _)| slug).collect();
         for slug in source.overrides.keys() {
             if !slugs.contains(slug) {
@@ -327,7 +325,7 @@ pub fn render(
                 });
             }
         }
-        let mut lines = Vec::new();
+        let mut kept = Vec::new();
         for (slug, tenet) in &pack.tenets {
             if !applies(&effective(&pack.pack, tenet), &record, &paths) {
                 continue;
@@ -346,29 +344,63 @@ pub fn render(
                 Some(Override::Strength { reason, .. }) => (tenet.strength, None, reason.clone()),
                 None => (tenet.strength, None, None),
             };
-            lines.push(format!(
-                "- **{}** `{}`: {}",
-                strength_name(strength),
-                tenet.id,
-                substitute(tenet.statement.as_str(), &values)
-            ));
-            record.tenets.push(TenetRecord {
+            kept.push(TenetRecord {
                 id: tenet.id.clone(),
                 strength,
                 declared,
                 reason,
             });
         }
-        if !lines.is_empty() {
-            let context: Vec<String> = pack
+        // Parameters only matter where they are rendered: a pack with nothing for this stage
+        // can't block it.
+        if !kept.is_empty() {
+            let dirs = derive_dirs(&pack.pack, &config, &record.components);
+            let values = parameters(&pack.pack, source, repo, &dirs, &at_source, &mut problems);
+            pack.record.parameters = values
+                .iter()
+                .map(|(name, (value, from))| ParameterRecord {
+                    name: name.clone(),
+                    value: value.clone(),
+                    from: from.clone(),
+                })
+                .collect();
+            let statements: BTreeMap<&TenetId, &FrontMatter> =
+                pack.tenets.iter().map(|(_, t)| (&t.id, t)).collect();
+            let lines = kept
+                .iter()
+                .map(|t| {
+                    format!(
+                        "- **{}** `{}`: {}",
+                        strength_name(t.strength),
+                        t.id,
+                        substitute(statements[&t.id].statement.as_str(), &values)
+                    )
+                })
+                .collect();
+            let context = pack
                 .pack
                 .context
                 .iter()
                 .map(|line| substitute(line.as_str(), &values))
                 .collect();
             sections.push((pack.pack.name.clone(), source.pack.clone(), context, lines));
+            record.tenets.extend(kept);
         }
         record.packs.push(pack.record);
+    }
+    if !settings.sources.is_empty() && record.tenets.is_empty() && problems.is_empty() {
+        problems.push(Problem {
+            path: CONFIG.to_owned(),
+            message: format!(
+                "no tenet applies to {} work in {}: the imports, the components' profiles or the packs' applies leave this stage without tenets",
+                kind_name(&record),
+                if record.components.is_empty() {
+                    "no component".to_owned()
+                } else {
+                    record.components.join(", ")
+                }
+            ),
+        });
     }
     if !problems.is_empty() {
         return Err(problems);
@@ -980,7 +1012,7 @@ fn index_text(
         );
     }
     if sections.is_empty() {
-        out.push_str("\nNo tenet applies to this work.\n");
+        out.push_str("\nThis repository imports no tenets.\n");
     }
     for (name, pack, context, lines) in sections {
         let _ = writeln!(out, "\n## {name} (`{pack}`)\n");
