@@ -10,12 +10,18 @@ use std::time::{Duration, SystemTime};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
-use mintswarm_config::load_plane_config;
+use mintswarm_config::{Host, ProjectEntry, load_plane_config};
 use mintswarm_core::plane::Readiness;
 use mintswarm_core::watch::{
-    AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectSenders, Pruned, Retention,
-    Senders, StoreFailure, WEBHOOK_KIND, WatchLog,
+    AppendOutcome, BEE_CONFIG_VAR, Cursor, Filter, KEEPER_CONFIG_VAR, MemoryWatchLog, Page,
+    ProjectSenders, Pruned, Retention, SenderClasses, Senders, StoreFailure, WEBHOOK_KIND,
+    WatchLog,
 };
+use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::tracker::Login;
+use mintswarm_domain::vcs::BranchName;
+use mintswarm_github::{AppConfig, KeyStoreEnv};
+use mintswarm_proto::watch::v1::ActorClass;
 use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
 use mintswarm_proto::watch::v1::{
     GetServerInfoRequest, StartAt, SubscribeRequest, SubscribeResponse, WatchEvent, WatchFilter,
@@ -23,7 +29,7 @@ use mintswarm_proto::watch::v1::{
 };
 use mintswarm_server::serve::{
     Lost, Report, ServeError, ServeSettings, check_listen, host, host_when_open, router, routes,
-    run,
+    run, spawn_trust,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
 use sha2::Sha256;
@@ -531,4 +537,129 @@ async fn a_close_before_the_store_opens_reports_the_queue_as_undrained() {
         .expect("the task completes")
         .expect("it ends cleanly");
     assert_eq!(undrained(&reports), ["d-1"]);
+}
+
+/// An App config with `slug`, its key in the file store.
+fn app_config(slug: &str) -> String {
+    format!(
+        r#"{{"app_id": 1, "slug": "{slug}", "client_id": "Iv1{slug}", "keychain_service": "{slug}", "key_store": "file"}}"#
+    )
+}
+
+fn project(id: &str) -> ProjectEntry {
+    ProjectEntry {
+        project_id: ProjectId(id.to_owned()),
+        repo: format!("acme/{id}"),
+        host: Host::Github,
+        installation_id: 1,
+        weight: 1,
+        work_branch: BranchName("trunk".to_owned()),
+    }
+}
+
+/// A loopback API base whose port was bound and then closed, so nothing answers it.
+fn closed_api_base() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    drop(listener);
+    format!("http://{addr}")
+}
+
+/// `spawn_trust` with the variables `vars`, `home` and two projects, and what it reported.
+fn trust_with(
+    home: &std::path::Path,
+    vars: &[(&str, &std::path::Path)],
+) -> (tokio::task::JoinSet<()>, ProjectSenders, Vec<Report>) {
+    let vars: Vec<(String, std::ffi::OsString)> = vars
+        .iter()
+        .map(|(name, path)| ((*name).to_owned(), path.as_os_str().to_owned()))
+        .collect();
+    let senders = ProjectSenders::new(Senders::new(
+        &mintswarm_config::Trust::default(),
+        vec![Login("plane[bot]".to_owned())],
+    ));
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reports);
+    let loops = spawn_trust(
+        &closed_api_base(),
+        &[project("widgets"), project("gadgets")],
+        &senders,
+        move |name| {
+            vars.iter()
+                .find(|(var, _)| var == name)
+                .map(|(_, value)| value.clone())
+        },
+        Ok(KeyStoreEnv::new(home.to_owned())),
+        move |report: &Report| {
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(report.clone());
+        },
+    );
+    let reports = reports
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    (loops, senders, reports)
+}
+
+fn unavailable(reports: &[Report]) -> usize {
+    reports
+        .iter()
+        .filter(|report| matches!(report, Report::TrustUnavailable(_)))
+        .count()
+}
+
+#[tokio::test]
+async fn a_keeper_config_that_is_the_bees_is_refused_and_every_project_stays_self_only() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let home = dir.path();
+    let bee = home.join("bee.json");
+    std::fs::write(&bee, app_config("acme-bee")).expect("the bee config is written");
+    let same_slug = home.join("keeper.json");
+    std::fs::write(&same_slug, app_config("acme-bee")).expect("the keeper config is written");
+    let absent = home.join("absent.json");
+    let cases: [(&str, Vec<(&str, &std::path::Path)>); 3] = [
+        (
+            "the bee's path",
+            vec![(KEEPER_CONFIG_VAR, &bee), (BEE_CONFIG_VAR, &bee)],
+        ),
+        (
+            "the bee's slug",
+            vec![(KEEPER_CONFIG_VAR, &same_slug), (BEE_CONFIG_VAR, &bee)],
+        ),
+        ("an absent config", vec![(KEEPER_CONFIG_VAR, &absent)]),
+    ];
+    for (case, vars) in cases {
+        let (loops, senders, reports) = trust_with(home, &vars);
+        assert_eq!(unavailable(&reports), 1, "{case}: {reports:?}");
+        assert_eq!(reports.len(), 1, "{case}: {reports:?}");
+        assert!(loops.is_empty(), "{case}");
+        assert_eq!(
+            senders.class_of("acme/widgets", "maintainer", false),
+            ActorClass::Person,
+            "{case}"
+        );
+        assert_eq!(
+            senders.class_of("acme/widgets", "plane[bot]", true),
+            ActorClass::Self_,
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_keeper_config_of_its_own_starts_one_loop_per_project() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let home = dir.path();
+    let bee = AppConfig::default_path(home);
+    std::fs::create_dir_all(bee.parent().expect("a parent")).expect("the directory is made");
+    std::fs::write(&bee, app_config("acme-bee")).expect("the bee config is written");
+    let keeper = AppConfig::keeper_path(home);
+    std::fs::write(&keeper, app_config("acme-keeper")).expect("the keeper config is written");
+    let (mut loops, _senders, reports) = trust_with(home, &[]);
+    assert_eq!(unavailable(&reports), 0, "{reports:?}");
+    assert_eq!(loops.len(), 2);
+    loops.abort_all();
+    while loops.join_next().await.is_some() {}
 }

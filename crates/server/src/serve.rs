@@ -8,6 +8,10 @@
 //! instance, standby or leader, receives from its start, and ingests and serves the watch once
 //! the store opens; Postgres coordinates them.
 //!
+//! Beside them, [`spawn_trust`] starts one trust loop per project, which reads the project's
+//! trusted authors from its work branch through the keeper App; until a project's read
+//! succeeds, its senders are SELF-only.
+//!
 //! A stop shuts the health and webhook server down within [`Limits::stop_deadline`], closes
 //! the receiver's queue, and gives the host task one more [`Limits::stop_deadline`], plus
 //! [`STOP_MARGIN`], to drain the queue into the store, report what is left and stop the watch
@@ -15,6 +19,7 @@
 
 use std::convert::Infallible;
 use std::error::Error;
+use std::ffi::OsString;
 use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::SocketAddr;
@@ -25,17 +30,18 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
-use mintswarm_config::{PlaneConfig, Trust};
+use mintswarm_config::{PlaneConfig, ProjectEntry, Trust};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
 use mintswarm_core::watch::{
-    Ingest, IngestError, ProjectSenders, Retention, Senders, WatchLog, WatchService, follow_head,
-    prune_periodically, serve_grpc,
+    GitHubTrustSource, Ingest, IngestError, ProjectSenders, Retention, Senders, TrustReport,
+    WatchLog, WatchService, follow_head, keeper_config, prune_periodically, serve_grpc, trust_loop,
 };
 use mintswarm_domain::tracker::Login;
+use mintswarm_github::{Clock, GITHUB_API, KeyStoreEnv, KeyStoreError, TokenClient, Tools};
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
-use tokio::task::{JoinError, JoinHandle};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::webhooks::{
@@ -150,6 +156,24 @@ pub enum Report {
     HeadRecovered,
     /// The watch log did not open, for this reason, and is tried again every second.
     StoreWaiting(String),
+    /// No trust can be read, for this reason, so every project stays SELF-only.
+    TrustUnavailable(String),
+    /// A project's trust read failed with a class other than its previous try's.
+    TrustFailing {
+        /// The project's id.
+        project: String,
+        /// The error's class.
+        class: &'static str,
+        /// The error.
+        error: String,
+    },
+    /// A project's trust loaded, naming this many trusted authors.
+    TrustLoaded {
+        /// The project's id.
+        project: String,
+        /// How many trusted authors it names.
+        authors: usize,
+    },
 }
 
 /// A lost delivery's line.
@@ -168,6 +192,20 @@ struct StoreLine<'a> {
     at: String,
     watch_log: &'static str,
     error: Option<&'a str>,
+}
+
+/// A trust line.
+#[derive(Serialize)]
+struct TrustLine<'a> {
+    at: String,
+    project: Option<&'a str>,
+    trust: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    class: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authors: Option<usize>,
 }
 
 impl Report {
@@ -201,6 +239,34 @@ impl Report {
             Self::StoreWaiting(error) => {
                 serde_json::to_string(&store("waiting_to_open", Some(error)))
             }
+            Self::TrustUnavailable(error) => serde_json::to_string(&TrustLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                project: None,
+                trust: "unavailable",
+                class: None,
+                error: Some(error),
+                authors: None,
+            }),
+            Self::TrustFailing {
+                project,
+                class,
+                error,
+            } => serde_json::to_string(&TrustLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                project: Some(project),
+                trust: "failing",
+                class: Some(class),
+                error: Some(error),
+                authors: None,
+            }),
+            Self::TrustLoaded { project, authors } => serde_json::to_string(&TrustLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                project: Some(project),
+                trust: "loaded",
+                class: None,
+                error: None,
+                authors: Some(*authors),
+            }),
         };
         line.expect("a struct of strings always serialises")
     }
@@ -464,6 +530,97 @@ async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
     }
 }
 
+/// Starts one trust loop per entry of `projects`, each reading the project's trust from the
+/// head of its `work_branch` on the API at `api_base` as the keeper App, and setting its entry
+/// in `senders` once it loads. The loops run until the returned set is dropped.
+///
+/// With no project it does nothing. The keeper's configuration is found with [`keeper_config`], through `lookup` and the home of
+/// `key_env`. When `key_env` failed, the configuration is refused or the token client cannot be
+/// built, it reports one [`Report::TrustUnavailable`], starts nothing and leaves every project
+/// SELF-only. Each loop's reports become [`Report::TrustFailing`] and [`Report::TrustLoaded`];
+/// a project whose reads cannot be built gets one [`Report::TrustFailing`] and no loop.
+pub fn spawn_trust(
+    api_base: &str,
+    projects: &[ProjectEntry],
+    senders: &ProjectSenders,
+    lookup: impl Fn(&str) -> Option<OsString>,
+    key_env: Result<KeyStoreEnv, KeyStoreError>,
+    report: impl Fn(&Report) + Clone + Send + Sync + 'static,
+) -> JoinSet<()> {
+    let mut loops = JoinSet::new();
+    if projects.is_empty() {
+        return loops;
+    }
+    let unavailable = |error: &dyn Error| {
+        report(&Report::TrustUnavailable(format!(
+            "every project stays SELF-only: {}",
+            chain(error)
+        )));
+    };
+    let key_env = match key_env {
+        Ok(key_env) => key_env,
+        Err(error) => {
+            unavailable(&error);
+            return loops;
+        }
+    };
+    let (path, keeper) = match keeper_config(lookup, &key_env.home) {
+        Ok(found) => found,
+        Err(error) => {
+            unavailable(&error);
+            return loops;
+        }
+    };
+    let tokens = match TokenClient::new(api_base, path, Tools::default(), key_env, Clock::system())
+    {
+        Ok(tokens) => Arc::new(tokens),
+        Err(error) => {
+            unavailable(&error);
+            return loops;
+        }
+    };
+    for project in projects {
+        let id = project.project_id.0.clone();
+        let source = match GitHubTrustSource::new(
+            api_base,
+            Arc::clone(&tokens),
+            &project.repo,
+            project.work_branch.clone(),
+            keeper.bot_login(),
+        ) {
+            Ok(source) => source,
+            Err(error) => {
+                report(&Report::TrustFailing {
+                    project: id,
+                    class: "client",
+                    error: chain(&error),
+                });
+                continue;
+            }
+        };
+        let repository = project.repo.clone();
+        let senders = senders.clone();
+        let report = report.clone();
+        loops.spawn(async move {
+            trust_loop(source, &repository, &senders, |trust| {
+                report(&match trust {
+                    TrustReport::Failing { class, error } => Report::TrustFailing {
+                        project: id.clone(),
+                        class,
+                        error,
+                    },
+                    TrustReport::Loaded { authors } => Report::TrustLoaded {
+                        project: id.clone(),
+                        authors,
+                    },
+                });
+            })
+            .await;
+        });
+    }
+    loops
+}
+
 /// Runs the plane of `config` with the watch of `settings` until `stop` resolves.
 ///
 /// In order, it checks the listen and watch addresses before anything connects, loads the
@@ -472,6 +629,9 @@ async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
 /// [`host`], and only then starts the plane as [`plane::start`] does: while it waits for the
 /// leader lock it is a standby, whose `/readyz` answers `503`, but it receives and serves the
 /// watch all the same.
+///
+/// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
+/// [`GITHUB_API`], and holds them until it returns.
 ///
 /// A stop at any point returns `Ok` once the servers and the host task have stopped, within
 /// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`]. An error from the start, the server or
@@ -512,6 +672,15 @@ pub async fn run(
             .into_future(),
     );
     let senders = ProjectSenders::new(Senders::new(&Trust::default(), settings.self_logins));
+    // Held until `run` returns, which aborts the loops still retrying.
+    let _trust = spawn_trust(
+        GITHUB_API,
+        &config.projects,
+        &senders,
+        |var| std::env::var_os(var),
+        KeyStoreEnv::from_process(),
+        write_report,
+    );
     let mut host = tokio::spawn(host_when_open(
         open,
         senders,
@@ -919,5 +1088,46 @@ mod tests {
             })
             .collect();
         assert_eq!(undrained, [Some("d-1".to_owned()), Some("d-2".to_owned())]);
+    }
+
+    #[test]
+    fn each_trust_report_is_one_json_line_with_its_keys() {
+        let cases = [
+            (
+                Report::TrustUnavailable("no keeper".to_owned()),
+                serde_json::json!({ "project": null, "trust": "unavailable", "error": "no keeper" }),
+            ),
+            (
+                Report::TrustFailing {
+                    project: "widgets".to_owned(),
+                    class: "config_missing",
+                    error: "missing".to_owned(),
+                },
+                serde_json::json!({
+                    "project": "widgets",
+                    "trust": "failing",
+                    "class": "config_missing",
+                    "error": "missing",
+                }),
+            ),
+            (
+                Report::TrustLoaded {
+                    project: "widgets".to_owned(),
+                    authors: 2,
+                },
+                serde_json::json!({ "project": "widgets", "trust": "loaded", "authors": 2 }),
+            ),
+        ];
+        for (report, expected) in cases {
+            let line = report.line();
+            assert!(!line.contains('\n'), "{line}");
+            let mut value: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+            let at = value
+                .as_object_mut()
+                .and_then(|object| object.remove("at"))
+                .expect("an at key");
+            assert!(at.is_string(), "{line}");
+            assert_eq!(value, expected, "{line}");
+        }
     }
 }
