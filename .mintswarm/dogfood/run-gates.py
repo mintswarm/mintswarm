@@ -52,7 +52,9 @@ a second. A unit, a `.fingerprint/<name>-<hash>` directory, was used when
 the newest access or modification time of it and its files is not older.
 Each unused hash no used unit shares is removed whole: its `.fingerprint`
 and `build` directories and the `deps` and `examples` entries named
-`<anything>-<hash>`, whole or followed by `.`. So are `incremental`'s
+`<anything>-<hash>`, whole or followed by `.`. So is a regular file at the
+top of the profile directory that shares its inode with one of those removed
+`build`, `deps` or `examples` files, whatever its times. So are `incremental`'s
 entries older than the start, and the other
 profile entries whose newest access, modification or status-change time is
 older, except `.cargo-lock` and a regular file sharing its inode with a kept
