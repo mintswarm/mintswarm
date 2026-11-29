@@ -72,9 +72,9 @@ fn every_live_gate_command_gets_a_base_activity() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.mintswarm/config.yaml");
     let text = std::fs::read_to_string(&path).expect("the repository config is readable");
     let config = load_repo_config(&text).expect("the repository config loads");
-    let gates = config.value()["gates"]["run"]
+    let gates = config.value()["pipeline"]["gates"]["run"]
         .as_array()
-        .expect("gates.run is a list");
+        .expect("pipeline.gates.run is a list");
     assert!(!gates.is_empty());
     let rules = defaults();
     for gate in gates {

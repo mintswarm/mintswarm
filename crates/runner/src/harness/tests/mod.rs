@@ -337,11 +337,23 @@ fn repository_config() -> RepoConfig {
     load_repo_config(&text).unwrap()
 }
 
-/// This repository's config with `agents` replaced.
-fn config_with_agents(agents: Value) -> RepoConfig {
+/// This repository's config with its agents replaced: `pipeline.agent` by `default` and each
+/// block's `agent` by the one `stages` gives it, every other agent removed.
+fn config_with_agents(default: Option<Value>, stages: &[(&str, Value)]) -> RepoConfig {
     let text = std::fs::read_to_string(root().join(".mintswarm/config.yaml")).unwrap();
     let mut value = parse_yaml(&text).unwrap();
-    value["agents"] = agents;
+    let pipeline = value["pipeline"].as_object_mut().unwrap();
+    pipeline.remove("agent");
+    for block in pipeline.values_mut().filter_map(Value::as_object_mut) {
+        block.remove("agent");
+    }
+    if let Some(default) = default {
+        pipeline.insert("agent".to_owned(), default);
+    }
+    for (stage, agent) in stages {
+        let block = pipeline.entry(*stage).or_insert_with(|| json!({}));
+        block["agent"] = agent.clone();
+    }
     RepoConfig::from_value(value).unwrap()
 }
 
@@ -370,12 +382,30 @@ fn this_repository_chooses_per_key() {
     );
 }
 
+/// `assess-decomposition` has no block, so it runs on `pipeline.agent`.
+#[test]
+fn assess_decomposition_gets_the_default_agent() {
+    let config = repository_config();
+    assert_eq!(
+        choose_agent(&config, "assess-decomposition", Tier::Standard).unwrap(),
+        agent("claude", "opus", Some("high"))
+    );
+    let config = config_with_agents(
+        Some(json!({"harness": "codex", "model": "o3", "effort": "low"})),
+        &[("assess", json!({"model": "sonnet"}))],
+    );
+    assert_eq!(
+        choose_agent(&config, "assess-decomposition", Tier::Strong).unwrap(),
+        agent("codex", "o3", Some("low"))
+    );
+}
+
 #[test]
 fn the_tier_gives_the_model_when_none_is_configured() {
-    let config = config_with_agents(json!({
-        "default": {"harness": "claude"},
-        "stages": {"gates": {"model": "custom"}},
-    }));
+    let config = config_with_agents(
+        Some(json!({"harness": "claude"})),
+        &[("gates", json!({"model": "custom"}))],
+    );
     for (tier, model) in [
         (Tier::Strong, "opus"),
         (Tier::Standard, "sonnet"),
@@ -394,10 +424,10 @@ fn the_tier_gives_the_model_when_none_is_configured() {
 
 #[test]
 fn the_stage_harness_wins_over_the_default() {
-    let config = config_with_agents(json!({
-        "default": {"harness": "claude", "model": "opus"},
-        "stages": {"review": {"harness": "codex", "effort": "medium"}},
-    }));
+    let config = config_with_agents(
+        Some(json!({"harness": "claude", "model": "opus"})),
+        &[("review", json!({"harness": "codex", "effort": "medium"}))],
+    );
     assert_eq!(
         choose_agent(&config, "review", Tier::Strong).unwrap(),
         agent("codex", "opus", Some("medium"))
@@ -406,12 +436,12 @@ fn the_stage_harness_wins_over_the_default() {
 
 #[test]
 fn a_missing_harness_or_model_is_rejected() {
-    let config = config_with_agents(json!({"default": {"model": "opus"}}));
+    let config = config_with_agents(Some(json!({"model": "opus"})), &[]);
     assert!(matches!(
         choose_agent(&config, "plan", Tier::Strong),
         Err(RenderError::NoHarness { .. })
     ));
-    let config = config_with_agents(json!({"stages": {"plan": {"harness": "codex"}}}));
+    let config = config_with_agents(None, &[("plan", json!({"harness": "codex"}))]);
     assert!(matches!(
         choose_agent(&config, "plan", Tier::Strong),
         Err(RenderError::NoModel { harness }) if harness == "codex"

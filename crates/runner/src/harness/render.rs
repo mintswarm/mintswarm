@@ -4,7 +4,7 @@
 //! full commit id and never from a worktree, so nothing a stage writes reaches the next one's
 //! instructions. [`parse`] reads its frontmatter by `.mintswarm/stages/README.md`'s subset, as
 //! `render-agents.py` does, and keeps the body byte for byte. [`choose_agent`] picks harness,
-//! model and effort per key from `agents.stages.<stage>`, then `agents.default`, and the model
+//! model and effort per key from `pipeline.<stage>.agent`, then `pipeline.agent`, and the model
 //! last from the stage's tier. [`render`] splices in the fragments the stage includes, read
 //! at the same commit from `.mintswarm/stages/fragments/<name>.md`, at each one's
 //! `<!-- fragment: <name> -->` marker line or else appended in `includes` order, as
@@ -282,7 +282,7 @@ pub enum RenderError {
         /// Its path.
         path: String,
     },
-    /// Neither `agents.stages.<stage>` nor `agents.default` names a harness.
+    /// Neither `pipeline.<stage>.agent` nor `pipeline.agent` names a harness.
     #[error("no harness is configured for the stage {stage:?}")]
     NoHarness {
         /// The stage.
@@ -599,15 +599,16 @@ fn agent_key(
     value.and_then(Value::as_str).map(str::to_owned)
 }
 
-/// The agent `stage` runs with: each of harness, model and effort from `agents.stages.<stage>`
-/// when given there, otherwise from `agents.default`, and the model last from `tier`.
+/// The agent `stage` runs with: each of harness, model and effort from `pipeline.<stage>.agent`
+/// when given there, otherwise from `pipeline.agent`, and the model last from `tier`. A stage
+/// with no block, such as `assess-decomposition`, gets the default agent.
 pub fn choose_agent(config: &RepoConfig, stage: &str, tier: Tier) -> Result<Agent, RenderError> {
-    let agents = mapping(config.value().get("agents"));
-    let default = mapping(agents.and_then(|agents| agents.get("default")));
+    let pipeline = mapping(config.value().get("pipeline"));
+    let default = mapping(pipeline.and_then(|pipeline| pipeline.get("agent")));
     let own = mapping(
-        agents
-            .and_then(|agents| agents.get("stages"))
-            .and_then(|stages| stages.get(stage)),
+        pipeline
+            .and_then(|pipeline| mapping(pipeline.get(stage)))
+            .and_then(|block| block.get("agent")),
     );
     let Some(harness) = agent_key(own, default, "harness") else {
         return Err(RenderError::NoHarness {

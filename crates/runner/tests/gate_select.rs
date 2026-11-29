@@ -16,18 +16,20 @@ const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 const MISSING: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// A config with the gates `whitespace` (no paths), `alpha` (`a/**`) and `beta` (`b/**`), then
-/// `extra` appended to `gates.run`.
+/// `extra` appended to `pipeline.gates.run`, at its entries' indentation.
 fn config(extra: &str) -> String {
     format!(
         "components: {{}}\n\
          pipeline:\n  \
-           plan_approval:\n    mode: always\n    limits: {{ files: 10, lines: 500, new_files: 3 }}\n  \
-           landing:\n    mode: always\n    footprint: {{ lines_factor: 1.5 }}\n\
-         gates:\n  \
-           run:\n    \
-             - name: whitespace\n      command: \"check whitespace\"\n    \
-             - name: alpha\n      command: \"check alpha\"\n      timeout: 60\n      paths: [\"a/**\"]\n    \
-             - name: beta\n      command: \"check beta\"\n      paths: [\"b/**\"]\n\
+           plan:\n    approval:\n      mode: always\n      \
+             limits: {{ files: 10, lines: 500, new_files: 3 }}\n  \
+           landing:\n    mode: always\n    footprint: {{ lines_factor: 1.5 }}\n  \
+           gates:\n    \
+             run:\n      \
+               - name: whitespace\n        command: \"check whitespace\"\n      \
+               - name: alpha\n        command: \"check alpha\"\n        timeout: 60\n        \
+                 paths: [\"a/**\"]\n      \
+               - name: beta\n        command: \"check beta\"\n        paths: [\"b/**\"]\n\
          {extra}"
     )
 }
@@ -286,7 +288,7 @@ fn deletion_counts_its_path() {
 fn tree_reads_config_at_tree() {
     let fixture = Fixture::new();
     let tree = fixture.side_config(&config(
-        "    - name: gamma\n      command: \"check gamma\"\n      paths: [\"a/**\"]\n",
+        "      - name: gamma\n        command: \"check gamma\"\n        paths: [\"a/**\"]\n",
     ));
     let base = fixture.lines();
     fixture.write("a/x", "changed\n");

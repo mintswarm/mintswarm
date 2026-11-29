@@ -12,9 +12,10 @@ const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 
 /// The pipeline block every config needs, as in `crates/rules/tests/pr_labels.rs`.
 const PIPELINE: &str = "pipeline:
-  plan_approval:
-    mode: always
-    limits: { files: 10, lines: 500, new_files: 3 }
+  plan:
+    approval:
+      mode: always
+      limits: { files: 10, lines: 500, new_files: 3 }
   landing:
     mode: always
     footprint: { lines_factor: 1.5 }
