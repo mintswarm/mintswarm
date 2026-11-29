@@ -1,0 +1,983 @@
+//! The approval wait on `FakeTracker`: a package delivery opens it from the lifecycle window,
+//! and a hand-set `plan approved` with no record is judged by its label's sender or set back,
+//! in field and labels mode.
+// Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
+#![cfg(test)]
+
+use mintswarm_config::{
+    AWAITING_APPROVAL, Action, ActionTable, ActionTrust, NONE, PLAN_APPROVED, PLANNING, People,
+    StateOption, StateSettings, StatusMode, Trust, TrustMatch,
+};
+use mintswarm_core::approvals::evaluate::evaluate;
+use mintswarm_core::approvals::trigger::{ApprovalCause, Sender};
+use mintswarm_core::state_sync::Settings;
+use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
+use mintswarm_domain::field::FieldSource;
+use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::job::Event;
+use mintswarm_domain::records::Json;
+use mintswarm_domain::tracker::{
+    Artifact, AssignmentReason, Comment, Issue, IssueType, Login, RepoRole,
+};
+use mintswarm_github::AssignedEvent;
+use mintswarm_rules::command::PackageKind;
+use mintswarm_rules::json::{self, Style};
+use mintswarm_rules::render::decision::{self, Marker, PENDING_DECISION, Record, Ruling};
+use serde_json::Value;
+
+const REPO: &str = "mintswarm/mintswarm";
+const BOT: &str = "bee[bot]";
+const KEEPER: &str = "keeper[bot]";
+const MAINTAINER: &str = "maintainer";
+const COLLEAGUE: &str = "colleague";
+const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const IN_PROGRESS: &str = "In progress";
+const IN_REVIEW: &str = "In review";
+const UNREAD_SENDER: &str = "`plan approved` was set by hand, and who set it cannot be read";
+
+/// The decision artefact's number on every issue.
+const DECISION_ARTIFACT: u64 = 3;
+/// The package comment's id.
+const PACKAGE: u64 = 10;
+/// The shadow record comment's id.
+const SHADOW: u64 = 9;
+/// The command comment's id.
+const COMMAND: u64 = 11;
+/// A record comment's id.
+const RECORD: u64 = 12;
+
+/// `tracker.state.options` of `.mintswarm/config.yaml`, in its order, with their statuses.
+const OPTIONS: [(&str, Option<&str>); 13] = [
+    ("none", None),
+    ("queued", Some("Todo")),
+    ("blocked", Some("Todo")),
+    ("analysing", Some(IN_PROGRESS)),
+    ("designing", Some(IN_PROGRESS)),
+    ("planning", Some(IN_PROGRESS)),
+    ("awaiting approval", Some(IN_REVIEW)),
+    ("plan approved", Some(IN_PROGRESS)),
+    ("implementing", Some(IN_PROGRESS)),
+    ("in review", Some(IN_REVIEW)),
+    ("awaiting merge", Some(IN_REVIEW)),
+    ("escalated", Some(IN_REVIEW)),
+    ("done", Some("Done")),
+];
+
+fn field_source() -> FieldSource {
+    FieldSource::Field {
+        name: "msw-state".to_owned(),
+    }
+}
+
+fn labels_source() -> FieldSource {
+    FieldSource::Labels {
+        label: "msw-state:{option}".to_owned(),
+    }
+}
+
+/// The settings with `source`, every approval row trusting the issue's owner.
+fn settings(source: &FieldSource) -> Settings {
+    let owner = ActionTrust {
+        people: People::IssueOwner,
+        apps: Vec::new(),
+    };
+    Settings {
+        repository: REPO.to_owned(),
+        bot: Login(BOT.to_owned()),
+        peer_logins: vec![Login(KEEPER.to_owned())],
+        trust: Trust {
+            labels: vec!["mintswarm".to_owned()],
+            authors: vec![Login(MAINTAINER.to_owned())],
+            r#match: TrustMatch::Any,
+        },
+        state: StateSettings {
+            source: source.clone(),
+            status: StatusMode::IssueStatus,
+            options: OPTIONS
+                .iter()
+                .map(|(name, status)| StateOption {
+                    name: (*name).to_owned(),
+                    status: status.map(str::to_owned),
+                })
+                .collect(),
+        },
+        actions: ActionTable::default()
+            .with(Action::ApprovePlan, owner.clone())
+            .with(Action::ApproveDesign, owner.clone())
+            .with(Action::ApproveDecomposition, owner),
+    }
+}
+
+/// The status of the option `value`.
+fn status_of(value: &str) -> Option<&'static str> {
+    OPTIONS
+        .iter()
+        .find(|(name, _)| *name == value)
+        .and_then(|(_, status)| *status)
+}
+
+fn time(minute: u32) -> String {
+    format!("2026-11-24T10:{minute:02}:00Z")
+}
+
+fn comment_url(number: u64, id: u64) -> String {
+    format!("https://github.com/{REPO}/issues/{number}#issuecomment-{id}")
+}
+
+fn artifact_url(number: u64, artifact: u64) -> String {
+    format!("https://github.com/{REPO}/issues/{number}/artifacts/{artifact}")
+}
+
+/// A comment on `number`, by `login`, at `minute`.
+fn comment_on(id: u64, number: u64, login: &str, minute: u32, body: &str) -> Comment {
+    Comment {
+        id,
+        author: Login(login.to_owned()),
+        author_is_bot: login.ends_with("[bot]"),
+        body: body.to_owned(),
+        created_at: time(minute),
+        updated_at: time(minute),
+        url: comment_url(number, id),
+    }
+}
+
+/// The current package of `kind` on `number` at minute 1; a plan's carries a Mode line linking
+/// the decision artefact and the shadow record.
+fn package(number: u64, kind: PackageKind) -> Comment {
+    let mut body = format!("{}\n{}\n\n", kind.marker(), kind.digest_line(SHA));
+    if kind == PackageKind::Plan {
+        body.push_str(&format!(
+            "- **Mode `shadow`:** decision **human**, `judged_decision` **auto** \
+             ([decision]({}), [shadow record]({})).\n",
+            artifact_url(number, DECISION_ARTIFACT),
+            comment_url(number, SHADOW)
+        ));
+    }
+    comment_on(PACKAGE, number, BOT, 1, &body)
+}
+
+/// A package of `kind` on `number` without a well-formed digest line, so not current.
+fn not_current(number: u64, kind: PackageKind) -> Comment {
+    comment_on(
+        PACKAGE,
+        number,
+        BOT,
+        1,
+        &format!("{}\nno digest\n", kind.marker()),
+    )
+}
+
+/// A decision artefact in the disk form.
+fn decision_body() -> String {
+    let tree = Json::Object(vec![
+        (
+            "tool".to_owned(),
+            Json::String("mintswarm-approval-decision".to_owned()),
+        ),
+        ("version".to_owned(), Json::Int(3)),
+        ("decision".to_owned(), Json::String("human".to_owned())),
+        ("reasons".to_owned(), Json::Array(Vec::new())),
+    ]);
+    json::to_file_text(&tree, Style::DISK)
+}
+
+/// The issue `number`, labelled `mintswarm` and filed by the maintainer.
+fn issue_record(number: u64) -> Issue {
+    Issue {
+        number: IssueNumber(number),
+        title: format!("Issue {number}"),
+        body: String::new(),
+        state: "open".to_owned(),
+        labels: vec!["mintswarm".to_owned()],
+        issue_type: Some(IssueType::Implementation),
+        author: Login(MAINTAINER.to_owned()),
+        author_is_bot: false,
+        url: format!("https://github.com/{REPO}/issues/{number}"),
+        sub_issues: 0,
+        blocked_by: 0,
+    }
+}
+
+/// A fake holding `issue` at `value` in `source`, its status the value's, with the shadow
+/// record and the decision artefact, one assignment by an own login, the given `package`, and
+/// the maintainer and colleague with write access.
+fn seeded(
+    issue: Issue,
+    value: &str,
+    source: &FieldSource,
+    package: Option<Comment>,
+) -> FakeTracker {
+    let number = issue.number.clone();
+    let fake = FakeTracker::new(Login(BOT.to_owned()))
+        .with_own_logins(vec![Login(BOT.to_owned()), Login(KEEPER.to_owned())]);
+    fake.add_issue(issue);
+    fake.put_field(&number, source.clone(), value);
+    if let Some(status) = status_of(value) {
+        fake.put_status(&number, status);
+    }
+    fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
+    fake.set_role(Login(COLLEAGUE.to_owned()), RepoRole::Write);
+    fake.set_now("2026-11-24T11:00:00Z");
+    fake.add_comment(
+        &number,
+        comment_on(
+            SHADOW,
+            number.0,
+            BOT,
+            0,
+            &format!("## Shadow record\n\n{PENDING_DECISION}\n- **Reason:** none\n"),
+        ),
+    );
+    fake.add_artifact(
+        &number,
+        DECISION_ARTIFACT,
+        Artifact {
+            name: "Plan approval decision".to_owned(),
+            body: decision_body(),
+        },
+    );
+    if let Some(package) = package {
+        fake.add_comment(&number, package);
+    }
+    fake.seed_assignment(
+        &number,
+        AssignedEvent {
+            assignee: Login("reviewer".to_owned()),
+            actor: Some(Login(BOT.to_owned())),
+            assigner: Some(Login(BOT.to_owned())),
+            app: None,
+            created_at: Some(time(0)),
+            id: Some(1),
+        },
+    );
+    fake
+}
+
+/// A trusted issue `number` at `value` in `source` with a current `kind` package.
+fn issue(number: u64, value: &str, kind: PackageKind, source: &FieldSource) -> FakeTracker {
+    seeded(
+        issue_record(number),
+        value,
+        source,
+        Some(package(number, kind)),
+    )
+}
+
+fn add(fake: &FakeTracker, number: u64, id: u64, login: &str, minute: u32, body: &str) {
+    fake.add_comment(
+        &IssueNumber(number),
+        comment_on(id, number, login, minute, body),
+    );
+}
+
+/// The record of a `kind` decision ruled `ruling` on `number`'s package, answering `answer`,
+/// by the maintainer at `minute`.
+fn record_body(
+    number: u64,
+    kind: PackageKind,
+    ruling: Ruling,
+    answer: Option<u64>,
+    minute: u32,
+) -> String {
+    let approver = Login(MAINTAINER.to_owned());
+    decision::record(&Record {
+        kind,
+        ruling,
+        answer,
+        approver: &approver,
+        time: &time(minute),
+        package_url: &comment_url(number, PACKAGE),
+        sha256: SHA,
+        note: "",
+    })
+}
+
+/// The plane's record of a `kind` decision ruled `ruling`, with no answer line, at minute 6.
+fn add_record(fake: &FakeTracker, number: u64, kind: PackageKind, ruling: Ruling) {
+    add(
+        fake,
+        number,
+        RECORD,
+        BOT,
+        6,
+        &record_body(number, kind, ruling, None, 2),
+    );
+}
+
+async fn run(
+    fake: &FakeTracker,
+    number: u64,
+    source: &FieldSource,
+    cause: ApprovalCause,
+    label: Option<&Sender>,
+) -> Value {
+    evaluate(fake, &settings(source), IssueNumber(number), cause, label).await
+}
+
+fn sender(login: &str, minute: u32) -> Sender {
+    Sender {
+        login: Login(login.to_owned()),
+        is_bot: login.ends_with("[bot]"),
+        at: time(minute),
+    }
+}
+
+fn set_field(number: u64, source: &FieldSource, value: &str) -> FakeWrite {
+    FakeWrite::SetField {
+        issue: IssueNumber(number),
+        field: source.clone(),
+        option: Some(value.to_owned()),
+    }
+}
+
+fn set_status(number: u64, status: &str) -> FakeWrite {
+    FakeWrite::SetStatus {
+        issue: IssueNumber(number),
+        status: status.to_owned(),
+    }
+}
+
+fn assign(number: u64, reason: AssignmentReason) -> FakeWrite {
+    FakeWrite::Assign {
+        issue: IssueNumber(number),
+        logins: vec![Login(MAINTAINER.to_owned())],
+        reason,
+    }
+}
+
+fn set_back_post(number: u64, package: u64, reason: &str) -> FakeWrite {
+    FakeWrite::PostComment {
+        issue: IssueNumber(number),
+        body: decision::set_back(package, reason),
+    }
+}
+
+fn reason_of(kind: PackageKind) -> AssignmentReason {
+    match kind {
+        PackageKind::Plan => AssignmentReason::Plan,
+        PackageKind::Design => AssignmentReason::Design,
+        PackageKind::Decomposition => AssignmentReason::Decomposition,
+    }
+}
+
+/// The bodies of the comments among `writes`.
+fn posts(writes: &[FakeWrite]) -> Vec<String> {
+    writes
+        .iter()
+        .filter_map(|write| match write {
+            FakeWrite::PostComment { body, .. } => Some(body.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The set-back answers among `writes`, each with its package.
+fn set_backs(writes: &[FakeWrite]) -> Vec<(u64, String)> {
+    posts(writes)
+        .into_iter()
+        .filter_map(|body| match decision::read(&body) {
+            Some(Marker::SetBack(id)) => Some((id, body)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The decision records among `writes`.
+fn records(writes: &[FakeWrite]) -> Vec<String> {
+    posts(writes)
+        .into_iter()
+        .filter(|body| matches!(decision::read(body), Some(Marker::Decision { .. })))
+        .collect()
+}
+
+fn is_assign(write: &FakeWrite) -> bool {
+    matches!(write, FakeWrite::Assign { .. })
+}
+
+fn is_set_field(write: &FakeWrite) -> bool {
+    matches!(write, FakeWrite::SetField { .. })
+}
+
+/// The kinds of `writes`, by name.
+fn kinds(writes: &[FakeWrite]) -> Vec<&'static str> {
+    writes
+        .iter()
+        .map(|write| match write {
+            FakeWrite::SetField { .. } => "SetField",
+            FakeWrite::SetStatus { .. } => "SetStatus",
+            FakeWrite::PostComment { .. } => "PostComment",
+            FakeWrite::Assign { .. } => "Assign",
+            FakeWrite::Release { .. } => "Release",
+            FakeWrite::React { .. } => "React",
+            FakeWrite::EditComment { .. } => "EditComment",
+            FakeWrite::UpdateArtifact { .. } => "UpdateArtifact",
+            FakeWrite::Merge { .. } => "Merge",
+        })
+        .collect()
+}
+
+fn key<'a>(tree: &'a Json, name: &str) -> Option<&'a Json> {
+    let Json::Object(entries) = tree else {
+        return None;
+    };
+    entries.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+}
+
+// Opening the wait.
+
+#[tokio::test]
+async fn a_package_delivery_opens_the_wait_from_the_lifecycle_window() {
+    let source = field_source();
+    for value in ["analysing", "designing", PLANNING] {
+        for kind in PackageKind::ALL {
+            let fake = issue(20, value, kind, &source);
+            let line = run(&fake, 20, &source, ApprovalCause::Opened, None).await;
+            assert_eq!(
+                fake.writes(),
+                [
+                    set_field(20, &source, AWAITING_APPROVAL),
+                    set_status(20, IN_REVIEW),
+                    assign(20, reason_of(kind)),
+                ],
+                "{value} {kind:?}: {line}"
+            );
+            assert_eq!(fake.permission_reads(), 0, "{value} {kind:?}");
+            assert_eq!(line["outcome"], "judged", "{line}");
+            assert_eq!(line["state"], value, "{line}");
+            assert_eq!(line["event"], Value::Null, "{line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn outside_the_window_a_package_delivery_opens_nothing() {
+    let source = field_source();
+    for value in [
+        NONE,
+        "queued",
+        "blocked",
+        AWAITING_APPROVAL,
+        "implementing",
+        "done",
+    ] {
+        let fake = issue(21, value, PackageKind::Plan, &source);
+        let line = run(&fake, 21, &source, ApprovalCause::Opened, None).await;
+        let writes = fake.writes();
+        assert!(!writes.iter().any(is_set_field), "{value}: {line}");
+        assert!(!writes.iter().any(is_assign), "{value}: {line}");
+    }
+
+    // An approved plan record after the package lets `plan approved` stand.
+    let fake = issue(21, PLAN_APPROVED, PackageKind::Plan, &source);
+    add_record(&fake, 21, PackageKind::Plan, Ruling::Approved);
+    let line = run(&fake, 21, &source, ApprovalCause::Opened, None).await;
+    let writes = fake.writes();
+    assert!(!writes.iter().any(is_set_field), "{line}");
+    assert!(!writes.iter().any(is_assign), "{line}");
+
+    // Only a package delivery opens the wait.
+    let fake = issue(21, PLANNING, PackageKind::Plan, &source);
+    let line = run(&fake, 21, &source, ApprovalCause::Triggered, None).await;
+    let writes = fake.writes();
+    assert!(!writes.iter().any(is_set_field), "{line}");
+    assert!(!writes.iter().any(is_assign), "{line}");
+}
+
+#[tokio::test]
+async fn a_not_current_package_opens_nothing() {
+    let source = field_source();
+    let fake = seeded(
+        issue_record(22),
+        PLANNING,
+        &source,
+        Some(not_current(22, PackageKind::Plan)),
+    );
+    let line = run(&fake, 22, &source, ApprovalCause::Opened, None).await;
+    assert!(fake.writes().is_empty(), "{line}");
+}
+
+#[tokio::test]
+async fn a_decided_package_opens_nothing() {
+    let source = field_source();
+    let fake = issue(23, PLANNING, PackageKind::Design, &source);
+    add_record(&fake, 23, PackageKind::Design, Ruling::Approved);
+    let line = run(&fake, 23, &source, ApprovalCause::Opened, None).await;
+    let writes = fake.writes();
+    assert!(
+        !writes.contains(&set_field(23, &source, AWAITING_APPROVAL)),
+        "{line}"
+    );
+    assert!(!writes.iter().any(is_assign), "{line}");
+    assert!(set_backs(&writes).is_empty(), "{line}");
+}
+
+#[tokio::test]
+async fn an_opening_without_an_owner_sets_the_value_only() {
+    let source = field_source();
+    let mut record = issue_record(24);
+    record.author = Login("filer[bot]".to_owned());
+    record.author_is_bot = true;
+    let fake = seeded(
+        record,
+        PLANNING,
+        &source,
+        Some(package(24, PackageKind::Plan)),
+    );
+    let line = run(&fake, 24, &source, ApprovalCause::Opened, None).await;
+    assert_eq!(
+        fake.writes(),
+        [
+            set_field(24, &source, AWAITING_APPROVAL),
+            set_status(24, IN_REVIEW),
+        ],
+        "{line}"
+    );
+    assert!(
+        line["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no owner to assign"),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn an_opening_already_awaiting_still_assigns() {
+    let source = field_source();
+    let fake = issue(25, PLANNING, PackageKind::Plan, &source);
+    fake.script_field_changes(
+        &IssueNumber(25),
+        source.clone(),
+        vec![Some(AWAITING_APPROVAL.to_owned())],
+    );
+    let line = run(&fake, 25, &source, ApprovalCause::Opened, None).await;
+    let writes = fake.writes();
+    assert!(!writes.iter().any(is_set_field), "{line}");
+    assert!(
+        writes.contains(&assign(25, AssignmentReason::Plan)),
+        "{line}"
+    );
+    assert_eq!(line["outcome"], "judged", "{line}");
+}
+
+#[tokio::test]
+async fn a_deferred_opening_assigns_no_one() {
+    let source = field_source();
+    let fake = issue(26, PLANNING, PackageKind::Plan, &source);
+    fake.script_field_changes(
+        &IssueNumber(26),
+        source.clone(),
+        vec![Some("queued".to_owned())],
+    );
+    let line = run(&fake, 26, &source, ApprovalCause::Opened, None).await;
+    let writes = fake.writes();
+    assert!(!writes.iter().any(is_set_field), "{line}");
+    assert!(!writes.iter().any(is_assign), "{line}");
+    assert_eq!(line["outcome"], "deferred", "{line}");
+}
+
+#[tokio::test]
+async fn a_package_on_an_untrusted_issue_sets_nothing_and_assigns_no_one() {
+    let source = field_source();
+    let mut record = issue_record(27);
+    record.labels = Vec::new();
+    record.author = Login("stranger".to_owned());
+    let fake = seeded(
+        record,
+        PLANNING,
+        &source,
+        Some(package(27, PackageKind::Plan)),
+    );
+    let line = run(&fake, 27, &source, ApprovalCause::Opened, None).await;
+    assert!(fake.writes().is_empty(), "{line}");
+}
+
+// Field mode.
+
+#[tokio::test]
+async fn field_mode_sets_a_hand_set_value_back_once() {
+    let source = field_source();
+    let fake = issue(30, PLAN_APPROVED, PackageKind::Plan, &source);
+    fake.put_status(&IssueNumber(30), IN_PROGRESS);
+    let line = run(&fake, 30, &source, ApprovalCause::Triggered, None).await;
+    assert_eq!(
+        fake.writes(),
+        [
+            set_back_post(30, PACKAGE, UNREAD_SENDER),
+            set_field(30, &source, AWAITING_APPROVAL),
+            set_status(30, IN_REVIEW),
+        ],
+        "{line}"
+    );
+    assert_eq!(line["event"], Value::Null, "{line}");
+    assert_eq!(line["outcome"], "judged", "{line}");
+
+    // A second evaluation writes nothing.
+    let first = fake.writes();
+    let line = run(&fake, 30, &source, ApprovalCause::Triggered, None).await;
+    assert_eq!(fake.writes(), first, "{line}");
+
+    // Set by hand again: the value goes back, with no second answer.
+    fake.put_field(&IssueNumber(30), source.clone(), PLAN_APPROVED);
+    let line = run(&fake, 30, &source, ApprovalCause::Triggered, None).await;
+    let writes = fake.writes();
+    assert_eq!(
+        writes[first.len()..],
+        [set_field(30, &source, AWAITING_APPROVAL)],
+        "{line}"
+    );
+    assert_eq!(set_backs(&writes).len(), 1, "{line}");
+}
+
+#[tokio::test]
+async fn field_mode_sets_back_without_a_current_package() {
+    let source = field_source();
+    for package in [None, Some(not_current(31, PackageKind::Plan))] {
+        let fake = seeded(issue_record(31), PLAN_APPROVED, &source, package.clone());
+        let line = run(&fake, 31, &source, ApprovalCause::Triggered, None).await;
+        let writes = fake.writes();
+        assert!(
+            writes.contains(&set_field(31, &source, AWAITING_APPROVAL)),
+            "{package:?}: {line}"
+        );
+        assert!(posts(&writes).is_empty(), "{package:?}: {line}");
+    }
+}
+
+#[tokio::test]
+async fn field_mode_sets_back_under_an_opened_cause() {
+    let source = field_source();
+    let fake = issue(32, PLAN_APPROVED, PackageKind::Plan, &source);
+    let line = run(&fake, 32, &source, ApprovalCause::Opened, None).await;
+    assert_eq!(
+        fake.writes(),
+        [
+            set_back_post(32, PACKAGE, UNREAD_SENDER),
+            set_field(32, &source, AWAITING_APPROVAL),
+            set_status(32, IN_REVIEW),
+            assign(32, AssignmentReason::Plan),
+        ],
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn field_mode_judges_an_approve_after_a_hand_set_value() {
+    let source = field_source();
+    let fake = issue(33, PLAN_APPROVED, PackageKind::Plan, &source);
+    add(&fake, 33, COMMAND, MAINTAINER, 5, "approve");
+    let line = run(&fake, 33, &source, ApprovalCause::Triggered, None).await;
+    let writes = fake.writes();
+    assert_eq!(
+        posts(&writes),
+        [
+            decision::set_back(PACKAGE, UNREAD_SENDER),
+            record_body(33, PackageKind::Plan, Ruling::Approved, Some(COMMAND), 5),
+        ],
+        "{line}"
+    );
+    assert_eq!(
+        fake.field(&IssueNumber(33), &source).as_deref(),
+        Some(PLAN_APPROVED)
+    );
+    assert_eq!(line["event"], Event::Approved.as_str(), "{line}");
+    assert_eq!(line["outcome"], "judged", "{line}");
+}
+
+#[tokio::test]
+async fn field_mode_leaves_a_recorded_approval_alone() {
+    let source = field_source();
+    let fake = issue(34, PLAN_APPROVED, PackageKind::Plan, &source);
+    add_record(&fake, 34, PackageKind::Plan, Ruling::Approved);
+    let line = run(&fake, 34, &source, ApprovalCause::Triggered, None).await;
+    let writes = fake.writes();
+    assert!(
+        !writes.contains(&set_field(34, &source, AWAITING_APPROVAL)),
+        "{line}"
+    );
+    assert!(!writes.iter().any(is_assign), "{line}");
+    assert!(set_backs(&writes).is_empty(), "{line}");
+}
+
+// Labels mode.
+
+#[tokio::test]
+async fn labels_mode_records_the_owners_label() {
+    let source = labels_source();
+    let fake = issue(40, PLAN_APPROVED, PackageKind::Plan, &source);
+    fake.put_status(&IssueNumber(40), IN_REVIEW);
+    let owner = sender(MAINTAINER, 5);
+    let line = run(&fake, 40, &source, ApprovalCause::Triggered, Some(&owner)).await;
+    let writes = fake.writes();
+    assert_eq!(
+        kinds(&writes),
+        [
+            "PostComment",
+            "SetStatus",
+            "Release",
+            "EditComment",
+            "UpdateArtifact"
+        ],
+        "{line}"
+    );
+    let expected = record_body(40, PackageKind::Plan, Ruling::Approved, None, 5);
+    assert_eq!(
+        writes[0],
+        FakeWrite::PostComment {
+            issue: IssueNumber(40),
+            body: expected.clone(),
+        }
+    );
+    assert_eq!(
+        decision::read(&expected),
+        Some(Marker::Decision {
+            kind: PackageKind::Plan,
+            ruling: Ruling::Approved,
+            answer: None,
+        })
+    );
+    assert_eq!(writes[1], set_status(40, IN_PROGRESS));
+    let FakeWrite::EditComment { comment, .. } = &writes[3] else {
+        panic!("no shadow edit");
+    };
+    assert_eq!(*comment, SHADOW);
+    let body = fake
+        .artifact(&IssueNumber(40), DECISION_ARTIFACT)
+        .unwrap()
+        .body;
+    let tree = json::read(&body).unwrap();
+    let maintainer = key(&tree, "maintainer").unwrap();
+    assert_eq!(
+        key(maintainer, "approver"),
+        Some(&Json::String(MAINTAINER.to_owned()))
+    );
+    assert_eq!(key(maintainer, "time"), Some(&Json::String(time(5))));
+    assert_eq!(line["event"], Event::Approved.as_str(), "{line}");
+    assert_eq!(line["outcome"], "judged", "{line}");
+}
+
+#[tokio::test]
+async fn labels_mode_resolves_both_labels() {
+    let source = labels_source();
+    let fake = issue(41, AWAITING_APPROVAL, PackageKind::Plan, &source);
+    fake.put_conflict(
+        &IssueNumber(41),
+        source.clone(),
+        &[PLAN_APPROVED, AWAITING_APPROVAL],
+    );
+    let owner = sender(MAINTAINER, 5);
+    let line = run(&fake, 41, &source, ApprovalCause::Triggered, Some(&owner)).await;
+    let writes = fake.writes();
+    assert_eq!(records(&writes).len(), 1, "{line}");
+    assert_eq!(
+        writes
+            .iter()
+            .filter(|write| is_set_field(write))
+            .collect::<Vec<_>>(),
+        [&set_field(41, &source, PLAN_APPROVED)],
+        "{line}"
+    );
+    assert_eq!(line["state"], PLAN_APPROVED, "{line}");
+
+    // A colleague's label is set back.
+    let fake = issue(42, AWAITING_APPROVAL, PackageKind::Plan, &source);
+    fake.put_conflict(
+        &IssueNumber(42),
+        source.clone(),
+        &[PLAN_APPROVED, AWAITING_APPROVAL],
+    );
+    let colleague = sender(COLLEAGUE, 5);
+    let line = run(
+        &fake,
+        42,
+        &source,
+        ApprovalCause::Triggered,
+        Some(&colleague),
+    )
+    .await;
+    let writes = fake.writes();
+    assert_eq!(set_backs(&writes).len(), 1, "{line}");
+    assert!(
+        writes.contains(&set_field(42, &source, AWAITING_APPROVAL)),
+        "{line}"
+    );
+    assert!(records(&writes).is_empty(), "{line}");
+}
+
+#[tokio::test]
+async fn labels_mode_sets_back_anyone_elses_label() {
+    let source = labels_source();
+    let cases: Vec<(Sender, bool, &str)> = vec![
+        (
+            sender(COLLEAGUE, 5),
+            false,
+            "the sender is not the issue's owner",
+        ),
+        (sender("helper[bot]", 5), false, "the sender is a bot"),
+        (sender(KEEPER, 5), false, "the sender is a bot"),
+        (
+            sender(MAINTAINER, 5),
+            true,
+            "the sender has no write access to the repository",
+        ),
+        (
+            sender(MAINTAINER, 0),
+            false,
+            "it predates the current approval package",
+        ),
+        (
+            sender(MAINTAINER, 1),
+            false,
+            "it predates the current approval package",
+        ),
+    ];
+    // The flag marks the owner who can only read the repository.
+    for (label, read_only, reason) in cases {
+        let fake = issue(43, PLAN_APPROVED, PackageKind::Plan, &source);
+        if read_only {
+            fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Read);
+        }
+        let line = run(&fake, 43, &source, ApprovalCause::Triggered, Some(&label)).await;
+        let writes = fake.writes();
+        assert_eq!(
+            set_backs(&writes),
+            [(PACKAGE, decision::set_back(PACKAGE, reason))],
+            "{label:?}: {line}"
+        );
+        assert!(
+            writes.contains(&set_field(43, &source, AWAITING_APPROVAL)),
+            "{label:?}: {line}"
+        );
+        assert!(records(&writes).is_empty(), "{label:?}: {line}");
+    }
+
+    // A second hand-set label on the same package gets no second answer.
+    let fake = issue(44, PLAN_APPROVED, PackageKind::Plan, &source);
+    run(
+        &fake,
+        44,
+        &source,
+        ApprovalCause::Triggered,
+        Some(&sender(COLLEAGUE, 5)),
+    )
+    .await;
+    fake.put_field(&IssueNumber(44), source.clone(), PLAN_APPROVED);
+    let line = run(
+        &fake,
+        44,
+        &source,
+        ApprovalCause::Triggered,
+        Some(&sender("other", 7)),
+    )
+    .await;
+    let writes = fake.writes();
+    assert_eq!(set_backs(&writes).len(), 1, "{line}");
+    assert_eq!(
+        writes
+            .iter()
+            .filter(|write| **write == set_field(44, &source, AWAITING_APPROVAL))
+            .count(),
+        2,
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn labels_mode_judges_a_command_after_a_refused_label() {
+    let source = labels_source();
+    let fake = issue(45, PLAN_APPROVED, PackageKind::Plan, &source);
+    add(&fake, 45, COMMAND, MAINTAINER, 5, "reject");
+    let colleague = sender(COLLEAGUE, 6);
+    let line = run(
+        &fake,
+        45,
+        &source,
+        ApprovalCause::Triggered,
+        Some(&colleague),
+    )
+    .await;
+    let writes = fake.writes();
+    assert_eq!(
+        posts(&writes),
+        [
+            decision::set_back(PACKAGE, "the sender is not the issue's owner"),
+            record_body(45, PackageKind::Plan, Ruling::Rejected, Some(COMMAND), 5),
+        ],
+        "{line}"
+    );
+    let fields: Vec<&FakeWrite> = writes.iter().filter(|write| is_set_field(write)).collect();
+    assert_eq!(
+        fields,
+        [
+            &set_field(45, &source, AWAITING_APPROVAL),
+            &set_field(45, &source, NONE)
+        ],
+        "{line}"
+    );
+    assert_eq!(line["event"], Event::Reject.as_str(), "{line}");
+}
+
+#[tokio::test]
+async fn labels_mode_sets_back_a_label_on_a_design_package() {
+    let source = labels_source();
+    let mut settings = settings(&source);
+    settings.actions = settings.actions.with(
+        Action::ApproveDesign,
+        ActionTrust {
+            people: People::None,
+            apps: Vec::new(),
+        },
+    );
+    let fake = issue(46, PLAN_APPROVED, PackageKind::Design, &source);
+    let owner = sender(MAINTAINER, 5);
+    let line = evaluate(
+        &fake,
+        &settings,
+        IssueNumber(46),
+        ApprovalCause::Triggered,
+        Some(&owner),
+    )
+    .await;
+    let writes = fake.writes();
+    assert_eq!(
+        set_backs(&writes),
+        [(
+            PACKAGE,
+            decision::set_back(PACKAGE, "the issue has no current approval package")
+        )],
+        "{line}"
+    );
+    assert!(records(&writes).is_empty(), "{line}");
+    assert!(
+        writes.contains(&set_field(46, &source, AWAITING_APPROVAL)),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn labels_mode_does_not_overturn_a_reject() {
+    let source = labels_source();
+    let fake = issue(47, PLAN_APPROVED, PackageKind::Plan, &source);
+    add_record(&fake, 47, PackageKind::Plan, Ruling::Rejected);
+    let owner = sender(MAINTAINER, 7);
+    let line = run(&fake, 47, &source, ApprovalCause::Triggered, Some(&owner)).await;
+    let writes = fake.writes();
+    assert_eq!(writes, [set_field(47, &source, NONE)], "{line}");
+    assert_eq!(line["event"], Value::Null, "{line}");
+}
+
+#[tokio::test]
+async fn labels_mode_without_a_sender_is_set_back() {
+    let source = labels_source();
+    let fake = issue(48, PLAN_APPROVED, PackageKind::Plan, &source);
+    let line = run(&fake, 48, &source, ApprovalCause::Triggered, None).await;
+    assert_eq!(
+        fake.writes(),
+        [
+            set_back_post(48, PACKAGE, UNREAD_SENDER),
+            set_field(48, &source, AWAITING_APPROVAL),
+            set_status(48, IN_REVIEW),
+        ],
+        "{line}"
+    );
+}
