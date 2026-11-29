@@ -59,7 +59,7 @@ mintswarm/
 │   ├── core/               # control plane library
 │   │   └── migrations/     # append-only SQL migrations
 │   ├── server/             # `mintswarm-server` binary
-│   ├── runner/             # `mintswarm-runner` daemon, `tool pr-labels`
+│   ├── runner/             # `mintswarm-runner` daemon, `tool pr-labels`, `tool gate-select`, `tool gate-paths`
 │   ├── console-mcp/        # console MCP server (library)
 │   └── cli/                # `mintswarm` CLI binary
 │
