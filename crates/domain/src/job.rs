@@ -101,7 +101,7 @@ named_enum! {
         PlanFloor => "plan_floor",
         /// Stage `assess`.
         Assessing => "assessing",
-        /// The plan-approval decision under `pipeline.plan_approval`.
+        /// The plan-approval decision under `pipeline.plan.approval`.
         Deciding => "deciding",
         /// Human wait: the approval package is posted and the issue assigned.
         AwaitingPlanApproval => "awaiting_plan_approval",
@@ -111,7 +111,7 @@ named_enum! {
         Committing => "committing",
         /// Step `gates`: one gate round; the verdict always comes from here.
         Gating => "gating",
-        /// Stage `gates`, opt-in under `gates.summary: agent`, after a failed round.
+        /// Stage `gates`, opt-in under `pipeline.gates.summary: agent`, after a failed round.
         SummarisingGates => "summarising_gates",
         /// Step `push`; opens the draft PR on the first push.
         Pushing => "pushing",
@@ -527,7 +527,7 @@ pub struct Facts {
     pub base_current: bool,
     /// The plan decision's `effective` is `auto`.
     pub decision_auto: bool,
-    /// `gates.summary: agent`.
+    /// `pipeline.gates.summary: agent`.
     pub gates_summary_agent: bool,
     /// The branch has been pushed before, so the PR exists.
     pub pushed_before: bool,

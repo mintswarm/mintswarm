@@ -158,7 +158,7 @@ pub struct RuleResult {
     pub reasons: Vec<String>,
 }
 
-/// An approval mode, as `pipeline.plan_approval.mode` and `pipeline.landing.mode` name it.
+/// An approval mode, as `pipeline.plan.approval.mode` and `pipeline.landing.mode` name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {

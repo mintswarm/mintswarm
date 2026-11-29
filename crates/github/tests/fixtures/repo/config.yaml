@@ -2,5 +2,4 @@
 project:
   name: widgets
 pipeline:
-  review:
-    clear: major
+  clear: major

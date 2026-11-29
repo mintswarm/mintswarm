@@ -56,7 +56,7 @@ enum JobState {
   JOB_STATE_PLAN_FLOOR = 13;
   // Stage `assess`.
   JOB_STATE_ASSESSING = 14;
-  // The plan-approval decision under `pipeline.plan_approval`.
+  // The plan-approval decision under `pipeline.plan.approval`.
   JOB_STATE_DECIDING = 15;
   // Human wait: the approval package is posted and the issue assigned.
   JOB_STATE_AWAITING_PLAN_APPROVAL = 16;
@@ -66,7 +66,7 @@ enum JobState {
   JOB_STATE_COMMITTING = 18;
   // Step `gates`: one gate round; the verdict always comes from here.
   JOB_STATE_GATING = 19;
-  // Stage `gates`, opt-in under `gates.summary: agent`, after a failed round.
+  // Stage `gates`, opt-in under `pipeline.gates.summary: agent`, after a failed round.
   JOB_STATE_SUMMARISING_GATES = 20;
   // Step `push`; opens the draft PR on the first push.
   JOB_STATE_PUSHING = 21;

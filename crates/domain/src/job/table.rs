@@ -50,9 +50,9 @@ named_enum! {
         AgentRoundPush => "agent_round_push",
         /// A later push of an address round requested by a human from `ready`.
         HumanRoundPush => "human_round_push",
-        /// Gate rounds are left for this step, and `gates.summary` is off.
+        /// Gate rounds are left for this step, and `pipeline.gates.summary` is off.
         GateRoundsLeft => "gate_rounds_left",
-        /// Gate rounds are left for this step, and `gates.summary: agent`.
+        /// Gate rounds are left for this step, and `pipeline.gates.summary: agent`.
         GateRoundsLeftSummarised => "gate_rounds_left_summarised",
         /// The failed round is the last of [`GATE_ROUND_CAP`] for this step.
         GateRoundsExhausted => "gate_rounds_exhausted",
