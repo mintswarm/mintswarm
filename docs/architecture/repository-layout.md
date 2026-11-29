@@ -27,6 +27,7 @@ mintswarm/
 │   ├── stages/             # harness-neutral stage definitions
 │   ├── tenets.yaml         # exported tenet packs
 │   ├── tenets/             # local tenet packs
+│   ├── glossary.yaml       # the project's vocabulary
 │   ├── dogfood/            # temporary runner and plane stand-ins
 │   ├── job/                # uncommitted per-job inputs and outputs
 │   └── worktrees/          # uncommitted job worktrees
@@ -46,7 +47,7 @@ mintswarm/
 │   │       ├── watch/v1/   # watch events gRPC stream
 │   │       └── runner/v1/  # runner ⇄ plane gRPC stream
 │   ├── openapi/            # OpenAPI generated from proto
-│   └── schemas/            # generated JSON Schemas; tenets/ in YAML
+│   └── schemas/            # generated JSON Schemas; tenets/, glossary/ in YAML
 │
 ├── crates/                 # Rust workspace members
 │   ├── domain/             # shared types and traits

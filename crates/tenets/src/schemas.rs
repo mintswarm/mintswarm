@@ -1,11 +1,13 @@
-//! The tenet schemas, generated from the types in `mintswarm_domain::tenets`.
+//! The tenet and glossary schemas, generated from the types in `mintswarm_domain::tenets` and
+//! `mintswarm_domain::glossary`.
 //!
 //! They are read by the people who write packs, so they keep the types' descriptions and are
 //! written as YAML: JSON Schema 2020-12 is a data model, and YAML carries it as well as JSON
 //! does. Keys are sorted, so the text depends only on the types. `mintswarm-tenets schema`
-//! prints them, and `cargo xtask schemas` commits them under [`DIR`], where the `schemas-drift`
-//! gate keeps them equal to this output.
+//! prints them, and `cargo xtask schemas` commits them under [`DIR`] and [`GLOSSARY_DIR`], where
+//! the `schemas-drift` gate keeps them equal to this output.
 
+use mintswarm_domain::glossary::Glossary;
 use mintswarm_domain::tenets::{FrontMatter, Manifest, Pack, Settings};
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
@@ -13,13 +15,24 @@ use serde_json::Value;
 use yaml_rust2::yaml::Hash;
 use yaml_rust2::{Yaml, YamlEmitter};
 
-/// Where the schemas are committed in the mintswarm repository, relative to its root.
+/// Where the tenet schemas are committed in the mintswarm repository, relative to its root.
 pub const DIR: &str = "api/schemas/tenets/v1";
+/// Where the glossary schema is committed.
+pub const GLOSSARY_DIR: &str = "api/schemas/glossary/v1";
 /// Where the committed schemas are addressed from.
-const BASE: &str = "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/tenets/v1";
+const BASE: &str = "https://github.com/mintswarm/mintswarm/blob/master";
 
 /// The documents that have a schema, by the name `mintswarm-tenets schema` takes.
-pub const NAMES: [&str; 4] = ["manifest", "pack", "tenet", "settings"];
+pub const NAMES: [&str; 5] = ["manifest", "pack", "tenet", "settings", "glossary"];
+
+/// The directory a schema is committed in.
+pub fn dir(name: &str) -> &'static str {
+    if name == "glossary" {
+        GLOSSARY_DIR
+    } else {
+        DIR
+    }
+}
 
 /// The schema of the document `name` (one of [`NAMES`]) as YAML text, or `None` for any other
 /// name.
@@ -29,6 +42,7 @@ pub fn schema(name: &str) -> Option<String> {
         "pack" => Some(text::<Pack>(name)),
         "tenet" => Some(text::<FrontMatter>(name)),
         "settings" => Some(text::<Settings>(name)),
+        "glossary" => Some(text::<Glossary>(name)),
         _ => None,
     }
 }
@@ -44,7 +58,7 @@ pub fn all() -> Vec<(String, String)> {
         .iter()
         .map(|name| {
             let text = schema(name).expect("every name in NAMES has a schema");
-            (format!("{DIR}/{}", file_name(name)), text)
+            (format!("{}/{}", dir(name), file_name(name)), text)
         })
         .collect()
 }
@@ -56,7 +70,7 @@ fn text<T: JsonSchema>(name: &str) -> String {
     if let Value::Object(root) = &mut schema {
         root.insert(
             "$id".into(),
-            Value::from(format!("{BASE}/{}", file_name(name))),
+            Value::from(format!("{BASE}/{}/{}", dir(name), file_name(name))),
         );
     }
     yaml_text(&schema)

@@ -8,6 +8,7 @@
 
 pub mod changed;
 pub mod gate_select;
+pub mod glossary;
 pub mod msw_vcs;
 pub mod plan_args;
 pub mod plan_decision;

@@ -1,0 +1,264 @@
+# The project's vocabulary: what mintswarm's own words mean here. Agents are given the entries
+# a work item's text uses. The format is defined by mintswarm_domain::glossary; the schema is
+# api/schemas/glossary/v1/glossary.schema.yaml, and the glossary-check gate checks this file.
+terms:
+  - term: "mintswarm"
+    definition: >-
+      The factory that turns tracker tickets into reviewed pull requests: a control plane, runner
+      daemons that drive coding-agent harnesses, and a web UI. It is fair source, licensed under
+      FSL-1.1-ALv2, and never called open source.
+    kind: "project"
+    see: ["control plane", "runner"]
+    refs: ["AGENTS.md", "LICENSE.md"]
+
+  - term: "control plane"
+    aliases: ["plane"]
+    definition: >-
+      The service that holds the work: it ingests tracker issues, schedules jobs on runners,
+      records approvals and decisions, and lands PRs through the keeper. Rust over Postgres.
+    kind: "project"
+    see: ["runner", "keeper"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "runner"
+    aliases: ["runner daemon"]
+    definition: >-
+      A daemon on a machine the owner controls. It takes jobs from the control plane and runs
+      each stage through a harness in a worktree, and it commits, pushes and files issues as
+      the bee. Stages return their outputs; the runner applies their effects.
+    kind: "project"
+    see: ["harness", "stage", "job", "bee"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "harness"
+    definition: >-
+      The coding-agent program a runner drives to run a stage, such as Claude Code or Codex.
+    kind: "project"
+    see: ["runner", "stage"]
+
+  - term: "stage"
+    definition: >-
+      One step of the pipeline, run by a job with its own agent and instructions: analyse,
+      design, decompose, plan, assess, assess-decomposition, implement, address, gates, review
+      and landing.
+    kind: "project"
+    see: ["job", "work item"]
+    refs: [".mintswarm/stages.md"]
+
+  - term: "job"
+    definition: >-
+      One run of a stage for one work item, with its inputs under .mintswarm/job/inputs and its
+      outputs under .mintswarm/job/outputs.
+    kind: "project"
+    see: ["stage", "work item"]
+
+  - term: "work item"
+    aliases: ["item"]
+    definition: >-
+      One tracker issue the factory works on: a Design, a Plan or a Task (an implementation
+      issue). Ideas are never work items.
+    kind: "project"
+    see: ["job", "Idea"]
+
+  - term: "Idea"
+    definition: >-
+      An issue type for an ungroomed capability request: the owner's or users' scratchpad for
+      what would be nice to have. It gets no mintswarm label and is never ingested. Taken into
+      work, it is retyped Design, Plan or Task, or discarded.
+    kind: "project"
+    see: ["work item"]
+    replaces: ["Feature"]
+
+  - term: "bee"
+    definition: >-
+      The runner's GitHub App identity (mintswarm-dev-bee in development). It pushes mintswarm/*
+      branches, comments and files issues, and it never merges.
+    kind: "project"
+    see: ["runner"]
+    not: ["keeper"]
+
+  - term: "keeper"
+    definition: >-
+      The control plane's GitHub App identity (mintswarm-dev-keeper in development): the only one
+      that merges, and only at the head that was approved.
+    kind: "project"
+    see: ["control plane"]
+    not: ["bee"]
+    refs: [".mintswarm/dogfood/github/README.md"]
+    replaces: ["steward"]
+
+  - term: "steer"
+    aliases: ["approval steer"]
+    definition: >-
+      A comment that gives or relays the maintainer's direction on an issue or PR. A bot comment
+      counts as a steer only when it carries the line <!-- mintswarm: steer -->. An approval
+      steer also names the head commit that was approved.
+    kind: "project"
+    see: ["Q&A record"]
+    refs: [".mintswarm/dogfood/github/README.md"]
+
+  - term: "Q&A record"
+    definition: >-
+      A comment on a work item that records a question asked in a session, its options and the
+      selection, posted after the answer.
+    kind: "project"
+    see: ["steer"]
+
+  - term: "floor"
+    aliases: ["plan floor", "landing floor"]
+    definition: >-
+      The deterministic layer of an approval: rules checked by code alone, against a plan (the
+      plan floor) or a change (the landing floor). Any hit sends the item to a person.
+    kind: "project"
+    see: ["assessment", "footprint"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/landing/README.md"]
+
+  - term: "footprint"
+    definition: >-
+      The part of a plan that declares what it will change: its files, estimated lines, new
+      dependencies, gate changes and external steps. The floors check the plan and the change
+      against it.
+    kind: "project"
+    see: ["floor", "widening"]
+
+  - term: "widening"
+    aliases: ["footprint widening"]
+    definition: >-
+      A change to an approved plan's footprint. It unbinds the plan's approval, which has to be
+      given again.
+    kind: "project"
+    see: ["footprint"]
+
+  - term: "assessment"
+    definition: >-
+      A judging agent's rating of how safely an artefact can be approved without a person: a
+      confidence from 0 to 100 in a named band, with hard triggers, a reason and doubts.
+    kind: "project"
+    see: ["band", "hard trigger", "floor"]
+    refs: [".mintswarm/stages/assess.md"]
+
+  - term: "band"
+    aliases: ["confidence band"]
+    definition: >-
+      One of the named ranges an assessment's confidence falls in: blocked, uncertain,
+      needs-review, likely-safe and safe.
+    kind: "project"
+    see: ["assessment"]
+    refs: [".mintswarm/stages/assess.md"]
+
+  - term: "hard trigger"
+    definition: >-
+      A condition an assessment names that sends the artefact to a person whatever its
+      confidence, such as a change that can't be undone by a plain revert.
+    kind: "project"
+    see: ["assessment"]
+    refs: [".mintswarm/stages/assess.md"]
+
+  - term: "shadow"
+    aliases: ["shadow mode"]
+    definition: >-
+      An approval mode in which the floor, the judge and the decision run and are recorded, but a
+      person still decides. The person's decisions become the comparison that calibrates the
+      judge.
+    kind: "project"
+    not: ["judged"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md"]
+
+  - term: "judged"
+    aliases: ["judged mode"]
+    definition: >-
+      An approval mode in which an artefact is approved without a person when the floor is
+      clean, the assessment names no hard trigger and its confidence reaches the threshold.
+    kind: "project"
+    not: ["shadow"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md"]
+
+  - term: "review round"
+    aliases: ["round"]
+    definition: >-
+      One pass of review findings and the implementer's answers over a change. Rounds are capped
+      per stage kind; at the cap the owner chooses to continue or to accept.
+    kind: "project"
+    see: ["stage"]
+
+  - term: "gate"
+    definition: >-
+      A deterministic command a repository configures under gates.run, run locally and in CI.
+      Exit 0 means clean, 1 findings, and anything else that the gate itself failed. Tenets may
+      interpret its output.
+    kind: "project"
+    see: ["tenet"]
+    refs: [".mintswarm/config.yaml"]
+
+  - term: "tenet"
+    definition: >-
+      A general principle the work follows: a one-line statement, a strength (must, should or
+      may) and where it applies, published in a pack.
+    kind: "project"
+    see: ["pack", "gate", "selection"]
+    refs: ["docs/architecture/tenets.md"]
+    replaces: ["principle", "principles"]
+
+  - term: "pack"
+    aliases: ["tenet pack"]
+    definition: >-
+      A published set of tenets with its parameters, tools and gates. mintswarm's packs are in
+      mintswarm/tenets; a repository's own packs are its local tenets.
+    kind: "project"
+    see: ["tenet"]
+    refs: ["https://github.com/mintswarm/tenets"]
+
+  - term: "selection"
+    definition: >-
+      What a stage's tenets are selected for: the kinds of artefact it produces or judges, the
+      work item's components, and the paths it touches.
+    kind: "project"
+    see: ["profile", "tenet", "component"]
+    refs: ["docs/architecture/tenets.md"]
+
+  - term: "profile"
+    definition: >-
+      A component's target system and domains, declared as system and domain under the
+      component in config.yaml, which tenets' applies is matched against.
+    kind: "project"
+    see: ["selection", "component"]
+    refs: ["docs/architecture/tenets.md"]
+
+  - term: "component"
+    definition: >-
+      A defined set of artefacts with its paths, owners and reviewers, from components in
+      config.yaml. An issue lists every component it touches.
+    kind: "project"
+    see: ["profile"]
+    refs: [".mintswarm/config.yaml"]
+
+  - term: "work branch"
+    definition: >-
+      The branch the factory integrates into, chosen at setup: the default branch unless set
+      otherwise.
+    kind: "project"
+
+  - term: "memory"
+    aliases: ["memories"]
+    definition: >-
+      Something an agent learned during a job and kept for later jobs. Memories are written
+      through PRs to the mintswarm-memories branch and judged before they are served.
+    kind: "project"
+
+  - term: "dogfooding"
+    aliases: ["dogfood"]
+    definition: >-
+      mintswarm developing itself with its own process. A session stands in for the control
+      plane and runs the stages, using the runner tools as they land.
+    kind: "project"
+    see: ["runner", "stage"]
+    refs: [".mintswarm/dogfood/README.md"]
+
+  - term: "msw-state"
+    definition: >-
+      The organisation issue field holding a work item's place in the factory's lifecycle
+      (queued, planning, awaiting approval…), mirrored as msw-state:{option} labels where fields
+      aren't available.
+    kind: "project"
+    see: ["work item"]
+    refs: [".mintswarm/config.yaml"]

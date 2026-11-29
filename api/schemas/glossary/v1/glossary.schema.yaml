@@ -1,0 +1,83 @@
+# Generated from crates/domain/src/tenets (`mintswarm-tenets schema`); do not edit.
+$defs:
+  Entry:
+    additionalProperties: false
+    description: One term.
+    properties:
+      aliases:
+        description: |-
+          Other spellings that mean the same term. Matching ignores case, so an alias that differs
+          from the term only in case is redundant.
+        items:
+          $ref: "#/$defs/Line"
+        type: array
+      definition:
+        description: "What it means here: a sentence or a short paragraph, never empty."
+        minLength: 1
+        type: string
+      kind:
+        $ref: "#/$defs/TermKind"
+        description: Whose word it is.
+      not:
+        description: "Terms it is easily confused with, each the term or an alias of another entry."
+        items:
+          $ref: "#/$defs/Line"
+        type: array
+      refs:
+        description: |-
+          Given material to read on demand: a repository path, optionally with a `#section`, or an
+          `https://` URL.
+        items:
+          type: string
+        type: array
+      replaces:
+        description: |-
+          Retired names this term replaced. They are flagged wherever they reappear, and no entry
+          may use one as its term or an alias.
+        items:
+          $ref: "#/$defs/Line"
+        type: array
+      see:
+        description: "Related terms, each the term or an alias of another entry."
+        items:
+          $ref: "#/$defs/Line"
+        type: array
+      symbols:
+        description: "Names of the code that implements the concept, never locations."
+        items:
+          type: string
+        type: array
+      term:
+        $ref: "#/$defs/Line"
+        description: "The term as it is written, in its canonical spelling and case."
+    required:
+      - term
+      - definition
+      - kind
+    type: object
+  Line:
+    pattern: "^[^\\n]+$"
+    type: string
+  TermKind:
+    description: Whose word a term is.
+    oneOf:
+      - const: domain
+        description: "The problem's: a word the domain uses, whatever the system."
+        type: string
+      - const: project
+        description: "The system's own: a word this project coined or uses in its own sense."
+        type: string
+$id: "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/glossary/v1/glossary.schema.yaml"
+$schema: "https://json-schema.org/draft/2020-12/schema"
+additionalProperties: false
+description: "One glossary file: `.mintswarm/glossary.yaml` or a file under `.mintswarm/glossary/`."
+properties:
+  terms:
+    description: "The entries, in any order."
+    items:
+      $ref: "#/$defs/Entry"
+    type: array
+required:
+  - terms
+title: Glossary
+type: object

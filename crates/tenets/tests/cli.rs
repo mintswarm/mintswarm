@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use mintswarm_tenets::schemas::{DIR, NAMES, file_name};
+use mintswarm_tenets::schemas::{NAMES, dir, file_name};
 
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_mintswarm-tenets"))
@@ -21,7 +21,7 @@ fn schema_prints_the_committed_schema() {
     for name in NAMES {
         let out = run(&["schema", name]);
         assert_eq!(out.status.code(), Some(0), "schema {name}");
-        let committed = std::fs::read_to_string(root.join(DIR).join(file_name(name)))
+        let committed = std::fs::read_to_string(root.join(dir(name)).join(file_name(name)))
             .expect("the committed schema");
         assert_eq!(
             String::from_utf8(out.stdout).expect("UTF-8"),

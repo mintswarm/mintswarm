@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::{
-    gate_select, msw_vcs, plan_decision, plan_floor, pr_labels, save_output,
+    gate_select, glossary, msw_vcs, plan_decision, plan_floor, pr_labels, save_output,
 };
 
 /// The mintswarm runner
@@ -97,6 +97,17 @@ enum Tool {
         override_usage = "mintswarm-runner tool gate-select --base COMMIT [--head COMMIT] [--tree COMMIT] [--all]"
     )]
     GateSelect {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Check the project's glossary, `.mintswarm/glossary.yaml` or `.mintswarm/glossary/`
+    #[command(
+        name = "glossary",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool glossary check"
+    )]
+    Glossary {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -231,6 +242,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::GateSelect { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             gate_select::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Glossary { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            glossary::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),

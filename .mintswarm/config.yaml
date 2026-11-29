@@ -123,8 +123,8 @@ components:                          # system and domain: the profile tenets' ap
     paths: ["web/**"]
     system: { lang: ["typescript"], framework: ["react"] }
   agents:
-    description: "stage agent definitions, stage conventions, local tenets, prompt templates and the dogfooding glue"
-    paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/tenets.yaml", ".mintswarm/tenets/**", ".mintswarm/dogfood/**", "defaults/prompts/**", "defaults/packs/**", ".claude/skills/**"]
+    description: "stage agent definitions, stage conventions, local tenets, the glossary, prompt templates and the dogfooding glue"
+    paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/tenets.yaml", ".mintswarm/tenets/**", ".mintswarm/glossary.yaml", ".mintswarm/glossary/**", ".mintswarm/dogfood/**", "defaults/prompts/**", "defaults/packs/**", ".claude/skills/**"]
   distribution:
     description: "container image, compose files, service units and installers"
     paths: ["docker/**", "packaging/**", "compose.yaml", ".dockerignore"]
@@ -252,6 +252,8 @@ gates:
       command: "cargo xtask schemas --check"
     - name: tenet-imports
       command: "cargo xtask tenet-imports"
+    - name: glossary-check
+      command: "cargo build --locked -p mintswarm-runner && build/target/debug/mintswarm-runner tool glossary check"
     - name: proto-lint
       command: "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto"
     - name: dependencies-selftest

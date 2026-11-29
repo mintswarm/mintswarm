@@ -5,7 +5,8 @@
 //!   holds, 1 when it finds problems, and 2 on a usage error or a ROOT that isn't a directory.
 //! - `schema NAME` prints the YAML schema of one document: `manifest` (`.mintswarm/tenets.yaml`),
 //!   `pack` (`pack.yaml`), `tenet` (a tenet's front matter) or `settings` (the `tenets` section
-//!   of `.mintswarm/config.yaml`). It exits 2 on any other name.
+//!   of `.mintswarm/config.yaml`) or `glossary` (a file of `.mintswarm/glossary`). It exits 2 on any
+//!   other name.
 //! - `render --kind KIND... [--component NAME]... [--path PATH]... [--root DIR] [--at REV]
 //!   [--clone URL=DIR]... [--record]` builds the selection a stage renders for (one `--kind` per
 //!   kind it produces or judges), the same one the
@@ -22,7 +23,7 @@ use mintswarm_domain::tenets::{Kind, Selection};
 use mintswarm_tenets::render::{GitTree, Tree, WorkTree, render};
 use mintswarm_tenets::schemas;
 
-const USAGE: &str = "usage: mintswarm-tenets validate [ROOT]\n       mintswarm-tenets schema manifest|pack|tenet|settings\n       mintswarm-tenets render --kind KIND... [--component NAME]... [--path PATH]... [--root DIR] [--at REV] [--clone URL=DIR]... [--record]";
+const USAGE: &str = "usage: mintswarm-tenets validate [ROOT]\n       mintswarm-tenets schema manifest|pack|tenet|settings|glossary\n       mintswarm-tenets render --kind KIND... [--component NAME]... [--path PATH]... [--root DIR] [--at REV] [--clone URL=DIR]... [--record]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
