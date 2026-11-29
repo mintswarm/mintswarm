@@ -262,3 +262,79 @@ terms:
     kind: "project"
     see: ["work item"]
     refs: [".mintswarm/config.yaml"]
+
+  - term: "decision"
+    definition: >-
+      A standing project decision, filed as an issue of type Decision: one choice the owner made
+      that no other source records, such as a library chosen over others, with the alternatives
+      rejected and why. Its title is its one-line statement.
+    kind: "project"
+    see: ["standing", "superseded", "revoked"]
+    not: ["decision record"]
+
+  - term: "decision record"
+    definition: >-
+      What an approval tool writes for one plan, decomposition or change: the floor's verdict
+      combined with the judge's assessment, and the resulting approval or referral to a person
+      (plan-decision, the landing decision.py).
+    kind: "project"
+    see: ["floor", "assessment"]
+    not: ["decision"]
+
+  - term: "standing"
+    definition: >-
+      The state of a decision in force, which is rendered to agents. A decision is born
+      standing, its issue closed as completed.
+    kind: "project"
+    see: ["decision", "superseded", "revoked"]
+
+  - term: "superseded"
+    definition: >-
+      The state of a decision replaced by a later one; its issue is closed as a duplicate of the
+      replacement.
+    kind: "project"
+    see: ["decision", "standing"]
+
+  - term: "revoked"
+    definition: >-
+      The state of a decision withdrawn with nothing in its place, with a reason; its issue is
+      closed as not planned.
+    kind: "project"
+    see: ["decision", "standing"]
+
+  - term: "grounding"
+    definition: >-
+      Supporting each domain claim in an artefact with the project's domain knowledge (a
+      glossary entry, a reference or a specification), or marking it as an assumption.
+    kind: "project"
+    see: ["domain knowledge", "glossary"]
+
+  - term: "domain knowledge"
+    definition: >-
+      What is true of the problem rather than the system: its vocabulary, specifications,
+      references, findings and data, which the project gives in its own form.
+    kind: "project"
+    see: ["grounding", "glossary"]
+
+  - term: "glossary"
+    definition: >-
+      The project's vocabulary, in .mintswarm/glossary.yaml, maintained by mintswarm: it defines
+      terms and points to where they are explained.
+    kind: "project"
+    see: ["domain knowledge"]
+    refs: [".mintswarm/glossary.yaml"]
+
+  - term: "architecture"
+    definition: >-
+      The designed shape of the system, committed beside the code: its root decisions, such as
+      its apps, its languages and how code is shared, which the code follows.
+    kind: "project"
+    see: ["part", "decision"]
+
+  - term: "part"
+    definition: >-
+      One of the apps the architecture defines: the control plane, the runner, the web UI, the
+      console MCP and the CLI. A component may relate to several parts.
+    kind: "project"
+    see: ["architecture", "component"]
+    not: ["component"]
