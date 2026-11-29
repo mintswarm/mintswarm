@@ -22,13 +22,14 @@ mintswarm-domain = { path = "../domain" }
 mintswarm-github = { path = "../github" }
 mintswarm-proto = { path = "../proto" }
 mintswarm-rules = { path = "../rules" }
+prost = { workspace = true }
 rustix = { workspace = true, features = ["process"], optional = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
-tokio-postgres = { workspace = true }
+tokio-postgres = { workspace = true, features = ["with-uuid-1"] }
 tonic = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }

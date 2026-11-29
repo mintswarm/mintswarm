@@ -10,7 +10,8 @@
 //! `uuid` column compares bytewise), so stores keep ids as native `uuid`, never as text. A
 //! cursor is `<store_epoch>.<id>`, both UUIDs.
 //!
-//! A store implements [`WatchLog`]; [`MemoryWatchLog`] is the in-memory one, and
+//! A store implements [`WatchLog`]; [`MemoryWatchLog`] is the in-memory one, [`PgWatchLog`] the
+//! Postgres one, which several instances can share through its advisory lock, and
 //! `mintswarm_core::testing::watch_log` holds the cases every store passes. A store resolves a
 //! read's cursor against its epoch and `pruned_through`, the id of the latest pruned event: a
 //! cursor of another epoch reads as the store changed, one strictly below `pruned_through` as
@@ -33,6 +34,7 @@ use uuid::{Uuid, Variant};
 mod filter;
 mod github;
 mod memory;
+mod postgres;
 mod service;
 mod store;
 mod subscribe;
@@ -40,6 +42,10 @@ mod subscribe;
 pub use filter::Filter;
 pub use github::{BODY_LIMIT, Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
 pub use memory::MemoryWatchLog;
+pub use postgres::{
+    LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, PRUNE_CHUNK_DEFAULT, PgWatchLog, PgWatchLogError,
+    WATCH_LOG_LOCK_KEY,
+};
 pub use service::{
     LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, PROTOCOL_MINOR, PRUNE_INTERVAL, WatchService,
     prune_periodically,

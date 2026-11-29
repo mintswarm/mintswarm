@@ -1,0 +1,677 @@
+//! [`PgWatchLog`], the [`WatchLog`] in Postgres, in `mintswarm.watch_log` and its one-row
+//! `mintswarm.watch_log_meta`.
+//!
+//! - **Append:** one READ COMMITTED transaction takes `pg_advisory_xact_lock` on
+//!   [`WATCH_LOG_LOCK_KEY`] in a statement of its own, then reads the latest id, stored or
+//!   pruned, calls [`next_id`] and inserts. Postgres makes a commit visible before it releases
+//!   the transaction's locks, so the next appender, in this instance or another, reads a
+//!   committed latest id, and ids rise in commit order.
+//! - **Lock bounds:** each locking transaction sets a local `lock_timeout`, so a waiter fails
+//!   with [`PgWatchLogError::Lock`] rather than queueing without limit, and a local
+//!   `idle_in_transaction_session_timeout`, so the server ends the session of a holder that
+//!   stalls between statements.
+//! - **Read:** one REPEATABLE READ READ ONLY transaction reads the epoch, `pruned_through`, the
+//!   oldest `at` and the rows together. SQL narrows on kind and repository, and only
+//!   over-includes; [`Filter::matches`] decides.
+//! - **Prune:** the cut is found in a read-only snapshot without the lock. Appends commit in id
+//!   order under the lock, so any snapshot sees an id prefix of the log, and an older cut is
+//!   still a valid prefix. The rows up to the cut are deleted in chunks, each one short locked
+//!   transaction that also raises `pruned_through`, so a large prune never holds the lock long.
+//!   A prune is not atomic: on an error, the chunks already committed stay removed.
+//!
+//! A transaction owns its pooled connection and sends `BEGIN`, `COMMIT` and `ROLLBACK`
+//! itself. An error that leaves the session healthy rolls back and returns the connection to the
+//! pool; a transport error, a failed `ROLLBACK` or a future dropped while the transaction is
+//! open takes the connection out of the pool and closes it, so the server rolls back and
+//! releases the lock.
+//!
+//! Every statement names its tables in full, since pool connections do not set `search_path`.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use deadpool_postgres::{Object, Pool, PoolError};
+use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_proto::watch::v1::WatchEvent;
+use mintswarm_proto::watch::v1::watch_event::Body;
+use prost::Message;
+use tokio_postgres::Row;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::{FromSql, ToSql};
+use uuid::Uuid;
+
+use super::store::{AppendOutcome, Gap, Page, Pruned, WatchLog};
+use super::{Cursor, Filter, Retention, WatchError, next_id};
+
+/// The transaction-level advisory lock appends and prune chunks take: `b"mswmwatc"`, distinct
+/// from the migration and leader locks.
+pub const WATCH_LOG_LOCK_KEY: i64 = 0x6d73_776d_7761_7463;
+
+/// How long a locking transaction waits for [`WATCH_LOG_LOCK_KEY`] before it fails with
+/// [`PgWatchLogError::Lock`].
+pub const LOCK_WAIT_DEFAULT: Duration = Duration::from_secs(10);
+
+/// How long a transaction may sit idle between statements before the server ends its session.
+pub const LOCK_IDLE_DEFAULT: Duration = Duration::from_secs(5);
+
+/// How many rows one prune chunk deletes at most.
+pub const PRUNE_CHUNK_DEFAULT: u32 = 5000;
+
+/// The rows one read batch fetches, the `LIMIT` of [`READ_SQL`] and [`READ_PAYLOAD_SQL`].
+const READ_BATCH: usize = 256;
+
+/// Seconds from Postgres's earliest `timestamptz`, 4714-11-24 00:00:00 UTC BC, to the Unix
+/// epoch.
+const PG_TIMESTAMPTZ_MIN_BEFORE_UNIX: u64 = 210_866_803_200;
+
+const EPOCH_SQL: &str = "SELECT epoch FROM mintswarm.watch_log_meta";
+
+const LOCK_SQL: &str = "SELECT pg_advisory_xact_lock($1)";
+
+const LATEST_SQL: &str = "SELECT greatest(\
+     (SELECT id FROM mintswarm.watch_log ORDER BY id DESC LIMIT 1), \
+     (SELECT pruned_through FROM mintswarm.watch_log_meta))";
+
+const INSERT_SQL: &str = "INSERT INTO mintswarm.watch_log \
+     (id, at, kind, repository, item_number, actor_login, delivery, envelope, payload) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+     ON CONFLICT (delivery) DO NOTHING RETURNING id";
+
+const META_SQL: &str = "SELECT epoch, pruned_through FROM mintswarm.watch_log_meta";
+
+const OLDEST_AT_SQL: &str = "SELECT (SELECT at FROM mintswarm.watch_log ORDER BY id LIMIT 1)";
+
+const READ_SQL: &str = "SELECT id, envelope FROM mintswarm.watch_log \
+     WHERE id > $1 AND (kind = ANY($2) OR kind LIKE ANY($3)) \
+     AND (cardinality($4::text[]) = 0 OR repository = ANY($4)) \
+     ORDER BY id LIMIT 256";
+
+const READ_PAYLOAD_SQL: &str = "SELECT id, envelope, payload FROM mintswarm.watch_log \
+     WHERE id > $1 AND (kind = ANY($2) OR kind LIKE ANY($3)) \
+     AND (cardinality($4::text[]) = 0 OR repository = ANY($4)) \
+     ORDER BY id LIMIT 256";
+
+const HEAD_SQL: &str = "SELECT m.epoch, \
+     (SELECT id FROM mintswarm.watch_log ORDER BY id DESC LIMIT 1) \
+     FROM mintswarm.watch_log_meta m";
+
+const OLDEST_SQL: &str = "SELECT m.epoch, \
+     (SELECT id FROM mintswarm.watch_log ORDER BY id LIMIT 1) \
+     FROM mintswarm.watch_log_meta m";
+
+const PRUNED_THROUGH_SQL: &str = "SELECT pruned_through FROM mintswarm.watch_log_meta";
+
+const COUNT_CUT_SQL: &str = "SELECT id FROM mintswarm.watch_log ORDER BY id DESC OFFSET $1 LIMIT 1";
+
+/// The materialised CTE keeps the planner off a backward primary-key scan over the retained
+/// window.
+const AGE_CUT_SQL: &str = "WITH expired AS MATERIALIZED \
+     (SELECT id FROM mintswarm.watch_log WHERE at < $1) \
+     SELECT id FROM expired ORDER BY id DESC LIMIT 1";
+
+const CHUNK_SQL: &str = "WITH d AS (DELETE FROM mintswarm.watch_log WHERE id IN \
+     (SELECT id FROM mintswarm.watch_log WHERE id > $1 AND id <= $2 ORDER BY id LIMIT $3) \
+     RETURNING id), \
+     top AS (SELECT id FROM d ORDER BY id DESC LIMIT 1) \
+     UPDATE mintswarm.watch_log_meta \
+     SET pruned_through = greatest(pruned_through, (SELECT id FROM top)) \
+     RETURNING pruned_through, (SELECT count(*) FROM d), (SELECT id FROM top)";
+
+/// Why a [`PgWatchLog`] call failed.
+#[derive(Debug, thiserror::Error)]
+pub enum PgWatchLogError {
+    /// The database refused a statement, or the connection failed.
+    #[error("the watch log's database failed")]
+    Postgres(#[source] tokio_postgres::Error),
+    /// No connection could be taken from the pool.
+    #[error("no connection to the watch log's database")]
+    Pool(#[source] PoolError),
+    /// A stored envelope does not decode as a `WatchEvent`.
+    #[error("a stored watch event does not decode")]
+    Envelope(#[source] prost::DecodeError),
+    /// A watch rule refused a value.
+    #[error(transparent)]
+    Watch(#[from] WatchError),
+    /// The lock wait ran out (SQLSTATE `55P03`); the call can be retried.
+    #[error("the watch log's lock was not granted in time")]
+    Lock(#[source] tokio_postgres::Error),
+    /// The stored epoch is not the one read at construction: the store was recreated under a
+    /// running instance.
+    #[error("the watch log store was recreated: epoch {cached} is now {stored}")]
+    StoreRecreated {
+        /// The epoch read at construction.
+        cached: Uuid,
+        /// The epoch stored now.
+        stored: Uuid,
+    },
+}
+
+impl PgWatchLogError {
+    /// Whether the call may succeed when retried as it is: true for [`Self::Lock`] only.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Lock(_))
+    }
+
+    /// Whether the session is still healthy after this error, so a `ROLLBACK` can return the
+    /// connection to the pool.
+    fn keeps_session(&self) -> bool {
+        match self {
+            Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
+            Self::Pool(_) => false,
+            Self::Envelope(_) | Self::Watch(_) | Self::StoreRecreated { .. } => true,
+        }
+    }
+}
+
+/// A Postgres error as a [`PgWatchLogError`]: [`PgWatchLogError::Lock`] for a lock wait that
+/// ran out.
+fn pg(error: tokio_postgres::Error) -> PgWatchLogError {
+    if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
+        PgWatchLogError::Lock(error)
+    } else {
+        PgWatchLogError::Postgres(error)
+    }
+}
+
+/// Column `index` of `row`.
+fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, PgWatchLogError> {
+    row.try_get(index).map_err(pg)
+}
+
+/// `duration` in whole milliseconds, rounded up, at least 1 (Postgres reads 0 as no limit) and
+/// at most `i32::MAX`, the settings' range.
+fn millis(duration: Duration) -> i32 {
+    let ms = duration.as_nanos().div_ceil(1_000_000);
+    i32::try_from(ms).unwrap_or(i32::MAX).max(1)
+}
+
+/// A [`WatchLog`] in Postgres, taking a connection from its pool for each call. Any number of
+/// instances can share one store: appends and prune chunks are serialised by
+/// [`WATCH_LOG_LOCK_KEY`] in the database.
+#[derive(Clone)]
+pub struct PgWatchLog {
+    pool: Pool,
+    epoch: Uuid,
+    lock_wait_ms: i32,
+    idle_ms: i32,
+    prune_chunk: u32,
+}
+
+impl std::fmt::Debug for PgWatchLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgWatchLog")
+            .field("pool", &self.pool.status())
+            .field("epoch", &self.epoch)
+            .field("lock_wait_ms", &self.lock_wait_ms)
+            .field("idle_ms", &self.idle_ms)
+            .field("prune_chunk", &self.prune_chunk)
+            .finish()
+    }
+}
+
+impl PgWatchLog {
+    /// A store on `pool`, whose database holds the watch log tables, with the default lock
+    /// timeouts and prune chunk. Reads the store epoch once.
+    pub async fn new(pool: Pool) -> Result<Self, PgWatchLogError> {
+        let epoch = {
+            let object = pool.get().await.map_err(PgWatchLogError::Pool)?;
+            let row = object.query_one(EPOCH_SQL, &[]).await.map_err(pg)?;
+            get(&row, 0)?
+        };
+        Ok(Self {
+            pool,
+            epoch,
+            lock_wait_ms: millis(LOCK_WAIT_DEFAULT),
+            idle_ms: millis(LOCK_IDLE_DEFAULT),
+            prune_chunk: PRUNE_CHUNK_DEFAULT,
+        })
+    }
+
+    /// The store with a lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to
+    /// whole milliseconds, at least 1 and at most `i32::MAX`.
+    #[must_use]
+    pub fn with_lock_timeouts(self, lock_wait: Duration, idle: Duration) -> Self {
+        Self {
+            lock_wait_ms: millis(lock_wait),
+            idle_ms: millis(idle),
+            ..self
+        }
+    }
+
+    /// The store with prune chunks of at most `rows` rows, at least 1.
+    #[must_use]
+    pub fn with_prune_chunk(self, rows: u32) -> Self {
+        Self {
+            prune_chunk: rows.max(1),
+            ..self
+        }
+    }
+
+    fn lock_prologue(&self) -> String {
+        format!(
+            "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = {}; \
+             SET LOCAL idle_in_transaction_session_timeout = {}",
+            self.lock_wait_ms, self.idle_ms
+        )
+    }
+
+    fn snapshot_prologue(&self) -> String {
+        format!(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
+             SET LOCAL idle_in_transaction_session_timeout = {}",
+            self.idle_ms
+        )
+    }
+
+    /// Begins a locking transaction: the lock prologue, then the lock in a statement of its own,
+    /// so the next statement takes its snapshot after the lock is granted.
+    async fn lock(&self, tx: &Tx) -> Result<(), PgWatchLogError> {
+        tx.batch(&self.lock_prologue()).await?;
+        tx.execute(LOCK_SQL, &[&WATCH_LOG_LOCK_KEY]).await
+    }
+
+    fn check_epoch(&self, stored: Uuid) -> Result<(), PgWatchLogError> {
+        if stored == self.epoch {
+            Ok(())
+        } else {
+            Err(PgWatchLogError::StoreRecreated {
+                cached: self.epoch,
+                stored,
+            })
+        }
+    }
+
+    async fn append_in(
+        &self,
+        tx: &Tx,
+        mut event: WatchEvent,
+        payload: Vec<u8>,
+        delivery: Option<String>,
+        at: SystemTime,
+    ) -> Result<AppendOutcome, PgWatchLogError> {
+        self.lock(tx).await?;
+        let row = tx.query_one(LATEST_SQL, &[]).await?;
+        let id = next_id(get(&row, 0)?)?;
+        // The envelope keeps `at` but not `id` or `cursor`: the key and the epoch give them.
+        event.id.clear();
+        event.at = Some(Timestamp::from(at));
+        event.cursor.clear();
+        if let Some(Body::GithubWebhook(webhook)) = &mut event.body {
+            webhook.payload.clear();
+        }
+        let envelope = event.encode_to_vec();
+        let repository = event
+            .subject
+            .as_ref()
+            .map(|subject| subject.repository.to_ascii_lowercase());
+        let item_number = event
+            .subject
+            .as_ref()
+            .filter(|subject| subject.number != 0)
+            .and_then(|subject| i64::try_from(subject.number).ok());
+        let actor_login = event.actor.as_ref().map(|actor| actor.login.clone());
+        let rows = tx
+            .query(
+                INSERT_SQL,
+                &[
+                    &id,
+                    &at,
+                    &event.kind,
+                    &repository,
+                    &item_number,
+                    &actor_login,
+                    &delivery,
+                    &envelope,
+                    &payload,
+                ],
+            )
+            .await?;
+        Ok(if rows.is_empty() {
+            AppendOutcome::Duplicate
+        } else {
+            AppendOutcome::Appended(id)
+        })
+    }
+
+    async fn read_in(
+        &self,
+        tx: &Tx,
+        after: Option<Cursor>,
+        filter: &Filter,
+        limit: usize,
+        include_payload: bool,
+    ) -> Result<Page, PgWatchLogError> {
+        tx.batch(&self.snapshot_prologue()).await?;
+        let meta = tx.query_one(META_SQL, &[]).await?;
+        self.check_epoch(get(&meta, 0)?)?;
+        let pruned_through: Option<Uuid> = get(&meta, 1)?;
+        // Every row at or below `pruned_through` is gone, and nil sorts below every id.
+        let from_oldest = pruned_through.unwrap_or_else(Uuid::nil);
+        let (mut last, gap) = match after {
+            None => (from_oldest, None),
+            Some(cursor) if cursor.epoch() != self.epoch => (from_oldest, Some(Gap::StoreChanged)),
+            Some(cursor) if pruned_through.is_some_and(|p| cursor.id() < p) => {
+                let row = tx.query_one(OLDEST_AT_SQL, &[]).await?;
+                let pruned_before = get(&row, 0)?;
+                (from_oldest, Some(Gap::Expired { pruned_before }))
+            }
+            Some(cursor) => (cursor.id(), None),
+        };
+        let mut events = Vec::new();
+        if limit == 0 {
+            return Ok(Page { events, gap });
+        }
+        let (exact, prefixes) = kind_narrowing(filter);
+        let repositories: Vec<String> = filter
+            .as_proto()
+            .repositories
+            .iter()
+            .map(|repository| repository.to_ascii_lowercase())
+            .collect();
+        let sql = if include_payload {
+            READ_PAYLOAD_SQL
+        } else {
+            READ_SQL
+        };
+        loop {
+            let rows = tx
+                .query(sql, &[&last, &exact, &prefixes, &repositories])
+                .await?;
+            for row in &rows {
+                last = get(row, 0)?;
+                let envelope: &[u8] = get(row, 1)?;
+                let mut event = WatchEvent::decode(envelope).map_err(PgWatchLogError::Envelope)?;
+                if !filter.matches(&event) {
+                    continue;
+                }
+                event.id = last.to_string();
+                event.cursor = Cursor::new(self.epoch, last)?.to_string();
+                if include_payload && let Some(Body::GithubWebhook(webhook)) = &mut event.body {
+                    webhook.payload = get(row, 2)?;
+                }
+                events.push(event);
+                if events.len() == limit {
+                    return Ok(Page { events, gap });
+                }
+            }
+            if rows.len() < READ_BATCH {
+                return Ok(Page { events, gap });
+            }
+        }
+    }
+
+    /// The cursor of the newest or oldest stored event.
+    async fn end_cursor(&self, sql: &str) -> Result<Option<Cursor>, PgWatchLogError> {
+        let object = self.pool.get().await.map_err(PgWatchLogError::Pool)?;
+        let statement = object.prepare_cached(sql).await.map_err(pg)?;
+        let row = object.query_one(&statement, &[]).await.map_err(pg)?;
+        self.check_epoch(get(&row, 0)?)?;
+        let id: Option<Uuid> = get(&row, 1)?;
+        Ok(id.map(|id| Cursor::new(self.epoch, id)).transpose()?)
+    }
+
+    /// The cut of a prune, found in a read-only snapshot without the lock: the stored
+    /// `pruned_through` and the newest id to remove, if any.
+    async fn cut_in(
+        &self,
+        tx: &Tx,
+        retention: &Retention,
+        now: SystemTime,
+    ) -> Result<(Option<Uuid>, Option<Uuid>), PgWatchLogError> {
+        tx.batch(&self.snapshot_prologue()).await?;
+        let row = tx.query_one(PRUNED_THROUGH_SQL, &[]).await?;
+        let pruned_through: Option<Uuid> = get(&row, 0)?;
+        let offset = i64::try_from(retention.max_events()).unwrap_or(i64::MAX);
+        let by_count: Option<Uuid> = match tx.query_opt(COUNT_CUT_SQL, &[&offset]).await? {
+            Some(row) => get(&row, 0)?,
+            None => None,
+        };
+        let earliest = UNIX_EPOCH.checked_sub(Duration::from_secs(PG_TIMESTAMPTZ_MIN_BEFORE_UNIX));
+        let age_limit = now
+            .checked_sub(retention.max_age())
+            .filter(|limit| earliest.is_some_and(|earliest| *limit >= earliest));
+        let by_age: Option<Uuid> = match age_limit {
+            Some(limit) => match tx.query_opt(AGE_CUT_SQL, &[&limit]).await? {
+                Some(row) => get(&row, 0)?,
+                None => None,
+            },
+            None => None,
+        };
+        Ok((pruned_through, by_count.max(by_age)))
+    }
+
+    /// One prune chunk under the lock: removes up to `prune_chunk` ids above `lower` and at most
+    /// `cut`, and gives the new `pruned_through`, the count removed and the last id removed.
+    async fn chunk_in(
+        &self,
+        tx: &Tx,
+        lower: Uuid,
+        cut: Uuid,
+    ) -> Result<(Option<Uuid>, u64, Option<Uuid>), PgWatchLogError> {
+        self.lock(tx).await?;
+        let chunk = i64::from(self.prune_chunk);
+        let row = tx.query_one(CHUNK_SQL, &[&lower, &cut, &chunk]).await?;
+        let pruned_through: Option<Uuid> = get(&row, 0)?;
+        let count: i64 = get(&row, 1)?;
+        let top: Option<Uuid> = get(&row, 2)?;
+        Ok((pruned_through, u64::try_from(count).unwrap_or(0), top))
+    }
+}
+
+/// The exact kinds and the escaped `LIKE` patterns of `filter`'s `<domain>.*` prefixes.
+fn kind_narrowing(filter: &Filter) -> (Vec<String>, Vec<String>) {
+    let mut exact = Vec::new();
+    let mut prefixes = Vec::new();
+    for kind in &filter.as_proto().kinds {
+        match kind.strip_suffix('*') {
+            Some(prefix) => prefixes.push(format!("{}%", escape_like(prefix))),
+            None => exact.push(kind.clone()),
+        }
+    }
+    (exact, prefixes)
+}
+
+/// `text` with the `LIKE` metacharacters `\`, `%` and `_` escaped by the default `\`.
+fn escape_like(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+impl WatchLog for PgWatchLog {
+    type Error = PgWatchLogError;
+
+    async fn append(
+        &self,
+        event: WatchEvent,
+        payload: Vec<u8>,
+        delivery: Option<String>,
+        at: SystemTime,
+    ) -> Result<AppendOutcome, PgWatchLogError> {
+        let tx = Tx::new(&self.pool).await?;
+        let result = self.append_in(&tx, event, payload, delivery, at).await;
+        tx.finish(result).await
+    }
+
+    fn epoch(&self) -> Uuid {
+        self.epoch
+    }
+
+    async fn read_after(
+        &self,
+        after: Option<Cursor>,
+        filter: &Filter,
+        limit: usize,
+        include_payload: bool,
+    ) -> Result<Page, PgWatchLogError> {
+        let tx = Tx::new(&self.pool).await?;
+        let result = self
+            .read_in(&tx, after, filter, limit, include_payload)
+            .await;
+        tx.finish(result).await
+    }
+
+    async fn head(&self) -> Result<Option<Cursor>, PgWatchLogError> {
+        self.end_cursor(HEAD_SQL).await
+    }
+
+    async fn oldest(&self) -> Result<Option<Cursor>, PgWatchLogError> {
+        self.end_cursor(OLDEST_SQL).await
+    }
+
+    async fn prune(
+        &self,
+        retention: &Retention,
+        now: SystemTime,
+    ) -> Result<Pruned, PgWatchLogError> {
+        let tx = Tx::new(&self.pool).await?;
+        let result = self.cut_in(&tx, retention, now).await;
+        let (mut pruned_through, cut) = tx.finish(result).await?;
+        let mut removed = 0;
+        let Some(cut) = cut else {
+            return Ok(Pruned {
+                removed,
+                pruned_through,
+            });
+        };
+        // Every row at or below the lower bound is gone, so each scan starts above the dead
+        // index entries earlier chunks and prunes left.
+        let mut lower = pruned_through.unwrap_or_else(Uuid::nil);
+        loop {
+            let tx = Tx::new(&self.pool).await?;
+            let result = self.chunk_in(&tx, lower, cut).await;
+            let (through, count, top) = tx.finish(result).await?;
+            removed += count;
+            pruned_through = through;
+            if let Some(top) = top {
+                lower = top;
+            }
+            if count < u64::from(self.prune_chunk) {
+                return Ok(Pruned {
+                    removed,
+                    pruned_through,
+                });
+            }
+        }
+    }
+}
+
+/// A transaction of a [`PgWatchLog`], owning its pooled connection.
+struct Tx {
+    /// Always `Some` until `Drop` takes it.
+    object: Option<Object>,
+    /// Set from before `BEGIN` is sent until `COMMIT` or `ROLLBACK` succeeds.
+    open: bool,
+}
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        if self.open
+            && let Some(object) = self.object.take()
+        {
+            // Out of the pool for good: dropping the client closes its connection, the server
+            // rolls back and releases the lock, and the pool gets its permit back.
+            drop(Object::take(object));
+        }
+    }
+}
+
+impl Tx {
+    /// A connection from `pool`, counted as open before anything is sent on it.
+    async fn new(pool: &Pool) -> Result<Self, PgWatchLogError> {
+        let object = pool.get().await.map_err(PgWatchLogError::Pool)?;
+        Ok(Self {
+            object: Some(object),
+            open: true,
+        })
+    }
+
+    fn object(&self) -> &Object {
+        self.object
+            .as_ref()
+            .expect("the connection is taken only by Drop")
+    }
+
+    async fn batch(&self, sql: &str) -> Result<(), PgWatchLogError> {
+        self.object().batch_execute(sql).await.map_err(pg)
+    }
+
+    async fn execute(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<(), PgWatchLogError> {
+        let object = self.object();
+        let statement = object.prepare_cached(sql).await.map_err(pg)?;
+        object.execute(&statement, params).await.map_err(pg)?;
+        Ok(())
+    }
+
+    async fn query(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, PgWatchLogError> {
+        let object = self.object();
+        let statement = object.prepare_cached(sql).await.map_err(pg)?;
+        object.query(&statement, params).await.map_err(pg)
+    }
+
+    async fn query_one(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Row, PgWatchLogError> {
+        let object = self.object();
+        let statement = object.prepare_cached(sql).await.map_err(pg)?;
+        object.query_one(&statement, params).await.map_err(pg)
+    }
+
+    async fn query_opt(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, PgWatchLogError> {
+        let object = self.object();
+        let statement = object.prepare_cached(sql).await.map_err(pg)?;
+        object.query_opt(&statement, params).await.map_err(pg)
+    }
+
+    /// Ends the transaction after `result`: `COMMIT` on success, `ROLLBACK` on an error that
+    /// leaves the session healthy. Any other error, or a failed `COMMIT` or `ROLLBACK`, leaves
+    /// it open, so the drop takes the connection out of the pool.
+    async fn finish<T>(mut self, result: Result<T, PgWatchLogError>) -> Result<T, PgWatchLogError> {
+        match result {
+            Ok(value) => {
+                self.batch("COMMIT").await?;
+                self.open = false;
+                Ok(value)
+            }
+            Err(error) => {
+                if error.keeps_session() && self.batch("ROLLBACK").await.is_ok() {
+                    self.open = false;
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::millis;
+
+    #[test]
+    fn timeouts_round_up_and_clamp() {
+        assert_eq!(millis(Duration::from_nanos(1)), 1);
+        assert_eq!(millis(Duration::from_micros(1500)), 2);
+        assert_eq!(millis(Duration::MAX), i32::MAX);
+        assert_eq!(millis(Duration::ZERO), 1);
+    }
+}

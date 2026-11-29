@@ -1,12 +1,14 @@
-//! The watch module's shared rules: the filter evaluator, the cursor codec, `next_id` and
-//! `Retention`.
+//! The watch module's shared rules: the filter evaluator, the cursor codec, `next_id`,
+//! `Retention` and the watch log's lock key.
 
 #![cfg(test)]
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mintswarm_core::watch::{Cursor, Filter, Retention, WatchError, next_id};
+use mintswarm_core::migrations::{self, MIGRATION_LOCK_KEY};
+use mintswarm_core::plane::LEADER_LOCK_KEY;
+use mintswarm_core::watch::{Cursor, Filter, Retention, WATCH_LOG_LOCK_KEY, WatchError, next_id};
 use mintswarm_proto::watch::v1::{
     Actor, ActorClass, AttributeMatch, Forwarding, ItemRef, Party, PartyMatch, Subject, Verdict,
     WatchEvent, WatchFilter,
@@ -579,4 +581,13 @@ fn retention_round_trips() {
     assert_eq!(proto.oldest_cursor, format!("{EPOCH}.{ID}"));
     let max_age = proto.max_age.expect("max_age set");
     assert_eq!((max_age.seconds, max_age.nanos), (86_400, 500));
+}
+
+#[test]
+fn the_watch_log_lock_key_is_its_own() {
+    assert_ne!(WATCH_LOG_LOCK_KEY, MIGRATION_LOCK_KEY);
+    assert_ne!(WATCH_LOG_LOCK_KEY, LEADER_LOCK_KEY);
+    assert_eq!(WATCH_LOG_LOCK_KEY.to_be_bytes(), *b"mswmwatc");
+    // `PgWatchLog` names its tables in this schema in full.
+    assert_eq!(migrations::SCHEMA, "mintswarm");
 }
