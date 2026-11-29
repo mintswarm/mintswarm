@@ -1,6 +1,6 @@
 # Design approval while dogfooding
 
-This directory describes how the session takes a design document to approval until the runner does it. Design issues run analyse, design, approval and decompose. Design documents are always approved by a human (N6), like decompositions, until a judged mode is designed with #113. No floor, assess or decision runs for a design, and `pipeline.plan_approval.mode` does not apply to it.
+This directory describes how the session takes a design document to approval until the runner does it. Design issues run analyse, design, approval and decompose. Design documents are always approved by a human (N6), like decompositions, until a judged mode is designed with #113. No floor, assess or decision runs for a design, and `pipeline.plan.approval.mode` does not apply to it.
 
 ## Steps
 

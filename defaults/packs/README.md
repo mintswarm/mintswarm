@@ -115,8 +115,8 @@ Parameters are not allowed in `detect`.
 | `timeout` | integer, seconds, at least 1 | no | absent (the runner's default, 1800) |
 | `optional` | boolean; `true` means the setup session only proposes the gate | no | `false` |
 
-- A gate is copied into the repository's `gates.run` as `name`, the rendered `command`, and `timeout` if given. That is the shape `.mintswarm/dogfood/run-gates.py` and `.mintswarm/dogfood/plan-approval/floor.py` read. `kind` and `optional` stay in the pack.
-- A `gates.run` entry counts as the pack's gate when its `name` is the same.
+- A gate is copied into the repository's `pipeline.gates.run` as `name`, the rendered `command`, and `timeout` if given. That is the shape `.mintswarm/dogfood/run-gates.py` and `.mintswarm/dogfood/plan-approval/floor.py` read. `kind` and `optional` stay in the pack.
+- A `pipeline.gates.run` entry counts as the pack's gate when its `name` is the same.
 
 ## Templates
 
@@ -249,4 +249,4 @@ The first two lines of the adapted copy, `docs/conventions/sample.md`, rendered 
 # Sample conventions
 ```
 
-When adopted, the copied `gates.run` entries are `sample-format` with the command `sample fmt --check .`, and `sample-lint` with the command `sample lint .` and a timeout of 600.
+When adopted, the copied `pipeline.gates.run` entries are `sample-format` with the command `sample fmt --check .`, and `sample-lint` with the command `sample lint .` and a timeout of 600.
