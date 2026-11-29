@@ -56,8 +56,9 @@ pub const LOCK_IDLE_DEFAULT: Duration = Duration::from_secs(5);
 /// How many rows one prune chunk deletes at most.
 pub const PRUNE_CHUNK_DEFAULT: u32 = 5000;
 
-/// The rows one read batch fetches, the `LIMIT` of [`READ_SQL`] and [`READ_PAYLOAD_SQL`].
-const READ_BATCH: usize = 256;
+/// The rows one read batch fetches: the `LIMIT` of [`READ_SQL`] and [`READ_PAYLOAD_SQL`], bound
+/// as `$5`, a `bigint`, and the length below which a batch is the last.
+const READ_BATCH: u16 = 256;
 
 /// Seconds from Postgres's earliest `timestamptz`, 4714-11-24 00:00:00 UTC BC, to the Unix
 /// epoch.
@@ -83,12 +84,12 @@ const OLDEST_AT_SQL: &str = "SELECT (SELECT at FROM mintswarm.watch_log ORDER BY
 const READ_SQL: &str = "SELECT id, envelope FROM mintswarm.watch_log \
      WHERE id > $1 AND (kind = ANY($2) OR kind LIKE ANY($3)) \
      AND (cardinality($4::text[]) = 0 OR repository = ANY($4)) \
-     ORDER BY id LIMIT 256";
+     ORDER BY id LIMIT $5";
 
 const READ_PAYLOAD_SQL: &str = "SELECT id, envelope, payload FROM mintswarm.watch_log \
      WHERE id > $1 AND (kind = ANY($2) OR kind LIKE ANY($3)) \
      AND (cardinality($4::text[]) = 0 OR repository = ANY($4)) \
-     ORDER BY id LIMIT 256";
+     ORDER BY id LIMIT $5";
 
 const HEAD_SQL: &str = "SELECT m.epoch, \
      (SELECT id FROM mintswarm.watch_log ORDER BY id DESC LIMIT 1) \
@@ -372,9 +373,10 @@ impl PgWatchLog {
         } else {
             READ_SQL
         };
+        let batch = i64::from(READ_BATCH);
         loop {
             let rows = tx
-                .query(sql, &[&last, &exact, &prefixes, &repositories])
+                .query(sql, &[&last, &exact, &prefixes, &repositories, &batch])
                 .await?;
             for row in &rows {
                 last = get(row, 0)?;
@@ -393,7 +395,7 @@ impl PgWatchLog {
                     return Ok(Page { events, gap });
                 }
             }
-            if rows.len() < READ_BATCH {
+            if rows.len() < usize::from(READ_BATCH) {
                 return Ok(Page { events, gap });
             }
         }
