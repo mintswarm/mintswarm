@@ -1107,7 +1107,7 @@ def review_config(ref: Ref) -> tuple:
     if clear is None or (isinstance(clear, str) and clear in CLEAR_SEVERITIES):
         return outcome([])
     return outcome(
-        [f"pipeline.clear: {brief(clear)} is not blocker, major, minor or nit, so the review stages " "read it as nit"]
+        [f"pipeline.clear: {brief(clear)} is not blocker, major, minor or nit, so the review stages read it as nit"]
     )
 
 
