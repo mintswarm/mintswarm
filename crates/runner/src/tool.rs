@@ -2,8 +2,12 @@
 //! line of the Python script each replaces: [`save_output`], the port of `save-output.py`,
 //! [`msw_vcs`], the port of the `msw-vcs` shim, and [`plan_floor`] and [`plan_decision`], the
 //! ports of `plan-approval/floor.py` and `decision.py`, which share [`plan_args`].
-//! [`pr_labels`] has no Python counterpart: it applies the PR labelling rule to git's history.
+//! [`pr_labels`] and [`gate_select`] have no Python counterpart: they apply the PR labelling rule
+//! and the gate selection rule to git's history, and share [`changed`], the paths a change
+//! touches.
 
+pub mod changed;
+pub mod gate_select;
 pub mod msw_vcs;
 pub mod plan_args;
 pub mod plan_decision;

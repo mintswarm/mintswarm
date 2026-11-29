@@ -9,7 +9,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::runner_dir::{self, ServiceKind};
-use mintswarm_runner::tool::{msw_vcs, plan_decision, plan_floor, pr_labels, save_output};
+use mintswarm_runner::tool::{
+    gate_select, msw_vcs, plan_decision, plan_floor, pr_labels, save_output,
+};
 
 /// The mintswarm runner
 #[derive(Debug, Parser)]
@@ -84,6 +86,17 @@ enum Tool {
         override_usage = "mintswarm-runner tool pr-labels --base COMMIT --pr-labels PATH --repo-labels PATH [--head COMMIT] [--band BAND]"
     )]
     PrLabels {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print the gates a change selects, as gates.json, from its diff and the config at a commit
+    #[command(
+        name = "gate-select",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool gate-select --base COMMIT [--head COMMIT] [--tree COMMIT] [--all]"
+    )]
+    GateSelect {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -209,6 +222,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::PrLabels { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             pr_labels::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::GateSelect { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            gate_select::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),
