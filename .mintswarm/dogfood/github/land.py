@@ -111,8 +111,13 @@ these:
 - the body's first line is <!-- mintswarm: glossary -->, and a line
   "Source: URL" names a comment on an issue or PR of this repository, as
   https://github.com/mintswarm/mintswarm/(issues|pull)/N#issuecomment-ID; that
-  comment exists, was written by a person (not a bot) whose author_association
-  is OWNER or MEMBER, and was created before the PR;
+  comment exists, was written by a person (not a bot) and before the PR, and
+  repos/{owner}/{repo}/collaborators/LOGIN/permission, read with the keeper's
+  token for the comment's user.login, answers a role_name of admin or maintain:
+  approval authority is the person's permission on the repository, verified
+  with GitHub, never the comment's author_association, which says CONTRIBUTOR
+  for a member whose organisation membership is private. A permission read
+  that fails, including a 404, refuses the source;
 - no steer at all is on the PR: a person who comments or reviews takes the PR
   out of the glossary workflow, and it lands like any other, on an approval
   steer.
@@ -132,6 +137,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -548,6 +554,24 @@ def is_glossary_path(name) -> bool:
     return name == GLOSSARY_FILE or (name.startswith(GLOSSARY_DIR) and len(name) > len(GLOSSARY_DIR))
 
 
+def check_source_permission(keeper: Keeper, source: str, comment: dict) -> list:
+    """The source's author has admin or maintain permission on the repository, as GitHub says."""
+    login = str((comment.get("user") or {}).get("login") or "")
+    if not login:
+        return [f"the source comment {source} has no author login"]
+    segment = urllib.parse.quote(login, safe="")
+    try:
+        answer = keeper.gh([f"repos/{{owner}}/{{repo}}/collaborators/{segment}/permission"])
+    except RuntimeError:
+        return [f"the permission of {login!r}, who wrote the source comment {source}, cannot be read"]
+    role = (answer or {}).get("role_name") if isinstance(answer, dict) else None
+    if role not in ("admin", "maintain"):
+        return [
+            f"the source comment {source} is by {login!r}, whose permission on the repository is {role!r}, not admin or maintain"
+        ]
+    return []
+
+
 def check_glossary(keeper: Keeper, pr: int, data: dict) -> list:
     """The glossary workflow's own conditions, in place of an approval steer."""
     reasons = []
@@ -581,8 +605,7 @@ def check_glossary(keeper: Keeper, pr: int, data: dict) -> list:
         return reasons + [f"the source comment {sources[0]} is not an object"]
     if is_bot(comment):
         reasons.append(f"the source comment {sources[0]} was written by a bot, not a person")
-    if comment.get("author_association") not in ("OWNER", "MEMBER"):
-        reasons.append(f"the source comment {sources[0]} is by {author(comment)!r}, who is not an owner or member")
+    reasons.extend(check_source_permission(keeper, sources[0], comment))
     if str(comment.get("created_at") or "") >= str(data.get("created_at") or ""):
         reasons.append(f"the source comment {sources[0]} was not written before the PR")
     return reasons

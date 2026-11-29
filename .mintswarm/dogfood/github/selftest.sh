@@ -3055,10 +3055,19 @@ check "the check runs and review threads were read over more than one page" \
 
 # --- land.py --glossary ------------------------------------------------------
 [ -f "$MSW_STUB_STATE/pull-files.json" ] || printf '{}\n' > "$MSW_STUB_STATE/pull-files.json"
-printf '%s\n' '{"777": {"id": 777, "user": {"login": "zmij", "type": "User"}, "author_association": "OWNER",
+# The source's author_association says CONTRIBUTOR, as GitHub shows a member whose organisation
+# membership is private: land.py trusts the author's permission on the repository, not that field.
+printf '%s\n' '{"777": {"id": 777, "user": {"login": "zmij", "type": "User"}, "author_association": "CONTRIBUTOR",
   "created_at": "2026-11-23T11:00:00Z", "body": "add the term"},
  "778": {"id": 778, "user": {"login": "mintswarm-dev-bee[bot]", "type": "Bot"}, "author_association": "NONE",
-  "created_at": "2026-11-23T11:00:00Z", "body": "relayed"}}' > "$MSW_STUB_STATE/issue-comments.json"
+  "created_at": "2026-11-23T11:00:00Z", "body": "relayed"},
+ "779": {"id": 779, "user": {"login": "writer", "type": "User"}, "author_association": "MEMBER",
+  "created_at": "2026-11-23T11:00:00Z", "body": "add the term"},
+ "780": {"id": 780, "user": {"login": "Keeper-Of-Terms", "type": "User"}, "author_association": "CONTRIBUTOR",
+  "created_at": "2026-11-23T11:00:00Z", "body": "add the term"},
+ "781": {"id": 781, "user": {"login": "gone", "type": "User"}, "author_association": "OWNER",
+  "created_at": "2026-11-23T11:00:00Z", "body": "add the term"}}' > "$MSW_STUB_STATE/issue-comments.json"
+printf '%s\n' '{"zmij": "admin", "keeper-of-terms": "maintain", "gone": "404"}' > "$MSW_STUB_STATE/permissions.json"
 # A glossary PR's commit carries the gates workflow's gates-matrix and its one entry, no gates: glossary PR,
 # with no gate, and the glossary workflow's run in its own suite.
 GLOSSARY_RUNS='.check_runs = ([["gates-matrix", 7], ["no gates: glossary PR", 7], ["glossary", 11]]
@@ -3123,6 +3132,17 @@ check "--glossary refuses a PR with no gates-matrix run" \
 fixture 184 . '.check_runs += [{name: "glossary", status: "completed", conclusion: "success", app: {slug: "github-actions"}, check_suite: {id: 12}}]
   | .check_suites += [{id: 12, app: {slug: "github-actions"}, status: "completed", conclusion: "success", latest_check_runs_count: 1}]'
 check "without --glossary a PR carrying the glossary workflow's bailed-out run lands (--dry-run)" land 184 --sha "$(sha_of 184)" --dry-run
+glossary_fixture 185 'map(.body |= sub("issuecomment-777"; "issuecomment-779"))'
+check "--glossary refuses a source by a person with write permission, though a member" \
+  refused_land "the source comment 779 is by 'writer', whose permission on the repository is 'write', not admin or maintain" 185 --glossary
+glossary_fixture 186 'map(.body |= sub("issuecomment-777"; "issuecomment-780"))'
+check "--glossary lands on a source by a person with maintain permission" glossary_merged 186
+check "having read the permission of the comment's login, as it is" \
+  gh_argv_seen '["api","repos/{owner}/{repo}/collaborators/Keeper-Of-Terms/permission"]'
+glossary_fixture 187 'map(.body |= sub("issuecomment-777"; "issuecomment-781"))'
+check "--glossary refuses a source whose author's permission answers 404" \
+  refused_land "the permission of 'gone', who wrote the source comment 781, cannot be read" 187 --glossary
+rm -f "$MSW_STUB_STATE/permissions.json"
 
 fixture 91
 land_dry() {
