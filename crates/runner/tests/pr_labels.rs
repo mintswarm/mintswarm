@@ -351,11 +351,18 @@ fn unresolvable_head_exits_2() {
     }
 }
 
+/// `tool glossary propose` reaches GitHub through `mintswarm-github`, so the manifest has it;
+/// `tool pr-labels` itself uses no network client, and the manifest names no other.
 #[test]
-fn manifest_has_no_network_dependency() {
-    let manifest = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-        .expect("the manifest is read");
-    for name in ["mintswarm-github", "reqwest", "hyper", "ureq", "octocrab"] {
+fn pr_labels_uses_no_network_dependency() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = fs::read_to_string(dir.join("Cargo.toml")).expect("the manifest is read");
+    for name in ["reqwest", "hyper", "ureq", "octocrab"] {
         assert!(!manifest.contains(name), "{name}");
+    }
+    let source =
+        fs::read_to_string(dir.join("src/tool/pr_labels.rs")).expect("the tool's source is read");
+    for name in ["mintswarm_github", "reqwest", "hyper", "ureq", "octocrab"] {
+        assert!(!source.contains(name), "{name}");
     }
 }

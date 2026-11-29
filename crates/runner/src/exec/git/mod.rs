@@ -6,6 +6,7 @@
 //! environment; nothing else in this module starts git.
 
 mod bundle;
+mod commit_files;
 mod commits;
 mod diff;
 mod env;
@@ -31,6 +32,7 @@ use mintswarm_domain::vcs::{
 };
 
 pub use bundle::{BundleError, Documents, plan_floor_bundle};
+pub use commit_files::FileChange;
 pub use diff::{DIFF_OPTIONS, PATCH_OPTIONS, PINNED_OPTIONS};
 pub use fresh_store::{FreshStore, FreshStoreError, STORE_PREFIX};
 pub use retry::{FetchFailure, UnrecognisedFailure};

@@ -438,7 +438,9 @@ cat > "$stubs/gh" <<'EOF'
 # threads-reads.json, two to a page with the index as cursor; and PUT
 # pulls/<n>/merge, recorded in merges.json and answered 405 while merges.json
 # has "merge_refused": true, after which pulls/<n> answers merged, by
-# mintswarm-dev-keeper[bot].
+# mintswarm-dev-keeper[bot]. For land.py --glossary: pulls/<n>/files from
+# pull-files.json, {"<n>": [...]}, and issues/comments/<id> from
+# issue-comments.json, {"<id>": {...}}, HTTP 404 for an id not there.
 # For msw-state.py an issue also keeps "fields" (its issue-field values, served
 # and POSTed at issues/<n>/issue-field-values; a POST replaces the value of each
 # field id given, named as the organisation's field table names it, unless
@@ -514,6 +516,19 @@ elif argv[:2] == ["api", "graphql"] and not data:
     print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {
         "nodes": [{"isResolved": r} for r in page],
         "pageInfo": {"hasNextPage": more, "endCursor": str(start + 2) if more else None}}}}}}))
+elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/files", a) for a in argv):
+    n = re.search(r"/pulls/(\d+)/files", next(a for a in argv if a.startswith("repos/"))).group(1)
+    store = os.path.join(STATE, "pull-files.json")
+    files = (json.load(open(store)) if os.path.exists(store) else {}).get(n, [])
+    print(json.dumps([files] if "--slurp" in argv else files))
+elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/issues/comments/\d+", a) for a in argv):
+    cid = re.search(r"/issues/comments/(\d+)$", next(a for a in argv if a.startswith("repos/"))).group(1)
+    store = os.path.join(STATE, "issue-comments.json")
+    comments = json.load(open(store)) if os.path.exists(store) else {}
+    if cid not in comments:
+        print("gh: Not Found (HTTP 404)", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(comments[cid]))
 elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/merge", a) for a in argv):
     store = os.path.join(STATE, "merges.json")
     merges = json.load(open(store)) if os.path.exists(store) else {}
@@ -3020,6 +3035,7 @@ check "it read pulls/90 three times (settled, again right before the PUT, after 
 check "it asked for the commit's check suites" \
   sh -c 'jq -e "select(.cmd == \"gh\") | .argv | select(index(\"--paginate\") and index(\"--slurp\")) | .[-1] | select(test(\"commits/$2/check-suites\"))" "$1" >/dev/null' \
   sh "$argv_log" "$(sha_of 90)"
+
 check "exactly one access token was minted" eq "$(( $(mints) - land_mints_before ))" 1
 land_argv() { tail -n "+$((land_argv_start + 1))" "$argv_log"; }
 check "it asked for contents and pull_requests write, checks, statuses and metadata read" \
@@ -3036,6 +3052,47 @@ check "and not in land.py's output" absent "$MINTED" "$sandbox/land90.out"
 check "the check runs and review threads were read over more than one page" \
   sh -c 'jq -e "select(.cmd == \"gh\") | .argv | select(index(\"--paginate\") and index(\"--slurp\")) | .[-1] | select(test(\"check-runs[?]filter=latest\"))" "$1" >/dev/null \
          && jq -e "select(.cmd == \"gh\") | .argv | select(index(\"after=2\"))" "$1" >/dev/null' sh "$argv_log"
+
+# --- land.py --glossary ------------------------------------------------------
+[ -f "$MSW_STUB_STATE/pull-files.json" ] || printf '{}\n' > "$MSW_STUB_STATE/pull-files.json"
+printf '%s\n' '{"777": {"id": 777, "user": {"login": "zmij", "type": "User"}, "author_association": "OWNER",
+  "created_at": "2026-11-23T11:00:00Z", "body": "add the term"},
+ "778": {"id": 778, "user": {"login": "mintswarm-dev-bee[bot]", "type": "Bot"}, "author_association": "NONE",
+  "created_at": "2026-11-23T11:00:00Z", "body": "relayed"}}' > "$MSW_STUB_STATE/issue-comments.json"
+glossary_fixture() {  # glossary_fixture N [PULL_JQ [FILES_JSON [COMMENTS_JQ]]]: glossary PR N, with no approval steer
+  local n="$1"
+  fixture "$n" "map(. + {user: {login: \"mintswarm-dev-bee[bot]\"}, created_at: \"2026-11-23T12:00:00Z\",
+      labels: [{name: \"mintswarm\"}, {name: \"mintswarm:glossary\"}],
+      body: \"<!-- mintswarm: glossary -->\nGlossary changes.\n\nSource: https://github.com/mintswarm/mintswarm/issues/7#issuecomment-777\n\"}
+    | .head.ref = \"mintswarm/glossary-$n\") | ${2:-.}" '.' '[]' "${4:-[]}"
+  local files='[{"filename": ".mintswarm/glossary.yaml", "status": "modified"}]'
+  stub_update pull-files '.[$n] = $f' --arg n "$n" --argjson f "${3:-$files}"
+}
+glossary_merged() {
+  land 170 --sha "$(sha_of 170)" --glossary > "$sandbox/land170.out" 2>&1 || { cat "$sandbox/land170.out"; return 1; }
+  grep -qxF "merged #170 at $(sha_of 170)" "$sandbox/land170.out"
+}
+glossary_fixture 170
+check "land.py --glossary merges a glossary PR with no approval steer" glossary_merged
+check "with one PUT to pulls/170/merge" eq "$(merge_calls 170)" 1
+glossary_fixture 171
+check "without --glossary the same PR needs an approval steer" \
+  refused_land "no approval steer by mintswarm-dev-bee[bot] names the head" 171
+glossary_fixture 172 '.' '[{"filename": ".mintswarm/glossary.yaml"}, {"filename": "AGENTS.md"}]'
+check "--glossary refuses a PR that changes a file outside the glossary" \
+  refused_land "the PR changes 'AGENTS.md', which is not a glossary file" 172 --glossary
+glossary_fixture 173 '.' '[{"filename": ".mintswarm/glossary.yaml", "previous_filename": "docs/terms.md"}]'
+check "--glossary refuses a rename from outside the glossary" \
+  refused_land "the PR changes 'docs/terms.md', which is not a glossary file" 173 --glossary
+glossary_fixture 174 'map(.body |= sub("issuecomment-777"; "issuecomment-778"))'
+check "--glossary refuses a source that a bot wrote" \
+  refused_land "the source comment 778 was written by a bot, not a person" 174 --glossary
+glossary_fixture 175 '.' '' '[{id: 600, created_at: "2026-11-23T13:00:00Z", user: {login: "zmij", type: "User"}, body: "wait"}]'
+check "--glossary refuses a PR a person commented on" \
+  refused_land "a steer by zmij is on the PR" 175 --glossary
+glossary_fixture 176 'map(.labels = [{name: "mintswarm"}])'
+check "--glossary refuses a PR without the mintswarm:glossary label" \
+  refused_land "the PR has no mintswarm:glossary label" 176 --glossary
 
 fixture 91
 land_dry() {

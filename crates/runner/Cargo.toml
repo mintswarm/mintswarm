@@ -10,13 +10,16 @@ default-run = "mintswarm-runner"
 clap = { workspace = true, features = ["derive"] }
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
+mintswarm-github = { path = "../github" }
 mintswarm-rules = { path = "../rules" }
 rusqlite = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }
 
 [lints]

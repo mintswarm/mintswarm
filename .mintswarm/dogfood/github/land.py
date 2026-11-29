@@ -90,6 +90,24 @@ SHA, "commit_title": "TITLE (#PR)"}, so GitHub refuses the merge if the head
 moved after the checks, then reads pulls/PR again and prints merge_commit_sha
 and merged_by.
 
+Glossary mode (--glossary) lands a glossary PR, which `mintswarm-runner tool
+glossary propose` opens, with no approval steer: its approval is upstream, in the
+source it cites. Every check above still holds except the approval steer, which
+is replaced by these:
+
+- the PR carries the label mintswarm:glossary, was opened by the bee, and its
+  head branch is mintswarm/glossary-*;
+- pulls/PR/files, every page: every file (and a rename's previous name) is
+  .mintswarm/glossary.yaml or under .mintswarm/glossary/;
+- the body's first line is <!-- mintswarm: glossary -->, and a line
+  "Source: URL" names a comment on an issue or PR of this repository, as
+  https://github.com/mintswarm/mintswarm/(issues|pull)/N#issuecomment-ID; that
+  comment exists, was written by a person (not a bot) whose author_association
+  is OWNER or MEMBER, and was created before the PR;
+- no steer at all is on the PR: a person who comments or reviews takes the PR
+  out of the glossary workflow, and it lands like any other, on an approval
+  steer.
+
 Exit codes: 0 when merged, or when --dry-run passes every check; 1 on any
 refusal or GitHub failure, including a refused merge call, which is what
 removing the keeper from the bypass list of the ruleset on the work branch
@@ -117,6 +135,14 @@ OWNER, NAME = REPO.split("/")
 BASE = ""
 BRANCH_PREFIX = "mintswarm/"
 HOLD_LABEL = "hold"
+GLOSSARY_LABEL = "mintswarm:glossary"
+GLOSSARY_BRANCH_PREFIX = "mintswarm/glossary-"
+GLOSSARY_MARKER = "<!-- mintswarm: glossary -->"
+GLOSSARY_FILE = ".mintswarm/glossary.yaml"
+GLOSSARY_DIR = ".mintswarm/glossary/"
+SOURCE_RE = re.compile(
+    r"^Source: https://github\.com/mintswarm/mintswarm/(?:issues|pull)/[0-9]+#issuecomment-([0-9]+)\s*$"
+)
 REQUIRED_CHECK = "gates-matrix"
 ACTIONS_APP = "github-actions"
 STEER_MARKER = "<!-- mintswarm: steer -->"
@@ -499,6 +525,76 @@ def check_steer(keeper: Keeper, pr: int, sha: str) -> list:
     return reasons
 
 
+def is_glossary_path(name) -> bool:
+    name = str(name or "")
+    return name == GLOSSARY_FILE or (name.startswith(GLOSSARY_DIR) and len(name) > len(GLOSSARY_DIR))
+
+
+def check_glossary(keeper: Keeper, pr: int, data: dict) -> list:
+    """The glossary workflow's own conditions, in place of an approval steer."""
+    reasons = []
+    labels = [label.get("name") for label in data.get("labels") or [] if isinstance(label, dict)]
+    if GLOSSARY_LABEL not in labels:
+        reasons.append(f"the PR has no {GLOSSARY_LABEL} label")
+    opener = str((data.get("user") or {}).get("login") or "")
+    if opener != bee_login():
+        reasons.append(f"the PR was opened by {opener!r}, not {bee_login()}")
+    head_ref = str((data.get("head") or {}).get("ref") or "")
+    if not head_ref.startswith(GLOSSARY_BRANCH_PREFIX):
+        reasons.append(f"the head branch {head_ref!r} is not a {GLOSSARY_BRANCH_PREFIX}* branch")
+    files = []
+    for page in keeper.pages(f"repos/{{owner}}/{{repo}}/pulls/{pr}/files"):
+        files.extend(page or [])
+    if not files:
+        reasons.append("the PR changes no file")
+    for item in files:
+        if not isinstance(item, dict):
+            reasons.append("pulls/PR/files gave an entry that is not an object")
+            continue
+        for name in [item.get("filename")] + ([item.get("previous_filename")] if item.get("previous_filename") else []):
+            if not is_glossary_path(name):
+                reasons.append(f"the PR changes {name!r}, which is not a glossary file")
+    lines = str(data.get("body") or "").splitlines()
+    if not lines or lines[0].strip() != GLOSSARY_MARKER:
+        reasons.append(f"the PR body does not open with {GLOSSARY_MARKER}")
+    sources = [m.group(1) for m in (SOURCE_RE.match(line) for line in lines) if m]
+    if len(sources) != 1:
+        reasons.append("the PR body does not cite exactly one Source: comment of this repository")
+        return reasons
+    try:
+        comment = keeper.gh([f"repos/{{owner}}/{{repo}}/issues/comments/{sources[0]}"])
+    except RuntimeError:
+        return reasons + [f"the source comment {sources[0]} cannot be read"]
+    if not isinstance(comment, dict):
+        return reasons + [f"the source comment {sources[0]} is not an object"]
+    if is_bot(comment):
+        reasons.append(f"the source comment {sources[0]} was written by a bot, not a person")
+    if comment.get("author_association") not in ("OWNER", "MEMBER"):
+        reasons.append(f"the source comment {sources[0]} is by {author(comment)!r}, who is not an owner or member")
+    if str(comment.get("created_at") or "") >= str(data.get("created_at") or ""):
+        reasons.append(f"the source comment {sources[0]} was not written before the PR")
+    return reasons
+
+
+def check_no_steer(keeper: Keeper, pr: int) -> list:
+    """No steer on the PR: a person who comments or reviews takes it out of the glossary workflow."""
+    reasons = []
+    for path in ("issues/{pr}/comments", "pulls/{pr}/comments", "pulls/{pr}/reviews"):
+        for page in keeper.pages(f"repos/{{owner}}/{{repo}}/" + path.format(pr=pr)):
+            for item in page or []:
+                if isinstance(item, dict) and is_steer(item) and item.get("state") != "PENDING":
+                    reasons.append(
+                        f"a steer by {author(item) or 'a deleted user'} is on the PR: it lands on an approval steer, not as a glossary PR"
+                    )
+    return reasons
+
+
+def check_approval(keeper: Keeper, pr: int, sha: str, data: dict, glossary: bool) -> list:
+    if glossary:
+        return check_glossary(keeper, pr, data) + check_no_steer(keeper, pr)
+    return check_steer(keeper, pr, sha)
+
+
 def snapshot(data: dict) -> dict:
     head = data.get("head") or {}
     return {
@@ -515,7 +611,7 @@ def snapshot(data: dict) -> dict:
     }
 
 
-def recheck(keeper: Keeper, pr: int, sha: str, before: dict) -> list:
+def recheck(keeper: Keeper, pr: int, sha: str, before: dict, glossary: bool = False) -> list:
     """Read the PR, its checks, threads and steers again right before the merge: a bypass actor's merge is not re-checked."""
     after = pull(keeper, pr)
     reasons = check_pull(after, sha)
@@ -526,7 +622,7 @@ def recheck(keeper: Keeper, pr: int, sha: str, before: dict) -> list:
     reasons += check_runs(keeper, sha)
     reasons += check_statuses(keeper, sha)
     reasons += check_threads(keeper, pr)
-    reasons += check_steer(keeper, pr, sha)
+    reasons += check_approval(keeper, pr, sha, after, glossary)
     return reasons
 
 
@@ -561,6 +657,11 @@ def main(argv: list) -> int:
         help="the revision whose .mintswarm/config.yaml gives tracker.actions.merge.apps, for example origin/WORK, WORK being the work branch",
     )
     parser.add_argument("--dry-run", action="store_true", help="check everything, merge nothing")
+    parser.add_argument(
+        "--glossary",
+        action="store_true",
+        help="land a glossary PR on its cited source, with no approval steer (see Glossary mode)",
+    )
     args = parser.parse_args(argv)
 
     global BASE
@@ -587,13 +688,13 @@ def main(argv: list) -> int:
         reasons += check_runs(keeper, args.sha)
         reasons += check_statuses(keeper, args.sha)
         reasons += check_threads(keeper, args.pr)
-        reasons += check_steer(keeper, args.pr, args.sha)
+        reasons += check_approval(keeper, args.pr, args.sha, data, args.glossary)
         if reasons:
             return refuse(args.pr, reasons)
         if args.dry_run:
             print(f"#{args.pr} at {args.sha} passes every check; nothing merged (--dry-run)")
             return 0
-        reasons = recheck(keeper, args.pr, args.sha, data)
+        reasons = recheck(keeper, args.pr, args.sha, data, args.glossary)
         if reasons:
             return refuse(args.pr, reasons)
         merged = merge(keeper, args.pr, args.sha, str(data.get("title") or ""))

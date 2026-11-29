@@ -2,6 +2,7 @@
 //! the test-only `file://` remote.
 
 mod bundle;
+mod commit_files;
 mod fresh_store;
 mod history;
 mod push;

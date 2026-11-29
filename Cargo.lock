@@ -1257,13 +1257,16 @@ dependencies = [
  "clap",
  "mintswarm-config",
  "mintswarm-domain",
+ "mintswarm-github",
  "mintswarm-rules",
  "rusqlite",
  "rustix",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 
