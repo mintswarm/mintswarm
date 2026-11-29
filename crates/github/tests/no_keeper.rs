@@ -60,7 +60,7 @@ fn no_source_names_the_keeper_config() {
     let naming: Vec<&str> = text
         .lines()
         .map(str::trim)
-        .filter(|line| line.contains(NEEDLE) && !line.starts_with("//"))
+        .filter(|line| line.contains(NEEDLE))
         .collect();
     assert_eq!(naming, ALLOWED, "{} names {NEEDLE}", config.display());
 }

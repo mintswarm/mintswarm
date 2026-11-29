@@ -105,8 +105,8 @@ impl AppConfig {
         home.join(".config").join("mintswarm").join("bee-app.json")
     }
 
-    /// The keeper App's configuration file below `home`, for a caller that acts as the keeper:
-    /// `home/.config/mintswarm/keeper-app.json`. Nothing in this crate reads it by itself.
+    /// The keeper App's configuration file under `home/.config/mintswarm/`, for a caller that acts
+    /// as the keeper. Nothing in this crate reads it by itself.
     pub fn keeper_path(home: &Path) -> PathBuf {
         home.join(".config")
             .join("mintswarm")
