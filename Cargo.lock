@@ -1297,9 +1297,11 @@ version = "0.1.0"
 dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",
+ "yaml-rust2",
 ]
 
 [[package]]
@@ -1307,10 +1309,10 @@ name = "mintswarm-xtask"
 version = "0.1.0"
 dependencies = [
  "mintswarm-domain",
+ "mintswarm-tenets",
  "schemars",
  "serde_json",
  "tempfile",
- "yaml-rust2",
 ]
 
 [[package]]

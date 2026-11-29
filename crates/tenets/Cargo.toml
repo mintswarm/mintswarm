@@ -8,8 +8,10 @@ license.workspace = true
 [dependencies]
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
+schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+yaml-rust2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

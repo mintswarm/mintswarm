@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod schemas;
-mod tenet_schemas;
 
 const USAGE: &str = "usage: cargo xtask schemas [--check]";
 

@@ -1,8 +1,10 @@
-//! The tenet schemas under `api/schemas/tenets/v1/`, generated from `domain::tenets`.
+//! The tenet schemas, generated from the types in `mintswarm_domain::tenets`.
 //!
-//! Unlike the fact schema, these are read by the people who write packs, so they keep the types'
-//! descriptions and are written as YAML: JSON Schema 2020-12 is a data model, and YAML carries it
-//! as well as JSON does. Keys are sorted, so the text depends only on the types.
+//! They are read by the people who write packs, so they keep the types' descriptions and are
+//! written as YAML: JSON Schema 2020-12 is a data model, and YAML carries it as well as JSON
+//! does. Keys are sorted, so the text depends only on the types. `mintswarm-tenets schema`
+//! prints them, and `cargo xtask schemas` commits them under [`DIR`], where the `schemas-drift`
+//! gate keeps them equal to this output.
 
 use mintswarm_domain::tenets::{FrontMatter, Manifest, Pack, Settings};
 use schemars::JsonSchema;
@@ -11,27 +13,53 @@ use serde_json::Value;
 use yaml_rust2::yaml::Hash;
 use yaml_rust2::{Yaml, YamlEmitter};
 
-/// Where the published schemas are addressed from.
+/// Where the schemas are committed in the mintswarm repository, relative to its root.
+pub const DIR: &str = "api/schemas/tenets/v1";
+/// Where the committed schemas are addressed from.
 const BASE: &str = "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/tenets/v1";
 
-/// The tenet schemas: each file's path, relative to the workspace root, and its text.
-pub fn generated() -> Vec<(String, String)> {
-    vec![
-        file::<Manifest>("manifest.schema.yaml"),
-        file::<Pack>("pack.schema.yaml"),
-        file::<FrontMatter>("tenet.schema.yaml"),
-        file::<Settings>("settings.schema.yaml"),
-    ]
+/// The documents that have a schema, by the name `mintswarm-tenets schema` takes.
+pub const NAMES: [&str; 4] = ["manifest", "pack", "tenet", "settings"];
+
+/// The schema of the document `name` (one of [`NAMES`]) as YAML text, or `None` for any other
+/// name.
+pub fn schema(name: &str) -> Option<String> {
+    match name {
+        "manifest" => Some(text::<Manifest>(name)),
+        "pack" => Some(text::<Pack>(name)),
+        "tenet" => Some(text::<FrontMatter>(name)),
+        "settings" => Some(text::<Settings>(name)),
+        _ => None,
+    }
 }
 
-fn file<T: JsonSchema>(name: &str) -> (String, String) {
+/// The file a schema is committed as: `<name>.schema.yaml`.
+pub fn file_name(name: &str) -> String {
+    format!("{name}.schema.yaml")
+}
+
+/// Every schema: its path relative to the mintswarm repository root, and its text.
+pub fn all() -> Vec<(String, String)> {
+    NAMES
+        .iter()
+        .map(|name| {
+            let text = schema(name).expect("every name in NAMES has a schema");
+            (format!("{DIR}/{}", file_name(name)), text)
+        })
+        .collect()
+}
+
+fn text<T: JsonSchema>(name: &str) -> String {
     let generator = SchemaSettings::draft2020_12().into_generator();
     let mut schema = generator.into_root_schema_for::<T>().to_value();
     drop_null(&mut schema);
     if let Value::Object(root) = &mut schema {
-        root.insert("$id".into(), Value::from(format!("{BASE}/{name}")));
+        root.insert(
+            "$id".into(),
+            Value::from(format!("{BASE}/{}", file_name(name))),
+        );
     }
-    (format!("api/schemas/tenets/v1/{name}"), yaml_text(&schema))
+    yaml_text(&schema)
 }
 
 /// Removes the null alternatives schemars gives optional fields: an optional field is left
@@ -81,7 +109,7 @@ fn yaml_text(value: &Value) -> String {
     }
     let body = out.strip_prefix("---\n").unwrap_or(&out);
     format!(
-        "# Generated from crates/domain/src/tenets by `cargo xtask schemas`; do not edit.\n{body}\n"
+        "# Generated from crates/domain/src/tenets (`mintswarm-tenets schema`); do not edit.\n{body}\n"
     )
 }
 
@@ -111,7 +139,7 @@ mod tests {
 
     #[test]
     fn every_schema_parses_back_to_its_json() {
-        for (path, text) in generated() {
+        for (path, text) in all() {
             let docs = yaml_rust2::YamlLoader::load_from_str(&text)
                 .unwrap_or_else(|e| panic!("{path} is not YAML: {e}"));
             assert_eq!(docs.len(), 1, "{path} holds one document");
@@ -127,11 +155,14 @@ mod tests {
     }
 
     #[test]
+    fn only_the_listed_names_have_schemas() {
+        assert!(NAMES.iter().all(|name| schema(name).is_some()));
+        assert_eq!(schema("fact"), None);
+    }
+
+    #[test]
     fn the_tenet_schema_keeps_descriptions_and_patterns() {
-        let (_, text) = generated()
-            .into_iter()
-            .find(|(path, _)| path.ends_with("tenet.schema.yaml"))
-            .unwrap();
+        let text = schema("tenet").expect("the tenet schema");
         assert!(text.contains("description:"), "descriptions are kept");
         assert!(
             text.contains("^@[a-z0-9][a-z0-9-]*/"),

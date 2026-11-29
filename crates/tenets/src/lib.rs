@@ -10,6 +10,8 @@
 //! fails to parse is reported, and its cross-checks are skipped, since they assume the shape its
 //! type guarantees.
 
+pub mod schemas;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path};

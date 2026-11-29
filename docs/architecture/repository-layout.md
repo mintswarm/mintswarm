@@ -53,7 +53,7 @@ mintswarm/
 │   ├── config/             # repository and runner config
 │   ├── github/             # GitHub App client
 │   ├── rules/              # shared pure rules, PR labels
-│   ├── tenets/             # tenet validation, `mintswarm-tenets`
+│   ├── tenets/             # tenet validation and schemas, `mintswarm-tenets`
 │   ├── proto/              # Rust generated from protos
 │   ├── core/               # control plane library
 │   │   └── migrations/     # append-only SQL migrations

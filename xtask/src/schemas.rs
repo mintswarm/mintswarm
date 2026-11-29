@@ -1,5 +1,5 @@
 //! The `schemas` task: `api/schemas/fact.schema.json`, generated from `domain::facts::Fact`,
-//! and the tenet schemas from `domain::tenets` (`tenet_schemas`).
+//! and the tenet schemas from `domain::tenets` (`mintswarm_tenets::schemas`).
 //!
 //! schemars derives the schema with every subschema inlined; this module then reduces it to the
 //! keyword subset the Python validator reads (`type`, `enum`, `const`, `required`,
@@ -75,7 +75,7 @@ pub fn fact_schema() -> String {
 /// Every generated schema: its path, relative to the workspace root, and its text.
 fn generated() -> Vec<(String, String)> {
     let mut files = vec![(FACT_SCHEMA.to_owned(), fact_schema())];
-    files.extend(crate::tenet_schemas::generated());
+    files.extend(mintswarm_tenets::schemas::all());
     files
 }
 
