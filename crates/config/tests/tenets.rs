@@ -265,7 +265,7 @@ fn load_with_web_profile(
 #[test]
 fn a_components_system_and_domain_are_its_profile() {
     let config = load_with_web_profile(
-        json!({ "lang": ["ts"], "framework": ["react"] }),
+        json!({ "lang": ["typescript"], "framework": ["react"] }),
         json!(["accessibility"]),
     )
     .expect("the config loads");
@@ -274,7 +274,7 @@ fn a_components_system_and_domain_are_its_profile() {
     let profile = serde_json::to_value(&web.profile).expect("a profile serialises");
     assert_eq!(
         profile,
-        json!({ "system": { "framework": ["react"], "lang": ["ts"] }, "domain": ["accessibility"] })
+        json!({ "system": { "framework": ["react"], "lang": ["typescript"] }, "domain": ["accessibility"] })
     );
     assert!(config.components()["docs"].profile.system.is_empty());
 }
@@ -282,10 +282,11 @@ fn a_components_system_and_domain_are_its_profile() {
 #[test]
 fn a_malformed_profile_is_refused_at_its_component() {
     for (system, domain) in [
-        (json!(["ts"]), json!([])),
-        (json!({ "lang": "ts" }), json!([])),
-        (json!({ "Lang": ["ts"] }), json!([])),
+        (json!(["typescript"]), json!([])),
+        (json!({ "lang": "typescript" }), json!([])),
+        (json!({ "Lang": ["typescript"] }), json!([])),
         (json!({}), json!("accessibility")),
+        (json!({ "lang": ["ts"] }), json!([])),
     ] {
         let error = load_with_web_profile(system.clone(), domain.clone())
             .expect_err(&format!("{system} {domain} is refused"));

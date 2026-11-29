@@ -39,7 +39,7 @@ packs:
         "packs/bad/pack.yaml",
         r#"id: "wrong"
 name: "Bad"
-applies: { kind: ["code"], system: { lang: ["ts"] } }
+applies: { kind: ["code"], system: { lang: ["typescript"] } }
 parameters:
   - { name: "width", type: "integer", default: "wide" }
   - { name: "width", type: "integer", default: 80 }
@@ -60,9 +60,14 @@ gates:
     write(
         root,
         "packs/bad/tenets/wide.md",
-        "---\nid: \"@acme/neg:bad/other\"\nstatement: \"Wrap at {{ width2 }}.\"\nstrength: \"should\"\napplies: { kind: [\"code\", \"plan\"], system: { lang: [\"ts\", \"js\"] } }\ncheck: { gate: \"nowhere\" }\n---\n## Rationale\nr\n",
+        "---\nid: \"@acme/neg:bad/other\"\nstatement: \"Wrap at {{ width2 }}.\"\nstrength: \"should\"\napplies: { kind: [\"code\", \"plan\"], system: { lang: [\"typescript\", \"javascript\"] } }\ncheck: { gate: \"nowhere\" }\n---\n## Rationale\nr\n",
     );
     write(root, "packs/bad/tenets/nofront.md", "# no front matter\n");
+    write(
+        root,
+        "packs/bad/tenets/abbreviated.md",
+        "---\nid: \"@acme/neg:bad/abbreviated\"\nstatement: \"S.\"\nstrength: \"should\"\napplies: { system: { lang: [\"ts\"] } }\n---\n## Rationale\nr\n## Compliant\n- c\n## Contradicting\n- x\n",
+    );
     write(
         root,
         ".mintswarm/config.yaml",
@@ -145,10 +150,15 @@ fn every_rule_is_reported_where_it_breaks() {
     has(&p, tenet, "statement uses undeclared parameter width2");
     has(&p, tenet, "check names gate nowhere");
     has(&p, tenet, "applies.kind adds [Plan]");
-    has(&p, tenet, "applies.system.lang adds [\"js\"]");
+    has(&p, tenet, "applies.system.lang adds [\"javascript\"]");
     has(&p, tenet, "no '## Compliant' section");
     has(&p, tenet, "no '## Contradicting' section");
     has(&p, "packs/bad/tenets/nofront.md", "no YAML front matter");
+    has(
+        &p,
+        "packs/bad/tenets/abbreviated.md",
+        "lang \"ts\" is not a canonical language name; write \"typescript\"",
+    );
     has(
         &p,
         ".mintswarm/config.yaml",

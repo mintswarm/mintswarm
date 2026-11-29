@@ -21,7 +21,7 @@ A stage renders for a `Selection`. `mintswarm-tenets render` builds it from its 
 - **`components`**: the components the work item names. The components whose paths it touches are added to them.
 - **`paths`**: the files a change touches, or a plan's footprint entries. It is empty for artefacts without paths, such as a design.
 
-The selection's **profile** is the union of its components' profiles, dimension by dimension. A profile is the `system` (dimensions such as `lang` and `framework`, each a list of values) and the `domain` that `components.<name>` declares in `.mintswarm/config.yaml`. A work item spanning `runner` and `web` therefore has `lang: [rust, ts]`.
+The selection's **profile** is the union of its components' profiles, dimension by dimension. A profile is the `system` (dimensions such as `lang` and `framework`, each a list of values) and the `domain` that `components.<name>` declares in `.mintswarm/config.yaml`. A work item spanning `runner` and `web` therefore has `lang: [rust, typescript]`. `lang` takes canonical language names: a language's full name, lowercase, as GitHub Linguist names it. The list is open, but the usual abbreviations (`ts`, `js`, `py`, `cpp`…, listed in `domain::tenets::NOT_CANONICAL`) are refused, in packs and in the config alike, because values match exactly and an abbreviation would match nothing.
 
 ## Which tenets a stage gets
 

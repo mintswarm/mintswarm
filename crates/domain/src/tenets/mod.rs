@@ -19,6 +19,7 @@ pub mod names;
 mod pack;
 mod selection;
 mod settings;
+mod system;
 mod tenet;
 
 pub use manifest::{ExportedPack, Intent, Manifest};
@@ -31,4 +32,5 @@ pub use settings::{
     Conventions, HASH_PATTERN, Origin, Override, Pin, Precedence, RuleError, Settings, Source,
     is_hash,
 };
+pub use system::{LANG, NOT_CANONICAL, System, SystemError};
 pub use tenet::{Applies, Check, FrontMatter, Kind, Line, LineError, Strength};

@@ -56,7 +56,7 @@ fn external(root: &Path) -> String {
         "p/pack.yaml",
         r#"id: "p"
 name: "Ext"
-applies: { kind: ["plan", "code"], system: { lang: ["ts"] } }
+applies: { kind: ["plan", "code"], system: { lang: ["typescript"] } }
 parameters:
   - name: "width"
     type: "integer"
@@ -114,7 +114,7 @@ fn repository(root: &Path) {
     let components = config["components"]
         .as_object_mut()
         .expect("components is a mapping");
-    components["web"]["system"] = json!({ "lang": ["ts"], "framework": ["react"] });
+    components["web"]["system"] = json!({ "lang": ["typescript"], "framework": ["react"] });
     components["web"]["domain"] = json!(["accessibility"]);
     components["runner"]["system"] = json!({ "lang": ["rust"] });
     config["tenets"] = json!({
@@ -312,7 +312,7 @@ fn components_that_disagree_on_a_parameter_are_a_problem() {
         &std::fs::read_to_string(s.repo.join(".mintswarm/config.yaml")).expect("config"),
     )
     .expect("JSON");
-    config["components"]["docs"]["system"] = json!({ "lang": ["ts"] });
+    config["components"]["docs"]["system"] = json!({ "lang": ["typescript"] });
     write(
         &s.repo,
         ".mintswarm/config.yaml",
@@ -378,7 +378,7 @@ fn a_broken_parameter_blocks_only_the_stages_its_pack_reaches() {
     let s = scratch();
     reconfigure(&s, |c| {
         c["tenets"]["sources"][0]["parameters"] = json!({ "width": "wide" });
-        c["components"]["docs"]["system"] = json!({ "lang": ["ts"] });
+        c["components"]["docs"]["system"] = json!({ "lang": ["typescript"] });
     });
     std::fs::remove_file(s.repo.join(".prettierrc.json")).expect("remove");
     let problems = render(

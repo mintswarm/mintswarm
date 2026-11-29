@@ -26,16 +26,11 @@ $defs:
         minItems: 1
         type: array
       system:
-        additionalProperties: false
+        $ref: "#/$defs/System"
         description: |-
           Named target-system dimensions (lang, tier, runtime, framework, engine…), each a list of
-          values. A tenet matches when every dimension it names matches.
-        patternProperties:
-          "^[a-z][a-z0-9_]*$":
-            items:
-              $ref: "#/$defs/SystemValue"
-            type: array
-        type: object
+          values; `lang` takes canonical language names. A tenet matches when every dimension it
+          names matches.
     type: object
   Check:
     additionalProperties: false
@@ -102,9 +97,40 @@ $defs:
       - const: may
         description: "A preference: a minor finding at most."
         type: string
+  System:
+    additionalProperties: false
+    description: "Named target-system dimensions (lang, tier, runtime, framework, engine…), each a list of values. `lang` takes canonical language names: full names, lowercase, as GitHub Linguist names them."
+    patternProperties:
+      "^[a-z][a-z0-9_]*$":
+        items:
+          $ref: "#/$defs/SystemValue"
+        type: array
+        uniqueItems: true
+    properties:
+      lang:
+        items:
+          allOf:
+            - $ref: "#/$defs/SystemValue"
+            - not:
+                enum:
+                  - cpp
+                  - csharp
+                  - fsharp
+                  - golang
+                  - js
+                  - jsx
+                  - py
+                  - rs
+                  - sh
+                  - ts
+                  - tsx
+                  - yml
+        type: array
+        uniqueItems: true
+    type: object
   SystemValue:
-    description: "A target-system value, such as `ts`, `backend` or `react`."
-    pattern: "^[a-z0-9][a-z0-9._+-]*$"
+    description: "A target-system value, such as `typescript`, `backend` or `react`."
+    pattern: "^[a-z0-9][a-z0-9._+#-]*$"
     type: string
   TenetId:
     description: "`@<org>/<repo>:<pack>/<slug>`, a tenet's canonical id."

@@ -121,7 +121,7 @@ components:                          # system and domain: the profile tenets' ap
   web:
     description: "web UI and its generated API client"
     paths: ["web/**"]
-    system: { lang: ["ts"], framework: ["react"] }
+    system: { lang: ["typescript"], framework: ["react"] }
   agents:
     description: "stage agent definitions, stage conventions, local tenets, prompt templates and the dogfooding glue"
     paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/tenets.yaml", ".mintswarm/tenets/**", ".mintswarm/dogfood/**", "defaults/prompts/**", "defaults/packs/**", ".claude/skills/**"]
@@ -320,7 +320,7 @@ tenets:
       tag: "engineering/v0.1.0"
     - pack: "@mintswarm/tenets:typescript"
       from: "git+https://github.com/mintswarm/tenets"
-      tag: "typescript/v0.1.1"
+      tag: "typescript/v0.1.2"
       # docs/conventions/typescript.md states these without exception (and prefers readonly).
       tenets:
         stricter-index-and-optional: { strength: "must" }
@@ -338,10 +338,10 @@ tenets:
         readonly-data: { strength: "should" }
     - pack: "@mintswarm/tenets:npm"
       from: "git+https://github.com/mintswarm/tenets"
-      tag: "npm/v0.1.0"
+      tag: "npm/v0.1.1"
     - pack: "@mintswarm/tenets:react"
       from: "git+https://github.com/mintswarm/tenets"
-      tag: "react/v0.1.0"
+      tag: "react/v0.1.1"
       # docs/conventions/react.md states these without exception.
       tenets:
         function-components: { strength: "must" }

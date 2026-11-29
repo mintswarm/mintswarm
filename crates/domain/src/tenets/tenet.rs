@@ -1,13 +1,13 @@
 //! A tenet's front matter (`<pack>/tenets/<slug>.md`), and the parts packs share with it.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
-use super::names::{Domain, Ident, Slug, SystemValue, TenetId};
+use super::names::{Domain, Slug, TenetId};
+use super::system::System;
 
 /// What breaking a tenet costs.
 #[derive(
@@ -55,9 +55,10 @@ pub struct Applies {
     #[schemars(length(min = 1))]
     pub kind: Option<Vec<Kind>>,
     /// Named target-system dimensions (lang, tier, runtime, framework, engine…), each a list of
-    /// values. A tenet matches when every dimension it names matches.
+    /// values; `lang` takes canonical language names. A tenet matches when every dimension it
+    /// names matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system: Option<BTreeMap<Ident, Vec<SystemValue>>>,
+    pub system: Option<System>,
     /// The domains it is written for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<Vec<Domain>>,

@@ -1,12 +1,13 @@
 //! What tenets are selected by: a stage's [`Selection`], and the [`Profile`] a repository
 //! declares for each component.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::names::{Domain, Ident, SystemValue};
+use super::names::Domain;
+use super::system::System;
 use super::tenet::Kind;
 
 /// A component's target system and domains, from `components.<name>` in
@@ -16,9 +17,9 @@ use super::tenet::Kind;
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     /// Named target-system dimensions (lang, tier, runtime, framework, engine…), each a list of
-    /// values.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub system: BTreeMap<Ident, BTreeSet<SystemValue>>,
+    /// values; `lang` takes canonical language names.
+    #[serde(default, skip_serializing_if = "System::is_empty")]
+    pub system: System,
     /// The domains it is written for.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub domain: BTreeSet<Domain>,
@@ -28,12 +29,7 @@ impl Profile {
     /// Adds `other`'s values to this profile, dimension by dimension: a work item that spans
     /// components spans their profiles.
     pub fn extend(&mut self, other: &Profile) {
-        for (dimension, values) in &other.system {
-            self.system
-                .entry(dimension.clone())
-                .or_default()
-                .extend(values.iter().cloned());
-        }
+        self.system.extend(&other.system);
         self.domain.extend(other.domain.iter().cloned());
     }
 }

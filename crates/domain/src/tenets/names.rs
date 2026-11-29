@@ -152,7 +152,7 @@ pub const IDENT: Grammar = Grammar(&[Part::Word {
 /// `[a-z0-9][a-z0-9._+-]*`: a target-system value, such as `ts` or `c++`.
 pub const SYSTEM_VALUE: Grammar = Grammar(&[Part::Word {
     first: Chars::alnum(""),
-    rest: Chars::alnum("._+-"),
+    rest: Chars::alnum("._+#-"),
 }]);
 /// `[a-z0-9][a-z0-9._-]*`: a domain, such as `payments`.
 pub const DOMAIN: Grammar = Grammar(&[Part::Word {
@@ -281,7 +281,7 @@ name_type!(
     Ident, "identifier", IDENT
 );
 name_type!(
-    /// A target-system value, such as `ts`, `backend` or `react`.
+    /// A target-system value, such as `typescript`, `backend` or `react`.
     SystemValue, "target-system value", SYSTEM_VALUE
 );
 name_type!(
@@ -309,7 +309,7 @@ mod tests {
     fn patterns_read_as_written() {
         assert_eq!(SLUG.pattern(), "^[a-z][a-z0-9-]*$");
         assert_eq!(IDENT.pattern(), "^[a-z][a-z0-9_]*$");
-        assert_eq!(SYSTEM_VALUE.pattern(), "^[a-z0-9][a-z0-9._+-]*$");
+        assert_eq!(SYSTEM_VALUE.pattern(), "^[a-z0-9][a-z0-9._+#-]*$");
         assert_eq!(
             TENET_ID.pattern(),
             "^@[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*:[a-z][a-z0-9-]*/[a-z][a-z0-9-]*$"
@@ -321,7 +321,7 @@ mod tests {
         assert!(SLUG.matches("no-unwrap-outside-tests"));
         assert!(!SLUG.matches("1st") && !SLUG.matches("") && !SLUG.matches("No"));
         assert!(IDENT.matches("max_width") && !IDENT.matches("max-width"));
-        assert!(SYSTEM_VALUE.matches("c++") && SYSTEM_VALUE.matches("ts"));
+        assert!(SYSTEM_VALUE.matches("c++") && SYSTEM_VALUE.matches("c#"));
         assert!(NAMESPACE.matches("@mintswarm/tenets") && !NAMESPACE.matches("@mintswarm"));
         assert!(PACK_NAME.matches("@acme-co/my.packs_2:misra-c"));
         assert!(
