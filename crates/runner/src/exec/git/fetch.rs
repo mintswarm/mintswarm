@@ -182,7 +182,7 @@ pub(super) fn check_url(url: &str, allow_file: bool) -> Result<(), GitError> {
 }
 
 /// Refuse a remote name that cannot be one ref component.
-fn check_remote_name(name: &str) -> Result<(), GitError> {
+pub(super) fn check_remote_name(name: &str) -> Result<(), GitError> {
     let ok = !name.is_empty()
         && !name.starts_with(['.', '-'])
         && name != "ids"

@@ -11,6 +11,7 @@ mod diff;
 mod env;
 mod fetch;
 mod fresh_store;
+mod push;
 mod read;
 mod retry;
 mod snapshot;
@@ -268,12 +269,12 @@ impl Vcs for GitStore {
 
     fn push(
         &self,
-        _branch: &BranchName,
-        _rev: &RevId,
-        _expect: RemoteHead,
-        _to: &Remote,
-        _cred: &Credential,
+        branch: &BranchName,
+        rev: &RevId,
+        expect: RemoteHead,
+        to: &Remote,
+        cred: &Credential,
     ) -> Result<PushOutcome, GitError> {
-        Err(GitError::Unsupported("push"))
+        push::push(self, branch, rev, expect, to, cred)
     }
 }

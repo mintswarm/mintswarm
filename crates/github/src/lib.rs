@@ -49,6 +49,7 @@ mod jwt;
 mod key_store;
 mod limit;
 mod merges;
+mod pull_writes;
 mod pulls;
 mod reads;
 mod repo;
@@ -69,6 +70,7 @@ pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use merges::{MergeClient, MergeError};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
+pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
 pub use reads::{
     GitHubReads, IssueList, IssueQuery, IssueState, KindSource, Kinds, MAX_PAGES, NOTE_MARKER,
     PER_PAGE, ReadError, STEER_MARKER, comment_mark,
