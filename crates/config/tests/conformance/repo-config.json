@@ -198,8 +198,7 @@
       "description": "control plane: store, scheduler, ingest, event log, tracker adapters, HTTP transcoding, server binary",
       "paths": [
         "crates/core/**",
-        "crates/server/**",
-        "crates/keeper/**"
+        "crates/server/**"
       ]
     },
     "runner": {
