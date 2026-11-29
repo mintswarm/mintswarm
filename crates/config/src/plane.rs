@@ -382,9 +382,11 @@ fn project(value: &Value, path: &Path) -> Result<ProjectEntry, Error> {
     };
     let work_branch_path = path.key("work_branch");
     let work_branch = match map.get("work_branch") {
-        Some(Value::String(name)) => ProjectSetup::new(BranchName(name.clone()))
-            .map_err(|error| Error::schema(&work_branch_path, error.to_string()))?
-            .work_branch,
+        Some(Value::String(name)) => {
+            ProjectSetup::new(BranchName(name.clone()))
+                .map_err(|error| Error::schema(&work_branch_path, error.to_string()))?
+                .work_branch
+        }
         Some(_) => return Err(Error::schema(&work_branch_path, "must be a string")),
         None => return Err(Error::schema(&work_branch_path, "is missing")),
     };
