@@ -1,5 +1,5 @@
-//! The shell load sites: `source P` and `. P`, and `bash P` and `python3 P` after any options, at
-//! a command position, with `P` a literal path. A command position is a line's first word or the
+//! The shell load sites: `source P` and `. P`, and `bash P` and `python3 P` after any options and
+//! their arguments (none at `-c`, or `-m` for `python3`), at a command position, with `P` a literal path. A command position is a line's first word or the
 //! word after a separator word, or after a word ending in `;`.
 
 use mintswarm_config::shlex_split;
@@ -39,10 +39,7 @@ pub(super) fn scan(script: &str, text: &str, dirs: &[String]) -> Vec<Found> {
             }
             let path = match word {
                 "source" | "." => words.get(at + 1).map(|&(word, _)| word),
-                "bash" | "python3" => words[at + 1..]
-                    .iter()
-                    .map(|&(word, _)| word)
-                    .find(|word| !word.starts_with('-')),
+                "bash" | "python3" => interpreted(word, &words[at + 1..]),
                 _ => None,
             };
             let Some(path) = path.filter(|path| literal(path)) else {
@@ -58,6 +55,30 @@ pub(super) fn scan(script: &str, text: &str, dirs: &[String]) -> Vec<Found> {
         }
     }
     out
+}
+
+/// The script `bash` or `python3` (`interpreter`) runs, given the words after it: the first word
+/// that is not an option, past the argument of an option that takes one. `-c` (and `-m` for
+/// `python3`) runs no script file, so it gives none.
+fn interpreted<'a>(interpreter: &str, words: &[(&'a str, bool)]) -> Option<&'a str> {
+    let (takes_argument, no_script): (&[&str], &[&str]) = match interpreter {
+        "bash" => (&["-o", "+o", "-O", "+O"], &["-c"]),
+        _ => (&["-W", "-X"], &["-c", "-m"]),
+    };
+    let mut words = words.iter().map(|&(word, _)| word);
+    while let Some(word) = words.next() {
+        if no_script.contains(&word) {
+            return None;
+        }
+        if takes_argument.contains(&word) {
+            words.next();
+            continue;
+        }
+        if !word.starts_with(['-', '+']) {
+            return Some(word);
+        }
+    }
+    None
 }
 
 /// Whether `path` is a literal: no expansion and no glob.

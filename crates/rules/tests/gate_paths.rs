@@ -280,6 +280,36 @@ fn shell_bash_and_python3() {
         "lib/b.py",
         "tools/a.sh:3",
     );
+    // An option's own argument is not the script.
+    loads(
+        "tools/a.sh",
+        "bash -o pipefail lib/b.sh\n",
+        "lib/b.sh",
+        "tools/a.sh:1",
+    );
+    loads(
+        "tools/a.sh",
+        "python3 -W error lib/b.py\n",
+        "lib/b.py",
+        "tools/a.sh:1",
+    );
+    // `-c` and `-m` run no script file.
+    let files = [
+        (
+            "tools/a.sh",
+            "bash -c lib/b.sh\npython3 -c lib/b.py\npython3 -m lib/b.py\n",
+        ),
+        ("lib/b.sh", "\n"),
+        ("lib/b.py", "\n"),
+    ];
+    assert!(
+        report(
+            &[("g", "bash tools/a.sh", Some(&["tools/a.sh"]))],
+            &[],
+            &files
+        )
+        .is_empty()
+    );
 }
 
 #[test]
