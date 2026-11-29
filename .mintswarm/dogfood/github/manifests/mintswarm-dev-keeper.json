@@ -8,9 +8,13 @@
     "contents": "write",
     "pull_requests": "write",
     "issues": "write",
+    "issue_types": "write",
+    "issue_fields": "write",
     "checks": "read",
     "statuses": "read",
-    "metadata": "read"
+    "actions": "read",
+    "metadata": "read",
+    "members": "read"
   },
   "default_events": [
     "check_run",

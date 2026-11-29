@@ -1016,9 +1016,9 @@ dev_manifest_as_before() {
 }
 check "the mintswarm-dev-bee manifest keeps its name, url, description and events, with contents, pull_requests, issues and workflows write and checks, statuses and metadata read" \
   dev_manifest_as_before
-check "the keeper's permissions are exactly contents, pull_requests and issues write, checks, statuses and metadata read" \
+check "the keeper's permissions are exactly contents, pull_requests, issues, issue_types and issue_fields write, checks, statuses, actions, metadata and members read" \
   eq "$(jq -cS .default_permissions "$here/manifests/mintswarm-dev-keeper.json")" \
-     '{"checks":"read","contents":"write","issues":"write","metadata":"read","pull_requests":"write","statuses":"read"}'
+     '{"actions":"read","checks":"read","contents":"write","issue_fields":"write","issue_types":"write","issues":"write","members":"read","metadata":"read","pull_requests":"write","statuses":"read"}'
 check "the keeper's events are the webhook receiver's" \
   eq "$(jq -c .default_events "$here/manifests/mintswarm-dev-keeper.json")" \
      '["check_run","check_suite","issue_comment","issue_dependencies","issues","pull_request","pull_request_review","pull_request_review_comment","push","status","sub_issues"]'
