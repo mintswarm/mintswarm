@@ -189,9 +189,9 @@ fn scratch() -> Scratch {
     }
 }
 
-fn selection(kind: Kind, components: &[&str], paths: &[&str]) -> Selection {
+fn selection(kinds: &[Kind], components: &[&str], paths: &[&str]) -> Selection {
     Selection {
-        kind,
+        kinds: kinds.iter().copied().collect(),
         components: components.iter().map(|c| (*c).to_owned()).collect(),
         paths: paths.iter().map(|p| (*p).to_owned()).collect(),
     }
@@ -209,7 +209,7 @@ fn ids(r: &Rendered) -> Vec<&str> {
 #[test]
 fn a_component_without_paths_gets_every_tenet_its_profile_and_kind_reach() {
     let s = scratch();
-    let r = rendered(&s, &selection(Kind::Code, &["web"], &[]));
+    let r = rendered(&s, &selection(&[Kind::Code], &["web"], &[]));
     assert_eq!(
         ids(&r),
         [
@@ -229,7 +229,7 @@ fn a_component_without_paths_gets_every_tenet_its_profile_and_kind_reach() {
 #[test]
 fn the_record_shows_pins_parameters_overrides_and_skips() {
     let s = scratch();
-    let r = rendered(&s, &selection(Kind::Code, &["web"], &[]));
+    let r = rendered(&s, &selection(&[Kind::Code], &["web"], &[]));
     let ext = &r.record.packs[0];
     assert_eq!(ext.tag.as_deref(), Some("p/v1"));
     assert_eq!(ext.commit.as_deref(), Some(s.tagged.as_str()));
@@ -248,10 +248,10 @@ fn the_record_shows_pins_parameters_overrides_and_skips() {
 #[test]
 fn paths_add_their_components_and_filter_tenets_with_globs() {
     let s = scratch();
-    let r = rendered(&s, &selection(Kind::Code, &[], &["web/src/app.ts"]));
+    let r = rendered(&s, &selection(&[Kind::Code], &[], &["web/src/app.ts"]));
     assert_eq!(r.record.components, ["web"]);
     assert!(!ids(&r).contains(&"@acme/ext:p/styles"), "no CSS touched");
-    let r = rendered(&s, &selection(Kind::Plan, &[], &["web/**"]));
+    let r = rendered(&s, &selection(&[Kind::Plan], &[], &["web/**"]));
     assert!(
         ids(&r).contains(&"@acme/ext:p/styles"),
         "web/** expands to the CSS file"
@@ -262,7 +262,7 @@ fn paths_add_their_components_and_filter_tenets_with_globs() {
 #[test]
 fn a_profile_without_the_dimension_or_domain_gets_no_such_tenet() {
     let s = scratch();
-    let r = rendered(&s, &selection(Kind::Code, &["runner"], &[]));
+    let r = rendered(&s, &selection(&[Kind::Code], &["runner"], &[]));
     assert_eq!(ids(&r), ["@acme/repo:local/everywhere"]);
 }
 
@@ -275,8 +275,12 @@ fn self_is_read_at_a_commit() {
         &tenet("@acme/repo:local/everywhere", "must", "UNCOMMITTED.", ""),
     );
     let tree = GitTree::at(&s.repo, "HEAD").expect("HEAD");
-    let r = render(&tree, &selection(Kind::Code, &["runner"], &[]), &s.clones)
-        .unwrap_or_else(|p| panic!("{p:#?}"));
+    let r = render(
+        &tree,
+        &selection(&[Kind::Code], &["runner"], &[]),
+        &s.clones,
+    )
+    .unwrap_or_else(|p| panic!("{p:#?}"));
     assert!(r.index.contains("Everywhere."));
     assert!(!r.index.contains("UNCOMMITTED"));
 }
@@ -286,7 +290,7 @@ fn problems_stop_the_render() {
     let s = scratch();
     let problems = render(
         &WorkTree(s.repo.clone()),
-        &selection(Kind::Code, &["nowhere"], &[]),
+        &selection(&[Kind::Code], &["nowhere"], &[]),
         &BTreeMap::new(),
     )
     .expect_err("problems");
@@ -317,7 +321,7 @@ fn components_that_disagree_on_a_parameter_are_a_problem() {
     write(&s.repo, "docs/.prettierrc.json", "{ \"printWidth\": 70 }\n");
     let problems = render(
         &WorkTree(s.repo.clone()),
-        &selection(Kind::Code, &["web", "docs"], &[]),
+        &selection(&[Kind::Code], &["web", "docs"], &[]),
         &s.clones,
     )
     .expect_err("the widths disagree");
@@ -342,7 +346,7 @@ fn no_tenet_for_the_selection_is_a_problem() {
     reconfigure(&s, |c| c["tenets"]["sources"][1]["enabled"] = json!(false));
     let problems = render(
         &WorkTree(s.repo.clone()),
-        &selection(Kind::Code, &["runner"], &[]),
+        &selection(&[Kind::Code], &["runner"], &[]),
         &s.clones,
     )
     .expect_err("runner gets no tenet");
@@ -362,7 +366,7 @@ fn a_repository_importing_nothing_renders_an_index_saying_so() {
     });
     let r = render(
         &WorkTree(s.repo.clone()),
-        &selection(Kind::Code, &["runner"], &[]),
+        &selection(&[Kind::Code], &["runner"], &[]),
         &BTreeMap::new(),
     )
     .unwrap_or_else(|p| panic!("{p:#?}"));
@@ -379,7 +383,7 @@ fn a_broken_parameter_blocks_only_the_stages_its_pack_reaches() {
     std::fs::remove_file(s.repo.join(".prettierrc.json")).expect("remove");
     let problems = render(
         &WorkTree(s.repo.clone()),
-        &selection(Kind::Code, &["docs"], &[]),
+        &selection(&[Kind::Code], &["docs"], &[]),
         &s.clones,
     )
     .expect_err("docs gets ext's tenets, whose width is not an integer");
@@ -389,6 +393,21 @@ fn a_broken_parameter_blocks_only_the_stages_its_pack_reaches() {
             .any(|p| p.message.contains("not of type integer")),
         "{problems:#?}"
     );
-    let r = rendered(&s, &selection(Kind::Code, &["runner"], &[]));
+    let r = rendered(&s, &selection(&[Kind::Code], &["runner"], &[]));
     assert_eq!(ids(&r), ["@acme/repo:local/everywhere"]);
+}
+
+#[test]
+fn a_stage_with_several_kinds_gets_the_tenets_of_each() {
+    let s = scratch();
+    let code = rendered(&s, &selection(&[Kind::Code], &["web"], &[]));
+    assert!(!ids(&code).contains(&"@acme/ext:p/plans"));
+    let both = rendered(&s, &selection(&[Kind::Code, Kind::Plan], &["web"], &[]));
+    assert!(ids(&both).contains(&"@acme/ext:p/plans"));
+    assert!(ids(&both).contains(&"@acme/ext:p/wrap"));
+    assert!(
+        both.index.contains("this work (plan, code)"),
+        "{}",
+        both.index
+    );
 }

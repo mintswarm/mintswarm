@@ -43,8 +43,10 @@ impl Profile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
-    /// The artefact kind the stage produces.
-    pub kind: Kind,
+    /// The artefact kinds the stage produces or judges: implement writes code, tests, docs and
+    /// its commit and PR text; review judges the code, tests and docs. At least one.
+    #[schemars(length(min = 1))]
+    pub kinds: BTreeSet<Kind>,
     /// The components the work item names. The components whose paths match [`Self::paths`]
     /// are added to them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

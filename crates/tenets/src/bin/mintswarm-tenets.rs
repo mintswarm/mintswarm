@@ -6,14 +6,15 @@
 //! - `schema NAME` prints the YAML schema of one document: `manifest` (`.mintswarm/tenets.yaml`),
 //!   `pack` (`pack.yaml`), `tenet` (a tenet's front matter) or `settings` (the `tenets` section
 //!   of `.mintswarm/config.yaml`). It exits 2 on any other name.
-//! - `render --kind KIND [--component NAME]... [--path PATH]... [--root DIR] [--at REV]
-//!   [--clone URL=DIR]... [--record]` builds the selection a stage renders for, the same one the
+//! - `render --kind KIND... [--component NAME]... [--path PATH]... [--root DIR] [--at REV]
+//!   [--clone URL=DIR]... [--record]` builds the selection a stage renders for (one `--kind` per
+//!   kind it produces or judges), the same one the
 //!   runner builds from a job, and prints the index for it, or with `--record` how it was chosen.
 //!   It reads the repository at DIR (the current directory), as checked out or at REV, and each
 //!   external pack from the local clone of its URL at its pin. It exits 0 when it renders, 1
 //!   with one problem per line on stderr, and 2 on a usage error.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -21,7 +22,7 @@ use mintswarm_domain::tenets::{Kind, Selection};
 use mintswarm_tenets::render::{GitTree, Tree, WorkTree, render};
 use mintswarm_tenets::schemas;
 
-const USAGE: &str = "usage: mintswarm-tenets validate [ROOT]\n       mintswarm-tenets schema manifest|pack|tenet|settings\n       mintswarm-tenets render --kind KIND [--component NAME]... [--path PATH]... [--root DIR] [--at REV] [--clone URL=DIR]... [--record]";
+const USAGE: &str = "usage: mintswarm-tenets validate [ROOT]\n       mintswarm-tenets schema manifest|pack|tenet|settings\n       mintswarm-tenets render --kind KIND... [--component NAME]... [--path PATH]... [--root DIR] [--at REV] [--clone URL=DIR]... [--record]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -68,7 +69,7 @@ fn schema(name: &str) -> ExitCode {
 /// `render`'s flags.
 #[derive(Default)]
 struct RenderArgs {
-    kind: Option<Kind>,
+    kinds: BTreeSet<Kind>,
     components: Vec<String>,
     paths: Vec<String>,
     root: Option<PathBuf>,
@@ -85,7 +86,8 @@ fn render_args(args: &[String]) -> Option<RenderArgs> {
             "--record" => out.record = true,
             "--kind" => {
                 let name = args.next()?;
-                out.kind = Some(serde_json::from_value(name.as_str().into()).ok()?);
+                out.kinds
+                    .insert(serde_json::from_value(name.as_str().into()).ok()?);
             }
             "--component" => out.components.push(args.next()?.clone()),
             "--path" => out.paths.push(args.next()?.clone()),
@@ -98,7 +100,9 @@ fn render_args(args: &[String]) -> Option<RenderArgs> {
             _ => return None,
         }
     }
-    out.kind?;
+    if out.kinds.is_empty() {
+        return None;
+    }
     Some(out)
 }
 
@@ -122,7 +126,7 @@ fn render_command(args: &[String]) -> ExitCode {
         },
     };
     let selection = Selection {
-        kind: args.kind.expect("render_args requires --kind"),
+        kinds: args.kinds,
         components: args.components,
         paths: args.paths,
     };

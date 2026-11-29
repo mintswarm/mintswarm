@@ -290,6 +290,12 @@ pub fn render(
             return Err(problems);
         }
     };
+    if selection.kinds.is_empty() {
+        problems.push(Problem {
+            path: ".".to_owned(),
+            message: "the selection names no kind".to_owned(),
+        });
+    }
     let (components, profile) = selected_components(&config, selection, repo, &mut problems);
     let paths = expand_paths(&selection.paths, repo, &mut problems);
     let settings = config.tenets();
@@ -393,7 +399,7 @@ pub fn render(
             path: CONFIG.to_owned(),
             message: format!(
                 "no tenet applies to {} work in {}: the imports, the components' profiles or the packs' applies leave this stage without tenets",
-                kind_name(&record),
+                kind_names(&record),
                 if record.components.is_empty() {
                     "no component".to_owned()
                 } else {
@@ -906,8 +912,8 @@ fn effective(pack: &Pack, tenet: &FrontMatter) -> Applies {
     }
 }
 
-/// Whether a tenet whose effective `applies` is `applies` reaches the selection: its kinds name
-/// the selection's; every system dimension it names shares a value with the profile's; its
+/// Whether a tenet whose effective `applies` is `applies` reaches the selection: its kinds share
+/// one with the selection's; every system dimension it names shares a value with the profile's; its
 /// domains, if any, share one with the profile's; and, when the selection has paths and the
 /// tenet has globs, some path matches some glob. An axis the tenet leaves out matches anything;
 /// a dimension the profile lacks matches nothing the tenet names.
@@ -915,7 +921,7 @@ pub fn applies(applies: &Applies, record: &Record, paths: &[String]) -> bool {
     let kind = applies
         .kind
         .as_ref()
-        .is_none_or(|kinds| kinds.contains(&record.selection.kind));
+        .is_none_or(|kinds| kinds.iter().any(|k| record.selection.kinds.contains(k)));
     let system = applies.system.iter().flatten().all(|(dimension, values)| {
         record
             .profile
@@ -975,11 +981,18 @@ fn strength_name(strength: Strength) -> &'static str {
     }
 }
 
-fn kind_name(record: &Record) -> String {
-    match serde_json::to_value(record.selection.kind) {
-        Ok(Value::String(name)) => name,
-        _ => String::new(),
-    }
+/// The selection's kinds as their config names, `code, test`.
+fn kind_names(record: &Record) -> String {
+    let names: Vec<String> = record
+        .selection
+        .kinds
+        .iter()
+        .filter_map(|kind| match serde_json::to_value(kind) {
+            Ok(Value::String(name)) => Some(name),
+            _ => None,
+        })
+        .collect();
+    names.join(", ")
 }
 
 /// The index: an introduction, the conventions' precedence, then each pack with its context
@@ -997,8 +1010,8 @@ fn index_text(
     };
     let _ = writeln!(
         out,
-        "The tenets for this {} work{scope}. A **must** is a blocker. A **should** may be departed from only with the reason stated in the work. A **may** is a preference.",
-        kind_name(record)
+        "The tenets for this work ({}){scope}. A **must** is a blocker. A **should** may be departed from only with the reason stated in the work. A **may** is a preference.",
+        kind_names(record)
     );
     if let Some(conventions) = &settings.conventions {
         let (winner, other) = match conventions.precedence {
