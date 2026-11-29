@@ -10,9 +10,10 @@ const REST: &str = "
 components:
   domain: { paths: [\"crates/**\"] }
 pipeline:
-  plan_approval:
-    mode: always
-    limits: { files: 10, lines: 500, new_files: 3 }
+  plan:
+    approval:
+      mode: always
+      limits: { files: 10, lines: 500, new_files: 3 }
   landing:
     mode: always
     footprint: { lines_factor: 1.5 }

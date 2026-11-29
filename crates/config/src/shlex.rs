@@ -1,6 +1,7 @@
 //! A port of Python's `shlex.split`, the one splitter of gate commands: the config schema
-//! checks that every `gates.run` and formatter command splits with it, and the plan floor
-//! splits gate commands into words with it. Its errors are worded here, never in Python's text.
+//! checks that every `pipeline.gates.run` and formatter command splits with it, and the plan
+//! floor splits gate commands into words with it. Its errors are worded here, never in
+//! Python's text.
 
 /// Why a command does not split as Python's `shlex.split` splits it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

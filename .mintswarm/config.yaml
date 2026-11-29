@@ -89,11 +89,8 @@ tracker:
     approve_pr:            { people: codeowners,  apps: [] }
     merge:                 { people: none,        apps: [mintswarm-dev-keeper] }
 
-design:
-  store: issue_artifacts             # where design documents live
-
 # A component may list reviewers: GitHub logins, bare (no "@"), requested on PRs that
-# change its paths, for example `reviewers: [alice]`. Without them, pipeline.review.reviewers.
+# change its paths, for example `reviewers: [alice]`. Without them, pipeline.reviewers.
 components:                          # system and domain: the profile tenets' applies.system and applies.domain match
   api:
     description: "contracts: proto definitions, generated OpenAPI and JSON Schemas, generated Rust code"
@@ -151,146 +148,149 @@ shared:                              # any component may touch these
   - .shellcheckrc
   - docs/architecture/repository-layout.md   # describes every crate; CONTRIBUTING.md requires same-PR updates
 
-# Chooses the model at run time; the tier in .mintswarm/stages/<stage>.md is the stage default that .claude/agents/ is rendered with.
-agents:
-  default: { harness: claude, model: opus, effort: high }
-  stages:
-    assess: { model: sonnet }        # must differ from the plan stage's model (opus, through default)
-    landing: { model: sonnet }       # must differ from the implement and review stages' model (opus, through default)
-    gates: { model: sonnet, effort: low }
-
 pipeline:
-  # Read from the base ref, never the worktree, by the session, plan-approval/floor.py and plan-approval/decision.py.
-  plan_approval:
-    mode: shadow                     # always | shadow | judged | never
+  # Shared keys, owned by no stage and never the name of a stage.
+  # Chooses the model at run time; the tier in .mintswarm/stages/<stage>.md is the stage default that .claude/agents/ is rendered with.
+  # Each stage block's agent falls back to it key by key.
+  agent: { harness: claude, model: opus, effort: high }
+  # clear is read from the base ref, never the worktree, by the review, implement (address rounds) and landing stages.
+  clear: nit                         # blocker | major | minor | nit; findings at or above it must be cleared before the PR is ready; absent: major
+  reviewers: [zmij]                  # default reviewers of a PR; see components above
+  non_production:                    # paths whose lines are not production lines: plan.approval.limits.lines counts production_lines when a declared file matches
+    - "**/tests/**"
+    - "**/*selftest*"
+    - "**/test_*.py"
+    - "**/*_test.*"
+    - "**/*.test.*"
+    - "**/*.spec.*"
+    - "**/fixtures/**"
+    - "**/Cargo.lock"
+    - "**/pnpm-lock.yaml"
+    - ".claude/agents/msw-*.md"      # rendered from .mintswarm/stages/
+
+  # Stage blocks, keyed by the stage's name; each is optional, and a null block reads as empty.
+  design:
+    store: issue_artifacts           # where design documents live
+  plan:
+    # Read from the base ref, never the worktree, by the session, plan-approval/floor.py and plan-approval/decision.py.
+    approval:
+      mode: shadow                   # always | shadow | judged | never
                                      # shadow: floor, assess and the decision run and are recorded on every plan, while a human decides
-    require_human:                   # any declared match sends the plan to a human
-      components: [agents]
-      paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/github/**", "AGENTS.md", "CLAUDE.md", ".github/workflows/**"]
-    limits: { files: 10, lines: 300, new_files: 3 }
-    limits_by_component: { domain: { lines: 2000, files: 15, new_files: 12 }, runner: { lines: 2000, files: 15, new_files: 12 } }  # <component>: { <limit>: N }; per-component values override the flat limits key by key
-    non_production:                  # paths whose lines are not production lines: limits.lines counts production_lines when a declared file matches
-      - "**/tests/**"
-      - "**/*selftest*"
-      - "**/test_*.py"
-      - "**/*_test.*"
-      - "**/*.test.*"
-      - "**/*.spec.*"
-      - "**/fixtures/**"
-      - "**/Cargo.lock"
-      - "**/pnpm-lock.yaml"
-      - ".claude/agents/msw-*.md"    # rendered from .mintswarm/stages/
+      require_human:                 # any declared match sends the plan to a human
+        components: [agents]
+        paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/github/**", "AGENTS.md", "CLAUDE.md", ".github/workflows/**"]
+      limits: { files: 10, lines: 300, new_files: 3 }
+      limits_by_component: { domain: { lines: 2000, files: 15, new_files: 12 }, runner: { lines: 2000, files: 15, new_files: 12 } }  # <component>: { <limit>: N }; per-component values override the flat limits key by key
+  assess:
+    agent: { model: sonnet }         # must differ from the plan stage's model (opus, through pipeline.agent)
+  gates:
+    agent: { model: sonnet, effort: low }
+    tests: selftests                 # only none forces plan approval
+    run:
+      - name: whitespace
+        command: "python3 -I .mintswarm/dogfood/project-setup.py diff-check"
+      - name: agents-drift
+        command: "python3 .mintswarm/dogfood/render-agents.py --check"
+      - name: packs-check
+        command: "python3 -I .mintswarm/dogfood/project-setup.py packs-check"
+      - name: packs-selftest
+        command: "python3 .mintswarm/dogfood/packs/selftest.py"
+      - name: python-format
+        command: "black --check . .mintswarm/dogfood/github/linux/yq .mintswarm/dogfood/msw-vcs .mintswarm/dogfood/hooks/pre-commit"
+      - name: shell-lint
+        command: "bash .mintswarm/dogfood/shell-lint.sh"
+      - name: save-output-selftest
+        command: "python3 .mintswarm/dogfood/save-output-selftest.py"
+      - name: save-output-selftest-rust
+        command: "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/save-output-selftest.py"
+      - name: msw-vcs-selftest
+        command: "python3 .mintswarm/dogfood/msw-vcs-selftest.py"
+      - name: msw-vcs-selftest-rust
+        command: "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/msw-vcs-selftest.py"
+      - name: plan-approval-selftest
+        command: "python3 .mintswarm/dogfood/plan-approval/selftest.py"
+      - name: plan-approval-selftest-rust
+        command: "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/plan-approval/selftest.py"
+      - name: decomposition-approval-selftest
+        command: "python3 .mintswarm/dogfood/decomposition-approval/selftest.py"
+      - name: landing-floor-selftest
+        command: "python3 .mintswarm/dogfood/landing/floor-selftest.py"
+      - name: landing-facts-selftest
+        command: "python3 .mintswarm/dogfood/landing/facts-selftest.py"
+      - name: landing-judgement-selftest
+        command: "python3 .mintswarm/dogfood/landing/judgement-selftest.py"
+      - name: landing-decision-selftest
+        command: "python3 .mintswarm/dogfood/landing/decision-selftest.py"
+      - name: github-selftest
+        command: "bash .mintswarm/dogfood/github/selftest.sh"
+      - name: ancestor-decisions-selftest
+        command: "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py"
+      - name: readiness-selftest
+        command: "python3 .mintswarm/dogfood/readiness/selftest.py"
+      - name: rust-format
+        command: "cargo fmt --all --check"
+      - name: rust-lint
+        command: "cargo clippy --workspace --all-targets -- -D warnings"
+      - name: rust-test
+        command: "cargo nextest run --workspace && cargo test --doc --workspace"
+      - name: rust-test-postgres
+        command: "cargo nextest run -p mintswarm-core --features pg-tests"
+      - name: schemas-drift
+        command: "cargo xtask schemas --check"
+      - name: tenet-imports
+        command: "cargo xtask tenet-imports"
+      - name: glossary-check
+        command: "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check"
+      - name: proto-lint
+        command: "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto"
+      - name: dependencies-selftest
+        command: "python3 .mintswarm/dogfood/dependencies/selftest.py"
+      - name: dependencies-prefetch-selftest
+        command: "python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py"
+      - name: typescript-typecheck
+        command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/tsc --noEmit"
+      - name: typescript-lint
+        command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/eslint ."
+      - name: typescript-format
+        command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --check ."
+      - name: typescript-test
+        command: "bash .mintswarm/dogfood/web-install.sh && cd ./web/apps/ui && ./node_modules/.bin/vitest run"
+      - name: commit-selftest
+        command: "python3 .mintswarm/dogfood/commit-selftest.py"
+      - name: gate-select-selftest
+        command: "python3 .mintswarm/dogfood/gate-select-selftest.py"
+    # Formatters that rewrite files, run on the paths a commit stages by .mintswarm/dogfood/commit.py
+    # and its pre-commit hook; gate names the pipeline.gates.run entry that checks the same formatting.
+    format:
+      - name: rust-format
+        command: "cargo fmt --all"
+        paths: ["**/*.rs"]
+        gate: rust-format
+      - name: python-format
+        command: "black . .mintswarm/dogfood/github/linux/yq .mintswarm/dogfood/msw-vcs .mintswarm/dogfood/hooks/pre-commit"
+        paths: ["**/*.py", ".mintswarm/dogfood/github/linux/yq", ".mintswarm/dogfood/msw-vcs", ".mintswarm/dogfood/hooks/pre-commit"]
+        gate: python-format
+      - name: typescript-format
+        command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --write ."
+        paths: ["web/**"]
+        gate: typescript-format
+    report:                          # read by the runner (report-gates.py), never by agents
+      formats: [ctrf]                # ctrf is always written; add a converter's format, e.g. junit (built in)
+      # converters:                  # repository converters, contract in .mintswarm/dogfood/report-gates.py
+      #   sarif: { command: [python3, .mintswarm/reporters/ctrf-to-sarif.py], extension: sarif }
+  # Read from the base ref, never the worktree, by the session, through dependencies/new-packages.py (dependencies).
+  review:
+    max_rounds: 5
+    dependencies: agent              # agent | off; agent: the review stage judges each new or upgraded package
   # Read from the base ref, never the worktree, by landing/floor.py and landing/decision.py.
   landing:
+    agent: { model: sonnet }         # must differ from the implement and review stages' model (opus, through pipeline.agent)
     mode: shadow                     # always | shadow | judged | never
                                      # shadow: floor, landing stage and landing/decision.py run and are recorded on every PR, while a human decides
     require_human:                   # a matching changed path that the human-approved plan does not cover sends the change to a human
       paths: [".mintswarm/**", ".github/**", "AGENTS.md", "CLAUDE.md", ".claude/agents/**", ".claude/skills/**"]
-    footprint: { lines_factor: 1.5 } # rounded down: the diff's production lines (paths matching no plan_approval.non_production glob)
+    footprint: { lines_factor: 1.5 } # rounded down: the diff's production lines (paths matching no pipeline.non_production glob)
                                      # up to production_lines × lines_factor, and all its lines up to estimated_lines × lines_factor
-  # Read from the base ref, never the worktree, by the session, through dependencies/new-packages.py.
-  dependencies:
-    review: agent                    # agent | off; agent: the review stage judges each new or upgraded package
-  # clear is read from the base ref, never the worktree, by the review, implement (address rounds) and landing stages.
-  review:
-    max_rounds: 5
-    reviewers: [zmij]                # default reviewers of a PR; see components above
-    clear: nit                       # blocker | major | minor | nit; findings at or above it must be cleared before the PR is ready; absent: major
-
-gates:
-  tests: selftests                   # only none forces plan approval
-  run:
-    - name: whitespace
-      command: "python3 -I .mintswarm/dogfood/project-setup.py diff-check"
-    - name: agents-drift
-      command: "python3 .mintswarm/dogfood/render-agents.py --check"
-    - name: packs-check
-      command: "python3 -I .mintswarm/dogfood/project-setup.py packs-check"
-    - name: packs-selftest
-      command: "python3 .mintswarm/dogfood/packs/selftest.py"
-    - name: python-format
-      command: "black --check . .mintswarm/dogfood/github/linux/yq .mintswarm/dogfood/msw-vcs .mintswarm/dogfood/hooks/pre-commit"
-    - name: shell-lint
-      command: "bash .mintswarm/dogfood/shell-lint.sh"
-    - name: save-output-selftest
-      command: "python3 .mintswarm/dogfood/save-output-selftest.py"
-    - name: save-output-selftest-rust
-      command: "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/save-output-selftest.py"
-    - name: msw-vcs-selftest
-      command: "python3 .mintswarm/dogfood/msw-vcs-selftest.py"
-    - name: msw-vcs-selftest-rust
-      command: "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/msw-vcs-selftest.py"
-    - name: plan-approval-selftest
-      command: "python3 .mintswarm/dogfood/plan-approval/selftest.py"
-    - name: plan-approval-selftest-rust
-      command: "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/plan-approval/selftest.py"
-    - name: decomposition-approval-selftest
-      command: "python3 .mintswarm/dogfood/decomposition-approval/selftest.py"
-    - name: landing-floor-selftest
-      command: "python3 .mintswarm/dogfood/landing/floor-selftest.py"
-    - name: landing-facts-selftest
-      command: "python3 .mintswarm/dogfood/landing/facts-selftest.py"
-    - name: landing-judgement-selftest
-      command: "python3 .mintswarm/dogfood/landing/judgement-selftest.py"
-    - name: landing-decision-selftest
-      command: "python3 .mintswarm/dogfood/landing/decision-selftest.py"
-    - name: github-selftest
-      command: "bash .mintswarm/dogfood/github/selftest.sh"
-    - name: ancestor-decisions-selftest
-      command: "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py"
-    - name: readiness-selftest
-      command: "python3 .mintswarm/dogfood/readiness/selftest.py"
-    - name: rust-format
-      command: "cargo fmt --all --check"
-    - name: rust-lint
-      command: "cargo clippy --workspace --all-targets -- -D warnings"
-    - name: rust-test
-      command: "cargo nextest run --workspace && cargo test --doc --workspace"
-    - name: rust-test-postgres
-      command: "cargo nextest run -p mintswarm-core --features pg-tests"
-    - name: schemas-drift
-      command: "cargo xtask schemas --check"
-    - name: tenet-imports
-      command: "cargo xtask tenet-imports"
-    - name: glossary-check
-      command: "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check"
-    - name: proto-lint
-      command: "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto"
-    - name: dependencies-selftest
-      command: "python3 .mintswarm/dogfood/dependencies/selftest.py"
-    - name: dependencies-prefetch-selftest
-      command: "python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py"
-    - name: typescript-typecheck
-      command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/tsc --noEmit"
-    - name: typescript-lint
-      command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/eslint ."
-    - name: typescript-format
-      command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --check ."
-    - name: typescript-test
-      command: "bash .mintswarm/dogfood/web-install.sh && cd ./web/apps/ui && ./node_modules/.bin/vitest run"
-    - name: commit-selftest
-      command: "python3 .mintswarm/dogfood/commit-selftest.py"
-    - name: gate-select-selftest
-      command: "python3 .mintswarm/dogfood/gate-select-selftest.py"
-  # Formatters that rewrite files, run on the paths a commit stages by .mintswarm/dogfood/commit.py
-  # and its pre-commit hook; gate names the gates.run entry that checks the same formatting.
-  format:
-    - name: rust-format
-      command: "cargo fmt --all"
-      paths: ["**/*.rs"]
-      gate: rust-format
-    - name: python-format
-      command: "black . .mintswarm/dogfood/github/linux/yq .mintswarm/dogfood/msw-vcs .mintswarm/dogfood/hooks/pre-commit"
-      paths: ["**/*.py", ".mintswarm/dogfood/github/linux/yq", ".mintswarm/dogfood/msw-vcs", ".mintswarm/dogfood/hooks/pre-commit"]
-      gate: python-format
-    - name: typescript-format
-      command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --write ."
-      paths: ["web/**"]
-      gate: typescript-format
-  report:                            # read by the runner (report-gates.py), never by agents
-    formats: [ctrf]                  # ctrf is always written; add a converter's format, e.g. junit (built in)
-    # converters:                    # repository converters, contract in .mintswarm/dogfood/report-gates.py
-    #   sarif: { command: [python3, .mintswarm/reporters/ctrf-to-sarif.py], extension: sarif }
 
 # Tenet packs this repository imports (#705): statements, facts and checks that steer the stages
 # producing an artefact and are the lenses of the stages reviewing it. Not read by any stage yet.

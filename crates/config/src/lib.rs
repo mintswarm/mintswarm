@@ -160,8 +160,13 @@ mod tests {
 
     #[test]
     fn path_joins_keys_and_indices() {
-        let path = Path::root().key("gates").key("run").index(3).key("name");
-        assert_eq!(path.to_string(), "gates.run[3].name");
+        let path = Path::root()
+            .key("pipeline")
+            .key("gates")
+            .key("run")
+            .index(3)
+            .key("name");
+        assert_eq!(path.to_string(), "pipeline.gates.run[3].name");
         assert_eq!(Path::root().index(0).to_string(), "[0]");
     }
 

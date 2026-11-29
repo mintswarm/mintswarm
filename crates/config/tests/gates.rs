@@ -1,7 +1,7 @@
-//! `gates.run` and `gates.run_all`: the typed gate entries and the loader's own refusals. The
-//! variants are built from yq's JSON for the repository config. Per-entry cases change entries 0
-//! and 1 (`whitespace` and `agents-drift`), which no `gates.format` entry names, so the
-//! snapshot's formatters keep loading.
+//! `pipeline.gates.run` and `pipeline.gates.run_all`: the typed gate entries and the loader's own
+//! refusals. The variants are built from yq's JSON for the repository config. Per-entry cases
+//! change entries 0 and 1 (`whitespace` and `agents-drift`), which no `pipeline.gates.format`
+//! entry names, so the snapshot's formatters keep loading.
 
 #![cfg(test)]
 
@@ -16,7 +16,7 @@ fn real() -> Value {
 
 fn gates_of(config: &mut Value) -> &mut Map<String, Value> {
     config
-        .pointer_mut("/gates")
+        .pointer_mut("/pipeline/gates")
         .and_then(Value::as_object_mut)
         .expect("the config has a gates mapping")
 }
@@ -28,7 +28,7 @@ fn with_gates(change: impl FnOnce(&mut Map<String, Value>)) -> Value {
     config
 }
 
-/// The real config with `change` applied to `gates.run[index]`.
+/// The real config with `change` applied to `pipeline.gates.run[index]`.
 fn with_entry(index: usize, change: impl FnOnce(&mut Map<String, Value>)) -> Value {
     with_gates(|gates| {
         let entry = gates
@@ -53,12 +53,12 @@ fn refused(config: Value, path: &str, message: &str) {
     assert_eq!(error.message(), message, "{error}");
 }
 
-/// The snapshot's `gates.run`, each entry as the loader reads it without changes.
+/// The snapshot's `pipeline.gates.run`, each entry as the loader reads it without changes.
 fn snapshot_gates() -> Vec<RunGate> {
     real()
-        .pointer("/gates/run")
+        .pointer("/pipeline/gates/run")
         .and_then(Value::as_array)
-        .expect("the snapshot has gates.run")
+        .expect("the snapshot has pipeline.gates.run")
         .iter()
         .map(|entry| RunGate {
             name: entry["name"].as_str().expect("a name").to_owned(),
@@ -79,7 +79,7 @@ fn gates_load_with_their_fields_in_order() {
         let run = gates
             .get_mut("run")
             .and_then(Value::as_array_mut)
-            .expect("the snapshot has gates.run");
+            .expect("the snapshot has pipeline.gates.run");
         run[0]["paths"] = json!(["**/*.rs", "docs/**"]);
         run[1]["timeout"] = json!(60);
         gates.insert(
@@ -96,7 +96,7 @@ fn gates_load_with_their_fields_in_order() {
     assert_eq!(loaded.gates()[0].name, "whitespace");
     assert_eq!(
         loaded.gates()[0].command,
-        "git diff --check origin/master...HEAD"
+        "python3 -I .mintswarm/dogfood/project-setup.py diff-check"
     );
     assert_eq!(loaded.gates()[0].timeout, 1800);
     assert_eq!(loaded.gates()[1].paths, None);
@@ -127,7 +127,7 @@ fn paths_must_be_a_non_empty_list_of_non_empty_strings() {
             with_entry(0, |entry| {
                 entry.insert("paths".to_owned(), value.clone());
             }),
-            "gates.run[0].paths",
+            "pipeline.gates.run[0].paths",
             "must be a non-empty list of non-empty strings",
         );
     }
@@ -139,7 +139,7 @@ fn a_missing_name_is_refused() {
         with_entry(0, |entry| {
             entry.remove("name");
         }),
-        "gates.run[0].name",
+        "pipeline.gates.run[0].name",
         "is missing",
     );
 }
@@ -151,7 +151,7 @@ fn an_empty_name_is_refused() {
             with_entry(0, |entry| {
                 entry.insert("name".to_owned(), json!(value));
             }),
-            "gates.run[0].name",
+            "pipeline.gates.run[0].name",
             "must be a non-empty string",
         );
     }
@@ -163,8 +163,8 @@ fn the_name_gates_matrix_is_reserved() {
         with_entry(0, |entry| {
             entry.insert("name".to_owned(), json!("gates-matrix"));
         }),
-        "gates.run[0].name",
-        "gates-matrix is reserved for the CI job that reads gates.run",
+        "pipeline.gates.run[0].name",
+        "gates-matrix is reserved for the CI job that reads pipeline.gates.run",
     );
 }
 
@@ -174,8 +174,8 @@ fn a_name_given_twice_is_refused() {
         with_entry(1, |entry| {
             entry.insert("name".to_owned(), json!("whitespace"));
         }),
-        "gates.run[1].name",
-        "whitespace is already the name of gates.run[0]",
+        "pipeline.gates.run[1].name",
+        "whitespace is already the name of pipeline.gates.run[0]",
     );
 }
 
@@ -185,7 +185,7 @@ fn a_missing_command_is_refused() {
         with_entry(0, |entry| {
             entry.remove("command");
         }),
-        "gates.run[0].command",
+        "pipeline.gates.run[0].command",
         "is missing",
     );
 }
@@ -197,7 +197,7 @@ fn an_empty_command_is_refused() {
             with_entry(0, |entry| {
                 entry.insert("command".to_owned(), json!(value));
             }),
-            "gates.run[0].command",
+            "pipeline.gates.run[0].command",
             "must be a non-empty string",
         );
     }
@@ -209,7 +209,7 @@ fn an_empty_run_is_refused() {
         with_gates(|gates| {
             gates.insert("run".to_owned(), json!([]));
         }),
-        "gates.run",
+        "pipeline.gates.run",
         "must hold at least one gate",
     );
 }
@@ -220,14 +220,14 @@ fn a_run_in_which_every_entry_has_paths_is_refused() {
         for entry in gates
             .get_mut("run")
             .and_then(Value::as_array_mut)
-            .expect("the snapshot has gates.run")
+            .expect("the snapshot has pipeline.gates.run")
         {
             entry["paths"] = json!(["**"]);
         }
     });
     refused(
         config,
-        "gates.run",
+        "pipeline.gates.run",
         "needs at least one entry without paths, so that a change always selects a gate",
     );
 }
@@ -239,7 +239,7 @@ fn run_all_must_be_a_list_of_non_empty_strings() {
             with_gates(|gates| {
                 gates.insert("run_all".to_owned(), value.clone());
             }),
-            "gates.run_all",
+            "pipeline.gates.run_all",
             "must be a list of non-empty strings",
         );
     }
@@ -251,7 +251,7 @@ fn formatters_need_their_gates_when_run_is_null() {
         gates.insert("run".to_owned(), Value::Null);
     });
     let error = load(config).expect_err("the config is refused");
-    assert_eq!(error.path(), "gates.format[0].gate", "{error}");
+    assert_eq!(error.path(), "pipeline.gates.format[0].gate", "{error}");
 }
 
 #[test]
@@ -274,11 +274,12 @@ fn an_absent_or_null_run_loads_with_no_gates() {
 fn an_absent_or_null_gates_loads_with_no_gates() {
     let mut absent = real();
     absent
-        .as_object_mut()
-        .expect("the config is a mapping")
+        .pointer_mut("/pipeline")
+        .and_then(Value::as_object_mut)
+        .expect("the config has a pipeline mapping")
         .remove("gates");
     let mut null = real();
-    null["gates"] = Value::Null;
+    null["pipeline"]["gates"] = Value::Null;
     for config in [absent, null] {
         let loaded = load(config).expect("the config loads");
         assert!(loaded.gates().is_empty());

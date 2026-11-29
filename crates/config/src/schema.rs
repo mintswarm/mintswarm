@@ -12,15 +12,25 @@
 //! `tests/conformance/tracker-state.json` hold it and `settings` to the same outcome and key
 //! path.
 //!
+//! The stage settings sit under `pipeline`, which holds two kinds of key: the shared keys
+//! `agent`, `clear`, `reviewers` and `non_production`, owned by no stage, and one optional block
+//! per [`Stage`], keyed by [`Stage::name`]. A block is a mapping or null, null reading as an
+//! empty block that is present. Each block allows `agent`, which falls back key by key to
+//! `pipeline.agent`, and the stage's own keys, which `block_keys` gives: `pipeline.design.store`,
+//! `pipeline.plan.approval`, `pipeline.gates.*`, `pipeline.review.{max_rounds,dependencies}` and
+//! `pipeline.landing.*`. `pipeline.plan.approval` is required, and `pipeline.review.max_rounds`
+//! is required whenever `pipeline.review` is present.
+//!
 //! The loader is stricter than the dogfood tools. They read only the keys they use and coerce
 //! some mismatched types; this module checks every key and rejects each mismatch instead. A
 //! config the tools accept can therefore fail here, for example:
 //!
-//! - a non-string `agents.stages.<stage>.effort`, which `landing/decision.py` reads as none;
-//! - a stage name under `agents.stages` that is not a stage, which the tools never look up;
-//! - a non-string `gates.run[].name`, which `plan-approval/floor.py` tolerates;
-//! - `gates.report.converters: []`, which `report-gates.py` reads as empty;
-//! - a key under `pipeline.dependencies` other than `review`, which `new-packages.py` ignores;
+//! - a non-string `pipeline.<stage>.agent.effort`, which `landing/decision.py` reads as none;
+//! - a `pipeline` key that is neither a stage nor a shared key, which the tools never look up;
+//! - a non-string `pipeline.gates.run[].name`, which `plan-approval/floor.py` tolerates;
+//! - `pipeline.gates.report.converters: []`, which `report-gates.py` reads as empty;
+//! - a key under `pipeline.review` other than `agent`, `max_rounds` and `dependencies`, which
+//!   `new-packages.py` ignores;
 //! - a `field_id` under `tracker.state`, `tracker.plan_verdict`, `tracker.decomp_verdict` or
 //!   `tracker.short_title`, which `msw-state.py` ignores: field ids are resolved per account and
 //!   are not configuration.
@@ -28,19 +38,20 @@
 //! It is looser in one place: a missing `tracker.ingest.match` reads as `any`, where
 //! `trusted_ingest` reports it as not any or all.
 //!
-//! The `gates.format` check is the loader's own: no dogfood tool checks it.
+//! The `pipeline.gates.format` check is the loader's own: no dogfood tool checks it.
 //!
-//! The `gates.run` and `gates.run_all` checks below are the loader's own: no dogfood floor
-//! refuses them on load. The loader refuses:
+//! The `pipeline.gates.run` and `pipeline.gates.run_all` checks below are the loader's own: no
+//! dogfood floor refuses them on load. The loader refuses:
 //!
-//! - a `gates.run[].name` that is missing or empty;
-//! - the reserved name `gates-matrix`, kept for the CI job that reads `gates.run`;
-//! - a name given to two `gates.run` entries;
-//! - an empty `gates.run[].command`, empty after trim included;
-//! - a `gates.run[].paths` that is not a non-empty list of non-empty strings;
-//! - a `gates.run_all` that is not a list of non-empty strings;
-//! - `gates.run: []`;
-//! - a `gates.run` in which every entry has `paths`, since a change must always select a gate.
+//! - a `pipeline.gates.run[].name` that is missing or empty;
+//! - the reserved name `gates-matrix`, kept for the CI job that reads `pipeline.gates.run`;
+//! - a name given to two `pipeline.gates.run` entries;
+//! - an empty `pipeline.gates.run[].command`, empty after trim included;
+//! - a `pipeline.gates.run[].paths` that is not a non-empty list of non-empty strings;
+//! - a `pipeline.gates.run_all` that is not a list of non-empty strings;
+//! - `pipeline.gates.run: []`;
+//! - a `pipeline.gates.run` in which every entry has `paths`, since a change must always select
+//!   a gate.
 //!
 //! The `tracker.actions` check is the loader's own as well. When present, the table holds a row
 //! for every [`Action`], each with a `people` rule allowed for that row and an `apps` list that
@@ -98,7 +109,7 @@ impl Mode {
     ];
 }
 
-/// `gates.summary`: whether an agent summarises gate failures.
+/// `pipeline.gates.summary`: whether an agent summarises gate failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatesSummary {
     /// An agent summarises them.
@@ -107,7 +118,7 @@ pub enum GatesSummary {
     Off,
 }
 
-/// `pipeline.dependencies.review`: whether new and upgraded packages are judged.
+/// `pipeline.review.dependencies`: whether new and upgraded packages are judged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DependencyReview {
     /// The review stage judges each one.
@@ -116,7 +127,7 @@ pub enum DependencyReview {
     Off,
 }
 
-/// `pipeline.review.clear`: the lowest finding severity that must be cleared before a PR is
+/// `pipeline.clear`: the lowest finding severity that must be cleared before a PR is
 /// ready, as the dogfood readiness check's `review_config` accepts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReviewClear {
@@ -148,7 +159,7 @@ pub struct RequireHuman {
     pub paths: Vec<String>,
 }
 
-/// `pipeline.plan_approval.limits`.
+/// `pipeline.plan.approval.limits`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Files a plan may touch.
@@ -159,7 +170,7 @@ pub struct Limits {
     pub new_files: u64,
 }
 
-/// One component's entry in `pipeline.plan_approval.limits_by_component`.
+/// One component's entry in `pipeline.plan.approval.limits_by_component`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LimitOverrides {
     /// Overrides `limits.files`.
@@ -170,7 +181,7 @@ pub struct LimitOverrides {
     pub new_files: Option<u64>,
 }
 
-/// `pipeline.plan_approval`.
+/// `pipeline.plan.approval`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanApproval {
     /// `mode`.
@@ -183,8 +194,6 @@ pub struct PlanApproval {
     pub limits: Limits,
     /// `limits_by_component`, by component name.
     pub limits_by_component: BTreeMap<String, LimitOverrides>,
-    /// `non_production`, the floor's built-in globs when absent.
-    pub non_production: Vec<String>,
 }
 
 /// `pipeline.landing`.
@@ -200,7 +209,7 @@ pub struct Landing {
     pub min_confidence: u64,
 }
 
-/// One `gates.format` entry: a formatter and the paths it formats.
+/// One `pipeline.gates.format` entry: a formatter and the paths it formats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Formatter {
     /// `name`, unique among the entries.
@@ -209,14 +218,14 @@ pub struct Formatter {
     pub command: String,
     /// `paths`, a non-empty list of path globs.
     pub paths: Vec<String>,
-    /// `gate`, the name of the `gates.run` entry that checks the formatting.
+    /// `gate`, the name of the `pipeline.gates.run` entry that checks the formatting.
     pub gate: String,
 }
 
-/// One `gates.run` entry.
+/// One `pipeline.gates.run` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunGate {
-    /// `name`: a non-empty string, unique within `gates.run`, and never `gates-matrix`.
+    /// `name`: a non-empty string, unique within `pipeline.gates.run`, and never `gates-matrix`.
     pub name: String,
     /// `command`: a non-empty string that splits as a shell command line.
     pub command: String,
@@ -232,6 +241,7 @@ pub struct RunGate {
 pub struct RepoConfig {
     value: Value,
     plan_approval: PlanApproval,
+    non_production: Vec<String>,
     landing: Landing,
     dependency_review: DependencyReview,
     review_max_rounds: Option<u64>,
@@ -257,13 +267,13 @@ pub struct Component {
     pub profile: Profile,
 }
 
-/// The lowest, and default, `pipeline.plan_approval.min_confidence`, and the lowest landing one.
+/// The lowest, and default, `pipeline.plan.approval.min_confidence`, and the lowest landing one.
 const MIN_CONFIDENCE: u64 = 90;
 /// The default `pipeline.landing.min_confidence`.
 const LANDING_MIN_CONFIDENCE: u64 = 95;
 /// The limit names, in the floor's order.
 const LIMITS: [&str; 3] = ["files", "lines", "new_files"];
-/// `pipeline.plan_approval.non_production` when absent.
+/// `pipeline.non_production` when absent.
 const NON_PRODUCTION: [&str; 9] = [
     "**/tests/**",
     "**/*selftest*",
@@ -275,10 +285,38 @@ const NON_PRODUCTION: [&str; 9] = [
     "**/Cargo.lock",
     "**/pnpm-lock.yaml",
 ];
-/// The `gates.run[].timeout`, in seconds, that an entry without one gets.
+/// The `pipeline.gates.run[].timeout`, in seconds, that an entry without one gets.
 const DEFAULT_GATE_TIMEOUT_S: u64 = 1800;
 /// The report formats with a built-in converter, besides `ctrf`.
 const BUILT_IN_FORMATS: [&str; 1] = ["junit"];
+/// The `pipeline` keys owned by no stage. No [`Stage`] is named after one of them.
+const SHARED_KEYS: [&str; 4] = ["agent", "clear", "reviewers", "non_production"];
+/// The keys of an agent choice, `pipeline.agent` and each block's `agent`.
+const AGENT_KEYS: [&str; 3] = ["harness", "model", "effort"];
+
+/// The keys `pipeline.<stage>` allows: `agent` and the stage's own keys.
+fn block_keys(stage: Stage) -> &'static [&'static str] {
+    match stage {
+        Stage::Analyse => &["agent"],
+        Stage::Design => &["agent", "store"],
+        Stage::Decompose => &["agent"],
+        Stage::Plan => &["agent", "approval"],
+        Stage::Assess => &["agent"],
+        Stage::Implement => &["agent"],
+        Stage::Address => &["agent"],
+        Stage::Gates => &[
+            "agent", "tests", "run", "run_all", "summary", "report", "format",
+        ],
+        Stage::Review => &["agent", "max_rounds", "dependencies"],
+        Stage::Landing => &[
+            "agent",
+            "mode",
+            "require_human",
+            "footprint",
+            "min_confidence",
+        ],
+    }
+}
 
 /// Parse and validate a repository config, with the registered roles.
 pub fn load_repo_config(text: &str) -> Result<RepoConfig, Error> {
@@ -311,12 +349,9 @@ impl RepoConfig {
             &root,
             &[
                 "tracker",
-                "design",
                 "components",
                 "shared",
-                "agents",
                 "pipeline",
-                "gates",
                 "metrics",
                 "tenets",
             ],
@@ -325,47 +360,59 @@ impl RepoConfig {
             Some(tracker) => check_tracker(tracker, &root.key("tracker"), roles)?,
             None => (Trust::default(), None, ActionTable::default()),
         };
-        if let Some(design) = top.get("design") {
-            strings_only(design, &root.key("design"), &["store"], &[])?;
-        }
         let (components, parsed_components) =
             check_components(top.get("components"), &root.key("components"))?;
         optional_string_list(top.get("shared"), &root.key("shared"))?;
-        if let Some(agents) = top.get("agents") {
-            check_agents(agents, &root.key("agents"))?;
-        }
 
         let pipeline_path = root.key("pipeline");
         let pipeline = match top.get("pipeline") {
             Some(pipeline @ Value::Object(_)) => mapping(pipeline, &pipeline_path)?,
             _ => {
                 return Err(Error::schema(
-                    &pipeline_path.key("plan_approval"),
+                    &pipeline_path.key("plan").key("approval"),
                     "is missing",
                 ));
             }
         };
-        known(
-            pipeline,
-            &pipeline_path,
-            &["plan_approval", "landing", "dependencies", "review"],
+        let empty = Map::new();
+        let blocks = check_pipeline_keys(pipeline, &pipeline_path, &empty)?;
+        let block = |stage: Stage| blocks.get(&stage).copied();
+        let block_path = |stage: Stage| pipeline_path.key(stage.name());
+        check_agents(pipeline, &pipeline_path, &blocks)?;
+        if let Some(store) = block(Stage::Design).and_then(|design| design.get("store")) {
+            string(store, &block_path(Stage::Design).key("store"))?;
+        }
+        let plan_approval = check_plan_approval(
+            block(Stage::Plan),
+            &block_path(Stage::Plan).key("approval"),
+            components,
         )?;
-        let plan_approval = check_plan_approval(pipeline, &pipeline_path, components)?;
-        let landing = check_landing(pipeline, &pipeline_path, components)?;
-        let dependency_review = check_dependencies(pipeline, &pipeline_path)?;
-        let (review_max_rounds, review_clear) = check_review(pipeline, &pipeline_path)?;
+        let non_production = match pipeline.get("non_production") {
+            None => NON_PRODUCTION.iter().map(|&glob| glob.to_owned()).collect(),
+            Some(value) => string_list(value, &pipeline_path.key("non_production"))?,
+        };
+        let landing = check_landing(
+            block(Stage::Landing),
+            &block_path(Stage::Landing),
+            components,
+        )?;
+        let dependency_review =
+            check_dependencies(block(Stage::Review), &block_path(Stage::Review))?;
+        let (review_max_rounds, review_clear) =
+            check_review(pipeline, &pipeline_path, block(Stage::Review))?;
         let Gates {
             summary: gates_summary,
             formatters,
             run: gates,
             run_all,
-        } = check_gates(top.get("gates"), &root.key("gates"))?;
+        } = check_gates(block(Stage::Gates), &block_path(Stage::Gates))?;
         let activity_rules = check_metrics(top.get("metrics"), &root.key("metrics"))?;
         let tenets = check_tenets(top.get("tenets"), &root.key("tenets"))?;
 
         Ok(RepoConfig {
             value,
             plan_approval,
+            non_production,
             landing,
             dependency_review,
             review_max_rounds,
@@ -388,9 +435,15 @@ impl RepoConfig {
         &self.value
     }
 
-    /// `pipeline.plan_approval`.
+    /// `pipeline.plan.approval`.
     pub fn plan_approval(&self) -> &PlanApproval {
         &self.plan_approval
+    }
+
+    /// `pipeline.non_production`, the paths whose lines are not production lines; the floor's
+    /// built-in globs when absent.
+    pub fn non_production(&self) -> &[String] {
+        &self.non_production
     }
 
     /// `pipeline.landing`.
@@ -398,7 +451,7 @@ impl RepoConfig {
         &self.landing
     }
 
-    /// `pipeline.dependencies.review`, `off` when absent.
+    /// `pipeline.review.dependencies`, `off` when absent.
     pub fn dependency_review(&self) -> DependencyReview {
         self.dependency_review
     }
@@ -408,27 +461,27 @@ impl RepoConfig {
         self.review_max_rounds
     }
 
-    /// `pipeline.review.clear`, `major` when absent.
+    /// `pipeline.clear`, `major` when absent.
     pub fn review_clear(&self) -> ReviewClear {
         self.review_clear
     }
 
-    /// `gates.summary`, `off` when absent.
+    /// `pipeline.gates.summary`, `off` when absent.
     pub fn gates_summary(&self) -> GatesSummary {
         self.gates_summary
     }
 
-    /// `gates.format`, empty when absent, null or empty.
+    /// `pipeline.gates.format`, empty when absent, null or empty.
     pub fn formatters(&self) -> &[Formatter] {
         &self.formatters
     }
 
-    /// `gates.run`, in config order; empty when absent or null.
+    /// `pipeline.gates.run`, in config order; empty when absent or null.
     pub fn gates(&self) -> &[RunGate] {
         &self.gates
     }
 
-    /// `gates.run_all`; empty when absent, null or empty.
+    /// `pipeline.gates.run_all`; empty when absent, null or empty.
     pub fn run_all(&self) -> &[String] {
         &self.run_all
     }
@@ -1080,21 +1133,49 @@ fn check_profile(map: &Map<String, Value>, path: &Path) -> Result<Profile, Error
     serde_json::from_value(Value::Object(profile)).map_err(|e| Error::schema(path, e.to_string()))
 }
 
-fn check_agents(value: &Value, path: &Path) -> Result<(), Error> {
-    let agents = mapping(value, path)?;
-    known(agents, path, &["default", "stages"])?;
-    let choice = ["harness", "model", "effort"];
-    if let Some(default) = agents.get("default") {
-        strings_only(default, &path.key("default"), &choice, &[])?;
+/// The `pipeline` keys, each a shared key or a stage: the stage blocks by stage, a null block
+/// reading as `empty`, with each block's keys checked against [`block_keys`].
+fn check_pipeline_keys<'a>(
+    pipeline: &'a Map<String, Value>,
+    path: &Path,
+    empty: &'a Map<String, Value>,
+) -> Result<BTreeMap<Stage, &'a Map<String, Value>>, Error> {
+    let mut blocks = BTreeMap::new();
+    for (key, value) in pipeline {
+        if SHARED_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let block_path = path.key(key);
+        let Some(stage) = Stage::from_name(key) else {
+            return Err(Error::schema(&block_path, "unknown key"));
+        };
+        let block = match value {
+            Value::Null => empty,
+            value => mapping(value, &block_path)?,
+        };
+        known(block, &block_path, block_keys(stage))?;
+        blocks.insert(stage, block);
     }
-    if let Some(stages) = agents.get("stages") {
-        let stages_path = path.key("stages");
-        for (stage, value) in mapping(stages, &stages_path)? {
-            let stage_path = stages_path.key(stage);
-            if Stage::from_name(stage).is_none() {
-                return Err(Error::schema(&stage_path, "unknown key"));
-            }
-            strings_only(value, &stage_path, &choice, &[])?;
+    Ok(blocks)
+}
+
+/// `pipeline.agent` and each block's `agent`, the strings of an agent choice.
+fn check_agents(
+    pipeline: &Map<String, Value>,
+    path: &Path,
+    blocks: &BTreeMap<Stage, &Map<String, Value>>,
+) -> Result<(), Error> {
+    if let Some(default) = pipeline.get("agent") {
+        strings_only(default, &path.key("agent"), &AGENT_KEYS, &[])?;
+    }
+    for (stage, block) in blocks {
+        if let Some(agent) = block.get("agent") {
+            strings_only(
+                agent,
+                &path.key(stage.name()).key("agent"),
+                &AGENT_KEYS,
+                &[],
+            )?;
         }
     }
     Ok(())
@@ -1141,25 +1222,24 @@ fn require_human(
     })
 }
 
+/// `pipeline.plan.approval`, at `path`, from the `plan` block when there is one.
 fn check_plan_approval(
-    pipeline: &Map<String, Value>,
-    pipeline_path: &Path,
+    plan: Option<&Map<String, Value>>,
+    path: &Path,
     components: &Map<String, Value>,
 ) -> Result<PlanApproval, Error> {
-    let path = pipeline_path.key("plan_approval");
-    let approval = match pipeline.get("plan_approval") {
-        Some(value) => mapping(value, &path)?,
-        None => return Err(Error::schema(&path, "is missing")),
+    let approval = match plan.and_then(|plan| plan.get("approval")) {
+        Some(value) => mapping(value, path)?,
+        None => return Err(Error::schema(path, "is missing")),
     };
     known(
         approval,
-        &path,
+        path,
         &[
             "mode",
             "require_human",
             "limits",
             "min_confidence",
-            "non_production",
             "limits_by_component",
         ],
     )?;
@@ -1199,11 +1279,6 @@ fn check_plan_approval(
         new_files,
     };
 
-    let non_production = match approval.get("non_production") {
-        None => NON_PRODUCTION.iter().map(|&glob| glob.to_owned()).collect(),
-        Some(value) => string_list(value, &path.key("non_production"))?,
-    };
-
     let by_path = path.key("limits_by_component");
     let mut limits_by_component = BTreeMap::new();
     if let Some(value) = approval.get("limits_by_component") {
@@ -1234,25 +1309,18 @@ fn check_plan_approval(
         require_human,
         limits,
         limits_by_component,
-        non_production,
     })
 }
 
+/// `pipeline.landing`, at `path`, whose keys [`check_pipeline_keys`] has checked.
 fn check_landing(
-    pipeline: &Map<String, Value>,
-    pipeline_path: &Path,
+    landing: Option<&Map<String, Value>>,
+    path: &Path,
     components: &Map<String, Value>,
 ) -> Result<Landing, Error> {
-    let path = pipeline_path.key("landing");
-    let landing = match pipeline.get("landing") {
-        Some(value) => mapping(value, &path)?,
-        None => return Err(Error::schema(&path, "is missing")),
+    let Some(landing) = landing else {
+        return Err(Error::schema(path, "is missing"));
     };
-    known(
-        landing,
-        &path,
-        &["mode", "require_human", "footprint", "min_confidence"],
-    )?;
     let mode = mode(landing.get("mode"), &path.key("mode"))?;
     let require_human = require_human(
         landing.get("require_human"),
@@ -1296,41 +1364,33 @@ fn check_landing(
     })
 }
 
+/// `pipeline.review.dependencies`, from the `review` block at `path` when there is one.
 fn check_dependencies(
-    pipeline: &Map<String, Value>,
-    pipeline_path: &Path,
+    review: Option<&Map<String, Value>>,
+    path: &Path,
 ) -> Result<DependencyReview, Error> {
-    let path = pipeline_path.key("dependencies");
-    let dependencies = match pipeline.get("dependencies") {
-        None | Some(Value::Null) => return Ok(DependencyReview::Off),
-        Some(value) => mapping(value, &path)?,
-    };
-    known(dependencies, &path, &["review"])?;
-    match dependencies.get("review") {
+    match review.and_then(|review| review.get("dependencies")) {
         None | Some(Value::Null) => Ok(DependencyReview::Off),
         Some(Value::String(value)) if value == "off" => Ok(DependencyReview::Off),
         Some(Value::String(value)) if value == "agent" => Ok(DependencyReview::Agent),
         Some(value) => Err(Error::schema(
-            &path.key("review"),
+            &path.key("dependencies"),
             format!("must be agent or off, not {value}"),
         )),
     }
 }
 
+/// `pipeline.reviewers`, `pipeline.clear` and, when the `review` block is present,
+/// `pipeline.review.max_rounds`, which it requires.
 fn check_review(
     pipeline: &Map<String, Value>,
     pipeline_path: &Path,
+    review: Option<&Map<String, Value>>,
 ) -> Result<(Option<u64>, ReviewClear), Error> {
-    let path = pipeline_path.key("review");
-    let Some(value) = pipeline.get("review") else {
-        return Ok((None, ReviewClear::Major));
-    };
-    let review = mapping(value, &path)?;
-    known(review, &path, &["max_rounds", "reviewers", "clear"])?;
-    if let Some(reviewers) = review.get("reviewers") {
-        string_list(reviewers, &path.key("reviewers"))?;
+    if let Some(reviewers) = pipeline.get("reviewers") {
+        string_list(reviewers, &pipeline_path.key("reviewers"))?;
     }
-    let clear = match review.get("clear") {
+    let clear = match pipeline.get("clear") {
         None | Some(Value::Null) => ReviewClear::Major,
         Some(value) => value
             .as_str()
@@ -1342,11 +1402,15 @@ fn check_review(
             })
             .ok_or_else(|| {
                 Error::schema(
-                    &path.key("clear"),
+                    &pipeline_path.key("clear"),
                     format!("must be blocker, major, minor or nit, not {value}"),
                 )
             })?,
     };
+    let Some(review) = review else {
+        return Ok((None, clear));
+    };
+    let path = pipeline_path.key("review");
     let max_rounds = match review.get("max_rounds") {
         Some(value) => bounded(value, &path.key("max_rounds"), 1, None)?,
         None => return Err(Error::schema(&path.key("max_rounds"), "is missing")),
@@ -1354,7 +1418,7 @@ fn check_review(
     Ok((Some(max_rounds), clear))
 }
 
-/// What `check_gates` reads from `gates`.
+/// What `check_gates` reads from `pipeline.gates`.
 struct Gates {
     summary: GatesSummary,
     formatters: Vec<Formatter>,
@@ -1362,23 +1426,17 @@ struct Gates {
     run_all: Vec<String>,
 }
 
-fn check_gates(value: Option<&Value>, path: &Path) -> Result<Gates, Error> {
-    let gates = match value {
-        None | Some(Value::Null) => {
-            return Ok(Gates {
-                summary: GatesSummary::Off,
-                formatters: Vec::new(),
-                run: Vec::new(),
-                run_all: Vec::new(),
-            });
-        }
-        Some(value) => mapping(value, path)?,
+/// `pipeline.gates`, at `path`, whose keys [`check_pipeline_keys`] has checked; absent reads
+/// as empty.
+fn check_gates(gates: Option<&Map<String, Value>>, path: &Path) -> Result<Gates, Error> {
+    let Some(gates) = gates else {
+        return Ok(Gates {
+            summary: GatesSummary::Off,
+            formatters: Vec::new(),
+            run: Vec::new(),
+            run_all: Vec::new(),
+        });
     };
-    known(
-        gates,
-        path,
-        &["tests", "run", "run_all", "summary", "report", "format"],
-    )?;
     match gates.get("tests") {
         None | Some(Value::Null) => {}
         Some(value) => {
@@ -1437,7 +1495,8 @@ fn check_gates(value: Option<&Value>, path: &Path) -> Result<Gates, Error> {
     })
 }
 
-/// `gates.format`, absent or null reading as empty, each entry naming a `gates.run` entry.
+/// `pipeline.gates.format`, absent or null reading as empty, each entry naming a
+/// `pipeline.gates.run` entry.
 fn check_formatters(
     value: Option<&Value>,
     path: &Path,
@@ -1509,7 +1568,7 @@ fn check_formatter(
     if !gates.contains(&gate.as_str()) {
         return Err(Error::schema(
             &gate_path,
-            format!("formatter {name} names gate {gate}, which is no gates.run entry"),
+            format!("formatter {name} names gate {gate}, which is no pipeline.gates.run entry"),
         ));
     }
 
@@ -1521,8 +1580,9 @@ fn check_formatter(
     })
 }
 
-/// A list of non-empty glob strings, as `gates.format[].paths`, `gates.run[].paths` and
-/// `gates.run_all` hold; an empty list is refused unless `allow_empty` is set.
+/// A list of non-empty glob strings, as `pipeline.gates.format[].paths`,
+/// `pipeline.gates.run[].paths` and `pipeline.gates.run_all` hold; an empty list is refused
+/// unless `allow_empty` is set.
 fn glob_list(value: &Value, path: &Path, allow_empty: bool) -> Result<Vec<String>, Error> {
     let error = || {
         let message = if allow_empty {
@@ -1544,7 +1604,7 @@ fn glob_list(value: &Value, path: &Path, allow_empty: bool) -> Result<Vec<String
         .collect()
 }
 
-/// One `gates.run` entry, `earlier` holding the entries before it.
+/// One `pipeline.gates.run` entry, `earlier` holding the entries before it.
 fn check_gate(
     gate: &Value,
     list: &Path,
@@ -1569,7 +1629,7 @@ fn check_gate(
     if name == "gates-matrix" {
         return Err(Error::schema(
             &name_path,
-            "gates-matrix is reserved for the CI job that reads gates.run",
+            "gates-matrix is reserved for the CI job that reads pipeline.gates.run",
         ));
     }
     if let Some(other) = earlier.iter().position(|gate| gate.name == name) {
@@ -1708,7 +1768,19 @@ fn check_converter(name: &str, value: &Value, path: &Path) -> Result<(), Error> 
 
 #[cfg(test)]
 mod tests {
-    use super::format_name;
+    use super::{SHARED_KEYS, format_name};
+    use crate::Stage;
+
+    #[test]
+    fn shared_keys_are_no_stage_names() {
+        for stage in Stage::ALL {
+            assert!(
+                !SHARED_KEYS.contains(&stage.name()),
+                "the stage {} is named after a shared pipeline key",
+                stage.name()
+            );
+        }
+    }
 
     #[test]
     fn format_names() {

@@ -174,16 +174,18 @@
       }
     }
   },
-  "design": {
-    "store": "issue_artifacts"
-  },
   "components": {
     "api": {
       "description": "contracts: proto definitions, generated OpenAPI and JSON Schemas, generated Rust code",
       "paths": [
         "api/**",
         "crates/proto/**"
-      ]
+      ],
+      "system": {
+        "lang": [
+          "rust"
+        ]
+      }
     },
     "domain": {
       "description": "shared model and configuration types used by control plane and runner",
@@ -191,23 +193,41 @@
         "crates/domain/**",
         "crates/config/**",
         "crates/rules/**",
-        "crates/github/**"
-      ]
+        "crates/github/**",
+        "crates/tenets/**",
+        "crates/glossary/**"
+      ],
+      "system": {
+        "lang": [
+          "rust"
+        ]
+      }
     },
     "core": {
       "description": "control plane: store, scheduler, ingest, event log, tracker adapters, HTTP transcoding, server binary",
       "paths": [
         "crates/core/**",
         "crates/server/**"
-      ]
+      ],
+      "system": {
+        "lang": [
+          "rust"
+        ]
+      }
     },
     "runner": {
-      "description": "runner daemon: stream client, worktrees, harness adapters, job MCP, gates, pusher; built-in probes and language-server definitions",
+      "description": "runner daemon: stream client, worktrees, harness adapters, job MCP, gates, pusher; built-in probes, language-server definitions and default activity rules",
       "paths": [
         "crates/runner/**",
         "defaults/probes/**",
-        "defaults/lsp/**"
-      ]
+        "defaults/lsp/**",
+        "defaults/activity/**"
+      ],
+      "system": {
+        "lang": [
+          "rust"
+        ]
+      }
     },
     "console-mcp": {
       "description": "console MCP server used from people's own agent sessions",
@@ -219,20 +239,37 @@
       "description": "the mintswarm command-line client",
       "paths": [
         "crates/cli/**"
-      ]
+      ],
+      "system": {
+        "lang": [
+          "rust"
+        ]
+      }
     },
     "web": {
       "description": "web UI and its generated API client",
       "paths": [
         "web/**"
-      ]
+      ],
+      "system": {
+        "lang": [
+          "typescript"
+        ],
+        "framework": [
+          "react"
+        ]
+      }
     },
     "agents": {
-      "description": "stage agent definitions, stage conventions, prompt templates and the dogfooding glue",
+      "description": "stage agent definitions, stage conventions, local tenets, the glossary, prompt templates and the dogfooding glue",
       "paths": [
         ".claude/agents/**",
         ".mintswarm/stages.md",
         ".mintswarm/stages/**",
+        ".mintswarm/tenets.yaml",
+        ".mintswarm/tenets/**",
+        ".mintswarm/glossary.yaml",
+        ".mintswarm/glossary/**",
         ".mintswarm/dogfood/**",
         "defaults/prompts/**",
         "defaults/packs/**",
@@ -255,7 +292,12 @@
         ".github/**",
         "tests/**",
         "Makefile"
-      ]
+      ],
+      "system": {
+        "lang": [
+          "rust"
+        ]
+      }
     },
     "docs": {
       "description": "architecture documents, guides and the repository's top-level documents",
@@ -284,71 +326,265 @@
     ".shellcheckrc",
     "docs/architecture/repository-layout.md"
   ],
-  "agents": {
-    "default": {
+  "pipeline": {
+    "agent": {
       "harness": "claude",
       "model": "opus",
       "effort": "high"
     },
-    "stages": {
-      "assess": {
+    "clear": "nit",
+    "reviewers": [
+      "zmij"
+    ],
+    "non_production": [
+      "**/tests/**",
+      "**/*selftest*",
+      "**/test_*.py",
+      "**/*_test.*",
+      "**/*.test.*",
+      "**/*.spec.*",
+      "**/fixtures/**",
+      "**/Cargo.lock",
+      "**/pnpm-lock.yaml",
+      ".claude/agents/msw-*.md"
+    ],
+    "design": {
+      "store": "issue_artifacts"
+    },
+    "plan": {
+      "approval": {
+        "mode": "shadow",
+        "require_human": {
+          "components": [
+            "agents"
+          ],
+          "paths": [
+            ".mintswarm/config.yaml",
+            ".mintswarm/dogfood/github/**",
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".github/workflows/**"
+          ]
+        },
+        "limits": {
+          "files": 10,
+          "lines": 300,
+          "new_files": 3
+        },
+        "limits_by_component": {
+          "domain": {
+            "lines": 2000,
+            "files": 15,
+            "new_files": 12
+          },
+          "runner": {
+            "lines": 2000,
+            "files": 15,
+            "new_files": 12
+          }
+        }
+      }
+    },
+    "assess": {
+      "agent": {
         "model": "sonnet"
-      },
-      "landing": {
-        "model": "sonnet"
-      },
-      "gates": {
+      }
+    },
+    "gates": {
+      "agent": {
         "model": "sonnet",
         "effort": "low"
-      }
-    }
-  },
-  "pipeline": {
-    "plan_approval": {
-      "mode": "shadow",
-      "require_human": {
-        "components": [
-          "agents"
-        ],
-        "paths": [
-          ".mintswarm/config.yaml",
-          ".mintswarm/dogfood/github/**",
-          "AGENTS.md",
-          "CLAUDE.md",
-          ".github/workflows/**"
-        ]
       },
-      "limits": {
-        "files": 10,
-        "lines": 300,
-        "new_files": 3
-      },
-      "limits_by_component": {
-        "domain": {
-          "lines": 2000,
-          "files": 15,
-          "new_files": 12
+      "tests": "selftests",
+      "run": [
+        {
+          "name": "whitespace",
+          "command": "python3 -I .mintswarm/dogfood/project-setup.py diff-check"
         },
-        "runner": {
-          "lines": 2000,
-          "files": 15,
-          "new_files": 12
+        {
+          "name": "agents-drift",
+          "command": "python3 .mintswarm/dogfood/render-agents.py --check"
+        },
+        {
+          "name": "packs-check",
+          "command": "python3 -I .mintswarm/dogfood/project-setup.py packs-check"
+        },
+        {
+          "name": "packs-selftest",
+          "command": "python3 .mintswarm/dogfood/packs/selftest.py"
+        },
+        {
+          "name": "python-format",
+          "command": "black --check . .mintswarm/dogfood/github/linux/yq .mintswarm/dogfood/msw-vcs .mintswarm/dogfood/hooks/pre-commit"
+        },
+        {
+          "name": "shell-lint",
+          "command": "bash .mintswarm/dogfood/shell-lint.sh"
+        },
+        {
+          "name": "save-output-selftest",
+          "command": "python3 .mintswarm/dogfood/save-output-selftest.py"
+        },
+        {
+          "name": "save-output-selftest-rust",
+          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/save-output-selftest.py"
+        },
+        {
+          "name": "msw-vcs-selftest",
+          "command": "python3 .mintswarm/dogfood/msw-vcs-selftest.py"
+        },
+        {
+          "name": "msw-vcs-selftest-rust",
+          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/msw-vcs-selftest.py"
+        },
+        {
+          "name": "plan-approval-selftest",
+          "command": "python3 .mintswarm/dogfood/plan-approval/selftest.py"
+        },
+        {
+          "name": "plan-approval-selftest-rust",
+          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/plan-approval/selftest.py"
+        },
+        {
+          "name": "decomposition-approval-selftest",
+          "command": "python3 .mintswarm/dogfood/decomposition-approval/selftest.py"
+        },
+        {
+          "name": "landing-floor-selftest",
+          "command": "python3 .mintswarm/dogfood/landing/floor-selftest.py"
+        },
+        {
+          "name": "landing-facts-selftest",
+          "command": "python3 .mintswarm/dogfood/landing/facts-selftest.py"
+        },
+        {
+          "name": "landing-judgement-selftest",
+          "command": "python3 .mintswarm/dogfood/landing/judgement-selftest.py"
+        },
+        {
+          "name": "landing-decision-selftest",
+          "command": "python3 .mintswarm/dogfood/landing/decision-selftest.py"
+        },
+        {
+          "name": "github-selftest",
+          "command": "bash .mintswarm/dogfood/github/selftest.sh"
+        },
+        {
+          "name": "ancestor-decisions-selftest",
+          "command": "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py"
+        },
+        {
+          "name": "readiness-selftest",
+          "command": "python3 .mintswarm/dogfood/readiness/selftest.py"
+        },
+        {
+          "name": "rust-format",
+          "command": "cargo fmt --all --check"
+        },
+        {
+          "name": "rust-lint",
+          "command": "cargo clippy --workspace --all-targets -- -D warnings"
+        },
+        {
+          "name": "rust-test",
+          "command": "cargo nextest run --workspace && cargo test --doc --workspace"
+        },
+        {
+          "name": "rust-test-postgres",
+          "command": "cargo nextest run -p mintswarm-core --features pg-tests"
+        },
+        {
+          "name": "schemas-drift",
+          "command": "cargo xtask schemas --check"
+        },
+        {
+          "name": "tenet-imports",
+          "command": "cargo xtask tenet-imports"
+        },
+        {
+          "name": "glossary-check",
+          "command": "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check"
+        },
+        {
+          "name": "proto-lint",
+          "command": "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto"
+        },
+        {
+          "name": "dependencies-selftest",
+          "command": "python3 .mintswarm/dogfood/dependencies/selftest.py"
+        },
+        {
+          "name": "dependencies-prefetch-selftest",
+          "command": "python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py"
+        },
+        {
+          "name": "typescript-typecheck",
+          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/tsc --noEmit"
+        },
+        {
+          "name": "typescript-lint",
+          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/eslint ."
+        },
+        {
+          "name": "typescript-format",
+          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --check ."
+        },
+        {
+          "name": "typescript-test",
+          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web/apps/ui && ./node_modules/.bin/vitest run"
+        },
+        {
+          "name": "commit-selftest",
+          "command": "python3 .mintswarm/dogfood/commit-selftest.py"
+        },
+        {
+          "name": "gate-select-selftest",
+          "command": "python3 .mintswarm/dogfood/gate-select-selftest.py"
         }
-      },
-      "non_production": [
-        "**/tests/**",
-        "**/*selftest*",
-        "**/test_*.py",
-        "**/*_test.*",
-        "**/*.test.*",
-        "**/*.spec.*",
-        "**/fixtures/**",
-        "**/Cargo.lock",
-        "**/pnpm-lock.yaml",
-        ".claude/agents/msw-*.md"
-      ]
+      ],
+      "format": [
+        {
+          "name": "rust-format",
+          "command": "cargo fmt --all",
+          "paths": [
+            "**/*.rs"
+          ],
+          "gate": "rust-format"
+        },
+        {
+          "name": "python-format",
+          "command": "black . .mintswarm/dogfood/github/linux/yq .mintswarm/dogfood/msw-vcs .mintswarm/dogfood/hooks/pre-commit",
+          "paths": [
+            "**/*.py",
+            ".mintswarm/dogfood/github/linux/yq",
+            ".mintswarm/dogfood/msw-vcs",
+            ".mintswarm/dogfood/hooks/pre-commit"
+          ],
+          "gate": "python-format"
+        },
+        {
+          "name": "typescript-format",
+          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --write .",
+          "paths": [
+            "web/**"
+          ],
+          "gate": "typescript-format"
+        }
+      ],
+      "report": {
+        "formats": [
+          "ctrf"
+        ]
+      }
+    },
+    "review": {
+      "max_rounds": 5,
+      "dependencies": "agent"
     },
     "landing": {
+      "agent": {
+        "model": "sonnet"
+      },
       "mode": "shadow",
       "require_human": {
         "paths": [
@@ -363,183 +599,165 @@
       "footprint": {
         "lines_factor": 1.5
       }
-    },
-    "dependencies": {
-      "review": "agent"
-    },
-    "review": {
-      "max_rounds": 5,
-      "reviewers": [
-        "zmij"
-      ],
-      "clear": "nit"
     }
   },
-  "gates": {
-    "tests": "selftests",
-    "run": [
+  "tenets": {
+    "conventions": {
+      "paths": [
+        "AGENTS.md",
+        "docs/conventions/**"
+      ],
+      "precedence": "tenets"
+    },
+    "sources": [
       {
-        "name": "whitespace",
-        "command": "git diff --check origin/master...HEAD"
+        "pack": "@mintswarm/tenets:rust",
+        "from": "git+https://github.com/mintswarm/tenets",
+        "tag": "rust/v0.1.4",
+        "tenets": {
+          "edition-inherited": {
+            "strength": "must"
+          },
+          "lints-in-workspace": {
+            "strength": "must"
+          },
+          "dependencies-in-workspace": {
+            "strength": "must"
+          },
+          "lockfile-committed": {
+            "strength": "must"
+          },
+          "clippy-clean": {
+            "strength": "must"
+          },
+          "narrow-lint-suppression": {
+            "strength": "must"
+          },
+          "typed-errors-in-libraries": {
+            "strength": "must"
+          },
+          "no-unwrap-outside-tests": {
+            "strength": "must"
+          },
+          "expect-states-invariant": {
+            "strength": "must"
+          },
+          "unsafe-code-level": {
+            "strength": "must"
+          },
+          "public-items-documented": {
+            "strength": "must"
+          },
+          "api-guidelines": {
+            "strength": "must"
+          },
+          "unit-tests-beside-code": {
+            "strength": "must"
+          },
+          "integration-tests-in-tests-dir": {
+            "strength": "must"
+          }
+        }
       },
       {
-        "name": "agents-drift",
-        "command": "python3 .mintswarm/dogfood/render-agents.py --check"
+        "pack": "@mintswarm/tenets:engineering",
+        "from": "git+https://github.com/mintswarm/tenets",
+        "tag": "engineering/v0.1.0"
       },
       {
-        "name": "packs-check",
-        "command": "python3 .mintswarm/dogfood/packs/pack.py check --base origin/master"
+        "pack": "@mintswarm/tenets:typescript",
+        "from": "git+https://github.com/mintswarm/tenets",
+        "tag": "typescript/v0.1.2",
+        "tenets": {
+          "stricter-index-and-optional": {
+            "strength": "must"
+          },
+          "no-any": {
+            "strength": "must"
+          },
+          "no-non-null-assertion": {
+            "strength": "must"
+          },
+          "catch-unknown": {
+            "strength": "must"
+          },
+          "exhaustive-switch": {
+            "strength": "must"
+          },
+          "literal-unions-over-enums": {
+            "strength": "must"
+          },
+          "type-only-imports": {
+            "strength": "must"
+          },
+          "es-modules-only": {
+            "strength": "must"
+          },
+          "formatter-formats": {
+            "strength": "must"
+          },
+          "lint-clean": {
+            "strength": "must"
+          },
+          "narrow-lint-suppression": {
+            "strength": "must"
+          },
+          "named-exports": {
+            "strength": "must"
+          },
+          "readonly-data": {
+            "strength": "should"
+          }
+        }
       },
       {
-        "name": "packs-selftest",
-        "command": "python3 .mintswarm/dogfood/packs/selftest.py"
+        "pack": "@mintswarm/tenets:npm",
+        "from": "git+https://github.com/mintswarm/tenets",
+        "tag": "npm/v0.1.1"
       },
       {
-        "name": "python-format",
-        "command": "black --check . .mintswarm/dogfood/github/linux/yq .mintswarm/dogfood/msw-vcs .mintswarm/dogfood/hooks/pre-commit"
+        "pack": "@mintswarm/tenets:react",
+        "from": "git+https://github.com/mintswarm/tenets",
+        "tag": "react/v0.1.1",
+        "tenets": {
+          "function-components": {
+            "strength": "must"
+          },
+          "effects-synchronise": {
+            "strength": "must"
+          },
+          "derive-dont-mirror": {
+            "strength": "must"
+          },
+          "complete-dependencies": {
+            "strength": "must"
+          },
+          "stable-keys": {
+            "strength": "must"
+          },
+          "minimal-lifted-state": {
+            "strength": "must"
+          },
+          "jsx-without-logic": {
+            "strength": "must"
+          },
+          "test-by-role": {
+            "strength": "must"
+          }
+        }
       },
       {
-        "name": "shell-lint",
-        "command": "bash .mintswarm/dogfood/shell-lint.sh"
+        "pack": "@mintswarm/mintswarm:repository",
+        "from": "self"
       },
       {
-        "name": "save-output-selftest",
-        "command": "python3 .mintswarm/dogfood/save-output-selftest.py"
+        "pack": "@mintswarm/mintswarm:rust",
+        "from": "self"
       },
       {
-        "name": "save-output-selftest-rust",
-        "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/save-output-selftest.py"
-      },
-      {
-        "name": "msw-vcs-selftest",
-        "command": "python3 .mintswarm/dogfood/msw-vcs-selftest.py"
-      },
-      {
-        "name": "msw-vcs-selftest-rust",
-        "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/msw-vcs-selftest.py"
-      },
-      {
-        "name": "plan-approval-selftest",
-        "command": "python3 .mintswarm/dogfood/plan-approval/selftest.py"
-      },
-      {
-        "name": "plan-approval-selftest-rust",
-        "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/plan-approval/selftest.py"
-      },
-      {
-        "name": "decomposition-approval-selftest",
-        "command": "python3 .mintswarm/dogfood/decomposition-approval/selftest.py"
-      },
-      {
-        "name": "landing-floor-selftest",
-        "command": "python3 .mintswarm/dogfood/landing/floor-selftest.py"
-      },
-      {
-        "name": "landing-facts-selftest",
-        "command": "python3 .mintswarm/dogfood/landing/facts-selftest.py"
-      },
-      {
-        "name": "landing-judgement-selftest",
-        "command": "python3 .mintswarm/dogfood/landing/judgement-selftest.py"
-      },
-      {
-        "name": "landing-decision-selftest",
-        "command": "python3 .mintswarm/dogfood/landing/decision-selftest.py"
-      },
-      {
-        "name": "github-selftest",
-        "command": "bash .mintswarm/dogfood/github/selftest.sh"
-      },
-      {
-        "name": "readiness-selftest",
-        "command": "python3 .mintswarm/dogfood/readiness/selftest.py"
-      },
-      {
-        "name": "rust-format",
-        "command": "cargo fmt --all --check"
-      },
-      {
-        "name": "rust-lint",
-        "command": "cargo clippy --workspace --all-targets -- -D warnings"
-      },
-      {
-        "name": "rust-test",
-        "command": "cargo nextest run --workspace && cargo test --doc --workspace"
-      },
-      {
-        "name": "rust-test-postgres",
-        "command": "cargo nextest run -p mintswarm-core --features pg-tests"
-      },
-      {
-        "name": "schemas-drift",
-        "command": "cargo xtask schemas --check"
-      },
-      {
-        "name": "proto-lint",
-        "command": "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto"
-      },
-      {
-        "name": "dependencies-selftest",
-        "command": "python3 .mintswarm/dogfood/dependencies/selftest.py"
-      },
-      {
-        "name": "dependencies-prefetch-selftest",
-        "command": "python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py"
-      },
-      {
-        "name": "typescript-typecheck",
-        "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/tsc --noEmit"
-      },
-      {
-        "name": "typescript-lint",
-        "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/eslint ."
-      },
-      {
-        "name": "typescript-format",
-        "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --check ."
-      },
-      {
-        "name": "typescript-test",
-        "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web/apps/ui && ./node_modules/.bin/vitest run"
-      },
-      {
-        "name": "commit-selftest",
-        "command": "python3 .mintswarm/dogfood/commit-selftest.py"
+        "pack": "@mintswarm/mintswarm:web",
+        "from": "self"
       }
-    ],
-    "format": [
-      {
-        "name": "rust-format",
-        "command": "cargo fmt --all",
-        "paths": [
-          "**/*.rs"
-        ],
-        "gate": "rust-format"
-      },
-      {
-        "name": "python-format",
-        "command": "black . .mintswarm/dogfood/github/linux/yq .mintswarm/dogfood/msw-vcs .mintswarm/dogfood/hooks/pre-commit",
-        "paths": [
-          "**/*.py",
-          ".mintswarm/dogfood/github/linux/yq",
-          ".mintswarm/dogfood/msw-vcs",
-          ".mintswarm/dogfood/hooks/pre-commit"
-        ],
-        "gate": "python-format"
-      },
-      {
-        "name": "typescript-format",
-        "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --write .",
-        "paths": [
-          "web/**"
-        ],
-        "gate": "typescript-format"
-      }
-    ],
-    "report": {
-      "formats": [
-        "ctrf"
-      ]
-    }
+    ]
   }
 }

@@ -1,6 +1,6 @@
-//! `gates.format`: the formatters, each with its paths and the `gates.run` entry that checks it.
-//! The variants are built from yq's JSON for the repository config, whose `gates.run` holds
-//! `rust-format` and `rust-test`.
+//! `pipeline.gates.format`: the formatters, each with its paths and the `pipeline.gates.run` entry
+//! that checks it. The variants are built from yq's JSON for the repository config, whose
+//! `pipeline.gates.run` holds `rust-format` and `rust-test`.
 
 #![cfg(test)]
 
@@ -13,11 +13,11 @@ fn real() -> Value {
     serde_json::from_str(REPO_JSON).expect("repo-config.json is JSON")
 }
 
-/// The real config with `gates.format` set to `format`.
+/// The real config with `pipeline.gates.format` set to `format`.
 fn with_format(format: Value) -> Value {
     let mut config = real();
     config
-        .pointer_mut("/gates")
+        .pointer_mut("/pipeline/gates")
         .and_then(Value::as_object_mut)
         .expect("the config has a gates mapping")
         .insert("format".to_owned(), format);
@@ -49,7 +49,8 @@ fn entry(change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Value {
 fn formatters_load_with_their_fields() {
     let config = with_format(json!([
         rustfmt(),
-        // The gate only has to be a `gates.run` name; the snapshot's are rust-format and rust-test.
+        // The gate only has to be a `pipeline.gates.run` name; the snapshot's are rust-format and
+        // rust-test.
         {
             "name": "taplo",
             "command": "taplo fmt",
@@ -83,7 +84,7 @@ fn missing_gate_names_entry_and_gate() {
         e.insert("gate".to_owned(), json!("no-such-gate"));
     })]));
     let error = load(config).expect_err("an unknown gate is rejected");
-    assert_eq!(error.path(), "gates.format[0].gate");
+    assert_eq!(error.path(), "pipeline.gates.format[0].gate");
     assert!(error.message().contains("rustfmt"), "{error}");
     assert!(error.message().contains("no-such-gate"), "{error}");
 }
@@ -105,83 +106,87 @@ fn invalid_entries_are_rejected() {
         (
             "unknown key",
             json!([set("extra", json!(true))]),
-            "gates.format[0].extra",
+            "pipeline.gates.format[0].extra",
         ),
         (
             "missing command",
             json!([without("command")]),
-            "gates.format[0].command",
+            "pipeline.gates.format[0].command",
         ),
         (
             "empty command",
             json!([set("command", json!(""))]),
-            "gates.format[0].command",
+            "pipeline.gates.format[0].command",
         ),
         (
             "whitespace-only command",
             json!([set("command", json!("  \t"))]),
-            "gates.format[0].command",
+            "pipeline.gates.format[0].command",
         ),
         (
             "unsplittable command",
             json!([set("command", json!("echo 'a"))]),
-            "gates.format[0].command",
+            "pipeline.gates.format[0].command",
         ),
         (
             "missing paths",
             json!([without("paths")]),
-            "gates.format[0].paths",
+            "pipeline.gates.format[0].paths",
         ),
         (
             "empty paths",
             json!([set("paths", json!([]))]),
-            "gates.format[0].paths",
+            "pipeline.gates.format[0].paths",
         ),
         (
             "non-string path",
             json!([set("paths", json!(["**/*.rs", 3]))]),
-            "gates.format[0].paths",
+            "pipeline.gates.format[0].paths",
         ),
         (
             "empty path",
             json!([set("paths", json!([""]))]),
-            "gates.format[0].paths",
+            "pipeline.gates.format[0].paths",
         ),
         (
             "missing name",
             json!([without("name")]),
-            "gates.format[0].name",
+            "pipeline.gates.format[0].name",
         ),
         (
             "empty name",
             json!([set("name", json!(""))]),
-            "gates.format[0].name",
+            "pipeline.gates.format[0].name",
         ),
         (
             "whitespace-only name",
             json!([set("name", json!("  \t"))]),
-            "gates.format[0].name",
+            "pipeline.gates.format[0].name",
         ),
         (
             "non-string name",
             json!([set("name", json!(1))]),
-            "gates.format[0].name",
+            "pipeline.gates.format[0].name",
         ),
         (
             "missing gate",
             json!([without("gate")]),
-            "gates.format[0].gate",
+            "pipeline.gates.format[0].gate",
         ),
         (
             "non-string gate",
             json!([set("gate", json!(1))]),
-            "gates.format[0].gate",
+            "pipeline.gates.format[0].gate",
         ),
-        ("entry not a mapping", json!(["rustfmt"]), "gates.format[0]"),
+        (
+            "entry not a mapping",
+            json!(["rustfmt"]),
+            "pipeline.gates.format[0]",
+        ),
         (
             "duplicate name",
             json!([rustfmt(), set("command", json!("rustfmt"))]),
-            "gates.format[1].name",
+            "pipeline.gates.format[1].name",
         ),
     ];
     for (label, format, path) in cases {
@@ -195,7 +200,7 @@ fn duplicate_name_names_the_first_entry() {
     let error = load(with_format(json!([rustfmt(), rustfmt()]))).expect_err("a duplicate");
     assert_eq!(
         error.message(),
-        "rustfmt is already the name of gates.format[0]"
+        "rustfmt is already the name of pipeline.gates.format[0]"
     );
 }
 
@@ -203,11 +208,11 @@ fn duplicate_name_names_the_first_entry() {
 fn absent_null_or_empty_format_reads_as_none() {
     let mut absent = real();
     absent
-        .pointer_mut("/gates")
+        .pointer_mut("/pipeline/gates")
         .and_then(Value::as_object_mut)
         .expect("the config has a gates mapping")
         .remove("format");
-    let unchanged = load(absent.clone()).expect("the config without gates.format loads");
+    let unchanged = load(absent.clone()).expect("the config without pipeline.gates.format loads");
     assert!(unchanged.formatters().is_empty());
     assert_eq!(unchanged.value(), &absent);
     for format in [Value::Null, json!([])] {
@@ -219,6 +224,6 @@ fn absent_null_or_empty_format_reads_as_none() {
 #[test]
 fn non_list_format_is_rejected() {
     let error = load(with_format(json!({"name": "rustfmt"}))).expect_err("a mapping");
-    assert_eq!(error.path(), "gates.format");
+    assert_eq!(error.path(), "pipeline.gates.format");
     assert_eq!(error.message(), "must be a list, not a mapping");
 }
