@@ -2,7 +2,7 @@
 //! `PgWatchLog`, and the Postgres store's own guarantees: the migration and the store epoch,
 //! ids in commit order across instances, the stored envelope and payload, the advisory lock in
 //! the database, connections returned or detached, a recreated store, chunked prunes and
-//! bounds Postgres cannot hold. Runs only with `--features pg-tests` and a local Postgres or
+//! bounds Postgres cannot hold; and a delivery through `Ingest` to a `Subscribe` stream. Runs only with `--features pg-tests` and a local Postgres or
 //! container image.
 
 #![cfg(all(test, feature = "pg-tests"))]
@@ -15,12 +15,16 @@ use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::watch_log as spec;
 use mintswarm_core::watch::{
-    AppendOutcome, Cursor, Filter, PgWatchLog, PgWatchLogError, Pruned, Retention,
-    WATCH_LOG_LOCK_KEY, WatchLog,
+    AppendOutcome, Cursor, Filter, Ingest, PgWatchLog, PgWatchLogError, Pruned, Retention, Senders,
+    WATCH_LOG_LOCK_KEY, WEBHOOK_KIND, WatchLog, WatchService, serve_grpc,
 };
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::watch::v1::watch_event::Body;
-use mintswarm_proto::watch::v1::{Actor, GitHubWebhook, Subject, WatchEvent, WatchFilter};
+use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
+use mintswarm_proto::watch::v1::{
+    Actor, GitHubWebhook, StartAt, Subject, SubscribeRequest, SubscribeResponse, WatchEvent,
+    WatchFilter, subscribe_request, subscribe_response,
+};
 use prost::Message;
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
@@ -719,4 +723,74 @@ async fn prunes_with_unrepresentable_bounds_remove_nothing() {
         assert_eq!(store.head().await.unwrap(), head);
         assert_eq!(store.oldest().await.unwrap(), oldest);
     }
+}
+
+/// The next message of `stream`, within 5 seconds.
+async fn next_message(
+    stream: &mut tonic::Streaming<SubscribeResponse>,
+) -> subscribe_response::Message {
+    tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("a message within 5 seconds")
+        .expect("the stream is healthy")
+        .expect("the stream is open")
+        .message
+        .expect("a message body")
+}
+
+#[tokio::test]
+async fn a_verified_delivery_goes_through_ingest_to_a_subscriber() {
+    let store = std::sync::Arc::new(postgres().await);
+    let (head, watched) = tokio::sync::watch::channel(None);
+    let head = std::sync::Arc::new(head);
+    let retention = Retention::new(Duration::from_secs(86_400), 100).unwrap();
+    let service = WatchService::new(std::sync::Arc::clone(&store), retention, watched);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve_grpc(listener, service, std::future::pending()));
+
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .expect("the watch listener accepts");
+    let mut client = WatchServiceClient::new(channel);
+    let request = SubscribeRequest {
+        filter: Some(WatchFilter {
+            kinds: vec![WEBHOOK_KIND.to_owned()],
+            ..WatchFilter::default()
+        }),
+        start: Some(subscribe_request::Start::StartAt(StartAt::Oldest.into())),
+        ..SubscribeRequest::default()
+    };
+    let mut stream = client.subscribe(request).await.unwrap().into_inner();
+    assert!(
+        matches!(
+            next_message(&mut stream).await,
+            subscribe_response::Message::Mark(_)
+        ),
+        "the empty store is caught up at once"
+    );
+
+    let ingest = Ingest::new(
+        std::sync::Arc::clone(&store),
+        head,
+        Senders::new(&mintswarm_config::Trust::default(), Vec::new()),
+    );
+    let body = br#"{"action":"opened","sender":{"login":"someone","type":"User"}}"#.to_vec();
+    let outcome = ingest
+        .ingest("d-1", "issues", body, SystemTime::now(), None)
+        .await
+        .expect("the delivery is stored");
+    assert!(matches!(outcome, AppendOutcome::Appended(_)), "{outcome:?}");
+
+    let subscribe_response::Message::Event(event) = next_message(&mut stream).await else {
+        panic!("the event comes live");
+    };
+    assert_eq!(event.kind, WEBHOOK_KIND);
+    let id = Uuid::parse_str(&event.id).expect("the id is a UUID");
+    assert_eq!(id.get_version_num(), 7);
+    let cursor = Cursor::parse(&event.cursor).expect("the cursor parses");
+    assert_eq!(cursor.epoch(), store.epoch());
+    assert_eq!(cursor.id(), id);
 }

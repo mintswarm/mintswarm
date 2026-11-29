@@ -25,8 +25,14 @@
 //! open takes the connection out of the pool and closes it, so the server rolls back and
 //! releases the lock.
 //!
+//! [`WatchLog::failure`] classes a lock wait that ran out, a pool wait that timed out, a lost
+//! connection and the SQLSTATEs of class `08`, `57P01`, `40001` and `40P01` as
+//! [`StoreFailure::Retry`], a changed epoch as [`StoreFailure::Recreated`], and anything else as
+//! [`StoreFailure::Permanent`].
+//!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
 
+use std::error::Error as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deadpool_postgres::{Object, Pool, PoolError};
@@ -39,7 +45,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
 use uuid::Uuid;
 
-use super::store::{AppendOutcome, Gap, Page, Pruned, WatchLog};
+use super::store::{AppendOutcome, Gap, Page, Pruned, StoreFailure, WatchLog};
 use super::{Cursor, Filter, Retention, WatchError, next_id};
 
 /// The transaction-level advisory lock appends and prune chunks take: `b"mswmwatc"`, distinct
@@ -160,6 +166,56 @@ impl PgWatchLogError {
             Self::Pool(_) => false,
             Self::Envelope(_) | Self::Watch(_) | Self::StoreRecreated { .. } => true,
         }
+    }
+}
+
+/// What [`class`] reads of a database or pool error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reading {
+    /// The connection is closed.
+    Closed,
+    /// The connection failed with an I/O error.
+    Io,
+    /// The server answered with this SQLSTATE.
+    Code(SqlState),
+    /// No pooled connection came in time.
+    PoolTimeout,
+    /// The pool failed in another way.
+    PoolOther,
+    /// Anything else.
+    Other,
+}
+
+/// What `error` is, for [`class`].
+fn reading(error: &tokio_postgres::Error) -> Reading {
+    if error.is_closed() {
+        Reading::Closed
+    } else if let Some(code) = error.code() {
+        Reading::Code(code.clone())
+    } else if error
+        .source()
+        .is_some_and(|source| source.downcast_ref::<std::io::Error>().is_some())
+    {
+        Reading::Io
+    } else {
+        Reading::Other
+    }
+}
+
+/// The class of a read error: retried for a lost connection, a pool timeout, a connection
+/// exception (class `08`), an administrator shutdown, a serialisation failure or a deadlock.
+fn class(reading: &Reading) -> StoreFailure {
+    let retried = [
+        SqlState::ADMIN_SHUTDOWN,
+        SqlState::T_R_SERIALIZATION_FAILURE,
+        SqlState::T_R_DEADLOCK_DETECTED,
+    ];
+    match reading {
+        Reading::Closed | Reading::Io | Reading::PoolTimeout => StoreFailure::Retry,
+        Reading::Code(code) if code.code().starts_with("08") || retried.contains(code) => {
+            StoreFailure::Retry
+        }
+        Reading::Code(_) | Reading::PoolOther | Reading::Other => StoreFailure::Permanent,
     }
 }
 
@@ -487,6 +543,19 @@ fn escape_like(text: &str) -> String {
 impl WatchLog for PgWatchLog {
     type Error = PgWatchLogError;
 
+    fn failure(error: &PgWatchLogError) -> StoreFailure {
+        match error {
+            error if error.is_retryable() => StoreFailure::Retry,
+            PgWatchLogError::StoreRecreated { .. } => StoreFailure::Recreated,
+            PgWatchLogError::Postgres(error) | PgWatchLogError::Pool(PoolError::Backend(error)) => {
+                class(&reading(error))
+            }
+            PgWatchLogError::Pool(PoolError::Timeout(_)) => class(&Reading::PoolTimeout),
+            PgWatchLogError::Pool(_) => class(&Reading::PoolOther),
+            _ => StoreFailure::Permanent,
+        }
+    }
+
     async fn append(
         &self,
         event: WatchEvent,
@@ -667,7 +736,39 @@ impl Tx {
 mod tests {
     use std::time::Duration;
 
-    use super::millis;
+    use tokio_postgres::error::SqlState;
+
+    use super::{Reading, StoreFailure, class, millis};
+
+    #[test]
+    fn lost_connections_and_transient_codes_are_retried() {
+        for reading in [Reading::Closed, Reading::Io, Reading::PoolTimeout] {
+            assert_eq!(class(&reading), StoreFailure::Retry, "{reading:?}");
+        }
+        for code in [
+            SqlState::CONNECTION_FAILURE,
+            SqlState::ADMIN_SHUTDOWN,
+            SqlState::T_R_SERIALIZATION_FAILURE,
+            SqlState::T_R_DEADLOCK_DETECTED,
+        ] {
+            assert_eq!(
+                class(&Reading::Code(code.clone())),
+                StoreFailure::Retry,
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_errors_are_permanent() {
+        for reading in [
+            Reading::Other,
+            Reading::PoolOther,
+            Reading::Code(SqlState::UNIQUE_VIOLATION),
+        ] {
+            assert_eq!(class(&reading), StoreFailure::Permanent, "{reading:?}");
+        }
+    }
 
     #[test]
     fn timeouts_round_up_and_clamp() {

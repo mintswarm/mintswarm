@@ -17,6 +17,17 @@ pub enum AppendOutcome {
     Duplicate,
 }
 
+/// How a caller that retries treats a store error, as [`WatchLog::failure`] classes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreFailure {
+    /// The same call may succeed later, such as after a lost connection or a lock wait.
+    Retry,
+    /// The store was recreated under the caller, whose epoch is now stale.
+    Recreated,
+    /// Retrying the call as it is will not help.
+    Permanent,
+}
+
 /// Why a read did not resume right after its cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gap {
@@ -59,6 +70,12 @@ pub struct Pruned {
 /// - Cursors are never stored: reads build them from the epoch and the id.
 pub trait WatchLog: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
+
+    /// How `error` is treated by a caller that retries: [`StoreFailure::Permanent`] unless the
+    /// store says otherwise.
+    fn failure(_error: &Self::Error) -> StoreFailure {
+        StoreFailure::Permanent
+    }
 
     /// Stores `event`, recorded at `at`, with its raw `payload`.
     ///

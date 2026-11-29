@@ -689,7 +689,7 @@ async fn prunes_at_start_and_every_ten_minutes() {
     append_webhooks(&*store, 3).await;
     let keep_one = Retention::new(Duration::from_secs(7 * 24 * 3600), 1).expect("valid");
     let start = Instant::now();
-    tokio::spawn(prune_periodically(Arc::clone(&store), keep_one));
+    tokio::spawn(prune_periodically(Arc::clone(&store), keep_one, |_| {}));
 
     let (first_at, first) = reports.recv().await.expect("the first prune");
     assert_eq!(first_at, start);

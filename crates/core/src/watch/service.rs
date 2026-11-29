@@ -1,25 +1,32 @@
 //! [`WatchService`], the RPCs of `mintswarm.watch.v1.WatchService` over a [`WatchLog`], the
-//! limits they apply, and [`prune_periodically`], the task that keeps the log within its
-//! [`Retention`] (design 5.6, 5.7, B20, A23).
+//! limits they apply, [`serve_grpc`], which serves it on a listener, [`follow_head`], which keeps
+//! the head watch up with appends other instances make, and [`prune_periodically`], the task
+//! that keeps the log within its [`Retention`] (design 5.6, 5.7, B20, A23).
 
+use std::convert::Infallible;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
 use mintswarm_proto::watch::v1::{
     self, GapReason, GetServerInfoRequest, GetServerInfoResponse, ListWatchEventsRequest,
     ListWatchEventsResponse, Mark, MarkKind, StartAt, SubscribeRequest, SubscribeResponse,
     WatchEvent, subscribe_request,
 };
+use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
+use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
 
 use super::subscribe::{
     self, Outbound, SUBSCRIBE_CHANNEL_CAPACITY, SUBSCRIBE_STREAMS_MAX, Start, Subscription,
     heartbeat_period,
 };
-use super::{Cursor, Filter, Gap, Retention, WEBHOOK_KIND, WatchLog};
+use super::{Cursor, Filter, Gap, Retention, StoreFailure, WEBHOOK_KIND, WatchLog};
 
 /// The most events one `ListWatchEvents` page returns; a larger `limit` is capped to it
 /// (watch.proto, `ListWatchEventsRequest.limit`).
@@ -31,6 +38,10 @@ pub const LIST_LIMIT_DEFAULT: u32 = 100;
 
 /// How often [`prune_periodically`] prunes, after its first prune at start (design A23).
 pub const PRUNE_INTERVAL: Duration = Duration::from_secs(600);
+
+/// The HTTP/2 keepalive of [`serve_grpc`]: a ping after this long idle, and a connection whose
+/// ping is not answered within it again is closed.
+pub const GRPC_KEEPALIVE: Duration = Duration::from_secs(20);
 
 /// The protocol's minor version within `v1`, raised by each minor change: a kind, field, enum
 /// value, attribute, party role or mark kind added (watch.proto, the minor-version rule).
@@ -83,6 +94,16 @@ pub(super) fn later(a: Option<Cursor>, b: Option<Cursor>) -> Option<Cursor> {
         (Some(a), Some(b)) => Some(if b.id() > a.id() { b } else { a }),
         (a, b) => a.or(b),
     }
+}
+
+/// Moves `head` to `cursor` when that is later, so the head only ever moves forward.
+pub(super) fn advance(head: &watch::Sender<Option<Cursor>>, cursor: Option<Cursor>) {
+    head.send_if_modified(|current| {
+        let next = later(*current, cursor);
+        let moved = next != *current;
+        *current = next;
+        moved
+    });
 }
 
 /// The page's `GAP` mark for `gap`.
@@ -217,17 +238,75 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
     }
 }
 
+/// Serves `service` as gRPC over h2c on `listener`, with an HTTP/2 keepalive of
+/// [`GRPC_KEEPALIVE`], until `shutdown` resolves, and then until the open calls have ended.
+pub async fn serve_grpc<S: WatchLog + 'static>(
+    listener: TcpListener,
+    service: WatchService<S>,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<(), tonic::transport::Error> {
+    Server::builder()
+        .http2_keepalive_interval(Some(GRPC_KEEPALIVE))
+        .http2_keepalive_timeout(Some(GRPC_KEEPALIVE))
+        .add_service(WatchServiceServer::new(service))
+        .serve_with_incoming_shutdown(TcpIncoming::from(listener), shutdown)
+        .await
+}
+
+/// Reads `store`'s head every `interval`, at once first, and moves `head` forward to it, so
+/// appends made by other instances wake this instance's streams.
+///
+/// It calls `report(Some(error))` when reads start failing and `report(None)` when they recover,
+/// not on every tick. It returns only with an error classed [`StoreFailure::Recreated`].
+pub async fn follow_head<S: WatchLog>(
+    store: Arc<S>,
+    head: Arc<watch::Sender<Option<Cursor>>>,
+    interval: Duration,
+    mut report: impl FnMut(Option<&S::Error>),
+) -> Result<Infallible, S::Error> {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut failing = false;
+    loop {
+        ticks.tick().await;
+        match store.head().await {
+            Ok(cursor) => {
+                if failing {
+                    failing = false;
+                    report(None);
+                }
+                advance(&head, cursor);
+            }
+            Err(error) if S::failure(&error) == StoreFailure::Recreated => return Err(error),
+            Err(error) => {
+                if !failing {
+                    failing = true;
+                    report(Some(&error));
+                }
+            }
+        }
+    }
+}
+
 /// Prunes `store` to `retention` at once and then every [`PRUNE_INTERVAL`]; never returns.
 ///
-/// The caller spawns it. A failed prune is logged and retried at the next tick.
-pub async fn prune_periodically<S: WatchLog>(store: Arc<S>, retention: Retention) {
+/// The caller spawns it. A failed prune is passed to `report`, logged, and retried at the next
+/// tick.
+pub async fn prune_periodically<S: WatchLog>(
+    store: Arc<S>,
+    retention: Retention,
+    mut report: impl FnMut(&S::Error),
+) {
     let mut interval = tokio::time::interval(PRUNE_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
         match store.prune(&retention, SystemTime::now()).await {
             Ok(pruned) => tracing::debug!(removed = pruned.removed, "pruned the watch log"),
-            Err(error) => tracing::warn!(%error, "pruning the watch log failed"),
+            Err(error) => {
+                tracing::warn!(%error, "pruning the watch log failed");
+                report(&error);
+            }
         }
     }
 }

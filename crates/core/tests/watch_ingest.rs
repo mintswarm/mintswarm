@@ -1,0 +1,362 @@
+//! `Ingest` and `follow_head` over `MemoryWatchLog` and a scripted store, under paused tokio
+//! time: sender classes, the head that only moves forward, append retries, the drain deadline
+//! and a recreated store.
+
+#![cfg(test)]
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use mintswarm_config::Trust;
+use mintswarm_core::watch::{
+    APPEND_RETRY_FOR, AppendOutcome, Cursor, Filter, Ingest, IngestError, MemoryWatchLog, Page,
+    Pruned, Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, follow_head,
+};
+use mintswarm_domain::tracker::Login;
+use mintswarm_proto::watch::v1::{ActorClass, WatchEvent, WatchFilter};
+use serde_json::json;
+use tokio::sync::watch;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+/// A store error of a chosen class.
+#[derive(Debug, thiserror::Error)]
+#[error("a scripted store error")]
+struct Scripted(StoreFailure);
+
+/// A [`MemoryWatchLog`] whose appends and head reads first fail with the scripted classes, and
+/// whose appends never complete when `hangs` is set.
+#[derive(Default)]
+struct ScriptedLog {
+    inner: MemoryWatchLog,
+    append_failures: Mutex<VecDeque<StoreFailure>>,
+    head_failures: Mutex<VecDeque<StoreFailure>>,
+    hangs: bool,
+}
+
+impl ScriptedLog {
+    fn failing_appends(failures: impl IntoIterator<Item = StoreFailure>) -> Self {
+        Self {
+            append_failures: Mutex::new(failures.into_iter().collect()),
+            ..Self::default()
+        }
+    }
+
+    fn failing_heads(failures: impl IntoIterator<Item = StoreFailure>) -> Self {
+        Self {
+            head_failures: Mutex::new(failures.into_iter().collect()),
+            ..Self::default()
+        }
+    }
+}
+
+fn next(failures: &Mutex<VecDeque<StoreFailure>>) -> Option<StoreFailure> {
+    failures
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop_front()
+}
+
+fn inner<T>(result: Result<T, mintswarm_core::watch::WatchError>) -> Result<T, Scripted> {
+    result.map_err(|_| Scripted(StoreFailure::Permanent))
+}
+
+impl WatchLog for ScriptedLog {
+    type Error = Scripted;
+
+    fn failure(error: &Scripted) -> StoreFailure {
+        error.0
+    }
+
+    async fn append(
+        &self,
+        event: WatchEvent,
+        payload: Vec<u8>,
+        delivery: Option<String>,
+        at: SystemTime,
+    ) -> Result<AppendOutcome, Scripted> {
+        if self.hangs {
+            std::future::pending::<()>().await;
+        }
+        if let Some(failure) = next(&self.append_failures) {
+            return Err(Scripted(failure));
+        }
+        inner(self.inner.append(event, payload, delivery, at).await)
+    }
+
+    fn epoch(&self) -> Uuid {
+        self.inner.epoch()
+    }
+
+    async fn read_after(
+        &self,
+        after: Option<Cursor>,
+        filter: &Filter,
+        limit: usize,
+        include_payload: bool,
+    ) -> Result<Page, Scripted> {
+        inner(
+            self.inner
+                .read_after(after, filter, limit, include_payload)
+                .await,
+        )
+    }
+
+    async fn head(&self) -> Result<Option<Cursor>, Scripted> {
+        if let Some(failure) = next(&self.head_failures) {
+            return Err(Scripted(failure));
+        }
+        inner(self.inner.head().await)
+    }
+
+    async fn oldest(&self) -> Result<Option<Cursor>, Scripted> {
+        inner(self.inner.oldest().await)
+    }
+
+    async fn prune(&self, retention: &Retention, now: SystemTime) -> Result<Pruned, Scripted> {
+        inner(self.inner.prune(retention, now).await)
+    }
+}
+
+const KEEPER: &str = "mintswarm-dev-keeper[bot]";
+
+/// Senders with no trusted author and the keeper as the plane's own login.
+fn senders() -> Senders {
+    Senders::new(&Trust::default(), vec![Login(KEEPER.to_owned())])
+}
+
+/// A head watch and the ingest over `store` that moves it.
+fn ingest<S: WatchLog>(store: &Arc<S>) -> (Ingest<S>, watch::Receiver<Option<Cursor>>) {
+    let (head, watched) = watch::channel(None);
+    let ingest = Ingest::new(Arc::clone(store), Arc::new(head), senders());
+    (ingest, watched)
+}
+
+/// An `issue_comment` body sent by `login`, of GitHub type `kind`.
+fn body(login: &str, kind: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "action": "created",
+        "sender": { "login": login, "type": kind },
+        "repository": { "full_name": "owner/name" },
+    }))
+    .expect("the body serialises")
+}
+
+async fn deliver<S: WatchLog>(
+    ingest: &Ingest<S>,
+    delivery: &str,
+    deadline: Option<Instant>,
+) -> Result<AppendOutcome, IngestError<S::Error>> {
+    ingest
+        .ingest(
+            delivery,
+            "issue_comment",
+            body("someone", "User"),
+            SystemTime::now(),
+            deadline,
+        )
+        .await
+}
+
+fn webhooks() -> Filter {
+    Filter::new(WatchFilter {
+        kinds: vec![WEBHOOK_KIND.to_owned()],
+        ..WatchFilter::default()
+    })
+    .expect("a valid filter")
+}
+
+#[tokio::test]
+async fn self_logins_are_self_and_others_are_person_or_app() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let (ingest, _head) = ingest(&store);
+    let senders = [
+        (KEEPER, "Bot"),
+        ("Mintswarm-Dev-Keeper[bot]", "Bot"),
+        ("someone", "User"),
+        ("other-app[bot]", "Bot"),
+    ];
+    for (n, (login, kind)) in senders.iter().enumerate() {
+        ingest
+            .ingest(
+                &format!("d-{n}"),
+                "issue_comment",
+                body(login, kind),
+                SystemTime::now(),
+                None,
+            )
+            .await
+            .expect("the delivery is stored");
+    }
+    let page = store
+        .read_after(None, &webhooks(), 10, false)
+        .await
+        .expect("the store reads");
+    let classes: Vec<i32> = page
+        .events
+        .iter()
+        .map(|event| event.actor.as_ref().expect("an actor").class)
+        .collect();
+    let expected = [
+        ActorClass::Self_,
+        ActorClass::Self_,
+        ActorClass::Person,
+        ActorClass::App,
+    ];
+    assert_eq!(classes, expected.map(i32::from));
+}
+
+#[tokio::test]
+async fn a_duplicate_leaves_the_head_and_the_head_never_moves_back() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let (head, watched) = watch::channel(None);
+    let head = Arc::new(head);
+    let ingest = Ingest::new(Arc::clone(&store), Arc::clone(&head), senders());
+
+    let Ok(AppendOutcome::Appended(first)) = deliver(&ingest, "d-1", None).await else {
+        panic!("the first delivery is stored");
+    };
+    let first = Cursor::new(store.epoch(), first).expect("a cursor");
+    assert_eq!(*watched.borrow(), Some(first));
+    assert_eq!(
+        deliver(&ingest, "d-1", None).await.expect("a duplicate"),
+        AppendOutcome::Duplicate
+    );
+    assert_eq!(*watched.borrow(), Some(first));
+
+    // A head another instance moved further on stays where it is.
+    let far = Cursor::new(
+        store.epoch(),
+        Uuid::from_u128(first.id().as_u128() + (1 << 100)),
+    )
+    .expect("a later cursor");
+    head.send_replace(Some(far));
+    deliver(&ingest, "d-2", None).await.expect("stored");
+    assert_eq!(*watched.borrow(), Some(far));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_error_is_retried_every_second() {
+    let store = Arc::new(ScriptedLog::failing_appends([
+        StoreFailure::Retry,
+        StoreFailure::Retry,
+    ]));
+    let (ingest, watched) = ingest(&store);
+    let started = Instant::now();
+    let outcome = deliver(&ingest, "d-1", None).await;
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+    assert!(watched.borrow().is_some(), "the head moved");
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_stop_after_thirty_seconds() {
+    let store = Arc::new(ScriptedLog::failing_appends([StoreFailure::Retry; 100]));
+    let (ingest, _head) = ingest(&store);
+    let started = Instant::now();
+    let outcome = deliver(&ingest, "d-1", None).await;
+    assert!(matches!(outcome, Err(IngestError::Store(_))), "{outcome:?}");
+    assert_eq!(started.elapsed(), APPEND_RETRY_FOR);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_end_as_undrained_at_the_deadline() {
+    let store = Arc::new(ScriptedLog::failing_appends([StoreFailure::Retry; 100]));
+    let (ingest, _head) = ingest(&store);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(4500);
+    let outcome = deliver(&ingest, "d-1", Some(deadline)).await;
+    assert!(
+        matches!(outcome, Err(IngestError::Undrained)),
+        "{outcome:?}"
+    );
+    assert_eq!(Instant::now(), deadline);
+}
+
+#[tokio::test]
+async fn a_permanent_or_recreated_error_is_not_retried() {
+    for (failure, recreated) in [
+        (StoreFailure::Permanent, false),
+        (StoreFailure::Recreated, true),
+    ] {
+        let store = Arc::new(ScriptedLog::failing_appends([failure]));
+        let (ingest, watched) = ingest(&store);
+        let outcome = deliver(&ingest, "d-1", None).await;
+        assert_eq!(
+            matches!(outcome, Err(IngestError::Recreated(_))),
+            recreated,
+            "{outcome:?}"
+        );
+        assert!(outcome.is_err());
+        assert!(watched.borrow().is_none(), "the head stays");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_append_that_never_completes_is_undrained_at_the_deadline() {
+    let store = Arc::new(ScriptedLog {
+        hangs: true,
+        ..ScriptedLog::default()
+    });
+    let (ingest, _head) = ingest(&store);
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let outcome = deliver(&ingest, "d-1", Some(deadline)).await;
+    assert!(
+        matches!(outcome, Err(IngestError::Undrained)),
+        "{outcome:?}"
+    );
+    assert_eq!(Instant::now(), deadline);
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_head_picks_up_another_ingest_and_reports_only_transitions() {
+    let store = Arc::new(ScriptedLog::failing_heads([
+        StoreFailure::Retry,
+        StoreFailure::Retry,
+    ]));
+    let (head, mut watched) = watch::channel(None);
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reports);
+    let follower = tokio::spawn(follow_head(
+        Arc::clone(&store),
+        Arc::new(head),
+        Duration::from_secs(1),
+        move |error: Option<&Scripted>| {
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(error.is_some());
+        },
+    ));
+
+    let (other, _) = ingest(&store);
+    let Ok(AppendOutcome::Appended(id)) = deliver(&other, "d-1", None).await else {
+        panic!("the other instance stores the delivery");
+    };
+    watched
+        .changed()
+        .await
+        .expect("the follower moves the head");
+    let expected = Cursor::new(store.epoch(), id).expect("a cursor");
+    assert_eq!(*watched.borrow(), Some(expected));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(*reports.lock().expect("unpoisoned"), [true, false]);
+    follower.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_head_returns_a_recreated_error() {
+    let store = Arc::new(ScriptedLog::failing_heads([
+        StoreFailure::Retry,
+        StoreFailure::Recreated,
+    ]));
+    let (head, _watched) = watch::channel(None);
+    let ended = follow_head(store, Arc::new(head), Duration::from_secs(1), |_| {}).await;
+    assert!(
+        matches!(ended, Err(Scripted(StoreFailure::Recreated))),
+        "{ended:?}"
+    );
+}

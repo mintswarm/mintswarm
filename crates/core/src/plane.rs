@@ -10,6 +10,9 @@
 //! [`start`] takes the lock, applies the embedded migrations, reconciles the projects and starts
 //! the readiness probe, and gives the [`Leader`], whose [`lost`](Leader::lost) resolves when the
 //! lock's session ends.
+//!
+//! [`open_watch_log`] opens the watch log on every instance, leader or standby, once the leader
+//! has applied its migration.
 
 use std::future::Future;
 use std::time::Duration;
@@ -24,6 +27,7 @@ use tokio_postgres::{Client, Config, NoTls, Row};
 
 use crate::migrations::{self, ApplyError, Outcome, plan_database, validate};
 use crate::store::{PgStore, Store, StoreError, Transaction, Versioned};
+use crate::watch::{PgWatchLog, PgWatchLogError, WatchLog};
 
 /// The session advisory lock key the leader holds: the ASCII bytes `mswmlead`, apart from
 /// [`MIGRATION_LOCK_KEY`](crate::migrations::MIGRATION_LOCK_KEY).
@@ -41,6 +45,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The most connections the plane's pool holds.
 const POOL_SIZE: usize = 4;
+
+/// The most connections the watch log's pool holds: ingest, pruning, the head poll and bursts
+/// of watch reads share it, and an idle `Subscribe` stream holds none.
+const WATCH_POOL_SIZE: usize = 16;
+
+/// How long a watch log call waits for a pooled connection.
+const WATCH_POOL_WAIT: Duration = Duration::from_secs(10);
 
 /// How often the plane polls and checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,6 +471,41 @@ fn spawn_probe(
 /// Applies the embedded migrations to the database of `config`, and gives what was applied.
 pub async fn migrate(config: &Config) -> Result<Outcome, ApplyError> {
     migrations::apply(config, migrations::embedded()).await
+}
+
+/// Opens the watch log on the database of `config`, on a pool of its own, from any instance.
+///
+/// The returned future tries [`PgWatchLog::new`] every `interval` until the store's tables exist,
+/// and calls `report` with the error whenever its class changes, not on every try. It never
+/// fails, so its caller races it against its stop. Fails only when the pool cannot be built.
+pub fn open_watch_log(
+    config: &Config,
+    interval: Duration,
+    mut report: impl FnMut(&PgWatchLogError) + Send + 'static,
+) -> Result<impl Future<Output = PgWatchLog> + Send + 'static, StartError> {
+    let pool = Pool::builder(Manager::new(config.clone(), NoTls))
+        .max_size(WATCH_POOL_SIZE)
+        .wait_timeout(Some(WATCH_POOL_WAIT))
+        .create_timeout(Some(WATCH_POOL_WAIT))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .map_err(|_| StartError::Pool)?;
+    Ok(async move {
+        let mut reported = None;
+        loop {
+            match PgWatchLog::new(pool.clone()).await {
+                Ok(store) => return store,
+                Err(error) => {
+                    let class = PgWatchLog::failure(&error);
+                    if reported != Some(class) {
+                        reported = Some(class);
+                        report(&error);
+                    }
+                }
+            }
+            tokio::time::sleep(interval).await;
+        }
+    })
 }
 
 /// Why [`start`] stopped after the lock was held.

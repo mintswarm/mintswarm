@@ -21,8 +21,10 @@
 //!
 //! [`WatchService`] serves `Subscribe`, `ListWatchEvents` and `GetServerInfo` over a store.
 //! `Subscribe` streams wake on a head watch, a `tokio::sync::watch` of the newest stored
-//! event's cursor that ingest advances after each committed append. [`prune_periodically`]
-//! keeps the store within its [`Retention`] on a schedule.
+//! event's cursor. The head moves only forward: [`Ingest`] advances it after each committed
+//! append, and [`follow_head`] after each poll of the store, which picks up what other instances
+//! appended. [`serve_grpc`] serves the service on a listener, and [`prune_periodically`] keeps
+//! the store within its [`Retention`] on a schedule.
 
 use std::fmt;
 use std::time::Duration;
@@ -33,6 +35,7 @@ use uuid::{Uuid, Variant};
 
 mod filter;
 mod github;
+mod ingest;
 mod memory;
 mod postgres;
 mod service;
@@ -41,16 +44,17 @@ mod subscribe;
 
 pub use filter::Filter;
 pub use github::{BODY_LIMIT, Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
+pub use ingest::{APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, Ingest, IngestError};
 pub use memory::MemoryWatchLog;
 pub use postgres::{
     LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, PRUNE_CHUNK_DEFAULT, PgWatchLog, PgWatchLogError,
     WATCH_LOG_LOCK_KEY,
 };
 pub use service::{
-    LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, PROTOCOL_MINOR, PRUNE_INTERVAL, WatchService,
-    prune_periodically,
+    GRPC_KEEPALIVE, LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, PROTOCOL_MINOR, PRUNE_INTERVAL,
+    WatchService, follow_head, prune_periodically, serve_grpc,
 };
-pub use store::{AppendOutcome, Gap, Page, Pruned, WatchLog};
+pub use store::{AppendOutcome, Gap, Page, Pruned, StoreFailure, WatchLog};
 pub use subscribe::{
     HEARTBEAT_DEFAULT_SECONDS, HEARTBEAT_MIN_SECONDS, SUBSCRIBE_STREAMS_MAX,
     SUBSCRIBE_UNREAD_TIMEOUT,
