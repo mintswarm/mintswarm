@@ -1,5 +1,6 @@
 //! The shell load sites: `source P` and `. P`, and `bash P` and `python3 P` after any options, at
-//! a command position, with `P` a literal path.
+//! a command position, with `P` a literal path. A command position is a line's first word or the
+//! word after a separator word, or after a word ending in `;`.
 
 use mintswarm_config::shlex_split;
 
@@ -17,19 +18,31 @@ pub(super) fn scan(script: &str, text: &str, dirs: &[String]) -> Vec<Found> {
         let Ok(words) = shlex_split(uncommented(line)) else {
             continue;
         };
+        // A word ending in `;` ends its command, as `true;` does in `if true; then`.
+        let words: Vec<(&str, bool)> = words
+            .iter()
+            .map(|word| match word.strip_suffix(';') {
+                Some(rest) if !rest.is_empty() => (rest, true),
+                _ => (word.as_str(), false),
+            })
+            .collect();
         let mut command = true;
-        for (at, word) in words.iter().enumerate() {
-            if SEPARATORS.contains(&word.as_str()) {
+        for (at, &(word, ends)) in words.iter().enumerate() {
+            if SEPARATORS.contains(&word) {
                 command = true;
                 continue;
             }
-            if !command {
+            let start = command;
+            command = ends;
+            if !start {
                 continue;
             }
-            command = false;
-            let path = match word.as_str() {
-                "source" | "." => words.get(at + 1),
-                "bash" | "python3" => words[at + 1..].iter().find(|word| !word.starts_with('-')),
+            let path = match word {
+                "source" | "." => words.get(at + 1).map(|&(word, _)| word),
+                "bash" | "python3" => words[at + 1..]
+                    .iter()
+                    .map(|&(word, _)| word)
+                    .find(|word| !word.starts_with('-')),
                 _ => None,
             };
             let Some(path) = path.filter(|path| literal(path)) else {
