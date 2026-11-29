@@ -37,8 +37,10 @@ The round prunes the Cargo build directory to what it used. Before the first
 gate, `cargo metadata --no-deps --offline` names the target directory, a
 probe file there checks that a read moves its access time, and every file
 and unit directory under each profile directory's `.fingerprint` (depth 1 or
-2 under the target: `debug`, `<triple>/release`) gets an access time just
-below its modification time, so that Cargo's next read moves it to now.
+2 under the target: `debug`, `<triple>/release`), and every regular file at
+the top of each profile directory, such as the `.d` files, gets an access
+time just below its modification time, so that Cargo's next read moves it
+to now.
 After the last gate, whatever the verdict, each profile directory is pruned
 under its `.cargo-lock` (`flock`, retried for up to LOCK_WAIT_S, 60 s;
 skipped with a note when still held), against the round's start floored to
@@ -328,8 +330,12 @@ def reset_time(path) -> None:
 
 
 def reset_access_times(target: Path) -> None:
-    """Set each fingerprint file's and unit directory's access time just below its modification time."""
+    """Set the access time of each fingerprint file, unit directory and top-level regular file of each
+    profile directory just below its modification time."""
     for profile in profile_dirs(target):
+        for entry in os.scandir(profile):
+            if entry.is_file(follow_symlinks=False):
+                reset_time(entry.path)
         for unit in os.scandir(profile / ".fingerprint"):
             if not unit.is_dir(follow_symlinks=False):
                 continue

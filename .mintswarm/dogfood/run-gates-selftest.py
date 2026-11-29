@@ -18,14 +18,20 @@ override. The cases:
        the seed's units, their deps entries and incremental, and leaves only
        units last used at or after the round's start, deps entries of those
        units and other entries last used or changed at or after it
-    3  two more such rounds compile nothing, keep the fingerprint and deps
-       names, and report removed 0 units
+    3  two more such rounds compile nothing, keep the names in the profile
+       directory, its fingerprint and its deps, and report removed 0 units
     4  in-process, with atime_works patched to False, a round removes nothing
        and prints `build prune: skipped`
-    5  in-process, with debug/.cargo-lock held and LOCK_WAIT_S at 0.5, the
-       profile is skipped with a note and nothing is removed
+    5  in-process, with debug/.cargo-lock held, LOCK_WAIT_S at 0.5 and
+       atime_works patched to True, the profile is skipped with a note and
+       nothing is removed
     6  a round outside any Cargo workspace, in a system temporary directory,
        prints `build prune: skipped (no Cargo workspace`
+
+When the fixture's filesystem records no access times (a `noatime` mount),
+cases 2 and 3 run in skip mode instead: each round must print
+`build prune: skipped (no access times` and remove nothing, and the
+self-test prints a line saying so.
 
 Prints one line per case; exits 0 only when every case holds, 1 otherwise,
 and removes the fixture whatever the outcome. Needs git and cargo on PATH.
@@ -100,6 +106,7 @@ class Fixture:
     def __init__(self, root: Path):
         self.root = root
         self.profile = root / "build" / "target" / "debug"
+        self.atime = True
         (root / "src").mkdir(parents=True)
         (root / ".cargo").mkdir()
         (root / "Cargo.toml").write_text(MANIFEST, encoding="utf-8")
@@ -193,6 +200,12 @@ def case_empty_target(fixture: Fixture) -> None:
     expect(prune_line(output).startswith("build prune: skipped (no target directory"), output)
 
 
+def expect_skipped(fixture: Fixture, output: str, before: set) -> None:
+    """In skip mode: the round printed the no-access-times skip and removed nothing."""
+    expect(prune_line(output).startswith("build prune: skipped (no access times"), output)
+    expect(before <= fixture.tree(), "the round removed entries")
+
+
 def case_prune(fixture: Fixture) -> None:
     earlier = fixture.names(".fingerprint")
     fixture.cargo("build", "--features", "extra")
@@ -200,8 +213,12 @@ def case_prune(fixture: Fixture) -> None:
     seeded_hashes = {name.rsplit("-", 1)[1] for name in seeded}
     expect(any((fixture.profile / "incremental").iterdir()), "the seed wrote no incremental cache")
     time.sleep(1.1)
+    before = fixture.tree()
     code, output, report = fixture.round(ROUND)
     expect(code == 1, f"the round exited {code}, expected 1:\n{output}")
+    if not fixture.atime:
+        expect_skipped(fixture, output, before)
+        return
     line = prune_line(output)
     expect(re.match(r"build prune: removed [1-9]\d* units", line), line)
     survived = seeded & fixture.names(".fingerprint")
@@ -226,14 +243,19 @@ def case_prune(fixture: Fixture) -> None:
 
 
 def case_second_round(fixture: Fixture) -> None:
-    before = (fixture.names(".fingerprint"), fixture.names("deps"))
+    before = (fixture.names(""), fixture.names(".fingerprint"), fixture.names("deps"))
     for attempt in (1, 2):
+        tree = fixture.tree()
         code, output, report = fixture.round(ROUND)
         expect(code == 1, f"round {attempt} exited {code}, expected 1:\n{output}")
         for test in report["results"]["tests"]:
             stdout = "\n".join(test.get("stdout", []))
             expect(not COMPILING.search(stdout), f"round {attempt}, {test['name']} compiled:\n{stdout}")
-        expect((fixture.names(".fingerprint"), fixture.names("deps")) == before, f"round {attempt} changed units")
+        after = (fixture.names(""), fixture.names(".fingerprint"), fixture.names("deps"))
+        expect(after == before, f"round {attempt} changed the profile directory: {before!r} -> {after!r}")
+        if not fixture.atime:
+            expect_skipped(fixture, output, tree)
+            continue
         expect(prune_line(output).startswith("build prune: removed 0 units"), output)
 
 
@@ -252,7 +274,8 @@ def case_lock_held(fixture: Fixture) -> None:
     fd = os.open(fixture.profile / ".cargo-lock", os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        code, output = run_in_process(fixture, ["true"], LOCK_WAIT_S=0.5)
+        # atime_works patched to True, so that the lock is reached on a noatime filesystem too
+        code, output = run_in_process(fixture, ["true"], LOCK_WAIT_S=0.5, atime_works=lambda target: True)
     finally:
         os.close(fd)
     expect(code == 0, f"the round exited {code}:\n{output}")
@@ -298,6 +321,9 @@ def main() -> int:
     failed = 0
     try:
         fixture = Fixture(root / "repo")
+        fixture.atime = load_module().atime_works(fixture.root)
+        if not fixture.atime:
+            print("note  no access times on the fixture's filesystem: cases 2 and 3 run in skip mode")
         for name, case in CASES:
             try:
                 case(fixture)
