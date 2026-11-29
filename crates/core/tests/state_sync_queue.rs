@@ -1,5 +1,6 @@
 //! The state-sync hand-off, queue and worker: the trigger reduction, a hand-off that never
-//! calls the tracker, merged causes, arrival order, fan-out and the settle repeat.
+//! calls the tracker, merged causes, arrival order, fan-out, the settle repeat and the pending
+//! set.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -10,7 +11,7 @@ use mintswarm_config::{
     AWAITING_APPROVAL, Action, ActionTable, ActionTrust, BLOCKED, DONE, PLANNING, People, QUEUED,
     REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
 };
-use mintswarm_core::state_sync::queue::{Entry, SETTLE};
+use mintswarm_core::state_sync::queue::{Entry, PENDING_RETRY, SETTLE};
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::trigger::reduce;
 use mintswarm_core::state_sync::{Settings, StateSync, Worker};
@@ -359,6 +360,29 @@ fn a_repeat_merged_with_a_sweep_stays_a_repeat() {
     let mut ours = repeat();
     ours.merge(entry(triggered(&[(3, BlockerChangeKind::Added)]), false));
     assert!(!ours.repeat);
+}
+
+#[test]
+fn merge_keeps_the_sweep_mark() {
+    let marked = |generation| {
+        let mut entry = Entry::of(Cause::Sweep);
+        entry.sweep = Some(generation);
+        entry
+    };
+    let mut ours = entry(triggered(&[(3, BlockerChangeKind::Added)]), false);
+    ours.merge(marked(2));
+    assert_eq!(ours.sweep, Some(2));
+    assert_eq!(
+        ours.cause,
+        Some(triggered(&[(3, BlockerChangeKind::Added)]))
+    );
+
+    let mut ours = marked(3);
+    ours.merge(marked(2));
+    assert_eq!(ours.sweep, Some(3));
+    ours.merge(Entry::of(Cause::Sweep));
+    assert_eq!(ours.sweep, Some(3));
+    assert_eq!(Entry::of(Cause::Sweep).sweep, None);
 }
 
 /// A tracker every call of which is counted and then never answers.
@@ -945,6 +969,52 @@ async fn a_deferred_entry_settles_once() {
     let lines = plane.lines();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[2]["repeat"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_final_deferral_goes_to_the_pending_set_not_away() {
+    let fake = tracker();
+    seed(&fake, 5, true, BLOCKED, &[]);
+    // Both evaluations see the value move twice; it then rests at `blocked`.
+    let moves = [DONE, BLOCKED, DONE, BLOCKED, DONE, BLOCKED, DONE, BLOCKED]
+        .into_iter()
+        .map(|name| Some(name.to_owned()))
+        .collect();
+    fake.script_field_changes(&IssueNumber(5), field_source(), moves);
+    let mut plane = plane(fake);
+    plane.sync.on_delivery(&link_event("removed", 5, 3));
+    plane.worker.drain().await;
+    let outcomes: Vec<Value> = plane
+        .lines()
+        .into_iter()
+        .map(|line| line["outcome"].clone())
+        .collect();
+    assert_eq!(outcomes, vec![json!("deferred"), json!("deferred")]);
+    assert_eq!(plane.sync.queued(), 0);
+
+    tokio::time::advance(PENDING_RETRY - std::time::Duration::from_secs(1)).await;
+    plane.worker.drain().await;
+    assert_eq!(plane.lines().len(), 2, "not yet due");
+
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    plane.worker.drain().await;
+    let lines = plane.lines();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[2]["cause"], "triggered");
+    assert_eq!(lines[2]["outcome"], "written");
+    assert_eq!(lines[2]["value_after"], QUEUED);
+
+    // The retry completed, so nothing is retried again.
+    tokio::time::advance(PENDING_RETRY).await;
+    plane.worker.drain().await;
+    tokio::time::advance(PENDING_RETRY).await;
+    plane.worker.drain().await;
+    let retries = plane
+        .lines()
+        .iter()
+        .filter(|line| line["repeat"] == false)
+        .count();
+    assert_eq!(retries, 3);
 }
 
 #[tokio::test(start_paused = true)]

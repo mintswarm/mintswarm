@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mintswarm_core::state_sync::sweep::Listing;
 use mintswarm_core::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
@@ -24,9 +25,9 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
-    Clock, CommentClient, CommentError, ContentLimiter, FieldClient, GitHubReads, IssueWrites,
-    Kinds, MergeClient, NOTE_MARKER, Permissions, RetryPolicy, StatusClient, Token, TokenError,
-    WriteError,
+    Clock, CommentClient, CommentError, ContentLimiter, FieldClient, GitHubReads, IssueQuery,
+    IssueState, IssueWrites, Kinds, MergeClient, NOTE_MARKER, Permissions, RetryPolicy,
+    StatusClient, Token, TokenError, WriteError,
 };
 use mintswarm_rules::render::decision::refusal;
 use serde_json::Value;
@@ -567,6 +568,30 @@ async fn reads_links_through_the_reads_client() {
     let links = tracker(&responder).read_links(ISSUE).await.unwrap();
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].number, 8);
+}
+
+#[tokio::test]
+async fn lists_issues_through_the_reads_client_with_the_first_reply_date() {
+    let responder = Responder::start().await;
+    responder.reply(200, format!("[{ISSUE_JSON}]"));
+    let query = IssueQuery {
+        state: IssueState::All,
+        since: Some("2026-11-28T09:00:00Z".into()),
+        labels: vec!["mintswarm".into()],
+        creator: Some(Login("maintainer".into())),
+    };
+    let list = tracker(&responder).list_issues(&query).await.unwrap();
+    assert_eq!(list.date, "2026-11-29T10:00:00Z");
+    assert_eq!(list.issues.len(), 1);
+    assert_eq!(list.issues[0].number, ISSUE);
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(
+        requests[0].path,
+        "/repos/acme/widgets/issues?state=all&since=2026-11-28T09%3A00%3A00Z\
+         &labels=mintswarm&creator=maintainer&per_page=100&page=1"
+    );
 }
 
 #[tokio::test]
@@ -1126,8 +1151,12 @@ impl Request {
 /// A scripted reply: its status and body.
 type Reply = (u16, String);
 
+/// The `Date` every scripted reply carries.
+const REPLY_DATE: &str = "Sun, 29 Nov 2026 10:00:00 GMT";
+
 /// An HTTP/1.1 responder on a local port that serves one connection at a time, records each
-/// request and answers from a script of `(status, body)` replies, one per request.
+/// request and answers from a script of `(status, body)` replies, one per request, each dated
+/// [`REPLY_DATE`].
 pub struct Responder {
     pub base: String,
     requests: Arc<Mutex<Vec<Request>>>,
@@ -1162,7 +1191,8 @@ impl Responder {
                 };
                 let response = format!(
                     "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                     Date: {REPLY_DATE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n\
+                     {body}",
                     body.len()
                 );
                 let _ = stream.write_all(response.as_bytes()).await;

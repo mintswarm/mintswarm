@@ -3,6 +3,7 @@
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
+use mintswarm_core::state_sync::sweep::Listing;
 use mintswarm_core::testing::tracker::{FakeMerge, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
@@ -17,7 +18,7 @@ use mintswarm_domain::tracker::{
     Review, ReviewComment, ReviewThread, Reviews, Statuses, SubItem,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
-use mintswarm_github::{AssignedEvent, NOTE_MARKER, Token};
+use mintswarm_github::{AssignedEvent, IssueList, IssueQuery, IssueState, NOTE_MARKER, Token};
 use mintswarm_rules::render::decision::refusal;
 
 const BOT: &str = "mintswarm-dev-keeper[bot]";
@@ -1110,4 +1111,54 @@ async fn reads_a_seeded_artifact() {
             number: 3
         })
     );
+}
+
+#[tokio::test]
+async fn listing_filters_by_state_labels_and_creator_and_records_queries() {
+    let tracker = fake();
+    tracker.set_now("2026-11-29T10:00:00Z");
+    tracker.add_issue(issue(3));
+    tracker.add_issue(Issue {
+        state: "closed".into(),
+        ..issue(5)
+    });
+    tracker.add_issue(Issue {
+        labels: vec!["MintSwarm".into(), "extra".into()],
+        author: Login("someone".into()),
+        ..issue(4)
+    });
+    let query = |state, labels: &[&str], creator: Option<&str>| IssueQuery {
+        state,
+        since: Some("2030-01-01T00:00:00Z".into()),
+        labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+        creator: creator.map(|login| Login(login.to_owned())),
+    };
+    let numbers =
+        |list: IssueList| -> Vec<u64> { list.issues.iter().map(|issue| issue.number.0).collect() };
+    let queries = [
+        query(IssueState::Open, &["mintswarm"], None),
+        query(IssueState::All, &["mintswarm"], None),
+        query(IssueState::All, &["mintswarm", "extra"], None),
+        query(IssueState::All, &[], Some("Maintainer")),
+    ];
+    let mut listed = Vec::new();
+    for query in &queries {
+        let list = tracker.list_issues(query).await.unwrap();
+        assert_eq!(list.date, "2026-11-29T10:00:00Z");
+        listed.push(numbers(list));
+    }
+    // `since` is ignored: the fake's issues carry no update time. Issue 7 is the fake's own.
+    assert_eq!(
+        listed,
+        vec![vec![3, 4, 7], vec![3, 4, 5, 7], vec![4], vec![3, 5, 7]]
+    );
+
+    tracker.fail_listings();
+    assert_eq!(
+        tracker.list_issues(&queries[0]).await,
+        Err(FakeTrackerError::ListingFailed)
+    );
+    let mut recorded = queries.to_vec();
+    recorded.push(queries[0].clone());
+    assert_eq!(tracker.listings(), recorded);
 }
