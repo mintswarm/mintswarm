@@ -70,7 +70,7 @@ Several capabilities can give the same tool; the renderer lists each tool once, 
 
 ## Model
 
-`.mintswarm/config.yaml` `agents:` chooses the model at run time and wins over the tier. The tier is the stage's default, and `.claude/agents/` is rendered with it.
+In `.mintswarm/config.yaml`, `pipeline.<stage>.agent` over `pipeline.agent`, key by key, chooses the model at run time and wins over the tier. The tier is the stage's default, and `.claude/agents/` is rendered with it.
 
 ## Changing a stage
 
