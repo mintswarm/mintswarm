@@ -1,0 +1,45 @@
+# Weekly checks on master that no PR shows: what changes outside this repository. A failure opens
+# an issue here, or comments on the open one, and the next weekly pass closes it (GitHub's own
+# email for a failed scheduled run reaches only whoever last edited the schedule). GitHub pauses
+# scheduled workflows in a public repository after 60 days without activity; re-enable this one
+# from the Actions tab.
+name: weekly
+
+on:
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tenet-imports:
+    name: tenet-imports
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TITLE: "Tenet imports: a pinned pack fails mintswarm's validator"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Validate the pinned tenet imports
+        run: cargo xtask tenet-imports
+      - name: Report the failure
+        if: failure() && github.event_name == 'schedule'
+        env:
+          LABELS: component:agents
+        run: |
+          .github/scripts/scheduled-issue.sh failed "$TITLE" "The weekly \`tenet-imports\` check failed on \`master\`: a tenet pack that \`.mintswarm/config.yaml\` pins does not validate with this repository's validator, or its repository could not be fetched. \`cargo xtask tenet-imports\` lists the problems. A pack the pin still holds needs a release that validates, and the pin moved to it."
+      - name: Close a report
+        if: success() && github.event_name == 'schedule'
+        run: .github/scripts/scheduled-issue.sh passed "$TITLE" ""
