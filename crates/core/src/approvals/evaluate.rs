@@ -1,17 +1,29 @@
-//! One approvals evaluation of one issue from fresh reads: read, judge, carry out and log.
+//! One approvals evaluation of one issue from fresh reads: read, open the wait, judge, carry
+//! out and log.
 //!
 //! 1. Read the issue with all its comments.
-//! 2. Read the `msw-state` value; an unset field is `none`. A read error or a value state-sync
-//!    would not evaluate stops the evaluation as failed, with no judgement.
-//! 3. Only when [`judge::needs_approver`] says a person's `approve` or `reject` is still to
-//!    answer, read the issue's owner up its parent chain, then the owner's role.
-//! 4. [`judge::judge`] every command comment.
-//! 5. Carry out the verdicts in judging order, through [`write`](super::write): a fresh
+//! 2. Read the `msw-state` value; an unset field is `none`, and the labels pair `awaiting
+//!    approval` and `plan approved` is `plan approved`. A read error or a value state-sync would
+//!    not evaluate stops the evaluation as failed, with no judgement.
+//! 3. Open the wait: on a trusted issue, under [`ApprovalCause::Opened`], with a current
+//!    package not decided yet, and from the lifecycle window (after `blocked` and before
+//!    `awaiting approval` in `tracker.state.options` order), set `awaiting approval` and assign
+//!    the issue's owner for the package's kind.
+//! 4. A hand-set `plan approved`: on a trusted issue whose current package no plan approval
+//!    record decides, the value goes to another record's target when one decides the package;
+//!    a carried label sender that passes [`judge::judge_label`] records the approval and runs the
+//!    shared steps; otherwise the value is set back with one set-back answer per current
+//!    package, and under [`ApprovalCause::Opened`] the owner is assigned as on opening.
+//! 5. Only when [`judge::needs_approver`] says a person's `approve` or `reject` is still to
+//!    answer, or a label is judged, read the issue's owner up its parent chain, then the owner's
+//!    role; each is read once.
+//! 6. [`judge::judge`] every command comment, with the value steps 3 and 4 left.
+//! 7. Carry out the verdicts in judging order, through [`write`](super::write): a fresh
 //!    `approve` or `reject` reacts `+1`, posts its record, the commit point, and runs the shared
 //!    steps (`msw-state` and the status, the release of the plane's assignments, and for a plan
 //!    the shadow line and the decision artefact); a refusal, a help or a near miss gets its one
 //!    answer.
-//! 6. With no fresh decision, the completion pass: when a record of the plane's own answers a
+//! 8. With no fresh decision, the completion pass: when a record of the plane's own answers a
 //!    command after the latest, current package, run the shared steps for it, so a crash
 //!    between the record and its effects is finished. The shared steps run only while
 //!    `msw-state` is `awaiting approval` or the decision's target.
@@ -19,42 +31,48 @@
 //! Each evaluation gives one JSON line. The worker runs it after state-sync for the same
 //! number, so the value it reads is the one state-sync left.
 
+use mintswarm_config::{AWAITING_APPROVAL, BLOCKED, PLAN_APPROVED};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
-    ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Fields, Issues, Reactions,
-    Statuses,
+    ArtifactReads, AssignmentReason, Assignments, Collaborators, CommentEdits, Comments, Fields,
+    Issue, Issues, Login, Reactions, RepoRole, Statuses,
 };
+use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::render::decision::Ruling;
 use serde_json::{Value, json};
 
 use super::approver::{ApproverError, issue_owner};
 use super::judge::{self, Approver, Facts, Judged, Verdict, latest_package, needs_approver};
-use super::trigger::ApprovalCause;
-use super::write::{self, Decided, Effects};
+use super::trigger::{ApprovalCause, Sender};
+use super::write::{self, Decided, Effects, target_of};
 use crate::state_sync::Settings;
-use crate::state_sync::evaluate::value_of;
 
-/// Evaluates `issue`'s approvals for `cause`, carries out its verdicts, and gives its JSON
-/// line:
+/// The set-back reason when no one judged who set `plan approved`.
+const UNREAD_SENDER: &str = "`plan approved` was set by hand, and who set it cannot be read";
+
+/// Evaluates `issue`'s approvals for `cause`, with the sender of a `plan approved` label when
+/// its delivery carried one, carries out its verdicts, and gives its JSON line:
 ///
-/// - `evaluator` (`approvals`), `issue`, `cause` and `state`;
+/// - `evaluator` (`approvals`), `issue`, `cause` and `state`, the value first read;
 /// - `context`, `package` and `sha256` of the latest package;
 /// - `judged`: each `comment`, `author`, `verdict`, and `check` and `reason` on a refusal;
 /// - `wrote`: the names of the steps that wrote, in order (`react`, `record`, `value`,
-///   `status`, `shadow`, `artifact`, `answer`);
+///   `status`, `shadow`, `artifact`, `answer`, `set_back` for the set-back answer posted, and
+///   `assign` for an assignment called, whether or not it added anyone);
 /// - `release_called`: whether the plane's assignments were released; it does not mean anyone
 ///   was removed;
 /// - `event`: the decision's `job::Event` (`approved` or `reject`) once its record, value,
 ///   status, shadow line or artefact was written, else `null`, and `approval_matches`, `true`
-///   with an event, else `null`;
+///   with an event, else `null`; opening the wait and a set-back log no event;
 /// - `outcome`: `judged`; `deferred` when the value left the window before its write, logged
-///   and not requeued; or `failed`, when a read or write failed or a step could not be done;
-///   with a `detail` on a deferral or failure.
+///   and not requeued; or `failed`, when a read or write failed or a step could not be done,
+///   such as an opening with no owner to assign; with a `detail` on a deferral or failure.
 pub async fn evaluate<T>(
     tracker: &T,
     settings: &Settings,
     issue: IssueNumber,
     cause: ApprovalCause,
+    label: Option<&Sender>,
 ) -> Value
 where
     T: Issues
@@ -84,7 +102,16 @@ where
         "detail": Value::Null,
     });
     let mut effects = Effects::default();
-    let result = run(tracker, settings, issue, &mut line, &mut effects).await;
+    let result = run(
+        tracker,
+        settings,
+        issue,
+        cause,
+        label,
+        &mut line,
+        &mut effects,
+    )
+    .await;
     line["wrote"] = effects.wrote.clone().into();
     line["release_called"] = effects.release_called.into();
     if let Some(event) = effects.event {
@@ -105,11 +132,122 @@ where
     line
 }
 
+/// The issue's owner and the owner's role, each read once, at its first need.
+#[derive(Default)]
+struct Reads {
+    /// The owner: `None` until read, then `Some(None)` when the parent chain gives none.
+    owner: Option<Option<Login>>,
+    /// The owner's role, once read.
+    role: Option<RepoRole>,
+}
+
+impl Reads {
+    /// The owner of `issue`, read on the first call.
+    async fn owner<T: Collaborators>(
+        &mut self,
+        tracker: &T,
+        issue: &Issue,
+    ) -> Result<Option<Login>, String> {
+        if self.owner.is_none() {
+            self.owner = Some(match issue_owner(tracker, issue).await {
+                Ok(owner) => Some(owner),
+                Err(ApproverError::Owner(_)) => None,
+                Err(ApproverError::Tracker(error)) => return Err(format!("owner read: {error}")),
+            });
+        }
+        Ok(self.owner.clone().flatten())
+    }
+
+    /// The owner of `issue` and the owner's role, each read on its first need; `None` when the
+    /// parent chain gives no owner, and then no role is read.
+    async fn approver<T: Collaborators>(
+        &mut self,
+        tracker: &T,
+        issue: &Issue,
+    ) -> Result<Option<(Login, RepoRole)>, String> {
+        let Some(owner) = self.owner(tracker, issue).await? else {
+            return Ok(None);
+        };
+        let role = match self.role {
+            Some(role) => role,
+            None => {
+                let role = tracker
+                    .read_permission(owner.clone())
+                    .await
+                    .map_err(|error| format!("role read: {error}"))?;
+                self.role = Some(role);
+                role
+            }
+        };
+        Ok(Some((owner, role)))
+    }
+}
+
+/// The judge's view of what [`Reads::approver`] gave.
+fn approver_of(approver: Option<&(Login, RepoRole)>) -> Approver<'_> {
+    match approver {
+        None => Approver::NoOwner,
+        Some((login, role)) => Approver::Owner { login, role: *role },
+    }
+}
+
+/// The assignment reason of a package of `kind`.
+fn reason_of(kind: PackageKind) -> AssignmentReason {
+    match kind {
+        PackageKind::Plan => AssignmentReason::Plan,
+        PackageKind::Design => AssignmentReason::Design,
+        PackageKind::Decomposition => AssignmentReason::Decomposition,
+    }
+}
+
+/// Whether `value` is in the lifecycle window the wait opens from: strictly after `blocked`
+/// and before `awaiting approval` by position in `tracker.state.options`.
+fn opens_from(settings: &Settings, value: &str) -> bool {
+    let position = |name: &str| {
+        settings
+            .state
+            .options
+            .iter()
+            .position(|option| option.name == name)
+    };
+    match (
+        position(BLOCKED),
+        position(value),
+        position(AWAITING_APPROVAL),
+    ) {
+        (Some(blocked), Some(value), Some(awaiting)) => blocked < value && value < awaiting,
+        _ => false,
+    }
+}
+
+/// Assigns `issue`'s owner for a package of `kind`; with no owner, assigns no one and records
+/// the failure.
+async fn assign_owner<T: Collaborators + Assignments>(
+    tracker: &T,
+    issue: &Issue,
+    reads: &mut Reads,
+    kind: PackageKind,
+    effects: &mut Effects,
+) -> Result<(), String> {
+    let Some(owner) = reads.owner(tracker, issue).await? else {
+        effects.failures.push("no owner to assign".to_owned());
+        return Ok(());
+    };
+    tracker
+        .assign(issue.number.clone(), vec![owner], reason_of(kind))
+        .await
+        .map_err(|error| format!("assignment: {error}"))?;
+    effects.wrote.push("assign");
+    Ok(())
+}
+
 /// The evaluation's steps, filling `line`; an error is the failure's detail.
 async fn run<T>(
     tracker: &T,
     settings: &Settings,
     issue: IssueNumber,
+    cause: ApprovalCause,
+    label: Option<&Sender>,
     line: &mut Value,
     effects: &mut Effects,
 ) -> Result<(), String>
@@ -128,48 +266,151 @@ where
         .read_issue(issue.clone(), None)
         .await
         .map_err(|error| format!("issue read: {error}"))?;
-    let state = value_of(
+    let (first, _) = write::approvals_value(
         tracker
             .read_field(issue.clone(), &settings.state.field_ref())
             .await,
         &settings.state,
     )
     .map_err(|stop| stop.detail())?;
-    line["state"] = state.as_str().into();
+    line["state"] = first.as_str().into();
 
     let self_logins = settings.self_logins();
-    if let Some(package) = latest_package(&read.comments, &self_logins) {
+    let comments = &read.comments;
+    let package = latest_package(comments, &self_logins);
+    if let Some(package) = &package {
         line["context"] = package.kind.noun().into();
         line["package"] = package.comment.url.as_str().into();
-        line["sha256"] = package.sha256.into();
+        line["sha256"] = package.sha256.clone().into();
+    }
+    let current = package.as_ref().filter(|package| package.sha256.is_some());
+    let trusted = settings.trust.trusts(&read.issue);
+    let mut reads = Reads::default();
+    // The value the evaluation carries on with: the first read, then each step's write.
+    let mut state = first.clone();
+
+    // Opening the wait.
+    if cause == ApprovalCause::Opened
+        && trusted
+        && let Some(package) = current
+        && judge::decided(comments, &self_logins).is_none()
+        && opens_from(settings, &state)
+    {
+        let in_window = |value: &str| value == first || value == AWAITING_APPROVAL;
+        if !write::set_value(
+            tracker,
+            settings,
+            &issue,
+            AWAITING_APPROVAL,
+            &in_window,
+            None,
+            effects,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        assign_owner(tracker, &read.issue, &mut reads, package.kind, effects).await?;
+        AWAITING_APPROVAL.clone_into(&mut state);
     }
 
-    let owner = if needs_approver(&read.comments, &self_logins) {
-        match issue_owner(tracker, &read.issue).await {
-            Ok(owner) => {
-                let role = tracker
-                    .read_permission(owner.clone())
-                    .await
-                    .map_err(|error| format!("role read: {error}"))?;
-                Some(Some((owner, role)))
+    // A hand-set `plan approved`.
+    if trusted && state == PLAN_APPROVED && !judge::plan_approved_recorded(comments, &self_logins) {
+        let hand_set = |value: &str| value == PLAN_APPROVED;
+        if let Some((kind, ruling)) = judge::decided(comments, &self_logins) {
+            let target = target_of(kind, ruling);
+            if !write::set_value(tracker, settings, &issue, target, &hand_set, None, effects)
+                .await?
+            {
+                return Ok(());
             }
-            Err(ApproverError::Owner(_)) => Some(None),
-            Err(ApproverError::Tracker(error)) => return Err(format!("owner read: {error}")),
+            target.clone_into(&mut state);
+        } else {
+            let reason = match label {
+                None => Some(UNREAD_SENDER.to_owned()),
+                Some(sender) => {
+                    let approver = reads.approver(tracker, &read.issue).await?;
+                    let facts = Facts {
+                        issue: &read.issue,
+                        comments,
+                        trust: &settings.trust,
+                        approver: approver_of(approver.as_ref()),
+                        state: &state,
+                        actions: &settings.actions,
+                        self_logins: &self_logins,
+                    };
+                    match judge::judge_label(&facts, sender).map_err(|error| error.to_string())? {
+                        Err(refusal) => Some(refusal.reason()),
+                        Ok(binding) => {
+                            let package = comments
+                                .iter()
+                                .find(|comment| comment.id == binding.package_id)
+                                .ok_or_else(|| {
+                                    format!("package comment {} not found", binding.package_id)
+                                })?;
+                            let record = write::post_record(
+                                tracker,
+                                &issue,
+                                None,
+                                &sender.login,
+                                &sender.at,
+                                Ruling::Approved,
+                                &binding,
+                                "",
+                                effects,
+                            )
+                            .await?;
+                            let decided = Decided {
+                                kind: binding.kind,
+                                ruling: Ruling::Approved,
+                                package,
+                                command_id: None,
+                                approver: Some((&sender.login, &sender.at)),
+                                record_url: record.url,
+                            };
+                            write::complete(
+                                tracker, settings, &issue, comments, &state, &decided, effects,
+                            )
+                            .await?;
+                            if effects.deferred.is_some() {
+                                return Ok(());
+                            }
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(reason) = reason {
+                let answered = current.map(|package| package.comment);
+                if !write::set_back(
+                    tracker, settings, &issue, comments, answered, &reason, effects,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+                AWAITING_APPROVAL.clone_into(&mut state);
+                if cause == ApprovalCause::Opened
+                    && let Some(package) = current
+                {
+                    assign_owner(tracker, &read.issue, &mut reads, package.kind, effects).await?;
+                }
+            }
         }
+    }
+
+    let approver = if needs_approver(comments, &self_logins) {
+        Some(reads.approver(tracker, &read.issue).await?)
     } else {
         None
     };
-    let approver = match &owner {
-        None => Approver::NotRead,
-        Some(None) => Approver::NoOwner,
-        Some(Some((login, role))) => Approver::Owner { login, role: *role },
-    };
-
     let judged = judge::judge(&Facts {
         issue: &read.issue,
-        comments: &read.comments,
+        comments,
         trust: &settings.trust,
-        approver,
+        approver: approver
+            .as_ref()
+            .map_or(Approver::NotRead, |approver| approver_of(approver.as_ref())),
         state: &state,
         actions: &settings.actions,
         self_logins: &self_logins,
@@ -177,7 +418,6 @@ where
     .map_err(|error| error.to_string())?;
     line["judged"] = judged.iter().map(judged_line).collect();
 
-    let comments = &read.comments;
     let mut fresh = false;
     for judged in &judged {
         let (ruling, binding, note) = match &judged.verdict {
@@ -198,14 +438,24 @@ where
             .find(|comment| comment.id == binding.package_id)
             .ok_or_else(|| format!("package comment {} not found", binding.package_id))?;
         write::react(tracker, command.id, effects).await?;
-        let record =
-            write::post_record(tracker, &issue, command, ruling, binding, note, effects).await?;
+        let record = write::post_record(
+            tracker,
+            &issue,
+            Some(command.id),
+            &command.author,
+            &command.created_at,
+            ruling,
+            binding,
+            note,
+            effects,
+        )
+        .await?;
         let decided = Decided {
             kind: binding.kind,
             ruling,
             package,
-            command_id: command.id,
-            command: Some(command),
+            command_id: Some(command.id),
+            approver: Some((&command.author, &command.created_at)),
             record_url: record.url,
         };
         write::complete(

@@ -225,6 +225,7 @@ async fn run(fake: &FakeTracker, number: u64) -> Value {
         &settings(),
         IssueNumber(number),
         ApprovalCause::Triggered,
+        None,
     )
     .await
 }

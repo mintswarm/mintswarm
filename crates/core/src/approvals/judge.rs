@@ -7,6 +7,10 @@
 //! the current approval package's kind, URL, comment id and sha256. A `help` or a near miss
 //! gets its answer's context.
 //!
+//! [`judge_label`] judges the sender of a `plan approved` label the same way, by checks 1–4, 6
+//! and 7: the label is the command, the `approve_plan` row is its action whatever the package,
+//! and the delivery's time is its time.
+//!
 //! The plane's own comments, those by one of [`Facts::self_logins`], are where packages,
 //! records and answers come from. One that opens with a package or record marker is never a
 //! command; any other that holds a command line is judged as a bot's. A command one of them
@@ -22,7 +26,9 @@ use mintswarm_config::{AWAITING_APPROVAL, Action, ActionTable, People, Trust};
 use mintswarm_domain::tracker::{Comment, Issue, Login, RepoRole, is_bot};
 use mintswarm_rules::approver::{NotApprover, issue_approver};
 use mintswarm_rules::command::{self, Command, Hint, PackageKind, PackageRead, Reading};
-use mintswarm_rules::render::decision::{self, Marker};
+use mintswarm_rules::render::decision::{self, Marker, Ruling};
+
+use super::trigger::Sender;
 
 /// Who approves the issue, as the caller read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,15 +335,7 @@ pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
         let binding = package.binding()?;
         Some((package.comment, binding))
     });
-    let recorded = current.as_ref().is_some_and(|(package, _)| {
-        facts.comments.iter().any(|comment| {
-            is_own(&comment.author, facts.self_logins)
-                && matches!(decision::read(&comment.body), Some(Marker::Decision { .. }))
-                && order(comment) > order(package)
-        })
-    });
-
-    let mut decided = recorded;
+    let mut taken = decided(facts.comments, facts.self_logins).is_some();
     let mut judged = Vec::new();
     for (comment, reading, bot) in open_commands(facts.comments, facts.self_logins) {
         let verdict = match reading {
@@ -358,15 +356,15 @@ pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
                     bot,
                     package.as_ref(),
                     current.as_ref(),
-                    decided,
+                    taken,
                 )? {
                     Err(refusal) => Verdict::Refused(refusal),
                     Ok(binding) if command == Command::Reject => {
-                        decided = true;
+                        taken = true;
                         Verdict::Reject { binding, note }
                     }
                     Ok(binding) => {
-                        decided = true;
+                        taken = true;
                         Verdict::Approve { binding, note }
                     }
                 }
@@ -381,6 +379,98 @@ pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
     Ok(judged)
 }
 
+/// The kind and ruling of the latest decision record by one of `self_logins` that follows the
+/// latest package, when that package is current; `None` when the package is not decided yet,
+/// is not current, or there is none.
+pub fn decided(comments: &[Comment], self_logins: &[Login]) -> Option<(PackageKind, Ruling)> {
+    let package = latest_package(comments, self_logins)?;
+    package.sha256.as_ref()?;
+    comments
+        .iter()
+        .filter(|comment| {
+            is_own(&comment.author, self_logins) && order(comment) > order(package.comment)
+        })
+        .filter_map(|comment| match decision::read(&comment.body) {
+            Some(Marker::Decision { kind, ruling, .. }) => Some((comment, kind, ruling)),
+            _ => None,
+        })
+        .max_by(|a, b| order(a.0).cmp(&order(b.0)))
+        .map(|(_, kind, ruling)| (kind, ruling))
+}
+
+/// Whether the current package is decided by a plan approval record, with or without an answer
+/// line: only then may `plan approved` stand.
+pub fn plan_approved_recorded(comments: &[Comment], self_logins: &[Login]) -> bool {
+    decided(comments, self_logins) == Some((PackageKind::Plan, Ruling::Approved))
+}
+
+/// Checks 1 to 4 for `author`, a bot when `bot`: the sender, the issue's trust, `action`'s row
+/// and the owner rule, and the owner's role. With no action, the owner rule alone.
+fn person_checks(
+    facts: &Facts<'_>,
+    author: &Login,
+    bot: bool,
+    action: Option<Action>,
+) -> Result<Result<(), Refusal>, ApproverNotRead> {
+    // Check 1.
+    if bot {
+        return Ok(Err(Refusal::Bot));
+    }
+    // Check 2.
+    if !facts.trust.trusts(facts.issue) {
+        return Ok(Err(Refusal::Untrusted));
+    }
+    // Checks 3 and 4: the action's row, then the owner rule.
+    if let Some(action) = action
+        && facts.actions.get(action).people != People::IssueOwner
+    {
+        return Ok(Err(Refusal::NotTrustedWith(action)));
+    }
+    match facts.approver {
+        Approver::NotRead => Err(ApproverNotRead),
+        Approver::NoOwner => Ok(Err(Refusal::NoOwner)),
+        Approver::Owner { login, role } => Ok(match issue_approver(author, bot, login, role) {
+            Ok(()) => Ok(()),
+            Err(NotApprover::Bot) => Err(Refusal::Bot),
+            Err(NotApprover::NotOwner) => Err(Refusal::NotOwner),
+            Err(NotApprover::NoWriteAccess(role)) => Err(Refusal::NoWriteAccess(role)),
+        }),
+    }
+}
+
+/// The first of checks 1–4, 6 and 7 the sender of a `plan approved` label fails, or, when it
+/// passes them all, what the label binds.
+///
+/// Checks 1 to 4 read the `approve_plan` row whatever the latest package's kind. The sender is
+/// a bot when the delivery says so, by a `[bot]` login, or as one of the plane's own logins.
+/// Check 6 takes only a current plan package, and check 7 needs the sender's time strictly
+/// after the package's, as RFC 3339 strings, so a label in the package's second fails closed.
+pub fn judge_label(
+    facts: &Facts<'_>,
+    sender: &Sender,
+) -> Result<Result<Binding, Refusal>, ApproverNotRead> {
+    let bot =
+        sender.is_bot || is_bot(&sender.login.0, None) || is_own(&sender.login, facts.self_logins);
+    if let Err(refusal) = person_checks(facts, &sender.login, bot, Some(Action::ApprovePlan))? {
+        return Ok(Err(refusal));
+    }
+    // Check 6.
+    let Some((package, binding)) = latest_package(facts.comments, facts.self_logins)
+        .filter(|package| package.kind == PackageKind::Plan)
+        .and_then(|package| {
+            let binding = package.binding()?;
+            Some((package.comment, binding))
+        })
+    else {
+        return Ok(Err(Refusal::NoPackage));
+    };
+    // Check 7.
+    if sender.at.as_str() <= package.created_at.as_str() {
+        return Ok(Err(Refusal::Predates));
+    }
+    Ok(Ok(binding))
+}
+
 /// The first of §6.3's checks `comment` fails, or, when it passes them all, what it binds.
 fn checks(
     facts: &Facts<'_>,
@@ -390,34 +480,10 @@ fn checks(
     current: Option<&(&Comment, Binding)>,
     decided: bool,
 ) -> Result<Result<Binding, Refusal>, ApproverNotRead> {
-    // Check 1.
-    if bot {
-        return Ok(Err(Refusal::Bot));
-    }
-    // Check 2.
-    if !facts.trust.trusts(facts.issue) {
-        return Ok(Err(Refusal::Untrusted));
-    }
-    // Checks 3 and 4: the context's row, then the owner rule; with no package, the rule alone.
-    if let Some(package) = package {
-        let action = action_of(package.kind);
-        if facts.actions.get(action).people != People::IssueOwner {
-            return Ok(Err(Refusal::NotTrustedWith(action)));
-        }
-    }
-    match facts.approver {
-        Approver::NotRead => return Err(ApproverNotRead),
-        Approver::NoOwner => return Ok(Err(Refusal::NoOwner)),
-        Approver::Owner { login, role } => {
-            match issue_approver(&comment.author, bot, login, role) {
-                Ok(()) => {}
-                Err(NotApprover::Bot) => return Ok(Err(Refusal::Bot)),
-                Err(NotApprover::NotOwner) => return Ok(Err(Refusal::NotOwner)),
-                Err(NotApprover::NoWriteAccess(role)) => {
-                    return Ok(Err(Refusal::NoWriteAccess(role)));
-                }
-            }
-        }
+    // Checks 1 to 4: the context's row, then the owner rule; with no package, the rule alone.
+    let action = package.map(|package| action_of(package.kind));
+    if let Err(refusal) = person_checks(facts, &comment.author, bot, action)? {
+        return Ok(Err(refusal));
     }
     // Check 5.
     if facts.state != AWAITING_APPROVAL {

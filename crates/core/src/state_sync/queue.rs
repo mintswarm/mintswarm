@@ -12,7 +12,8 @@
 //! state-sync evaluation is queued again once after [`SETTLE`], without its cause, from one
 //! FIFO of deadlines: the delay is constant, so the deadlines are already in order. The settle
 //! repeat and the requeue of a deferred evaluation carry the state-sync cause only. A pull
-//! request's cause is queued, but no evaluator runs on it yet.
+//! request's cause is queued, but no evaluator runs on it yet. An entry's `label` carries the
+//! sender of a `plan approved` label to the approvals evaluation.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -33,7 +34,7 @@ use super::evaluate::{Outcome, Settings, evaluate};
 use super::rule::{BlockerChange, BlockerChangeKind, Cause};
 use super::trigger;
 use crate::approvals::evaluate as approvals_evaluate;
-use crate::approvals::trigger::{self as approvals_trigger, ApprovalCause};
+use crate::approvals::trigger::{self as approvals_trigger, ApprovalCause, Sender};
 
 /// How long after a triggered evaluation the issue is evaluated once more.
 pub const SETTLE: Duration = Duration::from_secs(60);
@@ -52,6 +53,8 @@ pub struct Entry {
     pub cause: Option<Cause>,
     /// Why approvals evaluate the issue; `None` when they do not.
     pub approvals: Option<ApprovalCause>,
+    /// Who added the `plan approved` label, from a `labeled` delivery; `None` otherwise.
+    pub label: Option<Sender>,
     /// Whether the number is a pull request the keeper evaluates.
     pub pull: bool,
     /// Set when the issue itself was closed or reopened: the worker first queues the issues it
@@ -86,6 +89,16 @@ impl Entry {
         }
     }
 
+    /// An entry with the approvals cause [`ApprovalCause::Triggered`] carrying the `sender` of
+    /// a `plan approved` label.
+    pub fn labeled(sender: Sender) -> Self {
+        Self {
+            approvals: Some(ApprovalCause::Triggered),
+            label: Some(sender),
+            ..Self::none()
+        }
+    }
+
     /// An entry with the PR cause only.
     pub fn pull() -> Self {
         Self {
@@ -99,6 +112,7 @@ impl Entry {
         Self {
             cause: None,
             approvals: None,
+            label: None,
             pull: false,
             fan_out: false,
             repeat: false,
@@ -113,7 +127,8 @@ impl Entry {
     /// sweep. A fan-out mark survives. The merged entry is a repeat when either side is one and
     /// neither is a triggered non-repeat, so a repeat absorbed by a sweep stays a repeat, and
     /// `requeued` is set when either is. The approvals cause is the stronger of the two, and
-    /// the PR cause is kept when either side has it.
+    /// the PR cause is kept when either side has it. The label's sender is `other`'s when it
+    /// has one, else this entry's, so the later label wins whatever the causes.
     pub fn merge(&mut self, other: Entry) {
         let fresh =
             |entry: &Entry| matches!(entry.cause, Some(Cause::Triggered { .. })) && !entry.repeat;
@@ -123,6 +138,7 @@ impl Entry {
             (Some(ours), Some(theirs)) => Some(merge_causes(ours, theirs)),
         };
         self.approvals = self.approvals.max(other.approvals);
+        self.label = other.label.or_else(|| self.label.take());
         self.pull = self.pull || other.pull;
         self.fan_out = self.fan_out || other.fan_out;
         self.repeat = repeat;
@@ -372,8 +388,14 @@ where
             self.sync(issue.clone(), &entry, cause).await;
         }
         if let Some(cause) = entry.approvals {
-            let line =
-                approvals_evaluate::evaluate(&*self.tracker, &self.settings, issue, cause).await;
+            let line = approvals_evaluate::evaluate(
+                &*self.tracker,
+                &self.settings,
+                issue,
+                cause,
+                entry.label.as_ref(),
+            )
+            .await;
             (self.sink)(&line.to_string());
         }
     }

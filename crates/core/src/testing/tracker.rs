@@ -10,8 +10,9 @@
 //! support yet. Assignments are released by [`releasable`], as on GitHub, with the own logins
 //! [`FakeTracker::with_own_logins`] gives; none by default. A test may also make it refuse a
 //! comment's reactions and edits, or an artifact's updates, as GitHub refuses a change the
-//! installation may not make. It does not model labels, so a labels-mode role never reads as a
-//! conflict. A test may script a role's value to change between reads with
+//! installation may not make. It does not model labels, but a test may make a role read as a
+//! labels conflict with [`FakeTracker::put_conflict`]; any [`Fields::set_field`] on that role
+//! clears it, as the labels write leaves one label. A test may script a role's value to change between reads with
 //! [`FakeTracker::script_field_changes`], as a session writing between the plane's read and write
 //! would.
 //!
@@ -160,6 +161,8 @@ struct State {
     known_statuses: Option<Vec<String>>,
     unreadable: HashSet<IssueNumber>,
     field_errors: HashMap<IssueNumber, FieldError>,
+    /// The labels conflicts a role's field reads as, until it is written.
+    conflicts: HashMap<(IssueNumber, FieldSource), Vec<String>>,
     /// The scripted value changes, applied one after each read of the field; `None` clears.
     field_changes: HashMap<(IssueNumber, FieldSource), VecDeque<Option<String>>>,
     /// The comments carrying the bot's `+1`.
@@ -329,6 +332,7 @@ impl FakeTracker {
                 known_statuses: None,
                 unreadable: HashSet::new(),
                 field_errors: HashMap::new(),
+                conflicts: HashMap::new(),
                 field_changes: HashMap::new(),
                 reacted: HashSet::new(),
                 artifacts: HashMap::new(),
@@ -428,6 +432,15 @@ impl FakeTracker {
         self.state()
             .fields
             .insert((issue.clone(), field), option.to_owned());
+    }
+
+    /// Makes every read of a role's field on `issue` a labels conflict of `names`, until any
+    /// [`Fields::set_field`] on that role clears it.
+    pub fn put_conflict(&self, issue: &IssueNumber, field: FieldSource, names: &[&str]) {
+        self.state().conflicts.insert(
+            (issue.clone(), field),
+            names.iter().map(|name| (*name).to_owned()).collect(),
+        );
     }
 
     /// Seeds `issue`'s status.
@@ -999,6 +1012,18 @@ impl Fields for FakeTracker {
         let mut state = self.state();
         state.field_check(&issue)?;
         let key = (issue, field.source.clone());
+        if let Some(names) = state.conflicts.get(&key) {
+            return Ok(FieldRead::Conflict(
+                names
+                    .iter()
+                    .map(|name| FieldValue {
+                        field_id: None,
+                        option_id: None,
+                        name: name.clone(),
+                    })
+                    .collect(),
+            ));
+        }
         let read = match state.fields.get(&key) {
             None => Ok(FieldRead::Unset),
             Some(name) if !field.options.contains(name) => {
@@ -1037,6 +1062,7 @@ impl Fields for FakeTracker {
             return Err(FieldError::Field(FieldFinding::OptionUnmapped));
         }
         let key = (issue.clone(), field.source.clone());
+        state.conflicts.remove(&key);
         match option {
             Some(name) => state.fields.insert(key, name.to_owned()),
             None => state.fields.remove(&key),

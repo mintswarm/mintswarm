@@ -10,8 +10,14 @@
 //! a newly posted approval package queues its issue with [`ApprovalCause::Opened`], so the wait
 //! opens on that delivery. Other `SELF` deliveries (labels, pushes, check suites) queue as any
 //! sender's do.
+//!
+//! A `labeled` delivery of the `plan approved` label also carries its [`Sender`] on the entry,
+//! so the evaluation can judge who set the value by hand: the delivery's actor, and the time the
+//! plane received it. An `unlabeled` delivery, or one without an actor or a time, carries none.
 
 use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::tracker::Login;
+use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::watch::v1;
 use mintswarm_rules::command;
 
@@ -39,6 +45,37 @@ impl ApprovalCause {
     }
 }
 
+/// Who added the `plan approved` label, as a `labeled` delivery names them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sender {
+    /// The delivery's actor.
+    pub login: Login,
+    /// Whether the actor is anything but a person's account.
+    pub is_bot: bool,
+    /// When the plane received the delivery, in RFC 3339 to the whole second, as a comment's
+    /// `created_at` is given.
+    pub at: String,
+}
+
+/// The sender of `event`: its actor, a bot unless typed as a user, and its time with the
+/// nanoseconds dropped; `None` without an actor, with an empty login or without a time.
+fn sender(event: &v1::WatchEvent) -> Option<Sender> {
+    let actor = event
+        .actor
+        .as_ref()
+        .filter(|actor| !actor.login.is_empty())?;
+    let at = event.at.as_ref()?;
+    let at = Timestamp {
+        seconds: at.seconds,
+        nanos: 0,
+    };
+    Some(Sender {
+        login: Login(actor.login.clone()),
+        is_bot: actor.r#type() != v1::ActorType::User,
+        at: at.to_string(),
+    })
+}
+
 /// The queue entries `event` gives in `repository` (`owner/name`, compared ASCII
 /// case-insensitively) for approvals and the keeper; empty for any event that concerns
 /// neither there.
@@ -49,7 +86,8 @@ impl ApprovalCause {
 /// - `issue_comment` `created` or `edited` gives its issue with [`ApprovalCause::Triggered`],
 ///   or its pull request with the PR cause.
 /// - `issues` `closed` or `reopened` gives the issue; `labeled` or `unlabeled` gives it only
-///   for `plan_approved_label`, compared ASCII case-insensitively.
+///   for `plan_approved_label`, compared ASCII case-insensitively. A `labeled` one carries its
+///   [`Sender`] ([`Entry::labeled`]) when the event has an actor with a login and a time.
 /// - `pull_request_review` `submitted` or `dismissed`, and every `pull_request_review_comment`,
 ///   give the pull request.
 /// - `pull_request` `synchronize` and `ready_for_review`, and `labeled` or `unlabeled` with
@@ -118,7 +156,11 @@ pub fn reduce(
         ("issues", "labeled" | "unlabeled") => {
             let named = detail("label").zip(plan_approved_label);
             if named.is_some_and(|(label, wanted)| label.eq_ignore_ascii_case(wanted)) {
-                issue(Entry::approvals(ApprovalCause::Triggered))
+                let sender = sender(event).filter(|_| action == "labeled");
+                issue(sender.map_or_else(
+                    || Entry::approvals(ApprovalCause::Triggered),
+                    Entry::labeled,
+                ))
             } else {
                 None
             }

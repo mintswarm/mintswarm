@@ -4,7 +4,8 @@
 //!
 //! 1. [`react`]: `+1` on the command comment;
 //! 2. [`post_record`]: the approval or rejection record, keyed by its answer line, the commit
-//!    point;
+//!    point. A record made from a `plan approved` label's sender answers no command, so it has
+//!    no answer line and an empty note;
 //!
 //! then the shared steps [`complete`] runs:
 //!
@@ -22,9 +23,15 @@
 //! nothing.
 //!
 //! A refusal, a help and a near miss each get one answer, [`answer`], and no reaction.
+//!
+//! A `plan approved` that no record lets stand is put back by [`set_back`]: one set-back answer
+//! per current package, then `msw-state` back to `awaiting approval`. [`approvals_value`] reads
+//! the labels pair a label picker leaves, `awaiting approval` and `plan approved`, as
+//! `plan approved`, and [`set_value`] resolves it to one label.
 
 use mintswarm_config::AWAITING_APPROVAL;
-use mintswarm_config::{NONE, PLAN_APPROVED, PLANNING};
+use mintswarm_config::{NONE, PLAN_APPROVED, PLANNING, StateSettings};
+use mintswarm_domain::field::{FieldError, FieldRead};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::job::Event;
 use mintswarm_domain::records::{Decision, MaintainerDecision};
@@ -39,7 +46,7 @@ use mintswarm_rules::render::decision::{
 
 use super::judge::{Binding, Verdict, latest_package};
 use crate::state_sync::Settings;
-use crate::state_sync::evaluate::{repair_status, value_of};
+use crate::state_sync::evaluate::{Stop, repair_status, value_of};
 
 /// What the evaluation's line records of the effects.
 #[derive(Debug, Default)]
@@ -94,10 +101,11 @@ pub(crate) struct Decided<'a> {
     pub(crate) ruling: Ruling,
     /// The package comment, whose Mode line links the shadow record and the decision artefact.
     pub(crate) package: &'a Comment,
-    /// The command comment the record answers.
-    pub(crate) command_id: u64,
-    /// That comment, when it is still among the comments read.
-    pub(crate) command: Option<&'a Comment>,
+    /// The command comment the record answers; `None` for a record made from a label.
+    pub(crate) command_id: Option<u64>,
+    /// Who decided and when, in RFC 3339; `None` when the command comment is no longer among
+    /// the comments read.
+    pub(crate) approver: Option<(&'a Login, &'a str)>,
     /// The record comment's URL.
     pub(crate) record_url: String,
 }
@@ -141,8 +149,11 @@ pub(crate) fn recorded<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Op
         kind,
         ruling,
         package: package.comment,
-        command_id,
-        command: comments.iter().find(|comment| comment.id == command_id),
+        command_id: Some(command_id),
+        approver: comments
+            .iter()
+            .find(|comment| comment.id == command_id)
+            .map(|command| (&command.author, command.created_at.as_str())),
         record_url: record.url.clone(),
     })
 }
@@ -161,12 +172,18 @@ pub(crate) async fn react<T: Reactions>(
     Ok(())
 }
 
-/// Step 2: the record of `command`'s decision on `binding`, with the command's author as the
-/// approver and its `created_at` as the time; gives the record comment.
+/// Step 2: the record of the decision on `binding` by `approver` at `time`, answering the
+/// command comment `answer`, or none for a label's record; gives the record comment.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one part of the record or the effects it adds to"
+)]
 pub(crate) async fn post_record<T: Comments>(
     tracker: &T,
     issue: &IssueNumber,
-    command: &Comment,
+    answer: Option<u64>,
+    approver: &Login,
+    time: &str,
     ruling: Ruling,
     binding: &Binding,
     note: &str,
@@ -175,9 +192,9 @@ pub(crate) async fn post_record<T: Comments>(
     let body = decision::record(&Record {
         kind: binding.kind,
         ruling,
-        answer: Some(command.id),
-        approver: &command.author,
-        time: &command.created_at,
+        answer,
+        approver,
+        time,
         package_url: &binding.package_url,
         sha256: &binding.sha256,
         note,
@@ -232,8 +249,14 @@ where
     if !in_window(state) {
         return Ok(());
     }
-    if !set_state(
-        tracker, settings, issue, decided, target, &in_window, effects,
+    if !set_value(
+        tracker,
+        settings,
+        issue,
+        target,
+        &in_window,
+        Some(decided.ruling),
+        effects,
     )
     .await?
     {
@@ -266,22 +289,40 @@ where
     write_artifact(tracker, settings, issue, link, judged, decided, effects).await
 }
 
-/// Step 3: `msw-state` set to `target` when it differs, then the status repaired. Gives
-/// whether the sequence goes on: not when the value read again left the window.
-async fn set_state<T>(
+/// The `msw-state` value of `read`, and whether it was the labels pair `awaiting approval` and
+/// `plan approved`, in either order, which reads as `plan approved`. Any other read gives what
+/// [`value_of`] gives.
+pub(crate) fn approvals_value(
+    read: Result<FieldRead, FieldError>,
+    state: &StateSettings,
+) -> Result<(String, bool), Stop> {
+    if let Ok(FieldRead::Conflict(values)) = &read {
+        let mut names: Vec<&str> = values.iter().map(|value| value.name.as_str()).collect();
+        names.sort_unstable();
+        if names == [AWAITING_APPROVAL, PLAN_APPROVED] {
+            return Ok((PLAN_APPROVED.to_owned(), true));
+        }
+    }
+    value_of(read, state).map(|value| (value, false))
+}
+
+/// Step 3: `msw-state` set to `target` when it differs or reads as the labels pair, then the
+/// status repaired. Gives whether the sequence goes on: not when the value read again left the
+/// window, which defers it. The writes carry `ruling`'s event; with none, they log no event.
+pub(crate) async fn set_value<T>(
     tracker: &T,
     settings: &Settings,
     issue: &IssueNumber,
-    decided: &Decided<'_>,
     target: &'static str,
     in_window: &impl Fn(&str) -> bool,
+    ruling: Option<Ruling>,
     effects: &mut Effects,
 ) -> Result<bool, String>
 where
     T: Fields + Statuses,
 {
     let field = settings.state.field_ref();
-    let again = value_of(
+    let (again, pair) = approvals_value(
         tracker.read_field(issue.clone(), &field).await,
         &settings.state,
     )
@@ -292,19 +333,62 @@ where
         ));
         return Ok(false);
     }
-    if again != target {
+    if again != target || pair {
         tracker
             .set_field(issue.clone(), &field, Some(target))
             .await
             .map_err(|error| format!("field write: {error}"))?;
-        effects.wrote("value", Some(decided.ruling));
+        effects.wrote("value", ruling);
     }
     if let Some(repair) = repair_status(tracker, &settings.state, issue, target).await?
         && repair.wrote
     {
-        effects.wrote("status", Some(decided.ruling));
+        effects.wrote("status", ruling);
     }
     Ok(true)
+}
+
+/// A `plan approved` no record lets stand, put back: with a current `package`, its one
+/// set-back answer with `reason`, unless a comment by one of the plane's own logins already
+/// is one, then `msw-state` back to `awaiting approval` while it is still `plan approved`.
+/// Gives whether the evaluation goes on, as [`set_value`] does.
+pub(crate) async fn set_back<T>(
+    tracker: &T,
+    settings: &Settings,
+    issue: &IssueNumber,
+    comments: &[Comment],
+    package: Option<&Comment>,
+    reason: &str,
+    effects: &mut Effects,
+) -> Result<bool, String>
+where
+    T: Comments + Fields + Statuses,
+{
+    if let Some(package) = package {
+        let self_logins = settings.self_logins();
+        let answered = comments.iter().any(|comment| {
+            is_own(&comment.author, &self_logins)
+                && decision::read(&comment.body) == Some(Marker::SetBack(package.id))
+        });
+        if !answered {
+            tracker
+                .post_comment(issue.clone(), decision::set_back(package.id, reason))
+                .await
+                .map_err(|error| format!("set-back post: {error}"))?;
+            effects.wrote("set_back", None);
+        }
+    }
+    let in_window = |value: &str| value == PLAN_APPROVED;
+    set_value(
+        tracker,
+        settings,
+        issue,
+        AWAITING_APPROVAL,
+        &in_window,
+        None,
+        effects,
+    )
+    .await
 }
 
 /// Step 5, in shadow mode: the maintainer decision line of the shadow record at `link`, a
@@ -372,10 +456,11 @@ async fn write_artifact<T>(
 where
     T: ArtifactReads + CommentEdits,
 {
-    let Some(command) = decided.command else {
-        effects
-            .failures
-            .push(format!("command comment {} not found", decided.command_id));
+    let Some((approver, time)) = decided.approver else {
+        effects.failures.push(match decided.command_id {
+            Some(id) => format!("command comment {id} not found"),
+            None => format!("approver of {} not found", decided.record_url),
+        });
         return Ok(());
     };
     let Some(number) = artifact_number(link, &settings.repository, issue) else {
@@ -390,8 +475,8 @@ where
         .map_err(|error| format!("artefact read: {error}"))?;
     let maintainer = MaintainerDecision {
         ruling: decided.ruling,
-        approver: command.author.0.clone(),
-        time: command.created_at.clone(),
+        approver: approver.0.clone(),
+        time: time.to_owned(),
         agrees: agrees(decided.ruling, judged),
         record: decided.record_url.clone(),
     };

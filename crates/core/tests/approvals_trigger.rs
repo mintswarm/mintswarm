@@ -1,6 +1,6 @@
 //! The approvals and PR triggers: design #548 §5's table of deliveries, the `SELF` filter and
 //! its package exception, the label filters, the recorded deliveries through the normaliser,
-//! and the merge with a state-sync cause.
+//! the sender a `plan approved` label carries, and the merge with a state-sync cause.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -8,15 +8,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use mintswarm_config::load_repo_config;
-use mintswarm_core::approvals::trigger::{ApprovalCause, reduce};
+use mintswarm_core::approvals::trigger::{ApprovalCause, Sender, reduce};
 use mintswarm_core::keeper::checks::HOLD_LABEL;
 use mintswarm_core::state_sync::queue::Entry;
 use mintswarm_core::state_sync::trigger::reduce as state_sync_reduce;
 use mintswarm_core::watch::{Senders, WEBHOOK_KIND, normalise, untrusted};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::Login;
+use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::watch::v1::{
-    Actor, ActorClass, GitHubWebhook, ItemKind, Subject, WatchEvent, watch_event,
+    Actor, ActorClass, ActorType, GitHubWebhook, ItemKind, Subject, WatchEvent, watch_event,
 };
 use mintswarm_rules::command::PackageKind;
 use serde_json::{Value, json};
@@ -25,6 +26,18 @@ const REPO: &str = "mintswarm/mintswarm";
 const OTHER: &str = "someone/else";
 const LABEL: &str = "msw-state:plan approved";
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+/// The time every built delivery is received at, in whole seconds.
+const AT_SECONDS: i64 = 1_795_514_700;
+/// [`AT_SECONDS`] in RFC 3339.
+const AT: &str = "2026-11-24T10:05:00Z";
+
+/// When every built and normalised event was received.
+fn at() -> Timestamp {
+    Timestamp {
+        seconds: AT_SECONDS,
+        nanos: 0,
+    }
+}
 
 /// One delivery, built in the test.
 struct Delivery {
@@ -83,9 +96,16 @@ impl Delivery {
             }),
             actor: Some(Actor {
                 login: "someone".to_owned(),
+                r#type: if self.class == ActorClass::Self_ {
+                    ActorType::Plane
+                } else {
+                    ActorType::User
+                }
+                .into(),
                 class: self.class.into(),
                 ..Actor::default()
             }),
+            at: Some(at()),
             body: Some(watch_event::Body::GithubWebhook(GitHubWebhook {
                 event: self.event.to_owned(),
                 action: self.action.to_owned(),
@@ -108,6 +128,18 @@ impl Delivery {
 
 fn issue(number: u64, cause: ApprovalCause) -> Vec<(IssueNumber, Entry)> {
     vec![(IssueNumber(number), Entry::approvals(cause))]
+}
+
+/// The entry of a `labeled` delivery on `number` by `login` at [`AT`].
+fn labeled(number: u64, login: &str, is_bot: bool) -> Vec<(IssueNumber, Entry)> {
+    vec![(
+        IssueNumber(number),
+        Entry::labeled(Sender {
+            login: Login(login.to_owned()),
+            is_bot,
+            at: AT.to_owned(),
+        }),
+    )]
 }
 
 fn pull(number: u64) -> Vec<(IssueNumber, Entry)> {
@@ -158,7 +190,7 @@ fn every_row_of_the_table_queues_its_issue_or_pull_request() {
         (delivery("issues", "opened", ItemKind::Issue, 7), vec![]),
         (
             delivery("issues", "labeled", ItemKind::Issue, 7).detail("label", LABEL),
-            issue(7, TRIGGERED),
+            labeled(7, "someone", false),
         ),
         (
             delivery("issues", "unlabeled", ItemKind::Issue, 7)
@@ -330,7 +362,7 @@ fn self_label_and_suite_deliveries_still_queue() {
     let label = delivery("issues", "labeled", ItemKind::Issue, 7)
         .detail("label", LABEL)
         .by(ActorClass::Self_);
-    assert_eq!(label.reduce(), issue(7, TRIGGERED));
+    assert_eq!(label.reduce(), labeled(7, "someone", true));
     let suite = delivery("check_suite", "completed", ItemKind::None, 0)
         .detail("pull_requests", "8")
         .by(ActorClass::Self_);
@@ -388,14 +420,16 @@ fn normalised(event: &str, payload: &Value) -> WatchEvent {
         ],
     );
     let body = serde_json::to_vec(payload).unwrap();
-    normalise(
+    let mut event = normalise(
         "00000000-0000-4000-8000-000000000001",
         event,
         body,
         &senders,
     )
     .unwrap()
-    .event
+    .event;
+    event.at = Some(at());
+    event
 }
 
 #[test]
@@ -439,7 +473,7 @@ fn recorded_deliveries_queue_through_the_normaliser() {
     labeled["label"]["name"] = json!(LABEL);
     assert_eq!(
         reduce(&normalised("issues", &labeled), REPO, Some(LABEL)),
-        issue(598, TRIGGERED)
+        self::labeled(598, "maintainer", false)
     );
 
     // A package the plane posts opens its issue.
@@ -455,6 +489,68 @@ fn recorded_deliveries_queue_through_the_normaliser() {
         ),
         issue(547, ApprovalCause::Opened)
     );
+}
+
+#[test]
+fn a_label_carries_its_sender_only_when_it_can_be_read() {
+    let label = || delivery("issues", "labeled", ItemKind::Issue, 7).detail("label", LABEL);
+
+    // No time, no sender.
+    let mut untimed = label().event();
+    untimed.at = None;
+    assert_eq!(reduce(&untimed, REPO, Some(LABEL)), issue(7, TRIGGERED));
+
+    // No actor or an empty login, no sender.
+    let mut anonymous = label().event();
+    anonymous.actor = None;
+    assert_eq!(reduce(&anonymous, REPO, Some(LABEL)), issue(7, TRIGGERED));
+    let mut unnamed = label().event();
+    if let Some(actor) = unnamed.actor.as_mut() {
+        actor.login.clear();
+    }
+    assert_eq!(reduce(&unnamed, REPO, Some(LABEL)), issue(7, TRIGGERED));
+
+    // A bot's label is a bot's, and the nanoseconds are dropped.
+    let mut by_bot = label().event();
+    if let Some(actor) = by_bot.actor.as_mut() {
+        actor.r#type = ActorType::Bot.into();
+    }
+    by_bot.at = Some(Timestamp {
+        seconds: AT_SECONDS,
+        nanos: 500_000_000,
+    });
+    assert_eq!(
+        reduce(&by_bot, REPO, Some(LABEL)),
+        labeled(7, "someone", true)
+    );
+
+    // A removed label carries no sender.
+    let removed = delivery("issues", "unlabeled", ItemKind::Issue, 7).detail("label", LABEL);
+    assert_eq!(removed.reduce(), issue(7, TRIGGERED));
+}
+
+#[test]
+fn a_merge_keeps_the_later_label_sender() {
+    let sender = |login: &str| Sender {
+        login: Login(login.to_owned()),
+        is_bot: false,
+        at: AT.to_owned(),
+    };
+    let mut first = Entry::labeled(sender("first"));
+    first.merge(Entry::labeled(sender("second")));
+    assert_eq!(first.label, Some(sender("second")));
+    first.merge(Entry::approvals(TRIGGERED));
+    assert_eq!(first.label, Some(sender("second")));
+
+    // A package delivery merged in keeps the sender and makes the cause `Opened`.
+    let mut label = Entry::labeled(sender("owner"));
+    label.merge(Entry::approvals(ApprovalCause::Opened));
+    assert_eq!(label.label, Some(sender("owner")));
+    assert_eq!(label.approvals, Some(ApprovalCause::Opened));
+    let mut opened = Entry::approvals(ApprovalCause::Opened);
+    opened.merge(Entry::labeled(sender("owner")));
+    assert_eq!(opened.label, Some(sender("owner")));
+    assert_eq!(opened.approvals, Some(ApprovalCause::Opened));
 }
 
 #[test]
