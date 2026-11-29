@@ -6,9 +6,11 @@
 //! structured fields. An `issue_dependencies` delivery is about the issue in its `repository`,
 //! and its [`v1::IssueDependency`] names the blocked and the blocking issue with their
 //! repositories. A completed `check_suite` names its pull requests by number in the `detail`
-//! key `pull_requests`, since it has no subject number. [`Senders`] says who the sender is.
+//! key `pull_requests`, since it has no subject number. [`Senders`] says who the sender is,
+//! and [`ProjectSenders`] says it per project, by the event's repository.
 
 use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use mintswarm_config::Trust;
 use mintswarm_domain::tracker::{Login, is_bot};
@@ -68,6 +70,66 @@ impl Senders {
     }
 }
 
+/// How a delivery's sender is classed, given the delivery's repository as `owner/name`, empty
+/// when it has none.
+pub trait SenderClasses {
+    /// The class of `login` on an event of `repository`; `bot` as for [`Senders::classify`].
+    fn class_of(&self, repository: &str, login: &str, bot: bool) -> v1::ActorClass;
+}
+
+impl SenderClasses for Senders {
+    /// [`Senders::classify`], whatever the repository.
+    fn class_of(&self, _repository: &str, login: &str, bot: bool) -> v1::ActorClass {
+        self.classify(login, bot)
+    }
+}
+
+/// The senders of each project, by repository, shared between the trust loops that set them and
+/// the ingest that reads them. A clone is a handle on the same table.
+///
+/// A repository with no entry, an event without a repository, and every project until its trust
+/// is loaded are classed with the base senders, which name the plane's own logins only.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectSenders {
+    base: Senders,
+    projects: Arc<RwLock<HashMap<String, Senders>>>,
+}
+
+impl ProjectSenders {
+    /// A table with no project entry, classing every event with `base`.
+    pub fn new(base: Senders) -> Self {
+        Self {
+            base,
+            projects: Arc::default(),
+        }
+    }
+
+    /// Sets the senders of `repository` (`owner/name`, in any case) to the authors `trust` names,
+    /// with the base's own logins, replacing any earlier entry.
+    pub fn set(&self, repository: &str, trust: &Trust) {
+        let senders = Senders::new(trust, self.base.own.clone());
+        // A writer only inserts one entry, so a poisoned table is still consistent.
+        self.projects
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(repository.to_ascii_lowercase(), senders);
+    }
+}
+
+impl SenderClasses for ProjectSenders {
+    /// The class by the senders of `repository`'s project, compared ASCII case-insensitively,
+    /// or by the base senders when it has none.
+    fn class_of(&self, repository: &str, login: &str, bot: bool) -> v1::ActorClass {
+        if !repository.is_empty() {
+            let projects = self.projects.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(senders) = projects.get(&repository.to_ascii_lowercase()) {
+                return senders.classify(login, bot);
+            }
+        }
+        self.base.classify(login, bot)
+    }
+}
+
 /// `text` as untrusted text: cut at the last UTF-8 boundary at or below [`BODY_LIMIT`] bytes
 /// when it is longer, with `original_length` its byte length, saturating at `u32::MAX`.
 pub fn untrusted(text: &str) -> v1::UntrustedText {
@@ -83,7 +145,7 @@ pub fn untrusted(text: &str) -> v1::UntrustedText {
 }
 
 /// Normalises the delivery `delivery` (X-GitHub-Delivery) of event `event` (X-GitHub-Event)
-/// with the verified raw `body`, classing its sender with `senders`.
+/// with the verified raw `body`, classing its sender with `senders` by the payload's repository.
 ///
 /// A field the payload omits leaves its output empty. Fails only for an empty `delivery` or
 /// `event`, or a body that is not a JSON object.
@@ -91,7 +153,7 @@ pub fn normalise(
     delivery: &str,
     event: &str,
     body: Vec<u8>,
-    senders: &Senders,
+    senders: &impl SenderClasses,
 ) -> Result<Normalised, WatchError> {
     if delivery.is_empty() {
         return Err(WatchError::Payload("the delivery id is empty".to_owned()));
@@ -133,7 +195,7 @@ pub fn normalise(
             .map(untrusted),
         ..v1::Subject::default()
     };
-    let actor = actor(payload.get("sender"), senders);
+    let actor = actor(payload.get("sender"), &subject.repository, senders);
     let summary = summary(event, &action, &subject, &actor.login);
 
     let webhook = v1::GitHubWebhook {
@@ -280,8 +342,8 @@ fn text_at(value: Option<&Value>) -> Option<&str> {
 }
 
 /// The sender as an actor: its login and id, BOT when [`is_bot`] holds (a `Bot` type, or a
-/// `[bot]` login in any case), and its class.
-fn actor(sender: Option<&Value>, senders: &Senders) -> v1::Actor {
+/// `[bot]` login in any case), and its class on an event of `repository`.
+fn actor(sender: Option<&Value>, repository: &str, senders: &impl SenderClasses) -> v1::Actor {
     let login = sender
         .and_then(|s| text_at(s.get("login")))
         .unwrap_or_default();
@@ -300,7 +362,7 @@ fn actor(sender: Option<&Value>, senders: &Senders) -> v1::Actor {
             v1::ActorType::User
         }
         .into(),
-        class: senders.classify(login, bot).into(),
+        class: senders.class_of(repository, login, bot).into(),
     }
 }
 
@@ -430,5 +492,98 @@ fn identifier(value: &str) -> &str {
         value
     } else {
         "?"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mintswarm_config::Trust;
+    use mintswarm_domain::tracker::Login;
+    use mintswarm_proto::watch::v1::ActorClass;
+
+    use super::{ProjectSenders, SenderClasses, Senders};
+
+    fn login(name: &str) -> Login {
+        Login(name.to_owned())
+    }
+
+    fn table() -> ProjectSenders {
+        let senders = ProjectSenders::new(Senders::new(&Trust::default(), vec![login("plane")]));
+        let trust = Trust {
+            authors: vec![login("alice")],
+            ..Trust::default()
+        };
+        senders.set("Acme/Widgets", &trust);
+        senders
+    }
+
+    #[test]
+    fn a_project_is_looked_up_by_its_repository_in_any_case() {
+        let senders = table();
+        for repository in ["acme/widgets", "ACME/WIDGETS", "Acme/Widgets"] {
+            assert_eq!(
+                senders.class_of(repository, "alice", false),
+                ActorClass::Maintainer,
+                "{repository}"
+            );
+            assert_eq!(
+                senders.class_of(repository, "plane", false),
+                ActorClass::Self_,
+                "{repository}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_or_empty_repository_falls_back_to_the_base() {
+        let senders = table();
+        for repository in ["acme/other", ""] {
+            assert_eq!(
+                senders.class_of(repository, "alice", false),
+                ActorClass::Person,
+                "{repository:?}"
+            );
+            assert_eq!(
+                senders.class_of(repository, "plane", false),
+                ActorClass::Self_,
+                "{repository:?}"
+            );
+            assert_eq!(
+                senders.class_of(repository, "ci[bot]", true),
+                ActorClass::App,
+                "{repository:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clone_shares_the_table() {
+        let senders = ProjectSenders::new(Senders::default());
+        let handle = senders.clone();
+        let trust = Trust {
+            authors: vec![login("bob")],
+            ..Trust::default()
+        };
+        handle.set("acme/gadgets", &trust);
+        assert_eq!(
+            senders.class_of("acme/gadgets", "bob", false),
+            ActorClass::Maintainer
+        );
+    }
+
+    #[test]
+    fn plain_senders_ignore_the_repository() {
+        let senders = Senders::new(
+            &Trust {
+                authors: vec![login("alice")],
+                ..Trust::default()
+            },
+            Vec::new(),
+        );
+        assert_eq!(
+            senders.class_of("any/repo", "alice", false),
+            ActorClass::Maintainer
+        );
+        assert_eq!(senders.class_of("", "alice", false), ActorClass::Maintainer);
     }
 }

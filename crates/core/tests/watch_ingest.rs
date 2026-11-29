@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_config::Trust;
 use mintswarm_core::watch::{
     APPEND_RETRY_FOR, AppendOutcome, Cursor, Filter, Ingest, IngestError, MemoryWatchLog, Page,
-    Pruned, Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, follow_head,
+    ProjectSenders, Pruned, Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, follow_head,
 };
 use mintswarm_domain::tracker::Login;
 use mintswarm_proto::watch::v1::{ActorClass, WatchEvent, WatchFilter};
@@ -129,7 +129,11 @@ fn senders() -> Senders {
 /// A head watch and the ingest over `store` that moves it.
 fn ingest<S: WatchLog>(store: &Arc<S>) -> (Ingest<S>, watch::Receiver<Option<Cursor>>) {
     let (head, watched) = watch::channel(None);
-    let ingest = Ingest::new(Arc::clone(store), Arc::new(head), senders());
+    let ingest = Ingest::new(
+        Arc::clone(store),
+        Arc::new(head),
+        ProjectSenders::new(senders()),
+    );
     (ingest, watched)
 }
 
@@ -212,7 +216,11 @@ async fn a_duplicate_leaves_the_head_and_the_head_never_moves_back() {
     let store = Arc::new(MemoryWatchLog::new());
     let (head, watched) = watch::channel(None);
     let head = Arc::new(head);
-    let ingest = Ingest::new(Arc::clone(&store), Arc::clone(&head), senders());
+    let ingest = Ingest::new(
+        Arc::clone(&store),
+        Arc::clone(&head),
+        ProjectSenders::new(senders()),
+    );
 
     let Ok(AppendOutcome::Appended(first)) = deliver(&ingest, "d-1", None).await else {
         panic!("the first delivery is stored");

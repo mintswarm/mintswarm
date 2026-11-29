@@ -19,8 +19,8 @@ use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::watch_log as spec;
 use mintswarm_core::watch::{
-    AppendOutcome, Cursor, Filter, Ingest, PgWatchLog, PgWatchLogError, Pruned, Retention, Senders,
-    WATCH_LOG_LOCK_KEY, WEBHOOK_KIND, WatchLog, WatchService, serve_grpc,
+    AppendOutcome, Cursor, Filter, Ingest, PgWatchLog, PgWatchLogError, ProjectSenders, Pruned,
+    Retention, Senders, WATCH_LOG_LOCK_KEY, WEBHOOK_KIND, WatchLog, WatchService, serve_grpc,
 };
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::watch::v1::watch_event::Body;
@@ -779,7 +779,10 @@ async fn a_verified_delivery_goes_through_ingest_to_a_subscriber() {
     let ingest = Ingest::new(
         std::sync::Arc::clone(&store),
         head,
-        Senders::new(&mintswarm_config::Trust::default(), Vec::new()),
+        ProjectSenders::new(Senders::new(
+            &mintswarm_config::Trust::default(),
+            Vec::new(),
+        )),
     );
     let body = br#"{"action":"opened","sender":{"login":"someone","type":"User"}}"#.to_vec();
     let outcome = ingest

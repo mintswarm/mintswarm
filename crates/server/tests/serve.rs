@@ -13,8 +13,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::load_plane_config;
 use mintswarm_core::plane::Readiness;
 use mintswarm_core::watch::{
-    AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, Pruned, Retention, Senders, StoreFailure,
-    WEBHOOK_KIND, WatchLog,
+    AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectSenders, Pruned, Retention,
+    Senders, StoreFailure, WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
 use mintswarm_proto::watch::v1::{
@@ -216,7 +216,7 @@ async fn plane<S: WatchLog + 'static>(store: Arc<S>, limits: Limits) -> Plane {
     let reports = Reports::default();
     let host = tokio::spawn(host(
         store,
-        Senders::default(),
+        ProjectSenders::new(Senders::default()),
         deliveries,
         watch_listener,
         retention(),
@@ -500,7 +500,7 @@ async fn a_close_before_the_store_opens_reports_the_queue_as_undrained() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let task = tokio::spawn(host_when_open(
         std::future::pending::<MemoryWatchLog>(),
-        Senders::default(),
+        ProjectSenders::new(Senders::default()),
         deliveries,
         listener,
         retention(),

@@ -28,7 +28,7 @@ use axum::routing::get;
 use mintswarm_config::{PlaneConfig, Trust};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
 use mintswarm_core::watch::{
-    Ingest, IngestError, Retention, Senders, WatchLog, WatchService, follow_head,
+    Ingest, IngestError, ProjectSenders, Retention, Senders, WatchLog, WatchService, follow_head,
     prune_periodically, serve_grpc,
 };
 use mintswarm_domain::tracker::Login;
@@ -290,7 +290,7 @@ pub fn check_watch_listen(addr: SocketAddr) -> Result<(), ServeError> {
 /// delivery as undrained and ends, since nothing waits on a store.
 pub async fn host_when_open<S: WatchLog + 'static>(
     open: impl Future<Output = S>,
-    senders: Senders,
+    senders: ProjectSenders,
     mut deliveries: Deliveries,
     watch_listener: TcpListener,
     retention: Retention,
@@ -328,7 +328,7 @@ pub async fn host_when_open<S: WatchLog + 'static>(
 /// delivery left as undrained.
 pub async fn host<S: WatchLog + 'static>(
     store: Arc<S>,
-    senders: Senders,
+    senders: ProjectSenders,
     mut deliveries: Deliveries,
     watch_listener: TcpListener,
     retention: Retention,
@@ -511,7 +511,7 @@ pub async fn run(
             })
             .into_future(),
     );
-    let senders = Senders::new(&Trust::default(), settings.self_logins);
+    let senders = ProjectSenders::new(Senders::new(&Trust::default(), settings.self_logins));
     let mut host = tokio::spawn(host_when_open(
         open,
         senders,
@@ -653,8 +653,8 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use hmac::{Hmac, KeyInit, Mac};
     use mintswarm_core::watch::{
-        AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, Pruned, Retention, Senders,
-        StoreFailure, WatchError, WatchLog,
+        AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectSenders, Pruned, Retention,
+        Senders, StoreFailure, WatchError, WatchLog,
     };
     use mintswarm_proto::watch::v1::WatchEvent;
     use sha2::Sha256;
@@ -705,7 +705,7 @@ mod tests {
         let host = tokio::spawn(async move {
             let hosted = host_when_open(
                 std::future::pending::<MemoryWatchLog>(),
-                Senders::default(),
+                ProjectSenders::new(Senders::default()),
                 deliveries,
                 listener,
                 retention,
@@ -874,7 +874,7 @@ mod tests {
         let seen = Arc::clone(&reports);
         let hosting = tokio::spawn(host(
             Arc::new(Retrying::default()),
-            Senders::default(),
+            ProjectSenders::new(Senders::default()),
             deliveries,
             listener,
             retention,

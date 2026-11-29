@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use super::service::advance;
 use super::store::{AppendOutcome, StoreFailure, WatchLog};
-use super::{Cursor, Senders, WatchError, normalise};
+use super::{Cursor, ProjectSenders, WatchError, normalise};
 
 /// How long [`Ingest::ingest`] waits between two tries of an append that failed with a
 /// [`StoreFailure::Retry`] error.
@@ -39,17 +39,22 @@ pub enum IngestError<E: std::error::Error + 'static> {
 }
 
 /// Ingest over the store `S`: the store, the head watch the watch service wakes on, and how
-/// senders are classed.
+/// senders are classed, per project.
 #[derive(Debug)]
 pub struct Ingest<S> {
     store: Arc<S>,
     head: Arc<watch::Sender<Option<Cursor>>>,
-    senders: Senders,
+    senders: ProjectSenders,
 }
 
 impl<S: WatchLog> Ingest<S> {
-    /// Ingest into `store`, moving `head` and classing senders with `senders`.
-    pub fn new(store: Arc<S>, head: Arc<watch::Sender<Option<Cursor>>>, senders: Senders) -> Self {
+    /// Ingest into `store`, moving `head` and classing senders with `senders`, by each
+    /// delivery's repository.
+    pub fn new(
+        store: Arc<S>,
+        head: Arc<watch::Sender<Option<Cursor>>>,
+        senders: ProjectSenders,
+    ) -> Self {
         Self {
             store,
             head,

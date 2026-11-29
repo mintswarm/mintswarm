@@ -3,7 +3,8 @@
 //! and the [`Retention`] bounds. Everything works on the generated `mintswarm.watch.v1` types.
 //!
 //! [`normalise`] turns a verified GitHub webhook delivery into a `github.webhook` event, and
-//! [`Senders`] classes its sender (design 5.3, 6.3).
+//! [`Senders`] classes its sender (design 5.3, 6.3); [`ProjectSenders`] does it per project, by
+//! the event's repository.
 //!
 //! An id is a UUIDv7 that increases in commit order: a store calls [`next_id`] while it holds
 //! its append lock. Byte order is id order, both in Rust (`Uuid`'s `Ord`) and in Postgres (a
@@ -43,7 +44,10 @@ mod store;
 mod subscribe;
 
 pub use filter::Filter;
-pub use github::{BODY_LIMIT, Normalised, Senders, WEBHOOK_KIND, normalise, untrusted};
+pub use github::{
+    BODY_LIMIT, Normalised, ProjectSenders, SenderClasses, Senders, WEBHOOK_KIND, normalise,
+    untrusted,
+};
 pub use ingest::{APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, Ingest, IngestError};
 pub use memory::MemoryWatchLog;
 pub use postgres::{
