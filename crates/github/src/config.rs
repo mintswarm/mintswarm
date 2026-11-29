@@ -1,5 +1,6 @@
-//! The runner App's (the bee's) configuration, `~/.config/mintswarm/bee-app.json`. It holds no
-//! secret: the private key stays in the key store the configuration names.
+//! An App's configuration: the runner App's (the bee's) at `~/.config/mintswarm/bee-app.json`,
+//! and the keeper App's at the path [`AppConfig::keeper_path`] gives. It holds no secret: the
+//! private key stays in the key store the configuration names.
 
 use std::path::{Path, PathBuf};
 
@@ -102,6 +103,14 @@ impl AppConfig {
     /// `home/.config/mintswarm/bee-app.json`.
     pub fn default_path(home: &Path) -> PathBuf {
         home.join(".config").join("mintswarm").join("bee-app.json")
+    }
+
+    /// The keeper App's configuration file below `home`, for a caller that acts as the keeper:
+    /// `home/.config/mintswarm/keeper-app.json`. Nothing in this crate reads it by itself.
+    pub fn keeper_path(home: &Path) -> PathBuf {
+        home.join(".config")
+            .join("mintswarm")
+            .join("keeper-app.json")
     }
 
     /// Reads and checks the configuration at `path`.
@@ -301,6 +310,14 @@ mod tests {
         assert_eq!(
             AppConfig::default_path(Path::new("/home/u")),
             Path::new("/home/u/.config/mintswarm/bee-app.json")
+        );
+    }
+
+    #[test]
+    fn keeper_path_is_below_home() {
+        assert_eq!(
+            AppConfig::keeper_path(Path::new("/home/u")),
+            Path::new("/home/u/.config/mintswarm/keeper-app.json")
         );
     }
 
