@@ -2,8 +2,12 @@
 //! `PgWatchLog`, and the Postgres store's own guarantees: the migration and the store epoch,
 //! ids in commit order across instances, the stored envelope and payload, the advisory lock in
 //! the database, connections returned or detached, a recreated store, chunked prunes and
-//! bounds Postgres cannot hold; and a delivery through `Ingest` to a `Subscribe` stream. Runs only with `--features pg-tests` and a local Postgres or
-//! container image.
+//! bounds Postgres cannot hold.
+//!
+//! It also passes a verified delivery through `Ingest` into the store and on to a `Subscribe`
+//! stream.
+//!
+//! Runs only with `--features pg-tests` and a local Postgres or container image.
 
 #![cfg(all(test, feature = "pg-tests"))]
 

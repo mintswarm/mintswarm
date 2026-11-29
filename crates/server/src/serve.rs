@@ -9,8 +9,9 @@
 //! the store opens; Postgres coordinates them.
 //!
 //! A stop shuts the health and webhook server down within [`Limits::stop_deadline`], closes
-//! the receiver's queue, and gives the host task one more [`Limits::stop_deadline`] to drain the
-//! queue into the store and stop the watch listener.
+//! the receiver's queue, and gives the host task one more [`Limits::stop_deadline`], plus
+//! [`STOP_MARGIN`], to drain the queue into the store, report what is left and stop the watch
+//! listener.
 
 use std::convert::Infallible;
 use std::error::Error;
@@ -46,6 +47,14 @@ const HEAD_POLL: Duration = Duration::from_secs(1);
 
 /// How often the host tries to open the watch log until its tables exist.
 const OPEN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long the host gives the watch listener to stop once the queue is drained, past the
+/// drain deadline when the drain ran up to it.
+const LISTENER_STOP: Duration = Duration::from_secs(1);
+
+/// How long [`finish`] waits for the host task past the drain deadline, so the host's reports
+/// and the watch listener's stop, bounded by [`LISTENER_STOP`], always run.
+const STOP_MARGIN: Duration = Duration::from_secs(2);
 
 /// Why `serve` could not run or stopped with an error.
 #[derive(Debug, thiserror::Error)]
@@ -312,10 +321,11 @@ pub async fn host_when_open<S: WatchLog + 'static>(
 ///
 /// Each delivery not stored is reported, and once the drain deadline has passed every one left
 /// is reported as undrained. It then stops the follower and the pruning, which ends the open
-/// `Subscribe` streams with UNAVAILABLE, and stops the watch listener by the same deadline. It
-/// fails with [`ServeError::StoreRecreated`] when the store was recreated, and with
-/// [`ServeError::Watch`] when the watch listener ends; either way it first closes the queue and
-/// reports every delivery left as undrained.
+/// `Subscribe` streams with UNAVAILABLE, and gives the watch listener [`LISTENER_STOP`] past
+/// the deadline, or past the drain when that ended later, to stop. It fails with
+/// [`ServeError::StoreRecreated`] when the store was recreated, and with [`ServeError::Watch`]
+/// when the watch listener ends; either way it first closes the queue and reports every
+/// delivery left as undrained.
 pub async fn host<S: WatchLog + 'static>(
     store: Arc<S>,
     senders: Senders,
@@ -375,7 +385,8 @@ pub async fn host<S: WatchLog + 'static>(
     let _ = grpc_stop.send(());
     if !grpc.is_finished() {
         let deadline = deliveries.deadline().unwrap_or_else(Instant::now);
-        if tokio::time::timeout_at(deadline, &mut grpc).await.is_err() {
+        let bound = deadline.max(Instant::now()) + LISTENER_STOP;
+        if tokio::time::timeout_at(bound, &mut grpc).await.is_err() {
             grpc.abort();
         }
     }
@@ -383,7 +394,8 @@ pub async fn host<S: WatchLog + 'static>(
 }
 
 /// Ingests `deliveries` until the queue is closed and drained, or the follower or the watch
-/// listener ends, or the store was recreated.
+/// listener ends, or the store was recreated. An ingest still running when the queue closes,
+/// such as one retrying its append, ends at the drain deadline as undrained.
 async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
     ingest: &Ingest<S>,
     deliveries: &mut Deliveries,
@@ -428,8 +440,13 @@ async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
             delivery.received_at,
             deadline,
         );
+        let past_deadline = async {
+            let deadline = deliveries.closing().await;
+            tokio::time::sleep_until(deadline).await;
+        };
         let outcome = tokio::select! {
             outcome = ingested => outcome,
+            () = past_deadline => Err(IngestError::Undrained),
             error = &mut ended => {
                 report(&lost(&delivery, Lost::Undrained));
                 return Err(error);
@@ -457,8 +474,8 @@ async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
 /// watch all the same.
 ///
 /// A stop at any point returns `Ok` once the servers and the host task have stopped, within
-/// twice [`Limits::stop_deadline`]. An error from the start, the server or the host task, or a
-/// lost lock once leader, stops them the same way and returns the error.
+/// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`]. An error from the start, the server or
+/// the host task, or a lost lock once leader, stops them the same way and returns the error.
 pub async fn run(
     config: PlaneConfig,
     settings: ServeSettings,
@@ -555,9 +572,9 @@ enum Task<T> {
 
 /// The one exit of [`run`]. It sends `shutdown`, waits for a running server within
 /// [`Limits::stop_deadline`], closes the queue, and waits for a running host task within one
-/// more, aborting it if it is still running. It then drops `leader`, and gives `result`, else
-/// the server's error, else the host's. A task that had already finished ended early, which is
-/// an error.
+/// more plus [`STOP_MARGIN`], aborting it if it is still running. It then drops `leader`, and
+/// gives `result`, else the server's error, else the host's. A task that had already finished
+/// ended early, which is an error.
 async fn finish(
     server: Task<io::Result<()>>,
     shutdown: oneshot::Sender<()>,
@@ -579,13 +596,15 @@ async fn finish(
     };
     receiver.close_queue();
     let hosted = match host {
-        Task::Running(mut handle) => match tokio::time::timeout(deadline, &mut handle).await {
-            Ok(hosted) => host_result(hosted),
-            Err(_) => {
-                handle.abort();
-                Ok(())
+        Task::Running(mut handle) => {
+            match tokio::time::timeout(deadline + STOP_MARGIN, &mut handle).await {
+                Ok(hosted) => host_result(hosted),
+                Err(_) => {
+                    handle.abort();
+                    Ok(())
+                }
             }
-        },
+        }
         Task::Finished(Ok(Ok(()))) => Err(ServeError::Watch {
             reason: "the host task ended early",
             source: None,
@@ -627,15 +646,26 @@ fn server_error(served: Result<io::Result<()>, JoinError>) -> ServeError {
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::{Duration, SystemTime};
 
-    use mintswarm_core::watch::{MemoryWatchLog, Retention, Senders};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use hmac::{Hmac, KeyInit, Mac};
+    use mintswarm_core::watch::{
+        AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, Pruned, Retention, Senders,
+        StoreFailure, WatchError, WatchLog,
+    };
+    use mintswarm_proto::watch::v1::WatchEvent;
+    use sha2::Sha256;
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
     use tokio::time::Instant;
+    use tower::ServiceExt;
+    use uuid::Uuid;
 
-    use super::{ServeError, Task, finish, host_when_open};
+    use super::{Lost, Report, STOP_MARGIN, ServeError, Task, finish, host, host_when_open};
     use crate::webhooks::{Limits, Receiver, Secret};
 
     const LIMITS: Limits = Limits {
@@ -703,7 +733,7 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(ServeError::LeaderLost)), "{result:?}");
-        assert!(started.elapsed() <= LIMITS.stop_deadline() * 2);
+        assert!(started.elapsed() <= LIMITS.stop_deadline() * 2 + STOP_MARGIN);
         assert!(host_ended.try_recv().is_ok(), "the host task ended");
     }
 
@@ -752,5 +782,142 @@ mod tests {
             "{result:?}"
         );
         assert!(server_ended.try_recv().is_ok(), "the server was shut down");
+    }
+
+    /// A store error classed as one to retry.
+    #[derive(Debug, thiserror::Error)]
+    #[error("a transient store error")]
+    struct Transient;
+
+    /// A [`MemoryWatchLog`] whose appends always fail with [`Transient`].
+    #[derive(Default)]
+    struct Retrying(MemoryWatchLog);
+
+    fn transient<T>(result: Result<T, WatchError>) -> Result<T, Transient> {
+        result.map_err(|_| Transient)
+    }
+
+    impl WatchLog for Retrying {
+        type Error = Transient;
+
+        fn failure(_: &Transient) -> StoreFailure {
+            StoreFailure::Retry
+        }
+
+        async fn append(
+            &self,
+            _: WatchEvent,
+            _: Vec<u8>,
+            _: Option<String>,
+            _: SystemTime,
+        ) -> Result<AppendOutcome, Transient> {
+            Err(Transient)
+        }
+
+        fn epoch(&self) -> Uuid {
+            self.0.epoch()
+        }
+
+        async fn read_after(
+            &self,
+            after: Option<Cursor>,
+            filter: &Filter,
+            limit: usize,
+            include_payload: bool,
+        ) -> Result<Page, Transient> {
+            transient(
+                self.0
+                    .read_after(after, filter, limit, include_payload)
+                    .await,
+            )
+        }
+
+        async fn head(&self) -> Result<Option<Cursor>, Transient> {
+            transient(self.0.head().await)
+        }
+
+        async fn oldest(&self) -> Result<Option<Cursor>, Transient> {
+            transient(self.0.oldest().await)
+        }
+
+        async fn prune(&self, retention: &Retention, now: SystemTime) -> Result<Pruned, Transient> {
+            transient(self.0.prune(retention, now).await)
+        }
+    }
+
+    /// A signed `issues` delivery `delivery` to the keeper's path.
+    fn signed(delivery: &str) -> Request<Body> {
+        let body = br#"{"action":"opened","sender":{"login":"someone","type":"User"}}"#;
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"secret").expect("any key length");
+        mac.update(body);
+        let hex: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Request::post("/github/webhook/keeper")
+            .header("x-github-event", "issues")
+            .header("x-github-delivery", delivery)
+            .header("x-hub-signature-256", format!("sha256={hex}"))
+            .body(Body::from(body.to_vec()))
+            .expect("a request")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retrying_append_is_reported_undrained_at_the_deadline_with_the_rest() {
+        let secret = Secret::new(b"secret".to_vec()).expect("a secret");
+        let (receiver, deliveries) = Receiver::channel(secret, LIMITS);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let retention = Retention::new(Duration::from_secs(60), 10).expect("valid");
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&reports);
+        let hosting = tokio::spawn(host(
+            Arc::new(Retrying::default()),
+            Senders::default(),
+            deliveries,
+            listener,
+            retention,
+            move |report: &Report| {
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(report.clone());
+            },
+        ));
+        for delivery in ["d-1", "d-2"] {
+            let response = crate::webhooks::router(receiver.clone())
+                .oneshot(signed(delivery))
+                .await
+                .expect("the router answers");
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+        }
+        // The first append is retrying; the second delivery waits behind it.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let (server, shutdown, _) = server();
+        let result = finish(
+            Task::Running(server),
+            shutdown,
+            &receiver,
+            Task::Running(hosting),
+            None,
+            Ok(()),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        let undrained: Vec<Option<String>> = reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(|report| match report {
+                Report::Lost {
+                    delivery,
+                    why: Lost::Undrained,
+                    ..
+                } => Some(delivery.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(undrained, [Some("d-1".to_owned()), Some("d-2".to_owned())]);
     }
 }

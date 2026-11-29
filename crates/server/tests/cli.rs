@@ -185,6 +185,15 @@ fn serve_refuses_zero_or_unlimited_retention_at_start() {
 }
 
 #[test]
+fn serve_refuses_an_age_without_a_known_unit_as_usage() {
+    for age in ["7é", "7", "d", "7w"] {
+        let (code, stderr) = serve_with(&["--retention-age", age]);
+        assert_eq!(code, Some(USAGE), "{age}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{age}: {stderr}");
+    }
+}
+
+#[test]
 fn serve_help_lists_the_watch_options_and_one_config() {
     let help = stdout_of(&["serve", "--help"]);
     for wanted in [

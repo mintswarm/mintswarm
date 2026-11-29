@@ -26,9 +26,9 @@
 //! releases the lock.
 //!
 //! [`WatchLog::failure`] classes a lock wait that ran out, a pool wait that timed out, a lost
-//! connection and the SQLSTATEs of class `08`, `57P01`, `40001` and `40P01` as
-//! [`StoreFailure::Retry`], a changed epoch as [`StoreFailure::Recreated`], and anything else as
-//! [`StoreFailure::Permanent`].
+//! connection and the SQLSTATEs of class `08`, `57P01`, `57P02`, `57P03`, `53300`, `40001` and
+//! `40P01` as [`StoreFailure::Retry`], a changed epoch as [`StoreFailure::Recreated`], and
+//! anything else as [`StoreFailure::Permanent`].
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
 
@@ -203,10 +203,14 @@ fn reading(error: &tokio_postgres::Error) -> Reading {
 }
 
 /// The class of a read error: retried for a lost connection, a pool timeout, a connection
-/// exception (class `08`), an administrator shutdown, a serialisation failure or a deadlock.
+/// exception (class `08`), a server shutting down, crashed or still starting, too many
+/// connections, a serialisation failure or a deadlock.
 fn class(reading: &Reading) -> StoreFailure {
     let retried = [
         SqlState::ADMIN_SHUTDOWN,
+        SqlState::CRASH_SHUTDOWN,
+        SqlState::CANNOT_CONNECT_NOW,
+        SqlState::TOO_MANY_CONNECTIONS,
         SqlState::T_R_SERIALIZATION_FAILURE,
         SqlState::T_R_DEADLOCK_DETECTED,
     ];
@@ -748,6 +752,9 @@ mod tests {
         for code in [
             SqlState::CONNECTION_FAILURE,
             SqlState::ADMIN_SHUTDOWN,
+            SqlState::CRASH_SHUTDOWN,
+            SqlState::CANNOT_CONNECT_NOW,
+            SqlState::TOO_MANY_CONNECTIONS,
             SqlState::T_R_SERIALIZATION_FAILURE,
             SqlState::T_R_DEADLOCK_DETECTED,
         ] {

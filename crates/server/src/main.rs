@@ -68,12 +68,13 @@ struct ServeArgs {
 /// Reads `<n>s`, `<n>m`, `<n>h` or `<n>d`.
 fn parse_age(text: &str) -> Result<Duration, String> {
     let refused = || format!("`{text}` is not <n>s, <n>m, <n>h or <n>d");
-    let (count, unit) = text.split_at(text.len().saturating_sub(1));
+    let unit = text.chars().next_back().ok_or_else(refused)?;
+    let count = &text[..text.len() - unit.len_utf8()];
     let seconds = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
         _ => return Err(refused()),
     };
     let count: u64 = count.parse().map_err(|_| refused())?;
@@ -145,7 +146,8 @@ struct ReceiverArgs {
     /// The most seconds a request may take to arrive whole and be answered, which is GitHub's own
     /// delivery timeout by default; a slower one gets 408 and gives back its place. On a stop,
     /// `webhooks` waits up to twice this for the requests in progress; `serve` waits up to twice
-    /// this for them, and up to twice this again to drain the queue and stop the watch listener
+    /// this for them, and up to twice this again plus 2 seconds to drain the queue and stop the
+    /// watch listener
     #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_READ_TIMEOUT.as_secs(), value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
     read_timeout: u64,
 }
