@@ -1,6 +1,7 @@
 //! The shell load sites: `source P` and `. P`, and `bash P` and `python3 P` after any options and
-//! their arguments (none at `-c`, or `-m` for `python3`), at a command position, with `P` a literal path. A command position is a line's first word or the
-//! word after a separator word, or after a word ending in `;`.
+//! their arguments (none at `-c`, or `-m` for `python3`), at a command position, with `P` a
+//! literal path. A command position is a line's first word or the word after a separator word, or
+//! after a word ending in `;`.
 
 use mintswarm_config::shlex_split;
 
