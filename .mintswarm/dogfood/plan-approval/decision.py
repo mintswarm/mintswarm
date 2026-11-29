@@ -19,7 +19,7 @@ unusable.
 Inputs:
 
 - REF given to --base, the base ref. The mode and the threshold are
-  `pipeline.plan_approval.mode` and `pipeline.plan_approval.min_confidence`
+  `pipeline.plan.approval.mode` and `pipeline.plan.approval.min_confidence`
   (an integer from 90 to 100, 90 when absent) of .mintswarm/config.yaml at
   the commit it resolves to, read and validated by floor.py's own code
   (loaded from the file next to this one, its `prepare`), so the
@@ -53,7 +53,7 @@ history makes every run exit 2.
 - PATH given to --assessment, the assess stage's assessment.md, and REF
   given to --assessment-artifact, where it was published.
 - --harness and --model, what the session actually ran assess on. They are
-  compared with `agents.stages.assess` over `agents.default` in the base
+  compared with `pipeline.assess.agent` over `pipeline.agent` in the base
   config; a mismatch is recorded, and under `judged` it gives `human`.
 
 The floor layer is usable only if the verdict is strict JSON (no duplicate
@@ -357,13 +357,13 @@ def parse_args(argv: list) -> dict:
 
 def expected_judge(config: dict) -> dict:
     """The assess harness and model the base config names; null where it names none."""
-    agents = config.get("agents")
-    agents = agents if isinstance(agents, dict) else {}
-    default = agents.get("default")
+    pipeline = config.get("pipeline")
+    pipeline = pipeline if isinstance(pipeline, dict) else {}
+    default = pipeline.get("agent")
     default = default if isinstance(default, dict) else {}
-    stages = agents.get("stages")
-    stages = stages if isinstance(stages, dict) else {}
-    assess = stages.get("assess")
+    block = pipeline.get("assess")
+    block = block if isinstance(block, dict) else {}
+    assess = block.get("agent")
     assess = assess if isinstance(assess, dict) else {}
     expected = {}
     for key in ("harness", "model"):

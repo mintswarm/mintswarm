@@ -63,7 +63,7 @@ Inputs
   --components, the issue's components comma-separated in the issue's
   order, must each be non-empty, given once and a defined component. The
   harness, model and effort of implement, review and landing are
-  `agents.stages.<stage>` over `agents.default` there; a value that is absent or not a string is null.
+  `pipeline.<stage>.agent` over `pipeline.agent` there; a value that is absent or not a string is null.
 - MODEL given to --landing-model, the model the landing stage ran on. When
   it is given, the landing entry's `model` is MODEL; otherwise it is the
   configured model. Implement and review always record the configured one.
@@ -353,12 +353,11 @@ def configured_agents(config: dict) -> dict:
     def mapping(value) -> dict:
         return value if isinstance(value, dict) else {}
 
-    agents = mapping(config.get("agents"))
-    default = mapping(agents.get("default"))
-    stages = mapping(agents.get("stages"))
+    pipeline = mapping(config.get("pipeline"))
+    default = mapping(pipeline.get("agent"))
     result = {}
     for stage in AGENT_STAGES:
-        own = mapping(stages.get(stage))
+        own = mapping(mapping(pipeline.get(stage)).get("agent"))
         entry = {}
         for key in AGENT_KEYS:
             value = own[key] if key in own else default.get(key)

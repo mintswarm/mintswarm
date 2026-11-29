@@ -112,6 +112,8 @@ Checks:
   `commit` that is not a hash, a `current` that is a string, a
   `review_requests` that is missing, not a list or holds a non-string, `current` true
   on a stale round or false on a current one, or rounds out of order, a
+  config in the shape before the stage blocks, which names the missing
+  pipeline.plan.approval, a
   missing `yq` and a missing plan-approval/floor.py exit 2 with a
   one-line message naming the cause and leave no verdict file, even a
   stale one; every case but those without it passes --facts for its own
@@ -218,6 +220,7 @@ VERDICT_KEYS = [
     "evidence",
 ]
 EXPECTED_LANDING = {
+    "agent": {"model": "sonnet"},
     "mode": "shadow",
     "require_human": {
         "paths": [".mintswarm/**", ".github/**", "AGENTS.md", "CLAUDE.md", ".claude/agents/**", ".claude/skills/**"]
@@ -1432,9 +1435,10 @@ def check_binary_content(r: Runner, sb: Sandbox) -> None:
 
 
 def first_gate_word_under(directory: str) -> str:
-    """The first word of the live config's gate commands under DIRECTORY/, in gates.run order and with `./`
-    stripped, as the floor lists its gate words: the protected target a single entry for DIRECTORY stands for."""
-    for gate in yq_json(CONFIG)["gates"]["run"]:
+    """The first word of the live config's gate commands under DIRECTORY/, in pipeline.gates.run order and with
+    `./` stripped, as the floor lists its gate words: the protected target a single entry for DIRECTORY stands
+    for."""
+    for gate in yq_json(CONFIG)["pipeline"]["gates"]["run"]:
         for word in shlex.split(gate["command"]):
             while word.startswith("./"):
                 word = word[2:]
@@ -1908,6 +1912,7 @@ def check_unusable(sb: Sandbox, commits: dict) -> None:
     ]
     for variant in (
         "no-landing",
+        "old-shape",
         "landing-null",
         "landing-unknown-key",
         "require-human-unknown-key",
@@ -1938,7 +1943,11 @@ def check_unusable(sb: Sandbox, commits: dict) -> None:
                 (
                     ("pipeline.landing.min_confidence must be an integer from 90 to 100, not",)
                     if variant.startswith("min-confidence-")
-                    else ("config", "yq -p=yaml failed")
+                    else (
+                        ("config: pipeline.plan.approval is missing",)
+                        if variant == "old-shape"
+                        else ("config", "yq -p=yaml failed")
+                    )
                 ),
             )
         )
@@ -2629,6 +2638,18 @@ def check_stdlib() -> None:
         )
 
 
+def old_shape(config: dict) -> None:
+    """The config as it was before the stage blocks: the floor names the missing pipeline.plan.approval."""
+    pipeline = config["pipeline"]
+    stages = {name: pipeline[name].pop("agent") for name in ("assess", "gates", "landing") if "agent" in pipeline[name]}
+    config["agents"] = {"default": pipeline.pop("agent"), "stages": stages}
+    config["design"] = pipeline.pop("design")
+    config["gates"] = pipeline.pop("gates")
+    pipeline["plan_approval"] = dict(pipeline.pop("plan")["approval"], non_production=pipeline.pop("non_production"))
+    pipeline["dependencies"] = {"review": pipeline["review"].pop("dependencies")}
+    pipeline["review"].update(reviewers=pipeline.pop("reviewers"), clear=pipeline.pop("clear"))
+
+
 def build_commits(sb: Sandbox) -> tuple:
     real_bytes = CONFIG.read_bytes()
     real = yq_json(CONFIG)
@@ -2661,6 +2682,7 @@ def build_commits(sb: Sandbox) -> tuple:
     variant("no-rh", lambda c: landing(c).update(require_human={}))
     variant("globs", lambda c: landing(c).update(require_human={"paths": GLOB_PATTERNS}), tree={})
     variant("no-landing", lambda c: c["pipeline"].pop("landing"))
+    variant("old-shape", old_shape)
     variant("landing-null", lambda c: c["pipeline"].update(landing=None))
     variant("landing-unknown-key", lambda c: landing(c).update(post_merge_watch=True))
     variant("require-human-unknown-key", lambda c: landing(c)["require_human"].update(limits=[]))
@@ -2675,7 +2697,7 @@ def build_commits(sb: Sandbox) -> tuple:
     variant("factor-missing", lambda c: landing(c)["footprint"].pop("lines_factor"))
     variant("footprint-missing", lambda c: landing(c).pop("footprint"))
     variant("undefined-component", lambda c: landing(c).update(require_human={"components": ["nowhere"]}))
-    variant("plan-approval-invalid", lambda c: c["pipeline"]["plan_approval"].update(mode="sometimes"))
+    variant("plan-approval-invalid", lambda c: c["pipeline"]["plan"]["approval"].update(mode="sometimes"))
     for name, value in (
         ("90", 90),
         ("100", 100),

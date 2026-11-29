@@ -63,6 +63,39 @@ fn factor(value: Value) -> Change {
     Box::new(move |c| set(c, &format!("{LANDING}/footprint"), "lines_factor", value))
 }
 
+/// The config as `plan-approval/selftest.py` `old_shape` writes it: the shape before the stage
+/// blocks, which the loader refuses at its first old top-level key.
+fn old_shape(config: &mut Value) {
+    let pipeline = object(config, "/pipeline");
+    let mut stages = serde_json::Map::new();
+    for name in ["assess", "gates", "landing"] {
+        let block = pipeline[name].as_object_mut().expect("a block");
+        if let Some(agent) = block.remove("agent") {
+            stages.insert(name.to_owned(), agent);
+        }
+    }
+    let default = pipeline.remove("agent").expect("pipeline.agent");
+    let design = pipeline.remove("design").expect("pipeline.design");
+    let gates = pipeline.remove("gates").expect("pipeline.gates");
+    let mut approval = pipeline.remove("plan").expect("pipeline.plan")["approval"].clone();
+    approval["non_production"] = pipeline.remove("non_production").expect("non_production");
+    pipeline.insert("plan_approval".to_owned(), approval);
+    let review = pipeline["review"].as_object_mut().expect("pipeline.review");
+    let dependencies = review.remove("dependencies").expect("dependencies");
+    pipeline.insert("dependencies".to_owned(), json!({"review": dependencies}));
+    for key in ["reviewers", "clear"] {
+        let value = pipeline.remove(key).expect("a shared key");
+        pipeline["review"][key] = value;
+    }
+    let top = object(config, "");
+    top.insert(
+        "agents".to_owned(),
+        json!({"default": default, "stages": stages}),
+    );
+    top.insert("design".to_owned(), design);
+    top.insert("gates".to_owned(), gates);
+}
+
 /// The `config` variants `plan-approval/selftest.py` `build_commits` builds and the floor rejects:
 /// those `check_unusable_input` lists, with `MIN_CONFIDENCE_INVALID`, `SIZE_INVALID` and
 /// `REMOVED_LIMIT`.
@@ -72,6 +105,7 @@ fn plan_approval_rejected() -> Vec<(&'static str, Change)> {
             "no-plan-approval",
             Box::new(|c| remove(c, "/pipeline/plan", "approval")),
         ),
+        ("old-shape", Box::new(old_shape)),
         ("unknown-key", approval_update("extra", json!(true))),
         (
             "mode-sometimes",
@@ -158,10 +192,10 @@ fn plan_approval_rejected() -> Vec<(&'static str, Change)> {
 #[test]
 fn plan_approval_selftest_variants_rejected() {
     let variants = plan_approval_rejected();
-    // Seven named in `check_unusable_input`, the four of `MIN_CONFIDENCE_INVALID`, the eight of
+    // Eight named in `check_unusable_input`, the four of `MIN_CONFIDENCE_INVALID`, the eight of
     // `SIZE_INVALID` and the two of `REMOVED_LIMIT`; `variant_names_match_selftests` checks the
     // names.
-    assert_eq!(variants.len(), 21);
+    assert_eq!(variants.len(), 22);
     for (name, change) in variants {
         let text = variant(change);
         let got = load_repo_config(&text);
@@ -177,6 +211,7 @@ fn landing_rejected() -> Vec<(&'static str, Change)> {
             "no-landing",
             Box::new(|c| remove(c, "/pipeline", "landing")),
         ),
+        ("old-shape", Box::new(old_shape)),
         (
             "landing-null",
             Box::new(|c| set(c, "/pipeline", "landing", Value::Null)),
@@ -242,9 +277,9 @@ fn landing_rejected() -> Vec<(&'static str, Change)> {
 #[test]
 fn landing_selftest_variants_rejected() {
     let variants = landing_rejected();
-    // The 21 rejected `variant(...)` calls of `landing/floor-selftest.py` `build_commits`;
+    // The 22 rejected `variant(...)` calls of `landing/floor-selftest.py` `build_commits`;
     // `variant_names_match_selftests` checks the names.
-    assert_eq!(variants.len(), 21);
+    assert_eq!(variants.len(), 22);
     for (name, change) in variants {
         let mut text = variant(change);
         // As the self-test splices raw text in place of a placeholder string.
@@ -719,6 +754,9 @@ fn dependencies_and_report_rejected() {
 /// The top-level keys the stage settings left are unknown keys.
 #[test]
 fn old_top_level_keys_are_unknown() {
+    // A whole config in the old shape fails at its first old key, before `pipeline` is read.
+    let error = load_repo_config(&variant(old_shape)).expect_err("the old shape");
+    assert_eq!(error.to_string(), "agents: unknown key");
     for key in ["agents", "gates", "design"] {
         let error = load_repo_config(&variant(|c| set(c, "", key, json!({})))).expect_err(key);
         assert_eq!(error.path(), key, "{error}");

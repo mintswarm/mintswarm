@@ -115,10 +115,10 @@ core.attributesFile and its default $XDG_CONFIG_HOME/git/attributes (or
 ~/.config/git/attributes), and the system file.
 
 The configuration must pass the plan floor's checks (components, shared,
-pipeline.plan_approval and gates, NAMES among them: each non-empty, given
-once and a defined component).
-`pipeline.landing` must then be a mapping with only these keys; any failure
-is unusable input:
+pipeline.plan.approval, pipeline.non_production and pipeline.gates, NAMES
+among them: each non-empty, given once and a defined component).
+`pipeline.landing` must then be present, a mapping or null (read as empty),
+with only `agent` and these keys; any failure is unusable input:
 
   mode             required: `always`, `shadow`, `judged` or `never`
   require_human    optional mapping with optional lists `components` (each
@@ -160,8 +160,8 @@ footprint's `files` plus each new dependency's `manifest`.
                              covered is in the paths of one of them,
                              compared case-insensitively
   protected                  a changed path that is not covered is
-                             .mintswarm/config.yaml, a word of a gates.run
-                             command at the base
+                             .mintswarm/config.yaml, a word of a
+                             pipeline.gates.run command at the base
                              (without a leading `./`), CODEOWNERS,
                              .github/CODEOWNERS or docs/CODEOWNERS, is
                              .github/workflows or under it, or is a
@@ -203,7 +203,7 @@ and are.
 Going over the plan's line limits is evidence, never a rule: when the added
 plus deleted lines of the diff are over floor(estimated_lines ×
 lines_factor), or those of the paths that match no
-pipeline.plan_approval.non_production glob (the plan floor's globs, its
+pipeline.non_production glob (the plan floor's globs, its
 defaults when absent) are over floor(production_lines × lines_factor),
 production_lines being estimated_lines in a footprint without it, each
 computed exactly, the overrun is recorded as a reason in the verdict's
@@ -233,8 +233,8 @@ plan did not cover. A changed path is covered when all of these hold:
 - the path is not .github/workflows itself, nor a directory above a
   protected target: such a path is a single entry standing in for a
   directory, and a footprint lists files, never directories;
-- when the path is .mintswarm/config.yaml or a word of a base gates.run
-  command (compared case-insensitively), a `gate_changes` entry, stripped
+- when the path is .mintswarm/config.yaml or a word of a base
+  pipeline.gates.run command (compared case-insensitively), a `gate_changes` entry, stripped
   and lowercased, starts with the lowercased path followed by `:`; an
   entry that names the path in any other form covers nothing.
 
@@ -466,9 +466,11 @@ def validate_landing(config: dict, components: dict) -> dict:
     if not isinstance(pipeline, dict) or "landing" not in pipeline:
         raise InputError("config: pipeline.landing is missing")
     landing = pipeline["landing"]
+    if landing is None:
+        landing = {}
     if not isinstance(landing, dict):
         raise InputError("config: pipeline.landing must be a mapping")
-    unknown = sorted(set(landing) - {"mode", "require_human", "footprint", "min_confidence"})
+    unknown = sorted(set(landing) - {"agent", "mode", "require_human", "footprint", "min_confidence"})
     if unknown:
         raise InputError(f"config: unknown keys in pipeline.landing: {', '.join(unknown)}")
     mode = landing.get("mode")
@@ -945,7 +947,8 @@ def plan_approval(facts: dict, plan_sha: str):
 
 
 def gate_paths(cfg: dict) -> set:
-    """The lowercased paths whose change is a gate change: the config and the words of base gates.run commands."""
+    """The lowercased paths whose change is a gate change: the config and the words of base pipeline.gates.run
+    commands."""
     return {CONFIG.lower(), *(word.lower() for _, word in cfg["gate_words"])}
 
 

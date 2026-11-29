@@ -9,8 +9,9 @@ config and a fixed identity, and runs `git init` on a throwaway repository
 with no remote. Its base commits hold the checkout's .mintswarm/config.yaml,
 read with `yq -o=json` and committed as JSON text at the same path, with
 `pipeline.landing.mode` set to `always`, `shadow`, `judged` and `never`, one
-`judged` variant with `min_confidence: 90` and one with an
-`agents.stages.review` override whose `effort` is not a string; each base
+`judged` variant with `min_confidence: 90`, one with a
+`pipeline.review.agent` override whose `effort` is not a string and one in
+the shape before the stage blocks; each base
 has a head commit on top. Landing floor verdicts, facts files and landing
 documents are written here as fixtures, bound to those commits, and
 decision.py runs as `sys.executable -I decision.py ...` with the repository
@@ -83,13 +84,14 @@ Checks:
 - unusable input: bad arguments (among them a repeated, an empty and an
   argument-name --landing-model), an unknown component, an empty, a
   repeated and an unknown second name in --components, an unreadable plan,
-  an unresolvable head, a base without a config and an invalid config exit
-  2 with no record, even a stale one; every normal run replaces a stale
-  record;
+  an unresolvable head, a base without a config, an invalid config and a
+  config in the shape before the stage blocks, whose message names the
+  missing pipeline.plan.approval, exit 2 with no record, even a stale one;
+  every normal run replaces a stale record;
 - shape: the record's top-level keys are plan-approval/decision.py's, with
   `judged_decision` and `decision` named `would_be` and `effective`, and
   `acts`, `inputs` and `agents` added;
-- the checkout: `pipeline.landing.mode` is `shadow`, and gates.run runs this
+- the checkout: `pipeline.landing.mode` is `shadow`, and pipeline.gates.run runs this
   self-test as `landing-decision-selftest`, after
   `landing-judgement-selftest`;
 - hygiene: no object store is left in TMPDIR, no __pycache__ next to the
@@ -468,11 +470,13 @@ def usable_record(record) -> bool:
 
 
 def expected_agents(real: dict) -> dict:
-    """The harness, model and effort of implement, review and landing: agents.stages over agents.default."""
-    default = real["agents"]["default"]
-    stages = real["agents"].get("stages", {})
+    """The harness, model and effort of implement, review and landing: pipeline.<stage>.agent over
+    pipeline.agent."""
+    pipeline = real["pipeline"]
+    default = pipeline["agent"]
+    own = {stage: (pipeline.get(stage) or {}).get("agent", {}) for stage in ("implement", "review", "landing")}
     return {
-        stage: agent(**{k: stages.get(stage, {}).get(k, default[k]) for k in ("harness", "model", "effort")})
+        stage: agent(**{k: own[stage].get(k, default[k]) for k in ("harness", "model", "effort")})
         for stage in ("implement", "review", "landing")
     }
 
@@ -924,7 +928,7 @@ def check_record(r: Runner, real: dict) -> None:
         and judged["reasons"] == ["the change does what the plan says"],
         json.dumps(judged),
     )
-    default = real["agents"]["default"]
+    default = real["pipeline"]["agent"]
     want = expected_agents(real)
     T.check("record: agents from the real config", record["agents"] == want, json.dumps(record["agents"]))
     agents = record["agents"]
@@ -940,7 +944,7 @@ def check_record(r: Runner, real: dict) -> None:
     proc, record, _, _ = r.run(ctx, verdict_for(ctx), JUDGEMENTS["at"])
     want = dict(want, review=agent(default["harness"], "sonnet", None))
     T.check(
-        "record: agents.stages.review over agents.default, null for a non-string effort",
+        "record: pipeline.review.agent over pipeline.agent, null for a non-string effort",
         usable_record(record) and record["agents"] == want,
         json.dumps(record["agents"] if usable_record(record) else None),
     )
@@ -1168,6 +1172,7 @@ def check_unusable(r: Runner, bases: dict) -> None:
         ("an unresolvable head", argv(head="no-such-ref")),
         ("a base without a config", argv(base=bases["noconfig"][0])),
         ("an invalid config", argv(base=bases["invalid"][0])),
+        ("a config in the old shape", argv(base=bases["old-shape"][0])),
     ]
     for name, args in cases:
         proc, record = r.sb.run(args)
@@ -1177,6 +1182,12 @@ def check_unusable(r: Runner, bases: dict) -> None:
             proc.returncode == 2 and record is None and proc.stdout == "" and len(stderr) == 1,
             f"exit {proc.returncode}, record {record!r}, stderr {stderr}",
         )
+        if name == "a config in the old shape":
+            T.check(
+                "unusable: a config in the old shape names pipeline.plan.approval",
+                any("pipeline.plan.approval is missing" in line for line in stderr),
+                str(stderr),
+            )
 
 
 def check_stale(r: Runner) -> None:
@@ -1210,21 +1221,34 @@ def check_shape() -> None:
     )
 
 
+def old_shape(config: dict) -> None:
+    """The config as it was before the stage blocks: decision.py names the missing pipeline.plan.approval."""
+    pipeline = config["pipeline"]
+    stages = {name: pipeline[name].pop("agent") for name in ("assess", "gates", "landing") if "agent" in pipeline[name]}
+    config["agents"] = {"default": pipeline.pop("agent"), "stages": stages}
+    config["design"] = pipeline.pop("design")
+    config["gates"] = pipeline.pop("gates")
+    pipeline["plan_approval"] = dict(pipeline.pop("plan")["approval"], non_production=pipeline.pop("non_production"))
+    pipeline["dependencies"] = {"review": pipeline["review"].pop("dependencies")}
+    pipeline["review"].update(reviewers=pipeline.pop("reviewers"), clear=pipeline.pop("clear"))
+
+
 def check_checkout(real: dict) -> None:
     T.check(
         "checkout: pipeline.landing.mode is shadow",
         real.get("pipeline", {}).get("landing", {}).get("mode") == "shadow",
         json.dumps(real.get("pipeline", {}).get("landing")),
     )
-    gates = [g.get("name") for g in real.get("gates", {}).get("run", [])]
-    commands = {g.get("name"): g.get("command") for g in real.get("gates", {}).get("run", [])}
+    run = real.get("pipeline", {}).get("gates", {}).get("run", [])
+    gates = [g.get("name") for g in run]
+    commands = {g.get("name"): g.get("command") for g in run}
     ok = (
         "landing-decision-selftest" in gates
         and "landing-judgement-selftest" in gates
         and gates.index("landing-decision-selftest") == gates.index("landing-judgement-selftest") + 1
         and commands["landing-decision-selftest"] == "python3 .mintswarm/dogfood/landing/decision-selftest.py"
     )
-    T.check("checkout: gates.run runs this self-test after landing-judgement-selftest", ok, json.dumps(gates))
+    T.check("checkout: pipeline.gates.run runs this self-test after landing-judgement-selftest", ok, json.dumps(gates))
 
 
 def check_hygiene(sb: Sandbox) -> None:
@@ -1271,10 +1295,11 @@ def build_bases(sb: Sandbox, real: dict) -> dict:
         "override",
         lambda c: (
             c["pipeline"]["landing"].update(mode="shadow"),
-            c["agents"]["stages"].update(review={"model": "sonnet", "effort": 3}),
+            c["pipeline"]["review"].update(agent={"model": "sonnet", "effort": 3}),
         ),
     )
     variant("invalid", landing(mode="sometimes"))
+    variant("old-shape", old_shape)
     variant("noconfig", config=False)
     return bases
 

@@ -39,7 +39,7 @@ semantics, authority triggers and span checks, which load the scripts.
 Checks:
 
 - config: the checkout's config has no pipeline.approve_plan and has the
-  expected pipeline.plan_approval;
+  expected pipeline.plan.approval and pipeline.non_production;
 - verdict shape, on every case that exits 0 or 1: the verdict's keys in
   order, version 4, the 16 rule identifiers in order across `rules` and
   `not_evaluated`, which is empty or the footprint rules after a `footprint`
@@ -146,8 +146,10 @@ Checks:
   undefined name in --components, each with its reason), plans, documents (missing, unreadable, not
   UTF-8, given twice or with an empty value), refs and configs (among them
   a `min_confidence` of 89, 101, `true` or `"95"`, a
-  limits_by_component or non_production of the wrong shape, and the removed
-  `new_dependencies` limit in `limits` or in limits_by_component), screen
+  limits_by_component or non_production of the wrong shape, the removed
+  `new_dependencies` limit in `limits` or in limits_by_component, and a
+  config in the shape before the stage blocks, which names the missing
+  pipeline.plan.approval under Python), screen
   records (missing, unreadable, not UTF-8, given twice or with an empty
   value), result records beside the analysis or the plan (a directory, not
   UTF-8), gate commands with an open quote or a trailing backslash, a
@@ -442,19 +444,19 @@ EXPECTED_APPROVAL = {
         "domain": {"lines": 2000, "files": 15, "new_files": 12},
         "runner": {"lines": 2000, "files": 15, "new_files": 12},
     },
-    "non_production": [
-        "**/tests/**",
-        "**/*selftest*",
-        "**/test_*.py",
-        "**/*_test.*",
-        "**/*.test.*",
-        "**/*.spec.*",
-        "**/fixtures/**",
-        "**/Cargo.lock",
-        "**/pnpm-lock.yaml",
-        ".claude/agents/msw-*.md",
-    ],
 }
+EXPECTED_NON_PRODUCTION = [
+    "**/tests/**",
+    "**/*selftest*",
+    "**/test_*.py",
+    "**/*_test.*",
+    "**/*.test.*",
+    "**/*.spec.*",
+    "**/fixtures/**",
+    "**/Cargo.lock",
+    "**/pnpm-lock.yaml",
+    ".claude/agents/msw-*.md",
+]
 CLEAN_BASE = {
     "files": ["CONTRIBUTING.md", "docs/architecture/repository-layout.md"],
     "new_files": [],
@@ -966,10 +968,16 @@ def check_config() -> None:
     config = yq_json(CONFIG)
     pipeline = config.get("pipeline") or {}
     T.check("config: no pipeline.approve_plan", "approve_plan" not in pipeline)
+    plan = pipeline.get("plan") or {}
     T.check(
-        "config: pipeline.plan_approval values",
-        pipeline.get("plan_approval") == EXPECTED_APPROVAL,
-        json.dumps(pipeline.get("plan_approval")),
+        "config: pipeline.plan.approval values",
+        plan.get("approval") == EXPECTED_APPROVAL,
+        json.dumps(plan.get("approval")),
+    )
+    T.check(
+        "config: pipeline.non_production values",
+        pipeline.get("non_production") == EXPECTED_NON_PRODUCTION,
+        json.dumps(pipeline.get("non_production")),
     )
 
 
@@ -1113,7 +1121,7 @@ def check_single_rules(r: Runner, limits: dict) -> None:
         reason="agents-drift",
         components="agents",
     )
-    expect_hit(r, "config.yaml", base(files=[".mintswarm/config.yaml"]), "gate-changes", reason="gates.run")
+    expect_hit(r, "config.yaml", base(files=[".mintswarm/config.yaml"]), "gate-changes", reason="pipeline.gates.run")
     expect_hit(
         r,
         ".GitHub/Workflows/CI.yml",
@@ -1121,7 +1129,9 @@ def check_single_rules(r: Runner, limits: dict) -> None:
         "require-human-paths",
         reason=".github/workflows/**",
     )
-    expect_hit(r, "Config.yaml case", base(files=[".MintSwarm/Config.yaml"]), "gate-changes", reason="gates.run")
+    expect_hit(
+        r, "Config.yaml case", base(files=[".MintSwarm/Config.yaml"]), "gate-changes", reason="pipeline.gates.run"
+    )
     expect_hit(
         r,
         "Render-Agents.py case",
@@ -1139,7 +1149,7 @@ def check_single_rules(r: Runner, limits: dict) -> None:
         "tests none, docs and web",
         base(files=["CONTRIBUTING.md", "web/index.html"]),
         "tests-none",
-        reasons=["gates.tests is none and web/index.html is outside component docs"],
+        reasons=["pipeline.gates.tests is none and web/index.html is outside component docs"],
         components="web",
         config="untested",
     )
@@ -1702,7 +1712,7 @@ def check_base_ref(r: Runner, sb: Sandbox) -> None:
     worktree = json.loads((sb.repo / CONFIG_PATH).read_text(encoding="utf-8"))
     T.check(
         "base ref: the worktree config drops the github path",
-        ".mintswarm/dogfood/github/**" not in worktree["pipeline"]["plan_approval"]["require_human"]["paths"],
+        ".mintswarm/dogfood/github/**" not in worktree["pipeline"]["plan"]["approval"]["require_human"]["paths"],
     )
     footprint = base(files=[".mintswarm/dogfood/github/push.sh"])
     proc, verdict = r.run(
@@ -2424,6 +2434,7 @@ def check_unusable_input(sb: Sandbox, commits: dict) -> None:
     ]
     for variant in (
         "no-plan-approval",
+        "old-shape",
         "unknown-key",
         "mode-sometimes",
         "limit-negative",
@@ -2486,7 +2497,7 @@ def check_unusable_input(sb: Sandbox, commits: dict) -> None:
         else:
             target.unlink()
     # The exact reasons, by case: the floor's own wording, the same in floor.py and in rules::plan_floor.
-    gate = len(yq_json(CONFIG)["gates"]["run"])  # the index of the gate the gate-* configs append
+    gate = len(yq_json(CONFIG)["pipeline"]["gates"]["run"])  # the index of the gate the gate-* configs append
     messages = {
         "missing plan": "cannot read the plan cases/missing.md: no such file",
         "plan not UTF-8": f"cannot read the plan {not_utf8}: it is not UTF-8 at byte 8",
@@ -2496,14 +2507,17 @@ def check_unusable_input(sb: Sandbox, commits: dict) -> None:
         "leading empty component name": "--components has an empty name",
         "repeated component name": "--components names 'docs' twice",
         "unknown second component": "--components 'nope' is not a component in the config",
-        "config gate-open-quote": f"config: gates.run[{gate}].command: does not split: a quote is not closed",
+        "config gate-open-quote": f"config: pipeline.gates.run[{gate}].command: does not split: a quote is not closed",
         "config gate-trailing-backslash": (
-            f"config: gates.run[{gate}].command: does not split: a backslash ends the command"
+            f"config: pipeline.gates.run[{gate}].command: does not split: a backslash ends the command"
         ),
         "config not-yaml": f"config: {CONFIG_PATH} at the base is not valid YAML",
         "config not-utf8": f"config: {CONFIG_PATH} at the base is not UTF-8",
         "config duplicate-key": f"config: {CONFIG_PATH} at the base is not valid YAML",
     }
+    if not RUST:
+        # The Rust loader refuses the first old top-level key before it reaches pipeline (design #794 §10).
+        messages["config old-shape"] = "config: pipeline.plan.approval is missing"
     for flag, what in (
         ("--issue-document", "issue document"),
         ("--analysis", "analysis"),
@@ -4743,11 +4757,11 @@ def check_size_floor(r: Runner) -> None:
     )
 
 
-# Config variants whose pipeline.plan_approval.min_confidence is unusable input.
+# Config variants whose pipeline.plan.approval.min_confidence is unusable input.
 MIN_CONFIDENCE_INVALID = {"min-89": 89, "min-101": 101, "min-true": True, "min-string": "95"}
 
 
-# Config variants whose limits_by_component or non_production is unusable input.
+# Config variants whose limits_by_component or pipeline.non_production is unusable input.
 SIZE_INVALID = {
     "lbc-undefined": {"limits_by_component": {"nowhere": {"lines": 1}}},
     "lbc-unknown-key": {"limits_by_component": {"docs": {"size": 1}}},
@@ -4767,6 +4781,18 @@ REMOVED_LIMIT = {
 }
 
 
+def old_shape(config: dict) -> None:
+    """The config as it was before the stage blocks: no reader takes it, and the floor names pipeline.plan.approval."""
+    pipeline = config["pipeline"]
+    stages = {name: pipeline[name].pop("agent") for name in ("assess", "gates", "landing") if "agent" in pipeline[name]}
+    config["agents"] = {"default": pipeline.pop("agent"), "stages": stages}
+    config["design"] = pipeline.pop("design")
+    config["gates"] = pipeline.pop("gates")
+    pipeline["plan_approval"] = dict(pipeline.pop("plan")["approval"], non_production=pipeline.pop("non_production"))
+    pipeline["dependencies"] = {"review": pipeline["review"].pop("dependencies")}
+    pipeline["review"].update(reviewers=pipeline.pop("reviewers"), clear=pipeline.pop("clear"))
+
+
 def build_commits(sb: Sandbox) -> tuple:
     real_bytes = CONFIG.read_bytes()
     real = yq_json(CONFIG)
@@ -4780,8 +4806,9 @@ def build_commits(sb: Sandbox) -> tuple:
         change(config)
         commits[name] = sb.commit_config(as_json(config), name)
 
-    approval = lambda c: c["pipeline"]["plan_approval"]  # noqa: E731
-    variant("no-plan-approval", lambda c: c["pipeline"].pop("plan_approval"))
+    approval = lambda c: c["pipeline"]["plan"]["approval"]  # noqa: E731
+    variant("no-plan-approval", lambda c: c["pipeline"]["plan"].pop("approval"))
+    variant("old-shape", old_shape)
     variant("unknown-key", lambda c: approval(c).update(extra=True))
     variant("mode-sometimes", lambda c: approval(c).update(mode="sometimes"))
     variant("limit-negative", lambda c: approval(c)["limits"].update(files=-1))
@@ -4796,7 +4823,8 @@ def build_commits(sb: Sandbox) -> tuple:
     for name, value in MIN_CONFIDENCE_INVALID.items():
         variant(name, lambda c, value=value: approval(c).update(min_confidence=value))
     for name, change in SIZE_INVALID.items():
-        variant(name, lambda c, change=change: approval(c).update(change))
+        target = lambda c, change=change: c["pipeline"] if "non_production" in change else approval(c)  # noqa: E731
+        variant(name, lambda c, change=change, target=target: target(c).update(change))
     for name, change in REMOVED_LIMIT.items():
         variant(name, lambda c, change=change: change(approval(c)))
     variant(
@@ -4805,11 +4833,11 @@ def build_commits(sb: Sandbox) -> tuple:
             limits_by_component={"docs": {"lines": 400}, "web": {"lines": 500, "files": 12}, "cli": {"lines": 400}}
         ),
     )
-    variant("tested", lambda c: c["gates"].update(tests="cargo test"))
-    variant("untested", lambda c: c["gates"].update(tests="none"))
+    variant("tested", lambda c: c["pipeline"]["gates"].update(tests="cargo test"))
+    variant("untested", lambda c: c["pipeline"]["gates"].update(tests="none"))
     variant(
         "cd-gates",
-        lambda c: c["gates"]["run"].extend(
+        lambda c: c["pipeline"]["gates"]["run"].extend(
             [
                 {"name": "web-script", "command": "cd ./web && bash x.sh"},
                 {"name": "nested-script", "command": "cd ./web && cd ./apps && bash y.sh"},
@@ -4823,7 +4851,7 @@ def build_commits(sb: Sandbox) -> tuple:
     # Configs that do not load, kept aside from HEAD, which stays at `dropped`.
     for name, command in (("gate-open-quote", "python3 'x"), ("gate-trailing-backslash", "python3 x\\")):
         config = copy.deepcopy(real)
-        config["gates"]["run"].append({"name": name, "command": command})
+        config["pipeline"]["gates"]["run"].append({"name": name, "command": command})
         commits[name] = sb.commit_config_aside(as_json(config), name)
     commits["not-yaml"] = sb.commit_config_aside(b"a: [1\n", "not-yaml")
     commits["not-utf8"] = sb.commit_config_aside(b'a: "\xff"\n', "not-utf8")

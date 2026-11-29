@@ -95,21 +95,23 @@ that is missing or appears more than once is a hit of that rule.
 
 The configuration is validated; any failure is unusable input: `components`
 maps names to mappings whose optional `paths` is a list of globs; `shared`
-is absent or a list of globs; `pipeline.plan_approval` has `mode` (`always`,
+is absent or a list of globs; `pipeline.plan`, when present, is a mapping or
+null, and `pipeline.plan.approval` has `mode` (`always`,
 `shadow`, `judged` or `never`), `limits` with exactly the non-negative
 integers `files`, `lines` and `new_files`, optionally `require_human`, with
 optional lists `components` (each defined) and `paths` (globs), and
 optionally `min_confidence`, an integer (not a boolean) from 90 to 100, the
 auto-approval confidence the decision requires under `judged`, 90 when
-absent, optionally `non_production`, a list of globs matching the paths
-whose lines are not production lines (when absent: `**/tests/**`,
-`**/*selftest*`, `**/test_*.py`, `**/*_test.*`, `**/*.test.*`,
-`**/*.spec.*`, `**/fixtures/**`, `**/Cargo.lock` and `**/pnpm-lock.yaml`),
-and optionally `limits_by_component`, mapping defined components to mappings
-with some of the keys of `limits`, each a non-negative integer (not a
-boolean), which replace the flat `limits` value key by key for that
-component; `gates.tests` is absent or a string; `gates.run` is absent or a
-list of mappings with a `command` string that shlex can split. Each of
+absent, and optionally `limits_by_component`, mapping defined components to
+mappings with some of the keys of `limits`, each a non-negative integer (not
+a boolean), which replace the flat `limits` value key by key for that
+component; `pipeline.non_production` is absent or a list of globs matching
+the paths whose lines are not production lines (when absent:
+`**/tests/**`, `**/*selftest*`, `**/test_*.py`, `**/*_test.*`,
+`**/*.test.*`, `**/*.spec.*`, `**/fixtures/**`, `**/Cargo.lock` and
+`**/pnpm-lock.yaml`); `pipeline.gates` is absent, null or a mapping, whose
+`tests` is absent or a string and whose `run` is absent or a list of
+mappings with a `command` string that shlex can split. Each of
 NAMES must be non-empty, given once and a defined component, checked in
 that order.
 
@@ -162,14 +164,14 @@ new dependency's `manifest`.
                              no other field of the record is ever a hit
   external-steps             external_steps is not empty
   gate-changes               gate_changes is not empty, or a declared path is
-                             .mintswarm/config.yaml or a word of a gates.run
-                             command (without a leading `./`, and also joined
-                             to the directory of every earlier `cd ARG` in
-                             the same command, the ARG's leading `./`, `.`
-                             and empty segments dropped), compared
-                             case-insensitively
-  tests-none                 gates.tests is `none` and a declared path is
-                             outside the `docs` component's paths
+                             .mintswarm/config.yaml or a word of a
+                             pipeline.gates.run command (without a leading
+                             `./`, and also joined to the directory of every
+                             earlier `cd ARG` in the same command, the ARG's
+                             leading `./`, `.` and empty segments dropped),
+                             compared case-insensitively
+  tests-none                 pipeline.gates.tests is `none` and a declared
+                             path is outside the `docs` component's paths
   overridden-assumptions     overridden_assumptions is not empty
   blocking-questions         for the analysis and for the plan: the
                              `## Questions` section, which runs to the next
@@ -326,7 +328,7 @@ VERSION = 4
 DOCS = "docs"
 MODES = ("always", "shadow", "judged", "never")
 LIMITS = ("files", "lines", "new_files")
-MIN_CONFIDENCE = 90  # the default and lowest pipeline.plan_approval.min_confidence
+MIN_CONFIDENCE = 90  # the default and lowest pipeline.plan.approval.min_confidence
 FOOTPRINT_KEYS = (
     "files",
     "new_files",
@@ -338,7 +340,7 @@ FOOTPRINT_KEYS = (
 )
 # The eight-key footprint: production_lines right after estimated_lines.
 FOOTPRINT_KEYS_V2 = FOOTPRINT_KEYS[:3] + ("production_lines",) + FOOTPRINT_KEYS[3:]
-# pipeline.plan_approval.non_production when absent: paths whose lines are not production lines.
+# pipeline.non_production when absent: paths whose lines are not production lines.
 NON_PRODUCTION = (
     "**/tests/**",
     "**/*selftest*",
@@ -791,19 +793,24 @@ def validate_config(config: dict, names: list) -> dict:
     shared = string_list(config.get("shared"), "shared")
 
     pipeline = config.get("pipeline")
-    if not isinstance(pipeline, dict) or "plan_approval" not in pipeline:
-        raise InputError("config: pipeline.plan_approval is missing")
-    approval = pipeline["plan_approval"]
+    if not isinstance(pipeline, dict):
+        raise InputError("config: pipeline.plan.approval is missing")
+    plan = pipeline.get("plan")
+    if plan is None:
+        plan = {}
+    if not isinstance(plan, dict):
+        raise InputError("config: pipeline.plan must be a mapping")
+    if "approval" not in plan:
+        raise InputError("config: pipeline.plan.approval is missing")
+    approval = plan["approval"]
     if not isinstance(approval, dict):
-        raise InputError("config: pipeline.plan_approval must be a mapping")
-    unknown = sorted(
-        set(approval) - {"mode", "require_human", "limits", "min_confidence", "non_production", "limits_by_component"}
-    )
+        raise InputError("config: pipeline.plan.approval must be a mapping")
+    unknown = sorted(set(approval) - {"mode", "require_human", "limits", "min_confidence", "limits_by_component"})
     if unknown:
-        raise InputError(f"config: unknown keys in pipeline.plan_approval: {', '.join(unknown)}")
+        raise InputError(f"config: unknown keys in pipeline.plan.approval: {', '.join(unknown)}")
     mode = approval.get("mode")
     if mode not in MODES:
-        raise InputError(f"config: pipeline.plan_approval.mode must be one of {', '.join(MODES)}, not {mode!r}")
+        raise InputError(f"config: pipeline.plan.approval.mode must be one of {', '.join(MODES)}, not {mode!r}")
 
     min_confidence = approval.get("min_confidence", MIN_CONFIDENCE)
     if (
@@ -812,7 +819,7 @@ def validate_config(config: dict, names: list) -> dict:
         or not MIN_CONFIDENCE <= min_confidence <= 100
     ):
         raise InputError(
-            f"config: pipeline.plan_approval.min_confidence must be an integer from {MIN_CONFIDENCE} to 100, "
+            f"config: pipeline.plan.approval.min_confidence must be an integer from {MIN_CONFIDENCE} to 100, "
             f"not {min_confidence!r}"
         )
 
@@ -820,7 +827,7 @@ def validate_config(config: dict, names: list) -> dict:
     if require is None:
         require = {}
     if not isinstance(require, dict):
-        raise InputError("config: pipeline.plan_approval.require_human must be a mapping")
+        raise InputError("config: pipeline.plan.approval.require_human must be a mapping")
     unknown = sorted(set(require) - {"components", "paths"})
     if unknown:
         raise InputError(f"config: unknown keys in require_human: {', '.join(unknown)}")
@@ -832,20 +839,20 @@ def validate_config(config: dict, names: list) -> dict:
 
     limits = approval.get("limits")
     if not isinstance(limits, dict) or set(limits) != set(LIMITS):
-        raise InputError(f"config: pipeline.plan_approval.limits must have exactly {', '.join(LIMITS)}")
+        raise InputError(f"config: pipeline.plan.approval.limits must have exactly {', '.join(LIMITS)}")
     for key in LIMITS:
         value = limits[key]
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise InputError(f"config: limits.{key} must be a non-negative integer, not {value!r}")
 
-    non_production = approval.get("non_production", list(NON_PRODUCTION))
-    string_list(non_production, "pipeline.plan_approval.non_production", optional=False)
+    non_production = pipeline.get("non_production", list(NON_PRODUCTION))
+    string_list(non_production, "pipeline.non_production", optional=False)
 
     by_component = approval.get("limits_by_component", {})
     if not isinstance(by_component, dict):
-        raise InputError("config: pipeline.plan_approval.limits_by_component must be a mapping")
+        raise InputError("config: pipeline.plan.approval.limits_by_component must be a mapping")
     for name, overrides in by_component.items():
-        where = f"pipeline.plan_approval.limits_by_component.{name}"
+        where = f"pipeline.plan.approval.limits_by_component.{name}"
         if name not in components:
             raise InputError(f"config: {where} names an undefined component")
         if not isinstance(overrides, dict):
@@ -857,24 +864,24 @@ def validate_config(config: dict, names: list) -> dict:
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise InputError(f"config: {where}.{key} must be a non-negative integer, not {value!r}")
 
-    gates = config.get("gates")
+    gates = pipeline.get("gates")
     if gates is None:
         gates = {}
     if not isinstance(gates, dict):
-        raise InputError("config: gates must be a mapping")
+        raise InputError("config: pipeline.gates must be a mapping")
     tests = gates.get("tests")
     if tests is not None and not isinstance(tests, str):
-        raise InputError("config: gates.tests must be a string")
+        raise InputError("config: pipeline.gates.tests must be a string")
     run_ = gates.get("run")
     if run_ is None:
         run_ = []
     if not isinstance(run_, list):
-        raise InputError("config: gates.run must be a list")
+        raise InputError("config: pipeline.gates.run must be a list")
     gate_words = []
     for index, gate in enumerate(run_):
         if not isinstance(gate, dict) or not isinstance(gate.get("command"), str):
-            raise InputError(f"config: gates.run[{index}] must be a mapping with a command string")
-        name = gate.get("name") if isinstance(gate.get("name"), str) else f"gates.run[{index}]"
+            raise InputError(f"config: pipeline.gates.run[{index}] must be a mapping with a command string")
+        name = gate.get("name") if isinstance(gate.get("name"), str) else f"pipeline.gates.run[{index}]"
         words = split_command(gate["command"], index)
         directory = []
         for index, word in enumerate(words):
@@ -918,7 +925,7 @@ def validate_config(config: dict, names: list) -> dict:
 
 
 def split_command(command: str, index: int) -> list:
-    """The words of gates.run[index]'s command, split as shlex.split splits it; why it does not split is read
+    """The words of pipeline.gates.run[index]'s command, split as shlex.split splits it; why it does not split is read
     from the lexer's state, never from the error's text."""
     lex = shlex.shlex(command, posix=True)
     lex.whitespace_split = True
@@ -927,7 +934,7 @@ def split_command(command: str, index: int) -> list:
         return list(lex)
     except ValueError as exc:
         why = "a backslash ends the command" if lex.state in lex.escape else "a quote is not closed"
-        raise InputError(f"config: gates.run[{index}].command: does not split: {why}") from exc
+        raise InputError(f"config: pipeline.gates.run[{index}].command: does not split: {why}") from exc
 
 
 def prepare(commit: str, components: list, plan: bytes, git_dir=None) -> tuple:
@@ -1304,7 +1311,7 @@ def evaluate(footprint: dict, components: list, cfg: dict, screen=None) -> list:
     reasons = [f"declared gate change: {change}" for change in footprint["gate_changes"]]
     for path in declared:
         if path.lower() == CONFIG.lower():
-            reasons.append(f"{path} holds the gate definitions (gates.run)")
+            reasons.append(f"{path} holds the gate definitions (pipeline.gates.run)")
         for name, word in cfg["gate_words"]:
             if path.lower() == word.lower():
                 reasons.append(f"{path} is named by gate {name}")
@@ -1315,7 +1322,7 @@ def evaluate(footprint: dict, components: list, cfg: dict, screen=None) -> list:
         docs = paths.get(DOCS, [])
         for path in declared:
             if not matching(docs, path):
-                reasons.append(f"gates.tests is none and {path} is outside component {DOCS}")
+                reasons.append(f"pipeline.gates.tests is none and {path} is outside component {DOCS}")
     rule("tests-none", reasons)
 
     rule(
