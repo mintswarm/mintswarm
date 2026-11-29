@@ -424,13 +424,16 @@ def prune_profile(profile: Path, floor: int, reset: dict) -> tuple:
     for unit_hash in stale:
         for name in unused[unit_hash]:
             removed += remove(profile / ".fingerprint" / name)
-    kept_inodes = set()
+    kept_inodes, pruned_inodes = set(), set()
     for keyed in ("build", "deps", "examples"):
         folder = profile / keyed
         if not folder.is_dir():
             continue
         for entry in os.scandir(folder):
             if set(HASHED.findall(entry.name)) & stale:
+                if entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    pruned_inodes.add((st.st_dev, st.st_ino))
                 removed += remove(Path(entry.path))
             elif keyed != "build" and entry.is_file(follow_symlinks=False):
                 st = entry.stat(follow_symlinks=False)
@@ -445,6 +448,10 @@ def prune_profile(profile: Path, floor: int, reset: dict) -> tuple:
             continue
         st = entry.stat(follow_symlinks=False)
         regular = entry.is_file(follow_symlinks=False)
+        # a hard link to a file pruned above: its unlink set the shared inode's ctime, so times say nothing
+        if regular and (st.st_dev, st.st_ino) in pruned_inodes:
+            removed += remove(Path(entry.path))
+            continue
         # the access-time reset set a top-level file's ctime: it counts only when changed since then,
         # as by a copy Cargo uplifted during the round, which keeps its source's access and modification times
         untouched = regular and reset.get((st.st_dev, st.st_ino)) == st.st_ctime_ns

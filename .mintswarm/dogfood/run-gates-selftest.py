@@ -21,7 +21,8 @@ override. The cases:
        during the round) and other entries last used at or after it (a
        regular file by its access or modification time, anything else also
        by its change time); a regular file planted at the profile root with old access
-       and modification times is removed
+       and modification times is removed, and so are a profile-root hard link
+       to one of the seed's deps files and that deps file
     3  two more such rounds compile nothing, keep the names in the profile
        directory, its fingerprint and its deps, and report removed 0 units
     4  in-process, with atime_works patched to False, a round removes nothing
@@ -220,6 +221,16 @@ def case_prune(fixture: Fixture) -> None:
     stale.write_text("stale: \n")
     old = time.time_ns() - 3600 * NS
     os.utime(stale, ns=(old, old))
+    seeded_files = sorted(
+        p
+        for p in (fixture.profile / "deps").iterdir()
+        if p.is_file() and not p.is_symlink() and any(f"-{h}" in p.name for h in seeded_hashes)
+    )
+    expect(seeded_files, "the seed wrote no deps files")
+    linked = seeded_files[0]
+    # an uplift hard-linking a deps file the round prunes: the prune of that file sets their shared ctime
+    uplift = fixture.profile / "seeduplift"
+    os.link(linked, uplift)
     time.sleep(1.1)
     before = fixture.tree()
     code, output, report = fixture.round(ROUND)
@@ -227,8 +238,11 @@ def case_prune(fixture: Fixture) -> None:
     if not fixture.atime:
         expect_skipped(fixture, output, before)
         stale.unlink()
+        uplift.unlink()
         return
     expect(not stale.exists(), "the stale profile-root file stale.d survived the round")
+    expect(not linked.exists(), f"the seeded deps file {linked.name} survived the round")
+    expect(not uplift.exists(), f"the uplift seeduplift of {linked.name} survived the round")
     line = prune_line(output)
     expect(re.match(r"build prune: removed [1-9]\d* units", line), line)
     survived = seeded & fixture.names(".fingerprint")
