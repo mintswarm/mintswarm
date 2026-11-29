@@ -1,0 +1,477 @@
+//! The trust read and the trust loop: a `GitHubTrustSource` reading `.mintswarm/config.yaml` at
+//! the work branch's head from a scripted GitHub, a trusted author classed MAINTAINER through
+//! `Ingest`, the loop's waits and reports under paused tokio time, and one project's failure
+//! leaving the others' deliveries ingested.
+
+#![cfg(test)]
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use mintswarm_config::Trust;
+use mintswarm_core::tracker::github::InstallationTokens;
+use mintswarm_core::watch::{
+    Filter, GitHubTrustSource, Ingest, LoadTrustError, MemoryWatchLog, PERMANENT_RETRY,
+    ProjectSenders, SenderClasses, Senders, TRANSIENT_RETRY_MIN, TrustError, TrustReport,
+    TrustSource, WEBHOOK_KIND, WatchLog, load_error, trust_loop,
+};
+use mintswarm_domain::hosting::RepoReadError;
+use mintswarm_domain::tracker::Login;
+use mintswarm_domain::vcs::BranchName;
+use mintswarm_github::{GitHubRepoReads, Permissions, Token, TokenError};
+use mintswarm_proto::watch::v1::{ActorClass, WatchFilter};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+const REPOSITORY: &str = "acme/widgets";
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const PLANE: &str = "mintswarm-dev-keeper[bot]";
+/// The smallest config the loader accepts that trusts `alice`.
+const CONFIG: &str = "tracker:
+  ingest:
+    trusted:
+      authors: [alice]
+components:
+  core:
+    paths: [\"x/**\"]
+pipeline:
+  plan_approval:
+    mode: always
+    limits: { files: 10, lines: 500, new_files: 3 }
+  landing:
+    mode: always
+    footprint: { lines_factor: 1.5 }
+";
+
+fn login(name: &str) -> Login {
+    Login(name.to_owned())
+}
+
+/// Hands out one fixed token and records each set of permissions asked for.
+#[derive(Default)]
+struct FixedTokens {
+    asked: Mutex<Vec<Permissions>>,
+}
+
+impl InstallationTokens for FixedTokens {
+    async fn token(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        permissions: &Permissions,
+    ) -> Result<Token, TokenError> {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(permissions.clone());
+        Ok(Token::new("ghs_fixed".to_owned(), u64::MAX))
+    }
+}
+
+/// A local GitHub that answers each `GET <path>` from a fixed table, 404 for any other, and
+/// records the request lines.
+struct ScriptedGitHub {
+    base: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl ScriptedGitHub {
+    async fn start(replies: HashMap<String, String>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let base = format!("http://{}", listener.local_addr().expect("an address"));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut data = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => data.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&data);
+                let line = head.lines().next().unwrap_or_default();
+                let request: String = line.split(' ').take(2).collect::<Vec<_>>().join(" ");
+                recorded
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(request.clone());
+                let (status, body) = match replies.get(&request) {
+                    Some(body) => (200, body.clone()),
+                    None => (404, r#"{"message":"Not Found"}"#.to_owned()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        Self { base, requests }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// `bytes` in standard base64 with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let triple = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = u32::from(triple[0]) << 16 | u32::from(triple[1]) << 8 | u32::from(triple[2]);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> shift) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// An `issue_comment` body on `repository` sent by the user `sender`.
+fn body(repository: &str, sender: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "action": "created",
+        "sender": { "login": sender, "type": "User" },
+        "repository": { "full_name": repository },
+    }))
+    .expect("the body serialises")
+}
+
+fn base() -> Senders {
+    Senders::new(&Trust::default(), vec![login(PLANE)])
+}
+
+/// Ingest over a fresh memory store, classing with `senders`.
+fn ingest(senders: &ProjectSenders) -> (Arc<MemoryWatchLog>, Ingest<MemoryWatchLog>) {
+    let store = Arc::new(MemoryWatchLog::new());
+    let (head, _) = watch::channel(None);
+    let ingest = Ingest::new(Arc::clone(&store), Arc::new(head), senders.clone());
+    (store, ingest)
+}
+
+/// The classes of the stored webhook events, in order, by repository.
+async fn classes(store: &MemoryWatchLog) -> Vec<(String, ActorClass)> {
+    let filter = Filter::new(WatchFilter {
+        kinds: vec![WEBHOOK_KIND.to_owned()],
+        ..WatchFilter::default()
+    })
+    .expect("a valid filter");
+    let page = store
+        .read_after(None, &filter, 100, false)
+        .await
+        .expect("the store reads");
+    page.events
+        .iter()
+        .map(|event| {
+            let repository = event
+                .subject
+                .as_ref()
+                .map(|subject| subject.repository.clone())
+                .unwrap_or_default();
+            let class = event.actor.as_ref().expect("an actor").class();
+            (repository, class)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_trusted_author_on_the_work_branch_is_a_maintainer() {
+    let branch = json!({ "name": "trunk", "commit": { "sha": HEAD } }).to_string();
+    let contents = json!({
+        "type": "file",
+        "encoding": "base64",
+        "size": CONFIG.len(),
+        "content": base64(CONFIG.as_bytes()),
+    })
+    .to_string();
+    let branch_request = format!("GET /repos/{REPOSITORY}/branches/trunk");
+    let contents_request =
+        format!("GET /repos/{REPOSITORY}/contents/.mintswarm/config.yaml?ref={HEAD}");
+    let github = ScriptedGitHub::start(HashMap::from([
+        (branch_request.clone(), branch),
+        (contents_request.clone(), contents),
+    ]))
+    .await;
+    let tokens = Arc::new(FixedTokens::default());
+    let source = GitHubTrustSource::new(
+        &github.base,
+        Arc::clone(&tokens),
+        REPOSITORY,
+        BranchName("trunk".to_owned()),
+        login(PLANE),
+    )
+    .expect("the source builds");
+
+    let trust = source.load().await.expect("the trust loads");
+    assert_eq!(trust.authors, [login("alice")]);
+
+    let senders = ProjectSenders::new(base());
+    let mut reports = Vec::new();
+    trust_loop(source, REPOSITORY, &senders, |report| reports.push(report)).await;
+    assert_eq!(reports, [TrustReport::Loaded { authors: 1 }]);
+
+    let (store, ingest) = ingest(&senders);
+    ingest
+        .ingest(
+            "d-1",
+            "issue_comment",
+            body(REPOSITORY, "alice"),
+            SystemTime::now(),
+            None,
+        )
+        .await
+        .expect("the delivery is stored");
+    assert_eq!(
+        classes(&store).await,
+        [(REPOSITORY.to_owned(), ActorClass::Maintainer)]
+    );
+
+    // Only the work branch's head and the config at that commit, twice; never the repository
+    // itself, which names the default branch.
+    let requests = github.requests();
+    assert_eq!(
+        requests,
+        [
+            branch_request.clone(),
+            contents_request.clone(),
+            branch_request,
+            contents_request,
+        ]
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request == &format!("GET /repos/{REPOSITORY}")),
+        "{requests:?}"
+    );
+    let asked = tokens
+        .asked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let read = GitHubRepoReads::permissions();
+    assert_eq!(asked, [read.clone(), read]);
+}
+
+/// A source answering from a script, recording the instant of each call; once the script is
+/// used up it fails with a missing config.
+struct Scripted {
+    script: Mutex<VecDeque<Result<Trust, TrustError>>>,
+    calls: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl Scripted {
+    fn new(script: Vec<Result<Trust, TrustError>>) -> (Self, Arc<Mutex<Vec<Instant>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let source = Self {
+            script: Mutex::new(script.into()),
+            calls: Arc::clone(&calls),
+        };
+        (source, calls)
+    }
+}
+
+impl TrustSource for Scripted {
+    async fn load(&self) -> Result<Trust, TrustError> {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Instant::now());
+        self.script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_else(|| Err(missing()))
+    }
+}
+
+fn read(error: RepoReadError) -> TrustError {
+    load_error(&LoadTrustError::Read(error))
+}
+
+fn rate_limited(seconds: Option<u64>) -> TrustError {
+    read(RepoReadError::RateLimited {
+        retry_after: seconds.map(Duration::from_secs),
+    })
+}
+
+fn missing() -> TrustError {
+    load_error(&LoadTrustError::Missing)
+}
+
+fn trusting(name: &str) -> Trust {
+    Trust {
+        authors: vec![login(name)],
+        ..Trust::default()
+    }
+}
+
+/// The gaps between successive calls.
+fn gaps(calls: &Mutex<Vec<Instant>>) -> Vec<Duration> {
+    let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
+    calls.windows(2).map(|pair| pair[1] - pair[0]).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_error_waits_the_larger_of_its_delay_and_the_floor() {
+    let cases = [
+        (rate_limited(Some(45)), Duration::from_secs(45)),
+        (rate_limited(Some(10)), TRANSIENT_RETRY_MIN),
+        (rate_limited(None), TRANSIENT_RETRY_MIN),
+        (
+            read(RepoReadError::Transport("reset".to_owned())),
+            TRANSIENT_RETRY_MIN,
+        ),
+    ];
+    assert_eq!(TRANSIENT_RETRY_MIN, Duration::from_secs(30));
+    for (error, wait) in cases {
+        let (source, calls) = Scripted::new(vec![Err(error.clone()), Ok(trusting("alice"))]);
+        let senders = ProjectSenders::new(base());
+        trust_loop(source, REPOSITORY, &senders, |_| {}).await;
+        assert_eq!(gaps(&calls), [wait], "{error:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permanent_error_waits_ten_minutes() {
+    assert_eq!(PERMANENT_RETRY, Duration::from_secs(600));
+    let (source, calls) = Scripted::new(vec![Err(missing()), Ok(trusting("alice"))]);
+    let senders = ProjectSenders::new(base());
+    trust_loop(source, REPOSITORY, &senders, |_| {}).await;
+    assert_eq!(gaps(&calls), [PERMANENT_RETRY]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_change_of_class_is_reported_once_and_a_success_sets_the_senders() {
+    let transport = read(RepoReadError::Transport("reset".to_owned()));
+    let (source, calls) = Scripted::new(vec![
+        Err(transport.clone()),
+        Err(read(RepoReadError::Transport("timeout".to_owned()))),
+        Err(missing()),
+        Err(missing()),
+        Err(rate_limited(Some(5))),
+        Err(rate_limited(Some(40))),
+        Ok(trusting("alice")),
+    ]);
+    let senders = ProjectSenders::new(base());
+    assert_eq!(
+        senders.class_of(REPOSITORY, "alice", false),
+        ActorClass::Person
+    );
+    let mut reports = Vec::new();
+    trust_loop(source, REPOSITORY, &senders, |report| reports.push(report)).await;
+    let classes: Vec<&str> = reports
+        .iter()
+        .map(|report| match report {
+            TrustReport::Failing { class, .. } => *class,
+            TrustReport::Loaded { .. } => "loaded",
+        })
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            transport.class(),
+            missing().class(),
+            rate_limited(None).class(),
+            "loaded"
+        ]
+    );
+    assert_eq!(
+        reports.first(),
+        Some(&TrustReport::Failing {
+            class: transport.class(),
+            error: transport.to_string(),
+        })
+    );
+    assert_eq!(reports.last(), Some(&TrustReport::Loaded { authors: 1 }));
+    assert_eq!(
+        calls.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        7
+    );
+    assert_eq!(
+        senders.class_of(REPOSITORY, "alice", false),
+        ActorClass::Maintainer
+    );
+    assert_eq!(senders.class_of(REPOSITORY, PLANE, true), ActorClass::Self_);
+}
+
+#[tokio::test]
+async fn a_failing_project_stays_self_only_and_holds_back_no_other() {
+    let failing = "acme/failing";
+    let loaded = "acme/loaded";
+    let senders = ProjectSenders::new(base());
+    let (failing_source, failing_calls) = Scripted::new(Vec::new());
+    let (loaded_source, _) = Scripted::new(vec![Ok(trusting("alice"))]);
+    let failing_loop = tokio::spawn({
+        let senders = senders.clone();
+        async move { trust_loop(failing_source, failing, &senders, |_| {}).await }
+    });
+    let loaded_loop = tokio::spawn({
+        let senders = senders.clone();
+        async move { trust_loop(loaded_source, loaded, &senders, |_| {}).await }
+    });
+    loaded_loop.await.expect("the loaded project's loop ends");
+    // The failing loop has tried once and now waits ten minutes.
+    for _ in 0..100 {
+        if !failing_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let (store, ingest) = ingest(&senders);
+    let deliveries = [
+        (failing, "alice"),
+        (failing, PLANE),
+        (loaded, "alice"),
+        (loaded, "someone"),
+    ];
+    for (n, (repository, sender)) in deliveries.iter().enumerate() {
+        ingest
+            .ingest(
+                &format!("d-{n}"),
+                "issue_comment",
+                body(repository, sender),
+                SystemTime::now(),
+                None,
+            )
+            .await
+            .expect("the delivery is stored");
+    }
+    assert!(!failing_loop.is_finished(), "the failing loop still runs");
+    assert_eq!(
+        classes(&store).await,
+        [
+            (failing.to_owned(), ActorClass::Person),
+            (failing.to_owned(), ActorClass::Self_),
+            (loaded.to_owned(), ActorClass::Maintainer),
+            (loaded.to_owned(), ActorClass::Person),
+        ]
+    );
+    failing_loop.abort();
+}
