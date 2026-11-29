@@ -21,6 +21,10 @@ edition = "2024"
 rust-version = "1.89"
 license = "FSL-1.1-ALv2"
 
+# Gate and implement builds share one set of outputs; the gate prune would delete implement's incremental copies.
+[profile.dev]
+incremental = false
+
 [workspace.dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
 chacha20poly1305 = "0.10.1"

@@ -31,7 +31,8 @@ as its new path, then its original), when there are any; a failure to list
 them is printed as `modified tracked files: unknown (<reason>)`. Exits 0 when every gate passed, 1 when any failed or timed out,
 2 when the input is unusable, whatever the tree holds.
 
-Every gate runs with `CARGO_INCREMENTAL=0`, overriding any inherited value.
+The workspace's `[profile.dev]` sets `incremental = false`; every gate also
+runs with `CARGO_INCREMENTAL=0`, overriding any inherited value.
 
 The round prunes the Cargo build directory to what it used. Before the first
 gate, `cargo metadata --no-deps --offline` names the target directory, a
