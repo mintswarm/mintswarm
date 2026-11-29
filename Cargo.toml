@@ -8,7 +8,6 @@ members = [
     "crates/tenets",
     "crates/core",
     "crates/server",
-    "crates/keeper",
     "crates/runner",
     "xtask",
 ]
