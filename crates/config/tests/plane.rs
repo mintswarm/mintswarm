@@ -13,6 +13,8 @@ use mintswarm_config::{
     load_plane_config,
 };
 use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::setup::SetupError;
+use mintswarm_domain::vcs::BranchName;
 
 const PLANTED: &str = "s3cr3t-plant";
 
@@ -27,9 +29,11 @@ projects:
     host: github
     installation_id: 4242
     weight: 3
+    work_branch: master
   - project_id: landings
     repo: mintswarm/landings
     installation_id: 4242
+    work_branch: trunk
 ";
 
 const MINIMAL: &str = "\
@@ -96,6 +100,7 @@ fn full_document_loads() {
                 host: Host::Github,
                 installation_id: 4242,
                 weight: 3,
+                work_branch: BranchName("master".to_owned()),
             },
             ProjectEntry {
                 project_id: ProjectId("landings".to_owned()),
@@ -103,6 +108,7 @@ fn full_document_loads() {
                 host: Host::Github,
                 installation_id: 4242,
                 weight: 1,
+                work_branch: BranchName("trunk".to_owned()),
             },
         ]
     );
@@ -176,9 +182,45 @@ fn project_values_are_checked() {
         format!("{MINIMAL}projects:\n  - project_id: a\n    repo: o/n\n    installation_id: 0\n");
     schema_error_at(load(&text), "projects[0].installation_id");
     let twice = format!(
-        "{MINIMAL}projects:\n  - project_id: a\n    repo: o/n\n    installation_id: 1\n  - project_id: a\n    repo: o/m\n    installation_id: 1\n"
+        "{MINIMAL}projects:\n  - project_id: a\n    repo: o/n\n    installation_id: 1\n    work_branch: main\n  - project_id: a\n    repo: o/m\n    installation_id: 1\n    work_branch: main\n"
     );
     schema_error_at(load(&twice), "projects[1].project_id");
+}
+
+#[test]
+fn the_work_branch_is_required_and_checked() {
+    let entry = |extra: &str| {
+        format!(
+            "{MINIMAL}projects:\n  - project_id: a\n    repo: o/n\n    installation_id: 1\n{extra}"
+        )
+    };
+    let missing = schema_error_at(load(&entry("")), "projects[0].work_branch");
+    assert!(
+        matches!(&missing, Error::Schema { message, .. } if message == "is missing"),
+        "{missing:?}"
+    );
+    let not_string = schema_error_at(
+        load(&entry("    work_branch: [main]\n")),
+        "projects[0].work_branch",
+    );
+    assert!(
+        matches!(&not_string, Error::Schema { message, .. } if message == "must be a string"),
+        "{not_string:?}"
+    );
+    let invalid = schema_error_at(
+        load(&entry("    work_branch: bad..name\n")),
+        "projects[0].work_branch",
+    );
+    let expected = SetupError::InvalidWorkBranch("bad..name".to_owned()).to_string();
+    assert!(
+        matches!(&invalid, Error::Schema { message, .. } if *message == expected),
+        "{invalid:?}"
+    );
+    let loaded = load(&entry("    work_branch: release/2.x\n")).expect("loads");
+    assert_eq!(
+        loaded.projects[0].work_branch,
+        BranchName("release/2.x".to_owned())
+    );
 }
 
 #[test]

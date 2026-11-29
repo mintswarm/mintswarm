@@ -12,6 +12,8 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::setup::ProjectSetup;
+use mintswarm_domain::vcs::BranchName;
 use serde_json::{Map, Value};
 
 use crate::{Error, Path, parse_yaml};
@@ -98,6 +100,9 @@ pub struct ProjectEntry {
     /// `weight`: the project's share of the work, a positive integer within Postgres's
     /// `integer`, 1 when absent.
     pub weight: i32,
+    /// `work_branch`: the branch the factory integrates into, a valid branch name. It is not
+    /// assumed to be the repository's default branch.
+    pub work_branch: BranchName,
 }
 
 /// An override's value and the variable it came from.
@@ -112,8 +117,9 @@ struct Override {
 /// `database`, a mapping of `url` (a non-empty Postgres connection string, required) and
 /// `password` (a non-empty string, optional), and `projects`, a sequence of mappings of
 /// `project_id` (a non-empty string, unique), `repo` (`owner/name`), `host` (`github`, the
-/// default), `installation_id` (a positive integer) and `weight` (a positive integer, default
-/// 1). Any other key is rejected. An empty text holds no keys.
+/// default), `installation_id` (a positive integer), `weight` (a positive integer, default 1)
+/// and `work_branch` (a valid branch name, required). Any other key is rejected. An empty text
+/// holds no keys.
 ///
 /// [`LISTEN_ENV`], [`DATABASE_URL_ENV`] and [`DATABASE_PASSWORD_ENV`] override `listen`,
 /// `database.url` and `database.password`. Each may instead be given with [`FILE_SUFFIX`], as
@@ -123,7 +129,11 @@ struct Override {
 /// An override that cannot be used is [`Error::Schema`] with the variable's name as its path:
 /// both forms of one variable set, an empty or non-UTF-8 value, a file that cannot be read or is
 /// empty, and a [`LISTEN_ENV`] value that is not an address. No error quotes a value, only key
-/// and variable names, so neither the database URL nor the password can appear in one.
+/// and variable names, so neither the database URL nor the password can appear in one. The one
+/// exception is an invalid `work_branch`, refused with [`SetupError`]'s own text, which quotes
+/// the name: a branch name is not a secret.
+///
+/// [`SetupError`]: mintswarm_domain::setup::SetupError
 pub fn load_plane_config(
     text: &str,
     lookup: impl Fn(&str) -> Option<OsString>,
@@ -314,7 +324,15 @@ fn project(value: &Value, path: &Path) -> Result<ProjectEntry, Error> {
         .as_object()
         .ok_or_else(|| Error::schema(path, "must be a mapping"))?;
     if let Some(key) = map.keys().find(|key| {
-        !["project_id", "repo", "host", "installation_id", "weight"].contains(&key.as_str())
+        ![
+            "project_id",
+            "repo",
+            "host",
+            "installation_id",
+            "weight",
+            "work_branch",
+        ]
+        .contains(&key.as_str())
     }) {
         return Err(Error::schema(&path.key(key), "unknown key"));
     }
@@ -362,12 +380,21 @@ fn project(value: &Value, path: &Path) -> Result<ProjectEntry, Error> {
                 )
             })?,
     };
+    let work_branch_path = path.key("work_branch");
+    let work_branch = match map.get("work_branch") {
+        Some(Value::String(name)) => ProjectSetup::new(BranchName(name.clone()))
+            .map_err(|error| Error::schema(&work_branch_path, error.to_string()))?
+            .work_branch,
+        Some(_) => return Err(Error::schema(&work_branch_path, "must be a string")),
+        None => return Err(Error::schema(&work_branch_path, "is missing")),
+    };
     Ok(ProjectEntry {
         project_id,
         repo,
         host,
         installation_id,
         weight,
+        work_branch,
     })
 }
 

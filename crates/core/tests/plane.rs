@@ -68,6 +68,7 @@ mod pg_tests {
     use mintswarm_core::plane::{self, Intervals, LEADER_LOCK_KEY, Leader, Readiness, probe};
     use mintswarm_core::testing::pg;
     use mintswarm_domain::ids::ProjectId;
+    use mintswarm_domain::vcs::BranchName;
     use tokio::sync::watch;
     use tokio_postgres::{Client, Config, NoTls};
 
@@ -136,6 +137,7 @@ mod pg_tests {
             host: Host::Github,
             installation_id: 4242,
             weight,
+            work_branch: BranchName("master".to_owned()),
         }
     }
 
