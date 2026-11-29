@@ -3,11 +3,12 @@
 //!
 //! It opens the working directory's repository as [`super::msw_vcs`] does, reads
 //! `.mintswarm/config.yaml` at the base commit, never from the worktree, and takes the changed
-//! paths from the diff between the merge base of base and head, and head. The base is a full
-//! commit id; the head is `HEAD`, the default, or a full commit id, and nothing else, such as a
-//! branch name or a short id, is resolved. The changed paths are those [`super::changed`] gives:
-//! both paths of a rename, the new path of a copy and every deleted path. The PR's labels and the repository's labels come from two
-//! files holding GitHub's arrays of label objects, of which only `name` is read.
+//! paths from the diff between the merge base of base and head, and head. The base is a full commit
+//! id; the head is `HEAD`, the default, or a full commit id, and nothing else, such as a branch
+//! name or a short id, is resolved. The changed paths are those [`super::changed`] gives: both
+//! paths of a rename, the new path of a copy and every deleted path. The PR's labels and the
+//! repository's labels come from two files holding GitHub's arrays of label objects, of which only
+//! `name` is read.
 //!
 //! On success it prints the rule's JSON on stdout and exits 0; any unusable input is one
 //! `pr-labels: ` line on stderr, exit 2 and nothing on stdout. It makes no GitHub call.
