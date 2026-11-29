@@ -19,6 +19,8 @@
 //!   mode over the same bundle, with the `decision.json` record.
 //! - [`pr_labels`]: the pull request labelling rule, the component and band labels a factory PR
 //!   should carry.
+//! - [`gate_select`]: the gate selection rule, which `gates.run` entries a change can affect and
+//!   why, with the gates.json document that carries the selection.
 //! - [`render`]: the plan-approval comment bodies, the Commands section, the decision records,
 //!   answers, set-backs, merge records and the shadow decision line, and the confinement of model,
 //!   session and user text in them.
@@ -38,6 +40,7 @@ pub mod binding;
 pub mod command;
 pub mod exit;
 pub mod field;
+pub mod gate_select;
 pub mod glob;
 pub mod io_phrase;
 pub mod json;
