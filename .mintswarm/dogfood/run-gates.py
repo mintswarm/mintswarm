@@ -40,7 +40,11 @@ and unit directory under each profile directory's `.fingerprint` (depth 1 or
 2 under the target: `debug`, `<triple>/release`), and every regular file at
 the top of each profile directory, such as the `.d` files, gets an access
 time just below its modification time, so that Cargo's next read moves it
-to now.
+to now. That reset sets the status-change time of those top-level files, so
+for one whose status-change time is still the reset's at the prune, only its
+access and modification times count; one changed or created since, such as
+a copy Cargo uplifted during the round, which keeps its source's access and
+modification times, counts as used.
 After the last gate, whatever the verdict, each profile directory is pruned
 under its `.cargo-lock` (`flock`, retried for up to LOCK_WAIT_S, 60 s;
 skipped with a note when still held), against the round's start floored to
@@ -224,7 +228,7 @@ def run() -> int:
     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     start = start_ns // 1_000_000
     started = time.monotonic()
-    target, skipped = prepare_prune()
+    target, reset, skipped = prepare_prune()
     tests = [run_gate(gate) for gate in gates]
     duration = int((time.monotonic() - started) * 1000)
     stop = now_ms()
@@ -262,7 +266,7 @@ def run() -> int:
         else:
             state = "FAIL"
         print(f"{state:7} {t['name']} ({t['duration'] / 1000:.1f}s)")
-    print(prune(target, start_ns) if target else f"build prune: skipped ({skipped})")
+    print(prune(target, start_ns, reset) if target else f"build prune: skipped ({skipped})")
     report_modified_tracked_files()
     return 0 if passed == len(tests) else 1
 
@@ -329,35 +333,41 @@ def reset_time(path) -> None:
     os.utime(path, ns=(mtime - RESET_MARGIN_NS, mtime), follow_symlinks=False)
 
 
-def reset_access_times(target: Path) -> None:
+def reset_access_times(target: Path) -> dict:
     """Set the access time of each fingerprint file, unit directory and top-level regular file of each
-    profile directory just below its modification time."""
+    profile directory just below its modification time; return each such top-level file's
+    (device, inode) mapped to its status-change time after the reset."""
+    reset = {}
     for profile in profile_dirs(target):
         for entry in os.scandir(profile):
             if entry.is_file(follow_symlinks=False):
                 reset_time(entry.path)
+                st = os.stat(entry.path, follow_symlinks=False)
+                reset[(st.st_dev, st.st_ino)] = st.st_ctime_ns
         for unit in os.scandir(profile / ".fingerprint"):
             if not unit.is_dir(follow_symlinks=False):
                 continue
             for entry in os.scandir(unit.path):
                 reset_time(entry.path)
             reset_time(unit.path)
+    return reset
 
 
 def prepare_prune() -> tuple:
-    """Prepare the round's prune; return (target, None), or (None, the reason it is skipped)."""
+    """Prepare the round's prune; return (target, the reset_access_times map, None), or
+    (None, None, the reason it is skipped)."""
     target, reason = target_directory()
     if target is None:
-        return None, reason
+        return None, None, reason
     if not target.is_dir():
-        return None, f"no target directory {target} at the round's start"
+        return None, None, f"no target directory {target} at the round's start"
     try:
         if not atime_works(target):
-            return None, f"no access times on {target}"
-        reset_access_times(target)
+            return None, None, f"no access times on {target}"
+        reset = reset_access_times(target)
     except OSError as exc:
-        return None, f"cannot prepare {target}: {exc}"
-    return target, None
+        return None, None, f"cannot prepare {target}: {exc}"
+    return target, reset, None
 
 
 def last_use(st: os.stat_result, with_change: bool = False) -> int:
@@ -393,8 +403,9 @@ def lock_profile(profile: Path):
             time.sleep(0.1)
 
 
-def prune_profile(profile: Path, floor: int) -> tuple:
-    """Prune one locked profile directory; return (units removed, bytes removed)."""
+def prune_profile(profile: Path, floor: int, reset: dict) -> tuple:
+    """Prune one locked profile directory; return (units removed, bytes removed). reset maps each
+    top-level regular file the round's access-time reset touched to its status-change time after it."""
     used, unused = set(), {}
     for unit in os.scandir(profile / ".fingerprint"):
         if not unit.is_dir(follow_symlinks=False) or "-" not in unit.name:
@@ -433,15 +444,19 @@ def prune_profile(profile: Path, floor: int) -> tuple:
         if entry.name in PROFILE_KEPT:
             continue
         st = entry.stat(follow_symlinks=False)
-        if last_use(st, with_change=True) >= floor:
+        regular = entry.is_file(follow_symlinks=False)
+        # the access-time reset set a top-level file's ctime: it counts only when changed since then,
+        # as by a copy Cargo uplifted during the round, which keeps its source's access and modification times
+        untouched = regular and reset.get((st.st_dev, st.st_ino)) == st.st_ctime_ns
+        if last_use(st, with_change=not untouched) >= floor:
             continue
-        if entry.is_file(follow_symlinks=False) and (st.st_dev, st.st_ino) in kept_inodes:
+        if regular and (st.st_dev, st.st_ino) in kept_inodes:
             continue
         removed += remove(Path(entry.path))
     return units, removed
 
 
-def prune(target: Path, start_ns: int) -> str:
+def prune(target: Path, start_ns: int, reset: dict) -> str:
     """Prune every profile directory under target of what the round did not use; return the report line."""
     floor = start_ns // NS * NS
     units, removed, notes = 0, 0, []
@@ -461,7 +476,7 @@ def prune(target: Path, start_ns: int) -> str:
             notes.append(f"{name} skipped: .cargo-lock held for {seconds(LOCK_WAIT_S)} s")
             continue
         try:
-            count, size = prune_profile(profile, floor)
+            count, size = prune_profile(profile, floor, reset)
             units += count
             removed += size
         except OSError as exc:

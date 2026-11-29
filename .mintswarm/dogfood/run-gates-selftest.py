@@ -17,7 +17,11 @@ override. The cases:
        a round of cargo build, cargo test --no-run and false exits 1, removes
        the seed's units, their deps entries and incremental, and leaves only
        units last used at or after the round's start, deps entries of those
-       units and other entries last used or changed at or after it
+       units, uplifts of those deps entries (hard links, or copies made
+       during the round) and other entries last used at or after it (a
+       regular file by its access or modification time, anything else also
+       by its change time); a regular file planted at the profile root with old access
+       and modification times is removed
     3  two more such rounds compile nothing, keep the names in the profile
        directory, its fingerprint and its deps, and report removed 0 units
     4  in-process, with atime_works patched to False, a round removes nothing
@@ -212,13 +216,19 @@ def case_prune(fixture: Fixture) -> None:
     seeded = fixture.names(".fingerprint") - earlier
     seeded_hashes = {name.rsplit("-", 1)[1] for name in seeded}
     expect(any((fixture.profile / "incremental").iterdir()), "the seed wrote no incremental cache")
+    stale = fixture.profile / "stale.d"
+    stale.write_text("stale: \n")
+    old = time.time_ns() - 3600 * NS
+    os.utime(stale, ns=(old, old))
     time.sleep(1.1)
     before = fixture.tree()
     code, output, report = fixture.round(ROUND)
     expect(code == 1, f"the round exited {code}, expected 1:\n{output}")
     if not fixture.atime:
         expect_skipped(fixture, output, before)
+        stale.unlink()
         return
+    expect(not stale.exists(), "the stale profile-root file stale.d survived the round")
     line = prune_line(output)
     expect(re.match(r"build prune: removed [1-9]\d* units", line), line)
     survived = seeded & fixture.names(".fingerprint")
@@ -234,12 +244,20 @@ def case_prune(fixture: Fixture) -> None:
     hashes = {name.rsplit("-", 1)[1] for name in units}
     for name in fixture.names("deps"):
         expect(set(re.findall(r"-([0-9a-f]+)(?=\.|$)", name)) & hashes, f"deps/{name} belongs to no used unit")
-    kept = {(p.stat().st_dev, p.stat().st_ino) for p in (fixture.profile / "deps").iterdir() if p.is_file()}
+    kept = [p.stat() for p in (fixture.profile / "deps").iterdir() if p.is_file()]
     for path in fixture.profile.iterdir():
         if path.name in {".cargo-lock", ".fingerprint", "build", "deps", "examples", "incremental"}:
             continue
-        uplift = path.is_file() and (path.stat().st_dev, path.stat().st_ino) in kept
-        expect(uplift or newest(path, with_change=True) >= floor, f"{path.name} is older than the start")
+        st = path.lstat()
+        regular = path.is_file() and not path.is_symlink()
+        # an uplift is a hard link to a kept deps file, or a copy of one (keeping its modification
+        # time) made during the round
+        uplift = regular and any(
+            (st.st_dev, st.st_ino) == (k.st_dev, k.st_ino)
+            or (st.st_ctime_ns >= floor and (st.st_size, st.st_mtime_ns) == (k.st_size, k.st_mtime_ns))
+            for k in kept
+        )
+        expect(uplift or newest(path, with_change=not regular) >= floor, f"{path.name} is older than the start")
 
 
 def case_second_round(fixture: Fixture) -> None:
