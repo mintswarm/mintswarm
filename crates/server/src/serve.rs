@@ -534,11 +534,12 @@ async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
 /// head of its `work_branch` on the API at `api_base` as the keeper App, and setting its entry
 /// in `senders` once it loads. The loops run until the returned set is dropped.
 ///
-/// With no project it does nothing. The keeper's configuration is found with [`keeper_config`], through `lookup` and the home of
-/// `key_env`. When `key_env` failed, the configuration is refused or the token client cannot be
-/// built, it reports one [`Report::TrustUnavailable`], starts nothing and leaves every project
-/// SELF-only. Each loop's reports become [`Report::TrustFailing`] and [`Report::TrustLoaded`];
-/// a project whose reads cannot be built gets one [`Report::TrustFailing`] and no loop.
+/// With no project it does nothing. The keeper's configuration is found with [`keeper_config`],
+/// through `lookup` and the home of `key_env`. When `key_env` failed, the configuration is
+/// refused or the token client cannot be built, it reports one [`Report::TrustUnavailable`],
+/// starts nothing and leaves every project SELF-only. Each loop's reports become
+/// [`Report::TrustFailing`] and [`Report::TrustLoaded`]; a project whose reads cannot be built
+/// gets one [`Report::TrustFailing`] and no loop.
 pub fn spawn_trust(
     api_base: &str,
     projects: &[ProjectEntry],
