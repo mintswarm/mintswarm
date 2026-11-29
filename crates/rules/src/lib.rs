@@ -21,6 +21,8 @@
 //!   should carry.
 //! - [`gate_select`]: the gate selection rule, which `gates.run` entries a change can affect and
 //!   why, with the gates.json document that carries the selection.
+//! - [`gate_paths`]: the gate paths rule, the files a gate's command loads that its `paths` do
+//!   not cover.
 //! - [`render`]: the plan-approval comment bodies, the Commands section, the decision records,
 //!   answers, set-backs, merge records and the shadow decision line, and the confinement of model,
 //!   session and user text in them.
@@ -40,6 +42,7 @@ pub mod binding;
 pub mod command;
 pub mod exit;
 pub mod field;
+pub mod gate_paths;
 pub mod gate_select;
 pub mod glob;
 pub mod io_phrase;
