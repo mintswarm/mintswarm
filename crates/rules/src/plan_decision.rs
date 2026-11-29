@@ -222,7 +222,7 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
     let evaluation = plan_floor::evaluate(bundle)?;
     let view = &evaluation.view;
     let min_confidence = u32::try_from(view.min_confidence).map_err(|_| {
-        Unusable::new("config: pipeline.plan_approval.min_confidence is out of range")
+        Unusable::new("config: pipeline.plan.approval.min_confidence is out of range")
     })?;
     let plan_sha = digest(&bundle.plan.bytes);
     let mode = mode_name(view.mode);

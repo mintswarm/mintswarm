@@ -1,11 +1,11 @@
-//! The gate selection rule: which `gates.run` entries a change can affect, and the gates.json
-//! document that carries the selection.
+//! The gate selection rule: which `pipeline.gates.run` entries a change can affect, and the
+//! gates.json document that carries the selection.
 //!
 //! [`select`] decides each gate by the first of five steps that applies, and gives one reason
 //! for it:
 //!
 //! 1. a full run was requested: `full run requested`;
-//! 2. a changed path matches `gates.run_all` or is `.mintswarm/config.yaml`:
+//! 2. a changed path matches `pipeline.gates.run_all` or is `.mintswarm/config.yaml`:
 //!    `shared input changed: <path>`;
 //! 3. the gate declares no `paths`: `no paths declared`;
 //! 4. a changed path matches one of the gate's `paths`: `affected: <path> matches <glob>`;
@@ -29,7 +29,7 @@ use crate::glob::Glob;
 
 /// The version of the gates.json `selection` block.
 pub const PROTOCOL: u64 = 1;
-/// The config whose change runs every gate, whether or not `gates.run_all` lists it.
+/// The config whose change runs every gate, whether or not `pipeline.gates.run_all` lists it.
 pub const CONFIG: &str = ".mintswarm/config.yaml";
 /// The reason of every gate in a full run.
 pub const FULL_RUN: &str = "full run requested";
@@ -51,9 +51,9 @@ pub enum Mode {
 /// The parts of the config the rule reads.
 #[derive(Clone, Copy, Debug)]
 pub struct Gates<'a> {
-    /// `gates.run`, in config order.
+    /// `pipeline.gates.run`, in config order.
     pub run: &'a [RunGate],
-    /// `gates.run_all`.
+    /// `pipeline.gates.run_all`.
     pub run_all: &'a [String],
 }
 
@@ -66,7 +66,7 @@ impl<'a> From<&'a RepoConfig> for Gates<'a> {
     }
 }
 
-/// One `gates.run` entry with the rule's decision on it.
+/// One `pipeline.gates.run` entry with the rule's decision on it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gate {
     /// The gate's name.
@@ -81,7 +81,7 @@ pub struct Gate {
     pub reason: String,
 }
 
-/// Every `gates.run` entry, in config order, with the rule's decision on it.
+/// Every `pipeline.gates.run` entry, in config order, with the rule's decision on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
     /// The gates.
@@ -110,7 +110,7 @@ pub struct Header {
 /// The gates.json document: the gates and the `selection` block.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
-    /// Every `gates.run` entry, in config order, with the rule's decision.
+    /// Every `pipeline.gates.run` entry, in config order, with the rule's decision.
     pub gates: Vec<Gate>,
     /// What the selection was made from.
     pub selection: Header,

@@ -6,12 +6,13 @@ use mintswarm_config::RunGate;
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::gate_select::{Error, Gate, Gates, Mode, Selection, load, select};
 
-/// The sections every config needs besides `gates`.
+/// The sections every config needs besides `pipeline.gates`.
 const PIPELINE: &str = "components: {}
 pipeline:
-  plan_approval:
-    mode: always
-    limits: { files: 10, lines: 500, new_files: 3 }
+  plan:
+    approval:
+      mode: always
+      limits: { files: 10, lines: 500, new_files: 3 }
   landing:
     mode: always
     footprint: { lines_factor: 1.5 }
@@ -257,20 +258,17 @@ fn no_gate_selected_is_an_error() {
 fn gates_view_reads_the_loaded_config() {
     let config = load(
         format!(
-            "{PIPELINE}gates:\n  run_all: [\"Cargo.toml\"]\n  run:\n    \
-             - name: whitespace\n      command: \"true\"\n    \
-             - name: alpha\n      command: \"true\"\n      paths: [\"a/**\"]\n"
+            "{PIPELINE}  gates:\n    run_all: [\"Cargo.toml\"]\n    run:\n      \
+             - name: whitespace\n        command: \"true\"\n      \
+             - name: alpha\n        command: \"true\"\n        paths: [\"a/**\"]\n"
         )
         .as_bytes(),
     )
     .expect("the config loads");
-    let gates = Gates::from(&config);
-    assert_eq!(gates.run_all, ["Cargo.toml"]);
-    assert_eq!(gates.run.len(), 2);
-    assert_eq!(
-        gates.run[1].paths.as_deref(),
-        Some(&["a/**".to_owned()][..])
-    );
+    let view = Gates::from(&config);
+    assert_eq!(view.run_all, ["Cargo.toml"]);
+    assert_eq!(view.run.len(), 2);
+    assert_eq!(view.run[1].paths.as_deref(), Some(&["a/**".to_owned()][..]));
 }
 
 #[test]

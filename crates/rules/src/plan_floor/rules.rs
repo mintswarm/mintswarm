@@ -302,7 +302,9 @@ pub fn evaluate(
     for path in &declared {
         let lowered = lower(path);
         if lowered == config {
-            reasons.push(format!("{path} holds the gate definitions (gates.run)"));
+            reasons.push(format!(
+                "{path} holds the gate definitions (pipeline.gates.run)"
+            ));
         }
         for (name, word) in &view.gate_words {
             if lowered == lower(word) {
@@ -318,7 +320,7 @@ pub fn evaluate(
         for path in &declared {
             if matching(docs, path, false).is_empty() {
                 reasons.push(format!(
-                    "gates.tests is none and {path} is outside component {DOCS}"
+                    "pipeline.gates.tests is none and {path} is outside component {DOCS}"
                 ));
             }
         }

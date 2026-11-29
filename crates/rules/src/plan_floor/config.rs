@@ -26,12 +26,12 @@ pub struct View {
     pub paths: BTreeMap<String, Vec<String>>,
     /// `shared`, empty when absent.
     pub shared: Vec<String>,
-    /// `pipeline.plan_approval.mode`.
+    /// `pipeline.plan.approval.mode`.
     pub mode: Mode,
-    /// `pipeline.plan_approval.min_confidence`, 90 when absent.
+    /// `pipeline.plan.approval.min_confidence`, 90 when absent.
     pub min_confidence: u64,
-    /// The assess harness and model the config names: `agents.stages.assess` over
-    /// `agents.default`, as `decision.py`'s `expected_judge` reads them.
+    /// The assess harness and model the config names: `pipeline.assess.agent` over
+    /// `pipeline.agent`, as `decision.py`'s `expected_judge` reads them.
     pub expected_judge: ExpectedJudge,
     /// `require_human.components`.
     pub rh_components: Vec<String>,
@@ -43,12 +43,12 @@ pub struct View {
     /// For each limit an override decides, `limits_by_component.<component>` of the first
     /// component, in the components' order, that gives the value.
     pub limit_sources: [Option<String>; 3],
-    /// `non_production`, the floor's built-in globs when absent.
+    /// `pipeline.non_production`, the floor's built-in globs when absent.
     pub non_production: Vec<String>,
-    /// `gates.tests`.
+    /// `pipeline.gates.tests`.
     pub tests: Option<String>,
-    /// `(gate name, word)` for every word of every `gates.run` command, and each word joined to
-    /// the directories of the command's earlier `cd`s.
+    /// `(gate name, word)` for every word of every `pipeline.gates.run` command, and each word
+    /// joined to the directories of the command's earlier `cd`s.
     pub gate_words: Vec<(String, String)>,
 }
 
@@ -70,18 +70,18 @@ fn strings(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// `agents.stages.assess` over `agents.default`: for each of the harness and the model, the
+/// `pipeline.assess.agent` over `pipeline.agent`: for each of the harness and the model, the
 /// stage's key when it has one, else the default's; `None` for a missing key or a value that is not
 /// a string. A section that is not a mapping counts as an empty one.
 fn expected_judge(value: &Value) -> ExpectedJudge {
-    let agents = value.get("agents").filter(|v| v.is_object());
-    let default = agents
-        .and_then(|a| a.get("default"))
+    let pipeline = value.get("pipeline").filter(|v| v.is_object());
+    let default = pipeline
+        .and_then(|p| p.get("agent"))
         .filter(|v| v.is_object());
-    let assess = agents
-        .and_then(|a| a.get("stages"))
+    let assess = pipeline
+        .and_then(|p| p.get("assess"))
         .filter(|v| v.is_object())
-        .and_then(|s| s.get("assess"))
+        .and_then(|s| s.get("agent"))
         .filter(|v| v.is_object());
     let pick = |key: &str| {
         let value = match assess.and_then(|a| a.get(key)) {
@@ -138,7 +138,9 @@ pub fn view(bytes: &[u8], components: &[String]) -> Result<View, Unusable> {
     let config = load(bytes)?;
     let value = config.value();
     let (paths, shared) = layout(value);
-    let gates = value.get("gates");
+    let gates = value
+        .get("pipeline")
+        .and_then(|pipeline| pipeline.get("gates"));
     let tests = gates
         .and_then(|gates| gates.get("tests"))
         .and_then(Value::as_str)
@@ -150,10 +152,10 @@ pub fn view(bytes: &[u8], components: &[String]) -> Result<View, Unusable> {
             let name = gate
                 .get("name")
                 .and_then(Value::as_str)
-                .map_or_else(|| format!("gates.run[{index}]"), str::to_owned);
+                .map_or_else(|| format!("pipeline.gates.run[{index}]"), str::to_owned);
             let words = shlex_split(command).map_err(|error| {
                 Unusable::new(format!(
-                    "config: gates.run[{index}].command: does not split: {error}"
+                    "config: pipeline.gates.run[{index}].command: does not split: {error}"
                 ))
             })?;
             gate_words.extend(command_words(&words).into_iter().map(|w| (name.clone(), w)));
@@ -195,7 +197,7 @@ pub fn view(bytes: &[u8], components: &[String]) -> Result<View, Unusable> {
         rh_paths: approval.require_human.paths.clone(),
         limits: [0, 1, 2].map(|i| chosen[i].map_or(flat[i], |(value, _)| value)),
         limit_sources: chosen.map(|c| c.map(|(_, name)| format!("limits_by_component.{name}"))),
-        non_production: approval.non_production.clone(),
+        non_production: config.non_production().to_vec(),
         tests,
         gate_words,
     })

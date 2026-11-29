@@ -19,8 +19,8 @@
 //!   mode over the same bundle, with the `decision.json` record.
 //! - [`pr_labels`]: the pull request labelling rule, the component and band labels a factory PR
 //!   should carry.
-//! - [`gate_select`]: the gate selection rule, which `gates.run` entries a change can affect and
-//!   why, with the gates.json document that carries the selection.
+//! - [`gate_select`]: the gate selection rule, which `pipeline.gates.run` entries a change can
+//!   affect and why, with the gates.json document that carries the selection.
 //! - [`gate_paths`]: the gate paths rule, the files a gate's command loads that its `paths` do
 //!   not cover.
 //! - [`render`]: the plan-approval comment bodies, the Commands section, the decision records,
