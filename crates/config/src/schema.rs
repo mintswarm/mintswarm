@@ -30,6 +30,18 @@
 //!
 //! The `gates.format` check is the loader's own: no dogfood tool checks it.
 //!
+//! The `gates.run` and `gates.run_all` checks below are the loader's own: no dogfood floor
+//! refuses them on load. The loader refuses:
+//!
+//! - a `gates.run[].name` that is missing or empty;
+//! - the reserved name `gates-matrix`, kept for the CI job that reads `gates.run`;
+//! - a name given to two `gates.run` entries;
+//! - an empty `gates.run[].command`, empty after trim included;
+//! - a `gates.run[].paths` that is not a non-empty list of non-empty strings;
+//! - a `gates.run_all` that is not a list of non-empty strings;
+//! - `gates.run: []`;
+//! - a `gates.run` in which every entry has `paths`, since a change must always select a gate.
+//!
 //! The `tracker.actions` check is the loader's own as well. When present, the table holds a row
 //! for every [`Action`], each with a `people` rule allowed for that row and an `apps` list that
 //! is empty in every row but `merge`'s; when absent, no one is trusted with any action.
@@ -197,9 +209,22 @@ pub struct Formatter {
     pub command: String,
     /// `paths`, a non-empty list of path globs.
     pub paths: Vec<String>,
-    /// `gate`, the name of the `gates.run` entry that checks the formatting. A `gates.run`
-    /// entry without a string `name` cannot be named here.
+    /// `gate`, the name of the `gates.run` entry that checks the formatting.
     pub gate: String,
+}
+
+/// One `gates.run` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunGate {
+    /// `name`: a non-empty string, unique within `gates.run`, and never `gates-matrix`.
+    pub name: String,
+    /// `command`: a non-empty string that splits as a shell command line.
+    pub command: String,
+    /// `timeout`, in seconds: an integer of 1 or more, 1800 when absent.
+    pub timeout: u64,
+    /// `paths`: globs over the paths whose change selects the gate, a non-empty list of
+    /// non-empty strings; `None` when absent.
+    pub paths: Option<Vec<String>>,
 }
 
 /// A validated repository config.
@@ -213,6 +238,8 @@ pub struct RepoConfig {
     review_clear: ReviewClear,
     gates_summary: GatesSummary,
     formatters: Vec<Formatter>,
+    gates: Vec<RunGate>,
+    run_all: Vec<String>,
     trust: Trust,
     state: Option<StateSettings>,
     actions: ActionTable,
@@ -248,6 +275,8 @@ const NON_PRODUCTION: [&str; 9] = [
     "**/Cargo.lock",
     "**/pnpm-lock.yaml",
 ];
+/// The `gates.run[].timeout`, in seconds, that an entry without one gets.
+const DEFAULT_GATE_TIMEOUT_S: u64 = 1800;
 /// The report formats with a built-in converter, besides `ctrf`.
 const BUILT_IN_FORMATS: [&str; 1] = ["junit"];
 
@@ -328,6 +357,8 @@ impl RepoConfig {
         let Gates {
             summary: gates_summary,
             formatters,
+            run: gates,
+            run_all,
         } = check_gates(top.get("gates"), &root.key("gates"))?;
         let activity_rules = check_metrics(top.get("metrics"), &root.key("metrics"))?;
         let tenets = check_tenets(top.get("tenets"), &root.key("tenets"))?;
@@ -341,6 +372,8 @@ impl RepoConfig {
             review_clear,
             gates_summary,
             formatters,
+            gates,
+            run_all,
             trust,
             state,
             actions,
@@ -388,6 +421,16 @@ impl RepoConfig {
     /// `gates.format`, empty when absent, null or empty.
     pub fn formatters(&self) -> &[Formatter] {
         &self.formatters
+    }
+
+    /// `gates.run`, in config order; empty when absent or null.
+    pub fn gates(&self) -> &[RunGate] {
+        &self.gates
+    }
+
+    /// `gates.run_all`; empty when absent, null or empty.
+    pub fn run_all(&self) -> &[String] {
+        &self.run_all
     }
 
     /// `tracker.ingest`, trusting nothing when absent.
@@ -1315,6 +1358,8 @@ fn check_review(
 struct Gates {
     summary: GatesSummary,
     formatters: Vec<Formatter>,
+    run: Vec<RunGate>,
+    run_all: Vec<String>,
 }
 
 fn check_gates(value: Option<&Value>, path: &Path) -> Result<Gates, Error> {
@@ -1323,6 +1368,8 @@ fn check_gates(value: Option<&Value>, path: &Path) -> Result<Gates, Error> {
             return Ok(Gates {
                 summary: GatesSummary::Off,
                 formatters: Vec::new(),
+                run: Vec::new(),
+                run_all: Vec::new(),
             });
         }
         Some(value) => mapping(value, path)?,
@@ -1330,7 +1377,7 @@ fn check_gates(value: Option<&Value>, path: &Path) -> Result<Gates, Error> {
     known(
         gates,
         path,
-        &["tests", "run", "summary", "report", "format"],
+        &["tests", "run", "run_all", "summary", "report", "format"],
     )?;
     match gates.get("tests") {
         None | Some(Value::Null) => {}
@@ -1349,13 +1396,28 @@ fn check_gates(value: Option<&Value>, path: &Path) -> Result<Gates, Error> {
             ));
         }
     };
-    for (index, gate) in run.iter().enumerate() {
-        check_gate(gate, &run_path.index(index))?;
+    if matches!(gates.get("run"), Some(Value::Array(entries)) if entries.is_empty()) {
+        return Err(Error::schema(&run_path, "must hold at least one gate"));
     }
+    let mut checked: Vec<RunGate> = Vec::with_capacity(run.len());
+    for (index, gate) in run.iter().enumerate() {
+        let gate = check_gate(gate, &run_path, index, &checked)?;
+        checked.push(gate);
+    }
+    if !checked.is_empty() && checked.iter().all(|gate| gate.paths.is_some()) {
+        return Err(Error::schema(
+            &run_path,
+            "needs at least one entry without paths, so that a change always selects a gate",
+        ));
+    }
+    let run_all = match gates.get("run_all") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => glob_list(value, &path.key("run_all"), true)?,
+    };
     if let Some(report) = gates.get("report") {
         check_report(report, &path.key("report"))?;
     }
-    let formatters = check_formatters(gates.get("format"), &path.key("format"), run)?;
+    let formatters = check_formatters(gates.get("format"), &path.key("format"), &checked)?;
     let summary = match gates.get("summary") {
         None | Some(Value::Null) => GatesSummary::Off,
         Some(Value::String(value)) if value == "off" => GatesSummary::Off,
@@ -1370,6 +1432,8 @@ fn check_gates(value: Option<&Value>, path: &Path) -> Result<Gates, Error> {
     Ok(Gates {
         summary,
         formatters,
+        run: checked,
+        run_all,
     })
 }
 
@@ -1377,7 +1441,7 @@ fn check_gates(value: Option<&Value>, path: &Path) -> Result<Gates, Error> {
 fn check_formatters(
     value: Option<&Value>,
     path: &Path,
-    run: &[Value],
+    run: &[RunGate],
 ) -> Result<Vec<Formatter>, Error> {
     let entries = match value {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -1389,10 +1453,7 @@ fn check_formatters(
             ));
         }
     };
-    let gates: Vec<&str> = run
-        .iter()
-        .filter_map(|gate| gate.get("name").and_then(Value::as_str))
-        .collect();
+    let gates: Vec<&str> = run.iter().map(|gate| gate.name.as_str()).collect();
     let mut formatters: Vec<Formatter> = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let formatter = check_formatter(entry, path, index, &formatters, &gates)?;
@@ -1437,20 +1498,11 @@ fn check_formatter(
         .map(|_| ())
         .map_err(|problem| Error::schema(&command_path, format!("does not split: {problem}")))?;
 
-    let paths_path = path.key("paths");
-    let paths_error =
-        || Error::schema(&paths_path, "must be a non-empty list of non-empty strings");
-    let paths = map
-        .get("paths")
-        .and_then(Value::as_array)
-        .filter(|paths| !paths.is_empty())
-        .ok_or_else(paths_error)?
-        .iter()
-        .map(|glob| match glob {
-            Value::String(glob) if !glob.is_empty() => Ok(glob.clone()),
-            _ => Err(paths_error()),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let paths = glob_list(
+        map.get("paths").unwrap_or(&Value::Null),
+        &path.key("paths"),
+        false,
+    )?;
 
     let gate_path = path.key("gate");
     let gate = string(required("gate")?, &gate_path)?.to_owned();
@@ -1469,26 +1521,88 @@ fn check_formatter(
     })
 }
 
-fn check_gate(gate: &Value, path: &Path) -> Result<(), Error> {
+/// A list of non-empty glob strings, as `gates.format[].paths`, `gates.run[].paths` and
+/// `gates.run_all` hold; an empty list is refused unless `allow_empty` is set.
+fn glob_list(value: &Value, path: &Path, allow_empty: bool) -> Result<Vec<String>, Error> {
+    let error = || {
+        let message = if allow_empty {
+            "must be a list of non-empty strings"
+        } else {
+            "must be a non-empty list of non-empty strings"
+        };
+        Error::schema(path, message)
+    };
+    value
+        .as_array()
+        .filter(|globs| allow_empty || !globs.is_empty())
+        .ok_or_else(error)?
+        .iter()
+        .map(|glob| match glob {
+            Value::String(glob) if !glob.is_empty() => Ok(glob.clone()),
+            _ => Err(error()),
+        })
+        .collect()
+}
+
+/// One `gates.run` entry, `earlier` holding the entries before it.
+fn check_gate(
+    gate: &Value,
+    list: &Path,
+    index: usize,
+    earlier: &[RunGate],
+) -> Result<RunGate, Error> {
+    let path = &list.index(index);
     let map = gate
         .as_object()
         .ok_or_else(|| Error::schema(path, "must be a mapping with a command string"))?;
-    known(map, path, &["name", "command", "timeout"])?;
-    if let Some(name) = map.get("name") {
-        string(name, &path.key("name"))?;
-    }
-    let command_path = path.key("command");
-    let command = match map.get("command") {
-        Some(Value::String(command)) => command,
-        _ => return Err(Error::schema(&command_path, "must be a string")),
+    known(map, path, &["name", "command", "timeout", "paths"])?;
+    let required = |key: &str| {
+        map.get(key)
+            .ok_or_else(|| Error::schema(&path.key(key), "is missing"))
     };
-    shlex_split(command)
+
+    let name_path = path.key("name");
+    let name = match required("name")? {
+        Value::String(name) if !name.trim().is_empty() => name.clone(),
+        _ => return Err(Error::schema(&name_path, "must be a non-empty string")),
+    };
+    if name == "gates-matrix" {
+        return Err(Error::schema(
+            &name_path,
+            "gates-matrix is reserved for the CI job that reads gates.run",
+        ));
+    }
+    if let Some(other) = earlier.iter().position(|gate| gate.name == name) {
+        return Err(Error::schema(
+            &name_path,
+            format!("{name} is already the name of {}", list.index(other)),
+        ));
+    }
+
+    let command_path = path.key("command");
+    let command = match required("command")? {
+        Value::String(command) if !command.trim().is_empty() => command.clone(),
+        _ => return Err(Error::schema(&command_path, "must be a non-empty string")),
+    };
+    shlex_split(&command)
         .map(|_| ())
         .map_err(|problem| Error::schema(&command_path, format!("does not split: {problem}")))?;
-    if let Some(timeout) = map.get("timeout") {
-        bounded(timeout, &path.key("timeout"), 1, None)?;
-    }
-    Ok(())
+
+    let timeout = match map.get("timeout") {
+        Some(timeout) => bounded(timeout, &path.key("timeout"), 1, None)?,
+        None => DEFAULT_GATE_TIMEOUT_S,
+    };
+    let paths = match map.get("paths") {
+        None => None,
+        Some(value) => Some(glob_list(value, &path.key("paths"), false)?),
+    };
+
+    Ok(RunGate {
+        name,
+        command,
+        timeout,
+        paths,
+    })
 }
 
 /// A format name: `[a-z0-9][a-z0-9-]*`.

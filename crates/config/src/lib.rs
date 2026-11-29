@@ -32,7 +32,7 @@ pub use probes::{
 pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
 pub use schema::{
     Component, DependencyReview, Formatter, GatesSummary, Landing, LimitOverrides, Limits, Mode,
-    PlanApproval, RepoConfig, RequireHuman, ReviewClear, load_repo_config,
+    PlanApproval, RepoConfig, RequireHuman, ReviewClear, RunGate, load_repo_config,
     load_repo_config_with_roles,
 };
 pub use setup::load_project_setup;
