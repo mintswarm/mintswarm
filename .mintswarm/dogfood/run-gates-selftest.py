@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Self-test for run-gates.py's build prune and gate environment, run by the run-gates-selftest gate.
+
+    run-gates-selftest.py
+
+Builds a Cargo fixture in a fresh directory under the repository's
+git-ignored build/run-gates-selftest/: a git repository holding a
+dependency-free crate (a lib, a bin and an `extra` feature) with an empty
+[workspace] table, its own .cargo/config.toml with target-dir build/target,
+so that it never builds into or prunes the worktree's own target, and
+.mintswarm/job/inputs/gates.json. run-gates.py runs there with
+CARGO_TARGET_DIR removed and CARGO_INCREMENTAL=1 set, which its gates must
+override. The cases:
+
+    1  a round on an empty target leaves debug/incremental absent or empty
+    2  after a seed build with --features extra and incremental compilation,
+       a round of cargo build, cargo test --no-run and false exits 1, removes
+       the seed's units, their deps entries and incremental, and leaves only
+       units last used at or after the round's start, deps entries of those
+       units and other entries last used or changed at or after it
+    3  two more such rounds compile nothing, keep the fingerprint and deps
+       names, and report removed 0 units
+    4  in-process, with atime_works patched to False, a round removes nothing
+       and prints `build prune: skipped`
+    5  in-process, with debug/.cargo-lock held and LOCK_WAIT_S at 0.5, the
+       profile is skipped with a note and nothing is removed
+    6  a round outside any Cargo workspace, in a system temporary directory,
+       prints `build prune: skipped (no Cargo workspace`
+
+Prints one line per case; exits 0 only when every case holds, 1 otherwise,
+and removes the fixture whatever the outcome. Needs git and cargo on PATH.
+Standard library only.
+"""
+
+import contextlib
+import fcntl
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE / "run-gates.py"
+SOURCE = HERE.parent.parent
+FIXTURES = SOURCE / "build" / "run-gates-selftest"
+NS = 1_000_000_000
+MANIFEST = """[package]
+name = "fixture"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+extra = []
+
+[workspace]
+"""
+LIB = """pub fn value() -> u32 {
+    #[cfg(feature = "extra")]
+    return 2;
+    #[cfg(not(feature = "extra"))]
+    return 1;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn value_is_positive() {
+        assert!(super::value() > 0);
+    }
+}
+"""
+MAIN = 'fn main() {\n    println!("{}", fixture::value());\n}\n'
+ROUND = ["cargo build", "cargo test --no-run", "false"]
+COMPILING = re.compile(r"^\s*Compiling ", re.MULTILINE)
+
+
+class Failed(Exception):
+    """A case's expectation does not hold."""
+
+
+def expect(condition: bool, message: str) -> None:
+    if not condition:
+        raise Failed(message)
+
+
+def child_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+    env["CARGO_INCREMENTAL"] = "1"
+    return env
+
+
+class Fixture:
+    def __init__(self, root: Path):
+        self.root = root
+        self.profile = root / "build" / "target" / "debug"
+        (root / "src").mkdir(parents=True)
+        (root / ".cargo").mkdir()
+        (root / "Cargo.toml").write_text(MANIFEST, encoding="utf-8")
+        (root / "src" / "lib.rs").write_text(LIB, encoding="utf-8")
+        (root / "src" / "main.rs").write_text(MAIN, encoding="utf-8")
+        (root / ".cargo" / "config.toml").write_text('[build]\ntarget-dir = "build/target"\n', encoding="utf-8")
+        (root / ".gitignore").write_text("/build/\n/.mintswarm/job/\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(root)], check=True, stdin=subprocess.DEVNULL)
+
+    def gates(self, commands: list) -> None:
+        gates = [{"name": f"gate-{i}", "command": c, "timeout": 600} for i, c in enumerate(commands)]
+        path = self.root / ".mintswarm" / "job" / "inputs" / "gates.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"gates": gates}) + "\n", encoding="utf-8")
+
+    def round(self, commands: list) -> tuple:
+        """Run run-gates.py on commands; return (exit code, stdout, report)."""
+        self.gates(commands)
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            cwd=self.root,
+            env=child_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        report = self.root / ".mintswarm" / "job" / "outputs" / "gates.ctrf.json"
+        return proc.returncode, proc.stdout, json.loads(report.read_text(encoding="utf-8"))
+
+    def cargo(self, *args: str) -> None:
+        subprocess.run(["cargo", *args, "-q"], cwd=self.root, env=child_env(), check=True, stdin=subprocess.DEVNULL)
+
+    def names(self, folder: str) -> set:
+        path = self.profile / folder
+        return set(os.listdir(path)) if path.is_dir() else set()
+
+    def tree(self) -> set:
+        return {str(p.relative_to(self.profile)) for p in self.profile.rglob("*")}
+
+
+def prune_line(output: str) -> str:
+    lines = [line for line in output.splitlines() if line.startswith("build prune: ")]
+    expect(len(lines) == 1, f"expected one build prune line, got {lines!r}")
+    return lines[0]
+
+
+def newest(path: Path, with_change: bool = False) -> int:
+    st = path.lstat()
+    times = [st.st_atime_ns, st.st_mtime_ns] + ([st.st_ctime_ns] if with_change else [])
+    if path.is_dir() and not path.is_symlink():
+        times += [max(e.lstat().st_atime_ns, e.lstat().st_mtime_ns) for e in path.iterdir()]
+    return max(times)
+
+
+def load_module():
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to run-gates.py
+    spec = importlib.util.spec_from_file_location("run_gates", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_in_process(fixture: Fixture, commands: list, **patches) -> tuple:
+    """Run run-gates.py's round in this process with module attributes patched; return (code, stdout)."""
+    module = load_module()
+    for name, value in patches.items():
+        setattr(module, name, value)
+    fixture.gates(commands)
+    saved_cwd, saved_env, env = os.getcwd(), dict(os.environ), child_env()
+    out = io.StringIO()
+    try:
+        os.chdir(fixture.root)
+        os.environ.clear()
+        os.environ.update(env)
+        with contextlib.redirect_stdout(out):
+            code = module.run()
+    finally:
+        os.chdir(saved_cwd)
+        os.environ.clear()
+        os.environ.update(saved_env)
+    return code, out.getvalue()
+
+
+def case_empty_target(fixture: Fixture) -> None:
+    code, output, _ = fixture.round(["cargo build"])
+    expect(code == 0, f"the round exited {code}:\n{output}")
+    expect(fixture.profile.is_dir(), "the round built nothing")
+    incremental = fixture.profile / "incremental"
+    expect(not incremental.exists() or not any(incremental.iterdir()), "debug/incremental was written")
+    expect(prune_line(output).startswith("build prune: skipped (no target directory"), output)
+
+
+def case_prune(fixture: Fixture) -> None:
+    earlier = fixture.names(".fingerprint")
+    fixture.cargo("build", "--features", "extra")
+    seeded = fixture.names(".fingerprint") - earlier
+    seeded_hashes = {name.rsplit("-", 1)[1] for name in seeded}
+    expect(any((fixture.profile / "incremental").iterdir()), "the seed wrote no incremental cache")
+    time.sleep(1.1)
+    code, output, report = fixture.round(ROUND)
+    expect(code == 1, f"the round exited {code}, expected 1:\n{output}")
+    line = prune_line(output)
+    expect(re.match(r"build prune: removed [1-9]\d* units", line), line)
+    survived = seeded & fixture.names(".fingerprint")
+    expect(not survived, f"seeded units {sorted(survived)} survived the round: {line}")
+    left = [n for n in fixture.names("deps") if any(f"-{h}" in n for h in seeded_hashes)]
+    expect(not left, f"seeded deps entries survived: {left}")
+    incremental = fixture.profile / "incremental"
+    expect(not incremental.exists() or not any(incremental.iterdir()), "debug/incremental survived")
+    floor = report["results"]["summary"]["start"] * 1_000_000 // NS * NS
+    units = fixture.names(".fingerprint")
+    for name in units:
+        expect(newest(fixture.profile / ".fingerprint" / name) >= floor, f"unit {name} is older than the start")
+    hashes = {name.rsplit("-", 1)[1] for name in units}
+    for name in fixture.names("deps"):
+        expect(set(re.findall(r"-([0-9a-f]+)(?=\.|$)", name)) & hashes, f"deps/{name} belongs to no used unit")
+    kept = {(p.stat().st_dev, p.stat().st_ino) for p in (fixture.profile / "deps").iterdir() if p.is_file()}
+    for path in fixture.profile.iterdir():
+        if path.name in {".cargo-lock", ".fingerprint", "build", "deps", "examples", "incremental"}:
+            continue
+        uplift = path.is_file() and (path.stat().st_dev, path.stat().st_ino) in kept
+        expect(uplift or newest(path, with_change=True) >= floor, f"{path.name} is older than the start")
+
+
+def case_second_round(fixture: Fixture) -> None:
+    before = (fixture.names(".fingerprint"), fixture.names("deps"))
+    for attempt in (1, 2):
+        code, output, report = fixture.round(ROUND)
+        expect(code == 1, f"round {attempt} exited {code}, expected 1:\n{output}")
+        for test in report["results"]["tests"]:
+            stdout = "\n".join(test.get("stdout", []))
+            expect(not COMPILING.search(stdout), f"round {attempt}, {test['name']} compiled:\n{stdout}")
+        expect((fixture.names(".fingerprint"), fixture.names("deps")) == before, f"round {attempt} changed units")
+        expect(prune_line(output).startswith("build prune: removed 0 units"), output)
+
+
+def case_no_atime(fixture: Fixture) -> None:
+    fixture.cargo("build", "--features", "extra")
+    time.sleep(1.1)
+    before = fixture.tree()
+    code, output = run_in_process(fixture, ["true"], atime_works=lambda target: False)
+    expect(code == 0, f"the round exited {code}:\n{output}")
+    expect(prune_line(output).startswith("build prune: skipped (no access times"), output)
+    expect(before <= fixture.tree(), "the round removed entries")
+
+
+def case_lock_held(fixture: Fixture) -> None:
+    before = fixture.tree()
+    fd = os.open(fixture.profile / ".cargo-lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        code, output = run_in_process(fixture, ["true"], LOCK_WAIT_S=0.5)
+    finally:
+        os.close(fd)
+    expect(code == 0, f"the round exited {code}:\n{output}")
+    line = prune_line(output)
+    expect(line.startswith("build prune: removed 0 units") and "debug skipped: .cargo-lock held" in line, line)
+    expect(before <= fixture.tree(), "the round removed entries")
+
+
+def case_no_workspace(_: Fixture) -> None:
+    outside = Path(tempfile.mkdtemp(prefix="run-gates-selftest-"))
+    try:
+        jobs = outside / ".mintswarm" / "job" / "inputs"
+        jobs.mkdir(parents=True)
+        (jobs / "gates.json").write_text(json.dumps({"gates": [{"name": "noop", "command": "true"}]}))
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            cwd=outside,
+            env=child_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        expect(proc.returncode == 0, f"the round exited {proc.returncode}:\n{proc.stdout}")
+        expect(prune_line(proc.stdout).startswith("build prune: skipped (no Cargo workspace"), proc.stdout)
+    finally:
+        shutil.rmtree(outside, ignore_errors=True)
+
+
+CASES = [
+    ("a round on an empty target writes no incremental cache", case_empty_target),
+    ("a round prunes the units it did not use", case_prune),
+    ("later rounds at the same head rebuild and remove nothing", case_second_round),
+    ("without access times the prune is skipped", case_no_atime),
+    ("a held .cargo-lock skips the profile", case_lock_held),
+    ("outside a Cargo workspace the prune is skipped", case_no_workspace),
+]
+
+
+def main() -> int:
+    FIXTURES.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(dir=FIXTURES))
+    failed = 0
+    try:
+        fixture = Fixture(root / "repo")
+        for name, case in CASES:
+            try:
+                case(fixture)
+                print(f"ok    {name}")
+            except (Failed, OSError, subprocess.CalledProcessError, ValueError, KeyError) as exc:
+                failed += 1
+                print(f"FAIL  {name}: {exc}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print(f"{len(CASES) - failed} of {len(CASES)} cases passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
