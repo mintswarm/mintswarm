@@ -106,7 +106,8 @@ mintswarm/
 │   │   ├── authentication.md     # auth contracts
 │   │   ├── metrics.md            # factory metrics and facts
 │   │   ├── repository-layout.md  # where each thing goes
-│   │   └── runner-protocol.md    # runner ⇄ plane protocol
+│   │   ├── runner-protocol.md    # runner ⇄ plane protocol
+│   │   └── tenets.md             # selecting and rendering tenets
 │   ├── conventions/        # Rust, TypeScript and React conventions
 │   └── guides/             # user-facing setup and usage guides
 │
