@@ -11,9 +11,10 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_server::webhooks::{
-    BODY_LIMIT, DEFAULT_READ_TIMEOUT, DeliveryLog, Limits, PATH, Receiver, Secret, SecretError,
-    SecretSource, ServeError, Stopped, Verdict, Writer, bind, delivery_line, format_rfc3339_utc,
-    load_secret, log_line, parse_signature, router, serve, verify,
+    APP_LEVEL, App, BODY_LIMIT, DEFAULT_READ_TIMEOUT, DeliveryLog, KEEPER_SUBSCRIBED, Limits, PATH,
+    Receiver, Secret, SecretError, SecretSource, ServeError, Stopped, Verdict, Writer, bind,
+    delivery_line, format_rfc3339_utc, load_secret, log_line, parse_signature, router, serve,
+    unexpected_line, verify,
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -1026,4 +1027,106 @@ async fn a_writer_that_panics_fails_the_stop_and_later_deliveries_get_500() {
         matches!(served, Err(ServeError::Writer { .. })),
         "the stop is reported as failed: {served:?}"
     );
+}
+
+/// A signed delivery of `event` posted to `path`.
+fn signed_to(path: &str, event: &str, delivery: &str) -> Request<Body> {
+    let body = br#"{"zen":"Keep it simple."}"#;
+    Request::post(path)
+        .header("x-github-event", event)
+        .header("x-github-delivery", delivery)
+        .header("x-hub-signature-256", signature(SECRET, body))
+        .body(Body::from(body.to_vec()))
+        .expect("a valid request")
+}
+
+#[tokio::test]
+async fn every_role_path_accepts_a_signed_delivery() {
+    let fx = fixture();
+    let mut paths = vec![PATH.to_owned()];
+    paths.extend(App::ALL.map(|app| format!("{PATH}/{}", app.name())));
+    for path in &paths {
+        assert_eq!(
+            send(&fx.receiver, signed_to(path, "ping", path)).await,
+            StatusCode::ACCEPTED,
+            "{path}"
+        );
+    }
+    let deliveries: Vec<Value> = lines(&fx.finish().await.path)
+        .into_iter()
+        .map(|line| line["delivery"].clone())
+        .collect();
+    assert_eq!(
+        deliveries,
+        paths.iter().map(|path| json!(path)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn app_level_events_are_expected_from_every_role() {
+    for app in App::ALL {
+        for event in APP_LEVEL {
+            assert_eq!(
+                unexpected_line("t", app, Some("d"), Some(event)),
+                None,
+                "{app:?}"
+            );
+        }
+    }
+    assert_eq!(
+        unexpected_line("t", App::Bee, Some("d"), Some("github_app_authorization")),
+        None
+    );
+    assert_eq!(
+        unexpected_line("t", App::Keeper, Some("d"), Some("issues")),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_unexpected_event_is_accepted_with_a_warning_line() {
+    let fx = fixture();
+    let path = format!("{PATH}/bee");
+    assert_eq!(
+        send(&fx.receiver, signed_to(&path, "issues", "d-1")).await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        lines(&fx.finish().await.path).len(),
+        1,
+        "it is still logged"
+    );
+    let line = unexpected_line(
+        "2026-11-29T00:00:00.000Z",
+        App::Bee,
+        Some("d-1"),
+        Some("issues"),
+    )
+    .expect("the bee does not send issues");
+    let line: Value = serde_json::from_str(&line).expect("the line is JSON");
+    assert_eq!(
+        line,
+        json!({
+            "received_at": "2026-11-29T00:00:00.000Z",
+            "warning": "unexpected_event",
+            "app": "bee",
+            "delivery": "d-1",
+            "event": "issues",
+        })
+    );
+}
+
+#[test]
+fn the_keeper_events_are_its_manifest_subscriptions() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json");
+    let text = std::fs::read_to_string(&manifest).expect("the keeper manifest is readable");
+    let manifest: Value = serde_json::from_str(&text).expect("the manifest is JSON");
+    let events: Vec<&str> = manifest["default_events"]
+        .as_array()
+        .expect("default_events is a list")
+        .iter()
+        .map(|event| event.as_str().expect("each event is a string"))
+        .collect();
+    assert_eq!(events, KEEPER_SUBSCRIBED);
 }

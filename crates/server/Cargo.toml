@@ -30,7 +30,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 
 [dev-dependencies]
+mintswarm-proto = { path = "../proto" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "io-util", "test-util"] }
 tokio-stream = { workspace = true }
+tonic = { workspace = true }
 tower = { workspace = true }
+uuid = { workspace = true }

@@ -1,24 +1,51 @@
-//! `mintswarm-server serve`: the control plane's process. It refuses a listen address that is
-//! not loopback, binds, serves `/healthz` and `/readyz`, and starts the plane under its leader
-//! lock, running until it is stopped or loses the lock.
+//! `mintswarm-server serve`: the control plane's process.
+//!
+//! It refuses a listen or watch address that is not loopback, loads the webhook secret, binds
+//! both sockets and serves [`routes`], the health routes and the webhook receiver, on the
+//! listen address. It then spawns the host task, which opens the watch log, ingests the
+//! receiver's deliveries into it, prunes it, follows its head and serves the watch service on
+//! the watch address, and only after that starts the plane under its leader lock. So every
+//! instance, standby or leader, receives from its start, and ingests and serves the watch once
+//! the store opens; Postgres coordinates them.
+//!
+//! A stop shuts the health and webhook server down within [`Limits::stop_deadline`], closes
+//! the receiver's queue, and gives the host task one more [`Limits::stop_deadline`] to drain the
+//! queue into the store and stop the watch listener.
 
+use std::convert::Infallible;
+use std::error::Error;
 use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
-use mintswarm_config::PlaneConfig;
-use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Readiness, StartError};
+use mintswarm_config::{PlaneConfig, Trust};
+use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
+use mintswarm_core::watch::{
+    Ingest, IngestError, Retention, Senders, WatchLog, WatchService, follow_head,
+    prune_periodically, serve_grpc,
+};
+use mintswarm_domain::tracker::Login;
+use serde::Serialize;
+use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
+use tokio::task::{JoinError, JoinHandle};
+use tokio::time::Instant;
 
-use crate::webhooks;
+use crate::webhooks::{
+    self, App, Deliveries, Delivery, Limits, Receiver, SecretSource, format_rfc3339_utc,
+};
 
-/// How long a stop waits for the health requests in progress.
-const STOP_DEADLINE: Duration = Duration::from_secs(5);
+/// How often the host reads the store's head, to see what other instances ingested.
+const HEAD_POLL: Duration = Duration::from_secs(1);
+
+/// How often the host tries to open the watch log until its tables exist.
+const OPEN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Why `serve` could not run or stopped with an error.
 #[derive(Debug, thiserror::Error)]
@@ -26,10 +53,16 @@ pub enum ServeError {
     /// The listen address is not loopback, and nothing could check who calls it.
     #[error("no auth provider is configured, so serve listens only on a loopback address")]
     NoAuthProvider,
+    /// The watch address is not loopback.
+    #[error("the watch listener {0} is not a loopback address; it listens only on loopback")]
+    WatchNotLoopback(SocketAddr),
     /// The database settings do not give a connection.
     #[error(transparent)]
     Database(#[from] DatabaseConfigError),
-    /// The address could not be bound.
+    /// The webhook secret could not be loaded.
+    #[error(transparent)]
+    Secret(webhooks::SecretError),
+    /// An address could not be bound.
     #[error(transparent)]
     Listen(webhooks::ServeError),
     /// The plane could not start once it held the leader lock.
@@ -46,6 +79,150 @@ pub enum ServeError {
     /// The leader lock's session ended or stopped answering, so another instance may lead.
     #[error("the leader lock was lost; another instance may lead now")]
     LeaderLost,
+    /// The watch log was recreated under this instance; a restart reads the new epoch.
+    #[error("the watch log store was recreated; restart serve to use it")]
+    StoreRecreated,
+    /// The watch listener or the host task failed.
+    #[error("the watch failed: {reason}")]
+    Watch {
+        /// Why, in our words.
+        reason: &'static str,
+        /// The underlying error, when there is one.
+        source: Option<Box<dyn Error + Send + Sync>>,
+    },
+}
+
+/// What `serve` gives the watch: where it listens, the retention, and the receiver's secret,
+/// bounds and the plane's own logins.
+#[derive(Debug, Clone)]
+pub struct ServeSettings {
+    /// The watch listener's address, loopback only.
+    pub watch_listen: SocketAddr,
+    /// The watch log's retention.
+    pub retention: Retention,
+    /// Where the webhook secret is read from.
+    pub secret: SecretSource,
+    /// The receiver's bounds.
+    pub limits: Limits,
+    /// The plane's own logins, classed SELF.
+    pub self_logins: Vec<Login>,
+}
+
+/// Why a delivery answered `202` was not stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lost {
+    /// The append failed, for this reason.
+    Failed(String),
+    /// The stop's drain deadline passed first.
+    Undrained,
+}
+
+/// What `serve` reports on stderr, one JSON line each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Report {
+    /// A delivery answered `202` that was not stored.
+    Lost {
+        /// When it was received.
+        received_at: SystemTime,
+        /// The App role of its path.
+        app: App,
+        /// Its `X-GitHub-Delivery`.
+        delivery: Option<String>,
+        /// Its `X-GitHub-Event`.
+        event: Option<String>,
+        /// Why.
+        why: Lost,
+    },
+    /// A prune failed, for this reason; the next one is due in ten minutes.
+    PruneFailed(String),
+    /// Reading the store's head started failing, for this reason.
+    HeadFailing(String),
+    /// Reading the store's head works again.
+    HeadRecovered,
+    /// The watch log did not open, for this reason, and is tried again every second.
+    StoreWaiting(String),
+}
+
+/// A lost delivery's line.
+#[derive(Serialize)]
+struct LostLine<'a> {
+    received_at: String,
+    error: &'a str,
+    app: App,
+    delivery: Option<&'a str>,
+    event: Option<&'a str>,
+}
+
+/// A watch log line.
+#[derive(Serialize)]
+struct StoreLine<'a> {
+    at: String,
+    watch_log: &'static str,
+    error: Option<&'a str>,
+}
+
+impl Report {
+    /// The report as one compact JSON line, without a newline.
+    pub fn line(&self) -> String {
+        let store = |watch_log, error| StoreLine {
+            at: format_rfc3339_utc(SystemTime::now()),
+            watch_log,
+            error,
+        };
+        let line = match self {
+            Self::Lost {
+                received_at,
+                app,
+                delivery,
+                event,
+                why,
+            } => serde_json::to_string(&LostLine {
+                received_at: format_rfc3339_utc(*received_at),
+                error: match why {
+                    Lost::Failed(error) => error,
+                    Lost::Undrained => "the stop deadline passed before it was stored",
+                },
+                app: *app,
+                delivery: delivery.as_deref(),
+                event: event.as_deref(),
+            }),
+            Self::PruneFailed(error) => serde_json::to_string(&store("prune_failed", Some(error))),
+            Self::HeadFailing(error) => serde_json::to_string(&store("head_failing", Some(error))),
+            Self::HeadRecovered => serde_json::to_string(&store("head_recovered", None)),
+            Self::StoreWaiting(error) => {
+                serde_json::to_string(&store("waiting_to_open", Some(error)))
+            }
+        };
+        line.expect("a struct of strings always serialises")
+    }
+}
+
+/// Writes `report` to stderr.
+fn write_report(report: &Report) {
+    eprintln!("{}", report.line());
+}
+
+/// `error` and its sources, joined by `: `.
+fn chain(error: &dyn Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(next) = source {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        source = next.source();
+    }
+    text
+}
+
+/// The report of `delivery`, lost for `why`.
+fn lost(delivery: &Delivery, why: Lost) -> Report {
+    Report::Lost {
+        received_at: delivery.received_at,
+        app: delivery.app,
+        delivery: delivery.delivery.clone(),
+        event: delivery.event.clone(),
+        why,
+    }
 }
 
 /// The health routes: `GET /healthz` answers `200` while the process runs, and `GET /readyz`
@@ -56,6 +233,12 @@ pub fn router(readiness: watch::Receiver<Readiness>) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .with_state(readiness)
+}
+
+/// What `serve` serves on its listen address: the health routes of [`router`] and the webhook
+/// receiver's routes.
+pub fn routes(readiness: watch::Receiver<Readiness>, receiver: Receiver) -> Router {
+    router(readiness).merge(webhooks::router(receiver))
 }
 
 async fn healthz() -> &'static str {
@@ -84,34 +267,242 @@ pub fn check_listen(addr: SocketAddr) -> Result<(), ServeError> {
     }
 }
 
-/// Runs the plane of `config` until `stop` resolves.
+/// Refuses a watch address that is not loopback, with no override.
+pub fn check_watch_listen(addr: SocketAddr) -> Result<(), ServeError> {
+    if addr.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(ServeError::WatchNotLoopback(addr))
+    }
+}
+
+/// The host task over a store still opening: it races `open` against the queue's close. When
+/// the store opens first it runs [`host`]; when the queue closes first it reports every queued
+/// delivery as undrained and ends, since nothing waits on a store.
+pub async fn host_when_open<S: WatchLog + 'static>(
+    open: impl Future<Output = S>,
+    senders: Senders,
+    mut deliveries: Deliveries,
+    watch_listener: TcpListener,
+    retention: Retention,
+    report: impl Fn(&Report) + Send + Sync + 'static,
+) -> Result<(), ServeError> {
+    let store = tokio::select! {
+        store = open => store,
+        _ = deliveries.closing() => {
+            while let Some(delivery) = deliveries.recv().await {
+                report(&lost(&delivery, Lost::Undrained));
+            }
+            return Ok(());
+        }
+    };
+    host(
+        Arc::new(store),
+        senders,
+        deliveries,
+        watch_listener,
+        retention,
+        report,
+    )
+    .await
+}
+
+/// Runs the watch over `store`: ingest of `deliveries` until the queue is closed and drained,
+/// pruning to `retention`, the head follower, and the watch service on `watch_listener`.
 ///
-/// It checks the listen address before anything connects, binds, prints the address on
-/// stderr, and serves [`router`]. It then starts the plane as [`plane::start`] does: while it
-/// waits for the leader lock it is a standby, whose `/readyz` answers `503`. A stop at any point
-/// shuts the server down and returns `Ok`. An error from the start or the server, or a lost
-/// lock once leader, shuts it down and returns the error.
+/// Each delivery not stored is reported, and once the drain deadline has passed every one left
+/// is reported as undrained. It then stops the follower and the pruning, which ends the open
+/// `Subscribe` streams with UNAVAILABLE, and stops the watch listener by the same deadline. It
+/// fails with [`ServeError::StoreRecreated`] when the store was recreated, and with
+/// [`ServeError::Watch`] when the watch listener ends; either way it first closes the queue and
+/// reports every delivery left as undrained.
+pub async fn host<S: WatchLog + 'static>(
+    store: Arc<S>,
+    senders: Senders,
+    mut deliveries: Deliveries,
+    watch_listener: TcpListener,
+    retention: Retention,
+    report: impl Fn(&Report) + Send + Sync + 'static,
+) -> Result<(), ServeError> {
+    let report = Arc::new(report);
+    let (head, watched) = watch::channel(None);
+    let head = Arc::new(head);
+    let service = WatchService::new(Arc::clone(&store), retention.clone(), watched);
+    let (grpc_stop, grpc_stopped) = oneshot::channel::<()>();
+    let mut grpc = tokio::spawn(serve_grpc(watch_listener, service, async {
+        let _ = grpc_stopped.await;
+    }));
+    let pruning = tokio::spawn(prune_periodically(Arc::clone(&store), retention, {
+        let report = Arc::clone(&report);
+        move |error: &S::Error| report(&Report::PruneFailed(chain(error)))
+    }));
+    let mut following = tokio::spawn(follow_head(
+        Arc::clone(&store),
+        Arc::clone(&head),
+        HEAD_POLL,
+        {
+            let report = Arc::clone(&report);
+            move |error: Option<&S::Error>| {
+                report(&match error {
+                    Some(error) => Report::HeadFailing(chain(error)),
+                    None => Report::HeadRecovered,
+                });
+            }
+        },
+    ));
+    let ingest = Ingest::new(store, head, senders);
+    let result = drain(
+        &ingest,
+        &mut deliveries,
+        &mut following,
+        &mut grpc,
+        &*report,
+    )
+    .await;
+    if result.is_err() {
+        deliveries.close_queue();
+        while let Some(delivery) = deliveries.recv().await {
+            report(&lost(&delivery, Lost::Undrained));
+        }
+    }
+    // The head's senders go with the ingest and the follower, which ends idle streams.
+    drop(ingest);
+    pruning.abort();
+    if !following.is_finished() {
+        following.abort();
+        let _ = (&mut following).await;
+    }
+    let _ = grpc_stop.send(());
+    if !grpc.is_finished() {
+        let deadline = deliveries.deadline().unwrap_or_else(Instant::now);
+        if tokio::time::timeout_at(deadline, &mut grpc).await.is_err() {
+            grpc.abort();
+        }
+    }
+    result
+}
+
+/// Ingests `deliveries` until the queue is closed and drained, or the follower or the watch
+/// listener ends, or the store was recreated.
+async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
+    ingest: &Ingest<S>,
+    deliveries: &mut Deliveries,
+    following: &mut JoinHandle<Result<Infallible, S::Error>>,
+    grpc: &mut JoinHandle<Result<(), E>>,
+    report: &(dyn Fn(&Report) + Send + Sync),
+) -> Result<(), ServeError> {
+    let watch_failed = |reason, source| ServeError::Watch { reason, source };
+    let ended = async {
+        tokio::select! {
+            followed = following => match followed {
+                Ok(Err(_)) => ServeError::StoreRecreated,
+                Ok(Ok(never)) => match never {},
+                Err(_) => watch_failed("the head follower failed", None),
+            },
+            served = grpc => match served {
+                Ok(Ok(())) => watch_failed("the watch listener ended without being stopped", None),
+                Ok(Err(error)) => watch_failed("the watch listener failed", Some(Box::new(error) as _)),
+                Err(_) => watch_failed("the watch listener's task failed", None),
+            },
+        }
+    };
+    tokio::pin!(ended);
+    loop {
+        let next = tokio::select! {
+            next = deliveries.recv() => next,
+            error = &mut ended => return Err(error),
+        };
+        let Some(mut delivery) = next else {
+            return Ok(());
+        };
+        let deadline = deliveries.deadline();
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            report(&lost(&delivery, Lost::Undrained));
+            continue;
+        }
+        let body = Vec::from(std::mem::take(&mut delivery.body));
+        let ingested = ingest.ingest(
+            delivery.delivery.as_deref().unwrap_or_default(),
+            delivery.event.as_deref().unwrap_or_default(),
+            body,
+            delivery.received_at,
+            deadline,
+        );
+        let outcome = tokio::select! {
+            outcome = ingested => outcome,
+            error = &mut ended => {
+                report(&lost(&delivery, Lost::Undrained));
+                return Err(error);
+            }
+        };
+        match outcome {
+            Ok(_) => {}
+            Err(IngestError::Recreated(_)) => {
+                report(&lost(&delivery, Lost::Undrained));
+                return Err(ServeError::StoreRecreated);
+            }
+            Err(IngestError::Undrained) => report(&lost(&delivery, Lost::Undrained)),
+            Err(error) => report(&lost(&delivery, Lost::Failed(chain(&error)))),
+        }
+    }
+}
+
+/// Runs the plane of `config` with the watch of `settings` until `stop` resolves.
+///
+/// In order, it checks the listen and watch addresses before anything connects, loads the
+/// webhook secret, binds both addresses and prints them on stderr, serves [`routes`] on the
+/// listen address, spawns the host task, which waits for the watch log and then runs
+/// [`host`], and only then starts the plane as [`plane::start`] does: while it waits for the
+/// leader lock it is a standby, whose `/readyz` answers `503`, but it receives and serves the
+/// watch all the same.
+///
+/// A stop at any point returns `Ok` once the servers and the host task have stopped, within
+/// twice [`Limits::stop_deadline`]. An error from the start, the server or the host task, or a
+/// lost lock once leader, stops them the same way and returns the error.
 pub async fn run(
     config: PlaneConfig,
+    settings: ServeSettings,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError> {
     check_listen(config.listen)?;
+    check_watch_listen(settings.watch_listen)?;
     let database = plane::database_config(&config.database)?;
+    let secret = webhooks::load_secret(&settings.secret, |var| std::env::var_os(var))
+        .await
+        .map_err(ServeError::Secret)?;
+    let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
+        write_report(&Report::StoreWaiting(chain(error)));
+    })?;
     let listener = webhooks::bind(config.listen)
         .await
         .map_err(ServeError::Listen)?;
+    let watch_listener = webhooks::bind(settings.watch_listen)
+        .await
+        .map_err(ServeError::Listen)?;
     let addr = listener.local_addr().unwrap_or(config.listen);
+    let watch_addr = watch_listener.local_addr().unwrap_or(settings.watch_listen);
     eprintln!("mintswarm-server serve: listening on http://{addr}");
+    eprintln!("mintswarm-server serve: serving the watch on http://{watch_addr}");
 
+    let (receiver, deliveries) = Receiver::channel(secret, settings.limits);
     let (readiness_tx, readiness) = watch::channel(Readiness::default());
     let (shutdown, shutdown_rx) = oneshot::channel::<()>();
     let mut server = tokio::spawn(
-        axum::serve(listener, router(readiness))
+        axum::serve(listener, routes(readiness, receiver.clone()))
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             })
             .into_future(),
     );
+    let senders = Senders::new(&Trust::default(), settings.self_logins);
+    let mut host = tokio::spawn(host_when_open(
+        open,
+        senders,
+        deliveries,
+        watch_listener,
+        settings.retention,
+        write_report,
+    ));
 
     tokio::pin!(stop);
     let start = plane::start(
@@ -121,45 +512,102 @@ pub async fn run(
         Intervals::default(),
     );
     let started = tokio::select! {
-        started = start => started.map_err(ServeError::from),
-        () = &mut stop => return finish(server, shutdown, Ok(())).await,
-        served = &mut server => return Err(server_error(served)),
+        started = start => started,
+        () = &mut stop => {
+            return finish(Task::Running(server), shutdown, &receiver, Task::Running(host), None, Ok(())).await;
+        }
+        served = &mut server => {
+            return finish(Task::Finished(served), shutdown, &receiver, Task::Running(host), None, Ok(())).await;
+        }
+        hosted = &mut host => {
+            return finish(Task::Running(server), shutdown, &receiver, Task::Finished(hosted), None, Ok(())).await;
+        }
     };
     let mut leader = match started {
         Ok(leader) => leader,
-        Err(error) => return finish(server, shutdown, Err(error)).await,
+        Err(error) => {
+            let result = Err(ServeError::from(error));
+            return finish(
+                Task::Running(server),
+                shutdown,
+                &receiver,
+                Task::Running(host),
+                None,
+                result,
+            )
+            .await;
+        }
     };
-    let result = tokio::select! {
-        () = &mut stop => Ok(()),
-        () = leader.lost() => Err(ServeError::LeaderLost),
-        served = &mut server => return Err(server_error(served)),
+    let (server, host, result) = tokio::select! {
+        () = &mut stop => (Task::Running(server), Task::Running(host), Ok(())),
+        () = leader.lost() => (Task::Running(server), Task::Running(host), Err(ServeError::LeaderLost)),
+        served = &mut server => (Task::Finished(served), Task::Running(host), Ok(())),
+        hosted = &mut host => (Task::Running(server), Task::Finished(hosted), Ok(())),
     };
-    drop(leader);
-    finish(server, shutdown, result).await
+    finish(server, shutdown, &receiver, host, Some(leader), result).await
 }
 
-/// Shuts the server down, waits up to [`STOP_DEADLINE`] for the requests in progress, and gives
-/// `result`, or the server's error when `result` is `Ok`.
+/// A spawned task, still running or already joined; a joined one is never awaited again.
+enum Task<T> {
+    Running(JoinHandle<T>),
+    Finished(Result<T, JoinError>),
+}
+
+/// The one exit of [`run`]. It sends `shutdown`, waits for a running server within
+/// [`Limits::stop_deadline`], closes the queue, and waits for a running host task within one
+/// more, aborting it if it is still running. It then drops `leader`, and gives `result`, else
+/// the server's error, else the host's. A task that had already finished ended early, which is
+/// an error.
 async fn finish(
-    server: tokio::task::JoinHandle<io::Result<()>>,
+    server: Task<io::Result<()>>,
     shutdown: oneshot::Sender<()>,
+    receiver: &Receiver,
+    host: Task<Result<(), ServeError>>,
+    leader: Option<Leader>,
     result: Result<(), ServeError>,
 ) -> Result<(), ServeError> {
+    let deadline = receiver.limits().stop_deadline();
     let _ = shutdown.send(());
-    let served = tokio::time::timeout(STOP_DEADLINE, server).await;
-    match (result, served) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Ok(served)) => match served {
-            Ok(Ok(())) => Ok(()),
-            served => Err(server_error(served)),
+    let served = match server {
+        Task::Running(handle) => match tokio::time::timeout(deadline, handle).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(served) => Err(server_error(served)),
+            // Requests still open at the deadline are left; the process is stopping.
+            Err(_) => Ok(()),
         },
-        // Requests still open at the deadline are left; the process is stopping.
-        (Ok(()), Err(_)) => Ok(()),
-    }
+        Task::Finished(served) => Err(server_error(served)),
+    };
+    receiver.close_queue();
+    let hosted = match host {
+        Task::Running(mut handle) => match tokio::time::timeout(deadline, &mut handle).await {
+            Ok(hosted) => host_result(hosted),
+            Err(_) => {
+                handle.abort();
+                Ok(())
+            }
+        },
+        Task::Finished(Ok(Ok(()))) => Err(ServeError::Watch {
+            reason: "the host task ended early",
+            source: None,
+        }),
+        Task::Finished(hosted) => host_result(hosted),
+    };
+    drop(leader);
+    result.and(served).and(hosted)
+}
+
+/// The result of a host task that was joined.
+fn host_result(hosted: Result<Result<(), ServeError>, JoinError>) -> Result<(), ServeError> {
+    hosted.unwrap_or_else(|_| {
+        Err(ServeError::Watch {
+            reason: "the host task failed",
+            source: None,
+        })
+    })
 }
 
 /// The error of a server task that ended.
-fn server_error(served: Result<io::Result<()>, tokio::task::JoinError>) -> ServeError {
+fn server_error(served: Result<io::Result<()>, JoinError>) -> ServeError {
     match served {
         Ok(Ok(())) => ServeError::Serve {
             reason: "it ended without being stopped",
@@ -173,5 +621,136 @@ fn server_error(served: Result<io::Result<()>, tokio::task::JoinError>) -> Serve
             reason: "its task failed",
             source: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::time::Duration;
+
+    use mintswarm_core::watch::{MemoryWatchLog, Retention, Senders};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
+    use tokio::time::Instant;
+
+    use super::{ServeError, Task, finish, host_when_open};
+    use crate::webhooks::{Limits, Receiver, Secret};
+
+    const LIMITS: Limits = Limits {
+        in_flight: 4,
+        queued: 4,
+        read_timeout: Duration::from_secs(2),
+    };
+
+    /// A server task that ends once shut down, and a receiver told when it has.
+    fn server() -> (
+        JoinHandle<io::Result<()>>,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+    ) {
+        let (shutdown, shut) = oneshot::channel::<()>();
+        let (ended, ended_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = shut.await;
+            let _ = ended.send(());
+            Ok(())
+        });
+        (task, shutdown, ended_rx)
+    }
+
+    /// A receiver, and a host task waiting for a store that never opens, with a receiver told
+    /// when the task has ended.
+    async fn waiting_host() -> (
+        Receiver,
+        JoinHandle<Result<(), ServeError>>,
+        oneshot::Receiver<()>,
+    ) {
+        let secret = Secret::new(b"secret".to_vec()).expect("a secret");
+        let (receiver, deliveries) = Receiver::channel(secret, LIMITS);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let retention = Retention::new(Duration::from_secs(60), 10).expect("valid");
+        let (ended, ended_rx) = oneshot::channel();
+        let host = tokio::spawn(async move {
+            let hosted = host_when_open(
+                std::future::pending::<MemoryWatchLog>(),
+                Senders::default(),
+                deliveries,
+                listener,
+                retention,
+                |_| {},
+            )
+            .await;
+            let _ = ended.send(());
+            hosted
+        });
+        (receiver, host, ended_rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_start_ends_a_host_waiting_for_the_store_in_time() {
+        let (receiver, host, mut host_ended) = waiting_host().await;
+        let (server, shutdown, _) = server();
+        let started = Instant::now();
+        let result = finish(
+            Task::Running(server),
+            shutdown,
+            &receiver,
+            Task::Running(host),
+            None,
+            Err(ServeError::LeaderLost),
+        )
+        .await;
+        assert!(matches!(result, Err(ServeError::LeaderLost)), "{result:?}");
+        assert!(started.elapsed() <= LIMITS.stop_deadline() * 2);
+        assert!(host_ended.try_recv().is_ok(), "the host task ended");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_ended_early_gives_its_error_and_the_host_ends() {
+        let (receiver, host, mut host_ended) = waiting_host().await;
+        let (shutdown, _shut) = oneshot::channel();
+        let result = finish(
+            Task::Finished(Ok(Err(io::Error::other("a test error")))),
+            shutdown,
+            &receiver,
+            Task::Running(host),
+            None,
+            Ok(()),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(ServeError::Serve {
+                    source: Some(_),
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(host_ended.try_recv().is_ok(), "the host task ended");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_ended_early_gives_its_error_and_the_server_stops() {
+        let secret = Secret::new(b"secret".to_vec()).expect("a secret");
+        let (receiver, _deliveries) = Receiver::channel(secret, LIMITS);
+        let (server, shutdown, mut server_ended) = server();
+        let result = finish(
+            Task::Running(server),
+            shutdown,
+            &receiver,
+            Task::Finished(Ok(Err(ServeError::StoreRecreated))),
+            None,
+            Ok(()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ServeError::StoreRecreated)),
+            "{result:?}"
+        );
+        assert!(server_ended.try_recv().is_ok(), "the server was shut down");
     }
 }

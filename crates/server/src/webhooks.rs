@@ -1,11 +1,17 @@
-//! A receiver for the GitHub App's webhooks. `POST /github/webhook` checks each delivery's
-//! `X-Hub-Signature-256` against the webhook secret in constant time. A verified delivery is put
-//! on a bounded queue as it came and answered `202` at once; a separate task builds its JSON
-//! line and drains the queue to the log file. A missing or bad signature gets `401` and one JSON
-//! line on stderr without the body; a body over [`BODY_LIMIT`] gets `413`, and a request not
-//! answered within [`Limits::read_timeout`] gets `408`. When the queue is full, or
-//! [`Limits::in_flight`] requests are already being read, the request gets `429`. Nothing is
-//! filtered by event type.
+//! A receiver for the GitHub Apps' webhooks. Each App role posts to its own path,
+//! `/github/webhook/bee`, `/github/webhook/keeper` or `/github/webhook/envoy`, and [`PATH`] is
+//! kept as the keeper's; one handler serves them all, and they share one secret for now. It
+//! checks each delivery's `X-Hub-Signature-256` against the secret in constant time. A verified
+//! delivery is put on a bounded queue as it came and answered `202` at once; one its App is not
+//! expected to send is still accepted, with a stderr line naming the App and the event, as a
+//! likely App misconfiguration. A missing or bad signature gets `401` and one JSON line on
+//! stderr without the body; a body over [`BODY_LIMIT`] gets `413`, and a request not answered
+//! within [`Limits::read_timeout`] gets `408`. When the queue is full, or [`Limits::in_flight`]
+//! requests are already being read, the request gets `429`.
+//!
+//! The queue has two sinks. [`Receiver::start`] drains it to the log file on a task of its own,
+//! for the `webhooks` subcommand; `serve` takes the [`Deliveries`] of [`Receiver::channel`] and
+//! drains them into the watch log.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -34,11 +40,72 @@ use serde_json::Value;
 use sha2::Sha256;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
-/// The path GitHub posts deliveries to.
+/// The keeper's path before the role paths, still served as the keeper's. Each role's own path
+/// is this followed by `/` and [`App::name`].
 pub const PATH: &str = "/github/webhook";
+
+/// The App-level events GitHub sends to every App without a subscription.
+pub const APP_LEVEL: [&str; 4] = [
+    "installation",
+    "installation_repositories",
+    "github_app_authorization",
+    "ping",
+];
+
+/// The events the keeper App subscribes to: the `default_events` of its manifest.
+pub const KEEPER_SUBSCRIBED: [&str; 11] = [
+    "check_run",
+    "check_suite",
+    "issue_comment",
+    "issue_dependencies",
+    "issues",
+    "pull_request",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "push",
+    "status",
+    "sub_issues",
+];
+
+/// The App role a delivery's path names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum App {
+    /// The runner's App.
+    Bee,
+    /// The control plane's App.
+    Keeper,
+    /// The console's App.
+    Envoy,
+}
+
+impl App {
+    /// Every role.
+    pub const ALL: [App; 3] = [App::Bee, App::Keeper, App::Envoy];
+
+    /// The role's name, the last segment of its path.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bee => "bee",
+            Self::Keeper => "keeper",
+            Self::Envoy => "envoy",
+        }
+    }
+
+    /// The events the App is expected to send: [`APP_LEVEL`], and for the keeper
+    /// [`KEEPER_SUBSCRIBED`].
+    pub fn expected(self) -> impl Iterator<Item = &'static str> {
+        let subscribed: &[&str] = match self {
+            Self::Keeper => &KEEPER_SUBSCRIBED,
+            Self::Bee | Self::Envoy => &[],
+        };
+        APP_LEVEL.iter().chain(subscribed).copied()
+    }
+}
 
 /// The largest body accepted, in bytes: GitHub's cap of 25 MB, read as 25 MiB.
 pub const BODY_LIMIT: usize = 25 * 1024 * 1024;
@@ -49,9 +116,11 @@ pub const BODY_LIMIT: usize = 25 * 1024 * 1024;
 /// receiver answers as soon as the signature is checked, so GitHub's own requests rarely overlap.
 pub const DEFAULT_IN_FLIGHT: usize = 16;
 
-/// The default for [`Limits::queued`]. Only verified deliveries are queued, and the writer only
-/// falls behind while the disk stalls; at GitHub's typical few-KiB payloads 256 lines is under a
-/// few MiB, and it covers a burst such as a push to many pull requests at once.
+/// The default for [`Limits::queued`]. Only verified deliveries are queued. The queue fills only
+/// while its sink waits: for `webhooks`, the log writer on a stalled disk; for `serve`, the watch
+/// log store while it opens or while an append is retried. At GitHub's typical few-KiB payloads
+/// 256 deliveries is under a few MiB, and it covers a burst such as a push to many pull requests
+/// at once.
 pub const DEFAULT_QUEUED: usize = 256;
 
 /// The default for [`Limits::read_timeout`]: GitHub's own delivery timeout. GitHub ends a delivery
@@ -487,7 +556,7 @@ fn ends_in_fragment(file: &File) -> io::Result<bool> {
 pub struct Limits {
     /// The most requests whose bodies are read and checked at once.
     pub in_flight: usize,
-    /// The most verified deliveries waiting for the log.
+    /// The most verified deliveries waiting to be written.
     pub queued: usize,
     /// How long a request may take from taking its permit to its answer, which is mostly
     /// reading the body; past it the request gets `408`.
@@ -513,30 +582,126 @@ impl Default for Limits {
     }
 }
 
-/// A verified delivery waiting for the log, as it came: the writer task builds its line.
-struct Queued {
-    received_at: String,
-    delivery: Option<String>,
-    event: Option<String>,
-    body: Bytes,
+/// A verified delivery, as it came: its sink parses the body.
+#[derive(Clone)]
+pub struct Delivery {
+    /// When the receiver got it.
+    pub received_at: SystemTime,
+    /// The `X-GitHub-Delivery` header.
+    pub delivery: Option<String>,
+    /// The `X-GitHub-Event` header.
+    pub event: Option<String>,
+    /// The App role of the path it came to.
+    pub app: App,
+    /// The verified body.
+    pub body: Bytes,
 }
 
-/// What goes on the queue: a delivery, or the stop, after which the writer takes no more
-/// deliveries but still writes the ones already queued.
+impl fmt::Debug for Delivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Delivery")
+            .field("delivery", &self.delivery)
+            .field("event", &self.event)
+            .field("app", &self.app)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What goes on the queue: a delivery, or the stop of the log writer, after which it takes no
+/// more deliveries but still writes the ones already queued.
 #[derive(Debug)]
 enum Item {
-    Delivery(Queued),
+    Delivery(Delivery),
     Stop,
 }
 
-/// What the receiver's handler shares: the secret, the queue to the log and the gate on
-/// requests in flight. Clones share all three.
+/// The closing mark the receiver and its [`Deliveries`] share: `None` while the queue is open,
+/// then the drain deadline. A watch keeps its value, so a wait never misses the close.
+#[derive(Debug)]
+struct Closing {
+    mark: watch::Sender<Option<Instant>>,
+    stop_deadline: Duration,
+}
+
+impl Closing {
+    /// Sets the mark to now plus the stop deadline, once.
+    fn close(&self) {
+        let deadline = Instant::now() + self.stop_deadline;
+        self.mark.send_if_modified(|mark| {
+            let first = mark.is_none();
+            if first {
+                *mark = Some(deadline);
+            }
+            first
+        });
+    }
+}
+
+/// What the receiver's handler shares: the secret, the queue, its closing mark and the gate on
+/// requests in flight. Clones share them all.
 #[derive(Clone, Debug)]
 pub struct Receiver {
     secret: Arc<Secret>,
     queue: mpsc::Sender<Item>,
+    closing: Arc<Closing>,
     gate: Gate,
     limits: Limits,
+}
+
+/// The receiving end of the queue of [`Receiver::channel`].
+#[derive(Debug)]
+pub struct Deliveries {
+    queue: mpsc::Receiver<Item>,
+    mark: watch::Receiver<Option<Instant>>,
+    closing: Arc<Closing>,
+}
+
+impl Deliveries {
+    /// The next delivery. Once the queue is closed it gives what is still queued, then `None`;
+    /// it also gives `None` once every [`Receiver`] is dropped.
+    pub async fn recv(&mut self) -> Option<Delivery> {
+        loop {
+            let item = tokio::select! {
+                biased;
+                item = self.queue.recv() => item,
+                _ = self.mark.wait_for(Option::is_some) => {
+                    self.queue.close();
+                    continue;
+                }
+            };
+            match item? {
+                Item::Delivery(delivery) => return Some(delivery),
+                Item::Stop => self.queue.close(),
+            }
+        }
+    }
+
+    /// [`Deliveries::recv`] for a blocking task, which cannot wait on the mark: the log writer,
+    /// which [`serve`] stops with its stop item.
+    fn blocking_recv(&mut self) -> Option<Delivery> {
+        loop {
+            match self.queue.blocking_recv()? {
+                Item::Delivery(delivery) => return Some(delivery),
+                Item::Stop => self.queue.close(),
+            }
+        }
+    }
+
+    /// Resolves once the queue is closed, with its drain deadline.
+    pub async fn closing(&mut self) -> Instant {
+        let _ = self.mark.wait_for(Option::is_some).await;
+        self.deadline().unwrap_or_else(Instant::now)
+    }
+
+    /// The drain deadline, `None` while the queue is open.
+    pub fn deadline(&self) -> Option<Instant> {
+        *self.mark.borrow()
+    }
+
+    /// Closes the queue as [`Receiver::close_queue`] does.
+    pub fn close_queue(&self) {
+        self.closing.close();
+    }
 }
 
 /// The permits for requests in flight, and how long each may hold one.
@@ -544,14 +709,6 @@ pub struct Receiver {
 struct Gate {
     permits: Arc<Semaphore>,
     read_timeout: Duration,
-}
-
-impl fmt::Debug for Queued {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Queued")
-            .field("delivery", &self.delivery)
-            .finish_non_exhaustive()
-    }
 }
 
 /// The task that drains the queue to the log. It ends once the queue is empty and either every
@@ -577,51 +734,82 @@ impl Writer {
 }
 
 impl Receiver {
-    /// Starts the writer that drains the queue to `log`, and returns a receiver that checks
-    /// signatures with `secret` within `limits`. Call it inside a Tokio runtime.
-    pub fn start(secret: Secret, log: DeliveryLog, limits: Limits) -> (Self, Writer) {
-        let (queue, mut drain) = mpsc::channel::<Item>(limits.queued.max(1));
-        let writer = tokio::task::spawn_blocking(move || {
-            while let Some(item) = drain.blocking_recv() {
-                let queued = match item {
-                    Item::Delivery(queued) => queued,
-                    Item::Stop => {
-                        // Deliveries already queued are still received; new ones are refused.
-                        drain.close();
-                        continue;
-                    }
-                };
-                let line = delivery_line(
-                    &queued.received_at,
-                    queued.delivery.as_deref(),
-                    queued.event.as_deref(),
-                    &queued.body,
-                );
-                if let Err(error) = log.append(&line) {
-                    report_queued(&queued, Outcome::Error(&error.to_string()));
-                }
-            }
+    /// A receiver that checks signatures with `secret` within `limits`, and the queue of the
+    /// deliveries it verifies.
+    pub fn channel(secret: Secret, limits: Limits) -> (Self, Deliveries) {
+        let (queue, drain) = mpsc::channel::<Item>(limits.queued.max(1));
+        let (mark, watched) = watch::channel(None);
+        let closing = Arc::new(Closing {
+            mark,
+            stop_deadline: limits.stop_deadline(),
         });
         let receiver = Self {
             secret: Arc::new(secret),
             queue,
+            closing: Arc::clone(&closing),
             gate: Gate {
                 permits: Arc::new(Semaphore::new(limits.in_flight.max(1))),
                 read_timeout: limits.read_timeout,
             },
             limits,
         };
+        let deliveries = Deliveries {
+            queue: drain,
+            mark: watched,
+            closing,
+        };
+        (receiver, deliveries)
+    }
+
+    /// Starts the writer that drains the queue to `log`, and returns a receiver that checks
+    /// signatures with `secret` within `limits`. Call it inside a Tokio runtime.
+    pub fn start(secret: Secret, log: DeliveryLog, limits: Limits) -> (Self, Writer) {
+        let (receiver, mut deliveries) = Self::channel(secret, limits);
+        let writer = tokio::task::spawn_blocking(move || {
+            while let Some(delivery) = deliveries.blocking_recv() {
+                let line = delivery_line(
+                    &format_rfc3339_utc(delivery.received_at),
+                    delivery.delivery.as_deref(),
+                    delivery.event.as_deref(),
+                    &delivery.body,
+                );
+                if let Err(error) = log.append(&line) {
+                    report_queued(&delivery, Outcome::Error(&error.to_string()));
+                }
+            }
+        });
         (receiver, Writer(writer))
+    }
+
+    /// Closes the queue without blocking: the mark is set, once, to the drain deadline, now
+    /// plus [`Limits::stop_deadline`]. From then on a verified delivery gets `500`, and
+    /// [`Deliveries::recv`] gives what is queued, then `None`.
+    pub fn close_queue(&self) {
+        self.closing.close();
+    }
+
+    /// The receiver's bounds.
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 }
 
-/// The router: `POST /github/webhook`, with bodies capped at [`BODY_LIMIT`], requests in
-/// flight capped by the receiver's [`Limits::in_flight`], and each request limited to its
-/// [`Limits::read_timeout`].
+/// The router: `POST` on each role's path and on [`PATH`], the keeper's, with bodies capped at
+/// [`BODY_LIMIT`], requests in flight capped by the receiver's [`Limits::in_flight`], and each
+/// request limited to its [`Limits::read_timeout`].
 pub fn router(receiver: Receiver) -> Router {
     let gate = receiver.gate.clone();
-    Router::new()
-        .route(PATH, post(receive))
+    let route = |router: Router<Receiver>, path: &str, app: App| {
+        router.route(
+            path,
+            post(move |state, headers, body| receive(state, app, headers, body)),
+        )
+    };
+    let mut router = route(Router::new(), PATH, App::Keeper);
+    for app in App::ALL {
+        router = route(router, &format!("{PATH}/{}", app.name()), app);
+    }
+    router
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(gate, limit_in_flight))
         .with_state(receiver)
@@ -652,23 +840,43 @@ async fn limit_in_flight(State(gate): State<Gate>, request: Request, next: Next)
     }
 }
 
-/// Checks the signature, queues a verified delivery for the log, and answers at once: `202`
-/// when queued, `401` for a missing or bad signature, `429` when the queue is full. Only the
-/// HMAC runs here; the writer task parses the body and builds the line.
-async fn receive(State(receiver): State<Receiver>, headers: HeaderMap, body: Bytes) -> StatusCode {
-    let received_at = format_rfc3339_utc(SystemTime::now());
+/// Checks the signature, queues a verified delivery from `app`, and answers at once: `202`
+/// when queued, `401` for a missing or bad signature, `429` when the queue is full and `500`
+/// once it is closed. An event `app` is not expected to send gets a stderr line too. Only the
+/// HMAC runs here; the sink parses the body.
+async fn receive(
+    State(receiver): State<Receiver>,
+    app: App,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let now = SystemTime::now();
+    let received_at = format_rfc3339_utc(now);
     let signature = headers.get(SIGNATURE_HEADER).map(|value| value.as_bytes());
     let verdict = verify(&receiver.secret, &body, signature);
     if let Some(rejected) = verdict.rejection() {
         report(&received_at, &headers, Outcome::Rejected(rejected));
         return StatusCode::UNAUTHORIZED;
     }
-    let queued = Queued {
+    let queued = Delivery {
+        received_at: now,
         delivery: header_text(&headers, DELIVERY_HEADER),
         event: header_text(&headers, EVENT_HEADER),
-        received_at,
+        app,
         body,
     };
+    if let Some(line) = unexpected_line(
+        &received_at,
+        app,
+        queued.delivery.as_deref(),
+        queued.event.as_deref(),
+    ) {
+        eprintln!("{line}");
+    }
+    if receiver.closing.mark.borrow().is_some() {
+        report_queued(&queued, Outcome::Error("the receiver is stopping"));
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
     let (item, outcome, status) = match receiver.queue.try_send(Item::Delivery(queued)) {
         Ok(()) => return StatusCode::ACCEPTED,
         Err(TrySendError::Full(item)) => (
@@ -689,9 +897,9 @@ async fn receive(State(receiver): State<Receiver>, headers: HeaderMap, body: Byt
 }
 
 /// Writes one JSON line to stderr about a queued delivery that was not logged, without its line.
-fn report_queued(queued: &Queued, outcome: Outcome<'_>) {
+fn report_queued(queued: &Delivery, outcome: Outcome<'_>) {
     write_report(&Report {
-        received_at: &queued.received_at,
+        received_at: &format_rfc3339_utc(queued.received_at),
         outcome,
         delivery: queued.delivery.clone(),
         event: queued.event.clone(),
@@ -711,6 +919,39 @@ fn report(received_at: &str, headers: &HeaderMap, outcome: Outcome<'_>) {
 fn write_report(report: &Report<'_>) {
     let line = serde_json::to_string(report).expect("a struct of strings always serialises");
     eprintln!("{line}");
+}
+
+/// The stderr line for a verified delivery of `event` from `app`, when `app` is not expected to
+/// send it: `{"received_at":…,"warning":"unexpected_event","app":…,"delivery":…,"event":…}`.
+/// `None` for an expected event.
+pub fn unexpected_line(
+    received_at: &str,
+    app: App,
+    delivery: Option<&str>,
+    event: Option<&str>,
+) -> Option<String> {
+    let name = event.unwrap_or_default();
+    if app.expected().any(|expected| expected == name) {
+        return None;
+    }
+    let line = Unexpected {
+        received_at,
+        warning: "unexpected_event",
+        app,
+        delivery,
+        event,
+    };
+    Some(serde_json::to_string(&line).expect("a struct of strings always serialises"))
+}
+
+/// The stderr line about a verified event its App is not expected to send, in this key order.
+#[derive(Serialize)]
+struct Unexpected<'a> {
+    received_at: &'a str,
+    warning: &'static str,
+    app: App,
+    delivery: Option<&'a str>,
+    event: Option<&'a str>,
 }
 
 /// A stderr line about a delivery that was not logged, in this key order.

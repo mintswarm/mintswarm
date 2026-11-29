@@ -8,9 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mintswarm_config::{PlaneConfig, load_plane_config};
+use mintswarm_core::watch::{Retention, WatchError};
 use mintswarm_core::{migrations, plane};
+use mintswarm_domain::tracker::Login;
 use mintswarm_github::KeyStore;
-use mintswarm_server::serve;
+use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
     Limits, PATH, Receiver, SecretSource, Stopped,
@@ -46,6 +48,39 @@ struct ServeArgs {
     /// The plane's settings file
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
+    /// The loopback address the watch service listens on, as gRPC
+    #[arg(long, default_value = "127.0.0.1:8788")]
+    watch_listen: SocketAddr,
+    /// A login of the plane's own, whose events are classed SELF; may be repeated
+    #[arg(long = "self-login", value_name = "LOGIN")]
+    self_logins: Vec<String>,
+    /// How old the watch log's events may grow before they are pruned, as <n>s, <n>m, <n>h or
+    /// <n>d
+    #[arg(long, default_value = "7d", value_parser = parse_age)]
+    retention_age: Duration,
+    /// The most events the watch log keeps
+    #[arg(long, default_value_t = 10_000)]
+    retention_events: u64,
+    #[command(flatten)]
+    receiver: ReceiverArgs,
+}
+
+/// Reads `<n>s`, `<n>m`, `<n>h` or `<n>d`.
+fn parse_age(text: &str) -> Result<Duration, String> {
+    let refused = || format!("`{text}` is not <n>s, <n>m, <n>h or <n>d");
+    let (count, unit) = text.split_at(text.len().saturating_sub(1));
+    let seconds = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return Err(refused()),
+    };
+    let count: u64 = count.parse().map_err(|_| refused())?;
+    count
+        .checked_mul(seconds)
+        .map(Duration::from_secs)
+        .ok_or_else(refused)
 }
 
 /// The `migrate` options.
@@ -81,6 +116,13 @@ struct WebhooksArgs {
     /// The file each verified delivery is appended to, as one JSON line
     #[arg(long)]
     log: PathBuf,
+    #[command(flatten)]
+    receiver: ReceiverArgs,
+}
+
+/// The receiver's secret and bounds, shared by `serve` and `webhooks`.
+#[derive(Debug, Args)]
+struct ReceiverArgs {
     /// The variable holding the webhook secret; cannot be given with --key-store
     #[arg(long, default_value = DEFAULT_SECRET_ENV, conflicts_with = "key_store")]
     secret_env: String,
@@ -97,12 +139,13 @@ struct WebhooksArgs {
     /// checked; one more gets 429
     #[arg(long, default_value_t = DEFAULT_IN_FLIGHT, value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
     max_in_flight: usize,
-    /// The most verified deliveries waiting for the log; one more gets 429
+    /// The most verified deliveries waiting to be written; one more gets 429
     #[arg(long, default_value_t = DEFAULT_QUEUED, value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
     max_queued: usize,
     /// The most seconds a request may take to arrive whole and be answered, which is GitHub's own
-    /// delivery timeout by default; a slower one gets 408 and gives back its place. A stop waits
-    /// twice this for the requests in progress
+    /// delivery timeout by default; a slower one gets 408 and gives back its place. On a stop,
+    /// `webhooks` waits up to twice this for the requests in progress; `serve` waits up to twice
+    /// this for them, and up to twice this again to drain the queue and stop the watch listener
     #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_READ_TIMEOUT.as_secs(), value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
     read_timeout: u64,
 }
@@ -129,7 +172,7 @@ impl From<StoreArg> for KeyStore {
     }
 }
 
-impl WebhooksArgs {
+impl ReceiverArgs {
     fn limits(&self) -> Limits {
         Limits {
             in_flight: self.max_in_flight,
@@ -181,6 +224,8 @@ enum MainError {
     Database(#[from] plane::DatabaseConfigError),
     #[error(transparent)]
     Migrate(#[from] migrations::ApplyError),
+    #[error(transparent)]
+    Retention(#[from] WatchError),
 }
 
 fn main() -> ExitCode {
@@ -216,6 +261,14 @@ fn runtime() -> Result<tokio::runtime::Runtime, MainError> {
 /// loses the leader lock. The signals are watched before it listens, so a stop always takes the
 /// graceful path.
 fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
+    let retention = Retention::new(args.retention_age, args.retention_events)?;
+    let settings = ServeSettings {
+        watch_listen: args.watch_listen,
+        retention,
+        secret: args.receiver.secret_source(),
+        limits: args.receiver.limits(),
+        self_logins: args.self_logins.iter().cloned().map(Login).collect(),
+    };
     let config = load_config(&args.config)?;
     runtime()?.block_on(async {
         let mut stop = Stop::watch()?;
@@ -223,7 +276,7 @@ fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
             stop.next().await;
             eprintln!("mintswarm-server serve: stopping");
         };
-        serve::run(config, stopped).await?;
+        serve::run(config, settings, stopped).await?;
         Ok(())
     })
 }
@@ -282,7 +335,9 @@ fn exit_code(subcommand: &str, result: Result<(), MainError>) -> ExitCode {
 /// [`webhooks::ServeError::Writer`] instead.
 fn run_webhooks(args: &WebhooksArgs) -> Result<(), MainError> {
     runtime()?.block_on(async {
-        let secret = webhooks::load_secret(&args.secret_source(), |var| std::env::var_os(var)).await?;
+        let secret =
+            webhooks::load_secret(&args.receiver.secret_source(), |var| std::env::var_os(var))
+                .await?;
         let log = DeliveryLog::open(&args.log)?;
         let stop = Stop::watch()?;
         let listener = webhooks::bind(args.listen).await?;
@@ -291,7 +346,7 @@ fn run_webhooks(args: &WebhooksArgs) -> Result<(), MainError> {
             "mintswarm-server webhooks: listening on http://{addr}{PATH}, appending deliveries to {}",
             args.log.display()
         );
-        let limits = args.limits();
+        let limits = args.receiver.limits();
         let deadline = limits.stop_deadline().as_secs();
         let (requested, forced) = stop.spawn(deadline);
         let (receiver, writer) = Receiver::start(secret, log, limits);
