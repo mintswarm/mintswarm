@@ -16,13 +16,15 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::io_phrase;
 use mintswarm_rules::markdown::py_rstrip;
 use mintswarm_rules::output::{capture, capture_transcript};
+
+use super::atomic_write;
 
 /// The usage line printed for operands the tool does not accept.
 pub const USAGE: &str =
@@ -51,33 +53,22 @@ pub fn normalised(output: &Path) -> PathBuf {
 }
 
 /// Writes every `(path, text)` all or none: each text to a temporary file beside its path,
-/// named `.<name>.` and a random suffix, then each temporary renamed onto its path. Parent
-/// directories are created as needed. On any error, the temporaries and the files already renamed
-/// into place are removed, and the error is returned.
+/// named `.<name>.` and a random suffix and synced, then each temporary renamed onto its path,
+/// through [`atomic_write`]. Parent directories are created as needed. On any error, the
+/// temporaries and the files already renamed into place are removed, and the error is returned.
 pub fn write_both(writes: &[(PathBuf, &str)]) -> io::Result<()> {
-    let mut temps = Vec::with_capacity(writes.len());
-    // a temporary is removed when it is dropped, so an early return leaves none behind
-    for (path, text) in writes {
-        let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
-        let dir = match path.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => dir,
-            _ => Path::new("."),
-        };
-        fs::create_dir_all(dir)?;
-        let mut prefix = OsString::from(".");
-        prefix.push(name);
-        prefix.push(".");
-        let mut temp = tempfile::Builder::new().prefix(&prefix).tempfile_in(dir)?;
-        temp.write_all(text.as_bytes())?;
-        temps.push(temp);
-    }
+    // a staged temporary is removed when it is dropped, so an early return leaves none behind
+    let staged = writes
+        .iter()
+        .map(|(path, text)| atomic_write::stage(path, text.as_bytes()))
+        .collect::<io::Result<Vec<_>>>()?;
     let mut done: Vec<&Path> = Vec::with_capacity(writes.len());
-    for ((path, _), temp) in writes.iter().zip(temps) {
-        if let Err(failed) = temp.persist(path) {
+    for ((path, _), staged) in writes.iter().zip(staged) {
+        if let Err(error) = staged.persist() {
             for placed in done {
                 let _ = fs::remove_file(placed);
             }
-            return Err(failed.error);
+            return Err(error);
         }
         done.push(path);
     }

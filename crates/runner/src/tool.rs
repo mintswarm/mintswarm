@@ -6,7 +6,12 @@
 //! and the gate selection rule to git's history, and share [`changed`], the paths a change
 //! touches. [`gate_paths`] has none either: it reports the files a gate's command loads at `HEAD`
 //! that the gate's `paths` do not cover.
+//!
+//! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output` and
+//! [`step_record`] write through. [`step_record`] is the composites' driver over an ordered list
+//! of named steps, whose record of completed steps lets a rerun resume after the last of them.
 
+pub mod atomic_write;
 pub mod changed;
 pub mod gate_paths;
 pub mod gate_select;
@@ -17,3 +22,4 @@ pub mod plan_decision;
 pub mod plan_floor;
 pub mod pr_labels;
 pub mod save_output;
+pub mod step_record;
