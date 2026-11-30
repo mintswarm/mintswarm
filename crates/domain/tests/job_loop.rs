@@ -14,7 +14,7 @@ fn targets(row: &Row) -> Vec<JobState> {
 
 const MAX_ROUNDS: u32 = 3;
 
-/// A job and facts in `row.from` under which `row.guard` holds.
+/// A work item and facts in `row.from` under which `row.guard` holds.
 fn setup(row: &Row) -> (WorkItem, Facts) {
     let mut job = WorkItem::new(WorkItemKind::Implementation);
     job.state = row.from;
@@ -87,7 +87,7 @@ fn setup(row: &Row) -> (WorkItem, Facts) {
 fn step(job: &WorkItem, event: Event, facts: &Facts) -> WorkItem {
     match transition(job, event, facts) {
         Ok(t) => t.item,
-        Err(e) => panic!("{e} (job {job:?})"),
+        Err(e) => panic!("{e} (item {job:?})"),
     }
 }
 
@@ -296,7 +296,7 @@ fn throttled_is_not_an_attempt() {
     );
 }
 
-/// A job at the review cap, escalated with findings open.
+/// A work item at the review cap, escalated with findings open.
 fn at_review_cap() -> (WorkItem, Facts) {
     let mut facts = Facts::new(MAX_ROUNDS);
     facts.blocking_findings_open = true;
