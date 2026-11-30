@@ -11,21 +11,24 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 
-/// The sections every config needs besides `gates`.
+/// The sections every config needs besides `pipeline.gates`.
 const PIPELINE: &str = "components: {}\n\
                         pipeline:\n  \
-                          plan_approval:\n    mode: always\n    limits: { files: 10, lines: 500, new_files: 3 }\n  \
+                          plan:\n    approval:\n      mode: always\n      \
+                            limits: { files: 10, lines: 500, new_files: 3 }\n  \
                           landing:\n    mode: always\n    footprint: { lines_factor: 1.5 }\n";
 
 /// A config with `whitespace` (no paths), `py` running `tools/a.py` and `sh` running
 /// `tools/a.sh`, each with `paths` naming its script and then `extra`.
 fn config(extra: &str) -> String {
     format!(
-        "{PIPELINE}gates:\n  \
-           run:\n    \
-             - name: whitespace\n      command: \"true\"\n    \
-             - name: py\n      command: \"python3 tools/a.py\"\n      paths: [\"tools/a.py\"{extra}]\n    \
-             - name: sh\n      command: \"bash tools/a.sh\"\n      paths: [\"tools/a.sh\"{extra}]\n"
+        "{PIPELINE}  gates:\n    \
+           run:\n      \
+             - name: whitespace\n        command: \"true\"\n      \
+             - name: py\n        command: \"python3 tools/a.py\"\n        \
+               paths: [\"tools/a.py\"{extra}]\n      \
+             - name: sh\n        command: \"bash tools/a.sh\"\n        \
+               paths: [\"tools/a.sh\"{extra}]\n"
     )
 }
 

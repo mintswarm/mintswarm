@@ -11,12 +11,13 @@ use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::gate_paths::{Finding, Site, findings};
 use mintswarm_rules::gate_select::{Gates, load};
 
-/// The sections every config needs besides `gates`.
+/// The sections every config needs besides `pipeline.gates`.
 const PIPELINE: &str = "components: {}
 pipeline:
-  plan_approval:
-    mode: always
-    limits: { files: 10, lines: 500, new_files: 3 }
+  plan:
+    approval:
+      mode: always
+      limits: { files: 10, lines: 500, new_files: 3 }
   landing:
     mode: always
     footprint: { lines_factor: 1.5 }
@@ -37,18 +38,21 @@ fn list(items: &[&str]) -> String {
 /// The findings, as printed, of the config with `gates`, then a `whitespace` gate without paths,
 /// and `run_all` over the tracked `files`.
 fn report(gates: &[GateSpec<'_>], run_all: &[&str], files: &[(&str, &str)]) -> Vec<String> {
-    let mut yaml = format!("{PIPELINE}gates:\n  run_all: {}\n  run:\n", list(run_all));
+    let mut yaml = format!(
+        "{PIPELINE}  gates:\n    run_all: {}\n    run:\n",
+        list(run_all)
+    );
     for (name, command, paths) in gates {
         yaml.push_str(&format!(
-            "    - name: {name}\n      command: {}\n",
+            "      - name: {name}\n        command: {}\n",
             serde_json::to_string(command).expect("a string")
         ));
         if let Some(paths) = paths {
-            yaml.push_str(&format!("      paths: {}\n", list(paths)));
+            yaml.push_str(&format!("        paths: {}\n", list(paths)));
         }
     }
     // The schema needs a gate without paths; it covers everything, so it reports nothing.
-    yaml.push_str("    - name: whitespace\n      command: \"true\"\n");
+    yaml.push_str("      - name: whitespace\n        command: \"true\"\n");
     let config = load(yaml.as_bytes()).expect("the config loads");
     run(Gates::from(&config), files)
         .iter()
