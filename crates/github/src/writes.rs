@@ -1,12 +1,18 @@
-//! Changes to existing issue content as an App's installation, design §6.3–§6.4: a `+1` reaction
-//! on a comment, a comment's edited body, an artifact's updated body, and an issue's assignees
-//! added or removed.
+//! Writes to issue content as an App's installation, design §6.3–§6.4: a `+1` reaction on a
+//! comment, a comment's edited body, an artifact created or its body updated, and an issue's
+//! assignees added or removed.
 //!
-//! Each write is safe to repeat: GitHub answers a repeated `+1` with the reaction it already
-//! holds, an edit or an update sets the body whatever it held, and adding a login already
-//! assigned or removing one no longer assigned leaves the assignees as they are. So every write
-//! is retried as an idempotent request, and, as each attempt changes content, each attempt takes
-//! a grant from a [`ContentLimiter`] first.
+//! Every write but a create is safe to repeat: GitHub answers a repeated `+1` with the reaction
+//! it already holds, an edit or an update sets the body whatever it held, and adding a login
+//! already assigned or removing one no longer assigned leaves the assignees as they are. So
+//! those writes are retried as idempotent requests. A create repeated after it landed would make
+//! a second artifact, so it is sent as a create with a probe: after an attempt that may have
+//! landed, the issue's artifacts are listed, and the one artifact with the name is taken as the
+//! landed attempt instead of sending again. As each attempt of any write changes content, each
+//! attempt takes a grant from a [`ContentLimiter`] first.
+//!
+//! An artifact name is checked before any request: an empty or blank name, or one holding a
+//! colon or a comma, which GitHub refuses, is [`WriteError::InvalidName`].
 //!
 //! A 403 that is not a rate limit is [`WriteError::Refused`]: the installation may not change
 //! the item. It is told by its status alone; GitHub's wording is never read.
@@ -22,9 +28,9 @@ use mintswarm_domain::tracker::{Artifact, Comment, Login};
 
 use crate::assignees::assignee_logins;
 use crate::limit::ContentLimiter;
-use crate::reads::{map_comment, str_at, text_at};
+use crate::reads::{MAX_PAGES, PER_PAGE, map_comment, str_at, text_at, u64_at};
 use crate::rest::{ClientError, Reply, Rest, check_names};
-use crate::retry::Gate;
+use crate::retry::{Gate, Landing, Probe};
 use crate::secret::Token;
 use crate::token::Permissions;
 
@@ -55,16 +61,38 @@ pub enum WriteError {
     /// The write kept failing transiently until its retries ran out; it may have landed.
     #[error(transparent)]
     Exhausted(#[from] Exhausted),
-    /// The answer is not JSON of the expected shape.
+    /// The answer is not JSON of the expected shape, or a list needs more than [`MAX_PAGES`]
+    /// pages.
     #[error("{endpoint}: not the expected JSON")]
     Unexpected {
         /// The method and path.
         endpoint: String,
     },
+    /// The artifact name is empty or blank, or holds a colon or a comma, which GitHub refuses.
+    /// It was refused locally: nothing was sent.
+    #[error("the artifact name is empty, or holds a colon or a comma")]
+    InvalidName,
+    /// Two or more artifacts on the issue carry the name, so it names no one artifact to
+    /// update. Raised after the list, before any write: nothing was written.
+    #[error("{endpoint}: more than one artifact with the name")]
+    DuplicateName {
+        /// The method and path of the list.
+        endpoint: String,
+    },
 }
 
-/// Reacts to, edits and updates the issue content of one repository, and adds and removes its
-/// issues' assignees, with a token its caller passes in.
+/// The artifacts of one issue that carry one name, as a paged list found them.
+struct Named {
+    /// The list's method and path, without its paging query.
+    endpoint: String,
+    /// The last page's reply.
+    reply: Reply,
+    /// The list entries whose name is the name, byte for byte.
+    entries: Vec<Value>,
+}
+
+/// Reacts to, edits, creates and updates the issue content of one repository, and adds and
+/// removes its issues' assignees, with a token its caller passes in.
 #[derive(Debug)]
 pub struct IssueWrites {
     rest: Rest,
@@ -150,11 +178,80 @@ impl IssueWrites {
         let path = format!("{}/issues/{}/artifacts/{number}", self.repo_path(), issue.0);
         let reply = self.patch(token, &path, body).await?;
         let value = json(&reply)?;
-        let bad = |_| unexpected(&reply);
-        Ok(Artifact {
-            name: str_at(&value, "name", &reply.endpoint).map_err(bad)?,
-            body: text_at(&value, "body", &reply.endpoint).map_err(bad)?,
-        })
+        artifact_of(&value, &reply)
+    }
+
+    /// Creates an artifact named `name` with `body` on `issue`, once, and returns it as GitHub
+    /// answers.
+    ///
+    /// `name` must pass the local check, or the call is [`WriteError::InvalidName`] before any
+    /// request. The POST sends the name and the body only, and its reply is read as a top-level
+    /// object with `name` and `body`; neither shape is recorded yet, so both are unverified
+    /// until a live call. Each attempt waits until the limiter grants it one request. After an
+    /// attempt that may have landed, the issue's artifacts are listed: none with the name sends
+    /// again, exactly one is returned as the landed attempt, and two or more, or a list that
+    /// fails, end the call in [`WriteError::Exhausted`] rather than risk a duplicate. A rate
+    /// limit that ends the call with a named wait also pauses the limiter for that long.
+    pub async fn create_artifact(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+        name: &str,
+        body: &str,
+    ) -> Result<Artifact, WriteError> {
+        check_artifact_name(name)?;
+        let issue = issue.0;
+        let path = self.artifacts_path(issue);
+        self.grant().await;
+        let probe: Probe<'_> = Box::new(move || Box::pin(self.probe_created(token, issue, name)));
+        // Every attempt is a content-creating request, so each takes a grant of its own.
+        let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
+        let created = self
+            .rest
+            .create(
+                &path,
+                token,
+                &serde_json::json!({ "name": name, "body": body }),
+                probe,
+                gate,
+            )
+            .await;
+        let reply = self.success(created)?;
+        let value = json(&reply)?;
+        artifact_of(&value, &reply)
+    }
+
+    /// Publishes `body` as the artifact named `name` on `issue`: lists the issue's artifacts,
+    /// updates the one with that name in place, or creates it when there is none, so a second
+    /// call, or a rerun after a lost reply, leaves one artifact. Names match byte for byte.
+    ///
+    /// `name` is checked as [`create_artifact`](IssueWrites::create_artifact) checks it, before
+    /// any request. Two or more artifacts with the name are [`WriteError::DuplicateName`], and
+    /// nothing is written. A writer racing on the same name between the list and the create can
+    /// leave two artifacts, and every later call then fails that way.
+    pub async fn create_or_update_artifact(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+        name: &str,
+        body: &str,
+    ) -> Result<Artifact, WriteError> {
+        check_artifact_name(name)?;
+        let named = self.artifacts_named(token, issue.0, name).await?;
+        match named.entries.as_slice() {
+            [] => self.create_artifact(token, issue, name, body).await,
+            [entry] => {
+                let number = u64_at(entry, "number", &named.endpoint).map_err(|_| {
+                    WriteError::Unexpected {
+                        endpoint: named.endpoint.clone(),
+                    }
+                })?;
+                self.update_artifact(token, issue, number, body).await
+            }
+            _ => Err(WriteError::DuplicateName {
+                endpoint: named.endpoint,
+            }),
+        }
     }
 
     /// Assigns `logins` to `issue`, and returns the logins the issue is assigned to as GitHub
@@ -209,6 +306,68 @@ impl IssueWrites {
         self.success(sent)
     }
 
+    /// The artifacts on `issue` named `name`, byte for byte, read [`PER_PAGE`] a page. A page
+    /// is the last when its `Link` names no next page, or, without a `Link`, when it is short.
+    /// A list that needs more than [`MAX_PAGES`] pages, a page that is no JSON array, or an
+    /// entry without a `number` and a `name` is [`WriteError::Unexpected`]. Reads take no grant.
+    async fn artifacts_named(
+        &self,
+        token: &Token,
+        issue: u64,
+        name: &str,
+    ) -> Result<Named, WriteError> {
+        let path = self.artifacts_path(issue);
+        let endpoint = format!("GET {path}");
+        let unexpected = || WriteError::Unexpected {
+            endpoint: endpoint.clone(),
+        };
+        let mut entries = Vec::new();
+        for number in 1..=MAX_PAGES {
+            let page = format!("{path}?per_page={PER_PAGE}&page={number}");
+            let reply = self.success(self.rest.get(&page, token, None).await)?;
+            let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&reply.body) else {
+                return Err(unexpected());
+            };
+            let last = !reply.next_page.unwrap_or(items.len() >= PER_PAGE);
+            for item in items {
+                u64_at(&item, "number", &endpoint).map_err(|_| unexpected())?;
+                let item_name = str_at(&item, "name", &endpoint).map_err(|_| unexpected())?;
+                if item_name == name {
+                    entries.push(item);
+                }
+            }
+            if last {
+                return Ok(Named {
+                    endpoint,
+                    reply,
+                    entries,
+                });
+            }
+        }
+        // More pages than a read takes: an artifact with the name may be on one not read.
+        Err(unexpected())
+    }
+
+    /// Whether an earlier attempt to create the artifact `name` on `issue` landed: none with
+    /// the name did not, exactly one did and is the reply, and two or more, or a failed list,
+    /// cannot tell.
+    async fn probe_created(&self, token: &Token, issue: u64, name: &str) -> Landing {
+        let Ok(named) = self.artifacts_named(token, issue, name).await else {
+            return Landing::Unknown;
+        };
+        match named.entries.as_slice() {
+            [] => Landing::NotLanded,
+            [entry] => match serde_json::to_vec(entry) {
+                Ok(body) => Landing::Landed(Reply {
+                    body,
+                    ..named.reply
+                }),
+                Err(_) => Landing::Unknown,
+            },
+            _ => Landing::Unknown,
+        }
+    }
+
     /// The reply when it is a success, or the write's error. A rate limit that ended the call
     /// with a named wait pauses the limiter for that long.
     fn success(&self, sent: Result<Reply, Exhausted>) -> Result<Reply, WriteError> {
@@ -249,9 +408,31 @@ impl IssueWrites {
         format!("/repos/{}/{}", self.owner, self.repo)
     }
 
+    fn artifacts_path(&self, issue: u64) -> String {
+        format!("{}/issues/{issue}/artifacts", self.repo_path())
+    }
+
     fn assignees_path(&self, issue: IssueNumber) -> String {
         format!("{}/issues/{}/assignees", self.repo_path(), issue.0)
     }
+}
+
+/// Refuses an artifact name that is empty or blank, or holds a colon or a comma.
+fn check_artifact_name(name: &str) -> Result<(), WriteError> {
+    if name.trim().is_empty() || name.contains([':', ',']) {
+        return Err(WriteError::InvalidName);
+    }
+    Ok(())
+}
+
+/// The artifact in a create's, an update's or a list entry's top-level `name` and `body`; any
+/// other field is not read, so each of those shapes maps alike.
+fn artifact_of(value: &Value, reply: &Reply) -> Result<Artifact, WriteError> {
+    let bad = |_| unexpected(reply);
+    Ok(Artifact {
+        name: str_at(value, "name", &reply.endpoint).map_err(bad)?,
+        body: text_at(value, "body", &reply.endpoint).map_err(bad)?,
+    })
 }
 
 /// The `{"assignees": [...]}` body of an assignee change.

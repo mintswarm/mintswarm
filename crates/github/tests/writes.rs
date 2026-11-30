@@ -1,6 +1,7 @@
-//! Reactions, comment edits and artifact updates against a scripted local server answering with
-//! fixtures trimmed from live recordings of the keeper App changing `mintswarm-dev-bee`'s comment
-//! and artifact; only the refusal is hand-written, as none was recorded.
+//! Reactions, comment edits and artifact creates and updates against a scripted local server
+//! answering with fixtures trimmed from live recordings of the keeper App changing
+//! `mintswarm-dev-bee`'s comment and artifact; only the refusal and the create's reply are
+//! hand-written, as neither was recorded.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -22,12 +23,17 @@ const TOKEN: &str = "ghs_wr1tesT0kenV4lue";
 const REACTION: &str = include_str!("fixtures/writes/reaction.json");
 const COMMENT_EDITED: &str = include_str!("fixtures/writes/comment-edited.json");
 const ARTIFACT_UPDATED: &str = include_str!("fixtures/writes/artifact-updated.json");
+const ARTIFACT_CREATED: &str = include_str!("fixtures/writes/artifact-created.json");
 const REFUSED: &str = include_str!("fixtures/writes/refused.json");
 const COMMENT_ID: u64 = 7_202_074_597;
 const ISSUE: IssueNumber = IssueNumber(593);
 const REACTIONS_PATH: &str = "/repos/mintswarm/mintswarm/issues/comments/7202074597/reactions";
 const COMMENT_PATH: &str = "/repos/mintswarm/mintswarm/issues/comments/7202074597";
 const ARTIFACT_PATH: &str = "/repos/mintswarm/mintswarm/issues/593/artifacts/1";
+const ARTIFACTS_PATH: &str = "/repos/mintswarm/mintswarm/issues/593/artifacts";
+const LIST_PATH: &str = "/repos/mintswarm/mintswarm/issues/593/artifacts?per_page=100&page=1";
+const ARTIFACT_NAME: &str = "Scratch artefact";
+const CREATED: &str = "# Scratch artefact\n\nVersion 1, by the bee.";
 const EDITED: &str =
     "<!-- mintswarm: note -->\nScratch comment by mintswarm-dev-bee, edited by the keeper.";
 const UPDATED: &str = "# Scratch artefact\n\nVersion 2, by the keeper.";
@@ -329,4 +335,161 @@ async fn a_write_waits_for_the_limiter() {
         .expect("the edit never got the limiter's grant")
         .unwrap();
     assert_eq!(edited, Ok(edited_comment()));
+}
+
+fn created_artifact() -> Artifact {
+    Artifact {
+        name: ARTIFACT_NAME.to_owned(),
+        body: CREATED.to_owned(),
+    }
+}
+
+/// A list of the issue's artifacts: the created one at each of `numbers`, beside an artifact
+/// with another name.
+fn listed(numbers: &[u64]) -> String {
+    let created: serde_json::Value = serde_json::from_str(ARTIFACT_CREATED).unwrap();
+    let mut entries: Vec<serde_json::Value> = numbers
+        .iter()
+        .map(|number| {
+            let mut entry = created.clone();
+            entry["number"] = serde_json::json!(number);
+            entry["type"] = serde_json::json!("markdown");
+            entry
+        })
+        .collect();
+    entries.push(serde_json::json!({
+        "id": 154_000,
+        "number": 9,
+        "name": "Scratch artefact 2",
+        "type": "markdown",
+        "body": "Another one."
+    }));
+    serde_json::Value::Array(entries).to_string()
+}
+
+fn methods(requests: &[Request]) -> Vec<&str> {
+    requests
+        .iter()
+        .map(|request| request.method.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn create_or_update_creates_then_updates_the_same_name() {
+    let responder = Responder::start().await;
+    responder.reply(200, "[]");
+    responder.reply(201, ARTIFACT_CREATED);
+    responder.reply(200, listed(&[1]));
+    responder.reply(200, ARTIFACT_UPDATED);
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client
+            .create_or_update_artifact(&token(), ISSUE, ARTIFACT_NAME, CREATED)
+            .await,
+        Ok(created_artifact())
+    );
+    assert_eq!(
+        client
+            .create_or_update_artifact(&token(), ISSUE, ARTIFACT_NAME, UPDATED)
+            .await,
+        Ok(updated_artifact())
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["GET", "POST", "GET", "PATCH"]);
+    assert_eq!(requests[0].path, LIST_PATH);
+    assert_eq!(requests[1].path, ARTIFACTS_PATH);
+    assert_eq!(
+        body(&requests[1]),
+        serde_json::json!({ "name": ARTIFACT_NAME, "body": CREATED })
+    );
+    assert_eq!(requests[2].path, LIST_PATH);
+    assert_eq!(requests[3].path, ARTIFACT_PATH);
+    assert_eq!(body(&requests[3]), serde_json::json!({ "body": UPDATED }));
+}
+
+#[tokio::test]
+async fn a_name_with_a_colon_comma_or_nothing_is_refused_before_any_request() {
+    let responder = Responder::start().await;
+    let (client, _) = client(&responder, single_attempt());
+    for name in ["a:b", "a,b", "", "  "] {
+        assert_eq!(
+            client
+                .create_or_update_artifact(&token(), ISSUE, name, CREATED)
+                .await,
+            Err(WriteError::InvalidName),
+            "{name:?}"
+        );
+        assert_eq!(
+            client.create_artifact(&token(), ISSUE, name, CREATED).await,
+            Err(WriteError::InvalidName),
+            "{name:?}"
+        );
+    }
+    assert!(responder.requests().is_empty());
+}
+
+#[tokio::test]
+async fn two_artefacts_with_the_same_name_fail_and_write_nothing() {
+    let responder = Responder::start().await;
+    responder.reply(200, listed(&[1, 2]));
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client
+            .create_or_update_artifact(&token(), ISSUE, ARTIFACT_NAME, UPDATED)
+            .await,
+        Err(WriteError::DuplicateName {
+            endpoint: format!("GET {ARTIFACTS_PATH}")
+        })
+    );
+    assert_eq!(methods(&responder.requests()), ["GET"]);
+}
+
+#[tokio::test]
+async fn a_create_whose_attempt_landed_is_not_sent_again() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    responder.reply(200, listed(&[1]));
+    let (client, _) = client(&responder, fast_retries());
+    assert_eq!(
+        client
+            .create_artifact(&token(), ISSUE, ARTIFACT_NAME, CREATED)
+            .await,
+        Ok(created_artifact())
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["POST", "GET"]);
+    assert_eq!(requests[1].path, LIST_PATH);
+}
+
+#[tokio::test]
+async fn a_create_whose_attempt_did_not_land_is_sent_again() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    responder.reply(200, "[]");
+    responder.reply(201, ARTIFACT_CREATED);
+    let (client, _) = client(&responder, fast_retries());
+    assert_eq!(
+        client
+            .create_artifact(&token(), ISSUE, ARTIFACT_NAME, CREATED)
+            .await,
+        Ok(created_artifact())
+    );
+    assert_eq!(methods(&responder.requests()), ["POST", "GET", "POST"]);
+}
+
+#[tokio::test]
+async fn a_probe_that_finds_two_gives_up() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    responder.reply(200, listed(&[1, 2]));
+    let (client, _) = client(&responder, fast_retries());
+    let error = client
+        .create_artifact(&token(), ISSUE, ARTIFACT_NAME, CREATED)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, WriteError::Exhausted(Exhausted { attempts: 1, .. })),
+        "{error:?}"
+    );
+    assert_eq!(methods(&responder.requests()), ["POST", "GET"]);
 }

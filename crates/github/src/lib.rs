@@ -28,8 +28,12 @@
 //! among them, once each: a create whose attempt may have landed is answered by a probe for the
 //! comment's key line, whatever its mark, and [`ContentLimiter`] budgets every
 //! [`CommentClient::post_keyed`]. [`IssueWrites`] reacts `+1` to a comment, edits a comment,
-//! updates an artifact and adds and removes an issue's assignees, each attempt budgeted by the
-//! same limiter, and a 403 that is not a rate limit is [`WriteError::Refused`].
+//! creates an artifact, updates one, publishes one by name with
+//! [`IssueWrites::create_or_update_artifact`] (update the one artifact with the name, or create
+//! it), and adds and removes an issue's assignees, each attempt budgeted by the same limiter. An
+//! artifact name that is blank or holds a colon or a comma is [`WriteError::InvalidName`] before
+//! any request, two artifacts with one name are [`WriteError::DuplicateName`] with nothing
+//! written, and a 403 that is not a rate limit is [`WriteError::Refused`].
 //!
 //! [`GitHubReads::read_assignees`] and [`GitHubReads::read_assigned_events`] read an issue's
 //! assignees and its [`AssignedEvent`]s, and [`releasable`] names the assignments the plane's own
