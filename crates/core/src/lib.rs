@@ -2,6 +2,7 @@
 //! adapters that the server binary wires together, and the plane's start under its leader lock.
 
 pub mod approvals;
+pub mod blob;
 pub mod keeper;
 pub mod migrations;
 pub mod plane;
