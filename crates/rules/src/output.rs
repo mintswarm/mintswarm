@@ -9,10 +9,10 @@
 //! Python's `repr` or its JSON decoder's messages. [`capture_transcript`] first selects the reply
 //! from a Claude Code transcript, as `save-output.py` does without `--text`.
 //!
-//! Lines are split at LF only, and a trailing CR is ignored when matching. The saved document
-//! is in the [`canonical`] form, which drops every CR that ends a line. The record holds the stage round the caller gives, and the document's kind,
-//! path and the sha256 of its canonical bytes. Rule texts are quoted verbatim from
-//! `.mintswarm/stages.md`.
+//! Lines are split at LF only, and a trailing CR is ignored when matching. The saved document is in
+//! the [`canonical`] form, which drops every CR that ends a line. The record holds the stage round
+//! the caller gives, and the document's kind, path and the sha256 of its canonical bytes. Rule
+//! texts are quoted verbatim from `.mintswarm/stages.md`.
 //!
 //! [`check_expected`] adds what `save-output.py` cannot check, because it does not know the
 //! stage: the `artefact`, the `outputs` and a `failed` outcome's `reason`. The runner calls it

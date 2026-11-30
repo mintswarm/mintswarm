@@ -24,9 +24,9 @@ Checks:
   on a closed pipe, or fd 1 closed, which still saves and exits 0 with
   nothing on stderr; fd 2 closed, which keeps every exit code and leaves
   stdout as it was. Successes name the assistant message used (K of M)
-  and save exactly the document; failures exit 1,
-  name the message checked, and write no file; a rejected reply whose
-  OUTPUT names no file still exits 1;
+  and save exactly the document; failures exit 1, name the message
+  checked, and write no file; a rejected reply whose OUTPUT names no
+  file still exits 1;
 - --text mode, which saves the same document and names no message;
 - every fault save-output.py reports, each naming its rule, and every rule
   text it prints appearing verbatim in .mintswarm/stages.md;
