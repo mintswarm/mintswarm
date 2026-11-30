@@ -67,8 +67,10 @@ rewrites before its objects; it is removed when that binary is gone or pruned
 in the round, or when it is older than the dep-info, left over from an
 earlier link or an incremental build. So is a regular file at the
 top of the profile directory that shares its inode with one of those removed
-`build`, `deps` or `examples` files, whatever its times. So are `incremental`'s
-entries older than the start, and the other
+`build`, `deps` or `examples` files, whatever its times. So is each
+`incremental` entry when the newest access or modification time of it and of
+its own entries, a directory counting by its modification time alone, is
+older, and so are the other
 profile entries whose newest access, modification or status-change time is
 older, except `.cargo-lock` and a regular file sharing its inode with a kept
 `deps` or `examples` file. Nothing else is touched, and the prune never
@@ -507,7 +509,8 @@ def prune_profile(profile: Path, floor: int, reset: dict) -> tuple:
     incremental = profile / "incremental"
     if incremental.is_dir() and not incremental.is_symlink():
         for entry in os.scandir(incremental):
-            if last_use(entry.stat(follow_symlinks=False)) < floor:
+            # judged as orphans are: a listing during the round moves a directory's access time
+            if entry_use(entry) < floor:
                 removed += remove(Path(entry.path))
     for entry in os.scandir(profile):
         if entry.name in PROFILE_KEPT:
