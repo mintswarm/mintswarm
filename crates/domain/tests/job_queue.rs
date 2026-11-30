@@ -354,6 +354,22 @@ fn stale_runs_from_rejoining_the_open_list() {
 }
 
 #[test]
+fn stale_runs_from_the_end_of_a_backoff() {
+    // Shorter than the 30 s backoff the first failure sets.
+    let threshold = Duration::from_secs(20);
+    let (mut job, _) = leased(0);
+    job.assigned_at = Some(t0());
+    job.fail(RETRIES, at(5)).unwrap();
+    assert_eq!(job.not_before, at(35));
+    assert!(
+        !job.stale(false, false, RETRIES, at(35), threshold),
+        "just out of its backoff"
+    );
+    assert!(!job.stale(false, false, RETRIES, at(55), threshold));
+    assert!(job.stale(false, false, RETRIES, at(56), threshold));
+}
+
+#[test]
 fn suspended_needs_an_interaction_edge_and_a_last_executor() {
     let mut job = job();
     assert!(!job.suspended(&[BlockReason::Interaction]), "never ran");

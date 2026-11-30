@@ -275,9 +275,9 @@ impl Job {
     /// Whether the job is stale: [`ready`](Job::ready), assigned to a runner, and left untaken
     /// by it for longer than `threshold`, so it may go to another runner.
     ///
-    /// Staleness runs from the later of `assigned_at` and `open_since`: a job that rejoins the
-    /// open list, resumed or re-opened, gives its assigned runner the whole threshold again
-    /// before it can move.
+    /// Staleness runs from the latest of `assigned_at`, `open_since` and `not_before`: a job
+    /// that rejoins the open list, resumed or re-opened, or that comes out of a retry backoff,
+    /// gives its assigned runner the whole threshold again before it can move.
     pub fn stale(
         &self,
         blocked: bool,
@@ -288,7 +288,7 @@ impl Job {
     ) -> bool {
         self.ready(blocked, paused, retries, now)
             && self.assigned_at.is_some_and(|at| {
-                now.duration_since(at.max(self.open_since))
+                now.duration_since(at.max(self.open_since).max(self.not_before))
                     .is_ok_and(|waiting_for| waiting_for > threshold)
             })
     }

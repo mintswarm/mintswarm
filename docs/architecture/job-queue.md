@@ -48,7 +48,7 @@ Edges never form a cycle: a store refuses an edge that would close one.
 - **`ready`:** status `open` or `failed`; retries not exhausted; no edge with the job as the blocked one; its work item not paused; and `not_before <= now`.
 - **Exhaustion.** A job, `open` or `failed`, whose `attempts` has reached its kind's `max_attempts` is never ready. It becomes ready again only when a person clears its escalation, which resets `attempts`. A lost lease counts against attempts, as `AttemptOutcome::Lost` does, so an expiry can exhaust a job too.
 - **`suspended`:** `open`, blocked by an `interaction` edge, and with a last executor to resume on.
-- **`stale`:** ready, assigned to a runner, and left untaken by it for longer than the reassignment threshold. The wait runs from the later of the assignment and the job's last joining the open list (`open_since`), so a resumed or re-opened job gives its runner the whole threshold again.
+- **`stale`:** ready, assigned to a runner, and left untaken by it for longer than the reassignment threshold. The wait runs from the latest of the assignment, the job's last joining the open list (`open_since`) and the end of its retry backoff (`not_before`), so a resumed or re-opened job, or one coming out of a backoff, gives its runner the whole threshold again.
 
 ## Leases and fences
 
