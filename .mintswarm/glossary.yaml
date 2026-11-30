@@ -505,10 +505,12 @@ terms:
   - term: "blob"
     definition: >-
       Bytes the control plane keeps by the lowercase hex sha256 of their content, stored once
-      whatever puts them and refused when they do not hash to the digest they are put under.
+      whatever puts them and refused when they do not hash to the digest they are put under or
+      exceed the store's size limit.
     kind: "project"
     see: ["control plane"]
     refs: ["docs/architecture/runner-protocol.md"]
+    symbols: ["BlobStore"]
 
   - term: "artefact kind"
     definition: >-
