@@ -12,8 +12,8 @@ use mintswarm_domain::job::{
 };
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{
-    AttemptRecord, Edge, Fenced, Holder, Job, JobQueue, Kind, LoggedOutcome, NewEdge, NewJob,
-    Retries, RetryDecision, RetrySettings, RuleError, TakeFilter, Taken,
+    AttemptRecord, Edge, Expired, Expiry, Fenced, Holder, Job, JobQueue, Kind, LoggedOutcome,
+    NewEdge, NewJob, Retries, RetryDecision, RetrySettings, RuleError, TakeFilter, Taken,
 };
 use serde_json::Value;
 
@@ -160,7 +160,7 @@ fn exhausted_failed_job_is_not_ready() {
 #[test]
 fn exhausted_open_job_after_expiry_is_not_ready() {
     let (mut job, _) = leased(RETRIES.max_attempts - 1);
-    assert!(job.expire(at(60)));
+    assert_eq!(job.expire(RETRIES, at(60)), Some(Expiry::Exhausted));
     assert_eq!(job.status, JobStatus::Open);
     assert_eq!(job.attempts, RETRIES.max_attempts);
     assert!(!job.ready(false, false, RETRIES, at(1_000)));
@@ -229,7 +229,7 @@ fn backoff_saturates() {
 fn earlier_fence_never_matches_after_a_later_grant() {
     // Grant, expire, grant again.
     let (mut job, first) = leased(0);
-    assert!(job.expire(at(60)));
+    assert!(job.expire(RETRIES, at(60)).is_some());
     let second = job.grant(runner("r2"), attempt("a1"), at(61), TTL).unwrap();
     assert_ne!(first, second);
     assert!(!job.fence_matches(&first));
@@ -256,7 +256,7 @@ fn epoch_only_grows() {
     epochs.push(job.lease_epoch.0);
     assert!(job.renew(&fence, at(10), TTL).unwrap());
     epochs.push(job.lease_epoch.0);
-    assert!(job.expire(at(70)));
+    assert!(job.expire(RETRIES, at(70)).is_some());
     epochs.push(job.lease_epoch.0);
     job.grant(runner("r1"), attempt("a2"), at(71), TTL).unwrap();
     epochs.push(job.lease_epoch.0);
@@ -323,14 +323,34 @@ fn grant_sets_the_lease_and_the_last_executor() {
 #[test]
 fn expire_keeps_the_last_executor_and_the_epoch() {
     let (mut job, _) = leased(0);
-    assert!(!job.expire(at(59)), "not yet expired");
-    assert!(job.expire(at(60)));
+    assert_eq!(job.expire(RETRIES, at(59)), None, "not yet expired");
+    assert_eq!(job.expire(RETRIES, at(60)), Some(Expiry::Reopened));
     assert_eq!(job.lease, None);
     assert_eq!(job.last_executor, Some(runner("r1")));
     assert_eq!(job.open_since, at(60));
     assert_eq!(job.attempts, 1);
     assert_eq!(job.lease_epoch, LeaseEpoch(1));
-    assert!(!job.expire(at(120)), "an open job does not expire");
+    assert_eq!(
+        job.expire(RETRIES, at(120)),
+        None,
+        "an open job does not expire"
+    );
+}
+
+#[test]
+fn stale_runs_from_rejoining_the_open_list() {
+    let threshold = Duration::from_secs(120);
+    let mut job = job();
+    job.assigned_at = Some(t0());
+    // Suspended for a day, then resumed: the job rejoins the open list long after its
+    // assignment.
+    job.open_since = at(86_400);
+    assert!(
+        !job.stale(false, false, RETRIES, at(86_400), threshold),
+        "just resumed"
+    );
+    assert!(!job.stale(false, false, RETRIES, at(86_520), threshold));
+    assert!(job.stale(false, false, RETRIES, at(86_521), threshold));
 }
 
 #[test]
@@ -444,7 +464,7 @@ impl JobQueue for Primitives {
         unimplemented!()
     }
 
-    async fn expire(&self) -> Result<Vec<JobId>, Self::Error> {
+    async fn expire(&self, _: RetrySettings) -> Result<Vec<Expired>, Self::Error> {
         unimplemented!()
     }
 

@@ -48,14 +48,14 @@ Edges never form a cycle: a store refuses an edge that would close one.
 - **`ready`:** status `open` or `failed`; retries not exhausted; no edge with the job as the blocked one; its work item not paused; and `not_before <= now`.
 - **Exhaustion.** A job, `open` or `failed`, whose `attempts` has reached its kind's `max_attempts` is never ready. It becomes ready again only when a person clears its escalation, which resets `attempts`. A lost lease counts against attempts, as `AttemptOutcome::Lost` does, so an expiry can exhaust a job too.
 - **`suspended`:** `open`, blocked by an `interaction` edge, and with a last executor to resume on.
-- **`stale`:** ready, and assigned to a runner longer ago than the reassignment threshold.
+- **`stale`:** ready, assigned to a runner, and left untaken by it for longer than the reassignment threshold. The wait runs from the later of the assignment and the job's last joining the open list (`open_since`), so a resumed or re-opened job gives its runner the whole threshold again.
 
 ## Leases and fences
 
 - **Grant.** Only an `open` or `failed` job can be granted a lease. The grant sets status `leased`, raises `lease_epoch` by one, sets the lease's holder, attempt and expiry (`now` plus the lease's length), and makes the holder the job's last executor. A holder is a runner id, or `plane:<instance>` for a plane instance.
 - **The fence** is `(attempt, lease_epoch)`, the runner protocol's pair (see [Fencing](runner-protocol.md#fencing)). It matches only while the job is `leased` with that attempt and that epoch. **The epoch only grows**, so a fence from an earlier grant never matches after a later one.
 - **Renewal** extends a lease whose fence matches and which has not expired. A renewal that matches nothing tells the holder its lease is revoked.
-- **Expiry.** A `leased` job whose lease has expired goes back to `open`: the lease is cleared, the last executor is kept, `open_since` becomes now, the epoch is unchanged, and `attempts` grows by one, since the attempt is lost. A lost lease never unblocks anything, because the job is still there.
+- **Expiry.** A `leased` job whose lease has expired goes back to `open`: the lease is cleared, the last executor is kept, `open_since` becomes now, the epoch is unchanged, and `attempts` grows by one, since the attempt is lost. The expiry reports whether that exhausted the job, so its caller raises the escalation as it does after a failure that escalates. A lost lease never unblocks anything, because the job is still there.
 
 ## Retries
 
@@ -92,7 +92,7 @@ A job's work item is optional, for the per-number service jobs that have none, s
 | `complete` | Checks the fence, deletes the job, or re-opens it when `rerun` is set, and logs the attempt in the same transaction |
 | `fail` | Checks the fence, applies the retry rule, and logs the attempt in the same transaction |
 | `renew` | Renews leases by fence, without the lock, and returns the revoked fences |
-| `expire` | Takes back every expired lease and logs each lost attempt |
+| `expire` | Takes back every expired lease under the retry settings, logs each lost attempt, and returns each re-opened job with whether it is exhausted |
 | `delete` | Deletes jobs with their edges |
 | `log_attempt` | Appends to the attempt log, for the outcomes no other primitive logs, such as `suspended`, `reassigned` and `dropped` |
 

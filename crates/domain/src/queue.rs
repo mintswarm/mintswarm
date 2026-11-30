@@ -203,6 +203,25 @@ pub enum RetryDecision {
     Escalate,
 }
 
+/// What an expiry left the job as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expiry {
+    /// The job is `open` with retries left.
+    Reopened,
+    /// The lost attempt used up the job's retries: it is `open` but never ready until a person
+    /// clears its escalation.
+    Exhausted,
+}
+
+/// A job an expiry took back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expired {
+    /// The job.
+    pub job: JobId,
+    /// What the expiry left it as.
+    pub expiry: Expiry,
+}
+
 /// Why a rule refused to change a job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleError {
@@ -253,8 +272,12 @@ impl Job {
             && self.last_executor.is_some()
     }
 
-    /// Whether the job is stale: [`ready`](Job::ready), and assigned to a runner longer ago than
-    /// `threshold`, so it may go to another runner.
+    /// Whether the job is stale: [`ready`](Job::ready), assigned to a runner, and left untaken
+    /// by it for longer than `threshold`, so it may go to another runner.
+    ///
+    /// Staleness runs from the later of `assigned_at` and `open_since`: a job that rejoins the
+    /// open list, resumed or re-opened, gives its assigned runner the whole threshold again
+    /// before it can move.
     pub fn stale(
         &self,
         blocked: bool,
@@ -265,8 +288,8 @@ impl Job {
     ) -> bool {
         self.ready(blocked, paused, retries, now)
             && self.assigned_at.is_some_and(|at| {
-                now.duration_since(at)
-                    .is_ok_and(|assigned_for| assigned_for > threshold)
+                now.duration_since(at.max(self.open_since))
+                    .is_ok_and(|waiting_for| waiting_for > threshold)
             })
     }
 
@@ -337,25 +360,32 @@ impl Job {
         Ok(true)
     }
 
-    /// Takes back an expired lease; returns whether it did.
+    /// Takes back an expired lease; returns `None` when it did not, and otherwise whether the
+    /// job is left with retries under `retries`.
     ///
     /// A `leased` job whose lease expired by `now` becomes `open`: its lease is cleared, its
     /// last executor kept, `open_since` set to `now` and its epoch left as it is. The lost attempt
     /// counts against `attempts`, as [`AttemptOutcome::Lost`] does, so a job re-opened this way
-    /// may be exhausted and not ready.
-    pub fn expire(&mut self, now: SystemTime) -> bool {
+    /// may be exhausted and not ready: [`Expiry::Exhausted`] tells the caller to raise its
+    /// escalation, as [`RetryDecision::Escalate`] does after [`Job::fail`].
+    pub fn expire(&mut self, retries: Retries, now: SystemTime) -> Option<Expiry> {
         let expired = self.status == JobStatus::Leased
             && self
                 .lease
                 .as_ref()
                 .is_some_and(|lease| lease.expires_at <= now);
-        if expired {
-            self.status = JobStatus::Open;
-            self.lease = None;
-            self.open_since = now;
-            self.attempts = self.attempts.saturating_add(1);
+        if !expired {
+            return None;
         }
-        expired
+        self.status = JobStatus::Open;
+        self.lease = None;
+        self.open_since = now;
+        self.attempts = self.attempts.saturating_add(1);
+        Some(if retries.exhausted(self.attempts) {
+            Expiry::Exhausted
+        } else {
+            Expiry::Reopened
+        })
     }
 
     /// Records a counted failure of the leased job and applies the retry rule under `retries`.
@@ -622,9 +652,14 @@ pub trait JobQueue: Send + Sync {
         lease: Duration,
     ) -> impl Future<Output = Result<Vec<Fence>, Self::Error>> + Send;
 
-    /// Takes back every expired lease under [`Job::expire`], logs each lost attempt, and
-    /// returns the jobs re-opened.
-    fn expire(&self) -> impl Future<Output = Result<Vec<JobId>, Self::Error>> + Send;
+    /// Takes back every expired lease under [`Job::expire`] with
+    /// `retries.for_kind(job.kind)`, logs each lost attempt, and returns the jobs re-opened, each
+    /// with whether the lost attempt exhausted it, so the caller raises the escalation of every
+    /// [`Expiry::Exhausted`] one.
+    fn expire(
+        &self,
+        retries: RetrySettings,
+    ) -> impl Future<Output = Result<Vec<Expired>, Self::Error>> + Send;
 
     /// Deletes `jobs` with their edges.
     fn delete(&self, jobs: Vec<JobId>) -> impl Future<Output = Result<(), Self::Error>> + Send;
