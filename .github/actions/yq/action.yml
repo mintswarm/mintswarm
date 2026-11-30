@@ -21,11 +21,11 @@ runs:
         VERSION: ${{ inputs.version }}
         GOBIN: ${{ runner.temp }}/yq-bin
         # proxy.golang.org only, with no direct fallback to GitHub, and every module checked against
-        # sum.golang.org: the variables that could turn that check off are cleared.
+        # sum.golang.org: the variables that could bypass the proxy or turn that check off are cleared.
         GOPROXY: https://proxy.golang.org
         GOSUMDB: sum.golang.org
+        GONOPROXY: ""
         GONOSUMDB: ""
-        GONOSUMCHECK: ""
         GOPRIVATE: ""
         GOINSECURE: ""
         GOFLAGS: ""
