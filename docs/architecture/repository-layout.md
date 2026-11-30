@@ -60,6 +60,7 @@ mintswarm/
 │   ├── core/               # control plane library
 │   │   └── migrations/     # append-only SQL migrations
 │   ├── server/             # `mintswarm-server` binary
+│   ├── board/              # read-only departures board service
 │   ├── runner/             # `mintswarm-runner` daemon, `tool pr-labels`, `tool gate-select`, `tool gate-paths`
 │   ├── console-mcp/        # console MCP server (library)
 │   └── cli/                # `mintswarm` CLI binary
@@ -147,6 +148,7 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
   - `rules` ← `core`
   - `core` ← `server`
   - `core` ← `cli`
+  - `core` ← `board`
   - `runner` ← `server`
   - `runner` ← `cli`
   - `console-mcp` ← `server`
@@ -157,7 +159,7 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
 - **Split a crate when it earns it:** an adapter or the probe engine becomes its own crate when a second consumer appears or compile time hurts.
 - **TypeScript:** packages are `@mintswarm/<dir>`; Node and pnpm versions are pinned in `web/`. Only `packages/*` are publishable; `apps/*` are private.
 - **Protos** (`api/proto/`): `buf lint` runs in CI; `buf breaking` is off until the runner–plane exchange is live (#483). Rust is generated in `build.rs` of `crates/proto`, and the domain `ArtefactKind` in `build.rs` of `crates/domain`, from `runner/v1/artefact.proto`; neither is committed. Messages exposed over HTTP are written with the proto3 JSON mapping in mind. The `runner/v1` protocol is described in [runner-protocol.md](runner-protocol.md). The `auth/v1` and `common/v1` contracts are described in [authentication.md](authentication.md). The googleapis files under `google/api/` are vendored unchanged from googleapis at commit `fc38bc195c0db21fbf363f2b6d824b191e7496d1`; `buf lint` ignores them, and no Rust is generated for them. The OTLP protos under `opentelemetry/proto/` and their Apache-2.0 `LICENSE` are vendored unchanged by `opentelemetry/vendor.py` at the tag recorded in `opentelemetry/VENDOR`; `buf lint` and the whitespace check ignore them, and only `proto::otlp` uses their generated types.
-- **HTTP routes** come from `google.api.http` annotations, never from hand-written handlers. The event stream for the browser (`text/event-stream`), if the transcoder cannot serve a server-streaming RPC as SSE, the health probes `/healthz` and `/readyz` of `mintswarm-server serve`, and the webhook receiver routes `/github/webhook` and `/github/webhook/{bee,keeper,envoy}` of `mintswarm-server serve` and `mintswarm-server webhooks` are the exceptions.
+- **HTTP routes** come from `google.api.http` annotations, never from hand-written handlers. The event stream for the browser (`text/event-stream`), if the transcoder cannot serve a server-streaming RPC as SSE, the health probes `/healthz` and `/readyz` of `mintswarm-server serve`, the webhook receiver routes `/github/webhook` and `/github/webhook/{bee,keeper,envoy}` of `mintswarm-server serve` and `mintswarm-server webhooks`, and `/api/board`, `/api/webhooks` and `/healthz` of `mintswarm-board`, whose response is defined by serde types in the crate, are the exceptions.
 - **The transcoding layer is isolated.** HTTP JSON is transcoded in process by one module in core; nothing outside it names the transcoding crate, so it can be replaced.
 - **Generated contracts are committed:** `api/openapi/` (from the protos) and `api/schemas/` (from the protos, generated in `crates/proto` and drift-checked by its cargo tests, and from Rust types, via `cargo xtask schemas`). CI regenerates both and fails on drift. TypeScript in `web/packages/api` is generated from `api/openapi/` and not committed.
 - **Commercial BFF:** implements the same proto services, so the UI never gets more than the console MCP.

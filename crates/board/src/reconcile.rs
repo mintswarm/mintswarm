@@ -1,0 +1,436 @@
+//! The board's reads of GitHub: the four listings every refresh runs, and the per-item reads a
+//! [`ReadPlan`] names. Every request is a GET, except the installation-token mint.
+//!
+//! The listings are the open `mintswarm`-labelled issues; the labelled issues of every state
+//! updated since a day ago, rounded down to the hour so that their ETag holds, kept when closed
+//! within the day; the open pull requests; and up to [`CLOSED_PULL_PAGES`] pages of closed pull
+//! requests, kept when closed within the day. The per-item reads are an issue's `msw-state` and
+//! `msw-short-title` values, its parent, its blockers when it has any, and a pull request's
+//! reviews; and, when the plan asks for it, one unlabelled listing of the issues updated in the
+//! last [`RECENT_SECS`], for the state of blockers that are no board items.
+//!
+//! One [`Reader`] lives as long as the service, so its clients' ETag caches persist.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mintswarm_domain::field::FieldError;
+use mintswarm_domain::ids::{IssueNumber, PrNumber};
+use mintswarm_domain::time::format_utc_seconds;
+use mintswarm_domain::tracker::{Dependency, Direction, Login};
+use mintswarm_github::{
+    ClientError, Clock, FieldClient, GitHubReads, IssueQuery, IssueState, IssueSummary, Kinds,
+    MAX_PAGES, Permissions, PullState, PullSummary, ReadError, Token, TokenClient, TokenError,
+};
+
+use crate::config::Config;
+
+/// The label every work item carries.
+pub const ITEM_LABEL: &str = "mintswarm";
+
+/// The field holding an item's state.
+pub const STATE_FIELD: &str = "msw-state";
+
+/// The field holding an item's short title.
+pub const SHORT_TITLE_FIELD: &str = "msw-short-title";
+
+/// How long a closed item or pull request stays on the board, in seconds.
+pub const CLOSED_WINDOW_SECS: u64 = 86_400;
+
+/// How many pages of closed pull requests are read.
+pub const CLOSED_PULL_PAGES: u32 = 3;
+
+/// How far back the unlabelled listing for blockers looks, in seconds.
+pub const RECENT_SECS: u64 = 600;
+
+/// What a refresh reads again: everything, or the named issue and pull request numbers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Every item.
+    All,
+    /// The items and pull requests with these numbers.
+    Named(BTreeSet<u64>),
+}
+
+impl Scope {
+    /// One scope covering both: `All` absorbs everything, and named numbers are unioned.
+    #[must_use]
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Named(mut a), Self::Named(b)) => {
+                a.extend(b);
+                Self::Named(a)
+            }
+            _ => Self::All,
+        }
+    }
+
+    /// Whether the scope covers `number`.
+    pub fn covers(&self, number: u64) -> bool {
+        match self {
+            Self::All => true,
+            Self::Named(numbers) => numbers.contains(&number),
+        }
+    }
+}
+
+/// What the listings found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listings {
+    /// The open labelled issues and the labelled issues closed within the day, by number.
+    pub issues: Vec<IssueSummary>,
+    /// The open pull requests and the pull requests closed within the day.
+    pub pulls: Vec<PullSummary>,
+}
+
+/// The per-item reads a refresh makes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadPlan {
+    /// The issues to read, each with its blocked-by count from the listing.
+    pub issues: BTreeMap<u64, u64>,
+    /// The pull requests whose reviews to read.
+    pub reviews: BTreeSet<u64>,
+    /// Whether to list the issues updated in the last [`RECENT_SECS`].
+    pub recent: bool,
+}
+
+/// One issue's per-item reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ItemRead {
+    /// Its `msw-state` value.
+    pub state: Option<String>,
+    /// Its `msw-short-title` value, unfiltered.
+    pub short_title: Option<String>,
+    /// Its parent's number.
+    pub parent: Option<u64>,
+    /// The issues that block it.
+    pub blockers: Vec<Dependency>,
+}
+
+/// What the per-item reads found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reads {
+    /// Each read issue's values.
+    pub issues: BTreeMap<u64, ItemRead>,
+    /// Each read pull request's submitted reviews' states, in lower case and in order.
+    pub reviews: BTreeMap<u64, Vec<String>>,
+    /// The issues updated in the last [`RECENT_SECS`], and whether each is open.
+    pub recent: BTreeMap<u64, bool>,
+}
+
+/// Everything one refresh read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The listings.
+    pub listings: Listings,
+    /// The per-item reads.
+    pub reads: Reads,
+}
+
+/// Why a refresh failed. No variant carries a credential or a response body.
+#[derive(Debug, thiserror::Error)]
+pub enum RefreshError {
+    /// The installation token could not be had.
+    #[error("token: {0}")]
+    Token(#[from] TokenError),
+    /// A read failed.
+    #[error("read: {0}")]
+    Read(#[from] ReadError),
+    /// A field read failed.
+    #[error("field: {0}")]
+    Field(#[from] FieldError),
+}
+
+impl RefreshError {
+    /// The error's class, for the log.
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Token(_) => "token",
+            Self::Read(_) => "read",
+            Self::Field(_) => "field",
+        }
+    }
+}
+
+/// The GitHub clients of one repository, kept for the service's life.
+#[derive(Debug)]
+pub struct Reader {
+    owner: String,
+    repo: String,
+    tokens: TokenClient,
+    reads: GitHubReads,
+    fields: FieldClient,
+    permissions: Permissions,
+}
+
+/// Why the clients could not be built.
+#[derive(Debug, thiserror::Error)]
+pub enum ReaderError {
+    /// A read client could not be built.
+    #[error("cannot build a GitHub client: {0}")]
+    Client(#[from] ClientError),
+    /// The token client could not be built.
+    #[error("cannot build the token client: {0}")]
+    Token(#[from] TokenError),
+}
+
+impl Reader {
+    /// The clients for `config`'s repository on the API at `api_base`, acting as its App.
+    pub fn new(config: &Config, api_base: &str, clock: Clock) -> Result<Self, ReaderError> {
+        let tokens =
+            TokenClient::with_app_key(api_base, config.app_id, config.app_key.clone(), clock)?;
+        let reads = GitHubReads::new(
+            api_base,
+            &config.owner,
+            &config.repo,
+            Kinds::labels([]),
+            Vec::new(),
+            Login(String::new()),
+        )?;
+        let fields = FieldClient::new(api_base, &config.owner, &config.repo)?;
+        Ok(Self {
+            owner: config.owner.clone(),
+            repo: config.repo.clone(),
+            tokens,
+            reads,
+            fields,
+            permissions: Permissions::read(["issues", "pull_requests", "metadata"]),
+        })
+    }
+
+    /// A read-only installation token, cached while it is fresh.
+    pub async fn token(&self) -> Result<Token, RefreshError> {
+        Ok(self
+            .tokens
+            .token(&self.owner, &self.repo, &self.permissions)
+            .await?)
+    }
+
+    /// The four listings at `now`.
+    pub async fn list(&self, token: &Token, now: u64) -> Result<Listings, RefreshError> {
+        let open = self
+            .reads
+            .list_issue_summaries(token, &labelled(IssueState::Open, None))
+            .await?;
+        let since = now.saturating_sub(CLOSED_WINDOW_SECS) / 3600 * 3600;
+        let recent = self
+            .reads
+            .list_issue_summaries(
+                token,
+                &labelled(IssueState::All, Some(format_utc_seconds(since))),
+            )
+            .await?;
+        let mut issues = BTreeMap::new();
+        for issue in recent {
+            if !issue.open && closed_within(issue.closed_at.as_deref(), now) {
+                issues.insert(issue.number.0, issue);
+            }
+        }
+        for issue in open {
+            issues.insert(issue.number.0, issue);
+        }
+
+        let mut pulls = self
+            .reads
+            .list_pulls(token, PullState::Open, MAX_PAGES)
+            .await?;
+        pulls.extend(
+            self.reads
+                .list_pulls(token, PullState::Closed, CLOSED_PULL_PAGES)
+                .await?
+                .into_iter()
+                .filter(|pull| closed_within(pull.closed_at.as_deref(), now)),
+        );
+        Ok(Listings {
+            issues: issues.into_values().collect(),
+            pulls,
+        })
+    }
+
+    /// The reads `plan` names, at `now`.
+    pub async fn read(
+        &self,
+        token: &Token,
+        plan: &ReadPlan,
+        now: u64,
+    ) -> Result<Reads, RefreshError> {
+        let pass = self.fields.pass(token);
+        let mut reads = Reads::default();
+        for (&number, &blocked_by) in &plan.issues {
+            let issue = IssueNumber(number);
+            let state = pass.read_named(issue.clone(), STATE_FIELD).await?;
+            let short_title = pass.read_named(issue.clone(), SHORT_TITLE_FIELD).await?;
+            let parent = self
+                .reads
+                .read_parent(token, issue.clone())
+                .await?
+                .map(|parent| parent.number.0);
+            let blockers = if blocked_by > 0 {
+                self.reads
+                    .read_dependencies(token, issue, Direction::BlockedBy)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            reads.issues.insert(
+                number,
+                ItemRead {
+                    state,
+                    short_title,
+                    parent,
+                    blockers,
+                },
+            );
+        }
+        for &number in &plan.reviews {
+            let outcomes = self
+                .reads
+                .read_reviews(token, PrNumber(number))
+                .await?
+                .into_iter()
+                .filter(|review| review.state != "PENDING")
+                .map(|review| review.state.to_ascii_lowercase())
+                .collect();
+            reads.reviews.insert(number, outcomes);
+        }
+        if plan.recent {
+            let query = IssueQuery {
+                state: IssueState::All,
+                since: Some(format_utc_seconds(now.saturating_sub(RECENT_SECS))),
+                labels: Vec::new(),
+                creator: None,
+            };
+            for issue in self.reads.list_issue_summaries(token, &query).await? {
+                reads.recent.insert(issue.number.0, issue.open);
+            }
+        }
+        Ok(reads)
+    }
+}
+
+fn labelled(state: IssueState, since: Option<String>) -> IssueQuery {
+    IssueQuery {
+        state,
+        since,
+        labels: vec![ITEM_LABEL.to_owned()],
+        creator: None,
+    }
+}
+
+/// Whether `closed_at` is at most [`CLOSED_WINDOW_SECS`] before `now`.
+pub fn closed_within(closed_at: Option<&str>, now: u64) -> bool {
+    closed_at
+        .and_then(parse_utc)
+        .is_some_and(|closed| now.saturating_sub(closed) <= CLOSED_WINDOW_SECS)
+}
+
+/// The item a head branch names: `n` for `mintswarm/<n>-…` and `<type>/<n>-…`, where `<type>`
+/// is lower-case ASCII letters.
+pub fn item_of_branch(branch: &str) -> Option<u64> {
+    let (prefix, rest) = branch.split_once('/')?;
+    if prefix != "mintswarm"
+        && (prefix.is_empty() || !prefix.bytes().all(|c| c.is_ascii_lowercase()))
+    {
+        return None;
+    }
+    let (number, _) = rest.split_once('-')?;
+    if number.is_empty() || !number.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    number.parse().ok().filter(|n| *n > 0)
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` as seconds after the epoch.
+pub fn parse_utc(text: &str) -> Option<u64> {
+    let b = text.as_bytes();
+    let shape = b.len() == 20
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'Z';
+    if !shape {
+        return None;
+    }
+    let number = |from: usize, to: usize| -> Option<u64> {
+        let digits = text.get(from..to)?;
+        digits
+            .bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| digits.parse().ok())
+            .flatten()
+    };
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil, for years from 1970.
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted / 400;
+    let year_of_era = shifted - era * 400;
+    let month_index = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = (era * 146_097 + day_of_era).checked_sub(719_468)?;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branches_name_their_items() {
+        assert_eq!(item_of_branch("mintswarm/924-board"), Some(924));
+        assert_eq!(item_of_branch("feat/12-runner-stream-client"), Some(12));
+        assert_eq!(item_of_branch("fix/3-"), Some(3));
+        for branch in [
+            "master",
+            "feat/x-12",
+            "feat/12",
+            "Feat/12-x",
+            "feat1/12-x",
+            "/12-x",
+            "feat/-x",
+            "feat/0-x",
+            "feat/12a-x",
+            "mintswarm-glossary/12-x",
+        ] {
+            assert_eq!(item_of_branch(branch), None, "{branch}");
+        }
+    }
+
+    #[test]
+    fn times_round_trip() {
+        for secs in [0, 1_800_000_000, 1_700_000_000 + 86_399, 951_782_400] {
+            assert_eq!(parse_utc(&format_utc_seconds(secs)), Some(secs));
+        }
+        assert_eq!(parse_utc("2027-01-15T08:00:00"), None);
+        assert_eq!(parse_utc("2027-13-15T08:00:00Z"), None);
+        assert_eq!(parse_utc("1969-12-31T23:59:59Z"), None);
+    }
+
+    #[test]
+    fn closed_within_the_day() {
+        let now = 1_800_000_000;
+        let at = |ago: u64| format_utc_seconds(now - ago);
+        assert!(closed_within(Some(&at(23 * 3600)), now));
+        assert!(closed_within(Some(&at(86_400)), now));
+        assert!(!closed_within(Some(&at(25 * 3600)), now));
+        assert!(!closed_within(None, now));
+    }
+
+    #[test]
+    fn scopes_merge() {
+        let named = |numbers: &[u64]| Scope::Named(numbers.iter().copied().collect());
+        assert_eq!(named(&[1]).merge(named(&[2, 3])), named(&[1, 2, 3]));
+        assert_eq!(named(&[1]).merge(Scope::All), Scope::All);
+        assert_eq!(Scope::All.merge(named(&[1])), Scope::All);
+        assert!(Scope::All.covers(5));
+        assert!(!named(&[1]).covers(5));
+    }
+}
