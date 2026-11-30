@@ -386,7 +386,7 @@ fn project(value: &Value, path: &Path) -> Result<ProjectEntry, Error> {
 }
 
 /// Whether `repo` is `owner/name`: two non-empty parts without whitespace, split by one `/`.
-fn is_owner_and_name(repo: &str) -> bool {
+pub(crate) fn is_owner_and_name(repo: &str) -> bool {
     match repo.split_once('/') {
         Some((owner, name)) => [owner, name]
             .iter()

@@ -4,10 +4,19 @@ The scripts here run mintswarm's pipeline by hand while the Rust runner is being
 
 ## Project setup
 
-`project-setup.yaml` stands in for the setting the plane stores with a project's setup: the factory's branches, starting with `branches.work`, the work branch the factory integrates into (`master` here). It is read from the checkout, never at a ref, and is not part of `.mintswarm/config.yaml`, which itself lives on the work branch.
+`project-setup.yaml` stands in for the project record the plane will store (design #892 §4, §5.7): the project's repositories, trackers, factory definitions and settings locations, memory store and decision tracker. Each repository's `work_branch` is the branch the factory integrates into (`master` here). The file is read from the checkout, never at a ref, and is not part of `.mintswarm/config.yaml`, which itself lives on the work branch.
 
-- `project-setup.py work-branch` is its one reader outside Rust. The `whitespace` and `packs-check` gates run its `diff-check` and `packs-check` subcommands, which check against `origin/<work branch>`, `github/common.sh` wraps it as `msw_work_branch` for `push.sh`, and the Python tools in `github/` load it by path for their `--base` defaults and `land.py`'s base.
-- `load_project_setup` in `crates/config` is its schema: `branches` and `branches.work` are required, any other key is refused, and the name must be a valid branch name (`git check-ref-format refs/heads/<name>` accepts it, it does not start with `-` and it is not `HEAD`).
+- `project-setup.py` is its one reader outside Rust. Its `work-branch` prints the work branch, the `whitespace` and `packs-check` gates run its `diff-check` and `packs-check` subcommands, which check against `origin/<work branch>`, `github/common.sh` wraps it as `msw_work_branch` for `push.sh`, and the Python tools in `github/` load it by path for their `--base` defaults and `land.py`'s base. `load_setup()` returns the checked document.
+- `load_project_setup` in `crates/config` is its schema and returns the `ProjectRecord`. The root is a mapping with six keys, each required and checked in this order, and any other key is refused as `unknown key` at its path:
+  - `project`: a non-empty string, the project's id and name.
+  - `repositories`: a non-empty list of `{repo_key, repo, work_branch}`.
+  - `trackers`: a non-empty list of `{tracker_key, repo}`.
+  - `locations`: `definitions` and `settings`, each `{repo, ref, path}`.
+  - `memories`: `{backend: github-branch, repo, branch}`.
+  - `decision_tracker`: the `tracker_key` of one of the trackers.
+- A repo key or tracker key is one path component: not empty, not starting with `.`, with no `/` or NUL. A `repo` is `owner/name`. A location `path` is empty or `/`-separated segments none of which is empty, `.` or `..`. A branch name (`work_branch`, `ref`, `branch`) must be valid: `git check-ref-format refs/heads/<name>` accepts it, it does not start with `-` and it is not `HEAD`. A repo key, tracker key or `repo` already given in its list, the `repo` compared in ASCII lower case, is refused at the later entry. Every refusal names the key path it is at, such as `repositories[1].repo_key` or `decision_tracker`.
+- The file names none of the record's other fields, and the Rust reader fills them in as dogfood stand-ins, not settings: no owner, mode `owned`, weight 1, every host `github`, every tracker `tracking` with mapping `default`, and no installations.
+- The work branch `project-setup.py` reports is the one of the repository whose remote is the checkout's. With one repository it is that one's, without asking git. With several, it is the one whose `repo` matches the `owner/name` of `origin` in the setup file's directory, ignoring ASCII case; no origin or no match is refused at `repositories`.
 - Both readers run the case table `crates/config/tests/conformance/project-setup.json`: the Rust one in `crates/config/tests/setup.rs`, the Python one in `github/selftest.sh`.
 
 ## Lockstep with Rust

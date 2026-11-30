@@ -856,23 +856,34 @@ ps_case() {  # ps_case: run the scratch reader on its project-setup.yaml; sets p
   ps_rc=0
   ps_out="$(python3 -I "$ps_dir/project-setup.py" work-branch 2>"$sandbox/ps.err")" || ps_rc=$?
 }
-ps_names() {  # ps_names LIST: every name of LIST in the shared table gives what the table says
-  local list="$1" count i=0 name bad=0
+ps_names() {  # ps_names LIST: every name of LIST in the shared table, at each branch key, gives what the table says
+  local list="$1" count keys i k at path name bad=0
   count="$(jq --arg l "$list" '.[$l] | length' "$ps_table")"
+  keys="$(jq '.branch_keys | length' "$ps_table")"
   [ "$count" -gt 0 ] || { echo "$list is empty"; return 1; }
-  while [ "$i" -lt "$count" ]; do
-    name="$(jq -r --arg l "$list" --argjson i "$i" '.[$l][$i]' "$ps_table")"
-    # As a JSON string with every non-ASCII character escaped, so it reaches the name rule unchanged.
-    jq -n -a --arg n "$name" '{branches: {work: $n}}' > "$ps_dir/project-setup.yaml"
-    ps_case
-    if [ "$list" = valid_names ]; then
-      if [ "$ps_rc" -ne 0 ] || [ "$ps_out" != "$name" ]; then
-        printf '%s[%d]: exit %d, printed %s\n' "$list" "$i" "$ps_rc" "$ps_out"; cat "$sandbox/ps.err"; bad=1
+  [ "$keys" -gt 0 ] || { echo "branch_keys is empty"; return 1; }
+  k=0
+  while [ "$k" -lt "$keys" ]; do
+    at="$(jq -c --argjson k "$k" '.branch_keys[$k].at' "$ps_table")"
+    path="$(jq -r --argjson k "$k" '.branch_keys[$k].path' "$ps_table")"
+    i=0
+    while [ "$i" -lt "$count" ]; do
+      name="$(jq -r --arg l "$list" --argjson i "$i" '.[$l][$i]' "$ps_table")"
+      # As JSON with every non-ASCII character escaped, so the name reaches the name rule unchanged.
+      jq -a --argjson at "$at" --arg n "$name" '.base | setpath($at; $n)' "$ps_table" > "$ps_dir/project-setup.yaml"
+      ps_case
+      if [ "$list" = valid_names ]; then
+        if [ "$ps_rc" -ne 0 ]; then
+          printf '%s[%d] at %s: exit %d\n' "$list" "$i" "$path" "$ps_rc"; cat "$sandbox/ps.err"; bad=1
+        elif [ "$path" = "repositories[0].work_branch" ] && [ "$ps_out" != "$name" ]; then
+          printf '%s[%d] at %s: printed %s\n' "$list" "$i" "$path" "$ps_out"; bad=1
+        fi
+      elif [ "$ps_rc" -ne 2 ] || ! grep -qF "project-setup: $path: " "$sandbox/ps.err"; then
+        printf '%s[%d]: exit %d, not refused at %s\n' "$list" "$i" "$ps_rc" "$path"; cat "$sandbox/ps.err"; bad=1
       fi
-    elif [ "$ps_rc" -ne 2 ] || ! grep -qF "project-setup: branches.work: " "$sandbox/ps.err"; then
-      printf '%s[%d]: exit %d, not refused at branches.work\n' "$list" "$i" "$ps_rc"; cat "$sandbox/ps.err"; bad=1
-    fi
-    i=$((i + 1))
+      i=$((i + 1))
+    done
+    k=$((k + 1))
   done
   return "$bad"
 }
@@ -893,14 +904,65 @@ ps_documents() {  # every document in the shared table exits 2 naming its path
   done
   return "$bad"
 }
+ps_valid_documents() {  # every valid document in the shared table prints its work branch
+  local count i=0 want bad=0
+  count="$(jq '.valid_documents | length' "$ps_table")"
+  [ "$count" -gt 0 ] || { echo "valid_documents is empty"; return 1; }
+  while [ "$i" -lt "$count" ]; do
+    jq -j --argjson i "$i" '.valid_documents[$i].yaml' "$ps_table" > "$ps_dir/project-setup.yaml"
+    want="$(jq -r --argjson i "$i" '.valid_documents[$i].work_branch' "$ps_table")"
+    ps_case
+    if [ "$ps_rc" -ne 0 ] || [ "$ps_out" != "$want" ]; then
+      printf 'valid_documents[%d]: exit %d, printed %s\n' "$i" "$ps_rc" "$ps_out"; cat "$sandbox/ps.err"; bad=1
+    fi
+    i=$((i + 1))
+  done
+  return "$bad"
+}
 if [ -f "$ps_table" ]; then
-  check "project-setup.py prints every valid name of the shared table" ps_names valid_names
-  check "project-setup.py refuses every name git refuses, at branches.work" ps_names invalid_names
-  check "project-setup.py refuses -x and HEAD, which git accepts, at branches.work" ps_names invalid_by_rule
+  check "project-setup.py takes every valid name of the shared table at each branch key" ps_names valid_names
+  check "project-setup.py refuses every name git refuses, at each branch key" ps_names invalid_names
+  check "project-setup.py refuses -x and HEAD, which git accepts, at each branch key" ps_names invalid_by_rule
   check "project-setup.py refuses every document of the shared table at its path" ps_documents
+  check "project-setup.py loads every valid document of the shared table" ps_valid_documents
 else
   skip "the shared project-setup.json cases: no crates/ here"
 fi
+# Several repositories: the one whose repo is the checkout's origin, in the setup file's own directory.
+ps_sel="$sandbox/project-setup-selection"
+mkdir -p "$ps_sel"
+git init -q "$ps_sel"
+cp "$PS" "$ps_sel/project-setup.py"
+cat > "$ps_sel/project-setup.yaml" <<'EOF'
+project: acme
+repositories:
+  - { repo_key: acme--first, repo: acme/first, work_branch: master }
+  - { repo_key: acme--second, repo: acme/second, work_branch: develop }
+trackers:
+  - { tracker_key: acme--first, repo: acme/first }
+locations:
+  definitions: { repo: acme/first, ref: master, path: .mintswarm }
+  settings: { repo: acme/first, ref: master, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/first, branch: mintswarm-memories }
+decision_tracker: acme--first
+EOF
+ps_selected() {  # ps_selected: run the selection copy's work-branch from elsewhere; sets ps_rc and ps_out
+  ps_rc=0
+  ps_out="$(cd "$sandbox" && python3 -I "$ps_sel/project-setup.py" work-branch 2>"$sandbox/ps.err")" || ps_rc=$?
+}
+ps_refused_at_repositories() {  # the selection copy exits 2 naming repositories
+  ps_selected
+  if [ "$ps_rc" -ne 2 ] || ! grep -qF "project-setup: repositories: " "$sandbox/ps.err"; then
+    printf 'exit %d, printed %s\n' "$ps_rc" "$ps_out"; cat "$sandbox/ps.err"; return 1
+  fi
+}
+check "project-setup.py refuses several repositories at repositories without an origin" ps_refused_at_repositories
+git -C "$ps_sel" remote add origin https://github.com/Acme/Second.git
+ps_selected
+check "project-setup.py prints the work branch of the repository that is the checkout's origin" \
+  eq "$ps_rc $ps_out" "0 develop"
+git -C "$ps_sel" remote set-url origin git@github.com:acme/third.git
+check "project-setup.py refuses several repositories at repositories when none is the origin" ps_refused_at_repositories
 check "project-setup.py exits 2 on a usage error" exits_2 python3 -I "$PS"
 rm -f "$ps_dir/project-setup.yaml"
 check "project-setup.py exits 2 without its setup file" exits_2 python3 -I "$ps_dir/project-setup.py" work-branch
@@ -4424,7 +4486,18 @@ dev="$sandbox/dev-tools"
 mkdir -p "$dev"
 cp -R "$here" "$dev/github"
 cp "$here/../project-setup.py" "$dev/project-setup.py"
-printf 'branches:\n  work: develop\n' > "$dev/project-setup.yaml"
+cat > "$dev/project-setup.yaml" <<'EOF'
+project: mintswarm
+repositories:
+  - { repo_key: mintswarm--mintswarm, repo: mintswarm/mintswarm, work_branch: develop }
+trackers:
+  - { tracker_key: mintswarm--mintswarm, repo: mintswarm/mintswarm }
+locations:
+  definitions: { repo: mintswarm/mintswarm, ref: develop, path: .mintswarm }
+  settings: { repo: mintswarm/mintswarm, ref: develop, path: .mintswarm }
+memories: { backend: github-branch, repo: mintswarm/mintswarm, branch: mintswarm-memories }
+decision_tracker: mintswarm--mintswarm
+EOF
 check "the copy's project-setup.py prints develop" eq "$(python3 -I "$dev/project-setup.py" work-branch)" develop
 
 back="$PWD"

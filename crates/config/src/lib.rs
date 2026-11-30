@@ -1,8 +1,8 @@
 //! Loaders for mintswarm's YAML configuration: the repository config `.mintswarm/config.yaml`,
 //! the runner config, the control plane's `mintswarm.yaml`, the capability probe definitions, the
 //! activity rules, which share one schema between the runner's defaults and `metrics.activity` in
-//! the repository config, and the project setup file ([`load_project_setup`]), which names the
-//! factory's branches.
+//! the repository config, and the project setup file ([`load_project_setup`]), the dogfood
+//! stand-in for the project record.
 //!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
 //! it, and the repository config is then checked as the dogfood floors check it.

@@ -1,16 +1,40 @@
 #!/usr/bin/env python3
-"""Read the project setup: the factory's branches, starting with the work branch.
+"""Read the project setup: the dogfood stand-in for the project record.
 
     project-setup.py work-branch    print the work branch
     project-setup.py diff-check     git diff --check origin/<work branch>...HEAD
     project-setup.py packs-check    packs/pack.py check --base origin/<work branch>
 
 The setup is project-setup.yaml beside this script, read from the checkout
-and never at a ref, with `yq -o=json . FILE`. It is a mapping with one key,
-`branches`, itself a mapping with one key, `work`: the work branch, the branch
-the factory integrates into. Any other key is refused, and so is a value that
-is not a string. A name is valid when it does not start with `-`, is not
-`HEAD`, and `git check-ref-format refs/heads/<name>` accepts it.
+and never at a ref, with `yq -o=json . FILE`. It stands in for the project
+record (design #892 §4, §5.7) and is a mapping with six keys, each required,
+checked in this order:
+
+    project           a non-empty string
+    repositories      a non-empty list of {repo_key, repo, work_branch}
+    trackers          a non-empty list of {tracker_key, repo}
+    locations         {definitions, settings}, each {repo, ref, path}
+    memories          {backend: github-branch, repo, branch}
+    decision_tracker  the tracker_key of one of the trackers
+
+Each mapping's type is checked first, then its keys: any other key is refused
+as `unknown key` at its path, and a value of the wrong type at its own path.
+A repo key or tracker key is one path component: not empty, not starting
+with `.`, with no `/` or NUL. A repo is `owner/name`: two non-empty parts
+without whitespace, split by one `/`. A location path is empty or
+`/`-separated segments none of which is empty, `.` or `..`. A branch name
+(work_branch, ref, branch) is valid when it does not start with `-`, is not
+`HEAD`, and `git check-ref-format refs/heads/<name>` accepts it. After an
+entry's own checks, a repo key or tracker key already given is refused at the
+entry's key, and a repo already given, compared in ASCII lower case, at its
+repo.
+
+The work branch is the one of the repository whose remote is the checkout's.
+When the file lists one repository it is that one's, without asking git.
+With several, `git -C <this file's directory> remote get-url origin` names
+the remote: a trailing `/` and `.git` are dropped, and its last two segments,
+split on `/` or `:`, give `owner/name`, matched against each repo ignoring
+ASCII case. No origin, or no match, is refused at `repositories`.
 
 This is the one reader of the file outside Rust, where crates/config's
 load_project_setup is its schema; the case table
@@ -22,7 +46,8 @@ read the work branch and then run the check against origin/<work branch> from
 the current directory, the repository root; common.sh wraps work-branch as
 msw_work_branch; and the Python tools load this script by path with
 importlib.util, without writing bytecode, and call work_branch(), which raises
-SetupError naming the key path on any failure.
+SetupError naming the key path on any failure. load_setup() returns the
+checked document.
 
 work-branch exits 0 with the name on stdout. diff-check and packs-check exit
 with the check's status, or 1 when it cannot be started. All three exit 2 on a
@@ -38,6 +63,14 @@ from pathlib import Path
 SETUP = Path(__file__).with_name("project-setup.yaml")
 USAGE = "usage: project-setup.py work-branch|diff-check|packs-check"
 PACK = Path(__file__).with_name("packs") / "pack.py"
+ROOT_KEYS = (
+    "project",
+    "repositories",
+    "trackers",
+    "locations",
+    "memories",
+    "decision_tracker",
+)
 
 
 class SetupError(Exception):
@@ -91,26 +124,184 @@ def only_keys(mapping: dict, prefix: str, keys: tuple) -> None:
             raise SetupError(f"{prefix}{key}", "unknown key")
 
 
-def work_branch(path: Path = SETUP) -> str:
-    """The work branch the setup at PATH names; SetupError when it cannot be read."""
-    setup = load(path)
-    if not isinstance(setup, dict):
-        raise SetupError("", "the project setup must be a mapping")
-    only_keys(setup, "", ("branches",))
-    if "branches" not in setup:
-        raise SetupError("branches", "is missing")
-    branches = setup["branches"]
-    if not isinstance(branches, dict):
-        raise SetupError("branches", "must be a mapping")
-    only_keys(branches, "branches.", ("work",))
-    if "work" not in branches:
-        raise SetupError("branches.work", "is missing")
-    name = branches["work"]
-    if not isinstance(name, str):
-        raise SetupError("branches.work", "must be a string")
+def join(prefix: str, key: str) -> str:
+    return f"{prefix}.{key}" if prefix else key
+
+
+def mapping(value, path: str, message: str = "must be a mapping") -> dict:
+    if not isinstance(value, dict):
+        raise SetupError(path, message)
+    return value
+
+
+def field(mapping: dict, prefix: str, key: str):
+    """The value of KEY in MAPPING, refused at its path when it is missing."""
+    if key not in mapping:
+        raise SetupError(join(prefix, key), "is missing")
+    return mapping[key]
+
+
+def string(value, path: str) -> str:
+    if not isinstance(value, str):
+        raise SetupError(path, "must be a string")
+    return value
+
+
+def non_empty_list(value, path: str) -> list:
+    if not isinstance(value, list):
+        raise SetupError(path, "must be a list")
+    if not value:
+        raise SetupError(path, "must not be empty")
+    return value
+
+
+def valid_key(key: str) -> bool:
+    """Whether KEY is one path component, the rule of repo keys and tracker keys."""
+    return key != "" and not key.startswith(".") and "/" not in key and "\0" not in key
+
+
+def owner_and_name(repo: str) -> bool:
+    """Whether REPO is `owner/name`: two non-empty parts without whitespace, split by one `/`."""
+    owner, slash, name = repo.partition("/")
+    if not slash:
+        return False
+    return all(part and not any(c in part for c in "/ \t\n\r") for part in (owner, name))
+
+
+def location_path(path: str) -> bool:
+    """Whether PATH is empty or `/`-separated segments, none empty, `.` or `..`."""
+    return path == "" or all(s not in ("", ".", "..") for s in path.split("/"))
+
+
+ASCII_LOWER = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
+
+
+def fold(text: str) -> str:
+    """TEXT with A-Z in lower case and nothing else changed, as Rust's to_ascii_lowercase."""
+    return text.translate(ASCII_LOWER)
+
+
+def check_branch(value, path: str) -> str:
+    name = string(value, path)
     if not valid_branch(name):
-        raise SetupError("branches.work", "is not a valid branch name")
+        raise SetupError(path, "is not a valid branch name")
     return name
+
+
+def check_key(value, path: str, what: str) -> str:
+    key = string(value, path)
+    if not valid_key(key):
+        raise SetupError(path, f"is not a {what}")
+    return key
+
+
+def check_repo(value, path: str) -> str:
+    repo = string(value, path)
+    if not owner_and_name(repo):
+        raise SetupError(path, "must be owner/name")
+    return repo
+
+
+def check_entries(value, path: str, key: str, what: str, noun: str, branch_keys: tuple) -> list:
+    """The non-empty list at PATH: each entry a mapping of KEY (a WHAT), `repo` and the
+    branch-valued BRANCH_KEYS, and neither its KEY nor its `repo` (a NOUN) given before."""
+    entries = non_empty_list(value, path)
+    for i, entry in enumerate(entries):
+        at = f"{path}[{i}]"
+        mapping(entry, at)
+        only_keys(entry, f"{at}.", (key, "repo") + branch_keys)
+        check_key(field(entry, at, key), f"{at}.{key}", what)
+        check_repo(field(entry, at, "repo"), f"{at}.repo")
+        for branch in branch_keys:
+            check_branch(field(entry, at, branch), f"{at}.{branch}")
+        earlier = entries[:i]
+        if any(e[key] == entry[key] for e in earlier):
+            raise SetupError(f"{at}.{key}", f"is a {what} already given")
+        if any(fold(e["repo"]) == fold(entry["repo"]) for e in earlier):
+            raise SetupError(f"{at}.repo", f"is a {noun} already given")
+    return entries
+
+
+def check_location(value, path: str) -> None:
+    location = mapping(value, path)
+    only_keys(location, f"{path}.", ("repo", "ref", "path"))
+    check_repo(field(location, path, "repo"), f"{path}.repo")
+    check_branch(field(location, path, "ref"), f"{path}.ref")
+    if not location_path(string(field(location, path, "path"), f"{path}.path")):
+        raise SetupError(
+            f"{path}.path",
+            "is not empty or a relative path without empty, `.` or `..` segments",
+        )
+
+
+def load_setup(path: Path = SETUP) -> dict:
+    """The setup at PATH, checked as load_project_setup checks it; SetupError if refused."""
+    setup = mapping(load(path), "", "the project setup must be a mapping")
+    only_keys(setup, "", ROOT_KEYS)
+    project = string(field(setup, "", "project"), "project")
+    if project == "":
+        raise SetupError("project", "must not be empty")
+
+    check_entries(
+        field(setup, "", "repositories"),
+        "repositories",
+        "repo_key",
+        "repo key",
+        "repository",
+        ("work_branch",),
+    )
+    trackers = check_entries(field(setup, "", "trackers"), "trackers", "tracker_key", "tracker key", "tracker", ())
+    locations = mapping(field(setup, "", "locations"), "locations")
+    only_keys(locations, "locations.", ("definitions", "settings"))
+    for name in ("definitions", "settings"):
+        check_location(field(locations, "locations", name), f"locations.{name}")
+    memories = mapping(field(setup, "", "memories"), "memories")
+    only_keys(memories, "memories.", ("backend", "repo", "branch"))
+    if string(field(memories, "memories", "backend"), "memories.backend") != "github-branch":
+        raise SetupError("memories.backend", "must be github-branch")
+    check_repo(field(memories, "memories", "repo"), "memories.repo")
+    check_branch(field(memories, "memories", "branch"), "memories.branch")
+    decision = check_key(field(setup, "", "decision_tracker"), "decision_tracker", "tracker key")
+    if not any(tracker["tracker_key"] == decision for tracker in trackers):
+        raise SetupError("decision_tracker", "is not one of the trackers")
+    return setup
+
+
+def origin_repo(directory: Path) -> str:
+    """The `owner/name` of the origin remote of the checkout at DIRECTORY, or ""."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(directory), "remote", "get-url", "origin"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return ""
+    if done.returncode != 0:
+        return ""
+    url = done.stdout.strip().rstrip("/")
+    if url.endswith(".git"):
+        url = url[: -len(".git")]
+    parts = url.replace(":", "/").split("/")
+    if len(parts) < 2 or not parts[-2] or not parts[-1]:
+        return ""
+    return f"{parts[-2]}/{parts[-1]}"
+
+
+def work_branch(path: Path = SETUP) -> str:
+    """The work branch of the checkout's repository in the setup at PATH; SetupError when
+    it cannot be read or no repository is the checkout's."""
+    repositories = load_setup(path)["repositories"]
+    if len(repositories) == 1:
+        return repositories[0]["work_branch"]
+    origin = origin_repo(Path(path).parent)
+    if not origin:
+        raise SetupError("repositories", "the checkout has no origin to choose by")
+    for repository in repositories:
+        if fold(repository["repo"]) == fold(origin):
+            return repository["work_branch"]
+    raise SetupError("repositories", f"no repository is the checkout's origin {origin}")
 
 
 def check_command(action: str, name: str) -> list:

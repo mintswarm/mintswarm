@@ -1,5 +1,72 @@
 {
-  "_comment": "The project setup cases both readers run: crates/config's load_project_setup and BranchName::is_valid in crates/config/tests/setup.rs, and .mintswarm/dogfood/project-setup.py in .mintswarm/dogfood/github/selftest.sh. A valid name passes git check-ref-format refs/heads/<name>, does not start with - and is not HEAD. Each document fails at its path, empty for the root.",
+  "_comment": "The project setup cases both readers run: crates/config's load_project_setup and BranchName::is_valid in crates/config/tests/setup.rs, and .mintswarm/dogfood/project-setup.py in .mintswarm/dogfood/github/selftest.sh. base is the committed setup's shape. Each name of valid_names, invalid_names and invalid_by_rule is set in turn at every branch_keys entry's at in base: a valid name loads, and at repositories[0].work_branch is the work branch; any other is refused at the entry's path. A valid name passes git check-ref-format refs/heads/<name>, does not start with - and is not HEAD. Each valid_documents entry loads with its work_branch. Each documents entry holds exactly one fault, so that the order in which a reader meets unknown keys never matters, and is refused at its path, empty for the root.",
+  "base": {
+    "project": "mintswarm",
+    "repositories": [
+      {
+        "repo_key": "mintswarm--mintswarm",
+        "repo": "mintswarm/mintswarm",
+        "work_branch": "master"
+      }
+    ],
+    "trackers": [
+      {
+        "tracker_key": "mintswarm--mintswarm",
+        "repo": "mintswarm/mintswarm"
+      }
+    ],
+    "locations": {
+      "definitions": {
+        "repo": "mintswarm/mintswarm",
+        "ref": "master",
+        "path": ".mintswarm"
+      },
+      "settings": {
+        "repo": "mintswarm/mintswarm",
+        "ref": "master",
+        "path": ".mintswarm"
+      }
+    },
+    "memories": {
+      "backend": "github-branch",
+      "repo": "mintswarm/mintswarm",
+      "branch": "mintswarm-memories"
+    },
+    "decision_tracker": "mintswarm--mintswarm"
+  },
+  "branch_keys": [
+    {
+      "at": [
+        "repositories",
+        0,
+        "work_branch"
+      ],
+      "path": "repositories[0].work_branch"
+    },
+    {
+      "at": [
+        "locations",
+        "definitions",
+        "ref"
+      ],
+      "path": "locations.definitions.ref"
+    },
+    {
+      "at": [
+        "locations",
+        "settings",
+        "ref"
+      ],
+      "path": "locations.settings.ref"
+    },
+    {
+      "at": [
+        "memories",
+        "branch"
+      ],
+      "path": "memories.branch"
+    }
+  ],
   "valid_names": [
     "master",
     "develop",
@@ -9,7 +76,7 @@
     "a@b",
     "a/@",
     "HEAD/x",
-    "é",
+    "\u00e9",
     "a\u0085b"
   ],
   "invalid_names": [
@@ -40,41 +107,343 @@
     "-x",
     "HEAD"
   ],
+  "valid_documents": [
+    {
+      "name": "the committed setup's shape",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "work_branch": "master"
+    },
+    {
+      "name": "settings at the root of a settings branch in another repository",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/settings\", \"ref\": \"mintswarm-settings\", \"path\": \"\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "work_branch": "master"
+    },
+    {
+      "name": "two trackers whose repos differ only in non-ASCII case",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"a--e1\", \"repo\": \"a/\u00e9\"}, {\"tracker_key\": \"a--e2\", \"repo\": \"a/\u00c9\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"a--e1\"\n",
+      "work_branch": "master"
+    }
+  ],
   "documents": [
     {
-      "name": "no branches",
-      "yaml": "{}\n",
-      "path": "branches"
-    },
-    {
-      "name": "no work branch",
-      "yaml": "branches: {}\n",
-      "path": "branches.work"
-    },
-    {
-      "name": "a work branch that is not a string",
-      "yaml": "branches:\n  work: [master]\n",
-      "path": "branches.work"
-    },
-    {
-      "name": "an unknown key at the root",
-      "yaml": "branches:\n  work: master\nmemories: notes\n",
-      "path": "memories"
-    },
-    {
-      "name": "an unknown key under branches",
-      "yaml": "branches:\n  work: master\n  memories: notes\n",
-      "path": "branches.memories"
-    },
-    {
       "name": "a root that is not a mapping",
-      "yaml": "- master\n",
+      "yaml": "- mintswarm\n",
       "path": ""
     },
     {
-      "name": "branches that are not a mapping",
-      "yaml": "branches: master\n",
+      "name": "the old shape alone",
+      "yaml": "branches:\n  work: master\n",
       "path": "branches"
+    },
+    {
+      "name": "the old shape beside a full document",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\nbranches:\n  work: master\n",
+      "path": "branches"
+    },
+    {
+      "name": "an unknown key at the root",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\nowner: \"mintswarm\"\n",
+      "path": "owner"
+    },
+    {
+      "name": "an unknown key in a repository",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\", \"host\": \"github\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[0].host"
+    },
+    {
+      "name": "an unknown key in a tracker",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"role\": \"tracking\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[0].role"
+    },
+    {
+      "name": "an unknown key under locations",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"memories\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.memories"
+    },
+    {
+      "name": "an unknown key in a location",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\", \"host\": \"github\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.definitions.host"
+    },
+    {
+      "name": "an unknown key under memories",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\", \"path\": \".mintswarm\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "memories.path"
+    },
+    {
+      "name": "no project",
+      "yaml": "repositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "project"
+    },
+    {
+      "name": "no repositories",
+      "yaml": "project: \"mintswarm\"\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories"
+    },
+    {
+      "name": "no trackers",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers"
+    },
+    {
+      "name": "no locations",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations"
+    },
+    {
+      "name": "no memories",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "memories"
+    },
+    {
+      "name": "no decision_tracker",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\n",
+      "path": "decision_tracker"
+    },
+    {
+      "name": "an empty project",
+      "yaml": "project: \"\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "project"
+    },
+    {
+      "name": "a project that is not a string",
+      "yaml": "project: [\"mintswarm\"]\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "project"
+    },
+    {
+      "name": "empty repositories",
+      "yaml": "project: \"mintswarm\"\nrepositories: []\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories"
+    },
+    {
+      "name": "repositories that are not a list",
+      "yaml": "project: \"mintswarm\"\nrepositories: \"mintswarm--mintswarm\"\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories"
+    },
+    {
+      "name": "one of the repositories that is not a mapping",
+      "yaml": "project: \"mintswarm\"\nrepositories: [\"mintswarm--mintswarm\"]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[0]"
+    },
+    {
+      "name": "empty trackers",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: []\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers"
+    },
+    {
+      "name": "trackers that are not a list",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: \"mintswarm--mintswarm\"\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers"
+    },
+    {
+      "name": "one of the trackers that is not a mapping",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [\"mintswarm--mintswarm\"]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[0]"
+    },
+    {
+      "name": "a repository with no repo_key",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[0].repo_key"
+    },
+    {
+      "name": "a repository with no repo",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[0].repo"
+    },
+    {
+      "name": "a repository with no work_branch",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[0].work_branch"
+    },
+    {
+      "name": "a tracker with no tracker_key",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[0].tracker_key"
+    },
+    {
+      "name": "a tracker with no repo",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[0].repo"
+    },
+    {
+      "name": "the repo key ''",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[0].repo_key"
+    },
+    {
+      "name": "the tracker key ''",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[0].tracker_key"
+    },
+    {
+      "name": "the repo key '.x'",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \".x\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[0].repo_key"
+    },
+    {
+      "name": "the tracker key '.x'",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \".x\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[0].tracker_key"
+    },
+    {
+      "name": "the repo key 'a/b'",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"a/b\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[0].repo_key"
+    },
+    {
+      "name": "the tracker key 'a/b'",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"a/b\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[0].tracker_key"
+    },
+    {
+      "name": "repositories[0].repo 'mintswarm', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[0].repo"
+    },
+    {
+      "name": "repositories[0].repo 'a/b/c', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"a/b/c\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[0].repo"
+    },
+    {
+      "name": "repositories[0].repo 'a b/c', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"a b/c\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[0].repo"
+    },
+    {
+      "name": "trackers[0].repo 'mintswarm', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[0].repo"
+    },
+    {
+      "name": "trackers[0].repo 'a/b/c', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"a/b/c\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[0].repo"
+    },
+    {
+      "name": "trackers[0].repo 'a b/c', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"a b/c\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[0].repo"
+    },
+    {
+      "name": "locations.definitions.repo 'mintswarm', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.definitions.repo"
+    },
+    {
+      "name": "locations.definitions.repo 'a/b/c', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"a/b/c\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.definitions.repo"
+    },
+    {
+      "name": "locations.definitions.repo 'a b/c', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"a b/c\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.definitions.repo"
+    },
+    {
+      "name": "memories.repo 'mintswarm', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "memories.repo"
+    },
+    {
+      "name": "memories.repo 'a/b/c', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"a/b/c\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "memories.repo"
+    },
+    {
+      "name": "memories.repo 'a b/c', not owner/name",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"a b/c\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "memories.repo"
+    },
+    {
+      "name": "a duplicate repo key",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}, {\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/tenets\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[1].repo_key"
+    },
+    {
+      "name": "a duplicate repository in another case",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}, {\"repo_key\": \"mintswarm--other\", \"repo\": \"MintSwarm/MintSwarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "repositories[1].repo"
+    },
+    {
+      "name": "a duplicate tracker key",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}, {\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/tenets\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[1].tracker_key"
+    },
+    {
+      "name": "a duplicate tracker repo in another case",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}, {\"tracker_key\": \"mintswarm--other\", \"repo\": \"MintSwarm/MintSwarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "trackers[1].repo"
+    },
+    {
+      "name": "locations that are not a mapping",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: \".mintswarm\"\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations"
+    },
+    {
+      "name": "no definitions location",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.definitions"
+    },
+    {
+      "name": "no settings location",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.settings"
+    },
+    {
+      "name": "a location with no ref",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.definitions.ref"
+    },
+    {
+      "name": "the location path '../x'",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \"../x\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.definitions.path"
+    },
+    {
+      "name": "the location path '/abs'",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \"/abs\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.definitions.path"
+    },
+    {
+      "name": "the location path 'a//b'",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \"a//b\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.definitions.path"
+    },
+    {
+      "name": "the location path '.'",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.definitions.path"
+    },
+    {
+      "name": "a location path that is not a string",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": [\".mintswarm\"]}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "locations.settings.path"
+    },
+    {
+      "name": "an unknown memory backend",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-wiki\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "memories.backend"
+    },
+    {
+      "name": "a memory store with no branch",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\"}\ndecision_tracker: \"mintswarm--mintswarm\"\n",
+      "path": "memories.branch"
+    },
+    {
+      "name": "a decision tracker that is not a tracker",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--other\"\n",
+      "path": "decision_tracker"
+    },
+    {
+      "name": "a decision tracker that is not a tracker key",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \".x\"\n",
+      "path": "decision_tracker"
+    },
+    {
+      "name": "a decision tracker that is not a string",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: [\"mintswarm--mintswarm\"]\n",
+      "path": "decision_tracker"
     }
   ]
 }
