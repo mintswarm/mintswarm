@@ -4,8 +4,9 @@
 //! write level.
 //! The App's private key is read from the key store its configuration names, for each JWT, and
 //! dropped after signing; or [`TokenClient::with_app_key`] holds it in memory as
-//! [`SecretBytes`], with the App id as the JWT's issuer. [`FieldClient`] and
-//! [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
+//! [`SecretBytes`], with the App id as the JWT's issuer. [`BotIdentity`] resolves the bee's bot
+//! login and noreply e-mail from its role config, without its key or a token. [`FieldClient`]
+//! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
 //!
 //! [`GitHubReads`] is the read-only view of one repository, design §9 "Reads and writes":
@@ -57,6 +58,7 @@ mod comments;
 mod config;
 mod etag;
 mod fields;
+mod identity;
 mod jwt;
 mod key_store;
 mod limit;
@@ -78,6 +80,7 @@ pub use catalogue::GitHubFieldCatalogue;
 pub use comments::{CommentClient, CommentError, PROBE_MARGIN};
 pub use config::{AppConfig, ConfigError, KeyStore};
 pub use fields::{FieldClient, FieldPass};
+pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
