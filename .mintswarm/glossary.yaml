@@ -367,3 +367,15 @@ terms:
     kind: "project"
     see: ["command"]
     refs: ["crates/rules/src/command.rs"]
+
+  - term: "artefact kind"
+    definition: >-
+      The closed kind of a document the pipeline writes for a work item: one value of the
+      ArtefactKind enum in the runner/v1 protos, either approvable (analysis, design, plan,
+      decomposition) or evidence (assessment, handoff, address, gates, review, landing, and
+      decision, which holds a decision record).
+    kind: "project"
+    see: ["assessment", "decision record", "stage"]
+    not: ["selection"]
+    refs: ["api/proto/mintswarm/runner/v1", ".mintswarm/stages.md"]
+    symbols: ["ArtefactKind"]
