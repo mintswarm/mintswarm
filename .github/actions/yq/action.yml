@@ -1,0 +1,49 @@
+name: yq
+description: >-
+  Puts yq at the given version on PATH. Restores the binary from the Actions cache and, on a miss,
+  builds it with go install through the Go module proxy, verified against the checksum database.
+inputs:
+  version:
+    description: The yq version to install, for example v4.45.1.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Restore yq ${{ inputs.version }} from the cache
+      id: cache
+      uses: actions/cache@v5
+      with:
+        path: ${{ runner.temp }}/yq-bin
+        key: yq-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}
+    - name: Install yq ${{ inputs.version }} through the Go module proxy
+      if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+      env:
+        VERSION: ${{ inputs.version }}
+        GOBIN: ${{ runner.temp }}/yq-bin
+        # proxy.golang.org only, with no direct fallback to GitHub, and every module checked against
+        # sum.golang.org: the variables that could turn that check off are cleared.
+        GOPROXY: https://proxy.golang.org
+        GOSUMDB: sum.golang.org
+        GONOSUMDB: ""
+        GONOSUMCHECK: ""
+        GOPRIVATE: ""
+        GOINSECURE: ""
+        GOFLAGS: ""
+      shell: bash
+      run: |
+        set -euo pipefail
+        go version
+        go install "github.com/mikefarah/yq/v4@$VERSION"
+    - name: Check yq ${{ inputs.version }}
+      env:
+        VERSION: ${{ inputs.version }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "$RUNNER_TEMP/yq-bin" >>"$GITHUB_PATH"
+        out=$("$RUNNER_TEMP/yq-bin/yq" --version)
+        echo "$out"
+        case "$out" in
+          *" version $VERSION") ;;
+          *) echo "yq: expected version $VERSION" >&2; exit 1 ;;
+        esac
