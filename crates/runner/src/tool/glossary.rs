@@ -24,11 +24,11 @@
 //! the other entries' text stay as they are, and a PR's diff shows only what changed.
 //!
 //! `--changes-from` takes the changes from an approved stage artefact instead (a design document
-//! or a plan): its `## Glossary` section, as `.mintswarm/stages.md` defines it, holds either the
-//! line `None.` or one fenced `yaml` block in the changes file's format. The section is read
-//! before anything else, token included: `None.`, an empty section or none at all prints that
-//! there is nothing to propose and exits 0, committing and pushing nothing; more than one block,
-//! or text that is neither, is a usage error naming the problem.
+//! or a plan): its `## Glossary` section, as `.mintswarm/stages/fragments/glossary.md` defines
+//! it, holds either the line `None.` or one fenced `yaml` block in the changes file's format. The
+//! section is read before anything else, token included: `None.`, an empty section or none at all
+//! prints that there is nothing to propose and exits 0, committing and pushing nothing; more than
+//! one block, or text that is neither, is a usage error naming the problem.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;

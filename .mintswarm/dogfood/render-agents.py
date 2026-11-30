@@ -9,15 +9,27 @@ definition in .mintswarm/stages/<stage>.md (README.md excepted):
     description: mintswarm plan stage. ...
     capabilities: [read, search, shell]
     tier: strong
+    includes: [glossary]
     ---
     <instructions>
 
 and writes .claude/agents/msw-<stage>.md, mapping capabilities to Claude tool
-names and the tier to a Claude model. The body is copied byte for byte.
-The frontmatter is a YAML subset: flat `key: value` lines with literal values,
-and an inline `capabilities: [a, b]` list; blank lines and `#` comments are
-ignored. `description` is written out as a double-quoted YAML scalar. The
-vocabulary is documented in .mintswarm/stages/README.md.
+names and the tier to a Claude model. The body is copied byte for byte, with
+each included fragment spliced in. The frontmatter is a YAML subset: flat
+`key: value` lines with literal values, and inline `capabilities: [a, b]` and
+`includes: [a, b]` lists; blank lines and `#` comments are ignored.
+`description` is written out as a double-quoted YAML scalar. The vocabulary is
+documented in .mintswarm/stages/README.md.
+
+A fragment is .mintswarm/stages/fragments/<name>.md, plain Markdown without
+frontmatter. A stage's `includes` (optional, possibly empty) names the
+fragments it takes. Each replaces the marker line `<!-- fragment: <name> -->`
+in the body when there is one, and is otherwise appended after the body, in
+`includes` order, after a blank line; a fragment's trailing line ends are
+dropped and one newline ends it. These are source errors: an included fragment
+with no file, a name included twice, a marker for a fragment the stage does
+not include or a marker given twice, a fragment with frontmatter, and a
+fragment file no stage includes.
 
 The renderer owns .claude/agents/msw-*.md and nothing else in .claude/agents/.
 Without arguments it writes every rendered file and removes msw-*.md files
@@ -28,6 +40,7 @@ sources are unusable. Standard library only.
 """
 
 import difflib
+import re
 import sys
 import unicodedata
 from pathlib import Path
@@ -50,6 +63,10 @@ TIERS = {
     "light": "haiku",
 }
 KEYS = ("name", "description", "capabilities", "tier")
+OPTIONAL_KEYS = ("includes",)
+LISTS = ("capabilities", "includes")
+FRAGMENT_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+MARKER = re.compile(r"<!-- fragment: (.*) -->")
 
 
 class SourceError(Exception):
@@ -89,11 +106,11 @@ def parse(path: Path) -> dict:
         key, sep, value = stripped.partition(": ")
         if not sep:
             raise SourceError(f"{where}:{index + 1}: expected 'key: value'")
-        if key not in KEYS:
+        if key not in KEYS + OPTIONAL_KEYS:
             raise SourceError(f"{where}:{index + 1}: unknown key {key!r}")
         if key in fields:
             raise SourceError(f"{where}:{index + 1}: duplicate key {key!r}")
-        if key == "capabilities" and value.startswith("[") and value.endswith("]"):
+        if key in LISTS and value.startswith("[") and value.endswith("]"):
             items = [item.strip() for item in value[1:-1].split(",")]
             value = [item for item in items if item]
         fields[key] = value
@@ -126,6 +143,14 @@ def parse(path: Path) -> dict:
         raise SourceError(f"{where}: unknown capabilities: {', '.join(unknown)}")
     if fields["tier"] not in TIERS:
         raise SourceError(f"{where}: unknown tier {fields['tier']!r}")
+    includes = fields.setdefault("includes", [])
+    if not isinstance(includes, list):
+        raise SourceError(f"{where}: includes must be a [ ] list")
+    for name in includes:
+        if not FRAGMENT_NAME.fullmatch(name):
+            raise SourceError(f"{where}: {name!r} is not a fragment name (lower-case letters, digits and '-')")
+        if includes.count(name) > 1:
+            raise SourceError(f"{where}: fragment {name!r} is included twice")
     fields["body"] = body
     return fields
 
@@ -135,13 +160,68 @@ def quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def fragments_dir() -> Path:
+    # Derived from SOURCES at each call: readiness/check.py points SOURCES at a copy.
+    return SOURCES / "fragments"
+
+
+def load_fragments() -> dict:
+    """Return each fragment's name and text, its trailing line ends dropped."""
+    fragments = {}
+    for path in sorted(fragments_dir().glob("*.md")):
+        where = rel(path)
+        if not FRAGMENT_NAME.fullmatch(path.stem):
+            raise SourceError(f"{where}: {path.stem!r} is not a fragment name (lower-case letters, digits and '-')")
+        text = read_text(path)
+        if text.split("\n", 1)[0].removesuffix("\r") == "---":
+            raise SourceError(f"{where}: a fragment must not have frontmatter")
+        fragments[path.stem] = text.rstrip("\r\n")
+    return fragments
+
+
+def splice(stage: dict, path: Path, fragments: dict) -> str:
+    """Return the stage's body with its included fragments spliced in."""
+    where = rel(path)
+    includes = stage["includes"]
+    for name in includes:
+        if name not in fragments:
+            raise SourceError(
+                f"{where}: includes fragment {name!r}, but {rel(fragments_dir() / (name + '.md'))} does not exist"
+            )
+    lines = stage["body"].split("\n")
+    placed = []
+    for index, line in enumerate(lines):
+        match = MARKER.fullmatch(line.removesuffix("\r"))
+        if not match:
+            continue
+        name = match.group(1)
+        if name not in includes:
+            raise SourceError(f"{where}:{index + 1}: marker for fragment {name!r}, which is not in includes")
+        if name in placed:
+            raise SourceError(f"{where}:{index + 1}: second marker for fragment {name!r}")
+        placed.append(name)
+        ending = "\r" if line.endswith("\r") else ""
+        lines[index] = fragments[name] + ending
+    body = "\n".join(lines)
+    rest = [name for name in includes if name not in placed]
+    if rest:
+        body = body.rstrip("\n") + "\n"
+        for name in rest:
+            body += "\n" + fragments[name] + "\n"
+    return body
+
+
 def render(stage: dict) -> str:
     tools = {tool for cap in stage["capabilities"] for tool in CAPABILITIES[cap]}
     ordered = [tool for tool in TOOL_ORDER if tool in tools]
     name = stage["name"]
+    sources = " and ".join(
+        [f".mintswarm/stages/{name}.md"]
+        + [f".mintswarm/stages/fragments/{fragment}.md" for fragment in stage["includes"]]
+    )
     return (
         "---\n"
-        f"# Generated from .mintswarm/stages/{name}.md by {SCRIPT}; do not edit.\n"
+        f"# Generated from {sources} by {SCRIPT}; do not edit.\n"
         f"name: msw-{name}\n"
         f"description: {quote(stage['description'])}\n"
         f"tools: {', '.join(ordered)}\n"
@@ -155,7 +235,18 @@ def load() -> dict:
     sources = sorted(p for p in SOURCES.glob("*.md") if p.name != "README.md")
     if not sources:
         raise SourceError(f"no stage definitions in {rel(SOURCES)}")
-    return {TARGET / f"msw-{p.stem}.md": render(parse(p)) for p in sources}
+    fragments = load_fragments()
+    rendered = {}
+    used = set()
+    for path in sources:
+        stage = parse(path)
+        stage["body"] = splice(stage, path, fragments)
+        used.update(stage["includes"])
+        rendered[TARGET / f"msw-{path.stem}.md"] = render(stage)
+    for name in fragments:
+        if name not in used:
+            raise SourceError(f"{rel(fragments_dir() / (name + '.md'))}: fragment {name!r} is included by no stage")
+    return rendered
 
 
 def check(rendered: dict) -> int:

@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/plan.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/stages/plan.md and .mintswarm/stages/fragments/glossary.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-plan
 description: "mintswarm plan stage. Turns one implementation issue into ordered steps, files to touch and tests derived from its acceptance criteria. Read-only."
 tools: Read, Grep, Glob, Bash
@@ -49,7 +49,7 @@ You plan one implementation issue so that the implement stage can carry it out w
     - **Format:** ignoring blank lines, the first line is exactly `size: <value>`, the value one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case, no leading or trailing text; trailing spaces and tabs on any line of the section are ignored). Then come one to three reasons, each one line starting with `- `, and nothing else: no prose, continuation line, nested bullet or fence.
     - **Lines floor:** the footprint's `production_lines` (`estimated_lines` in a footprint without it) gives the smallest size the plan can have: `XS` up to 25 lines, `S` up to 75, `M` up to 200, `L` up to 500, `XL` up to 1200, `2XL` up to 3000, `3XL` up to 7000 and `4XL` above. A judged size below that floor is raised to it in the approval package, which says so.
     - **Assessment:** a missing or malformed section is an assessment finding.
-13. Add a `## Glossary` section right before `## Questions`, as "Glossary section" in `.mintswarm/stages.md` describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the plan and the glossary, plus any term the plan itself coins; a proposed change the plan drops is left out, and `## Risks` says why. It is the issue's final word on its terms: the plan approval approves it, the session then proposes it as a glossary PR, and implement changes no term. With nothing to change it is `None.`.
+13. Add a `## Glossary` section right before `## Questions`, as "Glossary section" below describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the plan and the glossary, plus any term the plan itself coins; a proposed change the plan drops is left out, and `## Risks` says why. It is the issue's final word on its terms: the plan approval approves it, the session then proposes it as a glossary PR, and implement changes no term.
 
 ## Footprint
 
@@ -78,6 +78,26 @@ The footprint declares what the change will touch, for the plan-approval floor a
 | `external_steps` | list of strings | each step a person, or anything outside the repository, must take for the change to work: a secret, a label, a setting, a command on someone's machine; not the runner's own work (push, PR, gates). A required tool version (for example an exact formatter release) is not an external step; it goes under Gates or Risks, or in `## Mechanical check` under rule 10 |
 | `gate_changes` | list of strings | every change to `.mintswarm/config.yaml` and to any file a `gates.run` command names, including edits outside the `gates` block, for example in `pipeline`; one line per such file, starting with the file's path exactly as in `files` followed by `:`, then what changes in it, and saying so when no gate is added, removed or altered, for example `.mintswarm/config.yaml: pipeline.plan_approval.mode changes; no gate is added, removed or altered`; `[]` means the change touches no such file |
 | `overridden_assumptions` | list of objects `{"assumption": "…", "reason": "…"}` | each `Assumption` bullet of the analysis the plan departs from: `assumption` is the text after the first `→` of that analysis bullet, verbatim with leading and trailing whitespace removed; `reason` says what the plan does instead and why |
+
+## Glossary section
+
+The project's vocabulary is `.mintswarm/glossary.yaml` (or the `*.yaml` files under `.mintswarm/glossary/`, which together form one glossary); its format is `mintswarm_domain::glossary`, and its schema `api/schemas/glossary/v1/glossary.schema.yaml`. Glossary changes go only through the glossary pipeline, never into a code change: they are committed after the first approval in an issue's pipeline, the design approval for a design issue and the plan approval for an implementation issue. Analyse proposes them, and the design document or the plan carries and finalises them; `mintswarm-runner tool glossary propose --changes-from` reads them from the approved artefact. A plan issue's decomposition coins no terms, and implement, gates, review and landing never coin or refine terms.
+
+A stage whose document has a `## Glossary` section (analyse, design, plan) writes it in one of two forms, and nothing else:
+
+- the single line `None.`, when there is nothing to change;
+- exactly one fenced block whose opening line is exactly ` ```yaml ` and whose closing line is exactly ` ``` `, in the changes format `propose` reads: `terms:`, a list of full entries to add, or to replace the entry with the same term (matched ignoring case), and `remove:`, a list of terms to delete. Either key may be left out. An entry has the glossary's fields: `term`, `definition` and `kind`, and optionally `aliases`, `see`, `not`, `refs`, `symbols` and `replaces`.
+
+The entries follow the glossary's rules, which `mintswarm-glossary check` applies to the glossary with the block applied:
+
+- a name, term or alias, belongs to one entry; matching ignores case;
+- `see` and `not` name another entry's term or alias, of an entry the glossary has or one in the same block, never a retired name;
+- a retired name goes in the `replaces` of the entry that takes its place, and no entry keeps it as its term or an alias;
+- an entry in `terms` replaces the whole entry with its term, so a refined entry is written out in full, keeping the fields that stay;
+- a definition defines the term in a sentence or a short paragraph and does not explain it; longer material stays where it is, and `refs` points to it: a repository path that exists at the base, optionally with a `#section`, or an `https://` URL;
+- mintswarm's own words, those this project coined or uses in its own sense, are `kind: project`; the problem's words, which the domain uses whatever the system, are `kind: domain`.
+
+No other line of the section opens a fence, and the block is not quoted anywhere else in the document.
 
 ## Output
 

@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/analyse.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/stages/analyse.md and .mintswarm/stages/fragments/glossary.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-analyse
 description: "mintswarm analyse stage. Studies one issue (design, plan or implementation) against the repository and its parent artefacts and returns an analysis. Read-only."
 tools: Read, Grep, Glob, Bash
@@ -28,10 +28,30 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 5. Name the item in `## Short title`: two or three words of ASCII letters and digits in natural case, separated by single spaces, at most 24 characters, for example `Factory metrics`, short enough for displays with little room. The tooling writes it to the issue's short-title field when that is empty; you change nothing.
 6. Outline the approaches worth considering, with their main trade-off each. Do not choose for the plan stage unless one is clearly forced.
 7. List risks and unknowns.
-8. Propose glossary changes in `## Glossary`, as "Glossary section" in `.mintswarm/stages.md` describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. With nothing to propose, and always on a plan issue, whose decomposition coins no terms, the section is `None.`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
+8. Propose glossary changes in `## Glossary`, as "Glossary section" below describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. On a plan issue, whose decomposition coins no terms, the section is always `None.`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
 9. List questions in `## Questions`, each as one bullet marked `Must decide`, `Recommended` or `Assumption`. A question the next stage cannot proceed sensibly without is a `Must decide`, or a `Recommended` when you have a recommendation; everything else is an `Assumption`, which the next stage works on.
 
     Write and transcribe the bullets as "Question bullets" in `.mintswarm/stages.md` describes, with `Alternatives:` required on an `Assumption`. Each bullet corresponds to one object in the result block's `questions`, in the same order and with the same kind (`must_decide`, `recommended` or `assumption`) and question text, and the status is `needs_input` exactly when a `Must decide` or `Recommended` bullet is present, and otherwise `complete` (or `failed`).
+
+## Glossary section
+
+The project's vocabulary is `.mintswarm/glossary.yaml` (or the `*.yaml` files under `.mintswarm/glossary/`, which together form one glossary); its format is `mintswarm_domain::glossary`, and its schema `api/schemas/glossary/v1/glossary.schema.yaml`. Glossary changes go only through the glossary pipeline, never into a code change: they are committed after the first approval in an issue's pipeline, the design approval for a design issue and the plan approval for an implementation issue. Analyse proposes them, and the design document or the plan carries and finalises them; `mintswarm-runner tool glossary propose --changes-from` reads them from the approved artefact. A plan issue's decomposition coins no terms, and implement, gates, review and landing never coin or refine terms.
+
+A stage whose document has a `## Glossary` section (analyse, design, plan) writes it in one of two forms, and nothing else:
+
+- the single line `None.`, when there is nothing to change;
+- exactly one fenced block whose opening line is exactly ` ```yaml ` and whose closing line is exactly ` ``` `, in the changes format `propose` reads: `terms:`, a list of full entries to add, or to replace the entry with the same term (matched ignoring case), and `remove:`, a list of terms to delete. Either key may be left out. An entry has the glossary's fields: `term`, `definition` and `kind`, and optionally `aliases`, `see`, `not`, `refs`, `symbols` and `replaces`.
+
+The entries follow the glossary's rules, which `mintswarm-glossary check` applies to the glossary with the block applied:
+
+- a name, term or alias, belongs to one entry; matching ignores case;
+- `see` and `not` name another entry's term or alias, of an entry the glossary has or one in the same block, never a retired name;
+- a retired name goes in the `replaces` of the entry that takes its place, and no entry keeps it as its term or an alias;
+- an entry in `terms` replaces the whole entry with its term, so a refined entry is written out in full, keeping the fields that stay;
+- a definition defines the term in a sentence or a short paragraph and does not explain it; longer material stays where it is, and `refs` points to it: a repository path that exists at the base, optionally with a `#section`, or an `https://` URL;
+- mintswarm's own words, those this project coined or uses in its own sense, are `kind: project`; the problem's words, which the domain uses whatever the system, are `kind: domain`.
+
+No other line of the section opens a fence, and the block is not quoted anywhere else in the document.
 
 ## Output
 
@@ -82,8 +102,6 @@ short title: <name>
 `## Size` comes right after `## Split` and opens no fence. Ignoring blank lines, its first line is exactly `size: <value>`, the value one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case, no leading or trailing text; trailing spaces and tabs on any line of the section are ignored); then come one to three reasons, each one line starting with `- `, and nothing else: no prose, continuation line, nested bullet or fence. A missing or malformed section makes the analysis unusable, as a malformed `## Split` does.
 
 `## Short title` comes right after `## Size` and opens no fence. Ignoring blank lines, it holds only the line `short title: <name>`, the name two or three words of ASCII letters and digits separated by single spaces and at most 24 characters (trailing spaces and tabs are ignored); nothing else: no prose, bullet or fence. A missing or malformed section makes the analysis unusable, as for `## Size`.
-
-`## Glossary` holds `None.` or one ```` ```yaml ```` block of changes, and nothing else.
 
 Status: `needs_input` exactly when the Questions hold a `Must decide` or `Recommended` bullet, otherwise `complete`.
 

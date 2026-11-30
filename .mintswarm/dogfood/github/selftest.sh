@@ -13,7 +13,8 @@
 # default. git runs without the system config, against repositories and a bare
 # "remote" inside the sandbox.
 #
-# Checks: shellcheck and py_compile; project-setup.py, the work branch's one
+# Checks: shellcheck and py_compile; render-agents-selftest.py, the stage
+# renderer's fragments on fixture trees; project-setup.py, the work branch's one
 # reader, on the shared project-setup.json cases the Rust loader also runs; the
 # per-role table and the login and e-mail derived from a role's config, with
 # their failures; the manifests; App
@@ -833,6 +834,7 @@ check "request-review.py compiles" \
 check "linux/yq compiles" \
   python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
   "$here/linux/yq" "$sandbox/yq.pyc"
+check "render-agents-selftest.py passes" python3 -I "$here/../render-agents-selftest.py"
 
 # --- project setup -----------------------------------------------------------
 

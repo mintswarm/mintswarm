@@ -75,7 +75,8 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             docs/architecture/
   agent-instructions  agents-drift          the checker's own renderer, run
                                             over a temporary copy of the ref's
-                                            .mintswarm/stages/*.md and
+                                            .mintswarm/stages/*.md,
+                                            .mintswarm/stages/fragments/*.md and
                                             .claude/agents/msw-*.md, reports
                                             a source error or drift (its
                                             missing:, differs: and orphan:
@@ -327,6 +328,7 @@ VERSION = 1
 CONFIG = ".mintswarm/config.yaml"
 RENDERER = ".mintswarm/dogfood/render-agents.py"
 STAGE_SOURCES = ".mintswarm/stages/"
+STAGE_FRAGMENTS = ".mintswarm/stages/fragments/"
 RENDERED_AGENTS = ".claude/agents/"
 STAGES_FILE = ".mintswarm/stages.md"
 ARCHITECTURE = "docs/architecture/"
@@ -1148,7 +1150,10 @@ def architecture_docs(ref: Ref) -> tuple:
 
 
 def drift_scope(path: str) -> bool:
-    """A path the renderer reads or owns: .mintswarm/stages/*.md or .claude/agents/msw-*.md."""
+    """A path the renderer reads or owns: .mintswarm/stages/*.md, .mintswarm/stages/fragments/*.md or
+    .claude/agents/msw-*.md."""
+    if path.startswith(STAGE_FRAGMENTS):
+        return fnmatchcase(path[len(STAGE_FRAGMENTS) :], "*.md") and "/" not in path[len(STAGE_FRAGMENTS) :]
     if path.startswith(STAGE_SOURCES):
         return fnmatchcase(path[len(STAGE_SOURCES) :], "*.md") and "/" not in path[len(STAGE_SOURCES) :]
     if path.startswith(RENDERED_AGENTS):
@@ -1161,7 +1166,7 @@ def shadowed_directories(ref: Ref) -> list:
     """Directories in the renderer's scope, which it would read as files."""
     found = []
     for path in ref.paths:
-        for prefix in (STAGE_SOURCES, RENDERED_AGENTS):
+        for prefix in (STAGE_SOURCES, STAGE_FRAGMENTS, RENDERED_AGENTS):
             rest = path[len(prefix) :] if path.startswith(prefix) else ""
             if "/" in rest and drift_scope(prefix + rest.split("/")[0]):
                 directory = prefix + rest.split("/")[0]
@@ -1182,6 +1187,7 @@ def render_copy(ref: Ref, selected: list) -> list:
         (root / STAGE_SOURCES).mkdir(parents=True)
         (root / RENDERED_AGENTS).mkdir(parents=True)
         for path in selected:
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_bytes(ref.blob(path))
         saved = (R.ROOT, R.SOURCES, R.TARGET)
         R.ROOT, R.SOURCES, R.TARGET = root, root / STAGE_SOURCES, root / RENDERED_AGENTS

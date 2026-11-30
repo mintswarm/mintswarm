@@ -3,6 +3,7 @@ name: design
 description: mintswarm design stage. Writes the design document for one design issue from the issue and its analysis, and revises it when the maintainer asks for changes. Read-only.
 capabilities: [read, search, shell]
 tier: strong
+includes: [glossary]
 ---
 
 # Design stage
@@ -28,7 +29,9 @@ You write the design document for one design issue, so that a human can approve 
 5. Return `needs_input` only when no sound design can be written without an answer.
 6. A revision answers the change request: it records what changed and which request each change answers, and continues the numbering of the open questions instead of restarting it. Answered questions move into Decisions.
 7. Work packages are proposals for the decompose stage, not child issues: name each, its components where they apply, and what it depends on.
-8. The design ends with a `## Glossary` section, unnumbered and always present, as "Glossary section" in `.mintswarm/stages.md` describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the design and the glossary, plus any term the design itself coins; a proposed change the design drops is left out, and Risks say why. It is the issue's final word on its terms: the design approval approves it, and the session then proposes it as a glossary PR. A revision carries the section forward and changes it only as the change request asks or the revised design needs. With nothing to change it is `None.`.
+8. The design ends with a `## Glossary` section, unnumbered and always present, as "Glossary section" below describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the design and the glossary, plus any term the design itself coins; a proposed change the design drops is left out, and Risks say why. It is the issue's final word on its terms: the design approval approves it, and the session then proposes it as a glossary PR. A revision carries the section forward and changes it only as the change request asks or the revised design needs.
+
+<!-- fragment: glossary -->
 
 ## Output
 

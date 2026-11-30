@@ -176,6 +176,29 @@ AGENT_RENDERED = (
     b"---\n"
     b"Probe instructions.\n"
 )
+FRAGMENT_SOURCE = (
+    b"---\n"
+    b"name: probe\n"
+    b"description: mintswarm probe stage. Reads the repository.\n"
+    b"capabilities: [read, shell]\n"
+    b"tier: standard\n"
+    b"includes: [shared]\n"
+    b"---\n"
+    b"Probe instructions.\n"
+)
+FRAGMENT_RENDERED = (
+    b"---\n"
+    b"# Generated from .mintswarm/stages/probe.md and .mintswarm/stages/fragments/shared.md"
+    b" by .mintswarm/dogfood/render-agents.py; do not edit.\n"
+    b"name: msw-probe\n"
+    b'description: "mintswarm probe stage. Reads the repository."\n'
+    b"tools: Read, Bash\n"
+    b"model: sonnet\n"
+    b"---\n"
+    b"Probe instructions.\n"
+    b"\n"
+    b"Shared instructions.\n"
+)
 
 
 class SelfTest:
@@ -752,6 +775,12 @@ GAP_CASES = [
         m_file(".mintswarm/stages/probe.md", b"no frontmatter\n"),
         {"agents-drift"},
         {"agents-drift": ".mintswarm/stages/probe.md: must start with a '---' line"},
+    ),
+    (
+        "a stage including a fragment the ref lacks",
+        m_file(".mintswarm/stages/probe.md", FRAGMENT_SOURCE),
+        {"agents-drift"},
+        {"agents-drift": "includes fragment 'shared', but .mintswarm/stages/fragments/shared.md does not exist"},
     ),
     ("no gates", m_set("gates", "run", []), {"gates-run", "tests-gated"}, {"gates-run": "gates.run is empty"}),
     ("a gate name used twice", m_duplicate_gate, {"gates-run"}, {"gates-run": "the name unit is used twice"}),
@@ -1713,6 +1742,15 @@ READY_CASES = [
         m_all(
             m_set("pipeline", "plan_approval", "limits_by_component", {"code": {"lines": 600}}),
             m_set("pipeline", "plan_approval", "non_production", ["**/tests/**", "**/fixtures/**"]),
+        ),
+        {},
+    ),
+    (
+        "a stage including a fragment",
+        m_all(
+            m_file(".mintswarm/stages/probe.md", FRAGMENT_SOURCE),
+            m_file(".mintswarm/stages/fragments/shared.md", b"Shared instructions.\n"),
+            m_file(".claude/agents/msw-probe.md", FRAGMENT_RENDERED),
         ),
         {},
     ),

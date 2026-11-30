@@ -5,6 +5,7 @@ The harness-neutral source of every mintswarm stage agent: capabilities, model t
 ## What is here
 
 - `<stage>.md` is the definition of one stage, the source of truth for its agent: `analyse`, `design`, `decompose`, `plan`, `assess`, `assess-decomposition`, `implement`, `gates`, `review` and `landing`.
+- `fragments/<name>.md` is a fragment: a section several stages share, written once and spliced into each stage that includes it.
 - `.mintswarm/stages.md`, next to this directory, is different: it holds the rules every stage follows, and the definitions refer to it.
 - `.claude/agents/msw-<stage>.md` is generated from these files by `.mintswarm/dogfood/render-agents.py`. Never edit it by hand.
 
@@ -18,6 +19,7 @@ name: plan
 description: mintswarm plan stage. Turns one implementation issue into ordered steps, …
 capabilities: [read, search, shell]
 tier: strong
+includes: [glossary]
 ---
 <instructions>
 ```
@@ -26,11 +28,20 @@ The frontmatter is a subset of YAML:
 
 - The file starts with a `---` line; the frontmatter ends at the next `---` line.
 - Each line is `key: value`, split at the first `: `. The value is taken literally: no quoting, no multi-line values. The renderer writes `description` as a double-quoted YAML scalar, escaping `\` and `"`, so any text is safe there; it rejects the characters YAML does not allow (control characters other than tab, and U+FFFE, U+FFFF) and line and paragraph separators (U+2028, U+2029).
-- Only `capabilities` is a list: comma-separated in `[ ]`, and it must not be empty. In every other key, `[ ]` is literal text.
+- `capabilities` and `includes` are lists: comma-separated in `[ ]`. `capabilities` must not be empty; `includes` may be. In every other key, `[ ]` is literal text.
 - Blank lines and lines starting with `#` are ignored.
-- The keys are `name`, `description`, `capabilities` and `tier`, all required; no others are allowed. `name` equals the file name without `.md`.
+- The keys are `name`, `description`, `capabilities` and `tier`, all required, and `includes`, optional; no others are allowed. `name` equals the file name without `.md`.
 
-The body is everything after the closing `---` line. It is the stage's instructions and is copied to every harness byte for byte.
+The body is everything after the closing `---` line. It is the stage's instructions and is copied to every harness byte for byte, with its fragments spliced in.
+
+## Fragments
+
+A fragment is `fragments/<name>.md`: plain Markdown with no frontmatter, its name lower-case letters, digits and `-`. A stage takes the fragments its `includes` lists, and the renderer inlines each, so the rendered agent is self-contained:
+
+- at the marker line `<!-- fragment: <name> -->` in the body, which the fragment replaces, when the body has one;
+- otherwise after the end of the body, in `includes` order, each after a blank line.
+
+The fragment's trailing line ends are dropped and one newline ends it. Write the fragment's headings for the place it lands, usually a `##` section. These are source errors: an `includes` entry with no `fragments/<name>.md`, a fragment included twice, a marker for a fragment that `includes` does not list or a second marker for the same fragment, a fragment with frontmatter, and a fragment file that no stage includes.
 
 ## Capabilities
 
@@ -63,11 +74,11 @@ Several capabilities can give the same tool; the renderer lists each tool once, 
 
 ## Changing a stage
 
-1. Edit `.mintswarm/stages/<stage>.md`.
+1. Edit `.mintswarm/stages/<stage>.md`, or the fragment in `.mintswarm/stages/fragments/`.
 2. Run `python3 .mintswarm/dogfood/render-agents.py`.
-3. Commit both the source and the regenerated `.claude/agents/msw-<stage>.md`.
+3. Commit both the source and the regenerated `.claude/agents/msw-<stage>.md`, every stage that includes the fragment.
 
-The `agents-drift` gate (`render-agents.py --check`) fails when the generated files differ from the sources, are missing or have no source.
+The `agents-drift` gate (`render-agents.py --check`) fails when the generated files differ from the sources, are missing or have no source, and on any source error. `.mintswarm/dogfood/render-agents-selftest.py` tests the renderer on fixture trees; `github/selftest.sh` runs it.
 
 ## Target system
 

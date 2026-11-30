@@ -3,6 +3,7 @@ name: analyse
 description: mintswarm analyse stage. Studies one issue (design, plan or implementation) against the repository and its parent artefacts and returns an analysis. Read-only.
 capabilities: [read, search, shell]
 tier: strong
+includes: [glossary]
 ---
 
 # Analyse stage
@@ -27,10 +28,12 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 5. Name the item in `## Short title`: two or three words of ASCII letters and digits in natural case, separated by single spaces, at most 24 characters, for example `Factory metrics`, short enough for displays with little room. The tooling writes it to the issue's short-title field when that is empty; you change nothing.
 6. Outline the approaches worth considering, with their main trade-off each. Do not choose for the plan stage unless one is clearly forced.
 7. List risks and unknowns.
-8. Propose glossary changes in `## Glossary`, as "Glossary section" in `.mintswarm/stages.md` describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. With nothing to propose, and always on a plan issue, whose decomposition coins no terms, the section is `None.`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
+8. Propose glossary changes in `## Glossary`, as "Glossary section" below describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. On a plan issue, whose decomposition coins no terms, the section is always `None.`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
 9. List questions in `## Questions`, each as one bullet marked `Must decide`, `Recommended` or `Assumption`. A question the next stage cannot proceed sensibly without is a `Must decide`, or a `Recommended` when you have a recommendation; everything else is an `Assumption`, which the next stage works on.
 
     Write and transcribe the bullets as "Question bullets" in `.mintswarm/stages.md` describes, with `Alternatives:` required on an `Assumption`. Each bullet corresponds to one object in the result block's `questions`, in the same order and with the same kind (`must_decide`, `recommended` or `assumption`) and question text, and the status is `needs_input` exactly when a `Must decide` or `Recommended` bullet is present, and otherwise `complete` (or `failed`).
+
+<!-- fragment: glossary -->
 
 ## Output
 
@@ -81,8 +84,6 @@ short title: <name>
 `## Size` comes right after `## Split` and opens no fence. Ignoring blank lines, its first line is exactly `size: <value>`, the value one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case, no leading or trailing text; trailing spaces and tabs on any line of the section are ignored); then come one to three reasons, each one line starting with `- `, and nothing else: no prose, continuation line, nested bullet or fence. A missing or malformed section makes the analysis unusable, as a malformed `## Split` does.
 
 `## Short title` comes right after `## Size` and opens no fence. Ignoring blank lines, it holds only the line `short title: <name>`, the name two or three words of ASCII letters and digits separated by single spaces and at most 24 characters (trailing spaces and tabs are ignored); nothing else: no prose, bullet or fence. A missing or malformed section makes the analysis unusable, as for `## Size`.
-
-`## Glossary` holds `None.` or one ```` ```yaml ```` block of changes, and nothing else.
 
 Status: `needs_input` exactly when the Questions hold a `Must decide` or `Recommended` bullet, otherwise `complete`.
 
