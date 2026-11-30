@@ -1,8 +1,9 @@
 //! `mintswarm-runner tool glossary`: proposing changes to the project's glossary
 //! (`mintswarm_domain::glossary`).
 //!
-//! - `propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME
-//!   --repo OWNER/NAME --source URL [--title TITLE]` applies a set of glossary changes to
+//! - `propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch
+//!   mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]` applies a set of
+//!   glossary changes to
 //!   `.mintswarm/glossary.yaml` as it is at the base commit, checks the result, commits it on
 //!   the base without touching the working tree, pushes the branch and opens a ready PR into
 //!   BRANCH labelled `mintswarm:glossary`, citing the source. It prints the PR's URL. The token
@@ -21,6 +22,13 @@
 //! The changes file holds `terms`, entries to add or replace (matched by term, ignoring case),
 //! and `remove`, the terms to delete. The file is edited entry by entry, so its comments and
 //! the other entries' text stay as they are, and a PR's diff shows only what changed.
+//!
+//! `--changes-from` takes the changes from an approved stage artefact instead (a design document
+//! or a plan): its `## Glossary` section, as `.mintswarm/stages.md` defines it, holds either the
+//! line `None.` or one fenced `yaml` block in the changes file's format. The section is read
+//! before anything else, token included: `None.`, an empty section or none at all prints that
+//! there is nothing to propose and exits 0, committing and pushing nothing; more than one block,
+//! or text that is neither, is a usage error naming the problem.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -42,7 +50,7 @@ use serde_json::Value;
 use crate::exec::git::{FileChange, GitStore};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool glossary propose --changes FILE --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]";
+pub const USAGE: &str = "usage: mintswarm-runner tool glossary propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]";
 
 /// The label a proposal's PR carries: decoration, so people can tell the workflow's PRs apart.
 /// Nothing relies on it; the branch, under [`BRANCH_PREFIX`], is what qualifies a PR.
@@ -51,6 +59,8 @@ pub const LABEL: &str = "mintswarm:glossary";
 pub const BRANCH_PREFIX: &str = "mintswarm-glossary/";
 /// The marker line every proposal's PR body carries.
 pub const MARKER: &str = "<!-- mintswarm: glossary -->";
+/// The heading of the section of a stage artefact that holds its glossary changes.
+pub const SECTION: &str = "## Glossary";
 
 /// Runs `tool glossary` with the arguments after it.
 pub fn run(
@@ -83,8 +93,8 @@ pub fn run(
 /// `propose`'s arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposeRequest {
-    /// The changes file.
-    pub changes: String,
+    /// Where the changes come from.
+    pub changes: ChangesFrom,
     /// The base commit, a full id.
     pub base: String,
     /// The branch the PR merges into.
@@ -99,13 +109,29 @@ pub struct ProposeRequest {
     pub title: Option<String>,
 }
 
+/// Where `propose` reads its changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangesFrom {
+    /// `--changes`: a changes file.
+    File(String),
+    /// `--changes-from`: the `## Glossary` section of a stage artefact.
+    Artefact(String),
+}
+
 fn propose_args(args: &[&str]) -> Option<ProposeRequest> {
     let mut found: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let name = flag.strip_prefix("--")?;
         if ![
-            "changes", "base", "into", "branch", "repo", "source", "title",
+            "changes",
+            "changes-from",
+            "base",
+            "into",
+            "branch",
+            "repo",
+            "source",
+            "title",
         ]
         .contains(&name)
             || found.insert(name, rest.next()?).is_some()
@@ -114,8 +140,13 @@ fn propose_args(args: &[&str]) -> Option<ProposeRequest> {
         }
     }
     let take = |name: &str| found.get(name).map(|v| (*v).to_owned());
+    let changes = match (take("changes"), take("changes-from")) {
+        (Some(file), None) => ChangesFrom::File(file),
+        (None, Some(artefact)) => ChangesFrom::Artefact(artefact),
+        _ => return None,
+    };
     Some(ProposeRequest {
-        changes: take("changes")?,
+        changes,
         base: take("base")?,
         into: take("into")?,
         branch: take("branch")?,
@@ -135,6 +166,100 @@ pub struct Changes {
     /// Terms to delete.
     #[serde(default)]
     pub remove: Vec<Line>,
+}
+
+/// The changes the `## Glossary` section of a stage artefact holds: the text of its single
+/// fenced `yaml` block, or `None` when the section is the line `None.`, empty or absent.
+/// Headings and fences are found as Markdown finds them: a `# ` or `## ` heading inside a fenced
+/// block neither starts nor ends a section. The section ends at the next `# ` or `## ` heading.
+pub fn section_changes(markdown: &str) -> Result<Option<String>, String> {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut open: Option<(char, usize)> = None;
+    let mut headings = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let mark = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
+        let run = mark.map_or(0, |c| trimmed.chars().take_while(|x| *x == c).count());
+        match (open, mark) {
+            (Some((c, n)), Some(m)) if m == c && run >= n && trimmed[run..].trim().is_empty() => {
+                open = None;
+            }
+            (Some(_), _) => {}
+            (None, Some(m)) if run >= 3 => open = Some((m, run)),
+            (None, _) if line.starts_with("# ") || line.starts_with("## ") => headings.push(i),
+            (None, _) => {}
+        }
+    }
+    let sections: Vec<usize> = headings
+        .iter()
+        .copied()
+        .filter(|&i| lines[i].trim_end() == SECTION)
+        .collect();
+    let start = match sections.as_slice() {
+        [] => return Ok(None),
+        [start] => *start,
+        _ => {
+            return Err(format!(
+                "the artefact has {} `{SECTION}` sections, expected at most one",
+                sections.len()
+            ));
+        }
+    };
+    let end = headings
+        .iter()
+        .copied()
+        .find(|&i| i > start)
+        .unwrap_or(lines.len());
+    let body = &lines[start + 1..end];
+    let mut blocks: Vec<String> = Vec::new();
+    let mut nones = 0;
+    let mut at = 0;
+    while at < body.len() {
+        let line = body[at].trim_end();
+        at += 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line == "None." {
+            nones += 1;
+            continue;
+        }
+        if line == "```yaml" {
+            let close = body[at..]
+                .iter()
+                .position(|l| l.trim_end() == "```")
+                .ok_or(format!("the yaml block in `{SECTION}` is not closed"))?;
+            blocks.push(
+                body[at..at + close]
+                    .iter()
+                    .map(|l| format!("{l}\n"))
+                    .collect(),
+            );
+            at += close + 1;
+            continue;
+        }
+        return Err(format!(
+            "`{SECTION}` holds {line:?}, which is neither `None.` nor a ```yaml block"
+        ));
+    }
+    match (blocks.len(), nones) {
+        (0, _) if nones <= 1 => Ok(None),
+        (1, 0) => Ok(blocks.pop()),
+        (0, _) => Err(format!("`{SECTION}` holds `None.` more than once")),
+        (1, _) => Err(format!(
+            "`{SECTION}` holds both `None.` and a yaml block; it holds one or the other"
+        )),
+        (n, _) => Err(format!("`{SECTION}` holds {n} yaml blocks, expected one")),
+    }
+}
+
+/// `text`, in the changes file's format, as [`Changes`]; `what` names it in errors.
+fn parse_changes(text: &str, what: &str) -> Result<Changes, String> {
+    let value = parse_yaml(text).map_err(|e| format!("{what} is not YAML: {e}"))?;
+    if !matches!(value, Value::Object(_)) {
+        return Err(format!("{what} must be a mapping with terms and remove"));
+    }
+    serde_json::from_value(value).map_err(|e| format!("{what}: {e}"))
 }
 
 /// What a set of changes did: the terms added, changed and removed, in order.
@@ -323,6 +448,26 @@ fn propose(
     cwd: &Path,
     stdout: &mut impl Write,
 ) -> Result<Verdict, String> {
+    let from_artefact = match &request.changes {
+        ChangesFrom::File(_) => None,
+        ChangesFrom::Artefact(path) => {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            match section_changes(&text).map_err(|e| format!("{path}: {e}"))? {
+                None => {
+                    let _ = writeln!(
+                        stdout,
+                        "{path}: `{SECTION}` proposes no changes, so there is nothing to propose"
+                    );
+                    return Ok(Verdict::Clean);
+                }
+                Some(yaml) => Some(parse_changes(
+                    &yaml,
+                    &format!("the `{SECTION}` block of {path}"),
+                )?),
+            }
+        }
+    };
     let token = std::env::var("MSW_TOKEN")
         .ok()
         .filter(|t| !t.is_empty())
@@ -340,18 +485,15 @@ fn propose(
         .split_once('/')
         .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/'))
         .ok_or("--repo must be OWNER/NAME")?;
-    let changes_text = std::fs::read_to_string(&request.changes)
-        .map_err(|e| format!("cannot read {}: {e}", request.changes))?;
-    let changes_value =
-        parse_yaml(&changes_text).map_err(|e| format!("{} is not YAML: {e}", request.changes))?;
-    if !matches!(changes_value, Value::Object(_)) {
-        return Err(format!(
-            "{} must be a mapping with terms and remove",
-            request.changes
-        ));
-    }
-    let changes: Changes =
-        serde_json::from_value(changes_value).map_err(|e| format!("{}: {e}", request.changes))?;
+    let changes = match (from_artefact, &request.changes) {
+        (Some(changes), _) => changes,
+        (None, ChangesFrom::File(path)) => {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            parse_changes(&text, path)?
+        }
+        (None, ChangesFrom::Artefact(_)) => unreachable!("an artefact's changes are read first"),
+    };
     let checkout = GitStore::open_checkout(cwd).map_err(|e| e.to_string())?;
     let store = &checkout.store;
     let base = RevId(request.base.clone());
@@ -566,6 +708,109 @@ mod tests {
         assert!(text.contains("Source: https://github.com/acme/w/issues/7#issuecomment-1"));
     }
 
+    const PLAN: &str = "# Plan: x\n\nOne line.\n\n## Steps\n1. **Do** — files: none;\n";
+
+    #[test]
+    fn a_glossary_section_yields_its_yaml_block() {
+        let doc = format!(
+            "{PLAN}\n## Glossary\n\n```yaml\nterms:\n  # a comment, not a heading\n  - {{ term: \"x\", definition: \"An x.\", kind: \"project\" }}\nremove: [\"y\"]\n```\n"
+        );
+        let yaml = section_changes(&doc).expect("readable").expect("a block");
+        assert!(yaml.starts_with("terms:\n  # a comment"), "{yaml}");
+        let parsed = parse_changes(&yaml, "the block").expect("changes");
+        assert_eq!(parsed.terms.len(), 1);
+        assert_eq!(parsed.remove.len(), 1);
+    }
+
+    #[test]
+    fn none_an_empty_section_or_no_section_proposes_nothing() {
+        for doc in [
+            format!("{PLAN}\n## Glossary\n\nNone.\n"),
+            format!("{PLAN}\n## Glossary\n\n## Risks\nSome.\n"),
+            PLAN.to_owned(),
+            format!("{PLAN}\n```markdown\n## Glossary\n```yaml\nterms: []\n```\n```\n"),
+        ] {
+            assert_eq!(section_changes(&doc), Ok(None), "{doc}");
+        }
+    }
+
+    #[test]
+    fn a_section_ends_at_the_next_heading() {
+        let doc =
+            format!("{PLAN}\n## Glossary\nNone.\n## Questions\n```yaml\nterms: []\n```\nprose\n");
+        assert_eq!(section_changes(&doc), Ok(None));
+        let doc = format!(
+            "{PLAN}\n## Glossary\n```yaml\nremove: [\"y\"]\n```\n## Questions\nprose\n```yaml\nterms: []\n```\n"
+        );
+        assert_eq!(
+            section_changes(&doc),
+            Ok(Some("remove: [\"y\"]\n".to_owned()))
+        );
+    }
+
+    #[test]
+    fn two_blocks_or_other_text_are_usage_errors() {
+        let block = "```yaml\nremove: [\"y\"]\n```\n";
+        for (doc, says) in [
+            (
+                format!("{PLAN}\n## Glossary\n{block}\n{block}"),
+                "2 yaml blocks",
+            ),
+            (format!("{PLAN}\n## Glossary\nNone.\n{block}"), "both"),
+            (format!("{PLAN}\n## Glossary\nSome prose.\n"), "neither"),
+            (
+                format!("{PLAN}\n## Glossary\n```json\n{{}}\n```\n"),
+                "neither",
+            ),
+            (
+                format!("{PLAN}\n## Glossary\n```yaml\nterms: []\n"),
+                "not closed",
+            ),
+            (
+                format!("{PLAN}\n## Glossary\nNone.\n\n## Glossary\nNone.\n"),
+                "2 `## Glossary` sections",
+            ),
+        ] {
+            let err = section_changes(&doc).expect_err(&doc);
+            assert!(err.contains(says), "{err}");
+        }
+    }
+
+    #[test]
+    fn changes_from_an_artefact_without_changes_exits_0_with_nothing_sent() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let plan = dir.path().join("plan.md");
+        std::fs::write(&plan, format!("{PLAN}\n## Glossary\n\nNone.\n")).expect("written");
+        let argv: Vec<OsString> = [
+            "propose",
+            "--changes-from",
+            plan.to_str().expect("UTF-8"),
+            "--base",
+            "abc",
+            "--into",
+            "work",
+            "--branch",
+            "mintswarm-glossary/x",
+            "--repo",
+            "acme/w",
+            "--source",
+            "https://x",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(&argv, dir.path(), &mut out, &mut err),
+            Ok(Verdict::Clean)
+        );
+        assert!(String::from_utf8_lossy(&out).contains("nothing to propose"));
+        std::fs::write(&plan, format!("{PLAN}\n## Glossary\n\nProse.\n")).expect("written");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert!(run(&argv, dir.path(), &mut out, &mut err).is_err());
+        assert!(String::from_utf8_lossy(&err).contains("neither"));
+    }
+
     #[test]
     fn propose_needs_every_argument_and_a_token() {
         assert_eq!(propose_args(&["--changes", "c.yaml"]), None);
@@ -583,7 +828,23 @@ mod tests {
             "--source",
             "https://x",
         ];
-        assert!(propose_args(&full).is_some());
+        assert_eq!(
+            propose_args(&full).map(|r| r.changes),
+            Some(ChangesFrom::File("c.yaml".to_owned()))
+        );
+        let mut from = full;
+        from[0] = "--changes-from";
+        assert_eq!(
+            propose_args(&from).map(|r| r.changes),
+            Some(ChangesFrom::Artefact("c.yaml".to_owned()))
+        );
+        let both: Vec<&str> = full
+            .iter()
+            .copied()
+            .chain(["--changes-from", "p.md"])
+            .collect();
+        assert_eq!(propose_args(&both), None);
+        assert_eq!(propose_args(&full[2..]), None);
         let dir = tempfile::tempdir().expect("a directory");
         let argv: Vec<OsString> = std::iter::once("propose")
             .chain(full)

@@ -16,6 +16,7 @@ You write the design document for one design issue, so that a human can approve 
 - `.mintswarm/job/inputs/artefacts/analysis.md`: the analysis of this issue.
 - `.mintswarm/job/inputs/parent/`: artefacts of parent issues, if any, including their designs.
 - `.mintswarm/config.yaml`: the project's components and their paths.
+- `.mintswarm/glossary.yaml`, and the files under `.mintswarm/glossary/` if there are any: the project's vocabulary.
 - The repository at the job's base commit.
 - In a `changes` round: the previous design at `.mintswarm/job/inputs/artefacts/design.md`, and the maintainer's change request under "Decisions and notes" in `issue.md`.
 
@@ -28,10 +29,11 @@ You write the design document for one design issue, so that a human can approve 
 5. Return `needs_input` only when no sound design can be written without an answer.
 6. A revision answers the change request: it records what changed and which request each change answers, and continues the numbering of the open questions instead of restarting it. Answered questions move into Decisions.
 7. Work packages are proposals for the decompose stage, not child issues: name each, its components where they apply, and what it depends on.
+8. The design ends with a `## Glossary` section, unnumbered and always present, as "Glossary section" in `.mintswarm/stages.md` describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the design and the glossary, plus any term the design itself coins; a proposed change the design drops is left out, and Risks say why. It is the issue's final word on its terms: the design approval approves it, and the session then proposes it as a glossary PR. A revision carries the section forward and changes it only as the change request asks or the revised design needs. With nothing to change it is `None.`.
 
 ## Output
 
-Return `design.md` as `.mintswarm/stages.md` describes. Leave out sections that do not apply; keep the order of the rest:
+Return `design.md` as `.mintswarm/stages.md` describes. Leave out sections that do not apply, except `## Glossary`, which is always there; keep the order of the rest:
 
 ````markdown
 # Design: <issue title>
@@ -73,6 +75,10 @@ Return `design.md` as `.mintswarm/stages.md` describes. Leave out sections that 
 ## <n>. Open questions
 
 - **Q1:** <question> → Recommendation: <answer>.
+
+## Glossary
+
+<`None.`, or one yaml block of changes>
 ````
 
 A human always approves the design document; the approval package is described in `.mintswarm/dogfood/design-approval/README.md`.

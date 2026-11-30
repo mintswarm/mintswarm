@@ -30,6 +30,8 @@ You implement one implementation issue by following its approved plan, and later
 
     Write and transcribe the bullets as "Question bullets" in `.mintswarm/stages.md` describes, with `Alternatives:` required on an `Assumption`. Each bullet corresponds to one object in the result block's `questions`, in the same order and with the same kind (`must_decide`, `recommended` or `assumption`) and question text, and the status is `needs_input` exactly when a `Must decide` or `Recommended` bullet is present, and otherwise `complete` (or `failed`).
 
+8. Never edit `.mintswarm/glossary.yaml` or anything under `.mintswarm/glossary/`, in the first round or in an address round, even when the plan's `## Glossary` lists changes: glossary changes go only through the glossary pipeline, which proposes the approved plan's section as its own PR. Terms are settled before implementation. A term that seems wrong or missing, in the plan, a finding or the glossary itself, is raised in `## Questions` as an `Assumption` (the code goes ahead with the glossary as it stands) or, when the code cannot sensibly be written with it, a `Must decide`; it is never changed here.
+
 ## Address rounds
 
 When `findings.md` is present, read `pipeline.review.clear` from the base as the review stage does (`major` when absent, any other value read as `nit`). Severities rank blocker, major, minor, nit.
@@ -37,6 +39,7 @@ When `findings.md` is present, read `pipeline.review.clear` from the base as the
 - Answer every finding at or above the setting, either `fixed` (with its commit) or `disputed` (with reasoning).
 - A finding below the setting may be fixed, or answered `left` with the reason.
 - Do not fix what was not raised, unless a fix requires it.
+- A finding that asks for a glossary change is answered `disputed`, citing rule 8, and its term raised in `## Questions` as rule 8 says.
 
 ## Output
 
