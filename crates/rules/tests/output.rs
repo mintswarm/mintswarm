@@ -289,6 +289,31 @@ fn canonical_maps_line_endings_and_final_newlines() {
     }
     // a lone CR, a byte order mark and trailing spaces stay
     assert_eq!(canonical("\u{feff}# T\r \n"), "\u{feff}# T\r \n");
+    // every CR ending a line goes, so the form is a fixed point
+    for (text, expected) in [
+        ("a\r\r\n", "a\n"),
+        ("x\r\r\ny\r\r\r\n", "x\ny\n"),
+        ("a\r", "a\n"),
+        ("a\r\n\r\r", "a\n"),
+        ("a\rb\r\r\n", "a\rb\n"),
+        ("\r", "\n"),
+    ] {
+        assert_eq!(canonical(text), expected, "{text:?}");
+    }
+    for text in [
+        "a\r\r\n",
+        "x\r\r\ny\r\r\r\n",
+        "a\r",
+        "a\r\n\r\r",
+        "a\rb\r\r\n",
+        "\r",
+        "\u{feff}# T\r \n",
+        "# Title\r\n\r\nBody.\r\n",
+        "",
+    ] {
+        let once = canonical(text);
+        assert_eq!(canonical(&once), once, "{text:?}");
+    }
 }
 
 #[test]

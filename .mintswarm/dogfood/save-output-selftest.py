@@ -21,9 +21,10 @@ Checks:
   earlier draft, which is rejected rather than replaced by the draft; a
   CRLF reply and a document with trailing blank lines, both saved in the
   canonical form (LF line endings, exactly one final newline); a stdout
-  on a closed pipe, or fd 1 closed, which still saves and exits 0 with nothing on stderr; fd 2 closed, which
-  keeps every exit code and leaves stdout as it was. Successes name the assistant
-  message used (K of M) and save exactly the document; failures exit 1,
+  on a closed pipe, or fd 1 closed, which still saves and exits 0 with
+  nothing on stderr; fd 2 closed, which keeps every exit code and leaves
+  stdout as it was. Successes name the assistant message used (K of M)
+  and save exactly the document; failures exit 1,
   name the message checked, and write no file; a rejected reply whose
   OUTPUT names no file still exits 1;
 - --text mode, which saves the same document and names no message;
@@ -1272,6 +1273,31 @@ class Canonical(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(module.canonical(text), form)
         self.assertEqual(module.canonical("\ufeff# T\r \n"), "\ufeff# T\r \n")
+        # every CR ending a line goes, so the form is a fixed point
+        for text, expected in (
+            ("a\r\r\n", "a\n"),
+            ("x\r\r\ny\r\r\r\n", "x\ny\n"),
+            ("a\r", "a\n"),
+            ("a\r\n\r\r", "a\n"),
+            ("a\rb\r\r\n", "a\rb\n"),
+            ("\r", "\n"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(module.canonical(text), expected)
+        for text in (
+            "a\r\r\n",
+            "x\r\r\ny\r\r\r\n",
+            "a\r",
+            "a\r\n\r\r",
+            "a\rb\r\r\n",
+            "\r",
+            "\ufeff# T\r \n",
+            "# Title\r\n\r\nBody.\r\n",
+            "",
+        ):
+            with self.subTest(text=text):
+                once = module.canonical(text)
+                self.assertEqual(module.canonical(once), once)
 
 
 if __name__ == "__main__":

@@ -51,8 +51,9 @@ The reply must follow "Returning the output" in .mintswarm/stages.md:
 
 Closing on exactly N backticks is stricter than CommonMark's "at least N";
 a reply that follows rule 3 renders the same in CommonMark. Lines are split
-at LF only; a trailing CR is ignored when matching and dropped from the
-saved document, which `canonical` then brings to the canonical form.
+at LF only; a trailing CR is ignored when matching. The saved document is
+in the canonical form `canonical` gives, which drops every CR that ends a
+line.
 
 The result block's content follows "Result block" and "Questions" in
 .mintswarm/stages.md, read in a strict subset of YAML:
@@ -98,18 +99,18 @@ list. The record carries the stage round after `artefact`, and `outputs`
 as one entry of the block's kind, its path and the sha256 of exactly the
 saved bytes, the document encoded once as UTF-8. Both go through
 temporary files in the target directory, so either both are written or
-neither. Then prints the result block, which
-assistant message the document came from (transcript mode only) and the
-saved size. A closed stdout or stderr, or a failure to write either, is
-ignored. Exits 0 when saved, 1 when the reply does not follow the rules
-(nothing is written), 2 on a usage error or when INPUT cannot be read or
-OUTPUT cannot be written (nothing is left behind), or on an unexpected
-error. Read and write failures are reported in fixed phrases, those of
+neither. Then prints the result block, which assistant message the
+document came from (transcript mode only) and the saved size. A closed
+stdout or stderr, or a failure to write either, is ignored. Exits 0 when
+saved, 1 when the reply does not follow the rules (nothing is written),
+2 on a usage error or when INPUT cannot be read or OUTPUT cannot be
+written (nothing is left behind), or on an unexpected error. Read and
+write failures are reported in fixed phrases, those of
 `mintswarm-runner tool save-output`, and an unexpected error as
-`save-output: internal error: unexpected <class>`; no text of an operating
-system, decoder or other library error is printed. The phrases and the base
-error class come from errors.py beside this script, loaded by path.
-Standard library only.
+`save-output: internal error: unexpected <class>`; no text of an
+operating system, decoder or other library error is printed. The phrases
+and the base error class come from errors.py beside this script, loaded
+by path. Standard library only.
 
 On exit 1, stderr names the message checked and the fault, then the rule
 it breaks, quoted verbatim from .mintswarm/stages.md. The dispatching
@@ -456,6 +457,8 @@ RUST_WHITE_SPACE = frozenset("\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\
     chr(c) for c in range(0x2000, 0x200B)
 )
 SURROGATE = re.compile("[\ud800-\udfff]")
+# A run of CRs that ends a line, which the canonical form drops.
+CR_RUN_LF = re.compile("\r+\n")
 
 
 _KINDS = []
@@ -471,9 +474,11 @@ def artefact_kinds() -> list:
 
 
 def canonical(text: str) -> str:
-    """The canonical form of a document: each CRLF turned into LF, the trailing LFs dropped, and
-    exactly one LF appended. A lone CR, a byte order mark and trailing spaces stay."""
-    return text.replace("\r\n", "\n").rstrip("\n") + "\n"
+    """The canonical form of a document: every run of CRs before an LF removed, the trailing CRs
+    and LFs dropped, and exactly one LF appended. A CR followed by anything other than an LF or
+    another CR, a byte order mark and trailing spaces stay. The form is a fixed point:
+    canonical(canonical(x)) == canonical(x)."""
+    return CR_RUN_LF.sub("\n", text).rstrip("\r\n") + "\n"
 
 
 def rust_blank(value: str) -> bool:

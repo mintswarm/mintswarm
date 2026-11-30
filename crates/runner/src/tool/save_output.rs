@@ -6,9 +6,10 @@
 //! in the canonical form (UTF-8, LF line endings, exactly one final newline) and its result
 //! record all or none. The record carries N, the job's stage round, and the document's kind,
 //! path and the sha256 of its saved bytes. `--round` is required, after `--text` when both are
-//! given; N is a decimal from 1 without a sign or leading zero that fits in a `u32`. The operands, stdout, the exit codes and the saved bytes
-//! follow `save-output.py`; the fault text is `mintswarm-rules`' own, and an unreadable INPUT or
-//! an unwritable OUTPUT is reported in this module's words, never the operating system's.
+//! given; N is a decimal from 1 without a sign or leading zero that fits in a `u32`. The
+//! operands, stdout, the exit codes and the saved bytes follow `save-output.py`; the fault text
+//! is `mintswarm-rules`' own, and an unreadable INPUT or an unwritable OUTPUT is reported in this
+//! module's words, never the operating system's.
 //!
 //! Exit 1 and exit 2 write and delete nothing, so an OUTPUT.md from an earlier run stays as it
 //! was, as with `save-output.py`.

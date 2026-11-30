@@ -9,8 +9,8 @@
 //! Python's `repr` or its JSON decoder's messages. [`capture_transcript`] first selects the reply
 //! from a Claude Code transcript, as `save-output.py` does without `--text`.
 //!
-//! Lines are split at LF only, and a trailing CR is ignored when matching and dropped from the
-//! saved document. The record holds the stage round the caller gives, and the document's kind,
+//! Lines are split at LF only, and a trailing CR is ignored when matching. The saved document
+//! is in the [`canonical`] form, which drops every CR that ends a line. The record holds the stage round the caller gives, and the document's kind,
 //! path and the sha256 of its canonical bytes. Rule texts are quoted verbatim from
 //! `.mintswarm/stages.md`.
 //!
@@ -346,12 +346,29 @@ fn find_result<'l>(lines: &[&'l str], after: usize) -> Result<(Vec<&'l str>, usi
     Ok((lines[i + 1..j].to_vec(), i + 2))
 }
 
-/// The canonical form of a document: each CRLF turned into LF, the trailing LFs dropped, and
-/// exactly one LF appended. A lone CR, a byte order mark and trailing spaces stay. The UTF-8
-/// bytes of this form are what is saved and what an output's sha256 covers.
+/// The canonical form of a document: every run of CRs before an LF removed, the trailing CRs
+/// and LFs dropped, and exactly one LF appended. A CR followed by anything other than an LF or
+/// another CR, a byte order mark and trailing spaces stay. The form is a fixed point:
+/// `canonical(&canonical(x)) == canonical(x)`. The UTF-8 bytes of this form are what is saved
+/// and what an output's sha256 covers.
 pub fn canonical(text: &str) -> String {
-    let mut out = text.replace("\r\n", "\n");
-    out.truncate(out.trim_end_matches('\n').len());
+    let mut out = String::with_capacity(text.len() + 1);
+    let mut crs = 0;
+    for c in text.chars() {
+        match c {
+            '\r' => crs += 1,
+            '\n' => {
+                crs = 0;
+                out.push('\n');
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\r', crs));
+                crs = 0;
+                out.push(c);
+            }
+        }
+    }
+    out.truncate(out.trim_end_matches(['\r', '\n']).len());
     out.push('\n');
     out
 }
@@ -406,8 +423,8 @@ pub fn capture(reply: &str, round: u32) -> Result<Capture, Fault> {
 
 /// Checks a captured outcome against the stage that returned it: its `artefact` is `artefact`,
 /// its outputs' paths are exactly `[.mintswarm/job/outputs/<artefact>.md]`, and a `failed`
-/// outcome has a non-blank `reason`. Every mismatch is listed at once, each starting with its field, under
-/// `Result block`, quoting [`EXPECTED_RULE`].
+/// outcome has a non-blank `reason`. Every mismatch is listed at once, each starting with its
+/// field, under `Result block`, quoting [`EXPECTED_RULE`].
 ///
 /// `questions` empty under `needs_input` is not checked here: [`capture`] has already rejected it
 /// under the `needs_input` status rule, quoting [`CONTENT_RULE`], with the message
