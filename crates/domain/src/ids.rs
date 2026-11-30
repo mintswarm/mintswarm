@@ -17,7 +17,8 @@ macro_rules! id {
 }
 
 id!(
-    /// A job: one issue's way through the pipeline.
+    /// A job of the job queue: one unit of the pipeline model (a stage run, a step, a wait), and
+    /// the job id the runner protocol carries.
     JobId(String)
 );
 id!(

@@ -15,13 +15,18 @@ use mintswarm_proto::prost_types::EnumDescriptorProto;
 /// The vocabulary file, relative to `api/proto`.
 const JOB_PROTO: &str = "mintswarm/job/v1/job.proto";
 
-/// The five enums the package holds.
-const VOCABULARY: [&str; 5] = [
+/// The ten enums the package holds.
+const VOCABULARY: [&str; 10] = [
     "WorkItemKind",
     "JobState",
     "Event",
     "EscalationCause",
     "AssignReason",
+    "JobKind",
+    "InteractionKind",
+    "Executor",
+    "JobStatus",
+    "BlockReason",
 ];
 
 /// `CamelCase` to `UPPER_SNAKE_CASE`: an `_` before each uppercase letter
@@ -101,6 +106,11 @@ parity!(job_state_matches_the_domain, JobState);
 parity!(event_matches_the_domain, Event);
 parity!(escalation_cause_matches_the_domain, EscalationCause);
 parity!(assign_reason_matches_the_domain, AssignReason);
+parity!(job_kind_matches_the_domain, JobKind);
+parity!(interaction_kind_matches_the_domain, InteractionKind);
+parity!(executor_matches_the_domain, Executor);
+parity!(job_status_matches_the_domain, JobStatus);
+parity!(block_reason_matches_the_domain, BlockReason);
 
 #[test]
 fn package_holds_only_the_vocabulary() {

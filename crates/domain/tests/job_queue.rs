@@ -1,0 +1,478 @@
+//! The job queue's model: readiness, leases, fences, retries, and the shape of the `JobQueue`
+//! contract.
+
+#![cfg(test)]
+
+use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, SystemTime};
+
+use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, RunnerId, WorkItemId};
+use mintswarm_domain::job::{
+    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus,
+};
+use mintswarm_domain::plane::Fence;
+use mintswarm_domain::queue::{
+    AttemptRecord, Edge, Fenced, Holder, Job, JobQueue, Kind, LoggedOutcome, NewEdge, NewJob,
+    Retries, RetryDecision, RetrySettings, RuleError, TakeFilter, Taken,
+};
+use serde_json::Value;
+
+const RETRIES: Retries = Retries {
+    max_attempts: 3,
+    backoff_seconds: 30,
+};
+const TTL: Duration = Duration::from_secs(60);
+
+/// A fixed point in time, so the tests never read the clock.
+fn t0() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+}
+
+fn at(seconds: u64) -> SystemTime {
+    t0() + Duration::from_secs(seconds)
+}
+
+/// An `open` job of kind `implement`, due at `t0`, never leased.
+fn job() -> Job {
+    Job {
+        id: JobId("1".into()),
+        work_item: Some(WorkItemId("7".into())),
+        kind: Kind::Job(JobKind::Implement),
+        executor: Executor::Runner,
+        status: JobStatus::Open,
+        requirements: Value::Null,
+        payload: Value::Null,
+        priority: 0,
+        not_before: t0(),
+        open_since: t0(),
+        created_at: t0(),
+        attempts: 0,
+        gate_rounds: 0,
+        coalesce_key: None,
+        rerun: false,
+        assigned_runner: None,
+        assigned_at: None,
+        last_executor: None,
+        lease: None,
+        lease_epoch: LeaseEpoch(0),
+    }
+}
+
+fn runner(name: &str) -> Holder {
+    Holder::Runner(RunnerId(name.into()))
+}
+
+fn attempt(name: &str) -> AttemptId {
+    AttemptId(name.into())
+}
+
+/// The job, leased at `t0` with the given attempts already counted.
+fn leased(attempts: u32) -> (Job, Fence) {
+    let mut job = job();
+    job.attempts = attempts;
+    let fence = job.grant(runner("r1"), attempt("a1"), t0(), TTL).unwrap();
+    (job, fence)
+}
+
+#[test]
+fn ready_when_open_unblocked_and_due() {
+    let job = job();
+    assert!(job.ready(false, false, RETRIES, t0()));
+    assert!(job.ready(false, false, RETRIES, at(1)));
+}
+
+#[test]
+fn not_ready_when_blocked() {
+    assert!(!job().ready(true, false, RETRIES, at(1)));
+}
+
+#[test]
+fn cancelled_is_never_ready() {
+    let mut job = job();
+    job.status = JobStatus::Cancelled;
+    assert!(!job.ready(false, false, RETRIES, at(1_000_000)));
+}
+
+#[test]
+fn leased_is_not_ready() {
+    let (job, _) = leased(0);
+    assert!(!job.ready(false, false, RETRIES, at(1)));
+}
+
+#[test]
+fn paused_item_is_not_ready() {
+    assert!(!job().ready(false, true, RETRIES, at(1)));
+}
+
+#[test]
+fn future_not_before_is_not_ready() {
+    let mut job = job();
+    job.not_before = at(10);
+    assert!(!job.ready(false, false, RETRIES, at(9)));
+    assert!(job.ready(false, false, RETRIES, at(10)));
+}
+
+#[test]
+fn failed_is_ready_only_after_its_backoff() {
+    let (mut job, _) = leased(0);
+    let decision = job.fail(RETRIES, at(5)).unwrap();
+    assert_eq!(
+        decision,
+        RetryDecision::Retry {
+            delay: Duration::from_secs(30)
+        }
+    );
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(job.attempts, 1);
+    assert_eq!(job.lease, None);
+    assert_eq!(job.not_before, at(35));
+    assert!(!job.ready(false, false, RETRIES, at(34)));
+    assert!(job.ready(false, false, RETRIES, at(35)));
+}
+
+#[test]
+fn retry_escalates_at_max_attempts() {
+    assert_eq!(RETRIES.decide(3), RetryDecision::Escalate);
+    assert_eq!(RETRIES.decide(4), RetryDecision::Escalate);
+    assert!(matches!(RETRIES.decide(2), RetryDecision::Retry { .. }));
+
+    let (mut job, _) = leased(2);
+    assert_eq!(job.fail(RETRIES, at(5)).unwrap(), RetryDecision::Escalate);
+    assert_eq!(job.attempts, 3);
+    assert_eq!(job.status, JobStatus::Failed);
+}
+
+#[test]
+fn exhausted_failed_job_is_not_ready() {
+    let (mut job, _) = leased(RETRIES.max_attempts - 1);
+    assert_eq!(job.fail(RETRIES, at(5)).unwrap(), RetryDecision::Escalate);
+    assert_eq!(job.not_before, t0(), "escalation leaves not_before alone");
+
+    let later = at(1_000_000);
+    assert!(!job.ready(false, false, RETRIES, later));
+    job.assigned_at = Some(t0());
+    assert!(!job.stale(false, false, RETRIES, later, Duration::from_secs(1)));
+
+    job.attempts = 0;
+    assert!(job.ready(false, false, RETRIES, later));
+}
+
+#[test]
+fn exhausted_open_job_after_expiry_is_not_ready() {
+    let (mut job, _) = leased(RETRIES.max_attempts - 1);
+    assert!(job.expire(at(60)));
+    assert_eq!(job.status, JobStatus::Open);
+    assert_eq!(job.attempts, RETRIES.max_attempts);
+    assert!(!job.ready(false, false, RETRIES, at(1_000)));
+}
+
+#[test]
+fn retry_settings_fall_back_to_the_default() {
+    let review = Retries {
+        max_attempts: 5,
+        backoff_seconds: 10,
+    };
+    let settings = RetrySettings {
+        default: RETRIES,
+        by_kind: BTreeMap::from([(JobKind::Review, review)]),
+    };
+    assert_eq!(settings.for_kind(Kind::Job(JobKind::Review)), review);
+    assert_eq!(settings.for_kind(Kind::Job(JobKind::Implement)), RETRIES);
+    assert_eq!(
+        settings.for_kind(Kind::Interaction(InteractionKind::Answer)),
+        RETRIES
+    );
+}
+
+#[test]
+fn backoff_doubles_per_attempt() {
+    let delays: Vec<_> = (1..=4)
+        .map(|n| {
+            match (Retries {
+                max_attempts: 10,
+                backoff_seconds: 30,
+            })
+            .decide(n)
+            {
+                RetryDecision::Retry { delay } => delay.as_secs(),
+                RetryDecision::Escalate => panic!("attempt {n} escalated"),
+            }
+        })
+        .collect();
+    assert_eq!(delays, [30, 60, 120, 240]);
+    assert_eq!(
+        RETRIES.decide(0),
+        RetryDecision::Retry {
+            delay: Duration::from_secs(30)
+        },
+        "attempt 0 is read as 1"
+    );
+}
+
+#[test]
+fn backoff_saturates() {
+    let retries = Retries {
+        max_attempts: u32::MAX,
+        backoff_seconds: 30,
+    };
+    for n in [64, 65, 1_000, u32::MAX - 1] {
+        assert_eq!(
+            retries.decide(n),
+            RetryDecision::Retry {
+                delay: Duration::from_secs(u64::MAX)
+            }
+        );
+    }
+}
+
+#[test]
+fn earlier_fence_never_matches_after_a_later_grant() {
+    // Grant, expire, grant again.
+    let (mut job, first) = leased(0);
+    assert!(job.expire(at(60)));
+    let second = job.grant(runner("r2"), attempt("a1"), at(61), TTL).unwrap();
+    assert_ne!(first, second);
+    assert!(!job.fence_matches(&first));
+    assert!(!job.renew(&first, at(62), TTL).unwrap());
+    assert!(job.fence_matches(&second));
+    assert!(job.renew(&second, at(62), TTL).unwrap());
+
+    // Grant, fail, grant again.
+    let (mut job, first) = leased(0);
+    job.fail(RETRIES, at(5)).unwrap();
+    let second = job
+        .grant(runner("r1"), attempt("a1"), at(100), TTL)
+        .unwrap();
+    assert!(!job.fence_matches(&first));
+    assert!(!job.renew(&first, at(101), TTL).unwrap());
+    assert!(job.fence_matches(&second));
+}
+
+#[test]
+fn epoch_only_grows() {
+    let mut job = job();
+    let mut epochs = vec![job.lease_epoch.0];
+    let fence = job.grant(runner("r1"), attempt("a1"), t0(), TTL).unwrap();
+    epochs.push(job.lease_epoch.0);
+    assert!(job.renew(&fence, at(10), TTL).unwrap());
+    epochs.push(job.lease_epoch.0);
+    assert!(job.expire(at(70)));
+    epochs.push(job.lease_epoch.0);
+    job.grant(runner("r1"), attempt("a2"), at(71), TTL).unwrap();
+    epochs.push(job.lease_epoch.0);
+    job.fail(RETRIES, at(72)).unwrap();
+    epochs.push(job.lease_epoch.0);
+    job.grant(runner("r1"), attempt("a3"), at(200), TTL)
+        .unwrap();
+    epochs.push(job.lease_epoch.0);
+
+    assert!(
+        epochs.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{epochs:?}"
+    );
+    assert_eq!(epochs, [0, 1, 1, 1, 2, 2, 3]);
+}
+
+#[test]
+fn renew_refuses_an_expired_lease() {
+    let (mut job, fence) = leased(0);
+    assert!(!job.renew(&fence, at(60), TTL).unwrap());
+    assert!(job.renew(&fence, at(59), TTL).unwrap());
+    assert_eq!(
+        job.lease.as_ref().map(|lease| lease.expires_at),
+        Some(at(119))
+    );
+}
+
+#[test]
+fn grant_refuses_leased_and_cancelled() {
+    let (mut job, _) = leased(0);
+    assert_eq!(
+        job.grant(runner("r2"), attempt("a2"), at(1), TTL),
+        Err(RuleError::NotTakeable(JobStatus::Leased))
+    );
+
+    let mut job = self::job();
+    job.status = JobStatus::Cancelled;
+    let before = job.clone();
+    assert_eq!(
+        job.grant(runner("r1"), attempt("a1"), t0(), TTL),
+        Err(RuleError::NotTakeable(JobStatus::Cancelled))
+    );
+    assert_eq!(job, before, "a refused grant changes nothing");
+
+    let mut job = self::job();
+    assert_eq!(
+        job.fail(RETRIES, t0()),
+        Err(RuleError::NotLeased(JobStatus::Open))
+    );
+}
+
+#[test]
+fn grant_sets_the_lease_and_the_last_executor() {
+    let (job, fence) = leased(0);
+    assert_eq!(job.status, JobStatus::Leased);
+    assert_eq!(fence.lease_epoch, LeaseEpoch(1));
+    assert_eq!(fence.attempt, attempt("a1"));
+    assert_eq!(job.last_executor, Some(runner("r1")));
+    let lease = job.lease.as_ref().unwrap();
+    assert_eq!(lease.holder, runner("r1"));
+    assert_eq!(lease.expires_at, at(60));
+}
+
+#[test]
+fn expire_keeps_the_last_executor_and_the_epoch() {
+    let (mut job, _) = leased(0);
+    assert!(!job.expire(at(59)), "not yet expired");
+    assert!(job.expire(at(60)));
+    assert_eq!(job.lease, None);
+    assert_eq!(job.last_executor, Some(runner("r1")));
+    assert_eq!(job.open_since, at(60));
+    assert_eq!(job.attempts, 1);
+    assert_eq!(job.lease_epoch, LeaseEpoch(1));
+    assert!(!job.expire(at(120)), "an open job does not expire");
+}
+
+#[test]
+fn suspended_needs_an_interaction_edge_and_a_last_executor() {
+    let mut job = job();
+    assert!(!job.suspended(&[BlockReason::Interaction]), "never ran");
+    job.last_executor = Some(runner("r1"));
+    assert!(job.suspended(&[BlockReason::Pipeline, BlockReason::Interaction]));
+    assert!(!job.suspended(&[BlockReason::Pipeline]));
+    assert!(!job.suspended(&[]));
+    job.status = JobStatus::Failed;
+    assert!(!job.suspended(&[BlockReason::Interaction]));
+}
+
+#[test]
+fn stale_needs_an_old_assignment() {
+    let threshold = Duration::from_secs(120);
+    let mut job = job();
+    assert!(
+        !job.stale(false, false, RETRIES, at(1_000), threshold),
+        "unassigned"
+    );
+    job.assigned_at = Some(t0());
+    assert!(!job.stale(false, false, RETRIES, at(120), threshold));
+    assert!(job.stale(false, false, RETRIES, at(121), threshold));
+    assert!(
+        !job.stale(true, false, RETRIES, at(121), threshold),
+        "not ready"
+    );
+}
+
+#[test]
+fn kind_names_are_disjoint_and_round_trip() {
+    let jobs: HashSet<_> = JobKind::ALL.iter().map(|kind| kind.as_str()).collect();
+    let interactions: HashSet<_> = InteractionKind::ALL
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect();
+    assert!(jobs.is_disjoint(&interactions));
+
+    let kinds = JobKind::ALL.iter().map(|kind| Kind::Job(*kind)).chain(
+        InteractionKind::ALL
+            .iter()
+            .map(|kind| Kind::Interaction(*kind)),
+    );
+    for kind in kinds {
+        assert_eq!(Kind::from_name(kind.as_str()), Some(kind));
+        assert_eq!(kind.to_string(), kind.as_str());
+    }
+    assert_eq!(Kind::from_name("no_such_kind"), None);
+}
+
+#[test]
+fn holder_names_plane_instances_and_runners() {
+    assert_eq!(Holder::Plane("i-1".into()).to_string(), "plane:i-1");
+    assert_eq!(runner("r1").to_string(), "r1");
+}
+
+#[test]
+fn logged_outcomes_take_the_attempt_names() {
+    assert_eq!(
+        LoggedOutcome::Attempt(AttemptOutcome::Lost).as_str(),
+        "lost"
+    );
+    assert_eq!(LoggedOutcome::Reassigned.to_string(), "reassigned");
+}
+
+/// A store that declares exactly the storage primitives. It compiles only while `JobQueue` has
+/// no other required method.
+struct Primitives;
+
+impl JobQueue for Primitives {
+    type Error = std::io::Error;
+
+    async fn insert(&self, _: Vec<NewJob>, _: Vec<NewEdge>) -> Result<Vec<JobId>, Self::Error> {
+        unimplemented!()
+    }
+
+    async fn link(&self, _: Edge) -> Result<(), Self::Error> {
+        unimplemented!()
+    }
+
+    async fn unlink(&self, _: JobId, _: JobId) -> Result<(), Self::Error> {
+        unimplemented!()
+    }
+
+    async fn take(&self, _: TakeFilter, _: Holder, _: Duration) -> Result<Vec<Taken>, Self::Error> {
+        unimplemented!()
+    }
+
+    async fn complete(
+        &self,
+        _: Fence,
+        _: LoggedOutcome,
+        _: Value,
+    ) -> Result<Fenced<()>, Self::Error> {
+        unimplemented!()
+    }
+
+    async fn fail(
+        &self,
+        _: Fence,
+        _: AttemptOutcome,
+        _: Value,
+        _: Retries,
+    ) -> Result<Fenced<RetryDecision>, Self::Error> {
+        unimplemented!()
+    }
+
+    async fn renew(&self, _: Vec<Fence>, _: Duration) -> Result<Vec<Fence>, Self::Error> {
+        unimplemented!()
+    }
+
+    async fn expire(&self) -> Result<Vec<JobId>, Self::Error> {
+        unimplemented!()
+    }
+
+    async fn delete(&self, _: Vec<JobId>) -> Result<(), Self::Error> {
+        unimplemented!()
+    }
+
+    async fn log_attempt(&self, _: AttemptRecord) -> Result<(), Self::Error> {
+        unimplemented!()
+    }
+}
+
+fn is_a_job_queue<Q: JobQueue>(_: &Q) -> bool {
+    true
+}
+
+#[test]
+fn a_store_of_the_primitives_implements_job_queue() {
+    assert!(is_a_job_queue(&Primitives));
+
+    let filter = TakeFilter {
+        executor: Executor::Runner,
+        runner: Some(RunnerId("r1".into())),
+        limit: 4,
+        retries: RetrySettings {
+            default: RETRIES,
+            by_kind: BTreeMap::new(),
+        },
+    };
+    assert_eq!(filter.retries.for_kind(Kind::Job(JobKind::Gates)), RETRIES);
+}

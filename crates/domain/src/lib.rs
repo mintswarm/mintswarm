@@ -16,6 +16,7 @@ pub mod plane;
 pub mod priority;
 pub mod probe;
 pub mod question;
+pub mod queue;
 pub mod records;
 pub mod retry;
 pub mod role;

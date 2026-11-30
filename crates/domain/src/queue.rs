@@ -1,0 +1,638 @@
+//! The job queue's model: a queued job, the pure rules that decide its readiness, leases, fences
+//! and retries, and the [`JobQueue`] contract every store of the queue implements.
+//!
+//! The queue is a live-only DAG of jobs. A job is one unit of the pipeline model; a blocking edge
+//! says that one job waits on another, for a [`BlockReason`]. A finished job is deleted with its
+//! edges, so an absent job blocks nothing; a failed or cancelled job stays and blocks.
+//!
+//! Every rule here is a pure function of the job and plain inputs, with `now` passed in, so a
+//! store can mirror it in its own query language and keep its own clock. The vocabulary (job
+//! kinds, interaction kinds, executors, statuses and edge reasons) is in [`crate::job`].
+//! `docs/architecture/job-queue.md` describes the model as a whole.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::Future;
+use std::time::{Duration, SystemTime};
+
+use serde_json::Value;
+
+use crate::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId};
+use crate::job::{
+    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+};
+use crate::plane::Fence;
+
+/// A job's kind as its one stored `kind` column holds it: a [`JobKind`] or, for an interaction
+/// job, an [`InteractionKind`]. The two name sets are disjoint, so the name alone says which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    /// A job the plane, a runner or an observed fact carries out.
+    Job(JobKind),
+    /// A job that waits for a person.
+    Interaction(InteractionKind),
+}
+
+impl Kind {
+    /// The kind's stable snake_case name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Job(kind) => kind.as_str(),
+            Self::Interaction(kind) => kind.as_str(),
+        }
+    }
+
+    /// The kind named `name`, or `None` when no job or interaction kind has that name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        JobKind::ALL
+            .iter()
+            .find(|kind| kind.as_str() == name)
+            .map(|kind| Self::Job(*kind))
+            .or_else(|| {
+                InteractionKind::ALL
+                    .iter()
+                    .find(|kind| kind.as_str() == name)
+                    .map(|kind| Self::Interaction(*kind))
+            })
+    }
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Who holds a job's lease, or last held it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Holder {
+    /// A plane instance, by its per-process instance id.
+    Plane(String),
+    /// A runner.
+    Runner(RunnerId),
+}
+
+impl fmt::Display for Holder {
+    /// `plane:<instance>` for a plane instance, the runner id for a runner.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plane(instance) => write!(f, "plane:{instance}"),
+            Self::Runner(runner) => f.write_str(&runner.0),
+        }
+    }
+}
+
+/// A job's lease: the time-limited hold of one executor on it, kept on the job's row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    /// Who holds it.
+    pub holder: Holder,
+    /// The attempt it was granted for; with the job's epoch, the fence.
+    pub attempt: AttemptId,
+    /// When it lapses unless renewed.
+    pub expires_at: SystemTime,
+}
+
+/// A queued job, as its row holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    /// The job's id.
+    pub id: JobId,
+    /// The work item it belongs to; `None` for a per-number service job, which has none.
+    pub work_item: Option<WorkItemId>,
+    /// What the job does.
+    pub kind: Kind,
+    /// Who takes it.
+    pub executor: Executor,
+    /// The stored status; `ready`, `suspended` and `stale` are derived by [`Job::ready`],
+    /// [`Job::suspended`] and [`Job::stale`].
+    pub status: JobStatus,
+    /// A runner job's capability filters.
+    pub requirements: Value,
+    /// What the executor needs: stage inputs, questions, package references and so on.
+    pub payload: Value,
+    /// Higher is taken first.
+    pub priority: i32,
+    /// The job is not ready before this time: a retry's backoff, or a settle repeat.
+    pub not_before: SystemTime,
+    /// When the job last joined the open list; among equal priorities, older is taken first.
+    pub open_since: SystemTime,
+    /// When the job was inserted.
+    pub created_at: SystemTime,
+    /// The failed attempts counted against the job's retry settings.
+    pub attempts: u32,
+    /// The failed gate rounds of an implement or address step.
+    pub gate_rounds: u32,
+    /// A key that keeps at most one such job, such as `evaluate:<project>:<number>`.
+    pub coalesce_key: Option<String>,
+    /// Set when the job must run again after the current attempt completes.
+    pub rerun: bool,
+    /// A runner job's assigned runner, the plane's choice.
+    pub assigned_runner: Option<RunnerId>,
+    /// When the runner was assigned.
+    pub assigned_at: Option<SystemTime>,
+    /// Who last held the job's lease; a resumed job prefers it.
+    pub last_executor: Option<Holder>,
+    /// The current lease, set exactly while the job is `leased`.
+    pub lease: Option<Lease>,
+    /// The fence's epoch, raised by every grant; it only grows.
+    pub lease_epoch: LeaseEpoch,
+}
+
+/// The resolved retry settings of one job kind: the `pipeline.retries` pair, after the per-stage
+/// override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retries {
+    /// The counted failures after which the job escalates instead of running again.
+    pub max_attempts: u32,
+    /// The backoff after the first failure; it doubles with each further one.
+    pub backoff_seconds: u64,
+}
+
+impl Retries {
+    /// Whether a job with `attempts` counted failures has run out of retries.
+    pub const fn exhausted(self, attempts: u32) -> bool {
+        attempts >= self.max_attempts
+    }
+
+    /// The retry rule: what follows the `attempts`-th counted failure. Exhausted, the job
+    /// escalates; otherwise it waits `backoff_seconds * 2^(attempts - 1)`, saturating, with
+    /// `attempts` 0 read as 1.
+    pub fn decide(self, attempts: u32) -> RetryDecision {
+        if self.exhausted(attempts) {
+            return RetryDecision::Escalate;
+        }
+        let doublings = attempts.max(1) - 1;
+        let factor = 2u64.checked_pow(doublings).unwrap_or(u64::MAX);
+        RetryDecision::Retry {
+            delay: Duration::from_secs(self.backoff_seconds.saturating_mul(factor)),
+        }
+    }
+}
+
+/// The retry settings of every job kind, already resolved from `pipeline.retries` and
+/// `pipeline.<stage>.retries`: a shared default and the per-kind overrides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetrySettings {
+    /// The shared default, `pipeline.retries`.
+    pub default: Retries,
+    /// The job kinds whose stage block overrides the default.
+    pub by_kind: BTreeMap<JobKind, Retries>,
+}
+
+impl RetrySettings {
+    /// The settings `kind` runs under: its override, or else the default. An interaction kind
+    /// always gets the default.
+    pub fn for_kind(&self, kind: Kind) -> Retries {
+        match kind {
+            Kind::Job(kind) => self.by_kind.get(&kind).copied().unwrap_or(self.default),
+            Kind::Interaction(_) => self.default,
+        }
+    }
+}
+
+/// What the retry rule decides after a counted failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryDecision {
+    /// Run again once `delay` has passed.
+    Retry {
+        /// The backoff.
+        delay: Duration,
+    },
+    /// The retries ran out: a person must clear the job's escalation first.
+    Escalate,
+}
+
+/// Why a rule refused to change a job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleError {
+    /// Only an `open` or `failed` job can be granted a lease.
+    NotTakeable(JobStatus),
+    /// Only a `leased` job can fail.
+    NotLeased(JobStatus),
+    /// The lease epoch is at its maximum and cannot grow.
+    EpochOverflow,
+    /// A time computed from `now` is out of range.
+    TimeOverflow,
+}
+
+impl fmt::Display for RuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotTakeable(status) => write!(f, "a {status} job cannot be granted a lease"),
+            Self::NotLeased(status) => write!(f, "a {status} job holds no lease"),
+            Self::EpochOverflow => f.write_str("the lease epoch cannot grow further"),
+            Self::TimeOverflow => f.write_str("the time is out of range"),
+        }
+    }
+}
+
+impl std::error::Error for RuleError {}
+
+impl Job {
+    /// Whether the job can be taken now: `open` or `failed`, with retries left under `retries`,
+    /// not `blocked` by any edge, its work item not `paused`, and `not_before` reached.
+    ///
+    /// An exhausted job is never ready, whether it failed or was re-opened by an expiry, since a
+    /// lost lease counts against attempts too. It becomes ready again only once a person's answer
+    /// to its escalation resets `attempts`.
+    pub fn ready(&self, blocked: bool, paused: bool, retries: Retries, now: SystemTime) -> bool {
+        matches!(self.status, JobStatus::Open | JobStatus::Failed)
+            && !retries.exhausted(self.attempts)
+            && !blocked
+            && !paused
+            && self.not_before <= now
+    }
+
+    /// Whether the job is suspended: `open`, blocked by an `interaction` edge among
+    /// `blocked_by`, the reasons of the edges that block it, and with a last executor to resume
+    /// on.
+    pub fn suspended(&self, blocked_by: &[BlockReason]) -> bool {
+        self.status == JobStatus::Open
+            && blocked_by.contains(&BlockReason::Interaction)
+            && self.last_executor.is_some()
+    }
+
+    /// Whether the job is stale: [`ready`](Job::ready), and assigned to a runner longer ago than
+    /// `threshold`, so it may go to another runner.
+    pub fn stale(
+        &self,
+        blocked: bool,
+        paused: bool,
+        retries: Retries,
+        now: SystemTime,
+        threshold: Duration,
+    ) -> bool {
+        self.ready(blocked, paused, retries, now)
+            && self.assigned_at.is_some_and(|at| {
+                now.duration_since(at)
+                    .is_ok_and(|assigned_for| assigned_for > threshold)
+            })
+    }
+
+    /// Grants the job's lease to `holder` for `attempt` until `now + ttl`, and returns the
+    /// fence every write for the attempt carries.
+    ///
+    /// Only an `open` or `failed` job can be granted. The epoch grows by one, so no earlier
+    /// fence matches again, and `holder` becomes the last executor. On an error nothing changes.
+    pub fn grant(
+        &mut self,
+        holder: Holder,
+        attempt: AttemptId,
+        now: SystemTime,
+        ttl: Duration,
+    ) -> Result<Fence, RuleError> {
+        if !matches!(self.status, JobStatus::Open | JobStatus::Failed) {
+            return Err(RuleError::NotTakeable(self.status));
+        }
+        let epoch = self
+            .lease_epoch
+            .0
+            .checked_add(1)
+            .ok_or(RuleError::EpochOverflow)?;
+        let expires_at = now.checked_add(ttl).ok_or(RuleError::TimeOverflow)?;
+        self.status = JobStatus::Leased;
+        self.lease_epoch = LeaseEpoch(epoch);
+        self.last_executor = Some(holder.clone());
+        self.lease = Some(Lease {
+            holder,
+            attempt: attempt.clone(),
+            expires_at,
+        });
+        Ok(Fence {
+            attempt,
+            lease_epoch: LeaseEpoch(epoch),
+        })
+    }
+
+    /// Whether `fence` is the job's current one: the job is `leased`, and the lease's attempt
+    /// and the job's epoch equal the fence's.
+    pub fn fence_matches(&self, fence: &Fence) -> bool {
+        self.status == JobStatus::Leased
+            && self.lease_epoch == fence.lease_epoch
+            && self
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.attempt == fence.attempt)
+    }
+
+    /// Renews the lease until `now + ttl` when `fence` matches and the lease has not expired;
+    /// returns whether it did. A `false` means the lease is revoked for the fence's holder.
+    pub fn renew(
+        &mut self,
+        fence: &Fence,
+        now: SystemTime,
+        ttl: Duration,
+    ) -> Result<bool, RuleError> {
+        if !self.fence_matches(fence) {
+            return Ok(false);
+        }
+        let Some(lease) = self.lease.as_mut() else {
+            return Ok(false);
+        };
+        if lease.expires_at <= now {
+            return Ok(false);
+        }
+        lease.expires_at = now.checked_add(ttl).ok_or(RuleError::TimeOverflow)?;
+        Ok(true)
+    }
+
+    /// Takes back an expired lease; returns whether it did.
+    ///
+    /// A `leased` job whose lease expired by `now` becomes `open`: its lease is cleared, its
+    /// last executor kept, `open_since` set to `now` and its epoch left as it is. The lost attempt
+    /// counts against `attempts`, as [`AttemptOutcome::Lost`] does, so a job re-opened this way
+    /// may be exhausted and not ready.
+    pub fn expire(&mut self, now: SystemTime) -> bool {
+        let expired = self.status == JobStatus::Leased
+            && self
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.expires_at <= now);
+        if expired {
+            self.status = JobStatus::Open;
+            self.lease = None;
+            self.open_since = now;
+            self.attempts = self.attempts.saturating_add(1);
+        }
+        expired
+    }
+
+    /// Records a counted failure of the leased job and applies the retry rule under `retries`.
+    ///
+    /// It is for the outcomes that count as an attempt ([`AttemptOutcome::counts_as_attempt`]).
+    /// `attempts` grows by one, the job becomes `failed` and its lease is cleared; the job stays
+    /// and keeps blocking. On [`RetryDecision::Retry`], `not_before` moves to `now` plus the
+    /// backoff. On [`RetryDecision::Escalate`], `not_before` is left alone and the job is not
+    /// ready from then on, because [`Job::ready`] refuses an exhausted job. On an error nothing
+    /// changes.
+    pub fn fail(&mut self, retries: Retries, now: SystemTime) -> Result<RetryDecision, RuleError> {
+        if self.status != JobStatus::Leased {
+            return Err(RuleError::NotLeased(self.status));
+        }
+        let attempts = self.attempts.saturating_add(1);
+        let decision = retries.decide(attempts);
+        if let RetryDecision::Retry { delay } = decision {
+            self.not_before = now.checked_add(delay).ok_or(RuleError::TimeOverflow)?;
+        }
+        self.attempts = attempts;
+        self.status = JobStatus::Failed;
+        self.lease = None;
+        Ok(decision)
+    }
+}
+
+/// A work item a new job belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewWorkItem {
+    /// The project it is in.
+    pub project: ProjectId,
+    /// Its tracker number; a work item is unique by project and number.
+    pub issue: IssueNumber,
+    /// Its kind.
+    pub kind: WorkItemKind,
+    /// The parent issue of a decomposed parent's child.
+    pub parent: Option<IssueNumber>,
+}
+
+/// A job to insert.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewJob {
+    /// The work item it belongs to, inserted when the project and number have none yet; `None`
+    /// for a per-number service job.
+    pub work_item: Option<NewWorkItem>,
+    /// What the job does.
+    pub kind: Kind,
+    /// Who takes it.
+    pub executor: Executor,
+    /// A runner job's capability filters.
+    pub requirements: Value,
+    /// What the executor needs.
+    pub payload: Value,
+    /// Higher is taken first.
+    pub priority: i32,
+    /// When it becomes takeable; `None` for at once.
+    pub not_before: Option<SystemTime>,
+    /// A key that keeps at most one such job.
+    pub coalesce_key: Option<String>,
+}
+
+/// One end of an edge to insert: an existing job, or one of the same call's new jobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EdgeEnd {
+    /// A job already in the queue.
+    Job(JobId),
+    /// The new job at this index of the same call's jobs.
+    New(usize),
+}
+
+/// A blocking edge to insert together with new jobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewEdge {
+    /// The job that waits.
+    pub blocked: EdgeEnd,
+    /// The job it waits on.
+    pub blocker: EdgeEnd,
+    /// Why.
+    pub reason: BlockReason,
+}
+
+/// A blocking edge between two jobs in the queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edge {
+    /// The job that waits.
+    pub blocked: JobId,
+    /// The job it waits on.
+    pub blocker: JobId,
+    /// Why.
+    pub reason: BlockReason,
+}
+
+/// Which ready jobs a `take` selects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakeFilter {
+    /// Only jobs of this executor.
+    pub executor: Executor,
+    /// For runner jobs, only those assigned to this runner.
+    pub runner: Option<RunnerId>,
+    /// At most this many.
+    pub limit: u32,
+    /// The retry settings, so the selection refuses exhausted jobs as [`Job::ready`] does.
+    pub retries: RetrySettings,
+}
+
+/// A job a `take` granted, with the fence of its new lease.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taken {
+    /// The job, as it stands after the grant.
+    pub job: Job,
+    /// The fence every write for the attempt carries.
+    pub fence: Fence,
+}
+
+/// The result of a fenced write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fenced<T> {
+    /// The fence matched and the write was made.
+    Accepted(T),
+    /// The fence is not the job's current one, or the job is gone; nothing changed.
+    Stale,
+}
+
+/// How an attempt ended, as the attempt log records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoggedOutcome {
+    /// One of the attempt outcomes.
+    Attempt(AttemptOutcome),
+    /// The job was suspended and its lease released.
+    Suspended,
+    /// The lease expired.
+    Expired,
+    /// The runner assignment went stale and moved to another runner.
+    Reassigned,
+    /// The job was dropped, for example when its issue closed.
+    Dropped,
+    /// The work item was rolled back by a `reject`.
+    Rejected,
+    /// An interpreted comment was not read as a command.
+    Unread,
+}
+
+impl LoggedOutcome {
+    /// The outcome's stable snake_case name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Attempt(outcome) => outcome.as_str(),
+            Self::Suspended => "suspended",
+            Self::Expired => "expired",
+            Self::Reassigned => "reassigned",
+            Self::Dropped => "dropped",
+            Self::Rejected => "rejected",
+            Self::Unread => "unread",
+        }
+    }
+}
+
+impl fmt::Display for LoggedOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One row of the attempt log, which lives outside the queue and outlives the job.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttemptRecord {
+    /// The job; it may be gone.
+    pub job: JobId,
+    /// The project.
+    pub project: ProjectId,
+    /// The tracker number, when the job had a work item.
+    pub issue: Option<IssueNumber>,
+    /// The job's kind.
+    pub kind: Kind,
+    /// The attempt.
+    pub attempt: AttemptId,
+    /// The epoch the attempt ran under.
+    pub lease_epoch: LeaseEpoch,
+    /// Who ran it.
+    pub executor: Holder,
+    /// When the lease was granted.
+    pub started_at: SystemTime,
+    /// When the attempt ended.
+    pub ended_at: SystemTime,
+    /// How it ended.
+    pub outcome: LoggedOutcome,
+    /// The harness's usage report, when there is one.
+    pub usage: Value,
+}
+
+/// A store of the job queue: the storage primitives that both the plane's Postgres store and
+/// the standalone runner's store implement.
+///
+/// **The lock rule.** Every primitive that inserts, updates or deletes work items, jobs or edges
+/// runs in one transaction under the queue's one transaction-scoped lock, taken first. `renew` is
+/// the one exception: it takes no lock, and a grant that raises the epoch under the lock makes a
+/// racing renewal match nothing. No tracker, git or runner call runs under the lock: a
+/// transaction reads, decides with this module's pure rules, and writes.
+///
+/// **The live-only rule.** The queue holds live work only. A finished job is deleted with its
+/// edges, so an absent job blocks nothing; a failed or cancelled job stays and keeps blocking.
+/// History goes to the attempt log, which is never read for readiness.
+///
+/// The behaviour operations are added by the work that needs them: `cancel`, `resume`, `drop`
+/// and `restart` for the lifecycle, `assign` for runner assignment, `suspend` and `answer` for
+/// interaction jobs, and the `evaluate` upsert for evaluations.
+pub trait JobQueue: Send + Sync {
+    /// The store's error.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Inserts `jobs` and `edges` in one transaction and returns the new jobs' ids, in order.
+    /// An edge's [`EdgeEnd::New`] indexes `jobs`. Refuses an edge that would close a cycle.
+    fn insert(
+        &self,
+        jobs: Vec<NewJob>,
+        edges: Vec<NewEdge>,
+    ) -> impl Future<Output = Result<Vec<JobId>, Self::Error>> + Send;
+
+    /// Adds a blocking edge; refuses one that would close a cycle.
+    fn link(&self, edge: Edge) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Removes the edge from `blocked` to `blocker`. A job left with no blocker joins the open
+    /// list again: its `open_since` becomes now.
+    fn unlink(
+        &self,
+        blocked: JobId,
+        blocker: JobId,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Selects up to `filter.limit` jobs that [`Job::ready`] accepts under
+    /// `filter.retries.for_kind(job.kind)`, by priority and then age in the open list, and
+    /// grants each a lease of `lease` to `holder`.
+    fn take(
+        &self,
+        filter: TakeFilter,
+        holder: Holder,
+        lease: Duration,
+    ) -> impl Future<Output = Result<Vec<Taken>, Self::Error>> + Send;
+
+    /// Ends the fenced attempt: deletes the job with its edges, or re-opens it when `rerun` is
+    /// set, and logs the attempt with `outcome` and `usage` in the same transaction.
+    fn complete(
+        &self,
+        fence: Fence,
+        outcome: LoggedOutcome,
+        usage: Value,
+    ) -> impl Future<Output = Result<Fenced<()>, Self::Error>> + Send;
+
+    /// Fails the fenced attempt under [`Job::fail`] with `retries`, and logs it with `outcome`
+    /// and `usage` in the same transaction.
+    fn fail(
+        &self,
+        fence: Fence,
+        outcome: AttemptOutcome,
+        usage: Value,
+        retries: Retries,
+    ) -> impl Future<Output = Result<Fenced<RetryDecision>, Self::Error>> + Send;
+
+    /// Renews the leases `fences` name until now plus `lease`, without the lock, and returns the
+    /// fences that are revoked.
+    fn renew(
+        &self,
+        fences: Vec<Fence>,
+        lease: Duration,
+    ) -> impl Future<Output = Result<Vec<Fence>, Self::Error>> + Send;
+
+    /// Takes back every expired lease under [`Job::expire`], logs each lost attempt, and
+    /// returns the jobs re-opened.
+    fn expire(&self) -> impl Future<Output = Result<Vec<JobId>, Self::Error>> + Send;
+
+    /// Deletes `jobs` with their edges.
+    fn delete(&self, jobs: Vec<JobId>) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Appends `record` to the attempt log, for the outcomes no other primitive logs, such as
+    /// `suspended`, `reassigned` and `dropped`.
+    fn log_attempt(
+        &self,
+        record: AttemptRecord,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}

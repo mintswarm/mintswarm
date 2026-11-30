@@ -7,6 +7,10 @@
 //! and the actions the caller carries out. The domain applies the counter actions itself; every
 //! other action is a label for the plane that runs the table. Facts that need I/O, such as
 //! whether an approval refers to the current artefact, come in through [`Facts`].
+//!
+//! It also holds the job DAG's vocabulary: [`JobKind`], [`InteractionKind`], [`Executor`],
+//! [`JobStatus`] and [`BlockReason`]. The model of a queued job and its rules are in
+//! [`crate::queue`].
 
 mod table;
 
@@ -59,7 +63,8 @@ macro_rules! named_enum {
 pub(crate) use named_enum;
 
 named_enum! {
-    /// The kind of a work item, from the issue type per `tracker.kinds` (§6, "States").
+    /// The kind of a work item, from the issue type per `tracker.kinds` (§6, "States"), or
+    /// `external` for a blocker outside the factory.
     pub enum WorkItemKind {
         /// A design issue: analyse, design, approval, then decompose.
         Design => "design",
@@ -67,6 +72,171 @@ named_enum! {
         Plan => "plan",
         /// An implementation issue: analyse, plan, implement, review and land.
         Implementation => "implementation",
+        /// A blocker outside the factory, such as an untrusted, hand-worked or foreign issue. It
+        /// holds one `await_closed` job and is never projected.
+        External => "external",
+    }
+}
+
+named_enum! {
+    /// The kind of a job of the job DAG: one unit of the pipeline model that the plane, a runner
+    /// or an observed fact carries out. A person's waits are [`InteractionKind`]s instead.
+    ///
+    /// It replaces the stage and step values of [`JobState`], which name where a whole work item
+    /// stands in the old loop; a job kind names one unit of work, and a work item has many jobs
+    /// at once. The model of a queued job is in `crate::queue`.
+    pub enum JobKind {
+        /// Step `prepare`: pins the base commit and writes the inputs; a work item's entry job.
+        Prepare => "prepare",
+        /// Stage `analyse`.
+        Analyse => "analyse",
+        /// Re-classification of an implementation issue whose analysis proposes a split (#146).
+        Reclassify => "reclassify",
+        /// Stage `design`, for design issues only.
+        Design => "design",
+        /// Stage `decompose`.
+        Decompose => "decompose",
+        /// Step `file_children`: files the children and their dependency links.
+        FileChildren => "file_children",
+        /// Stage `plan`.
+        Plan => "plan",
+        /// Step `bundle` of the plan floor, once per plan revision.
+        PlanFloor => "plan_floor",
+        /// Stage `assess`.
+        Assess => "assess",
+        /// The plan-approval decision under `pipeline.plan.approval`.
+        DecidePlan => "decide_plan",
+        /// Stage `implement`, also in conflict mode.
+        Implement => "implement",
+        /// Step `commit`: the footprint check and the runner's commit.
+        Commit => "commit",
+        /// Step `gates`: one gate round.
+        Gates => "gates",
+        /// Stage `gates`, opt-in under `pipeline.gates.summary: agent`, after a failed round.
+        SummariseGates => "summarise_gates",
+        /// Step `push`; opens the draft PR on the first push.
+        Push => "push",
+        /// Stage `review`, one round.
+        Review => "review",
+        /// Stage `implement` in address mode: answers the findings.
+        Address => "address",
+        /// Steps `landing_facts` and `bundle` of the landing floor.
+        LandingFloor => "landing_floor",
+        /// Stage `landing`.
+        LandingJudge => "landing_judge",
+        /// The landing decision.
+        DecideLanding => "decide_landing",
+        /// Lands an approved PR on the work branch, after the PRs ranked before it.
+        Land => "land",
+        /// A work item's sink: releases assignments and closes the issue once every other job
+        /// of the item is done. Cross-item edges point at it.
+        Release => "release",
+        /// A landing step delegated to a runner: takes in the work branch (#747).
+        Rebase => "rebase",
+        /// A landing step delegated to a runner: resolves the conflicts of a rebase (#747).
+        Resolve => "resolve",
+        /// An external job, completed when its issue is observed closed.
+        AwaitClosed => "await_closed",
+        /// An external job, completed when its PR is observed merged.
+        AwaitMerged => "await_merged",
+        /// A service job: one evaluation of a tracker number, at most one per number.
+        Evaluate => "evaluate",
+        /// A service job: one idempotent action with I/O, such as a tracker write.
+        Effect => "effect",
+        /// A service job: a runner agent reads a trusted comment the parser cannot fully read.
+        Interpret => "interpret",
+        /// A service job: plans one evaluation per listed issue of a project.
+        Sweep => "sweep",
+        /// A service job: stores a sweep's checkpoint once every evaluation of it has completed.
+        SweepCommit => "sweep_commit",
+        /// A per-number service job, which has no work item: brings a tracker number's work
+        /// items and jobs in line with the tracker (#831).
+        Reconcile => "reconcile",
+        /// A per-number service job, which has no work item: plans a tracker number's jobs again
+        /// (#831).
+        Replan => "replan",
+    }
+}
+
+named_enum! {
+    /// The kind of an interaction job: a job that waits for a person, completed by an answer
+    /// from the UI, an MCP session or a tracker command, the first answer winning.
+    ///
+    /// It replaces the human-wait values of [`JobState`]: there a work item stands still in one
+    /// state, here an interaction job blocks the job it suspends. The open interaction jobs are
+    /// the attention list.
+    pub enum InteractionKind {
+        /// A stage returned `needs_input`: its questions wait for an answer.
+        Answer => "answer",
+        /// A design artefact waits for approval.
+        ApproveDesign => "approve_design",
+        /// A decomposition waits for approval.
+        ApproveDecomposition => "approve_decomposition",
+        /// A plan's approval package waits for approval.
+        ApprovePlan => "approve_plan",
+        /// A ready PR waits for a person's review.
+        ReviewPr => "review_pr",
+        /// A PR's external steps wait for a person to carry them out.
+        ExternalSteps => "external_steps",
+        /// A job's retries ran out, or another cause escalated it; only a person clears it.
+        Escalation => "escalation",
+        /// A cancelled job waits for a person's decision.
+        Cancelled => "cancelled",
+        /// No runner fits a runner job; cleared when one does, or by a person.
+        Capacity => "capacity",
+    }
+}
+
+named_enum! {
+    /// Who takes a job. Each job has exactly one; together with the job's requirements it says
+    /// who may pick the job up.
+    pub enum Executor {
+        /// Any plane instance takes it under a lease.
+        Plane => "plane",
+        /// The plane assigns it to one runner, which takes it under a lease.
+        Runner => "runner",
+        /// The UI, an MCP session or a tracker command completes it; it has no lease.
+        Interactive => "interactive",
+        /// An observed fact completes it, such as an issue closed or a PR merged; it has no
+        /// lease.
+        External => "external",
+    }
+}
+
+named_enum! {
+    /// A job's stored status. `ready`, `suspended` and `stale` are derived, never stored; a
+    /// finished job has no status, because it is deleted.
+    ///
+    /// Unlike [`JobState`], which is where a whole work item stands, this is one job's status;
+    /// [`JobStatus::Cancelled`] is not terminal, the job stays and blocks until a person decides.
+    pub enum JobStatus {
+        /// Waiting to be taken: ready once nothing blocks it and its `not_before` has passed.
+        Open => "open",
+        /// Held by one executor under a lease.
+        Leased => "leased",
+        /// The last attempt failed; it stays and blocks, and is retried after its backoff.
+        Failed => "failed",
+        /// Cancelled by a person; it stays and blocks until a person decides.
+        Cancelled => "cancelled",
+    }
+}
+
+named_enum! {
+    /// Why one job blocks another: the reason of a blocking edge.
+    pub enum BlockReason {
+        /// Order inside one work item, including a work item's `release` waiting on every other
+        /// job of its own, and an `evaluate` waiting on the `interpret` jobs of its number.
+        Pipeline => "pipeline",
+        /// A tracker dependency: this item's entry job waits on the blocker item's `release`.
+        BlockedBy => "blocked_by",
+        /// A decomposed parent's `release` waits on each child's `release`.
+        Children => "children",
+        /// A PR's `land` waits on the `land` ranked before it on the same work branch.
+        LandingOrder => "landing_order",
+        /// A suspended or waiting job waits on an interaction job.
+        Interaction => "interaction",
+        /// A runner job waits on the empty-pool interaction job raised for it.
+        Capacity => "capacity",
     }
 }
 
@@ -559,7 +729,8 @@ impl Facts {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssignReason, AttemptOutcome, EscalationCause, Event, JobState, Step, WorkItemKind,
+        AssignReason, AttemptOutcome, BlockReason, EscalationCause, Event, Executor,
+        InteractionKind, JobKind, JobState, JobStatus, Step, WorkItemKind,
     };
     use std::collections::HashSet;
 
@@ -601,6 +772,26 @@ mod tests {
         );
         assert_names(
             &AssignReason::ALL
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+        );
+        assert_names(&JobKind::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
+        assert_names(
+            &InteractionKind::ALL
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+        );
+        assert_names(&Executor::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
+        assert_names(
+            &JobStatus::ALL
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+        );
+        assert_names(
+            &BlockReason::ALL
                 .iter()
                 .map(|v| v.as_str())
                 .collect::<Vec<_>>(),

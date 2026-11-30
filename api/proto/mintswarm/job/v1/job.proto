@@ -2,15 +2,21 @@ syntax = "proto3";
 
 package mintswarm.job.v1;
 
-// The job vocabulary of design §12.2 "Stored job values": the names of a
-// work item's kinds, states, events, escalation causes and assignment
-// reasons, shared by the runner's and the plane's stores.
+// The job vocabulary of design §12.2 "Stored job values", shared by the
+// runner's and the plane's stores. It holds ten enums: `WorkItemKind`,
+// `JobState`, `Event`, `EscalationCause`, `AssignReason`, `JobKind`,
+// `InteractionKind`, `Executor`, `JobStatus` and `BlockReason`.
+//
+// `JobState` is the old job loop's vocabulary, where one value says where a
+// whole work item stands. The job DAG's vocabulary is `JobKind`,
+// `InteractionKind`, `Executor`, `JobStatus` and `BlockReason`: a work item
+// has many jobs at once, each with its own kind and status.
 //
 // How one stage attempt ended is `mintswarm.runner.v1.AttemptOutcomeKind`;
 // this package has no copy of it.
 
 // The kind of a work item, from the issue type per `tracker.kinds` (§6,
-// "States").
+// "States"), or `external` for a blocker outside the factory.
 enum WorkItemKind {
   // Not set; never sent.
   WORK_ITEM_KIND_UNSPECIFIED = 0;
@@ -20,6 +26,9 @@ enum WorkItemKind {
   WORK_ITEM_KIND_PLAN = 2;
   // An implementation issue: analyse, plan, implement, review and land.
   WORK_ITEM_KIND_IMPLEMENTATION = 3;
+  // A blocker outside the factory, such as an untrusted, hand-worked or foreign
+  // issue. It holds one `await_closed` job and is never projected.
+  WORK_ITEM_KIND_EXTERNAL = 4;
 }
 
 // A state of the job loop (§6, "States"). `paused` is a flag on the work
@@ -232,4 +241,185 @@ enum AssignReason {
   ASSIGN_REASON_EXTERNAL_STEPS = 6;
   // The work item escalated; assigned to the approvers.
   ASSIGN_REASON_ESCALATION = 7;
+}
+
+// The kind of a job of the job DAG: one unit of the pipeline model that the
+// plane, a runner or an observed fact carries out. A person's waits are
+// `InteractionKind`s instead.
+//
+// It replaces the stage and step values of `JobState`, which name where a
+// whole work item stands in the old loop; a job kind names one unit of work,
+// and a work item has many jobs at once.
+enum JobKind {
+  // Not set; never sent.
+  JOB_KIND_UNSPECIFIED = 0;
+  // Step `prepare`: pins the base commit and writes the inputs; a work item's
+  // entry job.
+  JOB_KIND_PREPARE = 1;
+  // Stage `analyse`.
+  JOB_KIND_ANALYSE = 2;
+  // Re-classification of an implementation issue whose analysis proposes a
+  // split (#146).
+  JOB_KIND_RECLASSIFY = 3;
+  // Stage `design`, for design issues only.
+  JOB_KIND_DESIGN = 4;
+  // Stage `decompose`.
+  JOB_KIND_DECOMPOSE = 5;
+  // Step `file_children`: files the children and their dependency links.
+  JOB_KIND_FILE_CHILDREN = 6;
+  // Stage `plan`.
+  JOB_KIND_PLAN = 7;
+  // Step `bundle` of the plan floor, once per plan revision.
+  JOB_KIND_PLAN_FLOOR = 8;
+  // Stage `assess`.
+  JOB_KIND_ASSESS = 9;
+  // The plan-approval decision under `pipeline.plan.approval`.
+  JOB_KIND_DECIDE_PLAN = 10;
+  // Stage `implement`, also in conflict mode.
+  JOB_KIND_IMPLEMENT = 11;
+  // Step `commit`: the footprint check and the runner's commit.
+  JOB_KIND_COMMIT = 12;
+  // Step `gates`: one gate round.
+  JOB_KIND_GATES = 13;
+  // Stage `gates`, opt-in under `pipeline.gates.summary: agent`, after a
+  // failed round.
+  JOB_KIND_SUMMARISE_GATES = 14;
+  // Step `push`; opens the draft PR on the first push.
+  JOB_KIND_PUSH = 15;
+  // Stage `review`, one round.
+  JOB_KIND_REVIEW = 16;
+  // Stage `implement` in address mode: answers the findings.
+  JOB_KIND_ADDRESS = 17;
+  // Steps `landing_facts` and `bundle` of the landing floor.
+  JOB_KIND_LANDING_FLOOR = 18;
+  // Stage `landing`.
+  JOB_KIND_LANDING_JUDGE = 19;
+  // The landing decision.
+  JOB_KIND_DECIDE_LANDING = 20;
+  // Lands an approved PR on the work branch, after the PRs ranked before it.
+  JOB_KIND_LAND = 21;
+  // A work item's sink: releases assignments and closes the issue once every
+  // other job of the item is done. Cross-item edges point at it.
+  JOB_KIND_RELEASE = 22;
+  // A landing step delegated to a runner: takes in the work branch (#747).
+  JOB_KIND_REBASE = 23;
+  // A landing step delegated to a runner: resolves the conflicts of a rebase
+  // (#747).
+  JOB_KIND_RESOLVE = 24;
+  // An external job, completed when its issue is observed closed.
+  JOB_KIND_AWAIT_CLOSED = 25;
+  // An external job, completed when its PR is observed merged.
+  JOB_KIND_AWAIT_MERGED = 26;
+  // A service job: one evaluation of a tracker number, at most one per
+  // number.
+  JOB_KIND_EVALUATE = 27;
+  // A service job: one idempotent action with I/O, such as a tracker write.
+  JOB_KIND_EFFECT = 28;
+  // A service job: a runner agent reads a trusted comment the parser cannot
+  // fully read.
+  JOB_KIND_INTERPRET = 29;
+  // A service job: plans one evaluation per listed issue of a project.
+  JOB_KIND_SWEEP = 30;
+  // A service job: stores a sweep's checkpoint once every evaluation of it
+  // has completed.
+  JOB_KIND_SWEEP_COMMIT = 31;
+  // A per-number service job, which has no work item: brings a tracker
+  // number's work items and jobs in line with the tracker (#831).
+  JOB_KIND_RECONCILE = 32;
+  // A per-number service job, which has no work item: plans a tracker
+  // number's jobs again (#831).
+  JOB_KIND_REPLAN = 33;
+}
+
+// The kind of an interaction job: a job that waits for a person, completed by
+// an answer from the UI, an MCP session or a tracker command, the first
+// answer winning.
+//
+// It replaces the human-wait values of `JobState`: there a work item stands
+// still in one state, here an interaction job blocks the job it suspends. The
+// open interaction jobs are the attention list.
+enum InteractionKind {
+  // Not set; never sent.
+  INTERACTION_KIND_UNSPECIFIED = 0;
+  // A stage returned `needs_input`: its questions wait for an answer.
+  INTERACTION_KIND_ANSWER = 1;
+  // A design artefact waits for approval.
+  INTERACTION_KIND_APPROVE_DESIGN = 2;
+  // A decomposition waits for approval.
+  INTERACTION_KIND_APPROVE_DECOMPOSITION = 3;
+  // A plan's approval package waits for approval.
+  INTERACTION_KIND_APPROVE_PLAN = 4;
+  // A ready PR waits for a person's review.
+  INTERACTION_KIND_REVIEW_PR = 5;
+  // A PR's external steps wait for a person to carry them out.
+  INTERACTION_KIND_EXTERNAL_STEPS = 6;
+  // A job's retries ran out, or another cause escalated it; only a person
+  // clears it.
+  INTERACTION_KIND_ESCALATION = 7;
+  // A cancelled job waits for a person's decision.
+  INTERACTION_KIND_CANCELLED = 8;
+  // No runner fits a runner job; cleared when one does, or by a person.
+  INTERACTION_KIND_CAPACITY = 9;
+}
+
+// Who takes a job. Each job has exactly one; together with the job's
+// requirements it says who may pick the job up.
+enum Executor {
+  // Not set; never sent.
+  EXECUTOR_UNSPECIFIED = 0;
+  // Any plane instance takes it under a lease.
+  EXECUTOR_PLANE = 1;
+  // The plane assigns it to one runner, which takes it under a lease.
+  EXECUTOR_RUNNER = 2;
+  // The UI, an MCP session or a tracker command completes it; it has no
+  // lease.
+  EXECUTOR_INTERACTIVE = 3;
+  // An observed fact completes it, such as an issue closed or a PR merged; it
+  // has no lease.
+  EXECUTOR_EXTERNAL = 4;
+}
+
+// A job's stored status. `ready`, `suspended` and `stale` are derived, never
+// stored; a finished job has no status, because it is deleted.
+//
+// Unlike `JobState`, which is where a whole work item stands, this is one
+// job's status; `JOB_STATUS_CANCELLED` is not terminal, the job stays and
+// blocks until a person decides. `JOB_STATE_CANCELLED` is the old loop's
+// terminal state, and `INTERACTION_KIND_CANCELLED` the person's decision a
+// cancelled job waits for.
+enum JobStatus {
+  // Not set; never sent.
+  JOB_STATUS_UNSPECIFIED = 0;
+  // Waiting to be taken: ready once nothing blocks it and its `not_before`
+  // has passed.
+  JOB_STATUS_OPEN = 1;
+  // Held by one executor under a lease.
+  JOB_STATUS_LEASED = 2;
+  // The last attempt failed; it stays and blocks, and is retried after its
+  // backoff.
+  JOB_STATUS_FAILED = 3;
+  // Cancelled by a person; it stays and blocks until a person decides.
+  JOB_STATUS_CANCELLED = 4;
+}
+
+// Why one job blocks another: the reason of a blocking edge.
+enum BlockReason {
+  // Not set; never sent.
+  BLOCK_REASON_UNSPECIFIED = 0;
+  // Order inside one work item, including a work item's `release` waiting on
+  // every other job of its own, and an `evaluate` waiting on the `interpret`
+  // jobs of its number.
+  BLOCK_REASON_PIPELINE = 1;
+  // A tracker dependency: this item's entry job waits on the blocker item's
+  // `release`.
+  BLOCK_REASON_BLOCKED_BY = 2;
+  // A decomposed parent's `release` waits on each child's `release`.
+  BLOCK_REASON_CHILDREN = 3;
+  // A PR's `land` waits on the `land` ranked before it on the same work
+  // branch.
+  BLOCK_REASON_LANDING_ORDER = 4;
+  // A suspended or waiting job waits on an interaction job.
+  BLOCK_REASON_INTERACTION = 5;
+  // A runner job waits on the empty-pool interaction job raised for it.
+  BLOCK_REASON_CAPACITY = 6;
 }
