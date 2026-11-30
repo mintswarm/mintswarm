@@ -1,7 +1,8 @@
 //! Whom the plane trusts, design §5.3 (B4), in two tables under `tracker`:
 //!
-//! - `tracker.ingest`: which issues are trusted to start a job. [`Trust::trusts`] is the one
-//!   issue-trust predicate: whatever decides whether an issue is trusted calls it.
+//! - `tracker.ingest`: which issues are trusted to start a job. [`Trust::trusts_owner`] is the
+//!   one issue-trust predicate, over an issue's labels and its owner: whatever decides whether
+//!   an issue is trusted calls it, and [`Trust::trusts`] calls it with the issue's author.
 //! - `tracker.actions`: who is trusted with each decision action, an [`ActionTable`] with one
 //!   [`ActionTrust`] row per [`Action`]. A row names a [`People`] rule and the App slugs trusted
 //!   with the action; only [`Action::Merge`] may trust an App. [`Action::NAMES`] is the only
@@ -45,20 +46,28 @@ impl Default for Trust {
 }
 
 impl Trust {
-    /// Whether `issue` is trusted: it carries a trusted label or has a trusted author under
-    /// `any`, and both under `all`.
-    ///
-    /// Labels and logins are compared ASCII case-insensitively, as GitHub treats them. An empty
-    /// list matches nothing.
+    /// Whether `issue` is trusted, with its author as its owner:
+    /// [`Trust::trusts_owner`] over the issue's labels and `Some(&issue.author)`.
     pub fn trusts(&self, issue: &Issue) -> bool {
-        let label = issue
-            .labels
+        self.trusts_owner(&issue.labels, Some(&issue.author))
+    }
+
+    /// Whether an issue with `labels`, owned by `owner`, is trusted: it carries a trusted label
+    /// or its owner is a trusted author under `any`, and both under `all`. The one issue-trust
+    /// predicate.
+    ///
+    /// An issue with no owner (`None`) never has a trusted author, so under `any` only a label
+    /// can trust it and under `all` nothing does. Labels and logins are compared ASCII
+    /// case-insensitively, as GitHub treats them. An empty list matches nothing.
+    pub fn trusts_owner(&self, labels: &[String], owner: Option<&Login>) -> bool {
+        let label = labels
             .iter()
             .any(|label| self.labels.iter().any(|t| t.eq_ignore_ascii_case(label)));
-        let author = self
-            .authors
-            .iter()
-            .any(|t| t.0.eq_ignore_ascii_case(&issue.author.0));
+        let author = owner.is_some_and(|owner| {
+            self.authors
+                .iter()
+                .any(|t| t.0.eq_ignore_ascii_case(&owner.0))
+        });
         match self.r#match {
             TrustMatch::Any => label || author,
             TrustMatch::All => label && author,

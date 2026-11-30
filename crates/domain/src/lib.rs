@@ -10,6 +10,7 @@ pub mod field;
 pub mod glossary;
 pub mod hosting;
 pub mod ids;
+pub mod item_dag;
 pub mod job;
 pub mod ownership;
 pub mod plane;

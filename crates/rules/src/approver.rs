@@ -7,6 +7,9 @@
 //! [`mintswarm_domain::ownership`]: owning a work item gives no right to approve it.
 //!
 //! - [`OwnerWalk`]: the owner walk, one parent read at a time, so the caller reads lazily.
+//! - [`item_owner`]: the owner of a tracked item for trust (design D5), which differs from the
+//!   walk: only an author the plane classes as itself (SELF) passes ownership on from the
+//!   parent, and any other bot gives no owner.
 //! - [`issue_approver`]: whether a sender is the issue's approver: a person, the owner, and
 //!   with write access.
 //! - [`cover`]: whether the non-bot approvers with write access satisfy every approval group
@@ -143,6 +146,31 @@ impl OwnerWalk {
     }
 }
 
+/// The owner of a tracked item for trust, design D5 (B15): the person who filed it, the
+/// parent's owner when the plane itself (a SELF-classed author) filed it, and none when any
+/// other bot did.
+///
+/// `author` filed the item, a bot when `author_is_bot`; `author_is_self` says whether the
+/// caller classes the author as the plane's own App. `parent_owner` is the owner stored on the
+/// parent's row, itself found by this rule, so a chain of SELF-filed issues resolves to the
+/// first person, and one filed by another bot anywhere on the chain gives `None`.
+///
+/// Unlike [`OwnerWalk`], which approvals use, this never skips a bot that is not SELF. A
+/// person's login that is not a valid owner login gives `None`.
+pub fn item_owner(
+    author: &Login,
+    author_is_bot: bool,
+    author_is_self: bool,
+    parent_owner: Option<&Login>,
+) -> Option<Login> {
+    if author_is_self {
+        return parent_owner.cloned();
+    }
+    person(Some(author), author_is_bot)
+        .filter(|login| is_login(&login.0))
+        .cloned()
+}
+
 /// The author when a person filed the issue: named, not flagged as a bot, and with no
 /// `[bot]` login, as `assign-approvers.py`'s `person()` decides.
 fn person(author: Option<&Login>, author_is_bot: bool) -> Option<&Login> {
@@ -256,5 +284,76 @@ pub fn cover(
         covered: !groups.is_empty() && status.open.is_empty(),
         satisfied: status.satisfied,
         open: status.open,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn login(name: &str) -> Login {
+        Login(name.to_owned())
+    }
+
+    #[test]
+    fn person_author_is_owner() {
+        assert_eq!(
+            item_owner(&login("zmij"), false, false, None),
+            Some(login("zmij"))
+        );
+        assert_eq!(
+            item_owner(&login("zmij"), false, false, Some(&login("someone"))),
+            Some(login("zmij")),
+            "a person's own authorship wins over the parent's owner"
+        );
+    }
+
+    #[test]
+    fn self_author_takes_parent_owner() {
+        let bee = login("mintswarm-dev-bee[bot]");
+        assert_eq!(
+            item_owner(&bee, true, true, Some(&login("zmij"))),
+            Some(login("zmij"))
+        );
+        assert_eq!(item_owner(&bee, true, true, None), None);
+
+        // The parent's owner was itself inherited from a person through a SELF-filed parent.
+        let parent_owner = item_owner(&bee, true, true, Some(&login("zmij")));
+        assert_eq!(
+            item_owner(&bee, true, true, parent_owner.as_ref()),
+            Some(login("zmij"))
+        );
+    }
+
+    #[test]
+    fn other_bot_has_no_owner() {
+        let zmij = login("zmij");
+        assert_eq!(
+            item_owner(&login("renovate"), true, false, Some(&zmij)),
+            None,
+            "flagged as a bot"
+        );
+        assert_eq!(
+            item_owner(&login("dependabot[bot]"), false, false, Some(&zmij)),
+            None,
+            "a [bot] login"
+        );
+
+        // A SELF child of an issue another bot filed has no owner either.
+        let parent_owner = item_owner(&login("dependabot[bot]"), true, false, Some(&zmij));
+        assert_eq!(
+            item_owner(
+                &login("mintswarm-dev-bee[bot]"),
+                true,
+                true,
+                parent_owner.as_ref()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_person_login_has_no_owner() {
+        assert_eq!(item_owner(&login("not a login"), false, false, None), None);
     }
 }

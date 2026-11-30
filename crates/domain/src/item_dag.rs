@@ -1,0 +1,1076 @@
+//! The work-item DAG, design §4.2: the tracked issues of a project, the edges between them and
+//! their admission to work.
+//!
+//! A tracked item is a node row, keyed by [`ItemKey`]. A full row holds what the plane read of
+//! an issue it tracks; a stub row holds only the state of an issue a full row points at. Each
+//! row owns its outgoing edges (D6): a `parent` edge goes from the child to its parent, and a
+//! `blocked_by` edge from the blocked issue to its blocker.
+//!
+//! [`diff`] compares a row with a fresh read of its issue, an [`Observed`], and gives the
+//! [`NodeChange`]: the row write, the replacement of the row's outgoing edges, and the
+//! [`ReplanCause`]s for the row itself. [`admissible`] is the admission predicate: the trust
+//! answer the caller got from `Trust::trusts_owner`, and a known kind.
+//!
+//! Everything here is pure: the caller reads the tracker and the store, resolves the owner and
+//! the trust answer, and writes what [`diff`] gives.
+
+use std::collections::BTreeSet;
+
+use crate::ids::{IssueNumber, ProjectId};
+use crate::job::named_enum;
+use crate::tracker::{Dependency, IssueType, Login};
+
+/// The key of a node row: a project, a repository in `owner/name` form, and an issue number.
+///
+/// [`ItemKey::new`] folds the repository to ASCII lower case, so two spellings of one
+/// repository give one key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ItemKey {
+    project: ProjectId,
+    repository: String,
+    issue: IssueNumber,
+}
+
+impl ItemKey {
+    /// The key of `issue` in `repository` (`owner/name`, any case) for `project`.
+    pub fn new(project: ProjectId, repository: impl Into<String>, issue: IssueNumber) -> Self {
+        let mut repository = repository.into();
+        repository.make_ascii_lowercase();
+        Self {
+            project,
+            repository,
+            issue,
+        }
+    }
+
+    /// The project the row belongs to.
+    pub fn project(&self) -> &ProjectId {
+        &self.project
+    }
+
+    /// The repository, `owner/name` in ASCII lower case.
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    /// The issue number.
+    pub fn issue(&self) -> &IssueNumber {
+        &self.issue
+    }
+}
+
+named_enum! {
+    /// How much of an issue a node row holds (§4.2).
+    pub enum Depth {
+        /// The whole read of an issue the plane tracks: trusted, or admitted.
+        Full => "full",
+        /// Only the state of an issue a full row points at.
+        Stub => "stub",
+    }
+}
+
+named_enum! {
+    /// An issue's state as the plane last read it (§4.2).
+    pub enum ItemState {
+        /// Open on the tracker.
+        Open => "open",
+        /// Closed on the tracker.
+        Closed => "closed",
+        /// Deleted, transferred or no longer readable.
+        Gone => "gone",
+        /// Not read yet, or the read failed.
+        Unknown => "unknown",
+    }
+}
+
+impl ItemState {
+    /// Whether the state counts as open: `Open` and `Unknown` do, `Closed` and `Gone` do not.
+    ///
+    /// An unknown state counts as open so that a blocker the plane cannot read keeps blocking.
+    pub const fn counts_open(self) -> bool {
+        matches!(self, Self::Open | Self::Unknown)
+    }
+
+    /// The state of a read that says whether the issue is open, such as [`Dependency::open`].
+    pub const fn from_open(open: bool) -> Self {
+        if open { Self::Open } else { Self::Closed }
+    }
+}
+
+named_enum! {
+    /// Where an issue was filed (§4.2).
+    pub enum Surface {
+        /// On the tracker, by a person or another App.
+        Tracker => "tracker",
+        /// By the plane itself, such as a child a decomposition filed.
+        Plane => "plane",
+    }
+}
+
+named_enum! {
+    /// The kind of an outgoing edge (D6).
+    pub enum EdgeKind {
+        /// From a child to its parent.
+        Parent => "parent",
+        /// From a blocked issue to the issue that blocks it.
+        BlockedBy => "blocked_by",
+    }
+}
+
+/// An outgoing edge of a node row. Its source is always the row that owns it (D6).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Edge {
+    pub kind: EdgeKind,
+    pub to: ItemKey,
+}
+
+/// Who filed an issue, where, and who owns it for trust (D5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemProvenance {
+    /// The issue's author.
+    pub author: Login,
+    /// Whether the author is a bot.
+    pub author_is_bot: bool,
+    /// Where the issue was filed.
+    pub surface: Surface,
+    /// The owner the D5 rule gives: the person author, the parent's owner for an issue the
+    /// plane filed, and `None` for any other bot.
+    pub owner: Option<Login>,
+}
+
+/// The fields of a node row that [`diff`] decides.
+///
+/// The store's bookkeeping (when the row was judged, since when it is inadmissible, its
+/// version and when it was reconciled) is not here: the store and `reconcile` keep it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemRow {
+    pub key: ItemKey,
+    pub depth: Depth,
+    pub state: ItemState,
+    /// The issue type mapped under `tracker.kinds`; `None` when the issue has none, or one
+    /// that is not mapped, and always on a stub.
+    pub kind: Option<IssueType>,
+    /// The issue's labels, sorted and without duplicates.
+    pub labels: Vec<String>,
+    /// Who filed the issue; `None` on a stub.
+    pub provenance: Option<ItemProvenance>,
+    /// How many of the issue's blockers the read could not list.
+    pub unread_blockers: u64,
+    /// Whether the issue may be admitted: [`admissible`] over the last read.
+    pub admissible: bool,
+    /// Whether the issue was admitted to work. [`diff`] never changes it (D2).
+    pub admitted: bool,
+}
+
+/// An issue a row is blocked by, as the store holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blocker {
+    pub key: ItemKey,
+    pub state: ItemState,
+    pub depth: Depth,
+}
+
+/// A node row with its edges, as the store reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackedItem {
+    pub row: ItemRow,
+    /// The target of the row's outgoing `parent` edge.
+    pub parent: Option<ItemKey>,
+    /// The targets of the row's outgoing `blocked_by` edges.
+    pub blockers: Vec<Blocker>,
+    /// The rows whose `parent` edge points at this one (incoming).
+    pub children: BTreeSet<ItemKey>,
+    /// The rows whose `blocked_by` edges point at this one (incoming).
+    pub blocking: BTreeSet<ItemKey>,
+}
+
+impl TrackedItem {
+    /// The row's outgoing edges: `parent` to its parent and `blocked_by` to each blocker. A
+    /// stub has none.
+    pub fn outgoing(&self) -> BTreeSet<Edge> {
+        if self.row.depth == Depth::Stub {
+            return BTreeSet::new();
+        }
+        outgoing(
+            self.parent.as_ref(),
+            self.blockers.iter().map(|blocker| blocker.key.clone()),
+        )
+    }
+}
+
+/// A full read of an issue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedIssue {
+    pub key: ItemKey,
+    pub state: ItemState,
+    /// The issue type mapped under `tracker.kinds`, or `None`.
+    pub kind: Option<IssueType>,
+    /// The labels in any order, duplicates allowed.
+    pub labels: Vec<String>,
+    /// Who filed it, with the owner the caller resolved under D5.
+    pub provenance: ItemProvenance,
+    /// The caller's `Trust::trusts_owner` answer over the labels and the owner.
+    pub trusted: bool,
+    /// The issues that block it, as the read lists them.
+    pub blockers: Vec<Dependency>,
+    /// How many blockers the read could not list.
+    pub unread_blockers: u64,
+    /// Its parent, if any.
+    pub parent: Option<ItemKey>,
+}
+
+/// A fresh read of an issue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Observed {
+    /// A full read.
+    Issue(ObservedIssue),
+    /// A read of the state alone, as for a stub.
+    Stub { key: ItemKey, state: ItemState },
+}
+
+impl Observed {
+    /// The key of the issue read.
+    pub fn key(&self) -> &ItemKey {
+        match self {
+            Self::Issue(issue) => &issue.key,
+            Self::Stub { key, .. } => key,
+        }
+    }
+}
+
+/// Why a number needs a `replan` (§7.2).
+///
+/// [`diff`] gives the causes for the row it compares. `ChildrenChanged` for the old and new
+/// parent, and `BlockerStateChanged` for the admitted rows that point at a changed row, need
+/// the incoming edges, so `reconcile` raises them from the store.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ReplanCause {
+    /// The row became admissible.
+    Admissible,
+    /// The row stopped being admissible.
+    Inadmissible,
+    /// The full row's issue closed or went.
+    Closed,
+    /// The full row's issue reopened.
+    Reopened,
+    /// The row's `blocked_by` targets changed.
+    BlockersChanged {
+        added: BTreeSet<ItemKey>,
+        removed: BTreeSet<ItemKey>,
+    },
+    /// A stub's open state changed, or a blocker of the row did.
+    BlockerStateChanged,
+    /// The row's parent changed.
+    ParentChanged,
+    /// The row's children changed.
+    ChildrenChanged,
+    /// The full row's kind changed.
+    KindChanged,
+}
+
+/// Whether an issue may be admitted: trusted, by the one trust predicate's answer, and of a
+/// kind mapped under `tracker.kinds` (#831, decision 1 (c)).
+pub const fn admissible(trust_answer: bool, kind: Option<IssueType>) -> bool {
+    trust_answer && kind.is_some()
+}
+
+/// What to write to a node row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowWrite {
+    /// Nothing.
+    Unchanged,
+    /// A new row.
+    Insert(ItemRow),
+    /// The row, replaced whole.
+    Update(ItemRow),
+    /// The row stops being full. The store keeps it as a stub with `state` when an edge points
+    /// at it, and deletes it otherwise (§4.3).
+    Demote { state: ItemState },
+}
+
+/// What [`diff`] gives for one row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeChange {
+    /// The row write.
+    pub row: RowWrite,
+    /// The row's new outgoing edges, replacing the old ones whole (D6); `None` when they stay.
+    pub edges: Option<BTreeSet<Edge>>,
+    /// The causes for a `replan` of the row's number.
+    pub causes: BTreeSet<ReplanCause>,
+}
+
+impl NodeChange {
+    fn none() -> Self {
+        Self {
+            row: RowWrite::Unchanged,
+            edges: None,
+            causes: BTreeSet::new(),
+        }
+    }
+}
+
+/// The outgoing edges to `parent` and to `blockers`.
+fn outgoing(
+    parent: Option<&ItemKey>,
+    blockers: impl IntoIterator<Item = ItemKey>,
+) -> BTreeSet<Edge> {
+    parent
+        .map(|to| Edge {
+            kind: EdgeKind::Parent,
+            to: to.clone(),
+        })
+        .into_iter()
+        .chain(blockers.into_iter().map(|to| Edge {
+            kind: EdgeKind::BlockedBy,
+            to,
+        }))
+        .collect()
+}
+
+/// The targets of the edges of `kind` in `edges`.
+fn targets(edges: &BTreeSet<Edge>, kind: EdgeKind) -> BTreeSet<ItemKey> {
+    edges
+        .iter()
+        .filter(|edge| edge.kind == kind)
+        .map(|edge| edge.to.clone())
+        .collect()
+}
+
+/// What the read makes of the row.
+enum Next {
+    /// No row, before or after.
+    Nothing,
+    /// The row and its outgoing edges.
+    Row(ItemRow, BTreeSet<Edge>),
+    /// The full row ends; see [`RowWrite::Demote`].
+    Demote(ItemState),
+}
+
+/// The row a read makes of `current`.
+fn next(current: Option<&TrackedItem>, observed: &Observed) -> Next {
+    let with_state = |item: &TrackedItem, state| {
+        let row = ItemRow {
+            state,
+            ..item.row.clone()
+        };
+        Next::Row(row, item.outgoing())
+    };
+    match observed {
+        Observed::Issue(read) => {
+            let admitted = current.is_some_and(|item| item.row.admitted);
+            if read.trusted || admitted {
+                let mut labels = read.labels.clone();
+                labels.sort();
+                labels.dedup();
+                let row = ItemRow {
+                    key: read.key.clone(),
+                    depth: Depth::Full,
+                    state: read.state,
+                    kind: read.kind,
+                    labels,
+                    provenance: Some(read.provenance.clone()),
+                    unread_blockers: read.unread_blockers,
+                    admissible: admissible(read.trusted, read.kind),
+                    admitted,
+                };
+                let project = read.key.project();
+                let blockers = read.blockers.iter().map(|dependency| {
+                    ItemKey::new(
+                        project.clone(),
+                        dependency.repository.clone(),
+                        dependency.number.clone(),
+                    )
+                });
+                return Next::Row(row, outgoing(read.parent.as_ref(), blockers));
+            }
+            match current {
+                None => Next::Nothing,
+                Some(item) if item.row.depth == Depth::Full => Next::Demote(read.state),
+                Some(item) => with_state(item, read.state),
+            }
+        }
+        Observed::Stub { state, .. } => match current {
+            None => Next::Nothing,
+            Some(item) => with_state(item, *state),
+        },
+    }
+}
+
+/// Compares `current`, the row the store holds for an issue (or `None`), with `observed`, a
+/// fresh read of the same issue, and gives the row write, the outgoing edges and the causes.
+///
+/// `has_queue_item` says whether the issue's number has a work item on the queue, an
+/// `external` one included.
+///
+/// - A full read makes a full row when it is trusted or the row is admitted, with
+///   [`admissible`] over the read and `admitted` kept. Otherwise it writes nothing for a new
+///   row, demotes a full row, and updates a stub's state. A state-only read updates the state
+///   of an existing row and writes nothing for a new one: the store creates stubs (§4.3).
+/// - Only the row's outgoing edges are written, replaced whole (D6); `edges` is `None` when
+///   they stay.
+/// - Causes are given only for a relevant row: admissible before or after, admitted, or with a
+///   queue work item. A change of admission gives `Admissible` or `Inadmissible` (a new row
+///   starts inadmissible). A change of open state gives `Closed` or `Reopened` on a full row,
+///   and `BlockerStateChanged` on a stub. A kind change between full rows gives
+///   `KindChanged`, changed blocker targets `BlockersChanged` and a changed parent
+///   `ParentChanged`. Labels alone give none, and no cause is given for any other row.
+pub fn diff(
+    current: Option<&TrackedItem>,
+    observed: &Observed,
+    has_queue_item: bool,
+) -> NodeChange {
+    let old_edges = current.map(TrackedItem::outgoing).unwrap_or_default();
+    // The state after the read, the row (`None` once demoted), and its outgoing edges.
+    let (state, after, new_edges) = match next(current, observed) {
+        Next::Nothing => return NodeChange::none(),
+        Next::Row(row, edges) => (row.state, Some(row), edges),
+        Next::Demote(state) => (state, None, BTreeSet::new()),
+    };
+    let row = match (&after, current) {
+        (None, _) => RowWrite::Demote { state },
+        (Some(after), None) => RowWrite::Insert(after.clone()),
+        (Some(after), Some(item)) if item.row == *after => RowWrite::Unchanged,
+        (Some(after), Some(_)) => RowWrite::Update(after.clone()),
+    };
+    let after = after.as_ref();
+    let edges = (new_edges != old_edges).then(|| new_edges.clone());
+
+    let before = current.map(|item| &item.row);
+    let was_admissible = before.is_some_and(|row| row.admissible);
+    let is_admissible = after.is_some_and(|row| row.admissible);
+    let admitted = before.is_some_and(|row| row.admitted);
+    let mut causes = BTreeSet::new();
+    if !(was_admissible || is_admissible || admitted || has_queue_item) {
+        return NodeChange { row, edges, causes };
+    }
+
+    if was_admissible != is_admissible {
+        causes.insert(if is_admissible {
+            ReplanCause::Admissible
+        } else {
+            ReplanCause::Inadmissible
+        });
+    }
+    if let Some(before) = before {
+        if before.state.counts_open() != state.counts_open() {
+            let full =
+                before.depth == Depth::Full || after.is_some_and(|row| row.depth == Depth::Full);
+            causes.insert(match (full, state.counts_open()) {
+                (false, _) => ReplanCause::BlockerStateChanged,
+                (true, true) => ReplanCause::Reopened,
+                (true, false) => ReplanCause::Closed,
+            });
+        }
+        if let Some(after) = after
+            && before.depth == Depth::Full
+            && after.depth == Depth::Full
+            && before.kind != after.kind
+        {
+            causes.insert(ReplanCause::KindChanged);
+        }
+    }
+    let old_blockers = targets(&old_edges, EdgeKind::BlockedBy);
+    let new_blockers = targets(&new_edges, EdgeKind::BlockedBy);
+    if old_blockers != new_blockers {
+        causes.insert(ReplanCause::BlockersChanged {
+            added: new_blockers.difference(&old_blockers).cloned().collect(),
+            removed: old_blockers.difference(&new_blockers).cloned().collect(),
+        });
+    }
+    if targets(&old_edges, EdgeKind::Parent) != targets(&new_edges, EdgeKind::Parent) {
+        causes.insert(ReplanCause::ParentChanged);
+    }
+    NodeChange { row, edges, causes }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REPO: &str = "mintswarm/mintswarm";
+
+    fn project() -> ProjectId {
+        ProjectId("p".to_owned())
+    }
+
+    fn key(issue: u64) -> ItemKey {
+        ItemKey::new(project(), REPO, IssueNumber(issue))
+    }
+
+    fn login(name: &str) -> Login {
+        Login(name.to_owned())
+    }
+
+    fn provenance() -> ItemProvenance {
+        ItemProvenance {
+            author: login("zmij"),
+            author_is_bot: false,
+            surface: Surface::Tracker,
+            owner: Some(login("zmij")),
+        }
+    }
+
+    fn dependency(issue: u64) -> Dependency {
+        Dependency {
+            repository: REPO.to_owned(),
+            number: IssueNumber(issue),
+            open: true,
+        }
+    }
+
+    /// A trusted, open Implementation read of #1 with no edges.
+    fn read() -> ObservedIssue {
+        ObservedIssue {
+            key: key(1),
+            state: ItemState::Open,
+            kind: Some(IssueType::Implementation),
+            labels: vec!["b".to_owned(), "a".to_owned()],
+            provenance: provenance(),
+            trusted: true,
+            blockers: Vec::new(),
+            unread_blockers: 0,
+            parent: None,
+        }
+    }
+
+    /// The tracked item the store holds after writing what `diff` gave for `read`, with
+    /// `admitted` set as given.
+    fn stored(read: &ObservedIssue, admitted: bool) -> TrackedItem {
+        let change = diff(None, &Observed::Issue(read.clone()), false);
+        let RowWrite::Insert(mut row) = change.row else {
+            panic!("a trusted read inserts a row");
+        };
+        row.admitted = admitted;
+        TrackedItem {
+            row,
+            parent: read.parent.clone(),
+            blockers: read
+                .blockers
+                .iter()
+                .map(|dependency| Blocker {
+                    key: ItemKey::new(
+                        project(),
+                        dependency.repository.clone(),
+                        dependency.number.clone(),
+                    ),
+                    state: ItemState::from_open(dependency.open),
+                    depth: Depth::Stub,
+                })
+                .collect(),
+            children: BTreeSet::new(),
+            blocking: BTreeSet::new(),
+        }
+    }
+
+    fn stub(issue: u64, state: ItemState) -> TrackedItem {
+        TrackedItem {
+            row: ItemRow {
+                key: key(issue),
+                depth: Depth::Stub,
+                state,
+                kind: None,
+                labels: Vec::new(),
+                provenance: None,
+                unread_blockers: 0,
+                admissible: false,
+                admitted: false,
+            },
+            parent: None,
+            blockers: Vec::new(),
+            children: BTreeSet::from([key(10)]),
+            blocking: BTreeSet::from([key(11)]),
+        }
+    }
+
+    fn causes<const N: usize>(causes: [ReplanCause; N]) -> BTreeSet<ReplanCause> {
+        BTreeSet::from(causes)
+    }
+
+    #[test]
+    fn counts_open_by_state() {
+        assert!(ItemState::Open.counts_open());
+        assert!(ItemState::Unknown.counts_open());
+        assert!(!ItemState::Closed.counts_open());
+        assert!(!ItemState::Gone.counts_open());
+        assert_eq!(ItemState::from_open(true), ItemState::Open);
+        assert_eq!(ItemState::from_open(false), ItemState::Closed);
+    }
+
+    #[test]
+    fn item_key_folds_the_repository() {
+        let key = ItemKey::new(project(), "MintSwarm/MintSwarm", IssueNumber(7));
+        assert_eq!(key.repository(), REPO);
+        assert_eq!(key, ItemKey::new(project(), REPO, IssueNumber(7)));
+        assert_eq!(key.project(), &project());
+        assert_eq!(key.issue(), &IssueNumber(7));
+    }
+
+    #[test]
+    fn names_are_stable() {
+        assert_eq!(Depth::Stub.as_str(), "stub");
+        assert_eq!(ItemState::Unknown.as_str(), "unknown");
+        assert_eq!(Surface::Plane.as_str(), "plane");
+        assert_eq!(EdgeKind::BlockedBy.as_str(), "blocked_by");
+    }
+
+    #[test]
+    fn admissible_needs_trust_and_known_kind() {
+        for kind in [
+            IssueType::Design,
+            IssueType::Plan,
+            IssueType::Implementation,
+        ] {
+            assert!(admissible(true, Some(kind)));
+            assert!(!admissible(false, Some(kind)));
+        }
+        assert!(!admissible(true, None));
+        assert!(!admissible(false, None));
+    }
+
+    #[test]
+    fn new_trusted_typed_issue_is_inserted_admissible() {
+        let change = diff(None, &Observed::Issue(read()), false);
+        let RowWrite::Insert(row) = &change.row else {
+            panic!("expected an insert, got {:?}", change.row);
+        };
+        assert_eq!(row.depth, Depth::Full);
+        assert_eq!(row.state, ItemState::Open);
+        assert_eq!(row.kind, Some(IssueType::Implementation));
+        assert_eq!(row.labels, ["a", "b"]);
+        assert_eq!(row.provenance, Some(provenance()));
+        assert!(row.admissible);
+        assert!(!row.admitted);
+        assert_eq!(change.edges, None);
+        assert_eq!(change.causes, causes([ReplanCause::Admissible]));
+
+        let with_edges = ObservedIssue {
+            parent: Some(key(2)),
+            blockers: vec![dependency(3)],
+            ..read()
+        };
+        let change = diff(None, &Observed::Issue(with_edges), false);
+        assert!(matches!(change.row, RowWrite::Insert(ref row) if row.admissible));
+        assert_eq!(
+            change.edges,
+            Some(BTreeSet::from([
+                Edge {
+                    kind: EdgeKind::Parent,
+                    to: key(2)
+                },
+                Edge {
+                    kind: EdgeKind::BlockedBy,
+                    to: key(3)
+                },
+            ]))
+        );
+        assert!(change.causes.contains(&ReplanCause::Admissible));
+    }
+
+    #[test]
+    fn untrusted_new_issue_writes_nothing() {
+        let untrusted = ObservedIssue {
+            trusted: false,
+            ..read()
+        };
+        assert_eq!(
+            diff(None, &Observed::Issue(untrusted), true),
+            NodeChange::none()
+        );
+        let stub = Observed::Stub {
+            key: key(1),
+            state: ItemState::Open,
+        };
+        assert_eq!(diff(None, &stub, true), NodeChange::none());
+    }
+
+    #[test]
+    fn unchanged_read_writes_nothing() {
+        let edged = ObservedIssue {
+            parent: Some(key(2)),
+            blockers: vec![dependency(3), dependency(4)],
+            ..read()
+        };
+        let idea = ObservedIssue {
+            kind: None,
+            ..edged.clone()
+        };
+        for (read, admitted) in [(edged, true), (idea, false)] {
+            let current = stored(&read, admitted);
+            let reordered = ObservedIssue {
+                labels: vec!["a".to_owned(), "b".to_owned(), "a".to_owned()],
+                ..read
+            };
+            assert_eq!(
+                diff(Some(&current), &Observed::Issue(reordered), true),
+                NodeChange::none()
+            );
+        }
+
+        let stub = stub(5, ItemState::Closed);
+        let observed = Observed::Stub {
+            key: key(5),
+            state: ItemState::Closed,
+        };
+        assert_eq!(diff(Some(&stub), &observed, true), NodeChange::none());
+    }
+
+    #[test]
+    fn label_change_gives_no_cause() {
+        let current = stored(&read(), true);
+        let relabelled = ObservedIssue {
+            labels: vec!["c".to_owned()],
+            ..read()
+        };
+        let change = diff(Some(&current), &Observed::Issue(relabelled), true);
+        let RowWrite::Update(row) = &change.row else {
+            panic!("expected an update, got {:?}", change.row);
+        };
+        assert_eq!(row.labels, ["c"]);
+        assert!(row.admitted, "diff keeps admitted");
+        assert_eq!(change.edges, None);
+        assert!(change.causes.is_empty());
+    }
+
+    /// The causes `diff` gives when `current`, read as `before`, is read as `after`.
+    fn causes_of(
+        current: &TrackedItem,
+        after: ObservedIssue,
+        has_queue_item: bool,
+    ) -> BTreeSet<ReplanCause> {
+        diff(Some(current), &Observed::Issue(after), has_queue_item).causes
+    }
+
+    #[test]
+    fn changes_on_relevant_rows_give_causes() {
+        // Admissible; admitted but inadmissible (no longer trusted); neither, with a queue item
+        // (trusted, but an Idea with no mapped kind).
+        let relevances = [
+            (read(), false, false),
+            (
+                ObservedIssue {
+                    trusted: false,
+                    ..read()
+                },
+                true,
+                false,
+            ),
+            (
+                ObservedIssue {
+                    kind: None,
+                    ..read()
+                },
+                false,
+                true,
+            ),
+        ];
+        for (base, admitted, queued) in relevances {
+            let current = stored(
+                &ObservedIssue {
+                    trusted: true,
+                    ..base.clone()
+                },
+                admitted,
+            );
+            let current = TrackedItem {
+                row: ItemRow {
+                    admissible: admissible(base.trusted, base.kind),
+                    ..current.row
+                },
+                ..current
+            };
+            let context = format!("admitted {admitted}, queued {queued}");
+
+            let closed = ObservedIssue {
+                state: ItemState::Closed,
+                ..base.clone()
+            };
+            assert_eq!(
+                causes_of(&current, closed.clone(), queued),
+                causes([ReplanCause::Closed]),
+                "{context}"
+            );
+            let closed_item = TrackedItem {
+                row: ItemRow {
+                    state: ItemState::Closed,
+                    ..current.row.clone()
+                },
+                ..current.clone()
+            };
+            assert_eq!(
+                causes_of(&closed_item, base.clone(), queued),
+                causes([ReplanCause::Reopened]),
+                "{context}"
+            );
+
+            if base.kind.is_some() {
+                let retyped = ObservedIssue {
+                    kind: Some(IssueType::Design),
+                    ..base.clone()
+                };
+                assert_eq!(
+                    causes_of(&current, retyped, queued),
+                    causes([ReplanCause::KindChanged]),
+                    "{context}"
+                );
+            }
+
+            let trust_flipped = ObservedIssue {
+                trusted: !base.trusted,
+                ..base.clone()
+            };
+            let flipped = causes_of(&current, trust_flipped, queued);
+            if base.kind.is_some() {
+                let expected = if base.trusted {
+                    ReplanCause::Inadmissible
+                } else {
+                    ReplanCause::Admissible
+                };
+                assert_eq!(flipped, causes([expected]), "{context}");
+            } else {
+                assert!(flipped.is_empty(), "{context}: an Idea stays inadmissible");
+            }
+
+            let blocked = ObservedIssue {
+                blockers: vec![dependency(3)],
+                ..base.clone()
+            };
+            assert_eq!(
+                causes_of(&current, blocked.clone(), queued),
+                causes([ReplanCause::BlockersChanged {
+                    added: BTreeSet::from([key(3)]),
+                    removed: BTreeSet::new(),
+                }]),
+                "{context}"
+            );
+            let blocked_item = TrackedItem {
+                blockers: vec![Blocker {
+                    key: key(3),
+                    state: ItemState::Open,
+                    depth: Depth::Stub,
+                }],
+                ..current.clone()
+            };
+            assert_eq!(
+                causes_of(&blocked_item, base.clone(), queued),
+                causes([ReplanCause::BlockersChanged {
+                    added: BTreeSet::new(),
+                    removed: BTreeSet::from([key(3)]),
+                }]),
+                "{context}"
+            );
+
+            let parented = ObservedIssue {
+                parent: Some(key(2)),
+                ..base.clone()
+            };
+            assert_eq!(
+                causes_of(&current, parented, queued),
+                causes([ReplanCause::ParentChanged]),
+                "{context}"
+            );
+        }
+    }
+
+    #[test]
+    fn retyping_an_idea_with_a_queue_item_makes_it_admissible() {
+        let idea = ObservedIssue {
+            kind: None,
+            ..read()
+        };
+        let current = stored(&idea, false);
+        assert_eq!(
+            causes_of(&current, read(), true),
+            causes([ReplanCause::Admissible, ReplanCause::KindChanged])
+        );
+    }
+
+    #[test]
+    fn changes_on_irrelevant_rows_give_none() {
+        let idea = ObservedIssue {
+            kind: None,
+            ..read()
+        };
+        let current = stored(&idea, false);
+        let changes = [
+            ObservedIssue {
+                state: ItemState::Closed,
+                ..idea.clone()
+            },
+            ObservedIssue {
+                blockers: vec![dependency(3)],
+                ..idea.clone()
+            },
+            ObservedIssue {
+                parent: Some(key(2)),
+                ..idea.clone()
+            },
+            ObservedIssue {
+                labels: vec!["c".to_owned()],
+                ..idea.clone()
+            },
+        ];
+        for change in changes {
+            let result = diff(Some(&current), &Observed::Issue(change), false);
+            assert!(
+                matches!(result.row, RowWrite::Update(_)) || result.edges.is_some(),
+                "the change is written"
+            );
+            assert!(result.causes.is_empty(), "{:?}", result.causes);
+        }
+    }
+
+    #[test]
+    fn state_change_within_one_open_class_gives_none() {
+        let current = stored(
+            &ObservedIssue {
+                state: ItemState::Closed,
+                ..read()
+            },
+            true,
+        );
+        let gone = ObservedIssue {
+            state: ItemState::Gone,
+            ..read()
+        };
+        let change = diff(Some(&current), &Observed::Issue(gone), true);
+        assert!(matches!(change.row, RowWrite::Update(ref row) if row.state == ItemState::Gone));
+        assert!(change.causes.is_empty());
+    }
+
+    #[test]
+    fn stub_open_state_change_with_queue_item_gives_blocker_state_changed() {
+        let current = stub(5, ItemState::Open);
+        let reads = [
+            Observed::Stub {
+                key: key(5),
+                state: ItemState::Closed,
+            },
+            Observed::Issue(ObservedIssue {
+                key: key(5),
+                state: ItemState::Closed,
+                trusted: false,
+                ..read()
+            }),
+        ];
+        for observed in reads {
+            let expected_row = RowWrite::Update(ItemRow {
+                state: ItemState::Closed,
+                ..current.row.clone()
+            });
+            let queued = diff(Some(&current), &observed, true);
+            assert_eq!(queued.row, expected_row);
+            assert_eq!(queued.edges, None);
+            assert_eq!(queued.causes, causes([ReplanCause::BlockerStateChanged]));
+
+            let unqueued = diff(Some(&current), &observed, false);
+            assert_eq!(unqueued.row, expected_row);
+            assert_eq!(unqueued.edges, None);
+            assert!(unqueued.causes.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_outgoing_edges_are_written() {
+        let mut current = stored(
+            &ObservedIssue {
+                parent: Some(key(2)),
+                blockers: vec![dependency(3)],
+                ..read()
+            },
+            true,
+        );
+        current.children = BTreeSet::from([key(20), key(21)]);
+        current.blocking = BTreeSet::from([key(30)]);
+        let moved = ObservedIssue {
+            parent: Some(key(4)),
+            blockers: vec![
+                Dependency {
+                    repository: "MintSwarm/Other".to_owned(),
+                    number: IssueNumber(5),
+                    open: true,
+                },
+                dependency(3),
+            ],
+            ..read()
+        };
+        let change = diff(Some(&current), &Observed::Issue(moved), true);
+        let other = ItemKey::new(project(), "mintswarm/other", IssueNumber(5));
+        assert_eq!(
+            change.edges,
+            Some(BTreeSet::from([
+                Edge {
+                    kind: EdgeKind::Parent,
+                    to: key(4)
+                },
+                Edge {
+                    kind: EdgeKind::BlockedBy,
+                    to: key(3)
+                },
+                Edge {
+                    kind: EdgeKind::BlockedBy,
+                    to: other.clone()
+                },
+            ]))
+        );
+        assert_eq!(
+            change.causes,
+            causes([
+                ReplanCause::BlockersChanged {
+                    added: BTreeSet::from([other]),
+                    removed: BTreeSet::new(),
+                },
+                ReplanCause::ParentChanged,
+            ])
+        );
+    }
+
+    #[test]
+    fn untrusted_full_row_is_demoted() {
+        let edged = ObservedIssue {
+            parent: Some(key(2)),
+            blockers: vec![dependency(3)],
+            ..read()
+        };
+        let current = stored(&edged, false);
+        let untrusted = ObservedIssue {
+            trusted: false,
+            ..edged
+        };
+        let change = diff(Some(&current), &Observed::Issue(untrusted), false);
+        assert_eq!(
+            change.row,
+            RowWrite::Demote {
+                state: ItemState::Open
+            }
+        );
+        assert_eq!(change.edges, Some(BTreeSet::new()));
+        assert_eq!(
+            change.causes,
+            causes([
+                ReplanCause::Inadmissible,
+                ReplanCause::BlockersChanged {
+                    added: BTreeSet::new(),
+                    removed: BTreeSet::from([key(3)]),
+                },
+                ReplanCause::ParentChanged,
+            ])
+        );
+    }
+
+    #[test]
+    fn admitted_row_stays_full_when_untrusted() {
+        let current = stored(&read(), true);
+        let untrusted = ObservedIssue {
+            trusted: false,
+            ..read()
+        };
+        let change = diff(Some(&current), &Observed::Issue(untrusted), false);
+        let RowWrite::Update(row) = &change.row else {
+            panic!("expected an update, got {:?}", change.row);
+        };
+        assert_eq!(row.depth, Depth::Full);
+        assert!(!row.admissible);
+        assert!(row.admitted);
+        assert_eq!(change.causes, causes([ReplanCause::Inadmissible]));
+    }
+}

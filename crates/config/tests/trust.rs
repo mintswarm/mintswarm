@@ -1,5 +1,6 @@
-//! `tracker.ingest` loads into a [`Trust`], and [`Trust::trusts`] combines the trusted labels
-//! and authors as `match` says. `tracker.actions` loads into an [`ActionTable`] with a row for
+//! `tracker.ingest` loads into a [`Trust`], and [`Trust::trusts_owner`] combines the trusted
+//! labels and owner as `match` says; [`Trust::trusts`] gives the same answer with the author as
+//! the owner. `tracker.actions` loads into an [`ActionTable`] with a row for
 //! every [`Action`], and the loader refuses a table that is not one.
 
 #![cfg(test)]
@@ -108,35 +109,63 @@ fn match_other_than_any_or_all_is_rejected() {
     }
 }
 
+/// `trust`'s answer for `issue`, after checking that [`Trust::trusts`] gives the same answer
+/// as [`Trust::trusts_owner`] with the issue's author as its owner.
+fn trusts(trust: &Trust, issue: &Issue) -> bool {
+    let answer = trust.trusts(issue);
+    assert_eq!(
+        answer,
+        trust.trusts_owner(&issue.labels, Some(&issue.author)),
+        "trusts and trusts_owner agree for {:?} by {:?}",
+        issue.labels,
+        issue.author
+    );
+    answer
+}
+
 #[test]
 fn any_accepts_label_or_author() {
     let trust = trust(TrustMatch::Any);
-    assert!(trust.trusts(&issue(&["mintswarm"], "someone")));
-    assert!(trust.trusts(&issue(&[], "zmij")));
-    assert!(!trust.trusts(&issue(&["other"], "someone")));
-    assert!(trust.trusts(&issue(&["Mintswarm"], "someone")));
-    assert!(trust.trusts(&issue(&[], "ZMIJ")));
-    assert!(!Trust::default().trusts(&issue(&["mintswarm"], "zmij")));
+    assert!(trusts(&trust, &issue(&["mintswarm"], "someone")));
+    assert!(trusts(&trust, &issue(&[], "zmij")));
+    assert!(!trusts(&trust, &issue(&["other"], "someone")));
+    assert!(trusts(&trust, &issue(&["Mintswarm"], "someone")));
+    assert!(trusts(&trust, &issue(&[], "ZMIJ")));
+    assert!(!trusts(&Trust::default(), &issue(&["mintswarm"], "zmij")));
 }
 
 #[test]
 fn all_requires_both() {
     let trust = trust(TrustMatch::All);
-    assert!(trust.trusts(&issue(&["other", "mintswarm"], "zmij")));
-    assert!(!trust.trusts(&issue(&["mintswarm"], "someone")));
-    assert!(!trust.trusts(&issue(&[], "zmij")));
-    assert!(!trust.trusts(&issue(&["other"], "someone")));
+    assert!(trusts(&trust, &issue(&["other", "mintswarm"], "zmij")));
+    assert!(!trusts(&trust, &issue(&["mintswarm"], "someone")));
+    assert!(!trusts(&trust, &issue(&[], "zmij")));
+    assert!(!trusts(&trust, &issue(&["other"], "someone")));
 
     let no_authors = Trust {
         authors: Vec::new(),
         ..trust.clone()
     };
-    assert!(!no_authors.trusts(&issue(&["mintswarm"], "zmij")));
+    assert!(!trusts(&no_authors, &issue(&["mintswarm"], "zmij")));
     let no_labels = Trust {
         labels: Vec::new(),
         ..trust
     };
-    assert!(!no_labels.trusts(&issue(&["mintswarm"], "zmij")));
+    assert!(!trusts(&no_labels, &issue(&["mintswarm"], "zmij")));
+}
+
+#[test]
+fn trusts_owner_without_owner() {
+    let labels =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() };
+    let any = trust(TrustMatch::Any);
+    assert!(any.trusts_owner(&labels(&["mintswarm"]), None));
+    assert!(!any.trusts_owner(&labels(&["other"]), None));
+    assert!(!any.trusts_owner(&[], None));
+
+    let all = trust(TrustMatch::All);
+    assert!(!all.trusts_owner(&labels(&["mintswarm"]), None));
+    assert!(!all.trusts_owner(&[], None));
 }
 
 const TRACKER: &str = "/tracker";
