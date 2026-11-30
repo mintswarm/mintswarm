@@ -13,8 +13,9 @@ The cases cover a fragment spliced at its marker, fragments appended in
 `includes: []`, byte-stable output, drift after a fragment changes, and each
 source error: an included fragment with no file, a marker for a fragment not
 included, a fragment included twice, a second marker, a fragment file no stage
-includes, a fragment with frontmatter, `includes` without `[ ]` and a name
-that is not a fragment name. Every error exits 2, names the stage or fragment
+includes, a fragment with frontmatter, one that is not UTF-8, `includes`
+without `[ ]` and a name that is not a fragment name. Line numbers count the
+stage file's lines; the messages are the Rust port's wording. Every error exits 2, names the stage or fragment
 file and the fragment, and writes nothing.
 
 Prints one line per case; exits 0 only when every case passes, 1 otherwise.
@@ -173,38 +174,44 @@ def case_fragment_drift(f: Fixture) -> None:
 
 def case_missing_fragment(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n", "[absent]"))
-    f.refuses(".mintswarm/stages/probe.md", "'absent'", ".mintswarm/stages/fragments/absent.md does not exist")
+    f.refuses(".mintswarm/stages/probe.md", "`absent`", ".mintswarm/stages/fragments/absent.md does not exist")
 
 
 def case_marker_not_included(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n<!-- fragment: stray -->\n", "[shared]"))
     f.fragment("shared", "Shared.\n")
     f.fragment("stray", "Stray.\n")
-    f.refuses(".mintswarm/stages/probe.md:2", "marker for fragment 'stray', which is not in includes")
+    f.refuses(".mintswarm/stages/probe.md:9: marker for fragment `stray`, which is not in includes")
 
 
 def case_included_twice(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n", "[shared, shared]"))
     f.fragment("shared", "Shared.\n")
-    f.refuses(".mintswarm/stages/probe.md", "fragment 'shared' is included twice")
+    f.refuses(".mintswarm/stages/probe.md", "fragment `shared` is included twice")
 
 
 def case_second_marker(f: Fixture) -> None:
     f.stage("probe", stage("probe", "<!-- fragment: shared -->\n<!-- fragment: shared -->\n", "[shared]"))
     f.fragment("shared", "Shared.\n")
-    f.refuses(".mintswarm/stages/probe.md:2", "second marker for fragment 'shared'")
+    f.refuses(".mintswarm/stages/probe.md:9: second marker for fragment `shared`")
 
 
 def case_orphan_fragment(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n"))
     f.fragment("unused", "Unused.\n")
-    f.refuses(".mintswarm/stages/fragments/unused.md", "fragment 'unused' is included by no stage")
+    f.refuses(".mintswarm/stages/fragments/unused.md", "fragment `unused` is included by no stage")
 
 
 def case_fragment_frontmatter(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n", "[shared]"))
     f.fragment("shared", "---\nname: shared\n---\nShared.\n")
     f.refuses(".mintswarm/stages/fragments/shared.md", "a fragment must not have frontmatter")
+
+
+def case_fragment_not_utf8(f: Fixture) -> None:
+    f.stage("probe", stage("probe", "# Probe\n", "[shared]"))
+    (f.root / ".mintswarm/stages/fragments/shared.md").write_bytes(b"\xff\n")
+    f.refuses(".mintswarm/stages/fragments/shared.md is not UTF-8")
 
 
 def case_includes_not_list(f: Fixture) -> None:
@@ -215,7 +222,9 @@ def case_includes_not_list(f: Fixture) -> None:
 
 def case_bad_name(f: Fixture) -> None:
     f.stage("probe", stage("probe", "# Probe\n", "[../escape]"))
-    f.refuses(".mintswarm/stages/probe.md", "'../escape' is not a fragment name")
+    f.refuses(
+        ".mintswarm/stages/probe.md", "`../escape` is not a fragment name: ASCII lowercase letters, digits and `-`"
+    )
 
 
 CASES = [
@@ -231,6 +240,7 @@ CASES = [
     ("second-marker", case_second_marker),
     ("orphan-fragment", case_orphan_fragment),
     ("fragment-frontmatter", case_fragment_frontmatter),
+    ("fragment-not-utf8", case_fragment_not_utf8),
     ("includes-not-list", case_includes_not_list),
     ("bad-name", case_bad_name),
 ]

@@ -41,7 +41,7 @@ A fragment is `fragments/<name>.md`: plain Markdown with no frontmatter, its nam
 - at the marker line `<!-- fragment: <name> -->` in the body, which the fragment replaces, when the body has one;
 - otherwise after the end of the body, in `includes` order, each after a blank line.
 
-The fragment's trailing line ends are dropped and one newline ends it. Write the fragment's headings for the place it lands, usually a `##` section. These are source errors: an `includes` entry with no `fragments/<name>.md`, a fragment included twice, a marker for a fragment that `includes` does not list or a second marker for the same fragment, a fragment with frontmatter, and a fragment file that no stage includes.
+The fragment's trailing line ends are dropped and one newline ends it. Write the fragment's headings for the place it lands, usually a `##` section. These are source errors: an `includes` entry with no `fragments/<name>.md`, a fragment included twice, a marker for a fragment that `includes` does not list or a second marker for the same fragment, a fragment with frontmatter or not in UTF-8, and a fragment file that no stage includes. The runner's renderer, `crates/runner/src/harness/render.rs`, applies the same rules and splices the same bytes.
 
 ## Capabilities
 

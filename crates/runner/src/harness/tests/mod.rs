@@ -1,5 +1,6 @@
 //! Tests of stage rendering: parity with `render-agents.py` on this repository's stages, one
-//! case per rule, the agent precedence, and reads from the trusted store only.
+//! case per rule, fragments as `render-agents-selftest.py` checks them, the agent precedence,
+//! and reads from the trusted store only.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::render::{
-    Agent, CONVENTIONS, Capability, Frontmatter, RenderError, STAGES_DIR, Tier, choose_agent,
-    parse, render, tier_model,
+    Agent, CONVENTIONS, Capability, FRAGMENTS_DIR, Frontmatter, RenderError, STAGES_DIR, Tier,
+    body_line, check_fragments, choose_agent, fragment_path, fragment_text, parse, render, splice,
+    tier_model,
 };
 use crate::exec::git::tests::{fixture_command, git_probe, run_fixture, text};
 use crate::exec::git::{GitStore, store_path};
@@ -53,15 +55,19 @@ fn claude_agent(frontmatter: &Frontmatter, body: &str) -> String {
         .filter(|tool| wanted.contains(tool))
         .collect();
     let name = &frontmatter.name;
+    let sources: Vec<String> = std::iter::once(format!(".mintswarm/stages/{name}.md"))
+        .chain(frontmatter.includes.iter().map(|f| fragment_path(f)))
+        .collect();
     format!(
         "---\n\
-         # Generated from .mintswarm/stages/{name}.md by .mintswarm/dogfood/render-agents.py; do not edit.\n\
+         # Generated from {} by .mintswarm/dogfood/render-agents.py; do not edit.\n\
          name: msw-{name}\n\
          description: {}\n\
          tools: {}\n\
          model: {}\n\
          ---\n\
          {body}",
+        sources.join(" and "),
         quote(&frontmatter.description),
         ordered.join(", "),
         tier_model("claude", frontmatter.tier).unwrap(),
@@ -72,6 +78,7 @@ fn claude_agent(frontmatter: &Frontmatter, body: &str) -> String {
 fn every_stage_matches_the_python_rendering() {
     let root = root();
     let mut stages = Vec::new();
+    let mut included: Vec<String> = Vec::new();
     for entry in std::fs::read_dir(root.join(STAGES_DIR)).unwrap() {
         let path = entry.unwrap().path();
         let file = path.file_name().unwrap().to_str().unwrap().to_owned();
@@ -82,15 +89,41 @@ fn every_stage_matches_the_python_rendering() {
         let bytes = std::fs::read(&path).unwrap();
         let (frontmatter, body) = parse(&stage, &bytes).unwrap();
         assert_eq!(frontmatter.name, stage);
+        // The body is the source's bytes after the closing `---` line.
+        assert!(bytes.ends_with(body.as_bytes()));
+        let texts: Vec<String> = frontmatter
+            .includes
+            .iter()
+            .map(|name| {
+                let path = fragment_path(name);
+                fragment_text(&path, &std::fs::read(root.join(&path)).unwrap()).unwrap()
+            })
+            .collect();
+        let source = std::str::from_utf8(&bytes).unwrap();
+        let body = splice(
+            &body,
+            body_line(source, &body),
+            &frontmatter.includes,
+            &texts,
+        )
+        .unwrap();
         let agent = std::fs::read(root.join(format!(".claude/agents/msw-{stage}.md"))).unwrap();
         assert_eq!(
             String::from_utf8(agent).unwrap(),
             claude_agent(&frontmatter, &body),
             "msw-{stage}.md differs from the parsed stage"
         );
-        // The body is the source's bytes after the closing `---` line.
-        assert!(bytes.ends_with(body.as_bytes()));
+        included.extend(frontmatter.includes);
         stages.push(stage);
+    }
+    // Every fragment is included by a stage, as `render-agents.py` requires.
+    for entry in std::fs::read_dir(root.join(FRAGMENTS_DIR)).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        let name = file.strip_suffix(".md").unwrap();
+        assert!(
+            included.iter().any(|n| n == name),
+            "{file} is included by no stage"
+        );
     }
     stages.sort();
     let mut agents: Vec<String> = std::fs::read_dir(root.join(".claude/agents"))
@@ -124,6 +157,7 @@ fn a_valid_definition_parses() {
             description: "d".to_owned(),
             capabilities: vec![Capability::Read, Capability::Shell],
             tier: Tier::Strong,
+            includes: Vec::new(),
         }
     );
     assert_eq!(body, "body\n");
@@ -506,5 +540,209 @@ fn render_rejects_bad_names_and_missing_files() {
     assert!(matches!(
         render(&repo.store, &absent, "plan", &config),
         Err(RenderError::Store { .. })
+    ));
+}
+
+/// `names` as owned strings.
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[test]
+fn a_fragment_replaces_its_marker() {
+    let body = splice(
+        "# Probe\n\n<!-- fragment: shared -->\n\n## Output\n",
+        8,
+        &names(&["shared"]),
+        &names(&["## Shared\n\nShared text."]),
+    )
+    .unwrap();
+    assert_eq!(body, "# Probe\n\n## Shared\n\nShared text.\n\n## Output\n");
+}
+
+#[test]
+fn fragments_without_a_marker_follow_the_body_in_includes_order() {
+    let body = splice(
+        "# Probe\n\nBody.\n\n\n",
+        8,
+        &names(&["second", "first"]),
+        &names(&["Second.", "First."]),
+    )
+    .unwrap();
+    assert_eq!(body, "# Probe\n\nBody.\n\nSecond.\n\nFirst.\n");
+}
+
+#[test]
+fn a_marker_and_an_appended_fragment_mix() {
+    let body = splice(
+        "# Probe\n<!-- fragment: late -->\nEnd.\n",
+        8,
+        &names(&["early", "late"]),
+        &names(&["Early.", "Late."]),
+    )
+    .unwrap();
+    assert_eq!(body, "# Probe\nLate.\nEnd.\n\nEarly.\n");
+}
+
+#[test]
+fn a_marker_keeps_its_line_cr() {
+    let body = splice(
+        "a\r\n<!-- fragment: shared -->\r\nb\r\n",
+        8,
+        &names(&["shared"]),
+        &names(&["Shared."]),
+    )
+    .unwrap();
+    assert_eq!(body, "a\r\nShared.\r\nb\r\n");
+}
+
+#[test]
+fn a_stage_without_fragments_keeps_its_body() {
+    let body = "# Probe\n\nBody without fragments.\n\n";
+    assert_eq!(splice(body, 8, &[], &[]).unwrap(), body);
+    let source = definition(&format!("{VALID}includes: []\n"));
+    let (frontmatter, parsed) = parse("plan", source.as_bytes()).unwrap();
+    assert!(frontmatter.includes.is_empty());
+    assert_eq!(parsed, "body\n");
+}
+
+#[test]
+fn includes_parses_like_capabilities() {
+    let source = definition(&format!("{VALID}includes: [glossary, , other-1]\n"));
+    let (frontmatter, _) = parse("plan", source.as_bytes()).unwrap();
+    assert_eq!(frontmatter.includes, names(&["glossary", "other-1"]));
+}
+
+#[test]
+fn includes_errors_are_rejected() {
+    let cases: Vec<(&str, Expected)> = vec![
+        ("includes: glossary\n", |e| {
+            matches!(e, RenderError::IncludesNotList)
+        }),
+        (
+            "includes: [../escape]\n",
+            |e| matches!(e, RenderError::InvalidFragmentName(name) if name == "../escape"),
+        ),
+        (
+            "includes: [-x]\n",
+            |e| matches!(e, RenderError::InvalidFragmentName(name) if name == "-x"),
+        ),
+        (
+            "includes: [shared, shared]\n",
+            |e| matches!(e, RenderError::IncludedTwice(name) if name == "shared"),
+        ),
+    ];
+    for (line, expected) in cases {
+        let source = definition(&format!("{VALID}{line}"));
+        let error = parse("plan", source.as_bytes()).unwrap_err();
+        assert!(expected(&error), "{line}: {error:?}");
+    }
+}
+
+#[test]
+fn a_marker_for_a_fragment_not_included_is_rejected_at_its_line() {
+    let source = definition(&format!("{VALID}includes: [shared]\n"))
+        .replace("body\n", "# Probe\n<!-- fragment: stray -->\n");
+    let (frontmatter, body) = parse("plan", source.as_bytes()).unwrap();
+    let error = splice(
+        &body,
+        body_line(&source, &body),
+        &frontmatter.includes,
+        &names(&["Shared."]),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, RenderError::MarkerNotIncluded { line: 9, name } if name == "stray"),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "line 9: marker for fragment `stray`, which is not in includes"
+    );
+}
+
+#[test]
+fn a_second_marker_is_rejected() {
+    let error = splice(
+        "<!-- fragment: shared -->\n<!-- fragment: shared -->\n",
+        8,
+        &names(&["shared"]),
+        &names(&["Shared."]),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, RenderError::SecondMarker { line: 9, name } if name == "shared"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_fragment_text_drops_its_trailing_line_ends_and_has_no_frontmatter() {
+    let path = fragment_path("shared");
+    assert_eq!(fragment_text(&path, b"Shared.\r\n\n").unwrap(), "Shared.");
+    assert!(matches!(
+        fragment_text(&path, b"---\nname: shared\n---\nShared.\n"),
+        Err(RenderError::FragmentFrontmatter { .. })
+    ));
+    assert!(matches!(
+        fragment_text(&path, b"\xff\n"),
+        Err(RenderError::FragmentNotUtf8 { .. })
+    ));
+}
+
+#[test]
+fn render_splices_the_fragments_and_binds_them() {
+    let repo = Repo::new();
+    let stage = definition(&format!("{VALID}includes: [shared]\n"))
+        .replace("body\n", "# Probe\n<!-- fragment: shared -->\n");
+    let shared_path = fragment_path("shared");
+    let commit = repo.commit(&[
+        (STAGE_FILE, stage.as_bytes()),
+        (CONVENTIONS, b"conventions\n"),
+        (&shared_path, b"Shared.\n"),
+    ]);
+    let rendered = render(&repo.store, &commit, "plan", &repository_config()).unwrap();
+    assert_eq!(rendered.body, "# Probe\nShared.\n");
+    assert_eq!(rendered.fragments.len(), 1);
+    assert_eq!(rendered.fragments[0].path, shared_path);
+    assert_eq!(rendered.fragments[0].sha256, digest(b"Shared.\n"));
+    check_fragments(&repo.store, &commit).unwrap();
+}
+
+#[test]
+fn render_rejects_a_missing_fragment() {
+    let repo = Repo::new();
+    let stage = definition(&format!("{VALID}includes: [absent]\n"));
+    let commit = repo.commit(&[
+        (STAGE_FILE, stage.as_bytes()),
+        (CONVENTIONS, b"conventions\n"),
+    ]);
+    let error = render(&repo.store, &commit, "plan", &repository_config()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "includes fragment `absent`, but .mintswarm/stages/fragments/absent.md does not exist"
+    );
+}
+
+#[test]
+fn check_fragments_rejects_an_orphan_and_a_bad_file_name() {
+    let repo = Repo::new();
+    let commit = repo.commit(&[
+        (STAGE_FILE, definition(VALID).as_bytes()),
+        (".mintswarm/stages/fragments/unused.md", b"Unused.\n"),
+    ]);
+    let error = check_fragments(&repo.store, &commit).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        ".mintswarm/stages/fragments/unused.md: fragment `unused` is included by no stage"
+    );
+    let repo = Repo::new();
+    let commit = repo.commit(&[
+        (STAGE_FILE, definition(VALID).as_bytes()),
+        (".mintswarm/stages/fragments/Bad.md", b"Bad.\n"),
+    ]);
+    assert!(matches!(
+        check_fragments(&repo.store, &commit),
+        Err(RenderError::InvalidFragmentName(name)) if name == "Bad"
     ));
 }

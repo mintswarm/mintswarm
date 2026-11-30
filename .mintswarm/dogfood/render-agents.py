@@ -28,8 +28,10 @@ in the body when there is one, and is otherwise appended after the body, in
 `includes` order, after a blank line; a fragment's trailing line ends are
 dropped and one newline ends it. These are source errors: an included fragment
 with no file, a name included twice, a marker for a fragment the stage does
-not include or a marker given twice, a fragment with frontmatter, and a
-fragment file no stage includes.
+not include or a marker given twice, a fragment with frontmatter or not in
+UTF-8, and a fragment file no stage includes. A marker's line number counts
+the stage file's lines. crates/runner/src/harness/render.rs is the Rust port,
+and these messages take its wording.
 
 The renderer owns .claude/agents/msw-*.md and nothing else in .claude/agents/.
 Without arguments it writes every rendered file and removes msw-*.md files
@@ -66,6 +68,7 @@ KEYS = ("name", "description", "capabilities", "tier")
 OPTIONAL_KEYS = ("includes",)
 LISTS = ("capabilities", "includes")
 FRAGMENT_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+FRAGMENT_NAME_RULE = "ASCII lowercase letters, digits and `-`, starting with a letter or digit"
 MARKER = re.compile(r"<!-- fragment: (.*) -->")
 
 
@@ -100,6 +103,7 @@ def parse(path: Path) -> dict:
         stripped = piece.removesuffix("\r")
         if stripped == "---":
             body = "\n".join(pieces[index + 1 :])
+            body_line = index + 2
             break
         if not stripped.strip() or stripped.lstrip().startswith("#"):
             continue
@@ -148,10 +152,11 @@ def parse(path: Path) -> dict:
         raise SourceError(f"{where}: includes must be a [ ] list")
     for name in includes:
         if not FRAGMENT_NAME.fullmatch(name):
-            raise SourceError(f"{where}: {name!r} is not a fragment name (lower-case letters, digits and '-')")
+            raise SourceError(f"{where}: `{name}` is not a fragment name: {FRAGMENT_NAME_RULE}")
         if includes.count(name) > 1:
-            raise SourceError(f"{where}: fragment {name!r} is included twice")
+            raise SourceError(f"{where}: fragment `{name}` is included twice")
     fields["body"] = body
+    fields["body_line"] = body_line
     return fields
 
 
@@ -171,8 +176,11 @@ def load_fragments() -> dict:
     for path in sorted(fragments_dir().glob("*.md")):
         where = rel(path)
         if not FRAGMENT_NAME.fullmatch(path.stem):
-            raise SourceError(f"{where}: {path.stem!r} is not a fragment name (lower-case letters, digits and '-')")
-        text = read_text(path)
+            raise SourceError(f"{where}: `{path.stem}` is not a fragment name: {FRAGMENT_NAME_RULE}")
+        try:
+            text = read_text(path)
+        except UnicodeDecodeError:
+            raise SourceError(f"{where} is not UTF-8") from None
         if text.split("\n", 1)[0].removesuffix("\r") == "---":
             raise SourceError(f"{where}: a fragment must not have frontmatter")
         fragments[path.stem] = text.rstrip("\r\n")
@@ -186,7 +194,7 @@ def splice(stage: dict, path: Path, fragments: dict) -> str:
     for name in includes:
         if name not in fragments:
             raise SourceError(
-                f"{where}: includes fragment {name!r}, but {rel(fragments_dir() / (name + '.md'))} does not exist"
+                f"{where}: includes fragment `{name}`, but {rel(fragments_dir() / (name + '.md'))} does not exist"
             )
     lines = stage["body"].split("\n")
     placed = []
@@ -195,10 +203,11 @@ def splice(stage: dict, path: Path, fragments: dict) -> str:
         if not match:
             continue
         name = match.group(1)
+        number = stage["body_line"] + index
         if name not in includes:
-            raise SourceError(f"{where}:{index + 1}: marker for fragment {name!r}, which is not in includes")
+            raise SourceError(f"{where}:{number}: marker for fragment `{name}`, which is not in includes")
         if name in placed:
-            raise SourceError(f"{where}:{index + 1}: second marker for fragment {name!r}")
+            raise SourceError(f"{where}:{number}: second marker for fragment `{name}`")
         placed.append(name)
         ending = "\r" if line.endswith("\r") else ""
         lines[index] = fragments[name] + ending
@@ -245,7 +254,7 @@ def load() -> dict:
         rendered[TARGET / f"msw-{path.stem}.md"] = render(stage)
     for name in fragments:
         if name not in used:
-            raise SourceError(f"{rel(fragments_dir() / (name + '.md'))}: fragment {name!r} is included by no stage")
+            raise SourceError(f"{rel(fragments_dir() / (name + '.md'))}: fragment `{name}` is included by no stage")
     return rendered
 
 

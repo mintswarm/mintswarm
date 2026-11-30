@@ -5,8 +5,12 @@
 //! instructions. [`parse`] reads its frontmatter by `.mintswarm/stages/README.md`'s subset, as
 //! `render-agents.py` does, and keeps the body byte for byte. [`choose_agent`] picks harness,
 //! model and effort per key from `agents.stages.<stage>`, then `agents.default`, and the model
-//! last from the stage's tier. [`render`] binds the stage file and `.mintswarm/stages.md` to
-//! the sha256 of the bytes read.
+//! last from the stage's tier. [`render`] splices in the fragments the stage includes, read
+//! at the same commit from `.mintswarm/stages/fragments/<name>.md`, at each one's
+//! `<!-- fragment: <name> -->` marker line or else appended in `includes` order, as
+//! [`splice`] does; it binds the stage file, `.mintswarm/stages.md` and each fragment to the
+//! sha256 of the bytes read. [`check_fragments`] checks the whole tree at a commit: every
+//! fragment file is a fragment some stage includes.
 
 use mintswarm_config::RepoConfig;
 use mintswarm_domain::ids::RevId;
@@ -23,6 +27,17 @@ pub const CONVENTIONS: &str = ".mintswarm/stages.md";
 
 /// The frontmatter keys, all required, in the order a missing one is reported.
 pub const KEYS: [&str; 4] = ["name", "description", "capabilities", "tier"];
+
+/// The optional frontmatter keys.
+pub const OPTIONAL_KEYS: [&str; 1] = ["includes"];
+
+/// The directory of the fragments, shared sections a stage includes.
+pub const FRAGMENTS_DIR: &str = ".mintswarm/stages/fragments";
+
+/// The path of the fragment `name`.
+pub fn fragment_path(name: &str) -> String {
+    format!("{FRAGMENTS_DIR}/{name}.md")
+}
 
 /// What a stage needs from its harness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,6 +132,8 @@ pub struct Frontmatter {
     pub capabilities: Vec<Capability>,
     /// The default model class.
     pub tier: Tier,
+    /// The fragments the stage includes, in source order; empty when `includes` is absent.
+    pub includes: Vec<String>,
 }
 
 /// The harness, model and effort a stage runs with.
@@ -135,7 +152,8 @@ pub struct Agent {
 pub struct RenderedStage {
     /// The definition's frontmatter.
     pub frontmatter: Frontmatter,
-    /// The instructions: everything after the closing `---` line, byte for byte.
+    /// The instructions: everything after the closing `---` line, byte for byte, with the
+    /// included fragments spliced in.
     pub body: String,
     /// The agent the stage runs with.
     pub agent: Agent,
@@ -145,6 +163,8 @@ pub struct RenderedStage {
     pub stage_file: Bound,
     /// `.mintswarm/stages.md`, bound to the sha256 of its bytes.
     pub conventions: Bound,
+    /// Each included fragment, in `includes` order, bound to the sha256 of its bytes.
+    pub fragments: Vec<Bound>,
 }
 
 /// Why a stage could not be rendered; each variant is one rule.
@@ -207,6 +227,61 @@ pub enum RenderError {
     /// `tier` is not a known tier.
     #[error("unknown tier {0:?}")]
     UnknownTier(String),
+    /// `includes` is not a `[ ]` list.
+    #[error("includes must be a [ ] list")]
+    IncludesNotList,
+    /// A fragment name, in `includes` or a fragment's file name, is not a lowercase stem.
+    #[error(
+        "`{0}` is not a fragment name: ASCII lowercase letters, digits and `-`, starting with a letter or digit"
+    )]
+    InvalidFragmentName(String),
+    /// `includes` names a fragment twice.
+    #[error("fragment `{0}` is included twice")]
+    IncludedTwice(String),
+    /// An included fragment has no file.
+    #[error("includes fragment `{name}`, but {path} does not exist")]
+    MissingFragment {
+        /// The fragment.
+        name: String,
+        /// Its path.
+        path: String,
+    },
+    /// A fragment is not UTF-8.
+    #[error("{path} is not UTF-8")]
+    FragmentNotUtf8 {
+        /// The fragment's path.
+        path: String,
+    },
+    /// A fragment starts with a frontmatter line.
+    #[error("{path}: a fragment must not have frontmatter")]
+    FragmentFrontmatter {
+        /// The fragment's path.
+        path: String,
+    },
+    /// A marker names a fragment the stage does not include.
+    #[error("line {line}: marker for fragment `{name}`, which is not in includes")]
+    MarkerNotIncluded {
+        /// The line of the stage file, counted from 1.
+        line: usize,
+        /// The fragment the marker names.
+        name: String,
+    },
+    /// A second marker names the same fragment.
+    #[error("line {line}: second marker for fragment `{name}`")]
+    SecondMarker {
+        /// The line of the stage file, counted from 1.
+        line: usize,
+        /// The fragment.
+        name: String,
+    },
+    /// A fragment file that no stage includes.
+    #[error("{path}: fragment `{name}` is included by no stage")]
+    OrphanFragment {
+        /// The fragment.
+        name: String,
+        /// Its path.
+        path: String,
+    },
     /// Neither `agents.stages.<stage>` nor `agents.default` names a harness.
     #[error("no harness is configured for the stage {stage:?}")]
     NoHarness {
@@ -271,7 +346,7 @@ fn disallowed(c: char) -> bool {
     c != '\t' && (c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}' | '\u{2028}' | '\u{2029}'))
 }
 
-/// A frontmatter value: text, or the `capabilities` list.
+/// A frontmatter value: text, or the `capabilities` or `includes` list.
 enum Field {
     Text(String),
     List(Vec<String>),
@@ -281,7 +356,7 @@ enum Field {
 ///
 /// The rules are `render-agents.py` `parse()`'s, checked in its order: the input splits on
 /// LF only, one trailing CR is removed from each frontmatter line, values are not trimmed, and
-/// only `capabilities` is read as a `[ ]` list.
+/// only `capabilities` and `includes` are read as `[ ]` lists.
 pub fn parse(stage: &str, bytes: &[u8]) -> Result<(Frontmatter, String), RenderError> {
     let text = std::str::from_utf8(bytes).map_err(|_| RenderError::NotUtf8)?;
     let pieces: Vec<&str> = text.split('\n').collect();
@@ -289,7 +364,8 @@ pub fn parse(stage: &str, bytes: &[u8]) -> Result<(Frontmatter, String), RenderE
     if first.strip_suffix('\r').unwrap_or(first) != "---" {
         return Err(RenderError::NoOpening);
     }
-    let mut fields: [Option<Field>; 4] = [None, None, None, None];
+    let all: Vec<&str> = KEYS.iter().chain(&OPTIONAL_KEYS).copied().collect();
+    let mut fields: [Option<Field>; 5] = [None, None, None, None, None];
     let mut body = None;
     for (index, piece) in pieces.iter().enumerate().skip(1) {
         let line = index + 1;
@@ -304,7 +380,7 @@ pub fn parse(stage: &str, bytes: &[u8]) -> Result<(Frontmatter, String), RenderE
         let Some((key, value)) = stripped.split_once(": ") else {
             return Err(RenderError::NotKeyValue { line });
         };
-        let Some(slot) = KEYS.iter().position(|known| *known == key) else {
+        let Some(slot) = all.iter().position(|known| *known == key) else {
             return Err(RenderError::UnknownKey {
                 line,
                 key: key.to_owned(),
@@ -317,7 +393,10 @@ pub fn parse(stage: &str, bytes: &[u8]) -> Result<(Frontmatter, String), RenderE
             });
         }
         fields[slot] = Some(
-            if KEYS[slot] == "capabilities" && value.starts_with('[') && value.ends_with(']') {
+            if matches!(all[slot], "capabilities" | "includes")
+                && value.starts_with('[')
+                && value.ends_with(']')
+            {
                 let inner = value.get(1..value.len() - 1).unwrap_or("");
                 Field::List(
                     inner
@@ -348,14 +427,15 @@ pub fn parse(stage: &str, bytes: &[u8]) -> Result<(Frontmatter, String), RenderE
         Some(description),
         Some(capabilities),
         Some(tier),
+        includes,
     ] = fields
     else {
-        unreachable!("every key is present");
+        unreachable!("every required key is present");
     };
-    // Only `capabilities` is ever read as a list.
+    // Only `capabilities` and `includes` are ever read as lists.
     let text = |field: Field| match field {
         Field::Text(text) => text,
-        Field::List(_) => unreachable!("only capabilities is a list"),
+        Field::List(_) => unreachable!("only capabilities and includes are lists"),
     };
     let (name, description, tier) = (text(name), text(description), text(tier));
     if name != stage {
@@ -389,15 +469,115 @@ pub fn parse(stage: &str, bytes: &[u8]) -> Result<(Frontmatter, String), RenderE
     let Some(tier) = Tier::from_name(&tier) else {
         return Err(RenderError::UnknownTier(tier));
     };
+    let includes = match includes {
+        None => Vec::new(),
+        Some(Field::List(includes)) => includes,
+        Some(Field::Text(_)) => return Err(RenderError::IncludesNotList),
+    };
+    for (index, name) in includes.iter().enumerate() {
+        if !valid_fragment_name(name) {
+            return Err(RenderError::InvalidFragmentName(name.clone()));
+        }
+        if includes[index + 1..].contains(name) || includes[..index].contains(name) {
+            return Err(RenderError::IncludedTwice(name.clone()));
+        }
+    }
     Ok((
         Frontmatter {
             name,
             description,
             capabilities,
             tier,
+            includes,
         },
         body,
     ))
+}
+
+/// Whether `name` is ASCII lowercase letters, digits and `-`, starting with a letter or digit.
+fn valid_fragment_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// The text of the fragment at `path` from its bytes: no frontmatter, and its trailing CRs and
+/// LFs dropped.
+pub fn fragment_text(path: &str, bytes: &[u8]) -> Result<String, RenderError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| RenderError::FragmentNotUtf8 {
+        path: path.to_owned(),
+    })?;
+    let first = text.split('\n').next().unwrap_or("");
+    if first.strip_suffix('\r').unwrap_or(first) == "---" {
+        return Err(RenderError::FragmentFrontmatter {
+            path: path.to_owned(),
+        });
+    }
+    Ok(text.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// The line of `source` on which `body`, a suffix of it, starts, counted from 1.
+pub fn body_line(source: &str, body: &str) -> usize {
+    source[..source.len() - body.len()].matches('\n').count() + 1
+}
+
+/// `body` with the fragments spliced in: `fragments` holds the text of each of `includes`, in
+/// order, as [`fragment_text`] gives it; `first_line` is the stage file's line the body starts
+/// on. A fragment replaces its marker line, keeping that line's CR; the fragments with no
+/// marker follow the body, its trailing LFs replaced by one, each after a blank line and
+/// ending in an LF.
+pub fn splice(
+    body: &str,
+    first_line: usize,
+    includes: &[String],
+    fragments: &[String],
+) -> Result<String, RenderError> {
+    let mut placed: Vec<&str> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for (index, line) in body.split('\n').enumerate() {
+        let (bare, ending) = match line.strip_suffix('\r') {
+            Some(bare) => (bare, "\r"),
+            None => (line, ""),
+        };
+        let Some(name) = bare
+            .strip_prefix("<!-- fragment: ")
+            .and_then(|rest| rest.strip_suffix(" -->"))
+        else {
+            lines.push(line.to_owned());
+            continue;
+        };
+        let line = first_line + index;
+        let Some(slot) = includes.iter().position(|included| included == name) else {
+            return Err(RenderError::MarkerNotIncluded {
+                line,
+                name: name.to_owned(),
+            });
+        };
+        if placed.contains(&name) {
+            return Err(RenderError::SecondMarker {
+                line,
+                name: name.to_owned(),
+            });
+        }
+        placed.push(&includes[slot]);
+        lines.push(format!("{}{ending}", fragments[slot]));
+    }
+    let mut out = lines.join("\n");
+    let rest: Vec<usize> = (0..includes.len())
+        .filter(|slot| !placed.contains(&includes[*slot].as_str()))
+        .collect();
+    if !rest.is_empty() {
+        out.truncate(out.trim_end_matches('\n').len());
+        out.push('\n');
+        for slot in rest {
+            out.push('\n');
+            out.push_str(&fragments[slot]);
+            out.push('\n');
+        }
+    }
+    Ok(out)
 }
 
 /// `value` as a mapping, when it is one.
@@ -485,6 +665,27 @@ pub fn render<V: Vcs>(
         });
     };
     let (frontmatter, body) = parse(stage, &stage_bytes)?;
+    let mut texts = Vec::new();
+    let mut fragments = Vec::new();
+    for name in &frontmatter.includes {
+        let path = fragment_path(name);
+        let Some(bytes) = read(vcs, commit, &path)? else {
+            return Err(RenderError::MissingFragment {
+                name: name.clone(),
+                path,
+            });
+        };
+        texts.push(fragment_text(&path, &bytes)?);
+        fragments.push(bind(path, &bytes));
+    }
+    // `parse` accepted the bytes as UTF-8 and `body` is a suffix of them.
+    let source = std::str::from_utf8(&stage_bytes).map_err(|_| RenderError::NotUtf8)?;
+    let body = splice(
+        &body,
+        body_line(source, &body),
+        &frontmatter.includes,
+        &texts,
+    )?;
     let agent = choose_agent(config, stage, frontmatter.tier)?;
     Ok(RenderedStage {
         frontmatter,
@@ -493,5 +694,53 @@ pub fn render<V: Vcs>(
         instructions: commit.clone(),
         stage_file: bind(stage_path, &stage_bytes),
         conventions: bind(CONVENTIONS, &conventions_bytes),
+        fragments,
     })
+}
+
+/// Check the fragments of the tree at `commit`: each file directly under
+/// `.mintswarm/stages/fragments/` ending in `.md` has a fragment name and is included by a
+/// stage, every `.mintswarm/stages/<stage>.md` but `README.md` parsed for its `includes`.
+pub fn check_fragments<V: Vcs>(vcs: &V, commit: &RevId) -> Result<(), RenderError> {
+    let entries = vcs.list_tree(commit).map_err(|source| RenderError::Store {
+        path: STAGES_DIR.to_owned(),
+        source: Box::new(source),
+    })?;
+    let mut included: Vec<String> = Vec::new();
+    let mut fragments: Vec<String> = Vec::new();
+    for entry in &entries {
+        let Ok(path) = std::str::from_utf8(&entry.path.0) else {
+            continue;
+        };
+        if let Some(file) = path.strip_prefix(&format!("{FRAGMENTS_DIR}/")) {
+            if let Some(name) = file.strip_suffix(".md").filter(|_| !file.contains('/')) {
+                if !valid_fragment_name(name) {
+                    return Err(RenderError::InvalidFragmentName(name.to_owned()));
+                }
+                fragments.push(name.to_owned());
+            }
+            continue;
+        }
+        let Some(file) = path.strip_prefix(&format!("{STAGES_DIR}/")) else {
+            continue;
+        };
+        let Some(stage) = file.strip_suffix(".md") else {
+            continue;
+        };
+        if file.contains('/') || file == "README.md" {
+            continue;
+        }
+        let Some(bytes) = read(vcs, commit, path)? else {
+            continue;
+        };
+        included.extend(parse(stage, &bytes)?.0.includes);
+    }
+    fragments.sort();
+    match fragments.into_iter().find(|name| !included.contains(name)) {
+        Some(name) => Err(RenderError::OrphanFragment {
+            path: fragment_path(&name),
+            name,
+        }),
+        None => Ok(()),
+    }
 }

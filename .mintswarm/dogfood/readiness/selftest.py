@@ -780,7 +780,7 @@ GAP_CASES = [
         "a stage including a fragment the ref lacks",
         m_file(".mintswarm/stages/probe.md", FRAGMENT_SOURCE),
         {"agents-drift"},
-        {"agents-drift": "includes fragment 'shared', but .mintswarm/stages/fragments/shared.md does not exist"},
+        {"agents-drift": "includes fragment `shared`, but .mintswarm/stages/fragments/shared.md does not exist"},
     ),
     ("no gates", m_set("gates", "run", []), {"gates-run", "tests-gated"}, {"gates-run": "gates.run is empty"}),
     ("a gate name used twice", m_duplicate_gate, {"gates-run"}, {"gates-run": "the name unit is used twice"}),
