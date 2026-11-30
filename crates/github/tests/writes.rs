@@ -478,6 +478,26 @@ async fn a_create_whose_attempt_did_not_land_is_sent_again() {
 }
 
 #[tokio::test]
+async fn a_probe_that_finds_the_name_with_another_body_gives_up() {
+    // An artifact that already had the name, not this call's attempt: it holds another body.
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    responder.reply(200, listed(&[1]));
+    let (client, _) = client(&responder, fast_retries());
+    let error = client
+        .create_artifact(&token(), ISSUE, ARTIFACT_NAME, UPDATED)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, WriteError::Exhausted(Exhausted { attempts: 1, .. })),
+        "{error:?}"
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["POST", "GET"]);
+    assert_eq!(requests[1].path, LIST_PATH);
+}
+
+#[tokio::test]
 async fn a_probe_that_finds_two_gives_up() {
     let responder = Responder::start().await;
     responder.drop_connection();

@@ -7,8 +7,8 @@
 //! already assigned or removing one no longer assigned leaves the assignees as they are. So
 //! those writes are retried as idempotent requests. A create repeated after it landed would make
 //! a second artifact, so it is sent as a create with a probe: after an attempt that may have
-//! landed, the issue's artifacts are listed, and the one artifact with the name is taken as the
-//! landed attempt instead of sending again. As each attempt of any write changes content, each
+//! landed, the issue's artifacts are listed, and the one artifact with the name and the body sent
+//! is taken as the landed attempt instead of sending again. As each attempt of any write changes content, each
 //! attempt takes a grant from a [`ContentLimiter`] first.
 //!
 //! An artifact name is checked before any request: an empty or blank name, or one holding a
@@ -189,8 +189,10 @@ impl IssueWrites {
     /// object with `name` and `body`; neither shape is recorded yet, so both are unverified
     /// until a live call. Each attempt waits until the limiter grants it one request. After an
     /// attempt that may have landed, the issue's artifacts are listed: none with the name sends
-    /// again, exactly one is returned as the landed attempt, and two or more, or a list that
-    /// fails, end the call in [`WriteError::Exhausted`] rather than risk a duplicate. A rate
+    /// again, exactly one holding `body` is returned as the landed attempt, and one holding
+    /// another body, which may have had the name before the call, two or more, or a list that
+    /// fails, end the call in [`WriteError::Exhausted`] rather than risk a duplicate or take
+    /// that artifact for this call's. A rate
     /// limit that ends the call with a named wait also pauses the limiter for that long.
     pub async fn create_artifact(
         &self,
@@ -203,7 +205,8 @@ impl IssueWrites {
         let issue = issue.0;
         let path = self.artifacts_path(issue);
         self.grant().await;
-        let probe: Probe<'_> = Box::new(move || Box::pin(self.probe_created(token, issue, name)));
+        let probe: Probe<'_> =
+            Box::new(move || Box::pin(self.probe_created(token, issue, name, body)));
         // Every attempt is a content-creating request, so each takes a grant of its own.
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let created = self
@@ -348,15 +351,17 @@ impl IssueWrites {
         Err(unexpected())
     }
 
-    /// Whether an earlier attempt to create the artifact `name` on `issue` landed: none with
-    /// the name did not, exactly one did and is the reply, and two or more, or a failed list,
-    /// cannot tell.
-    async fn probe_created(&self, token: &Token, issue: u64, name: &str) -> Landing {
+    /// Whether an earlier attempt to create the artifact `name` with `body` on `issue` landed:
+    /// none with the name did not, exactly one holding `body` did and is the reply, and one
+    /// holding another body, which may have had the name before the call, two or more, or a
+    /// failed list, cannot tell.
+    async fn probe_created(&self, token: &Token, issue: u64, name: &str, body: &str) -> Landing {
         let Ok(named) = self.artifacts_named(token, issue, name).await else {
             return Landing::Unknown;
         };
         match named.entries.as_slice() {
             [] => Landing::NotLanded,
+            [entry] if entry.get("body").and_then(Value::as_str) != Some(body) => Landing::Unknown,
             [entry] => match serde_json::to_vec(entry) {
                 Ok(body) => Landing::Landed(Reply {
                     body,
