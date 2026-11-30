@@ -1,11 +1,12 @@
 //! The plane's blobs: bytes kept by the lowercase hex sha256 of their content.
 //!
-//! A put names the digest it claims for its bytes. The store checks the put first and refuses
-//! a claim that is not 64 lowercase hex characters ([`Refusal::Malformed`]), bytes longer than
-//! the store's size limit ([`Refusal::TooLarge`]), and bytes that do not hash to the claim
-//! ([`Refusal::Mismatch`]), so nothing is ever stored under a digest it does not match. Each
-//! store takes its limit when it is made, [`DEFAULT_MAX_BLOB_BYTES`] unless set otherwise. A put of bytes already stored succeeds and leaves the stored row as it was, so puts are
-//! idempotent across callers and plane instances. Blobs are never changed once stored.
+//! A put names the digest it claims for its bytes. The store checks the put first and refuses a
+//! claim that is not 64 lowercase hex characters ([`Refusal::Malformed`]), bytes longer than the
+//! store's size limit ([`Refusal::TooLarge`]), and bytes that do not hash to the claim
+//! ([`Refusal::Mismatch`]), so nothing is ever stored under a digest it does not match. Each store
+//! takes its limit when it is made, [`DEFAULT_MAX_BLOB_BYTES`] unless set otherwise. A put of bytes
+//! already stored succeeds and leaves the stored row as it was, so puts are idempotent across
+//! callers and plane instances. Blobs are never changed once stored.
 //!
 //! [`MemoryBlobs`] keeps them in memory, for tests; [`PgBlobs`] keeps them in the `blobs` table.
 
@@ -94,8 +95,8 @@ pub trait BlobStore: Send + Sync {
     /// Why a call failed.
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Stores `bytes` under `sha256` once [`check`] accepts them under the store's size limit; a put of bytes already stored
-    /// succeeds and changes nothing.
+    /// Stores `bytes` under `sha256` once [`check`] accepts them under the store's size limit; a
+    /// put of bytes already stored succeeds and changes nothing.
     fn put(
         &self,
         sha256: &str,
