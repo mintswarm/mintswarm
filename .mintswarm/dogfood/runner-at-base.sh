@@ -14,7 +14,7 @@
 # Layout, under build/runner-at-base/ at `git rev-parse --show-toplevel` of the working directory:
 #   <merge-base>/src               a detached worktree of the merge base
 #   <merge-base>/mintswarm-runner  the installed binary
-#   <merge-base>/last-used         touched on each run; its mtime orders pruning
+#   <merge-base>/last-used         touched on each run and on each creation; its mtime orders pruning
 #   target/                        the shared cargo target
 #   locks/<merge-base>, locks/target
 #
@@ -22,13 +22,14 @@
 # merge base, 8 for the target, 7 for a pruning try-lock), so a lock is released when the helper
 # dies, by any signal. A run holds its merge base's lock shared while the tool runs. When the
 # binary is missing it releases that lock, takes it exclusive, checks again and builds, then
-# releases it and takes it shared again; a lock is never converted between modes in place. Each
-# lock step is followed by `|| exit 2`; a waiter gives up after MSW_RUNNER_AT_BASE_BACKSTOP seconds
-# (3600). Every child runs with those descriptors closed. Lock files are never deleted. `rustup
-# toolchain install` and `cargo build --locked -p mintswarm-runner` run in a new session under
-# MSW_RUNNER_AT_BASE_RUSTUP_CAP (900) and MSW_RUNNER_AT_BASE_BUILD_CAP (1800) seconds; a cap kills
-# the process group and exits 2, and a watchdog kills that group when the helper dies first, by any
-# signal.
+# releases it and takes it shared again, and checks again, since a concurrent run may prune the
+# merge base while no lock is held; after three builds whose binary was removed so, it fails. A
+# lock is never converted between modes in place. Each lock step is followed by `|| exit 2`; a
+# waiter gives up after MSW_RUNNER_AT_BASE_BACKSTOP seconds (3600). Every child runs with those
+# descriptors closed. Lock files are never deleted. `rustup toolchain install` and `cargo build
+# --locked -p mintswarm-runner` run in a new session under MSW_RUNNER_AT_BASE_RUSTUP_CAP (900) and
+# MSW_RUNNER_AT_BASE_BUILD_CAP (1800) seconds; a cap kills the process group and exits 2, and a
+# watchdog kills that group when the helper dies first, by any signal.
 #
 # `src` is reused only when it is its own worktree, at the merge base, with clean tracked files;
 # otherwise it is removed and added again, and a failed build removes it. The binary is installed
@@ -288,12 +289,20 @@ mkdir -p "$root/locks" || fail "cannot create $root/locks"
 exec 9>>"$root/locks/$mb" || fail "cannot open the lock $mb"
 lock 9 "$mb" sh || exit 2
 mkdir -p "$mbdir" 9>&- || fail "cannot create $mbdir"
+touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
 
-if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+# A concurrent run may prune this merge base whenever its lock is free, so the binary is checked
+# again each time the shared lock is retaken, for up to `passes` passes.
+passes=3
+pass=0
+while [ ! -f "$bin" ] || [ ! -x "$bin" ]; do
+    [ "$pass" -lt "$passes" ] || fail "$bin was removed before it could run, $passes times"
+    pass=$((pass + 1))
     unlock 9 "$mb" || exit 2
     lock 9 "$mb" ex || exit 2
     # Another run may have built, or pruned this merge base, between the two locks.
     mkdir -p "$mbdir" 9>&- || fail "cannot create $mbdir"
+    touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
     if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
         if ! src_reusable; then
             remove_src || fail "cannot remove $src"
@@ -323,7 +332,7 @@ if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
     touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
     unlock 9 "$mb" || exit 2
     lock 9 "$mb" sh || exit 2
-fi
+done
 
 touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
 "$bin" tool "$tool" "$@" 9>&- 8>&- 7>&-

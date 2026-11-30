@@ -24,6 +24,14 @@ arguments on stdout, one fixed line on stderr, and exits with the code in `tool.
 absent). When the run's environment sets GATE_SELECT_STUB_TOOL_BLOCK=1, the stub tool writes
 `tool.started` and waits for `tool.release`.
 
+The prune-in-gap cases also put a `python3` shim first on PATH, written once per run under
+<run>/shim. It passes every call to the real interpreter, but before a call that takes a merge
+base's lock shared while that merge base's binary exists, which only happens when the helper
+retakes the lock after a build, it acts as a concurrent run's pruning: it takes the merge base's
+lock exclusive without waiting, which succeeds only because the helper holds no lock in that gap,
+removes the merge base as pruning does, and appends a line to `prune.count`, for as many calls as
+`prune.limit` says. The helper's own sequence is the handshake, so these cases need no sleeps.
+
 The cases cover gate-select.sh's protocol and refusals, and the helper's pass-through of any tool,
 default base of origin/<work branch>, refusals, shared and exclusive locks, bounded steps, crash
 leftovers and pruning. After each case the scratch repository shows nothing outside build/ in
@@ -140,6 +148,41 @@ try:
 except FileNotFoundError:
     code = 0
 sys.exit(code)
+"""
+
+
+PRUNE_SHIM = """#!{python}
+import fcntl, os, shutil, subprocess, sys
+
+REAL = {python!r}
+args = sys.argv[1:]
+ctl = os.environ["GATE_SELECT_STUB_DIR"]
+root = os.environ["GATE_SELECT_STUB_PRUNE_ROOT"]
+if len(args) == 7 and args[:2] == ["-I", "-c"] and "fcntl.flock(fd," in args[2] and args[6] == "sh":
+    name = args[5]
+    count = os.path.join(ctl, "prune.count")
+    with open(os.path.join(ctl, "prune.limit")) as handle:
+        limit = int(handle.read())
+    done = 0
+    if os.path.exists(count):
+        with open(count) as handle:
+            done = len(handle.read().splitlines())
+    if done < limit and os.path.isfile(os.path.join(root, name, "mintswarm-runner")):
+        with open(os.path.join(root, "locks", name), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                sys.stderr.write("prune shim: the lock " + name + " is held in the gap\\n")
+                sys.exit(3)
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", os.path.join(root, name, "src")],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            shutil.rmtree(os.path.join(root, name))
+        with open(count, "a") as handle:
+            handle.write(name + "\\n")
+os.execv(REAL, [REAL] + args)
 """
 
 
@@ -785,6 +828,36 @@ def case_prune_skips_shared(f: Case) -> None:
     expect_kept(f, [f.c[5], f.c[1], f.c[3], f.c[4]], [f.c[2]])
 
 
+def pruned_in_gap(f: Case, limit: int) -> tuple:
+    """A run of c3 whose binary a concurrent pruning removes after each of its first limit builds."""
+    f.control("prune.limit", str(limit))
+    env = {
+        "PATH": f"{f.stubs.parent / 'shim'}{os.pathsep}{f.env['PATH']}",
+        "GATE_SELECT_STUB_PRUNE_ROOT": str(f.root),
+    }
+    code, out, err = f.runner("--base", f.c[3], "--head", f.c[3], "some-tool", extra_env=env).finish()
+    pruned = len((f.ctl / "prune.count").read_text().splitlines()) if (f.ctl / "prune.count").exists() else 0
+    return code, out, err, pruned
+
+
+def case_prune_in_gap(f: Case) -> None:
+    code, out, err, pruned = pruned_in_gap(f, 1)
+    expect(pruned == 1, f"{pruned} prunings in the gap after the build")
+    expect(code == 0, f"the run pruned once in the gap exited {code}: {err!r}")
+    expect_tool(f, out, f.c[3], [], tool="some-tool")
+    expect(f.calls("cargo") == 2, f"{f.calls('cargo')} builds when the first binary was pruned")
+    expect((f.mb(f.c[3]) / "mintswarm-runner").is_file(), "no binary installed after the rebuild")
+
+
+def case_prune_in_gap_bounded(f: Case) -> None:
+    code, out, err, pruned = pruned_in_gap(f, 99)
+    expect(code == 2 and out == b"", f"a run pruned after every build gave {code}, {out!r}")
+    lines = err.splitlines()
+    expect(err.endswith(b"\n") and lines[-1].startswith(b"runner-at-base.sh: "), f"stderr: {err!r}")
+    expect(sum(line.startswith(b"runner-at-base.sh: ") for line in lines) == 1, f"stderr: {err!r}")
+    expect(f.calls("cargo") == 3 and pruned == 3, f"{f.calls('cargo')} builds and {pruned} prunings")
+
+
 def case_runner_writes_under_build(f: Case) -> None:
     run_dir = str(f.base)
     for key in ("HOME", "TMPDIR"):
@@ -830,6 +903,8 @@ CASES = [
     ("concurrent-build", case_concurrent_build),
     ("prune-skips-shared", case_prune_skips_shared),
     ("runner-writes-under-build", case_runner_writes_under_build),
+    ("prune-in-gap", case_prune_in_gap),
+    ("prune-in-gap-bounded", case_prune_in_gap_bounded),
 ]
 
 
@@ -843,8 +918,8 @@ def source_status() -> bytes:
 
 
 def write_stubs(stubs: Path) -> None:
-    """Stub cargo and rustup, written once per run: macOS checks a new executable on its first run,
-    which can take seconds under load."""
+    """Stub cargo and rustup, and the python3 shim beside them, written once per run: macOS checks a
+    new executable on its first run, which can take seconds under load."""
     stubs.mkdir(parents=True)
     python = sys.executable
     text = STUB.format(python=python, tool=repr(TOOL_STUB.format(python=python)))
@@ -852,6 +927,10 @@ def write_stubs(stubs: Path) -> None:
         stub = stubs / name
         stub.write_text(text)
         stub.chmod(0o755)
+    shim = stubs.parent / "shim" / "python3"
+    shim.parent.mkdir(parents=True)
+    shim.write_text(PRUNE_SHIM.format(python=python))
+    shim.chmod(0o755)
 
 
 def run_case(case, base: Path, stubs: Path) -> None:
