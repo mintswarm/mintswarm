@@ -415,7 +415,8 @@ fn next(current: Option<&TrackedItem>, observed: &Observed) -> Next {
 ///   starts inadmissible). A change of open state gives `Closed` or `Reopened` on a full row,
 ///   and `BlockerStateChanged` on a stub. A kind change between full rows gives
 ///   `KindChanged`, changed blocker targets or a changed count of blockers the read could
-///   not list `BlockersChanged`, and a changed parent `ParentChanged`. Labels alone give none, and no cause is given for any other row.
+///   not list `BlockersChanged`, and a changed parent `ParentChanged`. Labels alone give none,
+///   and no cause is given for any other row.
 pub fn diff(
     current: Option<&TrackedItem>,
     observed: &Observed,
