@@ -38,10 +38,11 @@ Checks:
 - modes: `mode: dangerously-auto` runs the floor, with one stderr warning
   naming `pipeline.landing.mode`; `mode: human` is unusable input, and so
   are the old `always` and `never`, each naming its replacement; with plan
-  approval under `human`, the facts' human approval has no decision record,
-  so under landing `shadow` and `judged` a declared CLAUDE.md, a path of a
-  require_human component and CODEOWNERS each hit `require-human-paths`,
-  `require-human-components` and `protected` with the not-approved reason;
+  approval under `human` at the base, the facts' human approval with no
+  decision record is a human approval, so under landing `shadow` and
+  `judged` a declared CLAUDE.md, a path of a require_human component and
+  CODEOWNERS are covered and the verdict is clean, while a bot approver
+  and an undeclared path still hit with their reasons;
 - the default facts' approver is `mintswarm[bot]`, so no path is covered
   and every require_human and protected hit ends with the not-approved
   reason;
@@ -1675,7 +1676,8 @@ def check_coverage(r: Runner, commits: dict) -> None:
         (
             "a human login with no decision record",
             {"approval": human_approval()},
-            "no decision record ties the approval to this plan",
+            "no decision record ties the approval to this plan, and the plan mode at the base is "
+            + yq_json(CONFIG)["pipeline"]["plan"]["approval"]["mode"],
         ),
         (
             "a human decision record of another tool",
@@ -1758,8 +1760,9 @@ RENAMED_FRAGMENTS = {
 
 
 def check_modes(r: Runner) -> None:
-    """dangerously-auto runs the floor and warns; with plan approval under human, the facts' human approval has no
-    decision record, so a declared require-human or protected path is not covered under landing shadow or judged."""
+    """dangerously-auto runs the floor and warns; with plan approval under human at the base, the facts' human
+    approval needs no decision record, so a declared require-human or protected path is covered under landing
+    shadow or judged."""
     proc, _ = r.expect(
         "dangerously-auto mode",
         footprint(["docs/guide.md"], estimated_lines=4),
@@ -1775,7 +1778,6 @@ def check_modes(r: Runner) -> None:
         proc.stderr.splitlines() == [f"warning: {warning}"],
         repr(proc.stderr),
     )
-    cause = "no decision record ties the approval to this plan"
     cases = [
         ("CLAUDE.md", "docs", "require-human-paths", "CLAUDE.md matches require_human.paths CLAUDE.md"),
         (
@@ -1790,16 +1792,41 @@ def check_modes(r: Runner) -> None:
         config = f"plan-human-{landing_mode}"
         for path, components, rule, reason in cases:
             name = f"plan human, landing {landing_mode}: declared {path}"
-            _, verdict = r.expect(
-                name,
+            r.expect(
+                f"{name}, approved by a human with no decision record",
                 footprint([path], [path], estimated_lines=2),
                 {path: text(1)},
-                {rule: not_approved(cause)},
+                {},
                 components=components,
                 config=config,
                 facts={"approval": human_approval()},
             )
+            _, verdict = r.expect(
+                f"{name}, approved by a bot",
+                footprint([path], [path], estimated_lines=2),
+                {path: text(1)},
+                {rule: not_approved(BOT_CAUSE)},
+                components=components,
+                config=config,
+            )
             T.check(f"{name}: the path's reason", reason in reasons_of(verdict, rule), str(reasons_of(verdict, rule)))
+        _, verdict = r.expect(
+            f"plan human, landing {landing_mode}: undeclared CLAUDE.md",
+            footprint(["docs/guide.md"], estimated_lines=4),
+            {"docs/guide.md": text(1), "CLAUDE.md": text(1)},
+            {
+                "undeclared-files": None,
+                "undeclared-new-files": None,
+                "require-human-paths": "CLAUDE.md matches require_human.paths CLAUDE.md",
+            },
+            config=config,
+            facts={"approval": human_approval()},
+        )
+        T.check(
+            f"plan human, landing {landing_mode}: an undeclared path gives only its own reason",
+            reasons_of(verdict, "require-human-paths") == ["CLAUDE.md matches require_human.paths CLAUDE.md"],
+            str(reasons_of(verdict, "require-human-paths")),
+        )
 
 
 def check_unusable(sb: Sandbox, commits: dict) -> None:
@@ -2760,7 +2787,7 @@ def build_commits(sb: Sandbox) -> tuple:
     variant("mode-missing", lambda c: landing(c).pop("mode"))
     variant("human", lambda c: landing(c).update(mode="human"))
     variant("dangerously-auto", lambda c: landing(c).update(mode="dangerously-auto"))
-    # Plan approval under human: the facts carry a human approval with no decision record.
+    # Plan approval under human: the facts' human approval needs no decision record.
     for name, mode in (
         ("shadow", "shadow"),
         ("judged", "judged"),

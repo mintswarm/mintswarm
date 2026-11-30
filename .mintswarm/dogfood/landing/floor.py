@@ -219,16 +219,22 @@ plan did not cover. A changed path is covered when all of these hold:
 - the plan was approved by a human: the facts' `approval` is an object
   whose `approver` is a login by collect-facts.py's pattern
   (`[A-Za-z0-9-]+`, optionally followed by `[bot]`) not ending in `[bot]`,
-  and whose `decision` holds a decision record (collect-facts.py adds it
-  only when given --decision) whose `record.tool` is
+  and either whose `decision` holds a decision record (collect-facts.py
+  adds it only when given --decision) whose `record.tool` is
   `mintswarm-approval-decision`, whose `record.approval` is `plan`, whose
   `record.decision` is `human` and whose `record.subject.plan.sha256` is
   the sha256 of the --plan bytes, so the approval is tied to the plan given
-  here. A missing or malformed `approval`, an approver that is no such
-  login, a missing or malformed decision record, a record of another tool
-  or whose approval is not `plan`, a decision `auto` or any other value, or
-  a record for another plan is no human approval: a hit, never unusable
-  input;
+  here, or which has no `decision` key while pipeline.plan.approval.mode
+  at the base is `human`. Under that mode no plan decision runs, so there
+  is no record to read: the approval is the person's `/approve-plan`,
+  which the keeper binds to the package's `Plan sha256:` line, and the
+  session gives that approved plan as --plan and its approver, trusted by
+  convention like the rest of the facts. A missing or malformed
+  `approval`, an approver that is no such login, no decision record under
+  any other plan mode, a malformed decision record, a record of another
+  tool or whose approval is not `plan`, a decision `auto` or any other
+  value, or a record for another plan is no human approval: a hit, never
+  unusable input;
 - the footprint is usable and declares the exact path (compared exactly,
   as `undeclared-files` compares it), in `files` or as a new dependency's
   `manifest`;
@@ -928,8 +934,10 @@ def footprint_rules(footprint: dict, entries: list, new: list, gitlinks: set, la
     return results, evidence
 
 
-def plan_approval(facts: dict, plan_sha: str):
-    """None when the facts show a human approval of this plan, otherwise a short cause."""
+def plan_approval(facts: dict, plan_sha: str, plan_mode: str):
+    """None when the facts show a human approval of this plan, otherwise a short cause. `plan_mode` is
+    pipeline.plan.approval.mode at the base: under `human` no decision runs, so a human approver with no
+    decision record is the person's approval of the plan given here."""
     if "approval" not in facts:
         return "no approval is recorded"
     approval = facts["approval"]
@@ -941,7 +949,9 @@ def plan_approval(facts: dict, plan_sha: str):
     if approver.endswith(BOT_SUFFIX):
         return f"the approver {approver} is a bot"
     if "decision" not in approval:
-        return "no decision record ties the approval to this plan"
+        if plan_mode == "human":
+            return None
+        return f"no decision record ties the approval to this plan, and the plan mode at the base is {plan_mode}"
     decision = approval["decision"]
     record = decision.get("record") if isinstance(decision, dict) else None
     if not isinstance(record, dict):
@@ -1193,7 +1203,7 @@ def judge(args: dict, store: str, base: str, head: str) -> int:
         results = [{"rule": "footprint", "result": "clean", "reasons": []}]
         rules, evidence = footprint_rules(footprint, entries, new, gitlinks, landing, cfg)
         results += rules
-    cause = plan_approval(facts, hashlib.sha256(data).hexdigest())
+    cause = plan_approval(facts, hashlib.sha256(data).hexdigest(), config["pipeline"]["plan"]["approval"]["mode"])
     results += policy_rules(entries, args["components"], cfg, landing, footprint, cause)
     results += facts_rules(facts, base, head, store)
     evaluated = [r["rule"] for r in results]
