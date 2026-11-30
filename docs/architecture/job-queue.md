@@ -7,13 +7,14 @@ The job queue is a live-only DAG of jobs: what the control plane does itself, wh
 - [`crates/domain/src/job.rs`](../../crates/domain/src/job.rs): the vocabulary, `WorkItemKind`, `JobKind`, `InteractionKind`, `Executor`, `JobStatus` and `BlockReason`.
 - [`crates/domain/src/queue.rs`](../../crates/domain/src/queue.rs): the queued job (`Job`), the pure rules on it, the retry settings, and the `JobQueue` trait with its value types.
 - [`api/proto/mintswarm/job/v1/job.proto`](../../api/proto/mintswarm/job/v1/job.proto): the same vocabulary in `job/v1`, the one both stores share. `crates/proto/tests/job_v1.rs` checks that every domain value has its counterpart.
+- [`crates/core/src/queue/`](../../crates/core/src/queue/): `PgJobQueue`, the plane's store in Postgres, with every SQL text it sends in `sql.rs`; its tables come from the migration `crates/core/migrations/mintswarm/migrations/20261201000000_job_queue.up.sql`.
 
 `JobState` in `job.rs` is the older job loop's vocabulary, where one value says where a whole work item stands. It sits beside the job DAG's vocabulary until the loop moves onto the queue.
 
 ## Work items and jobs
 
 - **A work item** is one tracker issue the factory works on. Its `WorkItemKind` is `design`, `plan` or `implementation`, from the issue type, or `external` for a blocker outside the factory: an untrusted, hand-worked or foreign issue, which holds one `await_closed` job and is never projected.
-- **A job** is one unit of the pipeline model: a stage run, a step, a landing step, a service step, or a wait. It belongs to one work item, except a per-number service job (`reconcile`, `replan`), which has none. Its kind is a `JobKind`, or an `InteractionKind` for an interaction job; both are stored in one `kind` column, and the two name sets are disjoint. `queue::Kind` holds either.
+- **A job** is one unit of the pipeline model: a stage run, a step, a landing step, a service step, or a wait. It belongs to one work item, except a `reconcile`, `replan` or `sweep` service job, which has none and carries its project, and for `reconcile` and `replan` its tracker number, instead (`queue::JobScope`). Its kind is a `JobKind`, or an `InteractionKind` for an interaction job; both are stored in one `kind` column, and the two name sets are disjoint. `queue::Kind` holds either.
 - **An interaction job** waits for a person: an answer, an approval, a PR review, external steps, an escalation, a cancelled job's decision, or an empty runner pool (`capacity`). The UI, an MCP session or a tracker command completes it, and the first answer wins. The open interaction jobs are the attention list.
 - **The executor.** Each job has exactly one `Executor`:
 
@@ -77,7 +78,7 @@ The queue holds live work only, never history.
 - Failed and cancelled jobs stay in the queue and keep blocking, until they are retried or a person decides.
 - Attempt history goes to the attempt log outside the queue, which is never read for readiness.
 
-A job's work item is optional, for the per-number service jobs that have none, so a store's work-item reference is nullable.
+A job's work item is optional, for the `reconcile`, `replan` and `sweep` service jobs that have none (`queue::Kind::may_lack_work_item`), so a store's work-item reference is nullable.
 
 ## The `JobQueue` contract
 
@@ -85,15 +86,32 @@ A job's work item is optional, for the per-number service jobs that have none, s
 
 | Primitive | What it does |
 | --- | --- |
-| `insert` | Inserts jobs and edges in one transaction, creating a job's work item when its project and number have none. Edges may name the same call's new jobs by index. Refuses cycles |
+| `insert` | Inserts jobs and edges in one transaction, creating a job's work item when its project and number have none. A new job's `delay` is how long after the store's clock reads at insert it becomes takeable. Edges may name the same call's new jobs by index. Refuses cycles |
 | `link` | Adds an edge; refuses one that would close a cycle |
 | `unlink` | Removes an edge; a job left with no blocker gets `open_since` set to now |
 | `take` | Selects ready jobs of one executor (for runner jobs, those assigned to the runner), by priority and then age in the open list, applying the retry settings, and grants their leases |
-| `complete` | Checks the fence, deletes the job, or re-opens it when `rerun` is set, and logs the attempt in the same transaction |
+| `complete` | Checks the fence, inserts the caller's successor jobs and edges, deletes the job, or re-opens it when `rerun` is set, deletes its work item with its last job, refreshes `open_since` on jobs left with no blocker, and logs the attempt, all in one transaction. Returns the successors' ids. The successors are written before the job goes, so a job they block, such as `release`, never has a moment with no blocker |
 | `fail` | Checks the fence, applies the retry rule, and logs the attempt in the same transaction |
 | `renew` | Renews leases by fence, without the lock, and returns the revoked fences |
 | `expire` | Takes back every expired lease under the retry settings, logs each lost attempt, and returns each re-opened job with whether it is exhausted |
-| `delete` | Deletes jobs with their edges |
+| `delete` | Deletes jobs with their edges, and every work item left with no job; a job left with no blocker gets `open_since` set to now |
 | `log_attempt` | Appends to the attempt log, for the outcomes no other primitive logs, such as `suspended`, `reassigned` and `dropped` |
 
 A fenced write whose fence is not the job's current one changes nothing and returns `Stale`.
+
+## The Postgres store
+
+`PgJobQueue` in `crates/core/src/queue/` keeps the queue in the plane's Postgres, so every plane instance shares it.
+
+- **Tables.** The migration `20261201000000_job_queue` creates:
+  - `work_items`, unique by project and number, deleted by the transaction that deletes its last job;
+  - `jobs`, with the lease kept on the row (`lease_holder`, `lease_attempt`, `lease_granted_at`, `lease_expires_at`, set exactly while `status` is `leased`) and `lease_epoch`, which only grows;
+  - `job_blocks`, the edges, which go with either job by `ON DELETE CASCADE`;
+  - `job_attempts`, the attempt log, with no foreign key, since its job may be gone;
+  - `runners`, `job_checkpoints` and `checkpoint_files`, the last two deleted with their job.
+- **Jobs with no work item.** `jobs.work_item_id` is nullable, and a CHECK allows a NULL only for the kinds `reconcile`, `replan` and `sweep`. Such a job keeps its own `project_id`, and its `issue` when it has one; both are set exactly when `work_item_id` is NULL. A job with no work item is never paused.
+- **The lock.** Every primitive except `renew` is one READ COMMITTED transaction. Its prologue sets a local `lock_timeout` and `idle_in_transaction_session_timeout`; then its first statement that reads or writes is `SELECT pg_advisory_xact_lock(JOB_QUEUE_LOCK_KEY)`, with `JOB_QUEUE_LOCK_KEY = 0x6d73_776d_6a6f_6271` (`mswmjobq`). A wait that runs out fails with a retryable lock error. `log_attempt` takes the lock too. `renew` is one statement on its own, without the lock.
+- **The notification.** Every locking transaction sends `NOTIFY msw_jobs` before it commits.
+- **One clock.** Postgres `now()` is the only clock. Every stamp of `lease_granted_at`, `lease_expires_at`, `not_before`, `open_since` and `assigned_at`, and every comparison with them, is computed in SQL from `now()`; the store binds only durations, as `now() + make_interval(secs => …)`. `PgJobQueue::plane_time` returns `now()`, the time the plane reports to runners as `HeartbeatAck.plane_time`. A unit test in `sql.rs` checks every statement for a bound time, and checks that no SQL text is written outside `sql.rs`.
+- **Attempt ids** are minted by Postgres, `gen_random_uuid()`, in the statement that grants the lease.
+- **Mirrored rules.** The ready selection, the grant, the expiry and the backoff are single SQL statements that mirror `Job::ready`, `Job::grant`, `Job::expire` and `Retries::decide`, with `take` refusing exhausted jobs per kind. `crates/core/tests/job_queue_parity_pg.rs` runs shared fixtures through both and requires them to agree.

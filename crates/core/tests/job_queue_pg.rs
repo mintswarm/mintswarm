@@ -1,0 +1,1073 @@
+//! The job queue in Postgres: the migration's tables, and `PgJobQueue`'s primitives against a
+//! real database: successors written by `complete`, blocking by failed and cancelled jobs,
+//! cycles, fences, work items deleted with their last job, the attempt log and the one clock.
+//!
+//! Runs only with `--features pg-tests` and a local Postgres or container image.
+
+#![cfg(all(test, feature = "pg-tests"))]
+
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime};
+
+use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::migrations;
+use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
+use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
+use mintswarm_domain::job::{
+    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+};
+use mintswarm_domain::queue::{
+    Edge, EdgeEnd, Fenced, Holder, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob,
+    NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, ServiceScope, Successors,
+    TakeFilter, Taken,
+};
+use serde_json::{Value, json};
+use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, NoTls};
+
+const PROJECT: &str = "p";
+const LEASE: Duration = Duration::from_secs(60);
+const SHORT_LEASE: Duration = Duration::from_millis(50);
+const LAPSE: Duration = Duration::from_millis(200);
+const RETRIES: Retries = Retries {
+    max_attempts: 3,
+    backoff_seconds: 30,
+};
+
+/// A pool on `db`. A checkout waits at most 5 seconds, so a lost permit fails instead of
+/// hanging.
+fn pool_on(db: &TestDatabase) -> Pool {
+    Pool::builder(Manager::new(db.config().clone(), NoTls))
+        .max_size(4)
+        .wait_timeout(Some(Duration::from_secs(5)))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid")
+}
+
+/// A plain connection to `db`, for set-up and checks.
+async fn admin(db: &TestDatabase) -> Client {
+    let (client, connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    tokio::spawn(connection);
+    client
+}
+
+/// A migrated database with project [`PROJECT`], its queue and an admin connection.
+async fn setup() -> (TestDatabase, PgJobQueue, Client) {
+    let (db, _) = pg::migrated_database(migrations::embedded())
+        .await
+        .expect("the test database is migrated");
+    let admin = admin(&db).await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, repo, host, installation_id, weight, row_version) \
+             VALUES ($1, 'o/r', 'github.com', 1, 1, 1)",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+    let queue = PgJobQueue::new(pool_on(&db));
+    (db, queue, admin)
+}
+
+/// A plane job of `kind` on the work item of issue `issue`.
+fn plane_job(issue: u64, kind: JobKind) -> NewJob {
+    NewJob {
+        scope: NewJobScope::Item(NewWorkItem {
+            project: ProjectId(PROJECT.into()),
+            issue: IssueNumber(issue),
+            kind: WorkItemKind::Implementation,
+            parent: None,
+        }),
+        kind: Kind::Job(kind),
+        executor: Executor::Plane,
+        requirements: json!({}),
+        payload: json!({"n": issue}),
+        priority: 0,
+        delay: Duration::ZERO,
+        coalesce_key: None,
+    }
+}
+
+fn settings() -> RetrySettings {
+    RetrySettings {
+        default: RETRIES,
+        by_kind: BTreeMap::new(),
+    }
+}
+
+fn plane_filter(limit: u32) -> TakeFilter {
+    TakeFilter {
+        executor: Executor::Plane,
+        runner: None,
+        limit,
+        retries: settings(),
+    }
+}
+
+fn holder() -> Holder {
+    Holder::Plane("i-1".into())
+}
+
+fn edge(blocked: EdgeEnd, blocker: EdgeEnd) -> NewEdge {
+    NewEdge {
+        blocked,
+        blocker,
+        reason: BlockReason::Pipeline,
+    }
+}
+
+async fn take(queue: &PgJobQueue, limit: u32, lease: Duration) -> Vec<Taken> {
+    queue
+        .take(plane_filter(limit), holder(), lease)
+        .await
+        .expect("the queue answers")
+}
+
+fn ids(taken: &[Taken]) -> Vec<JobId> {
+    taken.iter().map(|taken| taken.job.id.clone()).collect()
+}
+
+fn key(id: &JobId) -> i64 {
+    id.0.parse().expect("a stored id is a decimal")
+}
+
+async fn count(
+    admin: &Client,
+    sql: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> i64 {
+    admin
+        .query_one(sql, params)
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+async fn job_count(admin: &Client, id: &JobId) -> i64 {
+    count(
+        admin,
+        "SELECT count(*) FROM mintswarm.jobs WHERE id = $1",
+        &[&key(id)],
+    )
+    .await
+}
+
+async fn edges(admin: &Client) -> Vec<(i64, i64, String)> {
+    admin
+        .query(
+            "SELECT blocked_id, blocker_id, reason FROM mintswarm.job_blocks \
+             ORDER BY blocked_id, blocker_id",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+async fn open_since(admin: &Client, id: &JobId) -> SystemTime {
+    admin
+        .query_one(
+            "SELECT open_since FROM mintswarm.jobs WHERE id = $1",
+            &[&key(id)],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+async fn status(admin: &Client, id: &JobId) -> String {
+    admin
+        .query_one(
+            "SELECT status FROM mintswarm.jobs WHERE id = $1",
+            &[&key(id)],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+async fn attempt_rows(admin: &Client, id: &JobId) -> i64 {
+    count(
+        admin,
+        "SELECT count(*) FROM mintswarm.job_attempts WHERE job_id = $1",
+        &[&key(id)],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pg_job_queue_is_a_job_queue() {
+    fn is_a_job_queue<Q: JobQueue>(_: &Q) -> bool {
+        true
+    }
+    let (_db, queue, _admin) = setup().await;
+    assert!(is_a_job_queue(&queue));
+}
+
+#[tokio::test]
+async fn the_migration_creates_the_queue_tables() {
+    let (db, _queue, admin) = setup().await;
+    let tables: Vec<String> = admin
+        .query(
+            "SELECT table_name::text FROM information_schema.tables \
+             WHERE table_schema = 'mintswarm' AND table_name = ANY($1) ORDER BY table_name",
+            &[&vec![
+                "work_items",
+                "jobs",
+                "job_blocks",
+                "job_attempts",
+                "runners",
+                "job_checkpoints",
+                "checkpoint_files",
+            ]],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        tables,
+        [
+            "checkpoint_files",
+            "job_attempts",
+            "job_blocks",
+            "job_checkpoints",
+            "jobs",
+            "runners",
+            "work_items"
+        ]
+    );
+    let again = migrations::apply(db.config(), migrations::embedded())
+        .await
+        .unwrap();
+    assert!(again.applied.is_empty(), "{:?}", again.applied);
+}
+
+#[tokio::test]
+async fn complete_swaps_the_job_for_its_successors() {
+    let (_db, queue, admin) = setup().await;
+    // R is blocked by A.
+    let inserted = queue
+        .insert(
+            vec![
+                plane_job(1, JobKind::Implement),
+                plane_job(1, JobKind::Release),
+            ],
+            vec![edge(EdgeEnd::New(1), EdgeEnd::New(0))],
+        )
+        .await
+        .unwrap();
+    let (a, r) = (inserted[0].clone(), inserted[1].clone());
+    let taken = take(&queue, 10, LEASE).await;
+    assert_eq!(ids(&taken), std::slice::from_ref(&a), "R is blocked");
+
+    // Completing A with successor S and the edge "R blocked by S".
+    let accepted = queue
+        .complete(
+            taken[0].fence.clone(),
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors {
+                jobs: vec![plane_job(1, JobKind::Gates)],
+                edges: vec![edge(EdgeEnd::Job(r.clone()), EdgeEnd::New(0))],
+            },
+        )
+        .await
+        .unwrap();
+    let Fenced::Accepted(successors) = accepted else {
+        panic!("the fence matched");
+    };
+    assert_eq!(successors.len(), 1);
+    let s = successors[0].clone();
+    assert_eq!(job_count(&admin, &a).await, 0);
+    assert_eq!(
+        count(
+            &admin,
+            "SELECT count(*) FROM mintswarm.job_blocks WHERE blocked_id = $1 OR blocker_id = $1",
+            &[&key(&a)]
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        edges(&admin).await,
+        [(key(&r), key(&s), "pipeline".to_owned())]
+    );
+    let taken = take(&queue, 10, LEASE).await;
+    assert_eq!(
+        ids(&taken),
+        std::slice::from_ref(&s),
+        "R stays blocked by S"
+    );
+
+    // Completing S with no successors leaves R with no blocker.
+    let before = open_since(&admin, &r).await;
+    let accepted = queue
+        .complete(
+            taken[0].fence.clone(),
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted, Fenced::Accepted(Vec::new()));
+    assert!(
+        open_since(&admin, &r).await > before,
+        "R joined the open list again"
+    );
+    let taken = take(&queue, 10, LEASE).await;
+    assert_eq!(ids(&taken), [r]);
+}
+
+#[tokio::test]
+async fn complete_with_a_cycle_in_its_successors_changes_nothing() {
+    let (_db, queue, admin) = setup().await;
+    let a = queue
+        .insert(vec![plane_job(1, JobKind::Implement)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let taken = take(&queue, 1, LEASE).await;
+    let refused = queue
+        .complete(
+            taken[0].fence.clone(),
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors {
+                jobs: vec![plane_job(1, JobKind::Gates), plane_job(1, JobKind::Push)],
+                edges: vec![
+                    edge(EdgeEnd::New(0), EdgeEnd::New(1)),
+                    edge(EdgeEnd::New(1), EdgeEnd::New(0)),
+                ],
+            },
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::Cycle { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(status(&admin, &a).await, "leased");
+    assert_eq!(
+        count(&admin, "SELECT count(*) FROM mintswarm.jobs", &[]).await,
+        1
+    );
+    assert_eq!(attempt_rows(&admin, &a).await, 0);
+    let revoked = queue
+        .renew(vec![taken[0].fence.clone()], LEASE)
+        .await
+        .unwrap();
+    assert!(revoked.is_empty(), "the fence still holds");
+}
+
+#[tokio::test]
+async fn failed_and_cancelled_blockers_keep_blocking() {
+    let (_db, queue, admin) = setup().await;
+    let inserted = queue
+        .insert(
+            vec![
+                plane_job(1, JobKind::Implement),
+                plane_job(1, JobKind::Gates),
+            ],
+            vec![edge(EdgeEnd::New(1), EdgeEnd::New(0))],
+        )
+        .await
+        .unwrap();
+    let a = inserted[0].clone();
+    let taken = take(&queue, 10, LEASE).await;
+    assert_eq!(ids(&taken), std::slice::from_ref(&a));
+    let decision = queue
+        .fail(
+            taken[0].fence.clone(),
+            AttemptOutcome::Failed,
+            Value::Null,
+            Retries {
+                max_attempts: 3,
+                backoff_seconds: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        decision,
+        Fenced::Accepted(RetryDecision::Retry {
+            delay: Duration::ZERO
+        })
+    );
+    // A is failed and due again, so it is the only job a take returns.
+    let taken = take(&queue, 10, LEASE).await;
+    assert_eq!(
+        ids(&taken),
+        std::slice::from_ref(&a),
+        "the failed A blocks B"
+    );
+
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'cancelled', lease_holder = NULL, \
+             lease_attempt = NULL, lease_granted_at = NULL, lease_expires_at = NULL \
+             WHERE id = $1",
+            &[&key(&a)],
+        )
+        .await
+        .unwrap();
+    assert!(
+        take(&queue, 10, LEASE).await.is_empty(),
+        "the cancelled A blocks B"
+    );
+}
+
+#[tokio::test]
+async fn link_refuses_a_cycle() {
+    let (_db, queue, admin) = setup().await;
+    let jobs = queue
+        .insert(
+            vec![
+                plane_job(1, JobKind::Implement),
+                plane_job(1, JobKind::Gates),
+                plane_job(1, JobKind::Push),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let (a, b, c) = (jobs[0].clone(), jobs[1].clone(), jobs[2].clone());
+    let link = |blocked: &JobId, blocker: &JobId| Edge {
+        blocked: blocked.clone(),
+        blocker: blocker.clone(),
+        reason: BlockReason::Pipeline,
+    };
+    queue.link(link(&a, &b)).await.unwrap();
+    queue.link(link(&b, &c)).await.unwrap();
+    let before = edges(&admin).await;
+    let refused = queue.link(link(&c, &a)).await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::Cycle { .. })),
+        "{refused:?}"
+    );
+    let refused = queue.link(link(&a, &a)).await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::Cycle { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(edges(&admin).await, before);
+
+    let unknown = queue.link(link(&a, &JobId("999999".into()))).await;
+    assert!(
+        matches!(unknown, Err(PgJobQueueError::UnknownJob(_))),
+        "{unknown:?}"
+    );
+    assert_eq!(edges(&admin).await, before);
+}
+
+#[tokio::test]
+async fn unlink_reopens_a_job_left_with_no_blocker() {
+    let (_db, queue, admin) = setup().await;
+    let jobs = queue
+        .insert(
+            vec![
+                plane_job(1, JobKind::Implement),
+                plane_job(1, JobKind::Gates),
+                plane_job(1, JobKind::Push),
+            ],
+            vec![
+                edge(EdgeEnd::New(2), EdgeEnd::New(0)),
+                edge(EdgeEnd::New(2), EdgeEnd::New(1)),
+            ],
+        )
+        .await
+        .unwrap();
+    let before = open_since(&admin, &jobs[2]).await;
+    queue
+        .unlink(jobs[2].clone(), jobs[0].clone())
+        .await
+        .unwrap();
+    assert_eq!(open_since(&admin, &jobs[2]).await, before, "still blocked");
+    queue
+        .unlink(jobs[2].clone(), jobs[1].clone())
+        .await
+        .unwrap();
+    assert!(open_since(&admin, &jobs[2]).await > before);
+}
+
+#[tokio::test]
+async fn renew_revokes_stale_and_expired_fences() {
+    let (_db, queue, admin) = setup().await;
+    let mut jobs = queue
+        .insert(vec![plane_job(1, JobKind::Implement)], vec![])
+        .await
+        .unwrap();
+    // The first job: taken, lapsed, taken back and taken again, so its first fence is stale.
+    let first = take(&queue, 1, SHORT_LEASE).await.remove(0);
+    assert_eq!(first.job.id, jobs[0]);
+    tokio::time::sleep(LAPSE).await;
+    assert_eq!(queue.expire(settings()).await.unwrap().len(), 1);
+    let again = take(&queue, 1, LEASE).await.remove(0);
+    assert_eq!(again.job.id, jobs[0]);
+    assert_ne!(again.fence, first.fence);
+
+    // The second job: taken with a short lease and left to lapse.
+    jobs.extend(
+        queue
+            .insert(vec![plane_job(2, JobKind::Implement)], vec![])
+            .await
+            .unwrap(),
+    );
+    let second = take(&queue, 1, SHORT_LEASE).await.remove(0);
+    assert_eq!(second.job.id, jobs[1]);
+    tokio::time::sleep(LAPSE).await;
+
+    let expiries = |id: &JobId| {
+        let id = key(id);
+        let admin = &admin;
+        async move {
+            admin
+                .query_one(
+                    "SELECT lease_expires_at FROM mintswarm.jobs WHERE id = $1",
+                    &[&id],
+                )
+                .await
+                .unwrap()
+                .get::<_, Option<SystemTime>>(0)
+        }
+    };
+    let before = (expiries(&jobs[0]).await, expiries(&jobs[1]).await);
+    let revoked = queue
+        .renew(vec![first.fence.clone(), second.fence.clone()], LEASE)
+        .await
+        .unwrap();
+    assert_eq!(revoked, [first.fence, second.fence]);
+    assert_eq!((expiries(&jobs[0]).await, expiries(&jobs[1]).await), before);
+
+    // The current fence renews.
+    assert!(
+        queue
+            .renew(vec![again.fence.clone()], LEASE)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn last_job_takes_its_work_item() {
+    let (_db, queue, admin) = setup().await;
+    let items = || async {
+        count(
+            &admin,
+            "SELECT count(*) FROM mintswarm.work_items WHERE issue = 1",
+            &[],
+        )
+        .await
+    };
+    let jobs = queue
+        .insert(
+            vec![
+                plane_job(1, JobKind::Implement),
+                plane_job(1, JobKind::Gates),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(items().await, 1, "one work item for both jobs");
+    queue.delete(vec![jobs[0].clone()]).await.unwrap();
+    assert_eq!(items().await, 1);
+    queue.delete(vec![jobs[1].clone()]).await.unwrap();
+    assert_eq!(items().await, 0);
+
+    // The same for complete.
+    queue
+        .insert(vec![plane_job(1, JobKind::Release)], vec![])
+        .await
+        .unwrap();
+    assert_eq!(items().await, 1);
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    queue
+        .complete(
+            taken.fence,
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(items().await, 0);
+}
+
+/// Installs a test-only trigger on `table` that raises on `event`.
+async fn raise_on(admin: &Client, table: &str, event: &str) {
+    admin
+        .batch_execute(&format!(
+            "CREATE FUNCTION mintswarm.raise_in_test() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'raised by the test'; END $$; \
+             CREATE TRIGGER raise_in_test BEFORE {event} ON mintswarm.{table} \
+             FOR EACH ROW EXECUTE FUNCTION mintswarm.raise_in_test()"
+        ))
+        .await
+        .expect("the test database answers");
+}
+
+#[tokio::test]
+async fn delete_rolls_back_as_one_transaction() {
+    let (_db, queue, admin) = setup().await;
+    // J is the last job of item 1; D, of item 2, is blocked only by J.
+    let jobs = queue
+        .insert(
+            vec![
+                plane_job(1, JobKind::Implement),
+                plane_job(2, JobKind::Implement),
+            ],
+            vec![edge(EdgeEnd::New(1), EdgeEnd::New(0))],
+        )
+        .await
+        .unwrap();
+    let (j, d) = (jobs[0].clone(), jobs[1].clone());
+    raise_on(&admin, "jobs", "UPDATE OF open_since").await;
+    let failed = queue.delete(vec![j.clone()]).await;
+    assert!(
+        matches!(failed, Err(PgJobQueueError::Postgres(_))),
+        "{failed:?}"
+    );
+    assert_eq!(job_count(&admin, &j).await, 1);
+    assert_eq!(
+        count(
+            &admin,
+            "SELECT count(*) FROM mintswarm.work_items WHERE issue = 1",
+            &[]
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        edges(&admin).await,
+        [(key(&d), key(&j), "pipeline".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn complete_rolls_back_as_one_transaction() {
+    let (_db, queue, admin) = setup().await;
+    let j = queue
+        .insert(vec![plane_job(1, JobKind::Release)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    raise_on(&admin, "job_attempts", "INSERT").await;
+    let failed = queue
+        .complete(
+            taken.fence.clone(),
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors {
+                jobs: vec![plane_job(3, JobKind::Prepare)],
+                edges: vec![],
+            },
+        )
+        .await;
+    assert!(
+        matches!(failed, Err(PgJobQueueError::Postgres(_))),
+        "{failed:?}"
+    );
+    assert_eq!(status(&admin, &j).await, "leased");
+    assert_eq!(
+        count(&admin, "SELECT count(*) FROM mintswarm.jobs", &[]).await,
+        1,
+        "no successor"
+    );
+    assert_eq!(
+        count(&admin, "SELECT count(*) FROM mintswarm.work_items", &[]).await,
+        1
+    );
+    assert!(
+        queue
+            .renew(vec![taken.fence], LEASE)
+            .await
+            .unwrap()
+            .is_empty(),
+        "still leased under the same fence"
+    );
+}
+
+#[tokio::test]
+async fn each_ended_attempt_logs_one_row() {
+    let (_db, queue, admin) = setup().await;
+    let jobs = queue
+        .insert(
+            vec![
+                plane_job(1, JobKind::Implement),
+                plane_job(2, JobKind::Implement),
+                plane_job(3, JobKind::Implement),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let completed = take(&queue, 1, LEASE).await.remove(0);
+    let failed = take(&queue, 1, LEASE).await.remove(0);
+    let expired = take(&queue, 1, SHORT_LEASE).await.remove(0);
+    assert_eq!(
+        ids(&[completed.clone(), failed.clone(), expired.clone()]),
+        jobs
+    );
+    let granted = |id: JobId| {
+        let admin = &admin;
+        async move {
+            admin
+                .query_one(
+                    "SELECT lease_granted_at FROM mintswarm.jobs WHERE id = $1",
+                    &[&key(&id)],
+                )
+                .await
+                .unwrap()
+                .get::<_, SystemTime>(0)
+        }
+    };
+    let starts = [
+        granted(jobs[0].clone()).await,
+        granted(jobs[1].clone()).await,
+        granted(jobs[2].clone()).await,
+    ];
+
+    queue
+        .complete(
+            completed.fence.clone(),
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            json!({"tokens": 1}),
+            Successors::default(),
+        )
+        .await
+        .unwrap();
+    queue
+        .fail(
+            failed.fence.clone(),
+            AttemptOutcome::TimedOut,
+            Value::Null,
+            RETRIES,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(LAPSE).await;
+    queue.expire(settings()).await.unwrap();
+    // A stale fence logs nothing.
+    assert_eq!(
+        queue
+            .complete(
+                completed.fence.clone(),
+                LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+                Value::Null,
+                Successors::default(),
+            )
+            .await
+            .unwrap(),
+        Fenced::Stale
+    );
+
+    for (index, (taken, outcome)) in [
+        (&completed, "succeeded"),
+        (&failed, "timed_out"),
+        (&expired, "expired"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rows = admin
+            .query(
+                "SELECT project_id, issue, kind, attempt, lease_epoch, executor, started_at, \
+                 outcome FROM mintswarm.job_attempts WHERE job_id = $1",
+                &[&key(&taken.job.id)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{outcome}");
+        let row = &rows[0];
+        assert_eq!(row.get::<_, String>(0), PROJECT);
+        assert_eq!(row.get::<_, Option<i64>>(1), Some(index as i64 + 1));
+        assert_eq!(row.get::<_, String>(2), "implement");
+        assert_eq!(row.get::<_, String>(3), taken.fence.attempt.0);
+        assert_eq!(row.get::<_, i64>(4) as u64, taken.fence.lease_epoch.0);
+        assert_eq!(row.get::<_, String>(5), "plane:i-1");
+        assert_eq!(row.get::<_, SystemTime>(6), starts[index]);
+        assert_eq!(row.get::<_, String>(7), outcome);
+    }
+}
+
+#[tokio::test]
+async fn stamps_come_from_the_plane_clock() {
+    let (_db, queue, admin) = setup().await;
+    let job = queue
+        .insert(vec![plane_job(1, JobKind::Implement)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let lease = Duration::from_millis(61_234);
+    let taken = take(&queue, 1, lease).await.remove(0);
+    let row = admin
+        .query_one(
+            "SELECT lease_granted_at, lease_expires_at FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&job)],
+        )
+        .await
+        .unwrap();
+    let (granted, expires): (SystemTime, SystemTime) = (row.get(0), row.get(1));
+    assert_eq!(expires.duration_since(granted).unwrap(), lease);
+
+    queue
+        .fail(taken.fence, AttemptOutcome::Failed, Value::Null, RETRIES)
+        .await
+        .unwrap();
+    let row = admin
+        .query_one(
+            "SELECT j.not_before, a.ended_at FROM mintswarm.jobs j \
+             JOIN mintswarm.job_attempts a ON a.job_id = j.id WHERE j.id = $1",
+            &[&key(&job)],
+        )
+        .await
+        .unwrap();
+    let (not_before, ended): (SystemTime, SystemTime) = (row.get(0), row.get(1));
+    assert_eq!(
+        not_before.duration_since(ended).unwrap(),
+        Duration::from_secs(RETRIES.backoff_seconds)
+    );
+}
+
+#[tokio::test]
+async fn a_new_job_waits_its_delay_from_the_plane_clock() {
+    let (_db, queue, admin) = setup().await;
+    let mut delayed = plane_job(1, JobKind::Implement);
+    delayed.delay = Duration::from_secs(3600);
+    let job = queue.insert(vec![delayed], vec![]).await.unwrap().remove(0);
+    let row = admin
+        .query_one(
+            "SELECT not_before, created_at FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&job)],
+        )
+        .await
+        .unwrap();
+    let (not_before, created): (SystemTime, SystemTime) = (row.get(0), row.get(1));
+    assert_eq!(
+        not_before.duration_since(created).unwrap(),
+        Duration::from_secs(3600)
+    );
+    assert!(take(&queue, 1, LEASE).await.is_empty());
+}
+
+#[tokio::test]
+async fn plane_time_is_postgres_now() {
+    let (_db, queue, admin) = setup().await;
+    let now = || async {
+        admin
+            .query_one("SELECT clock_timestamp()", &[])
+            .await
+            .unwrap()
+            .get::<_, SystemTime>(0)
+    };
+    let before = now().await;
+    let plane = queue.plane_time().await.unwrap();
+    let after = now().await;
+    assert!(
+        before <= plane && plane <= after,
+        "{before:?} {plane:?} {after:?}"
+    );
+}
+
+#[tokio::test]
+async fn every_kind_round_trips_through_an_insert_and_a_take() {
+    let (_db, queue, _admin) = setup().await;
+    let kinds: Vec<Kind> = JobKind::ALL
+        .iter()
+        .map(|kind| Kind::Job(*kind))
+        .chain(
+            InteractionKind::ALL
+                .iter()
+                .map(|kind| Kind::Interaction(*kind)),
+        )
+        .collect();
+    let jobs = kinds
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            let mut job = plane_job(index as u64 + 1, JobKind::Implement);
+            job.kind = *kind;
+            job
+        })
+        .collect();
+    let inserted = queue.insert(jobs, vec![]).await.unwrap();
+    let taken = take(&queue, 1000, LEASE).await;
+    assert_eq!(taken.len(), kinds.len());
+    for taken in taken {
+        let index = inserted.iter().position(|id| *id == taken.job.id).unwrap();
+        assert_eq!(taken.job.kind, kinds[index]);
+        assert_eq!(taken.job.status, JobStatus::Leased);
+        assert!(matches!(taken.job.scope, JobScope::Item(_)));
+        assert_eq!(taken.job.payload, json!({"n": index + 1}));
+    }
+}
+
+#[tokio::test]
+async fn only_service_kinds_may_lack_a_work_item() {
+    let (_db, queue, admin) = setup().await;
+    let service = |kind: JobKind, issue: Option<u64>| {
+        let mut job = plane_job(1, kind);
+        job.scope = NewJobScope::Service(ServiceScope {
+            project: ProjectId(PROJECT.into()),
+            issue: issue.map(IssueNumber),
+        });
+        job
+    };
+    let jobs = queue
+        .insert(
+            vec![
+                service(JobKind::Reconcile, Some(7)),
+                service(JobKind::Replan, Some(7)),
+                service(JobKind::Sweep, None),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 3);
+    let taken = take(&queue, 10, LEASE).await;
+    assert!(taken.iter().all(|taken| matches!(
+        &taken.job.scope,
+        JobScope::Service(scope) if scope.project.0 == PROJECT
+    )));
+
+    let refused = queue
+        .insert(vec![service(JobKind::Implement, Some(7))], vec![])
+        .await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::KindScope(_))),
+        "{refused:?}"
+    );
+
+    for kind in JobKind::ALL
+        .iter()
+        .filter(|kind| !Kind::Job(**kind).may_lack_work_item())
+    {
+        let raw = admin
+            .execute(
+                "INSERT INTO mintswarm.jobs (project_id, kind, executor) VALUES ($1, $2, 'plane')",
+                &[&PROJECT, &kind.as_str()],
+            )
+            .await
+            .expect_err("a job of this kind needs a work item");
+        assert_eq!(raw.code(), Some(&SqlState::CHECK_VIOLATION), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn take_refuses_executors_without_leases() {
+    let (_db, queue, _admin) = setup().await;
+    for (executor, runner) in [
+        (Executor::Interactive, None),
+        (Executor::External, None),
+        (Executor::Runner, None),
+    ] {
+        let filter = TakeFilter {
+            executor,
+            runner,
+            limit: 1,
+            retries: settings(),
+        };
+        let refused = queue.take(filter, holder(), LEASE).await;
+        assert!(
+            matches!(refused, Err(PgJobQueueError::Filter(_))),
+            "{refused:?}"
+        );
+    }
+    let refused = queue
+        .take(
+            TakeFilter {
+                executor: Executor::Runner,
+                runner: Some(RunnerId("r1".into())),
+                limit: 1,
+                retries: settings(),
+            },
+            Holder::Runner(RunnerId("plane:r1".into())),
+            LEASE,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::Holder(_))),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_runner_takes_only_its_assigned_jobs() {
+    let (_db, queue, admin) = setup().await;
+    let mut job = plane_job(1, JobKind::Implement);
+    job.executor = Executor::Runner;
+    let jobs = queue.insert(vec![job.clone(), job], vec![]).await.unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET assigned_runner = 'r1', assigned_at = now() WHERE id = $1",
+            &[&key(&jobs[0])],
+        )
+        .await
+        .unwrap();
+    let filter = |runner: &str| TakeFilter {
+        executor: Executor::Runner,
+        runner: Some(RunnerId(runner.into())),
+        limit: 10,
+        retries: settings(),
+    };
+    let runner = Holder::Runner(RunnerId("r1".into()));
+    assert!(
+        queue
+            .take(filter("r2"), runner.clone(), LEASE)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let taken = queue
+        .take(filter("r1"), runner.clone(), LEASE)
+        .await
+        .unwrap();
+    assert_eq!(ids(&taken), [jobs[0].clone()]);
+    assert_eq!(taken[0].job.last_executor, Some(runner));
+}
+
+#[tokio::test]
+async fn a_coalesce_key_is_held_by_one_job() {
+    let (_db, queue, _admin) = setup().await;
+    let mut job = plane_job(1, JobKind::Evaluate);
+    job.coalesce_key = Some("evaluate:p:1".into());
+    queue.insert(vec![job.clone()], vec![]).await.unwrap();
+    let refused = queue.insert(vec![job], vec![]).await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::DuplicateCoalesceKey(_))),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_edge_index_past_the_new_jobs_is_refused() {
+    let (_db, queue, admin) = setup().await;
+    let refused = queue
+        .insert(
+            vec![plane_job(1, JobKind::Implement)],
+            vec![edge(EdgeEnd::New(0), EdgeEnd::New(1))],
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::EdgeIndex(1))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        count(&admin, "SELECT count(*) FROM mintswarm.jobs", &[]).await,
+        0
+    );
+}

@@ -42,6 +42,15 @@ impl Kind {
         }
     }
 
+    /// Whether a job of this kind may have no work item: true for the `reconcile`, `replan` and
+    /// `sweep` service jobs only, whose [`JobScope`] is a [`ServiceScope`] instead.
+    pub const fn may_lack_work_item(self) -> bool {
+        matches!(
+            self,
+            Self::Job(JobKind::Reconcile | JobKind::Replan | JobKind::Sweep)
+        )
+    }
+
     /// The kind named `name`, or `None` when no job or interaction kind has that name.
     pub fn from_name(name: &str) -> Option<Self> {
         JobKind::ALL
@@ -82,6 +91,26 @@ impl fmt::Display for Holder {
     }
 }
 
+/// The project and tracker number of a service job that has no work item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceScope {
+    /// The project the job serves.
+    pub project: ProjectId,
+    /// The tracker number it serves; `None` for a whole-project job such as a `sweep`.
+    pub issue: Option<IssueNumber>,
+}
+
+/// What a queued job belongs to: a work item, or, for a service job with none, a project and
+/// number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobScope {
+    /// The work item the job belongs to.
+    Item(WorkItemId),
+    /// A `reconcile`, `replan` or `sweep` service job's project and number
+    /// ([`Kind::may_lack_work_item`]).
+    Service(ServiceScope),
+}
+
 /// A job's lease: the time-limited hold of one executor on it, kept on the job's row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lease {
@@ -98,8 +127,8 @@ pub struct Lease {
 pub struct Job {
     /// The job's id.
     pub id: JobId,
-    /// The work item it belongs to; `None` for a per-number service job, which has none.
-    pub work_item: Option<WorkItemId>,
+    /// The work item it belongs to, or a service job's project and number.
+    pub scope: JobScope,
     /// What the job does.
     pub kind: Kind,
     /// Who takes it.
@@ -425,12 +454,21 @@ pub struct NewWorkItem {
     pub parent: Option<IssueNumber>,
 }
 
+/// What a job to insert belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewJobScope {
+    /// The work item, inserted when its project and number have none yet.
+    Item(NewWorkItem),
+    /// A `reconcile`, `replan` or `sweep` service job's project and number
+    /// ([`Kind::may_lack_work_item`]).
+    Service(ServiceScope),
+}
+
 /// A job to insert.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewJob {
-    /// The work item it belongs to, inserted when the project and number have none yet; `None`
-    /// for a per-number service job.
-    pub work_item: Option<NewWorkItem>,
+    /// What it belongs to.
+    pub scope: NewJobScope,
     /// What the job does.
     pub kind: Kind,
     /// Who takes it.
@@ -441,8 +479,9 @@ pub struct NewJob {
     pub payload: Value,
     /// Higher is taken first.
     pub priority: i32,
-    /// When it becomes takeable; `None` for at once.
-    pub not_before: Option<SystemTime>,
+    /// How long after the store's own clock reads at insert it becomes takeable; zero for at
+    /// once. A store never takes an absolute time from its caller.
+    pub delay: Duration,
     /// A key that keeps at most one such job.
     pub coalesce_key: Option<String>,
 }
@@ -465,6 +504,16 @@ pub struct NewEdge {
     pub blocker: EdgeEnd,
     /// Why.
     pub reason: BlockReason,
+}
+
+/// The jobs and edges a `complete` inserts in the transaction that ends the attempt: the
+/// completed job's successors. An edge's [`EdgeEnd::New`] indexes `jobs`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Successors {
+    /// The jobs to insert.
+    pub jobs: Vec<NewJob>,
+    /// The edges to insert.
+    pub edges: Vec<NewEdge>,
 }
 
 /// A blocking edge between two jobs in the queue.
@@ -597,7 +646,9 @@ pub trait JobQueue: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Inserts `jobs` and `edges` in one transaction and returns the new jobs' ids, in order.
-    /// An edge's [`EdgeEnd::New`] indexes `jobs`. Refuses an edge that would close a cycle.
+    /// An edge's [`EdgeEnd::New`] indexes `jobs`. Refuses an edge that would close a cycle,
+    /// and a job with no work item whose kind is not [`Kind::may_lack_work_item`]. Each job's
+    /// `not_before` is the store's clock plus its `delay`.
     fn insert(
         &self,
         jobs: Vec<NewJob>,
@@ -625,14 +676,21 @@ pub trait JobQueue: Send + Sync {
         lease: Duration,
     ) -> impl Future<Output = Result<Vec<Taken>, Self::Error>> + Send;
 
-    /// Ends the fenced attempt: deletes the job with its edges, or re-opens it when `rerun` is
-    /// set, and logs the attempt with `outcome` and `usage` in the same transaction.
+    /// Ends the fenced attempt in one transaction: inserts `successors` as [`JobQueue::insert`]
+    /// does, deletes the job with its edges, or re-opens it when `rerun` is set, deletes its work
+    /// item when it was the item's last job, gives every job it left with no blocker a new
+    /// `open_since`, and logs the attempt with `outcome` and `usage`. Returns the successors'
+    /// ids, in order.
+    ///
+    /// The successors are written before the job is deleted, so a job they block, such as a work
+    /// item's `release`, is never left with no blocker in between.
     fn complete(
         &self,
         fence: Fence,
         outcome: LoggedOutcome,
         usage: Value,
-    ) -> impl Future<Output = Result<Fenced<()>, Self::Error>> + Send;
+        successors: Successors,
+    ) -> impl Future<Output = Result<Fenced<Vec<JobId>>, Self::Error>> + Send;
 
     /// Fails the fenced attempt under [`Job::fail`] with `retries`, and logs it with `outcome`
     /// and `usage` in the same transaction.
@@ -661,7 +719,8 @@ pub trait JobQueue: Send + Sync {
         retries: RetrySettings,
     ) -> impl Future<Output = Result<Vec<Expired>, Self::Error>> + Send;
 
-    /// Deletes `jobs` with their edges.
+    /// Deletes `jobs` with their edges, and every work item left with no job. A job left with
+    /// no blocker gets a new `open_since`.
     fn delete(&self, jobs: Vec<JobId>) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Appends `record` to the attempt log, for the outcomes no other primitive logs, such as

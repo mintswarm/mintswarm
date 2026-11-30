@@ -1,0 +1,250 @@
+//! Checked conversions between the job queue's rows and the domain's values: decimal ids to and
+//! from `bigint`, `u64` epochs and numbers, kind, status and executor names, and holder text.
+//! A value out of range is an error, never a panic.
+
+use std::time::SystemTime;
+
+use mintswarm_domain::ids::WorkItemId;
+use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::job::{Executor, JobStatus};
+use mintswarm_domain::queue::{Holder, Job, JobScope, Kind, Lease, ServiceScope};
+use serde_json::Value;
+use tokio_postgres::Row;
+use tokio_postgres::types::FromSql;
+
+use super::postgres::{PgJobQueueError, pg};
+
+/// The prefix of a plane instance's holder text.
+const PLANE_PREFIX: &str = "plane:";
+
+/// The error for a stored value out of the domain's range.
+fn out_of_range(what: impl Into<String>) -> PgJobQueueError {
+    PgJobQueueError::OutOfRange(what.into())
+}
+
+/// Column `index` of `row`.
+pub(super) fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, PgJobQueueError> {
+    row.try_get(index).map_err(pg)
+}
+
+/// A job's id as its `bigint`; an id that is not one names no job.
+pub(super) fn job_key(id: &JobId) -> Result<i64, PgJobQueueError> {
+    id.0.parse()
+        .map_err(|_| PgJobQueueError::UnknownJob(id.clone()))
+}
+
+/// A job's id from its `bigint`.
+pub(super) fn job_id(key: i64) -> JobId {
+    JobId(key.to_string())
+}
+
+/// A `u64` number as a `bigint`.
+pub(super) fn to_bigint(value: u64, what: &str) -> Result<i64, PgJobQueueError> {
+    i64::try_from(value).map_err(|_| out_of_range(format!("{what} {value}")))
+}
+
+/// A `bigint` as a `u64` number.
+pub(super) fn from_bigint(value: i64, what: &str) -> Result<u64, PgJobQueueError> {
+    u64::try_from(value).map_err(|_| out_of_range(format!("{what} {value}")))
+}
+
+/// A holder as its text: the runner id, or `plane:<instance>`. A runner id that would read back
+/// as a plane instance is refused.
+pub(super) fn holder_text(holder: &Holder) -> Result<String, PgJobQueueError> {
+    if let Holder::Runner(runner) = holder
+        && runner.0.starts_with(PLANE_PREFIX)
+    {
+        return Err(PgJobQueueError::Holder(runner.clone()));
+    }
+    Ok(holder.to_string())
+}
+
+/// A holder from its text.
+pub(super) fn holder(text: String) -> Holder {
+    match text.strip_prefix(PLANE_PREFIX) {
+        Some(instance) => Holder::Plane(instance.to_owned()),
+        None => Holder::Runner(RunnerId(text)),
+    }
+}
+
+/// A kind from its stored name.
+pub(super) fn kind(name: &str) -> Result<Kind, PgJobQueueError> {
+    Kind::from_name(name).ok_or_else(|| out_of_range(format!("kind {name:?}")))
+}
+
+/// An executor from its stored name.
+pub(super) fn executor(name: &str) -> Result<Executor, PgJobQueueError> {
+    Executor::ALL
+        .iter()
+        .copied()
+        .find(|executor| executor.as_str() == name)
+        .ok_or_else(|| out_of_range(format!("executor {name:?}")))
+}
+
+/// A status from its stored name.
+pub(super) fn status(name: &str) -> Result<JobStatus, PgJobQueueError> {
+    JobStatus::ALL
+        .iter()
+        .copied()
+        .find(|status| status.as_str() == name)
+        .ok_or_else(|| out_of_range(format!("status {name:?}")))
+}
+
+/// A JSON value as text, for a `::text::jsonb` parameter.
+pub(super) fn json_text(value: &Value) -> String {
+    value.to_string()
+}
+
+/// A JSON value from its text.
+fn json(text: &str, what: &str) -> Result<Value, PgJobQueueError> {
+    serde_json::from_str(text).map_err(|_| out_of_range(format!("{what} is not JSON")))
+}
+
+/// A counter from its `integer`.
+fn count(value: i32, what: &str) -> Result<u32, PgJobQueueError> {
+    u32::try_from(value).map_err(|_| out_of_range(format!("{what} {value}")))
+}
+
+/// A job's scope from its work item, project and number columns.
+pub(super) fn scope(
+    work_item: Option<i64>,
+    project: Option<String>,
+    issue: Option<i64>,
+) -> Result<JobScope, PgJobQueueError> {
+    match (work_item, project) {
+        (Some(item), None) => Ok(JobScope::Item(WorkItemId(item.to_string()))),
+        (None, Some(project)) => Ok(JobScope::Service(ServiceScope {
+            project: ProjectId(project),
+            issue: issue
+                .map(|issue| from_bigint(issue, "issue").map(IssueNumber))
+                .transpose()?,
+        })),
+        _ => Err(out_of_range(
+            "a job with both or neither of a work item and a project",
+        )),
+    }
+}
+
+/// The job of a row whose first columns are the job columns of `sql::job_columns!`.
+pub(super) fn job(row: &Row) -> Result<Job, PgJobQueueError> {
+    let id: i64 = get(row, 0)?;
+    let kind_name: String = get(row, 4)?;
+    let executor_name: String = get(row, 5)?;
+    let status_name: String = get(row, 6)?;
+    let requirements: String = get(row, 7)?;
+    let payload: String = get(row, 8)?;
+    let lease_holder: Option<String> = get(row, 20)?;
+    let lease_attempt: Option<String> = get(row, 21)?;
+    let lease_expires_at: Option<SystemTime> = get(row, 22)?;
+    let lease = match (lease_holder, lease_attempt, lease_expires_at) {
+        (Some(holder_text), Some(attempt), Some(expires_at)) => Some(Lease {
+            holder: holder(holder_text),
+            attempt: AttemptId(attempt),
+            expires_at,
+        }),
+        (None, None, None) => None,
+        _ => return Err(out_of_range(format!("job {id} has a partial lease"))),
+    };
+    Ok(Job {
+        id: job_id(id),
+        scope: scope(get(row, 1)?, get(row, 2)?, get(row, 3)?)?,
+        kind: kind(&kind_name)?,
+        executor: executor(&executor_name)?,
+        status: status(&status_name)?,
+        requirements: json(&requirements, "requirements")?,
+        payload: json(&payload, "payload")?,
+        priority: get(row, 9)?,
+        not_before: get(row, 10)?,
+        open_since: get(row, 11)?,
+        created_at: get(row, 12)?,
+        attempts: count(get(row, 13)?, "attempts")?,
+        gate_rounds: count(get(row, 14)?, "gate_rounds")?,
+        coalesce_key: get(row, 15)?,
+        rerun: get(row, 16)?,
+        assigned_runner: get::<Option<String>>(row, 17)?.map(RunnerId),
+        assigned_at: get(row, 18)?,
+        last_executor: get::<Option<String>>(row, 19)?.map(holder),
+        lease,
+        lease_epoch: LeaseEpoch(from_bigint(get(row, 23)?, "lease_epoch")?),
+    })
+}
+
+/// The lease grant time of a job row, the column after the job columns.
+pub(super) fn granted_at(row: &Row) -> Result<Option<SystemTime>, PgJobQueueError> {
+    get(row, 24)
+}
+
+#[cfg(test)]
+mod tests {
+    use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId, WorkItemId};
+    use mintswarm_domain::job::{Executor, JobStatus};
+    use mintswarm_domain::queue::{Holder, JobScope, ServiceScope};
+
+    use super::{
+        PgJobQueueError, executor, from_bigint, holder, holder_text, job_key, kind, scope, status,
+        to_bigint,
+    };
+
+    #[test]
+    fn holders_round_trip_and_a_plane_like_runner_is_refused() {
+        for written in [
+            Holder::Plane("i-1".into()),
+            Holder::Runner(RunnerId("r1".into())),
+        ] {
+            assert_eq!(holder(holder_text(&written).unwrap()), written);
+        }
+        assert!(matches!(
+            holder_text(&Holder::Runner(RunnerId("plane:x".into()))),
+            Err(PgJobQueueError::Holder(_))
+        ));
+    }
+
+    #[test]
+    fn ids_and_numbers_are_range_checked() {
+        assert_eq!(job_key(&JobId("42".into())).unwrap(), 42);
+        assert!(matches!(
+            job_key(&JobId("x".into())),
+            Err(PgJobQueueError::UnknownJob(_))
+        ));
+        assert!(matches!(
+            to_bigint(u64::MAX, "issue"),
+            Err(PgJobQueueError::OutOfRange(_))
+        ));
+        assert!(matches!(
+            from_bigint(-1, "lease_epoch"),
+            Err(PgJobQueueError::OutOfRange(_))
+        ));
+        assert_eq!(from_bigint(i64::MAX, "issue").unwrap(), i64::MAX as u64);
+    }
+
+    #[test]
+    fn names_are_checked() {
+        for value in Executor::ALL {
+            assert_eq!(executor(value.as_str()).unwrap(), *value);
+        }
+        for value in JobStatus::ALL {
+            assert_eq!(status(value.as_str()).unwrap(), *value);
+        }
+        assert!(executor("nobody").is_err());
+        assert!(status("done").is_err());
+        assert!(kind("no_such_kind").is_err());
+    }
+
+    #[test]
+    fn scopes_need_exactly_one_owner() {
+        assert_eq!(
+            scope(Some(7), None, None).unwrap(),
+            JobScope::Item(WorkItemId("7".into()))
+        );
+        assert_eq!(
+            scope(None, Some("p".into()), Some(3)).unwrap(),
+            JobScope::Service(ServiceScope {
+                project: ProjectId("p".into()),
+                issue: Some(IssueNumber(3)),
+            })
+        );
+        assert!(scope(None, None, None).is_err());
+        assert!(scope(Some(7), Some("p".into()), None).is_err());
+        assert!(scope(None, Some("p".into()), Some(-3)).is_err());
+    }
+}

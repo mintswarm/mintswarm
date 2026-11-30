@@ -6,14 +6,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, RunnerId, WorkItemId};
+use mintswarm_domain::ids::{
+    AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
+};
 use mintswarm_domain::job::{
     AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus,
 };
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{
-    AttemptRecord, Edge, Expired, Expiry, Fenced, Holder, Job, JobQueue, Kind, LoggedOutcome,
-    NewEdge, NewJob, Retries, RetryDecision, RetrySettings, RuleError, TakeFilter, Taken,
+    AttemptRecord, Edge, EdgeEnd, Expired, Expiry, Fenced, Holder, Job, JobQueue, JobScope, Kind,
+    LoggedOutcome, NewEdge, NewJob, NewJobScope, Retries, RetryDecision, RetrySettings, RuleError,
+    ServiceScope, Successors, TakeFilter, Taken,
 };
 use serde_json::Value;
 
@@ -36,7 +39,7 @@ fn at(seconds: u64) -> SystemTime {
 fn job() -> Job {
     Job {
         id: JobId("1".into()),
-        work_item: Some(WorkItemId("7".into())),
+        scope: JobScope::Item(WorkItemId("7".into())),
         kind: Kind::Job(JobKind::Implement),
         executor: Executor::Runner,
         status: JobStatus::Open,
@@ -462,7 +465,8 @@ impl JobQueue for Primitives {
         _: Fence,
         _: LoggedOutcome,
         _: Value,
-    ) -> Result<Fenced<()>, Self::Error> {
+        _: Successors,
+    ) -> Result<Fenced<Vec<JobId>>, Self::Error> {
         unimplemented!()
     }
 
@@ -511,4 +515,57 @@ fn a_store_of_the_primitives_implements_job_queue() {
         },
     };
     assert_eq!(filter.retries.for_kind(Kind::Job(JobKind::Gates)), RETRIES);
+}
+
+#[test]
+fn only_reconcile_replan_and_sweep_may_lack_a_work_item() {
+    let lacking: Vec<_> = JobKind::ALL
+        .iter()
+        .map(|kind| Kind::Job(*kind))
+        .chain(
+            InteractionKind::ALL
+                .iter()
+                .map(|kind| Kind::Interaction(*kind)),
+        )
+        .filter(|kind| kind.may_lack_work_item())
+        .collect();
+    assert_eq!(
+        lacking,
+        [
+            Kind::Job(JobKind::Sweep),
+            Kind::Job(JobKind::Reconcile),
+            Kind::Job(JobKind::Replan),
+        ]
+    );
+}
+
+#[test]
+fn successors_default_to_none() {
+    let none = Successors::default();
+    assert!(none.jobs.is_empty());
+    assert!(none.edges.is_empty());
+
+    // A service job's successor, released at once and blocking an existing job.
+    let reconcile = NewJob {
+        scope: NewJobScope::Service(ServiceScope {
+            project: ProjectId("p".into()),
+            issue: Some(IssueNumber(7)),
+        }),
+        kind: Kind::Job(JobKind::Reconcile),
+        executor: Executor::Plane,
+        requirements: Value::Null,
+        payload: Value::Null,
+        priority: 0,
+        delay: Duration::ZERO,
+        coalesce_key: None,
+    };
+    let successors = Successors {
+        jobs: vec![reconcile],
+        edges: vec![NewEdge {
+            blocked: EdgeEnd::Job(JobId("1".into())),
+            blocker: EdgeEnd::New(0),
+            reason: BlockReason::Pipeline,
+        }],
+    };
+    assert_ne!(successors, Successors::default());
 }

@@ -1,0 +1,42 @@
+//! The plane's job queue in Postgres: [`PgJobQueue`], the [`JobQueue`] store of the live-only
+//! job DAG in `mintswarm.work_items`, `mintswarm.jobs` and `mintswarm.job_blocks`, with the
+//! attempt log in `mintswarm.job_attempts` beside it (design §5 and §6 of #753).
+//!
+//! - **One lock.** Every primitive that writes work items, jobs or edges runs as one READ
+//!   COMMITTED transaction. After its prologue (`BEGIN` and the local lock wait and idle limit),
+//!   its first statement that reads or writes takes `pg_advisory_xact_lock` on
+//!   [`JOB_QUEUE_LOCK_KEY`], and commit or rollback releases it. `log_attempt` takes it too.
+//!   `renew` is the one exception: a single statement without the lock, fenced by attempt,
+//!   epoch and an unexpired lease, which a grant under the lock makes match nothing.
+//! - **One clock.** Postgres `now()` is the only clock for leases, retry backoff and the open
+//!   list. Every stamp of `lease_granted_at`, `lease_expires_at`, `not_before`, `open_since` and
+//!   `assigned_at`, and every comparison with them, is computed in SQL from `now()`; the store
+//!   binds only durations. [`PgJobQueue::plane_time`] reads the same clock, the source of
+//!   `HeartbeatAck.plane_time`. Attempt ids are minted by Postgres in the grant.
+//! - **One notification.** Every locking transaction sends `NOTIFY msw_jobs` before it commits,
+//!   so listeners wake once the change is visible.
+//!
+//! [`JobQueue`]: mintswarm_domain::queue::JobQueue
+
+mod postgres;
+mod rows;
+mod sql;
+
+use std::time::Duration;
+
+pub use postgres::{PgJobQueue, PgJobQueueError};
+
+/// The transaction-level advisory lock of the job queue: `b"mswmjobq"`, distinct from the
+/// leader, migration and watch-log locks.
+pub const JOB_QUEUE_LOCK_KEY: i64 = 0x6d73_776d_6a6f_6271;
+
+/// How long a locking transaction waits for [`JOB_QUEUE_LOCK_KEY`] before it fails with
+/// [`PgJobQueueError::Lock`].
+pub const LOCK_WAIT_DEFAULT: Duration = Duration::from_secs(10);
+
+/// How long a transaction may sit idle between statements before the server ends its session.
+pub const LOCK_IDLE_DEFAULT: Duration = Duration::from_secs(5);
+
+/// The longest delay the store writes: a longer retry backoff or start delay is written as this,
+/// about 31,700 years, within the range of a Postgres timestamp.
+pub const DELAY_MAX: Duration = Duration::from_secs(1_000_000_000_000);

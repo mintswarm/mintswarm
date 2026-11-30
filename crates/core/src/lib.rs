@@ -6,6 +6,7 @@ pub mod blob;
 pub mod keeper;
 pub mod migrations;
 pub mod plane;
+pub mod queue;
 pub mod state_sync;
 pub mod store;
 pub mod testing;

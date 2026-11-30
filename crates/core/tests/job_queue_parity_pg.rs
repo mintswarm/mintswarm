@@ -1,0 +1,458 @@
+//! Parity between `PgJobQueue`'s SQL and the domain's pure rules: each fixture runs through the
+//! store and through `Job::ready`, `Job::grant`, `Job::expire` and `Retries::decide`, and the
+//! results must agree. Rows are read with a reader local to this file, so the store gains no
+//! read method.
+//!
+//! Runs only with `--features pg-tests` and a local Postgres or container image.
+
+#![cfg(all(test, feature = "pg-tests"))]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, SystemTime};
+
+use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::migrations;
+use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::ids::{
+    AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
+};
+use mintswarm_domain::job::{
+    AttemptOutcome, BlockReason, Executor, JobKind, JobStatus, WorkItemKind,
+};
+use mintswarm_domain::queue::{
+    EdgeEnd, Expiry, Fenced, Holder, Job, JobQueue, JobScope, Kind, Lease, NewEdge, NewJob,
+    NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, ServiceScope, TakeFilter,
+};
+use serde_json::json;
+use tokio_postgres::{Client, NoTls};
+
+const PROJECT: &str = "p";
+const LEASE: Duration = Duration::from_secs(60);
+const SHORT_LEASE: Duration = Duration::from_millis(50);
+const LAPSE: Duration = Duration::from_millis(200);
+const DEFAULT: Retries = Retries {
+    max_attempts: 3,
+    backoff_seconds: 30,
+};
+const REVIEW: Retries = Retries {
+    max_attempts: 5,
+    backoff_seconds: 10,
+};
+
+fn pool_on(db: &TestDatabase) -> Pool {
+    Pool::builder(Manager::new(db.config().clone(), NoTls))
+        .max_size(4)
+        .wait_timeout(Some(Duration::from_secs(5)))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid")
+}
+
+async fn setup() -> (TestDatabase, PgJobQueue, Client) {
+    let (db, _) = pg::migrated_database(migrations::embedded())
+        .await
+        .expect("the test database is migrated");
+    let (admin, connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database is migrated");
+    tokio::spawn(connection);
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, repo, host, installation_id, weight, row_version) \
+             VALUES ($1, 'o/r', 'github.com', 1, 1, 1)",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+    let queue = PgJobQueue::new(pool_on(&db));
+    (db, queue, admin)
+}
+
+fn job_of(issue: u64, kind: JobKind) -> NewJob {
+    NewJob {
+        scope: NewJobScope::Item(NewWorkItem {
+            project: ProjectId(PROJECT.into()),
+            issue: IssueNumber(issue),
+            kind: WorkItemKind::Implementation,
+            parent: None,
+        }),
+        kind: Kind::Job(kind),
+        executor: Executor::Plane,
+        requirements: json!({"needs": issue}),
+        payload: json!({}),
+        priority: 0,
+        delay: Duration::ZERO,
+        coalesce_key: None,
+    }
+}
+
+fn settings() -> RetrySettings {
+    RetrySettings {
+        default: DEFAULT,
+        by_kind: BTreeMap::from([(JobKind::Review, REVIEW)]),
+    }
+}
+
+fn filter(limit: u32) -> TakeFilter {
+    TakeFilter {
+        executor: Executor::Plane,
+        runner: None,
+        limit,
+        retries: settings(),
+    }
+}
+
+fn holder() -> Holder {
+    Holder::Plane("i-1".into())
+}
+
+fn key(id: &JobId) -> i64 {
+    id.0.parse().expect("a stored id is a decimal")
+}
+
+fn holder_of(text: String) -> Holder {
+    match text.strip_prefix("plane:") {
+        Some(instance) => Holder::Plane(instance.to_owned()),
+        None => Holder::Runner(RunnerId(text)),
+    }
+}
+
+/// A job row as this file reads it, with its lease grant time and whether it is blocked and
+/// paused.
+struct Read {
+    job: Job,
+    granted_at: Option<SystemTime>,
+    blocked: bool,
+    paused: bool,
+}
+
+/// Reads job `id`.
+async fn read(admin: &Client, id: &JobId) -> Read {
+    let row = admin
+        .query_one(
+            "SELECT j.work_item_id, j.project_id, j.issue, j.kind, j.executor, j.status, \
+             j.requirements::text, j.payload::text, j.priority, j.not_before, j.open_since, \
+             j.created_at, j.attempts, j.gate_rounds, j.coalesce_key, j.rerun, \
+             j.assigned_runner, j.assigned_at, j.last_executor, j.lease_holder, j.lease_attempt, \
+             j.lease_expires_at, j.lease_epoch, j.lease_granted_at, \
+             EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id), \
+             coalesce(w.paused, false) \
+             FROM mintswarm.jobs j LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+             WHERE j.id = $1",
+            &[&key(id)],
+        )
+        .await
+        .expect("the test database answers");
+    let scope = match (
+        row.get::<_, Option<i64>>(0),
+        row.get::<_, Option<String>>(1),
+    ) {
+        (Some(item), None) => JobScope::Item(WorkItemId(item.to_string())),
+        (None, Some(project)) => JobScope::Service(ServiceScope {
+            project: ProjectId(project),
+            issue: row
+                .get::<_, Option<i64>>(2)
+                .map(|issue| IssueNumber(issue as u64)),
+        }),
+        other => panic!("job {id:?} has scope {other:?}"),
+    };
+    let status = row.get::<_, String>(5);
+    let executor = row.get::<_, String>(4);
+    let lease = match (
+        row.get::<_, Option<String>>(19),
+        row.get::<_, Option<String>>(20),
+        row.get::<_, Option<SystemTime>>(21),
+    ) {
+        (Some(holder), Some(attempt), Some(expires_at)) => Some(Lease {
+            holder: holder_of(holder),
+            attempt: AttemptId(attempt),
+            expires_at,
+        }),
+        (None, None, None) => None,
+        other => panic!("job {id:?} has a partial lease {other:?}"),
+    };
+    let job = Job {
+        id: id.clone(),
+        scope,
+        kind: Kind::from_name(&row.get::<_, String>(3)).expect("the stored kind is known"),
+        executor: *Executor::ALL
+            .iter()
+            .find(|value| value.as_str() == executor)
+            .expect("the stored name is known"),
+        status: *JobStatus::ALL
+            .iter()
+            .find(|value| value.as_str() == status)
+            .expect("the stored name is known"),
+        requirements: serde_json::from_str(&row.get::<_, String>(6))
+            .expect("the stored value is JSON"),
+        payload: serde_json::from_str(&row.get::<_, String>(7)).expect("the stored value is JSON"),
+        priority: row.get(8),
+        not_before: row.get(9),
+        open_since: row.get(10),
+        created_at: row.get(11),
+        attempts: row.get::<_, i32>(12) as u32,
+        gate_rounds: row.get::<_, i32>(13) as u32,
+        coalesce_key: row.get(14),
+        rerun: row.get(15),
+        assigned_runner: row.get::<_, Option<String>>(16).map(RunnerId),
+        assigned_at: row.get(17),
+        last_executor: row.get::<_, Option<String>>(18).map(holder_of),
+        lease,
+        lease_epoch: LeaseEpoch(row.get::<_, i64>(22) as u64),
+    };
+    Read {
+        job,
+        granted_at: row.get(23),
+        blocked: row.get(24),
+        paused: row.get(25),
+    }
+}
+
+#[tokio::test]
+async fn ready_selection_matches_job_ready() {
+    let (_db, queue, admin) = setup().await;
+    let mut fixtures = Vec::new();
+    // 0: open and due. 1: open, due later. 2: failed and due. 3: failed below the review
+    // override but at the default. 4: open at the default maximum. 5: blocked. 6: on a paused
+    // item. 7: cancelled. 8: leased. 9: a sweep with no work item. 10: the blocker of 5.
+    for (issue, kind) in [
+        (1, JobKind::Implement),
+        (2, JobKind::Implement),
+        (3, JobKind::Implement),
+        (4, JobKind::Review),
+        (5, JobKind::Implement),
+        (6, JobKind::Implement),
+        (7, JobKind::Implement),
+        (8, JobKind::Implement),
+        (9, JobKind::Implement),
+        (10, JobKind::Sweep),
+        (11, JobKind::Implement),
+    ] {
+        fixtures.push(job_of(issue, kind));
+    }
+    fixtures[9].scope = NewJobScope::Service(ServiceScope {
+        project: ProjectId(PROJECT.into()),
+        issue: None,
+    });
+    let ids = queue
+        .insert(
+            fixtures,
+            vec![NewEdge {
+                blocked: EdgeEnd::New(5),
+                blocker: EdgeEnd::New(10),
+                reason: BlockReason::Pipeline,
+            }],
+        )
+        .await
+        .unwrap();
+    // Lease 8 and 10 first, so they are not part of the selection below.
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET priority = 10 WHERE id = ANY($1)",
+            &[&vec![key(&ids[8]), key(&ids[10])]],
+        )
+        .await
+        .unwrap();
+    let leased = queue.take(filter(2), holder(), LEASE).await.unwrap();
+    let leased: BTreeSet<_> = leased.into_iter().map(|taken| taken.job.id).collect();
+    assert_eq!(leased, BTreeSet::from([ids[8].clone(), ids[10].clone()]));
+
+    let now = queue.plane_time().await.unwrap();
+    let later = now + Duration::from_secs(3600);
+    let set = |sql: &'static str, id: usize| {
+        let admin = &admin;
+        let id = key(&ids[id]);
+        async move { admin.execute(sql, &[&id]).await.unwrap() }
+    };
+    for (id, not_before) in [(0, now), (1, later), (2, now), (3, now), (4, now)] {
+        admin
+            .execute(
+                "UPDATE mintswarm.jobs SET not_before = $2 WHERE id = $1",
+                &[&key(&ids[id]), &not_before],
+            )
+            .await
+            .unwrap();
+    }
+    set(
+        "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1 WHERE id = $1",
+        2,
+    )
+    .await;
+    set(
+        "UPDATE mintswarm.jobs SET status = 'failed', attempts = 3 WHERE id = $1",
+        3,
+    )
+    .await;
+    set("UPDATE mintswarm.jobs SET attempts = 3 WHERE id = $1", 4).await;
+    set(
+        "UPDATE mintswarm.work_items SET paused = true \
+         WHERE id = (SELECT work_item_id FROM mintswarm.jobs WHERE id = $1)",
+        6,
+    )
+    .await;
+    set(
+        "UPDATE mintswarm.jobs SET status = 'cancelled' WHERE id = $1",
+        7,
+    )
+    .await;
+
+    let retries = settings();
+    let mut expected = BTreeSet::new();
+    for id in &ids {
+        let row = read(&admin, id).await;
+        if row
+            .job
+            .ready(row.blocked, row.paused, retries.for_kind(row.job.kind), now)
+        {
+            expected.insert(id.clone());
+        }
+    }
+    let taken: BTreeSet<_> = queue
+        .take(filter(100), holder(), LEASE)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|taken| taken.job.id)
+        .collect();
+    assert_eq!(taken, expected);
+    assert_eq!(
+        expected,
+        BTreeSet::from([
+            ids[0].clone(),
+            ids[2].clone(),
+            ids[3].clone(),
+            ids[9].clone()
+        ]),
+        "the fixtures cover both answers of each condition"
+    );
+}
+
+#[tokio::test]
+async fn grant_matches_job_grant() {
+    let (_db, queue, admin) = setup().await;
+    let id = queue
+        .insert(vec![job_of(1, JobKind::Implement)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let before = read(&admin, &id).await.job;
+    let taken = queue
+        .take(filter(1), holder(), LEASE)
+        .await
+        .unwrap()
+        .remove(0);
+    let after = read(&admin, &id).await;
+    let mut expected = before;
+    let fence = expected
+        .grant(
+            holder(),
+            taken.fence.attempt.clone(),
+            after.granted_at.unwrap(),
+            LEASE,
+        )
+        .unwrap();
+    assert_eq!(after.job, expected);
+    assert_eq!(taken.job, expected);
+    assert_eq!(taken.fence, fence);
+}
+
+/// Takes the job with a short lease after setting its attempts, lets the lease lapse, expires
+/// it, and compares with `Job::expire`.
+async fn expiry_matches(attempts: i32, expiry: Expiry) {
+    let (_db, queue, admin) = setup().await;
+    let id = queue
+        .insert(vec![job_of(1, JobKind::Implement)], vec![])
+        .await
+        .expect("the queue answers")
+        .remove(0);
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET attempts = $2 WHERE id = $1",
+            &[&key(&id), &attempts],
+        )
+        .await
+        .expect("the test database answers");
+    queue
+        .take(filter(1), holder(), SHORT_LEASE)
+        .await
+        .expect("the queue answers");
+    let leased = read(&admin, &id).await.job;
+    tokio::time::sleep(LAPSE).await;
+    let expired = queue.expire(settings()).await.expect("the queue answers");
+    let after = read(&admin, &id).await.job;
+    let mut expected = leased;
+    let rule = expected.expire(settings().for_kind(expected.kind), after.open_since);
+    assert_eq!(rule, Some(expiry));
+    assert_eq!(after, expected);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].job, id);
+    assert_eq!(expired[0].expiry, expiry);
+}
+
+#[tokio::test]
+async fn expiry_with_retries_left_matches_job_expire() {
+    expiry_matches(0, Expiry::Reopened).await;
+}
+
+#[tokio::test]
+async fn expiry_at_the_last_attempt_matches_job_expire() {
+    expiry_matches(DEFAULT.max_attempts as i32 - 1, Expiry::Exhausted).await;
+}
+
+#[tokio::test]
+async fn fail_matches_retries_decide() {
+    let (_db, queue, admin) = setup().await;
+    for (issue, attempts) in [(1u64, 0i32), (2, 1), (3, 2)] {
+        let id = queue
+            .insert(vec![job_of(issue, JobKind::Implement)], vec![])
+            .await
+            .unwrap()
+            .remove(0);
+        admin
+            .execute(
+                "UPDATE mintswarm.jobs SET attempts = $2 WHERE id = $1",
+                &[&key(&id), &attempts],
+            )
+            .await
+            .unwrap();
+        let taken = queue
+            .take(filter(1), holder(), LEASE)
+            .await
+            .unwrap()
+            .remove(0);
+        let before = read(&admin, &id).await.job;
+        let decision = queue
+            .fail(
+                taken.fence,
+                AttemptOutcome::Failed,
+                serde_json::Value::Null,
+                DEFAULT,
+            )
+            .await
+            .unwrap();
+        let expected = DEFAULT.decide(attempts as u32 + 1);
+        assert_eq!(decision, Fenced::Accepted(expected));
+        let after = read(&admin, &id).await.job;
+        let ended: SystemTime = admin
+            .query_one(
+                "SELECT ended_at FROM mintswarm.job_attempts WHERE job_id = $1",
+                &[&key(&id)],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let mut rule = before.clone();
+        assert_eq!(rule.fail(DEFAULT, ended).unwrap(), expected);
+        assert_eq!(after, rule);
+        match expected {
+            RetryDecision::Retry { delay } => {
+                assert_eq!(after.not_before.duration_since(ended).unwrap(), delay);
+            }
+            RetryDecision::Escalate => assert_eq!(after.not_before, before.not_before),
+        }
+    }
+}

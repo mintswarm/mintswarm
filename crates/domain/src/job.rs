@@ -145,7 +145,8 @@ named_enum! {
         Effect => "effect",
         /// A service job: a runner agent reads a trusted comment the parser cannot fully read.
         Interpret => "interpret",
-        /// A service job: plans one evaluation per listed issue of a project.
+        /// A per-project service job, which has no work item: plans one evaluation per listed
+        /// issue of a project.
         Sweep => "sweep",
         /// A service job: stores a sweep's checkpoint once every evaluation of it has completed.
         SweepCommit => "sweep_commit",

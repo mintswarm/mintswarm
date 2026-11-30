@@ -1,0 +1,595 @@
+//! Every SQL text [`PgJobQueue`](super::PgJobQueue) sends, the transaction control included, and
+//! nowhere else.
+//!
+//! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
+//! `assigned_at` or `lease_granted_at`, it reads Postgres `now()`, and a bound parameter only
+//! ever reaches one of them as a duration inside `now() + make_interval(secs => $n)`. The test
+//! at the end of this file checks that rule over [`ALL`], and checks that `postgres.rs` holds no
+//! SQL text of its own.
+//!
+//! Every statement names its tables in full, since pool connections do not set `search_path`.
+
+/// The columns of a job row, read by [`crate::queue::rows::job`], with the job aliased `j`.
+macro_rules! job_columns {
+    () => {
+        "j.id, j.work_item_id, j.project_id, j.issue, j.kind, j.executor, j.status, \
+         j.requirements::text, j.payload::text, j.priority, j.not_before, j.open_since, \
+         j.created_at, j.attempts, j.gate_rounds, j.coalesce_key, j.rerun, j.assigned_runner, \
+         j.assigned_at, j.last_executor, j.lease_holder, j.lease_attempt, j.lease_expires_at, \
+         j.lease_epoch, j.lease_granted_at"
+    };
+}
+
+/// Opens a locking transaction.
+pub(super) const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
+/// The transaction's local lock wait and idle limit, in milliseconds, as `$1` and `$2`: the
+/// same as `SET LOCAL`, with the values bound.
+pub(super) const SETTINGS: &str = "SELECT set_config('lock_timeout', $1, true), \
+     set_config('idle_in_transaction_session_timeout', $2, true)";
+
+/// The queue's lock, `$1` the key: the first statement of every locking transaction that
+/// reads or writes.
+pub(super) const LOCK: &str = "SELECT pg_advisory_xact_lock($1)";
+
+/// Wakes every listener once the transaction commits.
+pub(super) const NOTIFY: &str = "NOTIFY msw_jobs";
+
+/// Ends a transaction.
+pub(super) const COMMIT: &str = "COMMIT";
+
+/// Abandons a transaction.
+pub(super) const ROLLBACK: &str = "ROLLBACK";
+
+/// The plane's clock.
+pub(super) const PLANE_TIME: &str = "SELECT now()";
+
+/// The id of the work item of project `$1` and number `$2`, inserted with kind `$3` and the
+/// parent of number `$4`, if that has a work item, when there is none. The lock serialises
+/// writers, so the select sees any row an earlier transaction inserted.
+pub(super) const UPSERT_WORK_ITEM: &str = "WITH inserted AS (\
+     INSERT INTO mintswarm.work_items (project_id, issue, kind, parent_id) \
+     SELECT $1::text, $2::bigint, $3::text, (SELECT p.id FROM mintswarm.work_items p \
+                         WHERE p.project_id = $1::text AND p.issue = $4::bigint) \
+     WHERE NOT EXISTS (SELECT 1 FROM mintswarm.work_items w \
+                       WHERE w.project_id = $1::text AND w.issue = $2::bigint) \
+     RETURNING id) \
+     SELECT id FROM inserted \
+     UNION ALL \
+     SELECT w.id FROM mintswarm.work_items w \
+     WHERE w.project_id = $1::text AND w.issue = $2::bigint";
+
+/// Inserts a job; `not_before` is the plane's clock plus `$9` seconds.
+pub(super) const INSERT_JOB: &str = "INSERT INTO mintswarm.jobs \
+     (work_item_id, project_id, issue, kind, executor, requirements, payload, priority, \
+      not_before, coalesce_key) \
+     VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8, \
+             now() + make_interval(secs => $9), $10) \
+     RETURNING id";
+
+/// Whether job `$1` is among the transitive blockers of job `$2`, `$2` itself included: an
+/// edge "`$1` blocked by `$2`" would close a cycle.
+pub(super) const CLOSES_CYCLE: &str = "WITH RECURSIVE blockers(id) AS (\
+     SELECT $2::bigint \
+     UNION \
+     SELECT b.blocker_id FROM mintswarm.job_blocks b JOIN blockers ON b.blocked_id = blockers.id) \
+     SELECT EXISTS (SELECT 1 FROM blockers WHERE id = $1::bigint)";
+
+/// Inserts the edge "`$1` blocked by `$2`" for reason `$3`; an existing edge is kept as it is.
+pub(super) const INSERT_EDGE: &str = "INSERT INTO mintswarm.job_blocks \
+     (blocked_id, blocker_id, reason) VALUES ($1, $2, $3) \
+     ON CONFLICT (blocked_id, blocker_id) DO NOTHING";
+
+/// Removes the edge "`$1` blocked by `$2`".
+pub(super) const DELETE_EDGE: &str =
+    "DELETE FROM mintswarm.job_blocks WHERE blocked_id = $1 AND blocker_id = $2";
+
+/// The jobs blocked by any of `$1` that are not themselves among `$1`.
+pub(super) const DEPENDANTS: &str = "SELECT DISTINCT b.blocked_id FROM mintswarm.job_blocks b \
+     WHERE b.blocker_id = ANY($1) AND NOT (b.blocked_id = ANY($1))";
+
+/// Of the jobs `$1`, those left with no blocker join the open list again.
+pub(super) const REFRESH_OPEN_SINCE: &str = "UPDATE mintswarm.jobs j SET open_since = now() \
+     WHERE j.id = ANY($1) \
+     AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id)";
+
+/// Deletes the jobs `$1`, with their edges and checkpoints by cascade, and gives their work
+/// items.
+pub(super) const DELETE_JOBS: &str =
+    "DELETE FROM mintswarm.jobs WHERE id = ANY($1) RETURNING work_item_id";
+
+/// Deletes those of the work items `$1` that are left with no job.
+pub(super) const DELETE_EMPTY_WORK_ITEMS: &str = "DELETE FROM mintswarm.work_items w \
+     WHERE w.id = ANY($1) \
+     AND NOT EXISTS (SELECT 1 FROM mintswarm.jobs j WHERE j.work_item_id = w.id)";
+
+/// The ready selection (design 7) and the grant (design 8.1) in one statement, mirroring
+/// `Job::ready` and `Job::grant`:
+///
+/// - `$1` the executor, `$2` the assigned runner or NULL;
+/// - `$3` the default `max_attempts`, `$4` and `$5` the per-kind overrides' kinds and maxima;
+/// - `$6` the limit, `$7` the holder, `$8` the lease in seconds.
+///
+/// A job with no work item is never paused. The attempt id is minted here, one per row. The
+/// rows come back in no particular order.
+pub(super) const TAKE: &str = concat!(
+    "WITH overrides(kind, max_attempts) AS (\
+     SELECT * FROM unnest($4::text[], $5::bigint[])), \
+     picked AS (\
+     SELECT j.id FROM mintswarm.jobs j \
+     LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     LEFT JOIN overrides o ON o.kind = j.kind \
+     WHERE j.executor = $1 \
+     AND j.status IN ('open', 'failed') \
+     AND j.not_before <= now() \
+     AND NOT coalesce(w.paused, false) \
+     AND j.attempts < coalesce(o.max_attempts, $3::bigint) \
+     AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
+     AND ($2::text IS NULL OR j.assigned_runner = $2::text) \
+     ORDER BY j.priority DESC, j.open_since, j.id \
+     LIMIT $6) \
+     UPDATE mintswarm.jobs j SET status = 'leased', lease_epoch = j.lease_epoch + 1, \
+     lease_holder = $7, last_executor = $7, lease_attempt = gen_random_uuid()::text, \
+     lease_granted_at = now(), lease_expires_at = now() + make_interval(secs => $8) \
+     FROM picked WHERE j.id = picked.id \
+     RETURNING ",
+    job_columns!()
+);
+
+/// The leased job fenced by attempt `$1` and epoch `$2`, with the project and number its attempt
+/// row records.
+pub(super) const FENCED_JOB: &str = concat!(
+    "SELECT ",
+    job_columns!(),
+    ", coalesce(j.project_id, w.project_id), coalesce(j.issue, w.issue) \
+     FROM mintswarm.jobs j LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE j.lease_attempt = $1 AND j.lease_epoch = $2 AND j.status = 'leased'"
+);
+
+/// Re-opens job `$1` after a completed attempt under `rerun`.
+pub(super) const RERUN: &str = "UPDATE mintswarm.jobs SET status = 'open', rerun = false, \
+     lease_holder = NULL, lease_attempt = NULL, lease_granted_at = NULL, \
+     lease_expires_at = NULL, open_since = now() \
+     WHERE id = $1";
+
+/// Fails job `$1` with retries left: the backoff is `$2` seconds from the plane's clock.
+pub(super) const FAIL_RETRY: &str = "UPDATE mintswarm.jobs SET status = 'failed', \
+     attempts = attempts + 1, lease_holder = NULL, lease_attempt = NULL, \
+     lease_granted_at = NULL, lease_expires_at = NULL, \
+     not_before = now() + make_interval(secs => $2) \
+     WHERE id = $1";
+
+/// Fails job `$1` whose retries ran out: `not_before` is left alone.
+pub(super) const FAIL_ESCALATE: &str = "UPDATE mintswarm.jobs SET status = 'failed', \
+     attempts = attempts + 1, lease_holder = NULL, lease_attempt = NULL, \
+     lease_granted_at = NULL, lease_expires_at = NULL \
+     WHERE id = $1";
+
+/// The lock-free probe for an expired lease.
+pub(super) const ANY_EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.jobs \
+     WHERE status = 'leased' AND lease_expires_at <= now())";
+
+/// Takes back every expired lease (design 8.4), mirroring `Job::expire`, and logs each lost
+/// attempt as `expired`: `$1` and `$2` are the per-kind overrides' kinds and maxima, `$3` the
+/// default `max_attempts`. Gives each job's id and whether the lost attempt exhausted it.
+pub(super) const EXPIRE: &str = "WITH overrides(kind, max_attempts) AS (\
+     SELECT * FROM unnest($1::text[], $2::bigint[])), \
+     lapsed AS (\
+     SELECT j.id, j.kind, j.lease_attempt, j.lease_epoch, j.lease_holder, j.lease_granted_at, \
+     coalesce(j.project_id, w.project_id) AS project_id, coalesce(j.issue, w.issue) AS issue \
+     FROM mintswarm.jobs j LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE j.status = 'leased' AND j.lease_expires_at <= now()), \
+     reopened AS (\
+     UPDATE mintswarm.jobs j SET status = 'open', lease_holder = NULL, lease_attempt = NULL, \
+     lease_granted_at = NULL, lease_expires_at = NULL, open_since = now(), \
+     attempts = j.attempts + 1 \
+     FROM lapsed WHERE j.id = lapsed.id \
+     RETURNING j.id, j.kind, j.attempts), \
+     logged AS (\
+     INSERT INTO mintswarm.job_attempts (job_id, project_id, issue, kind, attempt, lease_epoch, \
+     executor, started_at, ended_at, outcome, usage) \
+     SELECT l.id, l.project_id, l.issue, l.kind, l.lease_attempt, l.lease_epoch, \
+     l.lease_holder, l.lease_granted_at, now(), 'expired', 'null'::jsonb FROM lapsed l) \
+     SELECT r.id, r.attempts >= coalesce(o.max_attempts, $3::bigint) \
+     FROM reopened r LEFT JOIN overrides o ON o.kind = r.kind \
+     ORDER BY r.id";
+
+/// Appends to the attempt log, ending the attempt at the plane's clock.
+pub(super) const LOG_ENDED_ATTEMPT: &str = "INSERT INTO mintswarm.job_attempts \
+     (job_id, project_id, issue, kind, attempt, lease_epoch, executor, started_at, ended_at, \
+      outcome, usage) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10::text::jsonb)";
+
+/// Appends a caller's record to the attempt log, as it stands.
+pub(super) const LOG_RECORD: &str = "INSERT INTO mintswarm.job_attempts \
+     (job_id, project_id, issue, kind, attempt, lease_epoch, executor, started_at, ended_at, \
+      outcome, usage) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::jsonb)";
+
+/// Renews the leases fenced by the attempts `$1` and epochs `$2` that have not expired, by `$3`
+/// seconds from the plane's clock, and gives the fences it renewed. It runs on its own, without
+/// the lock.
+pub(super) const RENEW: &str = "UPDATE mintswarm.jobs j \
+     SET lease_expires_at = now() + make_interval(secs => $3) \
+     FROM unnest($1::text[], $2::bigint[]) AS f(attempt, epoch) \
+     WHERE j.lease_attempt = f.attempt AND j.lease_epoch = f.epoch \
+     AND j.status = 'leased' AND j.lease_expires_at > now() \
+     RETURNING j.lease_attempt, j.lease_epoch";
+
+/// Every SQL text above, for the checks below.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const ALL: &[&str] = &[
+    BEGIN,
+    SETTINGS,
+    LOCK,
+    NOTIFY,
+    COMMIT,
+    ROLLBACK,
+    PLANE_TIME,
+    UPSERT_WORK_ITEM,
+    INSERT_JOB,
+    CLOSES_CYCLE,
+    INSERT_EDGE,
+    DELETE_EDGE,
+    DEPENDANTS,
+    REFRESH_OPEN_SINCE,
+    DELETE_JOBS,
+    DELETE_EMPTY_WORK_ITEMS,
+    TAKE,
+    FENCED_JOB,
+    RERUN,
+    FAIL_RETRY,
+    FAIL_ESCALATE,
+    ANY_EXPIRED,
+    EXPIRE,
+    LOG_ENDED_ATTEMPT,
+    LOG_RECORD,
+    RENEW,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::ALL;
+
+    /// The columns only the plane's clock may stamp or be compared with.
+    const STAMPED: &[&str] = &[
+        "lease_expires_at",
+        "not_before",
+        "open_since",
+        "assigned_at",
+        "lease_granted_at",
+    ];
+
+    /// The one form a bound duration may take next to a stamped column.
+    const INTERVAL: &str = "now() + make_interval(";
+
+    /// Words that end the expression a stamped column stands in, at its own depth.
+    const KEYWORDS: &[&str] = &[
+        "and",
+        "or",
+        "where",
+        "set",
+        "on",
+        "select",
+        "returning",
+        "then",
+        "else",
+        "when",
+        "from",
+        "values",
+        "case",
+        "end",
+        "limit",
+        "order",
+    ];
+
+    /// `sql` with each `now() + make_interval(…)` call replaced by `now()`, or an error when
+    /// `make_interval` appears in any other form.
+    fn strip_intervals(sql: &str) -> Result<String, String> {
+        let mut out = String::new();
+        let mut rest = sql;
+        while let Some(at) = rest.find("make_interval(") {
+            let before = &rest[..at];
+            if !rest[..at + "make_interval(".len()].ends_with(INTERVAL) {
+                return Err(format!("make_interval not after `now() + ` in {sql}"));
+            }
+            out.push_str(&before[..before.len() - "now() + ".len()]);
+            out.push_str("now()");
+            let mut depth = 0usize;
+            let mut end = None;
+            for (index, c) in rest[at..].char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(at + index + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let end = end.ok_or_else(|| format!("unbalanced make_interval in {sql}"))?;
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+
+    /// The tokens of `text`: words (with `$`, `.` and `:`), and every other character on its
+    /// own, blanks left out.
+    fn tokens(text: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut word = String::new();
+        for c in text.chars() {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | ':') {
+                word.push(c);
+                continue;
+            }
+            if !word.is_empty() {
+                tokens.push(std::mem::take(&mut word));
+            }
+            if !c.is_whitespace() {
+                tokens.push(c.to_string());
+            }
+        }
+        if !word.is_empty() {
+            tokens.push(word);
+        }
+        tokens
+    }
+
+    /// Whether a parameter stands in the expression around `tokens[at]`: the tokens on either
+    /// side up to a comma, an unmatched parenthesis or a keyword, at its own depth.
+    fn param_beside(tokens: &[String], at: usize) -> bool {
+        let is_param = |token: &str| {
+            token.len() > 1 && token.starts_with('$') && token.as_bytes()[1].is_ascii_digit()
+        };
+        let ends = |token: &str| KEYWORDS.contains(&token.to_ascii_lowercase().as_str());
+        let mut depth = 0usize;
+        for token in &tokens[at + 1..] {
+            match token.as_str() {
+                "(" => depth += 1,
+                ")" if depth == 0 => break,
+                ")" => depth -= 1,
+                "," if depth == 0 => break,
+                token if depth == 0 && ends(token) => break,
+                token if is_param(token) => return true,
+                _ => {}
+            }
+        }
+        depth = 0;
+        for token in tokens[..at].iter().rev() {
+            match token.as_str() {
+                ")" => depth += 1,
+                "(" if depth == 0 => break,
+                "(" => depth -= 1,
+                "," if depth == 0 => break,
+                token if depth == 0 && ends(token) => break,
+                token if is_param(token) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn has_param(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        bytes
+            .windows(2)
+            .any(|pair| pair[0] == b'$' && pair[1].is_ascii_digit())
+    }
+
+    fn names_stamped(text: &str) -> Option<&'static str> {
+        STAMPED.iter().copied().find(|column| {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|word| word == *column)
+        })
+    }
+
+    /// The comma-separated parts of the parenthesised list that starts at `open`, split at
+    /// depth 1 only.
+    fn list_at(text: &str, open: usize) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut current = String::new();
+        let mut depth = 0usize;
+        for c in text[open..].chars() {
+            match c {
+                '(' => {
+                    depth += 1;
+                    if depth == 1 {
+                        continue;
+                    }
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        parts.push(current);
+                        return parts;
+                    }
+                }
+                ',' if depth == 1 => {
+                    parts.push(std::mem::take(&mut current));
+                    continue;
+                }
+                _ => {}
+            }
+            current.push(c);
+        }
+        parts
+    }
+
+    /// The reasons `sql` binds a client value to a stamped column.
+    fn violations(sql: &str) -> Vec<String> {
+        let stripped = match strip_intervals(sql) {
+            Ok(stripped) => stripped,
+            Err(error) => return vec![error],
+        };
+        let mut found = Vec::new();
+        let tokens = tokens(&stripped);
+        for (at, token) in tokens.iter().enumerate() {
+            if let Some(column) = names_stamped(token)
+                && param_beside(&tokens, at)
+            {
+                found.push(format!("a parameter beside {column} in {sql}"));
+            }
+        }
+        // An insert pairs its columns with its values by position.
+        for (at, _) in stripped.match_indices("INSERT INTO") {
+            let statement = &stripped[at..];
+            let Some(open) = statement.find('(') else {
+                continue;
+            };
+            let columns = list_at(statement, open);
+            if !columns.iter().any(|column| names_stamped(column).is_some()) {
+                continue;
+            }
+            let Some(values_at) = statement.find("VALUES") else {
+                found.push(format!(
+                    "an insert of a stamped column without VALUES: {sql}"
+                ));
+                continue;
+            };
+            let values_open = values_at + statement[values_at..].find('(').unwrap_or(0);
+            let values = list_at(statement, values_open);
+            for (column, value) in columns.iter().zip(&values) {
+                if let Some(stamped) = names_stamped(column)
+                    && has_param(value)
+                {
+                    found.push(format!("`{}` is bound to {stamped}", value.trim()));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn no_statement_binds_a_client_time_to_a_stamped_column() {
+        let found: Vec<String> = ALL.iter().flat_map(|sql| violations(sql)).collect();
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn the_scan_finds_bound_stamps() {
+        for sql in [
+            "UPDATE mintswarm.jobs SET not_before = $1 WHERE id = $2",
+            "SELECT 1 FROM mintswarm.jobs WHERE lease_expires_at <= $1",
+            "UPDATE mintswarm.jobs SET open_since = $1 + make_interval(secs => $2)",
+            "INSERT INTO mintswarm.jobs (kind, assigned_at) VALUES ($1, $2)",
+            "INSERT INTO mintswarm.jobs (kind, lease_granted_at) SELECT $1, $2",
+            "UPDATE mintswarm.jobs SET open_since = now() + make_interval(secs => $1) + $2",
+            "UPDATE mintswarm.jobs SET not_before = coalesce($1, now()) WHERE id = $2",
+            "SELECT 1 FROM mintswarm.jobs j WHERE greatest($1, now()) > j.assigned_at",
+        ] {
+            assert!(!violations(sql).is_empty(), "{sql}");
+        }
+        for sql in [
+            "UPDATE mintswarm.jobs SET not_before = now() + make_interval(secs => $1) WHERE id = $2",
+            "INSERT INTO mintswarm.jobs (kind, not_before) VALUES ($1, now())",
+        ] {
+            assert!(violations(sql).is_empty(), "{sql}: {:?}", violations(sql));
+        }
+    }
+
+    /// The upper-case SQL words that mark a string literal as SQL text.
+    const SQL_WORDS: &[&str] = &[
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "WITH",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "NOTIFY",
+        "SET LOCAL",
+    ];
+
+    /// The string literals of Rust source `source`, skipping line comments and char literals.
+    fn string_literals(source: &str) -> Vec<String> {
+        let mut literals = Vec::new();
+        let mut chars = source.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '/' if chars.peek() == Some(&'/') => {
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '\'' => {
+                    // A char literal such as '"' or '\'', or a lifetime, which has no closing
+                    // quote within three characters.
+                    let ahead: String = chars.clone().take(3).collect();
+                    if let Some(escaped) = ahead.strip_prefix('\\') {
+                        if let Some(end) = escaped.get(1..).and_then(|rest| rest.find('\'')) {
+                            for _ in 0..end + 3 {
+                                chars.next();
+                            }
+                        }
+                    } else if ahead.chars().nth(1) == Some('\'') {
+                        chars.next();
+                        chars.next();
+                    }
+                }
+                '"' => {
+                    let mut literal = String::new();
+                    while let Some(c) = chars.next() {
+                        match c {
+                            '\\' => {
+                                if let Some(escaped) = chars.next() {
+                                    literal.push('\\');
+                                    literal.push(escaped);
+                                }
+                            }
+                            '"' => break,
+                            c => literal.push(c),
+                        }
+                    }
+                    literals.push(literal);
+                }
+                _ => {}
+            }
+        }
+        literals
+    }
+
+    fn sql_words_in(literal: &str) -> Vec<&'static str> {
+        SQL_WORDS
+            .iter()
+            .copied()
+            .filter(|word| {
+                literal.match_indices(word).any(|(at, _)| {
+                    let before = literal[..at].chars().next_back();
+                    let after = literal[at + word.len()..].chars().next();
+                    !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_store_holds_no_sql_text_of_its_own() {
+        let found: Vec<(String, Vec<&str>)> = string_literals(include_str!("postgres.rs"))
+            .into_iter()
+            .filter_map(|literal| {
+                let words = sql_words_in(&literal);
+                (!words.is_empty()).then_some((literal, words))
+            })
+            .collect();
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn the_literal_scan_finds_sql() {
+        let source = "let a = '\"'; // \"SELECT in a comment\"\nlet b = \"DELETE FROM x\";";
+        let found: Vec<_> = string_literals(source)
+            .iter()
+            .flat_map(|literal| sql_words_in(literal))
+            .collect();
+        assert_eq!(found, ["DELETE"]);
+    }
+}

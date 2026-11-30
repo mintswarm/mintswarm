@@ -1,0 +1,465 @@
+//! The job queue's one lock: every locking primitive waits for `JOB_QUEUE_LOCK_KEY` before it
+//! touches a queue table, `renew` does not, concurrent takers never share a job, and the lock
+//! wait under contention, with a burst of `reconcile` commits, is measured.
+//!
+//! Runs only with `--features pg-tests` and a local Postgres or container image.
+
+#![cfg(all(test, feature = "pg-tests"))]
+
+use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant, SystemTime};
+
+use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::migrations;
+use mintswarm_core::queue::{JOB_QUEUE_LOCK_KEY, PgJobQueue, PgJobQueueError};
+use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId};
+use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor, JobKind, WorkItemKind};
+use mintswarm_domain::queue::{
+    AttemptRecord, Edge, Holder, JobQueue, Kind, LoggedOutcome, NewJob, NewJobScope, NewWorkItem,
+    Retries, RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
+};
+use serde_json::{Value, json};
+use tokio_postgres::{Client, NoTls};
+
+const PROJECT: &str = "p";
+const LEASE: Duration = Duration::from_secs(60);
+const SHORT_LEASE: Duration = Duration::from_millis(50);
+const LAPSE: Duration = Duration::from_millis(200);
+const DEADLINE: Duration = Duration::from_secs(10);
+const RETRIES: Retries = Retries {
+    max_attempts: 3,
+    backoff_seconds: 30,
+};
+
+/// The statement every locking transaction waits in.
+const LOCK_STATEMENT: &str = "SELECT pg_advisory_xact_lock($1)";
+
+fn pool_on(db: &TestDatabase, size: usize) -> Pool {
+    Pool::builder(Manager::new(db.config().clone(), NoTls))
+        .max_size(size)
+        .wait_timeout(Some(Duration::from_secs(30)))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid")
+}
+
+async fn admin(db: &TestDatabase) -> Client {
+    let (client, connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    tokio::spawn(connection);
+    client
+}
+
+async fn setup(pool_size: usize) -> (TestDatabase, PgJobQueue, Client) {
+    let (db, _) = pg::migrated_database(migrations::embedded())
+        .await
+        .expect("the test database is migrated");
+    let admin = admin(&db).await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, repo, host, installation_id, weight, row_version) \
+             VALUES ($1, 'o/r', 'github.com', 1, 1, 1)",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+    let queue = PgJobQueue::new(pool_on(&db, pool_size));
+    (db, queue, admin)
+}
+
+fn plane_job(issue: u64, kind: JobKind) -> NewJob {
+    NewJob {
+        scope: NewJobScope::Item(NewWorkItem {
+            project: ProjectId(PROJECT.into()),
+            issue: IssueNumber(issue),
+            kind: WorkItemKind::Implementation,
+            parent: None,
+        }),
+        kind: Kind::Job(kind),
+        executor: Executor::Plane,
+        requirements: json!({}),
+        payload: json!({}),
+        priority: 0,
+        delay: Duration::ZERO,
+        coalesce_key: None,
+    }
+}
+
+fn reconcile(issue: u64) -> NewJob {
+    NewJob {
+        scope: NewJobScope::Service(ServiceScope {
+            project: ProjectId(PROJECT.into()),
+            issue: Some(IssueNumber(issue)),
+        }),
+        ..plane_job(issue, JobKind::Reconcile)
+    }
+}
+
+fn settings() -> RetrySettings {
+    RetrySettings {
+        default: RETRIES,
+        by_kind: BTreeMap::new(),
+    }
+}
+
+fn plane_filter(limit: u32) -> TakeFilter {
+    TakeFilter {
+        executor: Executor::Plane,
+        runner: None,
+        limit,
+        retries: settings(),
+    }
+}
+
+fn holder() -> Holder {
+    Holder::Plane("i-1".into())
+}
+
+async fn take(queue: &PgJobQueue, limit: u32, lease: Duration) -> Vec<Taken> {
+    queue
+        .take(plane_filter(limit), holder(), lease)
+        .await
+        .expect("the queue answers")
+}
+
+type Call = Pin<Box<dyn Future<Output = Result<(), PgJobQueueError>> + Send>>;
+
+/// One call of each locking primitive, on fixtures made before the key is held: the name and
+/// the call.
+async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
+    let jobs = queue
+        .insert(
+            vec![
+                plane_job(1, JobKind::Implement),
+                plane_job(2, JobKind::Implement),
+                plane_job(3, JobKind::Implement),
+                plane_job(4, JobKind::Implement),
+            ],
+            vec![],
+        )
+        .await
+        .expect("the test database answers");
+    let completed = take(queue, 1, LEASE).await.remove(0);
+    let failed = take(queue, 1, LEASE).await.remove(0);
+    let lapsed = take(queue, 1, SHORT_LEASE).await.remove(0);
+    tokio::time::sleep(LAPSE).await;
+    let record = AttemptRecord {
+        job: jobs[3].clone(),
+        project: ProjectId(PROJECT.into()),
+        issue: Some(IssueNumber(4)),
+        kind: Kind::Job(JobKind::Implement),
+        attempt: AttemptId("a".into()),
+        lease_epoch: LeaseEpoch(1),
+        executor: holder(),
+        started_at: SystemTime::now(),
+        ended_at: SystemTime::now(),
+        outcome: LoggedOutcome::Dropped,
+        usage: Value::Null,
+    };
+    let edge = Edge {
+        blocked: jobs[3].clone(),
+        blocker: lapsed.job.id.clone(),
+        reason: BlockReason::Pipeline,
+    };
+    let q = || queue.clone();
+    let (a, b, c, d, e, f, g, h, i) = (q(), q(), q(), q(), q(), q(), q(), q(), q());
+    let (blocked, blocker) = (edge.blocked.clone(), edge.blocker.clone());
+    let deleted: Vec<JobId> = vec![jobs[3].clone()];
+    vec![
+        (
+            "insert",
+            Box::pin(async move {
+                a.insert(vec![plane_job(9, JobKind::Gates)], vec![])
+                    .await
+                    .map(drop)
+            }) as Call,
+        ),
+        ("link", Box::pin(async move { b.link(edge).await })),
+        (
+            "unlink",
+            Box::pin(async move { c.unlink(blocked, blocker).await }),
+        ),
+        (
+            "take",
+            Box::pin(async move { d.take(plane_filter(1), holder(), LEASE).await.map(drop) }),
+        ),
+        (
+            "complete",
+            Box::pin(async move {
+                e.complete(
+                    completed.fence,
+                    LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+                    Value::Null,
+                    Successors::default(),
+                )
+                .await
+                .map(drop)
+            }),
+        ),
+        (
+            "fail",
+            Box::pin(async move {
+                f.fail(failed.fence, AttemptOutcome::Failed, Value::Null, RETRIES)
+                    .await
+                    .map(drop)
+            }),
+        ),
+        (
+            "expire",
+            Box::pin(async move { g.expire(settings()).await.map(drop) }),
+        ),
+        ("delete", Box::pin(async move { h.delete(deleted).await })),
+        (
+            "log_attempt",
+            Box::pin(async move { i.log_attempt(record).await }),
+        ),
+    ]
+}
+
+/// Holds the key on `admin` in an open transaction.
+async fn hold(admin: &Client) {
+    admin
+        .batch_execute(&format!(
+            "BEGIN; SELECT pg_advisory_xact_lock({JOB_QUEUE_LOCK_KEY})"
+        ))
+        .await
+        .expect("the test database answers");
+}
+
+async fn release(admin: &Client) {
+    admin
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the test database answers");
+}
+
+/// The session waiting on the advisory lock in the lock statement, once there is one, seen from
+/// `observer`, a connection outside the holder's transaction, whose activity snapshot would not
+/// change.
+async fn waiter(observer: &Client) -> i32 {
+    let begun = Instant::now();
+    loop {
+        let row = observer
+            .query_opt(
+                "SELECT pid FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND wait_event = 'advisory' AND query = $1",
+                &[&LOCK_STATEMENT],
+            )
+            .await
+            .expect("the test database answers");
+        if let Some(row) = row {
+            return row.get(0);
+        }
+        assert!(begun.elapsed() < DEADLINE, "no session waits on the key");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn holding_the_key_blocks_every_locking_primitive() {
+    let (db, queue, admin) = setup(4).await;
+    let observer = self::admin(&db).await;
+    for (name, call) in calls(&queue).await {
+        hold(&admin).await;
+        let handle = tokio::spawn(call);
+        let pid = waiter(&observer).await;
+        let touched: i64 = observer
+            .query_one(
+                "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                 WHERE l.pid = $1 AND c.relname IN ('work_items', 'jobs', 'job_blocks')",
+                &[&pid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(touched, 0, "{name} touched a queue table before the lock");
+        assert!(!handle.is_finished(), "{name} did not wait");
+        release(&admin).await;
+        tokio::time::timeout(DEADLINE, handle)
+            .await
+            .unwrap_or_else(|_| panic!("{name} did not finish"))
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{name} failed: {error:?}"));
+    }
+}
+
+#[tokio::test]
+async fn a_bounded_wait_fails_with_the_lock_error() {
+    let (_db, queue, admin) = setup(4).await;
+    let bounded = queue.with_lock_bounds(Duration::from_millis(100), Duration::from_secs(5));
+    let calls = calls(&bounded).await;
+    hold(&admin).await;
+    for (name, call) in calls {
+        let result = tokio::time::timeout(DEADLINE, call)
+            .await
+            .unwrap_or_else(|_| panic!("{name} did not give up"));
+        assert!(
+            matches!(&result, Err(error) if error.is_retryable()),
+            "{name}: {result:?}"
+        );
+    }
+    release(&admin).await;
+}
+
+#[tokio::test]
+async fn renew_does_not_wait_for_the_key() {
+    let (_db, queue, admin) = setup(4).await;
+    queue
+        .insert(vec![plane_job(1, JobKind::Implement)], vec![])
+        .await
+        .unwrap();
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    hold(&admin).await;
+    let revoked = tokio::time::timeout(DEADLINE, queue.renew(vec![taken.fence], LEASE))
+        .await
+        .expect("renew does not wait")
+        .unwrap();
+    assert!(revoked.is_empty());
+    release(&admin).await;
+}
+
+#[tokio::test]
+async fn concurrent_takers_never_share_a_job() {
+    let (_db, queue, _admin) = setup(8).await;
+    let jobs: Vec<NewJob> = (1..=200)
+        .map(|n| plane_job(n, JobKind::Implement))
+        .collect();
+    let inserted: HashSet<JobId> = queue
+        .insert(jobs, vec![])
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                let mut taken = Vec::new();
+                loop {
+                    let batch = queue.take(plane_filter(3), holder(), LEASE).await.unwrap();
+                    if batch.is_empty() {
+                        return taken;
+                    }
+                    taken.extend(batch);
+                }
+            })
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    for task in tasks {
+        for taken in task.await.unwrap() {
+            assert_eq!(taken.fence.lease_epoch, LeaseEpoch(1));
+            assert!(
+                seen.insert(taken.job.id.clone()),
+                "{:?} taken twice",
+                taken.job.id
+            );
+        }
+    }
+    assert_eq!(seen, inserted);
+}
+
+/// The `q`-quantile of sorted `samples`.
+fn quantile(samples: &[Duration], q: f64) -> Duration {
+    let index = ((samples.len() - 1) as f64 * q).round() as usize;
+    samples[index]
+}
+
+/// A timed call: its duration, or its error.
+type Timing = Result<Duration, String>;
+
+/// Times `call`.
+async fn timed<T>(call: impl Future<Output = Result<T, PgJobQueueError>>) -> (Timing, Option<T>) {
+    let started = Instant::now();
+    match call.await {
+        Ok(value) => (Ok(started.elapsed()), Some(value)),
+        Err(error) => (Err(format!("{error:?}")), None),
+    }
+}
+
+/// Completes `taken` and times it.
+async fn complete_timed(queue: &PgJobQueue, taken: Taken) -> Timing {
+    timed(queue.complete(
+        taken.fence,
+        LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+        Value::Null,
+        Successors::default(),
+    ))
+    .await
+    .0
+}
+
+/// Concurrent takers and completers, with two bursts of `reconcile` insert-and-complete
+/// commits, time every call. Each time bounds the call's lock wait from above; the figures are
+/// printed, and no limit is asserted beyond no call failing.
+#[tokio::test]
+async fn lock_wait_under_contention() {
+    let (_db, queue, _admin) = setup(8).await;
+    let jobs: Vec<NewJob> = (1..=120)
+        .map(|n| plane_job(n, JobKind::Implement))
+        .collect();
+    queue.insert(jobs, vec![]).await.unwrap();
+
+    let mut tasks: Vec<tokio::task::JoinHandle<Vec<Timing>>> = (0..4)
+        .map(|_| {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                let mut timings = Vec::new();
+                loop {
+                    let (timing, batch) = timed(queue.take(plane_filter(1), holder(), LEASE)).await;
+                    timings.push(timing);
+                    let Some(taken) = batch.and_then(|batch| batch.into_iter().next()) else {
+                        return timings;
+                    };
+                    timings.push(complete_timed(&queue, taken).await);
+                }
+            })
+        })
+        .collect();
+    for burst in 0..2u64 {
+        let queue = queue.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut timings = Vec::new();
+            for n in 0..25 {
+                let issue = 1000 + burst * 100 + n;
+                let (timing, _) = timed(queue.insert(vec![reconcile(issue)], vec![])).await;
+                timings.push(timing);
+                let (timing, batch) = timed(queue.take(
+                    plane_filter(1),
+                    Holder::Plane(format!("burst-{burst}")),
+                    LEASE,
+                ))
+                .await;
+                timings.push(timing);
+                for taken in batch.unwrap_or_default() {
+                    timings.push(complete_timed(&queue, taken).await);
+                }
+            }
+            timings
+        }));
+    }
+
+    let mut samples = Vec::new();
+    for task in tasks {
+        for timing in task.await.unwrap() {
+            samples.push(timing.unwrap_or_else(|error| panic!("a call failed: {error}")));
+        }
+    }
+    samples.sort();
+    println!(
+        "job queue calls under contention: {} calls, p50 {:?}, p99 {:?}, max {:?}",
+        samples.len(),
+        quantile(&samples, 0.5),
+        quantile(&samples, 0.99),
+        samples.last().copied().unwrap_or_default()
+    );
+    assert!(!samples.is_empty());
+}
