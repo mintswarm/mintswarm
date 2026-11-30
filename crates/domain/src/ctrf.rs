@@ -175,7 +175,12 @@ pub enum ReportFile<'a> {
     Bytes(&'a [u8]),
 }
 
-/// A failed gate, as `run-gates.py --failures` prints it.
+/// A failed gate: the same failures `run-gates.py --failures` selects, with only string fields
+/// rendered.
+///
+/// This is a deliberate departure from `run-gates.py`, which also prints a non-string name, a
+/// present non-string message and a truthy non-string trace with Python's `str`; here such a name
+/// or trace is `None` and such a message falls back to the status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     /// The test's name; `None` when it is not a string.

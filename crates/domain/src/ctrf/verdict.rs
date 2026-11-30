@@ -3,11 +3,15 @@
 //!
 //! [`verdict`] applies `unmet_condition`'s conditions in its order and returns the first unmet one
 //! as [`Verdict::Failed`] with its [`Condition`], or [`Verdict::Unusable`] when the input cannot
-//! be used or a file time cannot be read. Reasons reuse `run-gates.py`'s texts; values in them are
-//! rendered as Python's `repr` would, except that object keys come out sorted.
+//! be used or a file time cannot be read. Reasons reuse `run-gates.py`'s texts; values in them
+//! follow Python's `repr` for the values `run-gates.py` writes (strings, integers, `None` and
+//! booleans). Object keys come out sorted, and float formatting and the escaping of non-printable
+//! characters may differ from Python's.
 //!
-//! JSON is read by `serde_json`, which differs from Python's parser at two edges `run-gates.py`
-//! never writes: it rejects `NaN` and `Infinity`, and reads an integer beyond 64 bits as a float.
+//! JSON is read by `serde_json`, which differs from Python's parser at three edges `run-gates.py`
+//! never writes: it rejects `NaN` and `Infinity`, reads an integer beyond 64 bits as a float, and
+//! reads the integer literal `-0` as the float `-0.0`, so a summary count of `-0` is not an
+//! integer here. At each edge the verdict is stricter than `run-gates.py`'s, never a false pass.
 
 use std::error::Error;
 use std::fmt::{self, Write as _};

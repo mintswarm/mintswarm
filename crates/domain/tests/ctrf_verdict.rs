@@ -223,6 +223,19 @@ fn count_not_an_integer_fails() {
     }
 }
 
+/// `serde_json` reads the integer literal `-0` as a float, where Python reads the int 0: Rust is
+/// stricter there, so the count is not an integer and the round fails, never a false pass.
+#[test]
+fn negative_zero_count_is_not_an_integer() {
+    let text = serde_json::to_string(&passing()).unwrap();
+    let patched = text.replace("\"failed\":0", "\"failed\":-0");
+    assert_ne!(patched, text, "the summary's failed count should be 0");
+    assert_failed(
+        &judge_bytes(patched.as_bytes(), &gates_input(&TWO)),
+        Condition::CountNotInteger,
+    );
+}
+
 #[test]
 fn unusable_input_is_unusable() {
     let inputs: [&[u8]; 11] = [
