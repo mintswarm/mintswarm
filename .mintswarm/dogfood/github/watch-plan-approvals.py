@@ -29,10 +29,15 @@ repos/{owner}/{repo}/issues/N/comments`) and, in labels mode, the events (the
 same for `issues/N/events`). Comments and events are ordered by created_at,
 then id.
 
-Our comments are the bee's: the runner App's login, `<slug>[bot]`, derived
-from its config ($MSW_APP_CONFIG or ~/.config/mintswarm/bee-app.json) by
-assign-approvers.py's bee_login(), read at the first comparison and never at
-import; a missing or malformed config fails with exit 1 (README.md, Roles).
+Our comments come from two Apps (README.md, Roles). The approval packages are
+the bee's: the runner App's login, `<slug>[bot]`, derived from its config
+($MSW_APP_CONFIG or ~/.config/mintswarm/bee-app.json) by assign-approvers.py's
+bee_login(). The approval records and the answers to commands are the
+keeper's: the control plane's App, whose login is derived the same way from
+its config ($MSW_KEEPER_CONFIG or ~/.config/mintswarm/keeper-app.json) by
+keeper_login(). A record or answer by the bee does not count. Each config is
+read at the first comparison that needs it and never at import; a missing or
+malformed config fails with exit 1.
 
 The current approval package is the latest comment by the bee whose
 first line is `<!-- mintswarm: plan approval package -->` and whose second is
@@ -47,10 +52,10 @@ with text, up to the next blank line or fence, is the quote's lazy
 continuation and is quoted too. Only that first command line counts; the
 comment's other lines are a note. A line holding a token and more text, such as
 `/approve-plan please` or `/tmp/x`, is not a command line. Comments by
-the bee have no command.
+the bee or the keeper have no command.
 
 A comment whose command is `/approve-plan` is an approval command. It is
-answered when a comment by the bee holds a line
+answered when a comment by the keeper holds a line
 that is exactly `<!-- mintswarm: approve-plan ID -->`, and answered with an
 approval when that comment also opens with `<!-- mintswarm: plan approved -->`
 (the session's record). An answered command is not checked again: it prints
@@ -70,7 +75,7 @@ order, and the first check that fails is its reason:
 An unanswered approval command prints `approve #N comment ID by LOGIN package PKG
 sha256 SHA` or `refuse #N comment ID by LOGIN: REASON`.
 
-When the value is `plan approved` and no comment by the bee opening
+When the value is `plan approved` and no comment by the keeper opening
 with `<!-- mintswarm: plan approved -->` (the session's record) follows the
 current package, or exists at all when there is none, the value was set by
 hand. Its actor is the actor of the latest `labeled` event for the
@@ -87,7 +92,7 @@ prints `set-back #N by LOGIN: REASON` (LOGIN `unknown` when it cannot be read);
 otherwise it prints `hand-set #N by LOGIN package PKG sha256 SHA`.
 
 Any other command gets a reply, once: a help or hint is answered when a
-comment by the bee holds a line that is exactly
+comment by the keeper holds a line that is exactly
 `<!-- mintswarm: command-reply ID -->`, and an answered one prints nothing.
 Comments by bots get no reply and print nothing. An unanswered `/help` prints
 `help #N comment ID by LOGIN commands CONTEXT`; any other token prints
@@ -124,8 +129,10 @@ configuration. Standard library only.
 
 import argparse
 import difflib
+import functools
 import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -144,6 +151,7 @@ RECORD = "<!-- mintswarm: plan approved -->"
 ANSWER = re.compile(r"<!-- mintswarm: approve-plan (\d+) -->")
 REPLY = re.compile(r"<!-- mintswarm: command-reply (\d+) -->")
 TOKEN = re.compile(r"/[A-Za-z][A-Za-z0-9-]*")
+SLUG = re.compile(r"[A-Za-z0-9-]+")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 SHA_LINE = re.compile(r"Plan sha256: ([0-9a-f]{64})")
 AWAITING = "awaiting approval"
@@ -210,8 +218,32 @@ def is_bot(item: dict) -> bool:
     return login(item).lower().endswith("[bot]") or kind == "Bot"
 
 
+@functools.lru_cache(maxsize=None)
+def keeper_login() -> str:
+    """The keeper's bot login, <slug>[bot], from its config, read at the first comparison that needs it, never at import."""
+    path = Path(os.environ.get("MSW_KEEPER_CONFIG") or Path.home() / ".config" / "mintswarm" / "keeper-app.json")
+    try:
+        config = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"cannot read the keeper's config {path}: {exc} (see README.md, Roles)") from exc
+    slug = config.get("slug") if isinstance(config, dict) else None
+    if not isinstance(slug, str) or not SLUG.fullmatch(slug):
+        raise RuntimeError(f"the keeper's config {path} has no usable slug ({slug!r}; see README.md, Roles)")
+    return f"{slug}[bot]"
+
+
 def by_us(item: dict) -> bool:
+    """By the bee, whose comments are the approval packages."""
     return login(item) == aa.bee_login()
+
+
+def by_keeper(item: dict) -> bool:
+    """By the keeper, whose comments are the approval records and the answers to commands; read only for a bot."""
+    return is_bot(item) and login(item) == keeper_login()
+
+
+def by_an_app(item: dict) -> bool:
+    return by_us(item) or by_keeper(item)
 
 
 def order(item: dict) -> tuple:
@@ -299,7 +331,7 @@ def answered(comments: list) -> tuple:
     """Answered command ids, each mapped to whether an answer was the approval record, and replied ids."""
     ids, replied = {}, set()
     for comment in comments:
-        if by_us(comment):
+        if by_keeper(comment):
             record = first_line(comment) == RECORD
             for line in lines(comment.get("body")):
                 if m := ANSWER.fullmatch(line):
@@ -314,7 +346,7 @@ def commands(number: int, value: str, comments: list, package, trusted: set) -> 
     (done, replied), where = answered(comments), context(value, comments)
     reacts, approves, refusals, replies, approved = [], [], [], [], False
     for comment in comments:
-        token = command_of(comment) if not by_us(comment) else None
+        token = command_of(comment) if not by_an_app(comment) else None
         if token is None:
             continue
         ident, who = comment.get("id"), login(comment)
@@ -358,7 +390,7 @@ def commands(number: int, value: str, comments: list, package, trusted: set) -> 
 
 def hand_set(number: int, config: dict, comments: list, package, trusted: set) -> list:
     after = order(package) if package is not None else ("", -1)
-    if any(by_us(c) and first_line(c) == RECORD and order(c) > after for c in comments):
+    if any(by_keeper(c) and first_line(c) == RECORD and order(c) > after for c in comments):
         return []
     event = None
     if config["source"] == "labels":

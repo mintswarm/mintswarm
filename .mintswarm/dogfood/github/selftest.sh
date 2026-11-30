@@ -26,9 +26,12 @@
 # per-use confirmation; every key store backend (selection, round trips, put
 # --confirm, the file backend's modes and refusals, rotate and jwt through
 # each); the bot identity include; push.sh pushes and refusals; the inline
-# credential helper; bot-gh.sh; reviewer resolution; assignment and release of
+# credential helper; bot-gh.sh; keeper-gh.sh, which always mints the keeper's
+# token and refuses the bee's config; reviewer resolution; assignment and release of
 # approvers; re-classification of a split issue and the parent check before
-# children are filed; landing a PR as the keeper with land.py, run inside a
+# children are filed; landing a PR as the keeper with land.py, on the keeper's
+# approval steer (a bee one never counts) or, for a glossary PR, a person's or
+# the keeper's plan or design record as its source, run inside a
 # sandbox repository whose config at --base gives merge.apps, and each of its
 # refusals; an App rename that is only a slug edit in the sandbox configs; msw-state.py in field and labels mode (exact bodies, no-op re-runs,
 # unavailable fields, ignored writes, a single label swapped in one PUT, label
@@ -2434,6 +2437,40 @@ refuses "bot-gh.sh fails without bee-app.json" env MSW_APP_CONFIG="$sandbox/miss
 refuses "bot-gh.sh refuses a token that is not ghs_" env MSW_TOKEN=ghp_maintainer "$G" api x
 check "gh is not run when there is no installation token" eq "$(gh_calls)" "$calls"
 
+# --- keeper-gh.sh ------------------------------------------------------------
+
+K="$here/keeper-gh.sh"
+kg_argv_start="$(wc -l < "$argv_log" | tr -d ' ')"
+kg_argv() { tail -n "+$((kg_argv_start + 1))" "$argv_log"; }
+check "keeper-gh.sh runs gh, with a bee token inherited in MSW_TOKEN" \
+  env MSW_TOKEN="$DUMMY" "$K" api 'repos/{owner}/{repo}/issues/7/comments'
+check "gh sees the token minted for the keeper, not the inherited one" eq "$(gh_env GH_TOKEN)" "$MINTED"
+check "gh sees no MSW_TOKEN" eq "$(gh_env MSW_TOKEN)" "(unset)"
+check "it read the keeper's key, and only that" \
+  eq "$(kg_argv | jq -c 'select(.cmd == "security") | .argv' | sort -u)" \
+     "[\"find-generic-password\",\"-s\",\"mintswarm-dev-keeper-private-key\",\"-a\",\"$CLIENT_ID\",\"-w\"]"
+check "the mint request asked for exactly issues and pull_requests write and metadata read" \
+  eq "$(kg_argv | jq -r 'select(.cmd == "curl") | .argv | index("-d") as $i | if $i then .[$i + 1] else empty end' | jq -cS .permissions)" \
+     '{"issues":"write","metadata":"read","pull_requests":"write"}'
+check "the keeper's token is in no argv" absent "$MINTED" "$argv_log"
+check "and the inherited one neither" absent "$DUMMY" "$argv_log"
+calls="$(gh_calls)"
+check "keeper-gh.sh refuses a missing keeper config" \
+  fails_saying "no App config at $sandbox/no-keeper.json" env MSW_KEEPER_CONFIG="$sandbox/no-keeper.json" "$K" api x
+jq '.slug = "acme keeper"' "$keeper_cfg" > "$sandbox/kg-bad-slug.json"
+check "keeper-gh.sh refuses a keeper config with no usable slug" \
+  fails_saying "has no usable slug" env MSW_KEEPER_CONFIG="$sandbox/kg-bad-slug.json" "$K" api x
+check "keeper-gh.sh refuses the bee's config as the keeper's" \
+  fails_saying "is the bee's config" env MSW_KEEPER_CONFIG="$MSW_APP_CONFIG" "$K" api x
+check "keeper-gh.sh refuses the bee's config by another path" \
+  fails_saying "is the bee's config" env MSW_KEEPER_CONFIG="$HOME/.config/../.config/mintswarm/bee-app.json" "$K" api x
+jq '.slug = "mintswarm-dev-bee"' "$keeper_cfg" > "$sandbox/kg-bee-slug.json"
+check "keeper-gh.sh refuses a keeper config naming the bee's slug" \
+  fails_saying "which is the bee's" env MSW_KEEPER_CONFIG="$sandbox/kg-bee-slug.json" "$K" api x
+check "keeper-gh.sh fails when minting fails" \
+  fails_saying "minting an installation token failed" env MSW_STUB_CURL_FAIL=1 MSW_TOKEN="$DUMMY" "$K" api x
+check "gh is not run on any refusal or a failed mint" eq "$(gh_calls)" "$calls"
+
 # --- request-review.py -------------------------------------------------------
 
 commit_codeowners() {  # commit_codeowners LOCATION TEXT: commit TEXT as LOCATION, the only CODEOWNERS
@@ -2982,7 +3019,7 @@ fixture() {  # fixture N [PULL_JQ [COMMIT_JQ [THREADS_JSON [COMMENTS_JQ]]]]: PR 
       statuses: [{context: \"ci/legacy\", state: \"success\"}]} | ${3:-.})" --arg sha "$sha"
   stub_update threads '.[$n] = $t' --arg n "$n" --argjson t "${4:-[true, true, true]}"
   stub_update issues ".[\$n] = {assignees: [], events: [], unassignable: [], type: null,
-      comments: ([{id: 500, created_at: \"2026-11-23T12:00:00Z\", user: {login: \"mintswarm-dev-bee[bot]\"}, html_url: \"https://github.com/x\",
+      comments: ([{id: 500, created_at: \"2026-11-23T12:00:00Z\", user: {login: \"mintswarm-dev-keeper[bot]\"}, html_url: \"https://github.com/x\",
         body: \"<!-- mintswarm: steer -->\n<!-- mintswarm: steer approval -->\nApproved head: \(\$sha)\nTime: 2026-11-23T12:00:00Z\n\nThe maintainer approved this PR in the session:\n\n> I approve PR #\(\$n)\n\"}] | ${5:-.})}" \
     --arg n "$n" --arg sha "$sha"
 }
@@ -3070,6 +3107,30 @@ printf '%s\n' '{"777": {"id": 777, "user": {"login": "zmij", "type": "User"}, "a
  "781": {"id": 781, "user": {"login": "gone", "type": "User"}, "author_association": "OWNER",
   "created_at": "2026-11-23T11:00:00Z", "body": "add the term"}}' > "$MSW_STUB_STATE/issue-comments.json"
 printf '%s\n' '{"zmij": "admin", "keeper-of-terms": "maintain", "gone": "404"}' > "$MSW_STUB_STATE/permissions.json"
+# Approval records as the session posts them with keeper-gh.sh (README.md, step 14), and their near misses.
+gl_hex="$(printf '%064d' 0 | tr 0 b)"
+gl_record() {  # gl_record KIND MARKER_KIND DIGEST_KIND: an approval record's body
+  printf '<!-- mintswarm: %s approved -->\n<!-- mintswarm: steer -->\n**%s approved** by `zmij` at `2026-11-23T10:59:00Z`.\n\n- Package: https://github.com/mintswarm/mintswarm/issues/7#issuecomment-700\n%s\n\nApproved in the session.\n' \
+    "$2" "$1" "${3:+- $3 sha256: $gl_hex}"
+}
+gl_comment() {  # gl_comment ID LOGIN BODY [CREATED]: one source comment, as JSON
+  jq -nc --argjson id "$1" --arg login "$2" --arg body "$3" --arg t "${4:-2026-11-23T11:00:00Z}" \
+    '{($id | tostring): {id: $id, user: {login: $login, type: (if ($login | endswith("[bot]")) then "Bot" else "User" end)},
+      author_association: "NONE", created_at: $t, body: $body}}'
+}
+K_BOT="mintswarm-dev-keeper[bot]"
+for c in \
+  "$(gl_comment 782 "$K_BOT" "$(gl_record Plan plan Plan)")" \
+  "$(gl_comment 783 "$K_BOT" "$(gl_record Design design Design)")" \
+  "$(gl_comment 784 'mintswarm-dev-bee[bot]' "$(gl_record Plan plan Plan)")" \
+  "$(gl_comment 785 "$K_BOT" "$(gl_record Decomposition decomposition Decomposition)")" \
+  "$(gl_comment 786 "$K_BOT" "$(gl_record Plan plan '')")" \
+  "$(gl_comment 787 "$K_BOT" "$(gl_record Plan plan Design)")" \
+  "$(gl_comment 788 "$K_BOT" "$(printf '<!-- mintswarm: steer -->\nThe maintainer approved the plan.\n- Plan sha256: %s\n' "$gl_hex")")" \
+  "$(gl_comment 789 "$K_BOT" "$(gl_record Plan plan Plan)" 2026-11-23T12:30:00Z)"; do
+  jq --argjson c "$c" '. + $c' "$MSW_STUB_STATE/issue-comments.json" > "$sandbox/ic.json" && mv "$sandbox/ic.json" "$MSW_STUB_STATE/issue-comments.json"
+done
+gl_source() { printf 'map(.body |= sub("issuecomment-777"; "issuecomment-%s"))' "$1"; }  # gl_source ID: the PR cites comment ID
 # A glossary PR's commit carries the gates workflow's gates-matrix and its one entry, no gates: glossary PR,
 # with no gate, and the glossary workflow's run in its own suite.
 GLOSSARY_RUNS='.check_runs = ([["gates-matrix", 7], ["no gates: glossary PR", 7], ["glossary", 11]]
@@ -3096,7 +3157,7 @@ check "land.py --glossary merges a glossary PR with no approval steer" glossary_
 check "with one PUT to pulls/170/merge" eq "$(merge_calls 170)" 1
 glossary_fixture 171
 check "without --glossary the same PR needs an approval steer" \
-  refused_land "no approval steer by mintswarm-dev-bee[bot] names the head" 171
+  refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 171
 glossary_fixture 172 '.' '[{"filename": ".mintswarm/glossary.yaml"}, {"filename": "AGENTS.md"}]'
 check "--glossary refuses a PR that changes a file outside the glossary" \
   refused_land "the PR changes 'AGENTS.md', which is not a glossary file" 172 --glossary
@@ -3105,7 +3166,7 @@ check "--glossary refuses a rename from outside the glossary" \
   refused_land "the PR changes 'docs/terms.md', which is not a glossary file" 173 --glossary
 glossary_fixture 174 'map(.body |= sub("issuecomment-777"; "issuecomment-778"))'
 check "--glossary refuses a source that a bot wrote" \
-  refused_land "the source comment 778 was written by a bot, not a person" 174 --glossary
+  refused_land "the source comment 778 was written by a bot that is not the keeper" 174 --glossary
 glossary_fixture 175 '.' '' '[{id: 600, created_at: "2026-11-23T13:00:00Z", user: {login: "zmij", type: "User"}, body: "wait"}]'
 check "--glossary refuses a PR a person commented on" \
   refused_land "a steer by zmij is on the PR" 175 --glossary
@@ -3144,6 +3205,31 @@ check "having read the permission of the comment's login, as it is" \
 glossary_fixture 187 'map(.body |= sub("issuecomment-777"; "issuecomment-781"))'
 check "--glossary refuses a source whose author's permission answers 404" \
   refused_land "the permission of 'gone', who wrote the source comment 781, cannot be read" 187 --glossary
+glossary_fixture 188 "$(gl_source 782)"
+gl_perm_reads() { jq -c 'select(.cmd == "gh") | .argv | select(any(.[]; test("collaborators/mintswarm-dev-keeper")))' "$argv_log" | wc -l | tr -d ' '; }
+check "--glossary lands on the keeper's plan approval record with its digest line" glossary_merged 188
+check "with no permission read for the keeper" eq "$(gl_perm_reads)" 0
+glossary_fixture 189 "$(gl_source 783)"
+check "--glossary lands on the keeper's design approval record with its digest line" glossary_merged 189
+glossary_fixture 190 "$(gl_source 784)"
+check "--glossary refuses the same record posted by the bee" \
+  refused_land "the source comment 784 was written by a bot that is not the keeper" 190 --glossary
+glossary_fixture 191 "$(gl_source 785)"
+check "--glossary refuses the keeper's decomposition approval record" \
+  refused_land "the source comment 785 by mintswarm-dev-keeper[bot] is not a plan or design approval record" 191 --glossary
+glossary_fixture 192 "$(gl_source 786)"
+check "--glossary refuses a keeper plan record without the digest line" \
+  refused_land "the source comment 786 by mintswarm-dev-keeper[bot] is not a plan or design approval record" 192 --glossary
+glossary_fixture 193 "$(gl_source 787)"
+check "--glossary refuses a keeper plan record whose digest line is a design's" \
+  refused_land "the source comment 787 by mintswarm-dev-keeper[bot] is not a plan or design approval record" 193 --glossary
+glossary_fixture 194 "$(gl_source 788)"
+check "--glossary refuses a keeper comment that is not a record" \
+  refused_land "the source comment 788 by mintswarm-dev-keeper[bot] is not a plan or design approval record" 194 --glossary
+glossary_fixture 195 "$(gl_source 789)"
+check "--glossary refuses a keeper record created after the PR" \
+  refused_land "the source comment 789 was not written before the PR" 195 --glossary
+check "and none of the keeper sources had a permission read" eq "$(gl_perm_reads)" 0
 rm -f "$MSW_STUB_STATE/permissions.json"
 
 fixture 91
@@ -3215,45 +3301,54 @@ check "refused: a head in a fork" refused_land "the head branch is in 'someone/m
 fixture 106 '.[0].labels += [{name: "hold"}]'
 check "refused: the hold label" refused_land "the PR carries the hold label" 106
 fixture 107 . . '[true, true, true]' '[]'
-check "refused: no approval steer" refused_land "no approval steer by mintswarm-dev-bee[bot] names the head" 107
+check "refused: no approval steer" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 107
 fixture 108 . . '[true, true, true]' ".[0].body |= sub(\"Approved head: [0-9a-f]+\"; \"Approved head: $OTHER_SHA\")"
-check "refused: a steer naming another sha" refused_land "no approval steer by mintswarm-dev-bee[bot] names the head" 108
+check "refused: a steer naming another sha" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 108
 fixture 109 . . '[true, true, true]' '.[0].user.login = "zmij"'
-check "refused: a steer by another author" refused_land "no approval steer by mintswarm-dev-bee[bot] names the head" 109
+check "refused: a steer by another author" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 109
 fixture 115 . . '[true, true, true]' '.[0].body |= sub("<!-- mintswarm: steer -->"; "<!-- mintswarm: steer --> approved")'
-check "refused: a steer without the exact marker line" refused_land "no approval steer by mintswarm-dev-bee[bot] names the head" 115
+check "refused: a steer without the exact marker line" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 115
 fixture 126 . . '[true, true, true]' '.[0].body |= sub("<!-- mintswarm: steer approval -->\n"; "")'
-check "refused: a steer without the approval marker line" refused_land "no approval steer by mintswarm-dev-bee[bot] names the head" 126
+check "refused: a steer without the approval marker line" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 126
 fixture 127 . . '[true, true, true]' '.[0].body |= "Round 2 summary, relaying the stage:\n\n" + . + "\nEnd of the stage output.\n"'
-check "refused: the approval lines embedded in a longer bot comment" refused_land "no approval steer by mintswarm-dev-bee[bot] names the head" 127
+check "refused: the approval lines embedded in a longer bot comment" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 127
 fixture 128 . . '[true, true, true]' '.[0].body |= sub("Approved head: "; "Time: 2026-11-23T12:00:00Z\nApproved head: ")'
-check "refused: the approved-head line not third" refused_land "no approval steer by mintswarm-dev-bee[bot] names the head" 128
-fixture 129 . . '[true, true, true]' '. + [{id: 501, created_at: "2026-11-23T12:05:00Z", user: {login: "mintswarm-dev-bee[bot]"},
+check "refused: the approved-head line not third" refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 128
+fixture 129 . . '[true, true, true]' '. + [{id: 501, created_at: "2026-11-23T12:05:00Z", user: {login: "mintswarm-dev-keeper[bot]"},
   body: "<!-- mintswarm: steer -->\nThe maintainer asked to wait for the rebase first.\n"}]'
-check "refused: a later steer withdraws the approval" refused_land "a later steer by mintswarm-dev-bee[bot] withdraws the approval" 129
-fixture 130 . . '[true, true, true]' '[{id: 499, created_at: "2026-11-23T11:00:00Z", user: {login: "mintswarm-dev-bee[bot]"},
+check "refused: a later steer withdraws the approval" refused_land "a later steer by mintswarm-dev-keeper[bot] withdraws the approval" 129
+fixture 130 . . '[true, true, true]' '[{id: 499, created_at: "2026-11-23T11:00:00Z", user: {login: "mintswarm-dev-keeper[bot]"},
   body: "<!-- mintswarm: steer -->\nThe maintainer asked for a rebase.\n"}] + . + [{id: 502, created_at: "2026-11-23T12:10:00Z",
-  user: {login: "mintswarm-dev-bee[bot]"}, body: "Round summary.\n\n<!-- mintswarm: steer -->\n"}]'
+  user: {login: "mintswarm-dev-keeper[bot]"}, body: "Round summary.\n\n<!-- mintswarm: steer -->\n"}]'
 check "refused: a later bot comment with the steer marker on a later line withdraws the approval" \
-  refused_land "a later steer by mintswarm-dev-bee[bot] withdraws the approval" 130
+  refused_land "a later steer by mintswarm-dev-keeper[bot] withdraws the approval" 130
 fixture 136 . . '[true, true, true]' '. + [{id: 504, created_at: "2026-11-23T12:05:00Z", user: {login: "zmij", type: "User"},
   body: "wait"}]'
 check "refused: a later comment by a person withdraws the approval" refused_land "a later steer by zmij withdraws the approval" 136
-fixture 137 . . '[true, true, true]' '[{id: 499, created_at: "2026-11-23T11:00:00Z", user: {login: "mintswarm-dev-bee[bot]"},
+fixture 137 . . '[true, true, true]' '[{id: 499, created_at: "2026-11-23T11:00:00Z", user: {login: "mintswarm-dev-keeper[bot]"},
   body: "<!-- mintswarm: steer -->\nThe maintainer asked for a rebase.\n"}] + . + [
   {id: 505, created_at: "2026-11-23T12:10:00Z", user: {login: "mintswarm-dev-bee[bot]"}, body: "Round summary.\n"},
   {id: 506, created_at: "2026-11-23T12:11:00Z", user: {login: "github-actions[bot]"}, body: "<!-- mintswarm: steer -->\n"},
   {id: 507, created_at: "2026-11-23T12:12:00Z", user: {login: "some-app", type: "Bot"}, body: "<!-- mintswarm: steer -->\n"}]'
 check "an approval after an earlier steer, followed by bot comments that are not steers, passes (--dry-run)" \
   land 137 --sha "$(sha_of 137)" --dry-run
-fixture 138 . . '[true, true, true]' '. + [{id: 508, created_at: "2026-11-23T12:05:00Z", user: {login: "mintswarm-dev-bee[bot]"},
+fixture 138 . . '[true, true, true]' '. + [{id: 508, created_at: "2026-11-23T12:05:00Z", user: {login: "mintswarm-dev-keeper[bot]"},
   body: "Relayed decision:\n  <!-- mintswarm: steer -->  \nHold this one.\n"}]'
 check "refused: a later steer whose marker line has surrounding whitespace withdraws the approval" \
-  refused_land "a later steer by mintswarm-dev-bee[bot] withdraws the approval" 138
-fixture 131 . . '[true, true, true]' '[{id: 503, created_at: "2026-11-23T13:00:00Z", user: {login: "mintswarm-dev-bee[bot]"},
+  refused_land "a later steer by mintswarm-dev-keeper[bot] withdraws the approval" 138
+fixture 131 . . '[true, true, true]' '[{id: 503, created_at: "2026-11-23T13:00:00Z", user: {login: "mintswarm-dev-keeper[bot]"},
   body: "<!-- mintswarm: steer -->\nThe maintainer asked to wait.\n"}] + .'
 check "refused: the latest steer by created_at wins, whatever the comment order" \
-  refused_land "a later steer by mintswarm-dev-bee[bot] withdraws the approval" 131
+  refused_land "a later steer by mintswarm-dev-keeper[bot] withdraws the approval" 131
+fixture 155
+check "an approval steer by the keeper lands (--dry-run)" land 155 --sha "$(sha_of 155)" --dry-run
+fixture 156 . . '[true, true, true]' '.[0].user.login = "mintswarm-dev-bee[bot]"'
+check "refused: an approval steer by the bee does not count" \
+  refused_land "no approval steer by mintswarm-dev-keeper[bot] names the head" 156
+fixture 157 . . '[true, true, true]' '. + [{id: 510, created_at: "2026-11-23T12:05:00Z", user: {login: "mintswarm-dev-bee[bot]"},
+  body: "<!-- mintswarm: steer -->\nThe maintainer asked to wait.\n"}]'
+check "a later bee comment with the steer marker is not a steer and does not withdraw the approval (--dry-run)" \
+  land 157 --sha "$(sha_of 157)" --dry-run
 
 fixture 141
 stub_update reviews '.["141"] = [{id: 9001, user: {login: "zmij", type: "User"}, state: "CHANGES_REQUESTED",
@@ -3383,8 +3478,10 @@ check "a PR number of 0 is bad usage" exits_2 land 0 --sha "$(sha_of 110)"
 check "no --sha is bad usage" exits_2 land 110
 check "and none of them minted a token either" eq "$(mints)" "$mints_before"
 fixture 111
-check "steers are read by the bee config's login" \
-  with_bee "$ident/good.json" refused_land "no approval steer by acme-bee[bot] names the head" 111
+acme_keeper_base="$(land_apps '[mintswarm-dev-keeper, acme-keeper]')"
+check "steers are read by the keeper config's login" \
+  with_cfg "$sandbox/keeper-other-slug.json" at_base "$acme_keeper_base" \
+  refused_land "no approval steer by acme-keeper[bot] names the head" 111
 
 # The kill switch: without the bypass GitHub refuses the merge, and land.py exits 1.
 fixture 112
@@ -4002,19 +4099,19 @@ react #81 comment 12
 approve #81 comment 11 by zmij $p81
 refuse #81 comment 12 by zmij: the plan is already approved"
 wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 13 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')" 06 Bot)" \
+  "$(wpa_comment 81 13 'mintswarm-dev-keeper[bot]' 06 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')" 06 Bot)" \
   "$(wpa_comment 81 14 zmij 07 '/approve-plan')"
 check "an answered command gives no line, and still makes a later one already approved" \
   eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 14
 refuse #81 comment 14 by zmij: the plan is already approved"
 wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 13 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: approve-plan 11 -->\n#81 is not awaiting plan approval (msw-state planning)')" 06 Bot)" \
+  "$(wpa_comment 81 13 'mintswarm-dev-keeper[bot]' 06 "$(printf '<!-- mintswarm: approve-plan 11 -->\n#81 is not awaiting plan approval (msw-state planning)')" 06 Bot)" \
   "$(wpa_comment 81 14 zmij 07 '/approve-plan')"
 check "a command answered with a refusal is not judged again, and a later valid one gives approve" \
   eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 14
 approve #81 comment 14 by zmij $p81"
 wpa_seed 81 "awaiting approval" "$(wpa_package 81 9 00)" "$(wpa_comment 81 11 zmij 01 '/approve-plan')" \
-  "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 02 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')" 02 Bot)" \
+  "$(wpa_comment 81 12 'mintswarm-dev-keeper[bot]' 02 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')" 02 Bot)" \
   "$(wpa_package 81 10 03)" "$(wpa_comment 81 14 zmij 05 '/approve-plan')"
 check "an approval of an earlier package does not make a command on the current one already approved" \
   eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 14
@@ -4026,6 +4123,29 @@ check "an answer marker from anyone but the bot does not answer, and the bot's o
   eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 11
 refuse #81 comment 11 by mallory: mallory is not a trusted approver"
 check "the owner is read from the issue through bot-gh.sh" gh_argv_seen '["api","repos/{owner}/{repo}/issues/81"]'
+wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
+  "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')" 06 Bot)"
+check "an answer marker by the bee does not answer the command" eq "$(wpa_lines 81 --base "$real_base")" \
+  "react #81 comment 11
+approve #81 comment 11 by zmij $p81"
+wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/help')" \
+  "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: command-reply 11 -->\nCommands')" 06 Bot)"
+check "a command-reply marker by the bee does not answer the command" eq "$(wpa_lines 81 --base "$real_base")" \
+  "react #81 comment 11
+help #81 comment 11 by zmij commands plan"
+wpa_seed 81 "awaiting approval" \
+  "$(wpa_comment 81 10 'mintswarm-dev-keeper[bot]' 00 "$(printf '<!-- mintswarm: plan approval package -->\nPlan sha256: %s\nPlease approve.' "$wpa_sha")" 00 Bot)" \
+  "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
+check "a package by the keeper is not a package" eq "$(wpa_lines 81 --base "$real_base")" \
+  "react #81 comment 11
+refuse #81 comment 11 by zmij: #81 has no current approval package"
+wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 'mintswarm-dev-keeper[bot]' 05 '/approve-plan' 05 Bot)"
+check "a command in a comment by the keeper is skipped" eq "$(wpa_lines 81 --base "$real_base")" ""
+check "a missing keeper config fails with exit 1" \
+  eq "$(env MSW_KEEPER_CONFIG="$sandbox/no-keeper.json" python3 -I "$W" 81 --base "$real_base" >/dev/null 2>&1; echo "rc=$?")" "rc=1"
+jq '.slug = "acme keeper"' "$keeper_cfg" > "$sandbox/wpa-bad-keeper.json"
+check "a keeper config with no usable slug fails with exit 1" \
+  eq "$(env MSW_KEEPER_CONFIG="$sandbox/wpa-bad-keeper.json" python3 -I "$W" 81 --base "$real_base" >/dev/null 2>&1; echo "rc=$?")" "rc=1"
 
 # Commands: the command-line rule, react, help and hint lines, and --commands.
 wpa_decomposition() {  # wpa_decomposition ISSUE ID MINUTE: a marked decomposition approval package by the bot
@@ -4103,8 +4223,8 @@ check "/help while implementing gives commands none" eq "$(wpa_lines 81 --base "
 help #81 comment 11 by zmij commands none"
 wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/help')" \
   "$(wpa_comment 81 12 zmij 06 '/plan-approve')" \
-  "$(wpa_comment 81 13 'mintswarm-dev-bee[bot]' 07 "$(printf '<!-- mintswarm: command-reply 11 -->\nCommands')" 07 Bot)" \
-  "$(wpa_comment 81 14 'mintswarm-dev-bee[bot]' 08 "$(printf '<!-- mintswarm: command-reply 12 -->\nDid you mean')" 08 Bot)"
+  "$(wpa_comment 81 13 'mintswarm-dev-keeper[bot]' 07 "$(printf '<!-- mintswarm: command-reply 11 -->\nCommands')" 07 Bot)" \
+  "$(wpa_comment 81 14 'mintswarm-dev-keeper[bot]' 08 "$(printf '<!-- mintswarm: command-reply 12 -->\nDid you mean')" 08 Bot)"
 check "a help and a hint answered by a command-reply marker give no line" eq "$(wpa_lines 81 --base "$real_base")" ""
 wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/help')" \
   "$(wpa_comment 81 12 mallory 06 '<!-- mintswarm: command-reply 11 -->')"
@@ -4217,7 +4337,7 @@ wpa_seed 82 "plan approved" "$(wpa_package 82 20 00)"
 check "field mode: a hand-set is set back, its actor unknown" eq "$(wpa_lines 82 --base "$real_base")" \
   "set-back #82 by unknown: who set it cannot be read; comment /approve-plan instead"
 wpa_seed 82 "plan approved" "$(wpa_package 82 20 00)" \
-  "$(wpa_comment 82 21 'mintswarm-dev-bee[bot]' 05 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 05 Bot)"
+  "$(wpa_comment 82 21 'mintswarm-dev-keeper[bot]' 05 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 05 Bot)"
 check "field mode: a value with the session's record gives no line" eq "$(wpa_lines 82 --base "$real_base")" ""
 
 p83="package $(wpa_url 83 30) sha256 $wpa_sha"
@@ -4228,8 +4348,12 @@ wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 03), $(wpa_labeled 2 mallory 05)]" "$(
 check "labels mode: the latest labeled event decides, by another login set-back" \
   eq "$(wpa_lines 83 --base "$wpa_labels_base")" "set-back #83 by mallory: mallory is not a trusted approver"
 wpa_seed_labels 83 "[$(wpa_labeled 1 'mintswarm-dev-bee[bot]' 05 Bot)]" "$(wpa_package 83 30 00)" \
-  "$(wpa_comment 83 31 'mintswarm-dev-bee[bot]' 05 '<!-- mintswarm: plan approved -->' 05 Bot)"
+  "$(wpa_comment 83 31 'mintswarm-dev-keeper[bot]' 05 '<!-- mintswarm: plan approved -->' 05 Bot)"
 check "labels mode: by the bot with a record, no line" eq "$(wpa_lines 83 --base "$wpa_labels_base")" ""
+wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 05)]" "$(wpa_package 83 30 00)" \
+  "$(wpa_comment 83 31 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 06 Bot)"
+check "labels mode: a record by the bee does not count, so the value is hand-set" \
+  eq "$(wpa_lines 83 --base "$wpa_labels_base")" "hand-set #83 by zmij $p83"
 wpa_seed_labels 83 "[$(wpa_labeled 1 'mintswarm-dev-bee[bot]' 05 Bot)]" "$(wpa_package 83 30 00)"
 check "labels mode: by the bot without a record, set-back" eq "$(wpa_lines 83 --base "$wpa_labels_base")" \
   "set-back #83 by mintswarm-dev-bee[bot]: it was set without a recorded approval"
@@ -4365,10 +4489,10 @@ check "push.sh pushes the renamed bot's commit with the renamed config" \
   renamed env MSW_TOKEN="$DUMMY" MSW_PUSH_URL="$url" "$P" mintswarm/8-rename
 refuses "and refuses a commit by the old login with it" renamed env MSW_TOKEN="$DUMMY" MSW_PUSH_URL="$url" "$P" mintswarm/2-y
 rn_base="$(land_apps '[acme-keeper]')"
-fixture 154 . . '[true, true, true]' '.[0].user.login = "acme-bee[bot]"'
+fixture 154 . . '[true, true, true]' '.[0].user.login = "acme-keeper[bot]"'
 check "land.py refuses the renamed keeper at a base whose merge.apps still names the old one" \
   renamed refused_land "names the App 'acme-keeper', which is not in tracker.actions.merge.apps" 154
-check "and passes with --base the commit that renames it in merge.apps, reading the renamed bee's steer (--dry-run)" \
+check "and passes with --base the commit that renames it in merge.apps, reading the renamed keeper's steer (--dry-run)" \
   renamed at_base "$rn_base" land 154 --sha "$(sha_of 154)" --dry-run
 seed 18 '{"assignees": ["alice"], "events": [{"event": "assigned", "actor": {"login": "acme-bee[bot]"}, "assignee": {"login": "alice"}}]}'
 check "assign-approvers.py releases what the renamed bot assigned, and only with the renamed config" \

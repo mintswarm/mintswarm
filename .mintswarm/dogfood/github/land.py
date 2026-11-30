@@ -17,6 +17,8 @@ keychain_service.
 The bee's login, <slug>[bot], is derived from the bee's config,
 $MSW_APP_CONFIG or ~/.config/mintswarm/bee-app.json, read before anything
 else, since the subprocesses get MSW_APP_CONFIG set to the keeper's config.
+The keeper's login, <slug>[bot], is derived from the keeper's config once it
+has been checked.
 The keeper's key is read from the key store recorded in the keeper's config,
 without per-use confirmation, so the script needs no GUI session and asks nobody
 anything: it works on a remote runner.
@@ -28,9 +30,9 @@ read. It must start with
 ghs_. It is held in a variable and passed to every bot-gh.sh call as MSW_TOKEN
 in the child's environment only; it is never printed and never in any argv.
 
-The approval steer is a comment on the PR by the bee, posted by the
-session right before this script runs, that opens with exactly these three
-lines, the maintainer's quoted words and the time following them:
+The approval steer is a comment on the PR by the keeper, posted by the
+session with keeper-gh.sh right before this script runs, that opens with
+exactly these three lines, the maintainer's quoted words and the time following them:
 
     <!-- mintswarm: steer -->
     <!-- mintswarm: steer approval -->
@@ -39,10 +41,10 @@ lines, the maintainer's quoted words and the time following them:
 A steer is counted as .mintswarm/dogfood/landing/collect-facts.py counts one:
 any comment, inline review comment or submitted review by an account that is
 not a bot (user.type is not Bot and the login does not end in [bot]), and any
-comment or review by the bee with a line that, trimmed of
-whitespace, is exactly the steer marker. The latest approval steer naming SHA
-(by created_at, then id) is the approval, and any other steer withdraws it: a
-comment created after it (by created_at, then id), a comment whose updated_at
+comment or review by the keeper with a line that, trimmed of whitespace, is
+exactly the steer marker; a bee item is never a steer. The latest approval
+steer naming SHA (by created_at, then id) is the approval, and any other
+steer withdraws it: a comment created after it (by created_at, then id), a comment whose updated_at
 is after its created_at (an earlier comment may have been edited into a
 steer), an inline review comment (pulls/PR/comments) created at or after its
 created_at, or edited after it (an earlier one, in a resolved thread, may have
@@ -51,7 +53,7 @@ created_at (reviews in state PENDING or without submitted_at are skipped;
 reviews have no updated_at, so an edited review body is not seen). So any
 later steer, relayed or the maintainer's own, a "Request changes" or comment
 review included, withdraws an approval. The approval itself is strict: the
-three lines count only at the top of a comment by the bee.
+three lines count only at the top of a comment by the keeper.
 
 The work branch is the branch the factory integrates into, read when the
 script starts by ../project-setup.py (loaded by path, without writing
@@ -111,13 +113,23 @@ these:
 - the body's first line is <!-- mintswarm: glossary -->, and a line
   "Source: URL" names a comment on an issue or PR of this repository, as
   https://github.com/mintswarm/mintswarm/(issues|pull)/N#issuecomment-ID; that
-  comment exists, was written by a person (not a bot) and before the PR, and
-  repos/{owner}/{repo}/collaborators/LOGIN/permission, read with the keeper's
-  token for the comment's user.login, answers a role_name of admin or maintain:
-  approval authority is the person's permission on the repository, verified
-  with GitHub, never the comment's author_association, which says CONTRIBUTOR
-  for a member whose organisation membership is private. A permission read
-  that fails, including a 404, refuses the source;
+  comment exists, was written before the PR, and is either
+  - a comment by a person (not a bot) for whom
+    repos/{owner}/{repo}/collaborators/LOGIN/permission, read with the
+    keeper's token for the comment's user.login, answers a role_name of admin
+    or maintain: approval authority is the person's permission on the
+    repository, verified with GitHub, never the comment's author_association,
+    which says CONTRIBUTOR for a member whose organisation membership is
+    private. A permission read that fails, including a 404, refuses the
+    source;
+  - or an approval record by the keeper of a plan or a design: its first line
+    is <!-- mintswarm: plan approved --> or <!-- mintswarm: design approved -->,
+    its second <!-- mintswarm: steer -->, and a line of it, trimmed of
+    whitespace, is exactly "- Plan sha256: HEX" or "- Design sha256: HEX"
+    (64 lowercase hex digits), of the record's kind, naming the approved
+    artefact; the PR's diff is not compared with that artefact. No permission
+    is read for it: only the keeper writes records. A keeper comment that is not such a record, and a
+    comment by any other bot, the bee included, refuse the source;
 - no steer at all is on the PR: a person who comments or reviews takes the PR
   out of the glossary workflow, and it lands like any other, on an approval
   steer.
@@ -162,6 +174,9 @@ GLOSSARY_CHECK = "glossary"
 ACTIONS_APP = "github-actions"
 STEER_MARKER = "<!-- mintswarm: steer -->"
 APPROVAL_MARKER = "<!-- mintswarm: steer approval -->"
+# The approval records a glossary PR may cite as its source, by kind.
+SOURCE_RECORDS = {"<!-- mintswarm: plan approved -->": "Plan", "<!-- mintswarm: design approved -->": "Design"}
+DIGEST_LINE_RE = re.compile(r"- (Plan|Design) sha256: [0-9a-f]{64}")
 PERMISSIONS = {
     "contents": "write",
     "pull_requests": "write",
@@ -253,6 +268,16 @@ def merge_apps(base: str) -> list:
     return node
 
 
+KEEPER = {}
+
+
+def keeper_login() -> str:
+    """The keeper's bot login, <slug>[bot], recorded by keeper_config() once its config is checked."""
+    if "login" not in KEEPER:
+        raise RuntimeError("the keeper's config has not been read")
+    return KEEPER["login"]
+
+
 def keeper_config(base: str) -> Path:
     path = Path(os.environ.get("MSW_KEEPER_CONFIG") or CONFIG_DIR / "keeper-app.json")
     bee_login()
@@ -271,6 +296,7 @@ def keeper_config(base: str) -> Path:
     service = config.get("keychain_service")
     if not isinstance(service, str) or not service:
         raise Refused(f"{path} names no keychain_service: land.py uses only the keeper's key")
+    KEEPER["login"] = f"{slug}[bot]"
     return path
 
 
@@ -489,14 +515,14 @@ def is_bot(comment: dict) -> bool:
 
 
 def is_steer(comment: dict) -> bool:
-    """A steer as collect-facts.py counts one: any comment by a person, or a bot comment with the marker on a line."""
+    """A steer as collect-facts.py counts one: any comment by a person, or the keeper's with the marker on a line."""
     if not is_bot(comment):
         return True
-    return author(comment) == bee_login() and any(line.strip() == STEER_MARKER for line in body_lines(comment))
+    return author(comment) == keeper_login() and any(line.strip() == STEER_MARKER for line in body_lines(comment))
 
 
 def is_approval(comment: dict, sha: str) -> bool:
-    return author(comment) == bee_login() and body_lines(comment)[:3] == [
+    return author(comment) == keeper_login() and body_lines(comment)[:3] == [
         STEER_MARKER,
         APPROVAL_MARKER,
         f"Approved head: {sha}",
@@ -519,7 +545,7 @@ def check_steer(keeper: Keeper, pr: int, sha: str) -> list:
     steers = [comment for comment in comments if isinstance(comment, dict) and is_steer(comment)]
     approvals = [steer for steer in steers if is_approval(steer, sha)]
     if not approvals:
-        return [f"no approval steer by {bee_login()} names the head {sha}"]
+        return [f"no approval steer by {keeper_login()} names the head {sha}"]
     approval = max(approvals, key=steer_order)
     approved_at = str(approval.get("created_at") or "")
     withdraw = f"withdraws the approval of {sha}: post the approval steer again"
@@ -552,6 +578,17 @@ def check_steer(keeper: Keeper, pr: int, sha: str) -> list:
 def is_glossary_path(name) -> bool:
     name = str(name or "")
     return name == GLOSSARY_FILE or (name.startswith(GLOSSARY_DIR) and len(name) > len(GLOSSARY_DIR))
+
+
+def is_keeper_record(comment: dict) -> bool:
+    """A plan or design approval record by the keeper, with the digest line of its kind."""
+    lines = body_lines(comment)
+    if author(comment) != keeper_login() or len(lines) < 2 or lines[1] != STEER_MARKER:
+        return False
+    kind = SOURCE_RECORDS.get(lines[0])
+    return kind is not None and any(
+        (m := DIGEST_LINE_RE.fullmatch(line.strip())) and m.group(1) == kind for line in lines
+    )
 
 
 def check_source_permission(keeper: Keeper, source: str, comment: dict) -> list:
@@ -603,9 +640,16 @@ def check_glossary(keeper: Keeper, pr: int, data: dict) -> list:
         return reasons + [f"the source comment {sources[0]} cannot be read"]
     if not isinstance(comment, dict):
         return reasons + [f"the source comment {sources[0]} is not an object"]
-    if is_bot(comment):
-        reasons.append(f"the source comment {sources[0]} was written by a bot, not a person")
-    reasons.extend(check_source_permission(keeper, sources[0], comment))
+    if is_keeper_record(comment):
+        pass  # the keeper's record is the approval: no permission to read
+    elif author(comment) == keeper_login():
+        reasons.append(
+            f"the source comment {sources[0]} by {keeper_login()} is not a plan or design approval record with its digest line"
+        )
+    elif is_bot(comment):
+        reasons.append(f"the source comment {sources[0]} was written by a bot that is not the keeper")
+    else:
+        reasons.extend(check_source_permission(keeper, sources[0], comment))
     if str(comment.get("created_at") or "") >= str(data.get("created_at") or ""):
         reasons.append(f"the source comment {sources[0]} was not written before the PR")
     return reasons
