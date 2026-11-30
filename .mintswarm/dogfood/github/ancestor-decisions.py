@@ -71,13 +71,18 @@ A decision on an ancestor is one of:
 - a comment by a login that matches an entry of
   `tracker.ingest.trusted.authors` case-insensitively, or by that
   ancestor's owner when the owner is trusted (`via: account`);
-- a comment by the bee, the runner App, holding the line
-  `<!-- mintswarm: steer -->` (`via: marker`), tested as collect-facts.py
-  tests it: CRLF becomes LF, each line is trimmed of whitespace, then
-  compared. The bee's login, `<slug>[bot]`, is derived from its config
-  ($MSW_APP_CONFIG or ~/.config/mintswarm/bee-app.json), read only when a
-  comment with the marker is met; a missing or malformed config, or a slug
-  that is not a non-empty string of [A-Za-z0-9-], is unusable input;
+- a comment holding the line `<!-- mintswarm: steer -->` (`via: marker`),
+  tested as collect-facts.py tests it (CRLF becomes LF, each line is
+  trimmed of whitespace, then compared), by the keeper, the control
+  plane's App, or by the bee, the runner App, when its created_at is
+  before BEE_CUTOVER (2026-12-01T00:00:00Z): the bee relayed decisions
+  before the keeper took that over, and those still count; a bee comment
+  created at or after it does not. Each App's login, `<slug>[bot]`, is
+  derived from its config (the keeper's $MSW_KEEPER_CONFIG or
+  ~/.config/mintswarm/keeper-app.json, the bee's $MSW_APP_CONFIG or
+  ~/.config/mintswarm/bee-app.json), read only when a comment with the
+  marker needs it; a missing or malformed config, or a slug that is not a
+  non-empty string of [A-Za-z0-9-], is unusable input;
 - a section of the ancestor's body, when its owner is trusted, under an ATX
   heading whose text starts with `Decision`, found outside ``` and ~~~
   fenced blocks, up to the next heading of the same or a higher level
@@ -129,6 +134,8 @@ MAX_PAGES = 30
 MAX_ANCESTORS = 10
 SLUG = re.compile(r"[A-Za-z0-9-]+")
 MARKER = "<!-- mintswarm: steer -->"
+# Bee marker comments created before this still count: the bee relayed decisions until the keeper took it over.
+BEE_CUTOVER = "2026-12-01T00:00:00Z"
 WRITE_PERMISSIONS = {"admin", "write"}
 WRITE_ROLES = {"admin", "maintain", "write"}
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -156,18 +163,45 @@ class FetchError(Exception):
     """A GitHub read failed or could not be saved: exit 1."""
 
 
-@functools.lru_cache(maxsize=None)
-def bee_login() -> str:
-    """The bee's bot login, <slug>[bot], from its config; read at the first comparison that needs it, never at import."""
-    path = Path(os.environ.get("MSW_APP_CONFIG") or Path.home() / ".config" / "mintswarm" / "bee-app.json")
+def app_login(role: str, variable: str, file: str) -> str:
+    """The role's bot login, <slug>[bot], from its config at $VARIABLE or ~/.config/mintswarm/FILE."""
+    path = Path(os.environ.get(variable) or Path.home() / ".config" / "mintswarm" / file)
     try:
         config = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
-        raise InputError(f"cannot read the bee's config {path}: {exc} (see README.md, Roles)") from exc
+        raise InputError(f"cannot read the {role}'s config {path}: {exc} (see README.md, Roles)") from exc
     slug = config.get("slug") if isinstance(config, dict) else None
     if not isinstance(slug, str) or not SLUG.fullmatch(slug):
-        raise InputError(f"the bee's config {path} has no usable slug ({slug!r}; see README.md, Roles)")
+        raise InputError(f"the {role}'s config {path} has no usable slug ({slug!r}; see README.md, Roles)")
     return f"{slug}[bot]"
+
+
+@functools.lru_cache(maxsize=None)
+def keeper_login() -> str:
+    """The keeper's bot login; read at the first comparison that needs it, never at import."""
+    return app_login("keeper", "MSW_KEEPER_CONFIG", "keeper-app.json")
+
+
+@functools.lru_cache(maxsize=None)
+def bee_login() -> str:
+    """The bee's bot login; read at the first comparison that needs it, never at import."""
+    return app_login("bee", "MSW_APP_CONFIG", "bee-app.json")
+
+
+def before_cutover(created: str, url: str) -> bool:
+    """Whether CREATED, a UTC time, is before BEE_CUTOVER."""
+    try:
+        stamp = datetime.strptime(created, TIME_FORMAT)
+    except ValueError as exc:
+        raise InputError(f"the created_at of {url} is not a UTC time: {created!r}") from exc
+    return stamp < datetime.strptime(BEE_CUTOVER, TIME_FORMAT)
+
+
+def marker_steer(login: str, created: str, url: str) -> bool:
+    """A marker comment counts when the keeper wrote it, or the bee before BEE_CUTOVER."""
+    if login == keeper_login():
+        return True
+    return before_cutover(created, url) and login == bee_login()
 
 
 # --- common ---------------------------------------------------------------
@@ -550,7 +584,7 @@ def comment_decisions(number: int, comments: list, owner, trusted: bool, authors
             continue
         if not isinstance(login, str):
             raise InputError(f"{url} has an unreadable author")
-        if has_marker(body) and login == bee_login():
+        if has_marker(body) and marker_steer(login, created, url):
             via = "marker"
         elif person(user) is None:
             continue

@@ -37,7 +37,10 @@ Checks, by exit code and error class only, never gh's wording:
   never edited, so it is not late; a body edited after the approval
   carries that lastEditedAt and is late; an untrusted non-owner's
   comment and a bot comment without the marker are absent; marker comments
-  (one with a CRLF marker line, one with trailing spaces) are `via: marker`;
+  (one with a CRLF marker line, one with trailing spaces) by the bee before
+  the cut-over are `via: marker`; a keeper marker comment is `via: marker`,
+  and a bee marker comment at or after the cut-over and another bot's are
+  absent; a malformed or missing keeper config is unusable input;
   an edited comment carries its `edited` time;
 - trust rule: an owner with permission `read` and role_name `maintain` is
   trusted; an owner whose login differs only in case from a trusted author,
@@ -99,6 +102,8 @@ WEB = "https://github.com/mintswarm/mintswarm/issues"
 MARKER = "<!-- mintswarm: steer -->"
 BOT_USER = {"login": "acme-bee[bot]", "type": "Bot"}  # the bee as the fixture config names it; no code names it
 BEE_CONFIG = {"slug": "acme-bee", "bot_user_id": 7}
+KEEPER_USER = {"login": "acme-keeper[bot]", "type": "Bot"}  # the keeper as the fixture config names it
+KEEPER_CONFIG = {"slug": "acme-keeper", "bot_user_id": 8}
 REVERSAL = "An approval stands until the plan changes, whatever happens to the issue after it."
 REVERSAL_URL = f"{WEB}/548#issuecomment-7221891856"
 APPROVED_AT = "2026-11-20T12:00:00Z"  # the plan approval landing compares decision times with
@@ -161,6 +166,9 @@ class Sandbox:
         self.bee = tmp / "bee-app.json"
         self.bee.write_text(json.dumps(BEE_CONFIG), encoding="utf-8")
         env["MSW_APP_CONFIG"] = str(self.bee)
+        self.keeper = tmp / "keeper-app.json"
+        self.keeper.write_text(json.dumps(KEEPER_CONFIG), encoding="utf-8")
+        env["MSW_KEEPER_CONFIG"] = str(self.keeper)
         self.env = env
         self.git("init", "-q", "-b", "master")
         (self.repo / ".mintswarm").mkdir()
@@ -537,6 +545,28 @@ def assemble_tests(sb: Sandbox) -> None:
         failed.returncode == 2 and str(sb.tmp / "none.json") in failed.stderr,
         detail(failed),
     )
+    for name, config in (("a malformed slug", {"slug": "acme keeper"}), ("no slug", {"bot_user_id": 8})):
+        bad = sb.tmp / "bad-keeper-app.json"
+        bad.write_text(json.dumps(config), encoding="utf-8")
+        env = dict(sb.env, MSW_KEEPER_CONFIG=str(bad))
+        (sb.repo / OUTPUT).unlink(missing_ok=True)
+        failed = sb.run(
+            ["assemble", "--responses", str(sb.tmp / "responses-fixture"), "--issue", "568", "--base", "HEAD"], env
+        )
+        T.check(
+            f"assemble: a keeper config with {name} is unusable input",
+            failed.returncode == 2 and "has no usable slug" in failed.stderr and not (sb.repo / OUTPUT).exists(),
+            detail(failed),
+        )
+    missing = dict(sb.env, MSW_KEEPER_CONFIG=str(sb.tmp / "no-keeper.json"))
+    failed = sb.run(
+        ["assemble", "--responses", str(sb.tmp / "responses-fixture"), "--issue", "568", "--base", "HEAD"], missing
+    )
+    T.check(
+        "assemble: a missing keeper config is unusable input, naming it",
+        failed.returncode == 2 and str(sb.tmp / "no-keeper.json") in failed.stderr,
+        detail(failed),
+    )
     T.check("assemble: an edited comment carries its edited time", "edited: 2026-11-28T09:00:00Z" in near)
     T.check("assemble: an unedited comment says edited: none", "Time: 2026-11-27T10:00:00Z; edited: none" in near)
 
@@ -550,6 +580,30 @@ def assemble_tests(sb: Sandbox) -> None:
         far,
     )
 
+    markers = [
+        comment(110, 548, KEEPER_USER, f"{MARKER}\nThe keeper relayed this.", "2026-12-02T10:00:00Z"),
+        comment(111, 548, BOT_USER, f"{MARKER}\nThe bee relayed this at the cut-over.", "2026-12-01T00:00:00Z"),
+        comment(112, 548, BOT_USER, f"{MARKER}\nThe bee relayed this after the cut-over.", "2026-12-02T11:00:00Z"),
+        comment(113, 548, {"login": "helper[bot]", "type": "Bot"}, f"{MARKER}\nAnother bot.", "2026-12-02T12:00:00Z"),
+    ]
+    _, built, text = gather(sb, world(extra548=markers), "keeper-markers")
+    near = section(text or "", 548)
+    T.check(
+        "assemble: a keeper marker comment is via marker",
+        "> The keeper relayed this." in near and "author: acme-keeper[bot]; via: marker" in near,
+        near or detail(built),
+    )
+    T.check(
+        "assemble: bee marker comments before the cut-over still count",
+        "> The relayed decision." in near and near.count("via: marker") == 3,
+        near,
+    )
+    T.check(
+        "assemble: a bee marker comment at or after the cut-over is absent",
+        "at the cut-over" not in near and "after the cut-over" not in near,
+        near,
+    )
+    T.check("assemble: another bot's marker comment is absent", "Another bot." not in near, near)
     extra = [comment(105, 548, user("CAROL"), "Carol's decision.", "2026-11-27T14:00:00Z")]
     _, built, text = gather(sb, world(extra548=extra), "carol-comment")
     T.check(
