@@ -14,9 +14,9 @@ const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 /// The sections every config needs besides `pipeline.gates`.
 const PIPELINE: &str = "components: {}\n\
                         pipeline:\n  \
-                          plan:\n    approval:\n      mode: always\n      \
+                          plan:\n    approval:\n      mode: human\n      \
                             limits: { files: 10, lines: 500, new_files: 3 }\n  \
-                          landing:\n    mode: always\n    footprint: { lines_factor: 1.5 }\n";
+                          landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
 
 /// A config with `whitespace` (no paths), `py` running `tools/a.py` and `sh` running
 /// `tools/a.sh`, each with `paths` naming its script and then `extra`.

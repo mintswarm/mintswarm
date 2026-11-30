@@ -46,7 +46,7 @@ SELFTESTS = (
 TOOLS = ("floor.py", "decision.py", "keep-round.py", "collect-facts.py")
 RECORDS = {
     ("mintswarm-plan-floor", 4),
-    ("mintswarm-approval-decision", 3),
+    ("mintswarm-approval-decision", 4),
     ("mintswarm-keep-round", 2),
     ("mintswarm-landing-facts", 3),
     ("mintswarm-landing-floor", 3),

@@ -96,8 +96,9 @@ that is missing or appears more than once is a hit of that rule.
 The configuration is validated; any failure is unusable input: `components`
 maps names to mappings whose optional `paths` is a list of globs; `shared`
 is absent or a list of globs; `pipeline.plan`, when present, is a mapping or
-null, and `pipeline.plan.approval` has `mode` (`always`,
-`shadow`, `judged` or `never`), `limits` with exactly the non-negative
+null, and `pipeline.plan.approval` has `mode` (`human`,
+`shadow`, `judged` or `dangerously-auto`; the old `always` and `never` are
+refused with the name that replaced each), `limits` with exactly the non-negative
 integers `files`, `lines` and `new_files`, optionally `require_human`, with
 optional lists `components` (each defined) and `paths` (globs), and
 optionally `min_confidence`, an integer (not a boolean) from 90 to 100, the
@@ -261,10 +262,18 @@ given, `commit`, the full hash}), `config` (`.mintswarm/config.yaml`),
 when clean) and `not_evaluated` (the identifiers skipped, in order). One
 line per evaluated rule is printed, then `floor: hit` or `floor: clean`.
 
+Under mode `human` the floor does not run: a person decides from the
+package, so the config is unusable input (`mode human: the floor does not
+run`) and no verdict is written. For each of `pipeline.plan.approval.mode`
+and `pipeline.landing.mode` set to `dangerously-auto`, a run that writes a
+verdict prints `warning: <key> is dangerously-auto: …` to stderr, with no
+script prefix, the same line the Rust tool prints,
+first (mode_warnings, which decision.py uses too).
+
 Exits 0 when clean, 1 on any hit, 2 on unusable input: bad arguments, an
 unresolvable base ref, a partial clone, a failed fetch into the object store
 (a forged or missing object, a shallow history), no config at the base, an
-invalid config, an unreadable or non-UTF-8 plan, issue document, analysis,
+invalid config, plan mode `human`, an unreadable or non-UTF-8 plan, issue document, analysis,
 screen record or result record that exists, git or yq missing or failing
 (reading the history too), a stale verdict that cannot be deleted, or any
 unexpected error, reported as a fixed line naming only its class. Unusable
@@ -326,7 +335,16 @@ CONFIG = ".mintswarm/config.yaml"
 TOOL = "mintswarm-plan-floor"
 VERSION = 4
 DOCS = "docs"
-MODES = ("always", "shadow", "judged", "never")
+MODES = ("human", "shadow", "judged", "dangerously-auto")
+# The old mode names, refused with the name that replaced each.
+RENAMED_MODES = {"always": "human", "never": "dangerously-auto"}
+# Why the floor and the decision refuse plan mode `human`: under it neither runs.
+HUMAN_REFUSED = "mode human: the floor does not run"
+# The mode keys a `dangerously-auto` warning names, with where each sits in the config.
+MODE_KEYS = (
+    ("pipeline.plan.approval.mode", ("pipeline", "plan", "approval", "mode")),
+    ("pipeline.landing.mode", ("pipeline", "landing", "mode")),
+)
 LIMITS = ("files", "lines", "new_files")
 MIN_CONFIDENCE = 90  # the default and lowest pipeline.plan.approval.min_confidence
 FOOTPRINT_KEYS = (
@@ -810,7 +828,10 @@ def validate_config(config: dict, names: list) -> dict:
         raise InputError(f"config: unknown keys in pipeline.plan.approval: {', '.join(unknown)}")
     mode = approval.get("mode")
     if mode not in MODES:
-        raise InputError(f"config: pipeline.plan.approval.mode must be one of {', '.join(MODES)}, not {mode!r}")
+        renamed = f"; {mode} is now {RENAMED_MODES[mode]}" if mode in RENAMED_MODES else ""
+        raise InputError(
+            f"config: pipeline.plan.approval.mode must be one of {', '.join(MODES)}, not {mode!r}{renamed}"
+        )
 
     min_confidence = approval.get("min_confidence", MIN_CONFIDENCE)
     if (
@@ -922,6 +943,19 @@ def validate_config(config: dict, names: list) -> dict:
         "tests": tests,
         "gate_words": gate_words,
     }
+
+
+def mode_warnings(config: dict) -> list:
+    """A warning for each of pipeline.plan.approval.mode and pipeline.landing.mode set to dangerously-auto, in
+    that order: the wording of mintswarm_config's RepoConfig::warnings."""
+    warnings = []
+    for key, path in MODE_KEYS:
+        value = config
+        for part in path:
+            value = value.get(part) if isinstance(value, dict) else None
+        if value == "dangerously-auto":
+            warnings.append(f"{key} is dangerously-auto: no assessment runs, and a clean floor approves without a person")
+    return warnings
 
 
 def split_command(command: str, index: int) -> list:
@@ -1716,7 +1750,9 @@ def floor(argv: list) -> int:
     with job_object_store({"base": args["base"]}) as (store, commits):
         commit = commits["base"]
         data = read_plan(args["plan"])
-        _, cfg = prepare(commit, args["components"], data, git_dir=store)
+        config, cfg = prepare(commit, args["components"], data, git_dir=store)
+        if cfg["mode"] == "human":
+            raise InputError(HUMAN_REFUSED)
         documents = {}
         for key, what in (("issue_document", "issue document"), ("analysis", "analysis"), ("screen", "screen record")):
             path = args[key]
@@ -1757,6 +1793,8 @@ def floor(argv: list) -> int:
         "not_evaluated": skipped,
     }
     write_verdict(verdict)
+    for warning in mode_warnings(config):
+        print(f"warning: {warning}", file=sys.stderr)
     for r in results:
         line = f"{r['result']:7} {r['rule']}"
         if r["reasons"]:

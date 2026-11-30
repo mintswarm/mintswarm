@@ -2,6 +2,19 @@
 
 This directory stands in for the control plane's landing: the deterministic landing floor (`floor.py`), the landing stage's judgement (`judgement.py`, which reads the document `.mintswarm/stages/landing.md` asks for) and the decision that combines them (`decision.py`). The session runs them on a PR once review passes. Each script's docstring is the authority on its inputs, rules and outputs; `decision.py`'s gives the full landing sequence. The `*-selftest.py` scripts beside them test them offline.
 
+## The modes
+
+`pipeline.landing.mode` at the base decides which of the steps below run and who decides:
+
+| Mode | Landing floor and landing stage | Who decides | What is posted |
+| --- | --- | --- | --- |
+| `human` | not run | a person, always | the ready-for-review comment |
+| `shadow` | run | a person, always | the landing record as a shadow record, with the decision `judged` would have made |
+| `judged` | run | the landing decision's `effective`, `auto` when the floor is clean, there is no hard trigger and the confidence is at least `min_confidence`; otherwise a person | the landing record |
+| `dangerously-auto` | the floor runs, the landing stage does not | `auto` when the floor is clean; otherwise a person | the landing record, stating the mode |
+
+Under landing `human` no landing floor, landing stage or landing decision runs: `floor.py` and `decision.py` exit 2 under it. The change goes straight to ready for review, and its package record is the ready-for-review comment of step 4 of the session procedure in `.mintswarm/dogfood/github/README.md`, posted as the PR is marked ready, which states the plan and landing modes. Under `dangerously-auto` the session skips the landing stage and runs `decision.py` without `--landing` and `--landing-model`, which it refuses then; its record's judgement layer is `not-run`. The old names `always` and `never` are refused, with the name that replaced each; `floor.py` prints a `warning:` line for each mode key set to `dangerously-auto`. Whatever the mode, the landing decision never acts yet (see "PR approval").
+
 ## The landing sequence
 
 **Collect the facts.** After the round is kept with `keep-round.py`, `collect-facts.py fetch` reads the PR from GitHub and `collect-facts.py assemble` writes `.mintswarm/job/inputs/landing/facts.json`: the checks on the head, the kept gate and review rounds, the steers, the pending re-requested reviews and the plan's approval, with its decision record when one is given. Right after it, `.mintswarm/dogfood/github/ancestor-decisions.py fetch` then `assemble` write `.mintswarm/job/inputs/ancestors.md`: the maintainer decisions and steers recorded on the issue's ancestors, which the landing stage reads to judge a criterion as the nearest decision rereads it.
@@ -26,6 +39,8 @@ This directory stands in for the control plane's landing: the deterministic land
 A covered path gives no reason in any of the three rules. Each of the issue's components that is in `require_human.components` gives its own reason, and stops hitting only when the plan was approved by a human, the footprint is usable and every changed path in that component is covered; each component is tested on its own paths. Every other match keeps its own per-path reason, and the rule adds why the path is not covered: a declared gate path without its entry, or a plan not approved by a human. `undeclared-files`, `undeclared-new-files`, `size` and the facts rules do not change with the approval.
 
 The approver comes from the session, which passes it to `collect-facts.py assemble`, and is trusted by convention like the rest of the facts. Under a future `judged` mode, the protected targets would rest on that convention too.
+
+A plan approved under plan mode `human` has no decision record: no decision runs under it. So under landing `shadow`, `judged` or `dangerously-auto`, a path it covered still hits `require-human-paths`, `require-human-components` or `protected`, with the reason that the plan was not approved by a human, and the change goes to a person. Under landing `human` these paths get no floor hit, because no landing floor runs; the PR still waits for a code owner's approval, as in every mode, because the landing decision never acts.
 
 ## PR approval
 

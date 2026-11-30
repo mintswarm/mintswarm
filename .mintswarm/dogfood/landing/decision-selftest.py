@@ -8,7 +8,8 @@ temporary directory with its own HOME and TMPDIR, no system or global git
 config and a fixed identity, and runs `git init` on a throwaway repository
 with no remote. Its base commits hold the checkout's .mintswarm/config.yaml,
 read with `yq -o=json` and committed as JSON text at the same path, with
-`pipeline.landing.mode` set to `always`, `shadow`, `judged` and `never`, one
+`pipeline.landing.mode` set to `human`, `shadow`, `judged` and
+`dangerously-auto`, and to the old `always` and `never`, one
 `judged` variant with `min_confidence: 90`, one with a
 `pipeline.review.agent` override whose `effort` is not a string and one in
 the shape before the stage blocks; each base
@@ -19,15 +20,24 @@ as its working directory.
 
 Checks:
 
-- the matrix: each of the four modes against a floor that is clean, hit
+- the matrix: `shadow` and `judged` against a floor that is clean, hit
   or missing (floor exit 2) and a landing document at the threshold, below
   it, `blocked` with a hard trigger, `safe` 100 with the authority trigger
   `weakens-safeguard`, unusable (a `Risk:` line) and missing:
   `would_be` is judgement.py's judged_decision for the same inputs,
   `effective` follows the mode, the exit code is 0 exactly for an
-  `auto` effective decision, `acts` is false, and a comment is printed in
-  every mode but `always`; under `shadow`, the record's mode reason and the
-  comment state that the decision changes nothing;
+  `auto` effective decision, `acts` is false, and a comment is printed;
+  under `shadow`, the record's mode reason and the comment state that the
+  decision changes nothing; `dangerously-auto`, run without --landing,
+  against each floor: `would_be` and `effective` are `auto` exactly on a
+  clean floor, with a `not-run` judgement layer, the reason `judgement:
+  not run`, a comment stating the mode and that no landing stage ran, and
+  `judgement not run` on stderr;
+- modes: under `human` the decision exits 2 with no record and its
+  reason, with or without --landing; under `dangerously-auto`, --landing
+  or --landing-model exits 2 with no record; under `shadow`, a missing
+  --landing exits 2; the old `always` and `never` are an invalid config
+  whose message names the replacement;
 - reasons: every hit rule with its reasons, the band, confidence and
   decisive reason, each unusable hard trigger as `hard trigger` and the
   authority triggers as `requires the maintainer`, a confidence below
@@ -47,7 +57,8 @@ Checks:
   empty after a footprint hit, of version 1, or that is not strict JSON;
   facts of another head, base or PR, or with another tool or version; and a
   landing document that is not UTF-8: each makes its layer unusable with a
-  fixed problem and gives `human`, also under `judged` and `never`;
+  fixed problem and gives `human`, also under `judged` and
+  `dangerously-auto`;
 - a footprint hit with the diff rules not evaluated is a usable hit, listed
   in the comment;
 - evidence: a clean verdict with a line-limit overrun under `evidence` is a
@@ -62,7 +73,7 @@ Checks:
   implement, review and landing, from the real config and from the
   override (null for a non-string effort), each with its configured model
   and both flags false; the landing stage's model differs from
-  implement's and review's; version 4;
+  implement's and review's; version 5;
 - the landing model: with --landing-model set to a model other than the
   configured landing one, the landing entry holds that model, the
   configured one and both flags true, and implement and review are
@@ -131,7 +142,9 @@ STEER = "<!-- mintswarm: steer -->"
 COMPONENTS = ["agents", "docs"]
 PR = 7
 ISSUE = 50
-MODES = ("always", "shadow", "judged", "never")
+MODES = ("human", "shadow", "judged", "dangerously-auto")
+# The modes the matrix runs with a landing document; dangerously-auto runs without one.
+JUDGED_MODES = ("shadow", "judged")
 RECORD_KEYS = [
     "tool",
     "version",
@@ -419,7 +432,8 @@ class Runner:
         }
 
     def run(self, ctx: dict, verdict, landing, argv: list = None, extra: list = ()):
-        """verdict: a dict, raw bytes or None (missing); landing: bytes or None (missing)."""
+        """verdict: a dict, raw bytes or None (missing); landing: bytes or None (missing). Under dangerously-auto,
+        which runs no landing stage, no --landing is given."""
         target = self.sb.repo / VERDICT
         target.parent.mkdir(parents=True, exist_ok=True)
         target.unlink(missing_ok=True)
@@ -441,9 +455,9 @@ class Runner:
             ctx["head"],
             "--facts",
             ctx["facts"],
-            "--landing",
-            landing_path,
         ]
+        if argv is None and ctx["mode"] != "dangerously-auto":
+            args += ["--landing", landing_path]
         proc, record = self.sb.run([*args, *extra])
         return proc, record, verdict_bytes, landing_path
 
@@ -457,7 +471,7 @@ def judged_layer(landing) -> dict:
 def expected_effective(mode: str, would_be: str, floor_verdict) -> str:
     if mode == "judged":
         return would_be
-    if mode == "never":
+    if mode == "dangerously-auto":
         return "auto" if floor_verdict == "clean" else "human"
     return "human"
 
@@ -511,7 +525,7 @@ def agents_row(agents: dict) -> str:
 
 
 def check_matrix(r: Runner) -> None:
-    for mode in MODES:
+    for mode in JUDGED_MODES:
         for floor_name in ("clean", "hit", "missing"):
             for judgement_name, landing in JUDGEMENTS.items():
                 name = f"matrix {mode}, floor {floor_name}, judgement {judgement_name}"
@@ -537,16 +551,117 @@ def check_matrix(r: Runner) -> None:
                     problems.append("acts is not false")
                 if record["layers"]["floor"]["status"] != ("unusable" if floor_name == "missing" else "usable"):
                     problems.append(f"floor layer {record['layers']['floor']['status']}")
-                if bool(proc.stdout) != (mode != "always"):
-                    problems.append("a comment printed in always, or none in another mode")
+                if not proc.stdout:
+                    problems.append("no comment")
                 if mode == "shadow":
                     if "changes nothing" not in record["reasons"][0] or "changes nothing" not in proc.stdout:
                         problems.append("shadow does not state that it changes nothing")
                     if not proc.stdout.startswith("### Shadow record: landing\n"):
                         problems.append("shadow heading")
-                elif mode != "always" and not proc.stdout.startswith("### Landing decision\n"):
+                elif not proc.stdout.startswith("### Landing decision\n"):
                     problems.append("heading")
                 T.check(name, not problems, "; ".join(problems))
+    for floor_name in ("clean", "hit", "missing"):
+        name = f"matrix dangerously-auto, floor {floor_name}"
+        ctx = r.context("dangerously-auto")
+        verdict = None if floor_name == "missing" else verdict_for(ctx, HIT if floor_name == "hit" else {})
+        proc, record, _, _ = r.run(ctx, verdict, None)
+        if not T.check(f"{name}: a record", usable_record(record), proc.stderr.strip()):
+            continue
+        want = "auto" if floor_name == "clean" else "human"
+        judged = record["layers"]["judgement"]
+        lines = proc.stdout.splitlines()
+        problems = []
+        if (record["version"], record["mode"]) != (5, "dangerously-auto"):
+            problems.append(f"version {record['version']}, mode {record['mode']}")
+        if (record["would_be"], record["effective"]) != (want, want):
+            problems.append(f"would_be {record['would_be']}, effective {record['effective']}, not {want}")
+        if proc.returncode != (0 if want == "auto" else 1):
+            problems.append(f"exit {proc.returncode}")
+        if judged != {
+            "status": "not-run",
+            "problems": [],
+            "stage": "landing",
+            "path": "",
+            "sha256": None,
+            "confidence": None,
+            "band": None,
+            "hard_triggers": [],
+            "doubts": [],
+            "reasons": [],
+        }:
+            problems.append(f"judgement layer {judged}")
+        if "judgement: not run" not in record["reasons"] or not record["reasons"][0].startswith(
+            "mode dangerously-auto:"
+        ):
+            problems.append(f"reasons {record['reasons']}")
+        if not (
+            lines
+            and lines[0] == "### Landing decision"
+            and any(line.startswith("Mode `dangerously-auto`.") for line in lines)
+            and "- **Judgement:** not run: mode `dangerously-auto` runs no landing stage and decides on the floor."
+            in lines
+            and not any(line.startswith("- **Confidence:**") for line in lines)
+        ):
+            problems.append("the comment does not state the mode and that no landing stage ran")
+        if "judgement not run" not in proc.stderr:
+            problems.append(f"stderr {proc.stderr!r}")
+        T.check(name, not problems, "; ".join(problems))
+
+
+def check_modes(r: Runner) -> None:
+    """human runs no decision; dangerously-auto refuses the landing stage's arguments; shadow needs --landing."""
+    cases = [
+        ("human without --landing", "human", [], "mode human: the landing decision does not run"),
+        ("human with --landing", "human", ["--landing", "L"], "mode human: the landing decision does not run"),
+        ("dangerously-auto with --landing", "dangerously-auto", ["--landing", "L"], "runs no landing stage"),
+        (
+            "dangerously-auto with --landing-model",
+            "dangerously-auto",
+            ["--landing-model", "opus"],
+            "runs no landing stage",
+        ),
+        ("shadow without --landing", "shadow", [], "missing --landing"),
+    ]
+    landing = r.sb.write("landing.md", JUDGEMENTS["at"])
+    for name, mode, extra, reason in cases:
+        ctx = r.context(mode)
+        extra = [landing if word == "L" else word for word in extra]
+        argv = [
+            "--pr",
+            str(PR),
+            "--components",
+            ",".join(COMPONENTS),
+            "--plan",
+            ctx["plan"],
+            "--base",
+            ctx["base"],
+            "--head",
+            ctx["head"],
+            "--facts",
+            ctx["facts"],
+            *extra,
+        ]
+        proc, record = r.sb.run(argv)
+        stderr = proc.stderr.strip().splitlines()
+        T.check(
+            f"modes: {name} exits 2 with no record and the reason",
+            proc.returncode == 2
+            and record is None
+            and proc.stdout == ""
+            and len(stderr) == 1
+            and reason in stderr[0],
+            f"exit {proc.returncode}, record {record!r}, stderr {stderr}",
+        )
+    for old, new in (("always", "human"), ("never", "dangerously-auto")):
+        ctx = r.context(f"mode-{old}")
+        proc, record, _, _ = r.run(ctx, verdict_for(ctx), JUDGEMENTS["at"])
+        stderr = proc.stderr.strip()
+        T.check(
+            f"modes: the old {old} is an invalid config naming {new}",
+            proc.returncode == 2 and record is None and stderr.endswith(f"; {old} is now {new}"),
+            stderr,
+        )
 
 
 def check_reasons(r: Runner) -> None:
@@ -667,7 +782,7 @@ def check_bindings(r: Runner) -> None:
             edit(setting("merge_base", other)),
             "the floor verdict's merge_base does not match the merge base",
         ),
-        ("verdict mode", edit(setting("mode", "always")), "the floor verdict's mode does not match the base config"),
+        ("verdict mode", edit(setting("mode", "human")), "the floor verdict's mode does not match the base config"),
         (
             "verdict components",
             edit(setting("components", ["agents"])),
@@ -732,7 +847,7 @@ def check_bindings(r: Runner) -> None:
         ),
     ]
     for name, make, problem in cases:
-        for mode in ("judged", "never"):
+        for mode in ("judged", "dangerously-auto"):
             ctx = r.context(mode)
             proc, record, _, _ = r.run(ctx, make(ctx), good)
             ok = (
@@ -763,7 +878,7 @@ def check_bindings(r: Runner) -> None:
         ("facts not JSON", b"{not json", "the facts file is not strict JSON"),
     ]
     for name, facts, problem in facts_cases:
-        for mode in ("judged", "never"):
+        for mode in ("judged", "dangerously-auto"):
             ctx = r.context(mode, facts)
             proc, record, _, _ = r.run(ctx, verdict_for(ctx), good)
             ok = (
@@ -786,7 +901,7 @@ def check_bindings(r: Runner) -> None:
     )
     T.check("bindings: a landing document that is not UTF-8", ok, proc.stderr.strip())
 
-    ctx = r.context("never")
+    ctx = r.context("dangerously-auto")
     proc, record, _, _ = r.run(ctx, verdict_for(ctx, {"footprint": ["the footprint is missing"]}, skip_diff=True), good)
     ok = (
         usable_record(record)
@@ -890,7 +1005,7 @@ def check_record(r: Runner, real: dict) -> None:
     T.check("record: subject keys in order", list(subject) == SUBJECT_KEYS, json.dumps(list(subject)))
     T.check(
         "record: tool, version and approval",
-        (record["tool"], record["version"], record["approval"]) == ("mintswarm-landing-decision", 4, "landing"),
+        (record["tool"], record["version"], record["approval"]) == ("mintswarm-landing-decision", 5, "landing"),
     )
     T.check(
         "record: subject",
@@ -1011,7 +1126,7 @@ def check_comment(r: Runner, real: dict) -> None:
         proc.stdout,
     )
 
-    ctx = r.context("never")
+    ctx = r.context("judged")
     proc, record, _, _ = r.run(ctx, None, None)
     lines = proc.stdout.splitlines()
     T.check(
@@ -1290,6 +1405,8 @@ def build_bases(sb: Sandbox, real: dict) -> dict:
 
     for mode in MODES:
         variant(mode, landing(mode=mode))
+    for old in ("always", "never"):
+        variant(f"mode-{old}", landing(mode=old))
     variant("judged-90", landing(mode="judged", min_confidence=90))
     variant(
         "override",
@@ -1315,6 +1432,7 @@ def main() -> int:
         bases = build_bases(sb, real)
         runner = Runner(sb, bases)
         check_matrix(runner)
+        check_modes(runner)
         check_reasons(runner)
         check_authority(runner)
         check_threshold(runner)

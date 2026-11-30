@@ -10,9 +10,9 @@ use super::{AUTHORITY_TRIGGERS, code_list, span, span_of};
 use crate::json;
 use crate::plan_decision::envelope::band_name;
 use crate::plan_decision::hit_rules;
+use crate::plan_floor::RULES;
 use crate::plan_floor::footprint::{Dependency, Footprint};
 use crate::plan_floor::rules::{Package, get, parse_screen};
-use crate::plan_floor::{RULES, mode_name};
 
 fn is_usable(layer: &FloorLayer) -> bool {
     layer.status == LayerStatus::Usable
@@ -240,7 +240,8 @@ pub fn package_rows(screen: Option<&str>, footprint: Option<&Footprint>) -> Vec<
 }
 
 /// The auto-approval comment: `comment`. `glossary` is the glossary part,
-/// [`glossary_part`](super::glossary::glossary_part), a paragraph after the rows.
+/// [`glossary_part`](super::glossary::glossary_part), a paragraph after the rows. With a `not-run`
+/// judgement, under `dangerously-auto`, one Assessment row says so in place of the judgement rows.
 pub fn comment(record: &DecisionRecord, packages: &[String], glossary: &[String]) -> String {
     let floor = &record.layers.floor;
     let judgement = &record.layers.judgement;
@@ -252,19 +253,26 @@ pub fn comment(record: &DecisionRecord, packages: &[String], glossary: &[String]
         String::new(),
         format!(
             "- **Mode:** `{}`, base commit `{}`",
-            mode_name(record.mode),
+            record.mode.name(),
             record.subject.base.commit.0
         ),
         format!("- **Floor:** {}", floor_line(floor)),
     ];
     lines.extend(packages.iter().cloned());
-    lines.extend(judgement_rows(judgement, record.min_confidence, ""));
-    lines.push(format!(
-        "- **Assessment:** {}, judged by {} with {}",
-        span(&judgement.artifact),
-        span(&judgement.harness),
-        span(&judgement.model)
-    ));
+    if judgement.status == LayerStatus::NotRun {
+        lines.push(format!(
+            "- **Assessment:** not run: mode `{}` approves on a clean floor alone.",
+            record.mode.name()
+        ));
+    } else {
+        lines.extend(judgement_rows(judgement, record.min_confidence, ""));
+        lines.push(format!(
+            "- **Assessment:** {}, judged by {} with {}",
+            span(&judgement.artifact),
+            span(&judgement.harness),
+            span(&judgement.model)
+        ));
+    }
     lines.push(String::new());
     lines.extend(glossary.iter().cloned());
     lines.push(String::new());

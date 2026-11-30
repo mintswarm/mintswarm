@@ -9,7 +9,7 @@ use mintswarm_config::Stage;
 use mintswarm_domain::records::{DecisionRecord, FloorRecord};
 use mintswarm_rules::binding::digest;
 use mintswarm_rules::command::{Command, Hint, PackageKind, PackageRead, Reading, package, read};
-use mintswarm_rules::render::approval::{Package, approval_package};
+use mintswarm_rules::render::approval::{Assessed, Package, approval_package};
 use mintswarm_rules::render::commands;
 use serde_json::Value;
 
@@ -414,12 +414,14 @@ fn approval_package_round_trips() {
         plan_url: "https://example.invalid/plan",
         note: "",
         size: &[],
-        floor: &floor,
         packages: &[],
-        decision: &record,
-        assessment_url: "https://example.invalid/assessment",
-        decision_url: "https://example.invalid/decision",
-        shadow_url: None,
+        assessed: Some(Assessed {
+            floor: &floor,
+            decision: &record,
+            assessment_url: Some("https://example.invalid/assessment"),
+            decision_url: "https://example.invalid/decision",
+            shadow_url: None,
+        }),
         commands: Some(&section),
     });
     assert_eq!(

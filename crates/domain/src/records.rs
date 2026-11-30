@@ -159,13 +159,39 @@ pub struct RuleResult {
 }
 
 /// An approval mode, as `pipeline.plan.approval.mode` and `pipeline.landing.mode` name it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+///
+/// It has no default: whoever needs a mode reads it from the config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Mode {
-    Always,
+    /// A person decides; no floor, assessment or decision runs.
+    Human,
+    /// The floor, the assessment and the decision run and are recorded, while a person decides.
     Shadow,
+    /// The floor and the assessment decide, within their limits.
     Judged,
-    Never,
+    /// The floor runs and the assessment does not: a clean floor approves without a person.
+    DangerouslyAuto,
+}
+
+impl Mode {
+    /// Every mode, in the order the config's error lists them.
+    pub const ALL: [Mode; 4] = [
+        Mode::Human,
+        Mode::Shadow,
+        Mode::Judged,
+        Mode::DangerouslyAuto,
+    ];
+
+    /// The mode's name, as the config and the records write it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Mode::Human => "human",
+            Mode::Shadow => "shadow",
+            Mode::Judged => "judged",
+            Mode::DangerouslyAuto => "dangerously-auto",
+        }
+    }
 }
 
 /// The plan floor's verdict, `plan-approval/floor.py`.
@@ -203,10 +229,12 @@ pub enum Decision {
 
 /// Whether a decision layer's input could be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum LayerStatus {
     Usable,
     Unusable,
+    /// The layer did not run: the judgement under `dangerously-auto`.
+    NotRun,
 }
 
 /// An assessment's confidence band.
@@ -353,7 +381,7 @@ pub struct MaintainerDecision {
 
 impl DecisionRecord {
     pub const TOOL: &'static str = "mintswarm-approval-decision";
-    pub const VERSION: u32 = 3;
+    pub const VERSION: u32 = 4;
 }
 
 /// The kind of a kept round.

@@ -12,8 +12,12 @@
 //! doubts, and its Floor row names the hit rules without their reasons. The decision record and
 //! the shadow record it links carry those.
 //!
+//! Under plan mode `human` no floor, assessment or decision runs: the package has no Floor or
+//! Confidence row, and its Mode line says a person decides. Under `dangerously-auto` its
+//! Confidence row says no assessment ran.
+//!
 //! [`shadow_record_link`], [`decision_link`] and [`judged_decision`] read a package's Mode line
-//! back: the links it carries and the decision plan approval judged.
+//! back: the links it carries and the decision plan approval judged. A `human` package has none.
 
 use mintswarm_domain::records::{Decision, DecisionRecord, FloorRecord, LayerStatus, Verdict};
 
@@ -23,7 +27,6 @@ use crate::binding::digest;
 use crate::command::PackageKind;
 use crate::markdown::py_strip;
 use crate::plan_decision::envelope::band_name;
-use crate::plan_floor::mode_name;
 
 /// The fewest and the most bullets a usable TL;DR holds.
 const TLDR_BULLETS: std::ops::RangeInclusive<usize> = 3..=6;
@@ -189,6 +192,23 @@ pub fn shadow_record(comment: &str, artifacts: &Artifacts<'_>) -> String {
     )
 }
 
+/// What the floor, the assessment and the decision gave, for a package under any mode but
+/// `human`.
+#[derive(Clone, Copy, Debug)]
+pub struct Assessed<'a> {
+    /// The floor verdict the package reports.
+    pub floor: &'a FloorRecord,
+    /// The decision record.
+    pub decision: &'a DecisionRecord,
+    /// The `Plan assessment` artifact's URL; none under `dangerously-auto`, which runs no
+    /// assessment.
+    pub assessment_url: Option<&'a str>,
+    /// The decision artifact's URL.
+    pub decision_url: &'a str,
+    /// The shadow record's URL, in `shadow` mode.
+    pub shadow_url: Option<&'a str>,
+}
+
 /// What an approval package is made of.
 #[derive(Clone, Copy, Debug)]
 pub struct Package<'a> {
@@ -204,21 +224,17 @@ pub struct Package<'a> {
     /// The lines `size.py plan` printed, or the line saying the size could not be read; none
     /// when the session has no size.
     pub size: &'a [&'a str],
-    /// The floor verdict the package reports.
-    pub floor: &'a FloorRecord,
     /// The Package rows of the declared packages.
     pub packages: &'a [String],
-    /// The decision record.
-    pub decision: &'a DecisionRecord,
-    /// The `Plan assessment` artifact's URL.
-    pub assessment_url: &'a str,
-    /// The decision artifact's URL.
-    pub decision_url: &'a str,
-    /// The shadow record's URL, in `shadow` mode.
-    pub shadow_url: Option<&'a str>,
+    /// The floor, assessment and decision; `None` under plan mode `human`, where none runs.
+    pub assessed: Option<Assessed<'a>>,
     /// The Commands section, when the session gives one: its lines, each ending in a newline.
     pub commands: Option<&'a str>,
 }
+
+/// The Mode line of a package under plan mode `human`.
+pub const HUMAN_MODE_LINE: &str =
+    "- **Mode `human`:** a person decides; no floor, assessment or decision ran.";
 
 fn decision_name(decision: Decision) -> &'static str {
     match decision {
@@ -245,8 +261,9 @@ fn reason_text(reason: &str) -> String {
 
 /// The approval package: the marker and `Plan sha256:` lines, the heading, the TL;DR and plan
 /// links, the session's note, the size lines, the floor's hit rules, the Package rows, the band
-/// and confidence with the authority triggers listed and the assessment's reason, the mode and decision with their artifacts, and
-/// the Commands section.
+/// and confidence with the authority triggers listed and the assessment's reason, the mode and
+/// decision with their artifacts, and the Commands section. Under plan mode `human` the Floor and
+/// Confidence rows are left out and the Mode line is [`HUMAN_MODE_LINE`].
 pub fn approval_package(package: &Package<'_>) -> String {
     let mut out = format!(
         "{}\n{}\n\n## Approval package: plan\n\n- **[TL;DR]({})** · **[Plan]({})**\n",
@@ -260,7 +277,28 @@ pub fn approval_package(package: &Package<'_>) -> String {
         out.push_str(line);
         out.push('\n');
     }
-    let hits: Vec<&str> = package
+    match &package.assessed {
+        Some(assessed) => assessed_rows(&mut out, package.packages, assessed),
+        None => {
+            for row in package.packages {
+                out.push_str(row);
+                out.push('\n');
+            }
+            out.push_str(HUMAN_MODE_LINE);
+            out.push('\n');
+        }
+    }
+    if let Some(commands) = package.commands {
+        out.push('\n');
+        out.push_str(commands);
+    }
+    out
+}
+
+/// The Floor row, the Package rows, the Confidence row and the Mode line of a package whose floor
+/// ran.
+fn assessed_rows(out: &mut String, packages: &[String], assessed: &Assessed<'_>) {
+    let hits: Vec<&str> = assessed
         .floor
         .rules
         .iter()
@@ -273,28 +311,30 @@ pub fn approval_package(package: &Package<'_>) -> String {
         code_list(hits)
     };
     out.push_str(&format!("- **Floor:** {floor}.\n"));
-    for row in package.packages {
+    for row in packages {
         out.push_str(row);
         out.push('\n');
     }
-    let judgement = &package.decision.layers.judgement;
+    let record = assessed.decision;
+    let judgement = &record.layers.judgement;
+    let link = assessed
+        .assessment_url
+        .map_or_else(String::new, |url| format!(" ([Plan assessment]({url}))"));
     let confidence = match (judgement.status, judgement.band, judgement.confidence) {
+        (LayerStatus::NotRun, _, _) => {
+            format!("- **Confidence: not run** (mode `{}`)", record.mode.name())
+        }
         (LayerStatus::Usable, Some(band), Some(confidence)) => format!(
-            "- **Confidence: {} · {confidence}**{} ([Plan assessment]({})): {}",
+            "- **Confidence: {} · {confidence}**{}{link}: {}",
             band_name(band),
             requires_maintainer(judgement),
-            package.assessment_url,
             reason_text(judgement.reasons.first().map_or("", String::as_str))
         ),
-        _ => format!(
-            "- **Confidence: unusable** ([Plan assessment]({}))",
-            package.assessment_url
-        ),
+        _ => format!("- **Confidence: unusable**{link}"),
     };
     out.push_str(&confidence);
     out.push('\n');
-    let record = package.decision;
-    let shadow = package
+    let shadow = assessed
         .shadow_url
         .map_or_else(String::new, |url| format!(", [shadow record]({url})"));
     let judged = if record.judged_decision == record.decision {
@@ -307,15 +347,10 @@ pub fn approval_package(package: &Package<'_>) -> String {
     };
     out.push_str(&format!(
         "- **Mode `{}`:** decision **{}**{judged} ([decision]({}){shadow}).\n",
-        mode_name(record.mode),
+        record.mode.name(),
         decision_name(record.decision),
-        package.decision_url
+        assessed.decision_url
     ));
-    if let Some(commands) = package.commands {
-        out.push('\n');
-        out.push_str(commands);
-    }
-    out
 }
 
 /// What opens a package's Mode line, before the mode's name.

@@ -7,14 +7,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mintswarm_domain::records::{Decision, DecisionRecord, FloorRecord, Mode};
+use mintswarm_domain::records::{Decision, DecisionRecord, FloorRecord, LayerStatus, Mode};
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::plan_floor::footprint;
 use mintswarm_rules::render::approval::{
-    Artifacts, Package, TldrError, approval_package, decision_link, judged_decision, shadow_record,
-    shadow_record_link, tldr, tldr_comment,
+    Artifacts, Assessed, HUMAN_MODE_LINE, Package, TldrError, approval_package, decision_link,
+    judged_decision, shadow_record, shadow_record_link, tldr, tldr_comment,
 };
-use mintswarm_rules::render::comment::{package_rows, shadow_comment};
+use mintswarm_rules::render::comment::{comment, package_rows, shadow_comment};
 use mintswarm_rules::render::{SPAN_LIMIT, SPAN_MARK, inert, is_removed, span};
 use serde_json::Value;
 
@@ -124,12 +124,14 @@ fn session_bodies(job: &Value) -> (String, String) {
         plan_url: url("plan"),
         note: text(job, "note"),
         size: &[],
-        floor: &floor,
         packages: &[],
-        decision: &record,
-        assessment_url: url("assessment"),
-        decision_url: url("decision"),
-        shadow_url: Some(url("shadow")),
+        assessed: Some(Assessed {
+            floor: &floor,
+            decision: &record,
+            assessment_url: Some(url("assessment")),
+            decision_url: url("decision"),
+            shadow_url: Some(url("shadow")),
+        }),
         commands: None,
     });
     (shadow, package)
@@ -173,12 +175,14 @@ fn the_package_lists_the_authority_triggers() {
             plan_url: url("plan"),
             note: text(job, "note"),
             size: &[],
-            floor: &floor,
             packages: &[],
-            decision: record,
-            assessment_url: url("assessment"),
-            decision_url: url("decision"),
-            shadow_url: Some(url("shadow")),
+            assessed: Some(Assessed {
+                floor: &floor,
+                decision: record,
+                assessment_url: Some(url("assessment")),
+                decision_url: url("decision"),
+                shadow_url: Some(url("shadow")),
+            }),
             commands: None,
         });
         package
@@ -358,12 +362,14 @@ fn package_in(mode: Mode, decision: Decision, judged: Decision) -> String {
         plan_url: "https://example.test/plan",
         note: text(job, "note"),
         size: &[],
-        floor: &floor,
         packages: &[],
-        decision: &record,
-        assessment_url: "https://example.test/assessment",
-        decision_url: "https://example.test/issues/7/artifacts/5",
-        shadow_url: None,
+        assessed: Some(Assessed {
+            floor: &floor,
+            decision: &record,
+            assessment_url: Some("https://example.test/assessment"),
+            decision_url: "https://example.test/issues/7/artifacts/5",
+            shadow_url: None,
+        }),
         commands: None,
     })
 }
@@ -380,8 +386,8 @@ fn a_judged_package_has_no_shadow_record_link() {
 }
 
 #[test]
-fn an_always_package_reads_its_differing_judged_decision() {
-    let body = package_in(Mode::Always, Decision::Human, Decision::Auto);
+fn a_shadow_package_reads_its_differing_judged_decision() {
+    let body = package_in(Mode::Shadow, Decision::Human, Decision::Auto);
     assert!(body.contains("`judged_decision` **auto**"), "{body}");
     assert_eq!(judged_decision(&body), Some(Decision::Auto));
     assert_eq!(
@@ -403,4 +409,112 @@ fn a_body_that_is_no_package_reads_as_none() {
         assert_eq!(decision_link(body), None, "{body:?}");
         assert_eq!(judged_decision(body), None, "{body:?}");
     }
+}
+
+/// The first session job's record, under `dangerously-auto`: a `not-run` judgement, as the
+/// decision writes it, and `auto` on both decisions.
+fn dangerously_auto_record() -> DecisionRecord {
+    let job = &fixture("plan_session.jsonl")[0];
+    let mut record: DecisionRecord =
+        serde_json::from_str(text(job, "decision")).expect("a decision record");
+    record.mode = Mode::DangerouslyAuto;
+    record.decision = Decision::Auto;
+    record.judged_decision = Decision::Auto;
+    let judgement = &mut record.layers.judgement;
+    judgement.status = LayerStatus::NotRun;
+    judgement.path = String::new();
+    judgement.sha256 = None;
+    judgement.artifact = String::new();
+    judgement.harness = String::new();
+    judgement.model = String::new();
+    judgement.as_configured = false;
+    judgement.confidence = None;
+    judgement.band = None;
+    judgement.doubts = Vec::new();
+    judgement.reasons = Vec::new();
+    record
+}
+
+#[test]
+fn a_human_package_has_no_floor_confidence_or_decision() {
+    let job = &fixture("plan_session.jsonl")[0];
+    let rows = ["- **Package:** `left-pad` in `web/package.json`: no screen record".to_owned()];
+    let body = approval_package(&Package {
+        plan: text(job, "plan").as_bytes(),
+        tldr_url: "https://example.test/tldr",
+        plan_url: "https://example.test/plan",
+        note: text(job, "note"),
+        size: &["- **Size:** S"],
+        packages: &rows,
+        assessed: None,
+        commands: None,
+    });
+    let lines: Vec<&str> = body.lines().collect();
+    assert!(lines.contains(&HUMAN_MODE_LINE), "{body}");
+    assert!(lines.contains(&rows[0].as_str()), "{body}");
+    assert!(lines.contains(&"- **Size:** S"), "{body}");
+    assert!(!body.contains("- **Floor:"), "{body}");
+    assert!(!body.contains("- **Confidence"), "{body}");
+    assert_eq!(decision_link(&body), None);
+    assert_eq!(judged_decision(&body), None);
+    assert_eq!(shadow_record_link(&body), None);
+}
+
+#[test]
+fn a_dangerously_auto_package_states_the_mode_and_the_judgement_not_run() {
+    let job = &fixture("plan_session.jsonl")[0];
+    let record = dangerously_auto_record();
+    let floor: FloorRecord = serde_json::from_str(text(job, "floor")).expect("a floor record");
+    let body = approval_package(&Package {
+        plan: text(job, "plan").as_bytes(),
+        tldr_url: "https://example.test/tldr",
+        plan_url: "https://example.test/plan",
+        note: text(job, "note"),
+        size: &[],
+        packages: &[],
+        assessed: Some(Assessed {
+            floor: &floor,
+            decision: &record,
+            assessment_url: None,
+            decision_url: "https://example.test/issues/7/artifacts/5",
+            shadow_url: None,
+        }),
+        commands: None,
+    });
+    let lines: Vec<&str> = body.lines().collect();
+    assert!(
+        lines.contains(&"- **Confidence: not run** (mode `dangerously-auto`)"),
+        "{body}"
+    );
+    assert!(
+        lines.contains(
+            &"- **Mode `dangerously-auto`:** decision **auto** \
+              ([decision](https://example.test/issues/7/artifacts/5))."
+        ),
+        "{body}"
+    );
+    assert!(!body.contains("Plan assessment"), "{body}");
+    assert_eq!(judged_decision(&body), Some(Decision::Auto));
+}
+
+#[test]
+fn a_dangerously_auto_comment_says_no_assessment_ran() {
+    let record = dangerously_auto_record();
+    let body = comment(&record, &[], &[]);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines[0], "### Plan approved without a human");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("- **Mode:** `dangerously-auto`, base commit `")),
+        "{body}"
+    );
+    assert!(
+        lines.contains(
+            &"- **Assessment:** not run: mode `dangerously-auto` approves on a clean floor alone."
+        ),
+        "{body}"
+    );
+    assert!(!body.contains("- **Confidence:**"), "{body}");
+    assert!(!body.contains("- **Hard triggers:**"), "{body}");
 }

@@ -5,7 +5,10 @@
 //! [`super::plan_args`], builds the floor's bundle from a [`FreshStore`] as
 //! [`super::plan_floor`] does, reads the floor verdict and the assessment, applies
 //! [`mintswarm_rules::plan_decision::decide`], writes `decision.json` atomically, prints the
-//! `decision:` line to stderr and the comment, when there is one, to stdout. The glossary files
+//! `decision:` line to stderr, after a `warning: ` line for each mode the config
+//! sets to `dangerously-auto`, and the comment, when there is one, to stdout. The four assessment
+//! arguments are given together or not at all: required under `shadow` and `judged`, refused
+//! under `dangerously-auto`, which runs no assessment. The glossary files
 //! the auto-approval comment lists the plan's changes against are read from the same store at
 //! the base ([`glossary_files`]); a store that cannot read them leaves the comment saying so.
 //! The arguments, files, stdout and exit codes follow `decision.py`; an unusable run's stderr is
@@ -19,9 +22,9 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-use mintswarm_domain::records::{Band, Decision, LayerStatus, Mode, Verdict as RuleVerdict};
+use mintswarm_domain::records::{Band, Decision, LayerStatus, Verdict as RuleVerdict};
 use mintswarm_rules::exit::{Outcome, Unusable};
-use mintswarm_rules::plan_decision::{self, Input, Inputs};
+use mintswarm_rules::plan_decision::{self, Assessment, Input, Inputs};
 
 use super::plan_args::{self, Spec};
 use super::plan_floor::{self, git_probe, remove_stale};
@@ -30,8 +33,8 @@ use crate::exec::git::{Documents, FreshStore, glossary_files, plan_floor_bundle}
 
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool plan-decision --issue N --components NAMES \
-                         --plan PATH --issue-document PATH --analysis PATH --assessment PATH \
-                         --assessment-artifact REF --base REF --harness NAME --model NAME \
+                         --plan PATH --issue-document PATH --analysis PATH [--assessment PATH \
+                         --assessment-artifact REF --harness NAME --model NAME] --base REF \
                          [--screen PATH]";
 
 /// The record, relative to the working directory.
@@ -45,16 +48,26 @@ const SPEC: Spec = Spec {
         "--plan",
         "--issue-document",
         "--analysis",
+        "--base",
+    ],
+    optional: &[
         "--assessment",
         "--assessment-artifact",
-        "--base",
         "--harness",
         "--model",
+        "--screen",
     ],
-    optional: &["--screen"],
     usage: USAGE,
     issue: true,
 };
+
+/// The assessment arguments, given together or not at all, in the order a missing one is named.
+const ASSESSMENT: [&str; 4] = [
+    "--assessment",
+    "--assessment-artifact",
+    "--harness",
+    "--model",
+];
 
 /// Runs the tool on `argv`, the arguments after `tool plan-decision` exactly as given, in the
 /// working directory `cwd`, writing what it reports to `stdout` and `stderr`. Failures to write
@@ -66,7 +79,10 @@ pub fn run(
     stderr: &mut impl Write,
 ) -> Outcome {
     match decision(argv, cwd) {
-        Ok((line, comment, outcome)) => {
+        Ok((warnings, line, comment, outcome)) => {
+            for warning in warnings {
+                let _ = writeln!(stderr, "warning: {warning}");
+            }
             let _ = writeln!(stderr, "{line}");
             if let Some(comment) = comment {
                 let _ = stdout.write_all(comment.as_bytes());
@@ -81,8 +97,12 @@ pub fn run(
     }
 }
 
-/// The `decision:` line, the comment and the outcome, or why there is no record.
-fn decision(argv: &[OsString], cwd: &Path) -> Result<(String, Option<String>, Outcome), Unusable> {
+/// What a decision reports: the config's warnings, the `decision:` line, the comment and the
+/// outcome.
+type Report = (Vec<String>, String, Option<String>, Outcome);
+
+/// The report, or why there is no record.
+fn decision(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
     if !remove_stale(cwd, RECORD) {
         return Err(Unusable::new(format!(
             "cannot delete the stale record {RECORD}"
@@ -96,6 +116,17 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<(String, Option<String>, Ou
             mintswarm_rules::py::repr_str(issue_text)
         ))
     })?;
+    let given = ASSESSMENT.iter().any(|name| args.get(name).is_some());
+    let missing: Vec<&str> = ASSESSMENT
+        .into_iter()
+        .filter(|name| given && args.get(name).is_none())
+        .collect();
+    if !missing.is_empty() {
+        return Err(Unusable::new(format!(
+            "missing {}; {USAGE}",
+            missing.join(", ")
+        )));
+    }
     let components = args.components();
     let documents = Documents {
         plan: args.required("--plan").to_owned(),
@@ -117,17 +148,21 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<(String, Option<String>, Ou
     drop(fresh);
 
     let verdict = read_input(&cwd.join(plan_floor::VERDICT));
-    let assessment_path = args.required("--assessment");
-    let assessment = read_input(&cwd.join(assessment_path));
+    let assessment_path = args.get("--assessment");
+    let assessment = assessment_path.map(|path| read_input(&cwd.join(path)));
     let decided = plan_decision::decide(&Inputs {
         bundle: &bundle,
         issue,
         verdict: as_input(&verdict),
-        assessment_path,
-        assessment: as_input(&assessment),
-        artifact: args.required("--assessment-artifact"),
-        harness: args.required("--harness"),
-        model: args.required("--model"),
+        assessment: assessment_path
+            .zip(assessment.as_ref())
+            .map(|(path, read)| Assessment {
+                path,
+                input: as_input(read),
+                artifact: args.required("--assessment-artifact"),
+                harness: args.required("--harness"),
+                model: args.required("--model"),
+            }),
         glossary: glossary.as_deref(),
     })?;
     write_both(&[(cwd.join(RECORD), decided.text())])
@@ -141,6 +176,7 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<(String, Option<String>, Ou
     };
     let judgement = &record.layers.judgement;
     let judged_as = match (judgement.status, judgement.band, judgement.confidence) {
+        (LayerStatus::NotRun, _, _) => "not run".to_owned(),
         (LayerStatus::Usable, Some(band), Some(confidence)) => {
             format!("{} {confidence}", band_name(band))
         }
@@ -149,10 +185,11 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<(String, Option<String>, Ou
     let line = format!(
         "decision: {} (mode {}, floor {floor}, judgement {judged_as}, judged {})",
         decision_name(record.decision),
-        mode_name(record.mode),
+        record.mode.name(),
         decision_name(record.judged_decision),
     );
     Ok((
+        decided.warnings().to_vec(),
         line,
         decided.comment().map(str::to_owned),
         decided.outcome(),
@@ -187,15 +224,6 @@ fn decision_name(decision: Decision) -> &'static str {
     match decision {
         Decision::Auto => "auto",
         Decision::Human => "human",
-    }
-}
-
-fn mode_name(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Always => "always",
-        Mode::Shadow => "shadow",
-        Mode::Judged => "judged",
-        Mode::Never => "never",
     }
 }
 

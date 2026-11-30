@@ -66,7 +66,7 @@ pipeline:
         paths: ["widgets/secret/**"]
       limits: { files: 3, lines: 100, new_files: 2 }
   landing:
-    mode: never
+    mode: dangerously-auto
     footprint: { lines_factor: 1 }
 """
 

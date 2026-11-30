@@ -7,9 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use mintswarm_config::{
-    Error as ConfigError, Mode as ConfigMode, RepoConfig, load_repo_config, shlex_split,
-};
+use mintswarm_config::{Error as ConfigError, RepoConfig, load_repo_config, shlex_split};
 use mintswarm_domain::records::{ExpectedJudge, Mode};
 use serde_json::Value;
 
@@ -50,6 +48,8 @@ pub struct View {
     /// `(gate name, word)` for every word of every `pipeline.gates.run` command, and each word
     /// joined to the directories of the command's earlier `cd`s.
     pub gate_words: Vec<(String, String)>,
+    /// The config's warnings, [`RepoConfig::warnings`].
+    pub warnings: Vec<String>,
 }
 
 impl View {
@@ -185,12 +185,7 @@ pub fn view(bytes: &[u8], components: &[String]) -> Result<View, Unusable> {
     Ok(View {
         paths,
         shared,
-        mode: match approval.mode {
-            ConfigMode::Always => Mode::Always,
-            ConfigMode::Shadow => Mode::Shadow,
-            ConfigMode::Judged => Mode::Judged,
-            ConfigMode::Never => Mode::Never,
-        },
+        mode: approval.mode,
         min_confidence: approval.min_confidence,
         expected_judge: expected_judge(value),
         rh_components: approval.require_human.components.clone(),
@@ -200,6 +195,7 @@ pub fn view(bytes: &[u8], components: &[String]) -> Result<View, Unusable> {
         non_production: config.non_production().to_vec(),
         tests,
         gate_words,
+        warnings: config.warnings(),
     })
 }
 

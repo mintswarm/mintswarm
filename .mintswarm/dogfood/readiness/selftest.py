@@ -269,7 +269,7 @@ def ready_config() -> dict:
                 "report": {"formats": ["ctrf", "junit"]},
             },
             "landing": {
-                "mode": "always",
+                "mode": "human",
                 "require_human": {"paths": [".mintswarm/**", ".claude/**", "AGENTS.md", "CLAUDE.md"]},
                 "footprint": {"lines_factor": 1.5},
             },

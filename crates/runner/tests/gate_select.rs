@@ -21,9 +21,9 @@ fn config(extra: &str) -> String {
     format!(
         "components: {{}}\n\
          pipeline:\n  \
-           plan:\n    approval:\n      mode: always\n      \
+           plan:\n    approval:\n      mode: human\n      \
              limits: {{ files: 10, lines: 500, new_files: 3 }}\n  \
-           landing:\n    mode: always\n    footprint: {{ lines_factor: 1.5 }}\n  \
+           landing:\n    mode: human\n    footprint: {{ lines_factor: 1.5 }}\n  \
            gates:\n    \
              run:\n      \
                - name: whitespace\n        command: \"check whitespace\"\n      \

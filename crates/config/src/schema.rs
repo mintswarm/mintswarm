@@ -72,6 +72,8 @@
 
 use std::collections::BTreeMap;
 
+pub use mintswarm_domain::records::Mode;
+
 use mintswarm_domain::field::{
     FieldMap, FieldMapError, FieldMapSpec, FieldSource, LabelPattern, OptionSpec, SourceSpec,
 };
@@ -86,28 +88,6 @@ use crate::{
     Action, ActionTable, ActionTrust, ActivityRule, Error, Path, People, Stage, StateSettings,
     StatusMode, Trust, TrustMatch, parse_yaml, shlex_split,
 };
-
-/// The plan-approval and landing modes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// A human always decides.
-    Always,
-    /// The checks run and are recorded, while a human decides.
-    Shadow,
-    /// The checks decide, within their limits.
-    Judged,
-    /// No approval is asked.
-    Never,
-}
-
-impl Mode {
-    const NAMES: [(&'static str, Mode); 4] = [
-        ("always", Mode::Always),
-        ("shadow", Mode::Shadow),
-        ("judged", Mode::Judged),
-        ("never", Mode::Never),
-    ];
-}
 
 /// `pipeline.gates.summary`: whether an agent summarises gate failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,6 +413,24 @@ impl RepoConfig {
     /// The validated config, as JSON.
     pub fn value(&self) -> &Value {
         &self.value
+    }
+
+    /// A warning for each of `pipeline.plan.approval.mode` and `pipeline.landing.mode` set to
+    /// `dangerously-auto`, in that order: loading such a config is never silent.
+    pub fn warnings(&self) -> Vec<String> {
+        [
+            ("pipeline.plan.approval.mode", self.plan_approval.mode),
+            ("pipeline.landing.mode", self.landing.mode),
+        ]
+        .into_iter()
+        .filter(|(_, mode)| *mode == Mode::DangerouslyAuto)
+        .map(|(key, _)| {
+            format!(
+                "{key} is dangerously-auto: no assessment runs, and a clean floor approves \
+                 without a person"
+            )
+        })
+        .collect()
     }
 
     /// `pipeline.plan.approval`.
@@ -1181,20 +1179,29 @@ fn check_agents(
     Ok(())
 }
 
+/// The old mode names, refused with the name that replaced each.
+const RENAMED_MODES: [(&str, Mode); 2] =
+    [("always", Mode::Human), ("never", Mode::DangerouslyAuto)];
+
 fn mode(value: Option<&Value>, path: &Path) -> Result<Mode, Error> {
-    let found = value
-        .and_then(Value::as_str)
-        .and_then(|name| Mode::NAMES.iter().find(|(known, _)| *known == name));
-    match found {
-        Some((_, mode)) => Ok(*mode),
-        None => Err(Error::schema(
-            path,
-            format!(
-                "must be one of always, shadow, judged, never, not {}",
-                value.map_or_else(|| "absent".to_owned(), Value::to_string)
-            ),
-        )),
+    let name = value.and_then(Value::as_str);
+    if let Some(mode) = name.and_then(|name| Mode::ALL.into_iter().find(|mode| mode.name() == name))
+    {
+        return Ok(mode);
     }
+    let names = Mode::ALL.map(Mode::name).join(", ");
+    let found = value.map_or_else(|| "absent".to_owned(), Value::to_string);
+    let renamed = name.and_then(|name| RENAMED_MODES.iter().find(|(old, _)| *old == name));
+    Err(Error::schema(
+        path,
+        match renamed {
+            Some((old, new)) => format!(
+                "must be one of {names}, not {found}; {old} is now {}",
+                new.name()
+            ),
+            None => format!("must be one of {names}, not {found}"),
+        },
+    ))
 }
 
 /// `require_human`, absent or null reading as empty, with its components defined.

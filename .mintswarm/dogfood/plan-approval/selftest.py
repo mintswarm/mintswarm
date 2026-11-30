@@ -50,7 +50,11 @@ Checks:
   lines;
 - clean base: a footprint modelled on #20 is clean on every rule, also
   with a `## TL;DR` section after the summary line, and is accepted with
-  `mode: always`, which the verdict records;
+  `mode: dangerously-auto`, which the verdict records, with one stderr
+  warning naming `pipeline.plan.approval.mode`; with
+  `pipeline.landing.mode: dangerously-auto` the one warning names that
+  key; under `mode: human` the floor does not run: exit 2, no verdict and
+  the reason;
 - single-rule hits: each rule hit by a case derived from the clean base,
   and each limit clean at its value and a hit one over; tests/** and
   xtask/** in the tooling component are clean on both require-human
@@ -189,9 +193,10 @@ Checks:
   maintainer`, and `weakens-safeguard` at `needs-review` 62 is `human`;
   each unusable trigger at `safe` 100 and `needs-review` 60, and `blocked`
   with only `credentials`, are unusable, and `blocked` with
-  `criterion-not-met` and `credentials` is usable; under `never`, `blocked`
+  `criterion-not-met` and `credentials` is usable; under `shadow`, `blocked`
   with an unusable and an authority trigger shows the unusable one in the
-  Hard triggers row and the authority one in the Confidence row;
+  shadow record's Hard triggers row and the authority one in its
+  Confidence row;
   AUTHORITY_TRIGGERS here are decision.py's and a subset of HARD_TRIGGERS;
 - thresholds: at `min_confidence` 95, 94 is `human` and 95 `auto`; at 100,
   99 is `human` and 100 `auto`;
@@ -225,8 +230,19 @@ Checks:
   gives a usable floor layer holding its hit and records of assumptions
   only give `auto`, while a record rewritten after the floor ran makes the
   floor layer unusable;
-- decision under `always`, `shadow` and `never`: `human`, `human` with
-  `judged_decision` recorded, and `auto` whatever the layers say;
+- decision under `human`: exit 2 and no record, with or without the
+  assessment arguments, and the reason; under `shadow`: `human` with
+  `judged_decision` recorded, and exit 2 without the assessment arguments;
+  under `dangerously-auto`, run without the assessment arguments: a clean
+  floor gives `auto`, record version 4 with a `not-run` judgement and the
+  auto-approval comment stating the mode with no assessment, a floor hit
+  or a missing verdict gives `human`, stderr holds the warning naming the
+  key before the `decision:` line, which says `judgement not run`, and the
+  assessment arguments, all four or only some, exit 2 with no record;
+  these floor-only runs do not go through `Decider.run`, so
+  `plan_decision.jsonl` records none of them;
+- old mode names: `always` and `never` are unusable input to the floor,
+  each naming its replacement;
 - the comments: the auto-approval comment's heading, floor line,
   Confidence row (the band's display name and score, the authority triggers
   listed, the threshold and the reason), Hard triggers row, one Doubt row
@@ -361,6 +377,7 @@ RUST = os.environ.get("MSW_IMPL", "") == "rust"
 RUST_BIN = resolve_command()
 RUST_TOOLS = {FLOOR: "plan-floor", DECISION: "plan-decision"}
 FLOOR_PREFIX = "plan-floor: " if RUST else "floor.py: "
+DECISION_PREFIX = "plan-decision: " if RUST else "decision.py: "
 # floor.py's line for a failed fetch into the object store: no git error output after it.
 FETCH_FAILED = re.compile(
     r"floor\.py: the fetch from the job repository into a fresh object store failed "
@@ -457,6 +474,14 @@ EXPECTED_NON_PRODUCTION = [
     "**/pnpm-lock.yaml",
     ".claude/agents/msw-*.md",
 ]
+HUMAN_REFUSED = "mode human: the floor does not run"
+
+
+def mode_warning(key: str) -> str:
+    """The warning a config with key set to dangerously-auto gives, after the tool's prefix and `warning: `."""
+    return f"{key} is dangerously-auto: no assessment runs, and a clean floor approves without a person"
+
+
 CLEAN_BASE = {
     "files": ["CONTRIBUTING.md", "docs/architecture/repository-layout.md"],
     "new_files": [],
@@ -509,6 +534,7 @@ HISTORIC = {
     "plan-10.md": ("docs", {"require-human-paths"}),
 }
 DEFAULT = object()  # Runner.run: generate the document
+NO_ASSESSMENT = object()  # Decider.decide: no assessment arguments
 
 
 class SelfTest:
@@ -1006,14 +1032,39 @@ def check_clean_base(r: Runner) -> None:
         and len(results_of(verdict)) == len(RULES),
         proc.stdout,
     )
-    proc, verdict = r.run("always mode", plan_text(), config="always", mode="always")
+    proc, verdict = r.run("dangerously-auto mode", plan_text(), config="dangerously-auto", mode="dangerously-auto")
     T.check(
-        "always mode: accepted, rules evaluated, mode recorded",
+        "dangerously-auto mode: accepted, rules evaluated, mode recorded",
         proc.returncode == 0
         and len(results_of(verdict)) == len(RULES)
         and isinstance(verdict, dict)
-        and verdict.get("mode") == "always",
+        and verdict.get("mode") == "dangerously-auto",
         f"exit {proc.returncode}: {proc.stderr.strip()}",
+    )
+    T.check(
+        "dangerously-auto mode: one warning on stderr, naming the key",
+        proc.stderr.splitlines() == [f"warning: {mode_warning('pipeline.plan.approval.mode')}"],
+        repr(proc.stderr),
+    )
+    proc, verdict = r.run("landing dangerously-auto", plan_text(), config="landing-dangerously-auto")
+    T.check(
+        "landing dangerously-auto: accepted, one warning naming pipeline.landing.mode",
+        proc.returncode == 0
+        and isinstance(verdict, dict)
+        and proc.stderr.splitlines() == [f"warning: {mode_warning('pipeline.landing.mode')}"],
+        f"exit {proc.returncode}: {proc.stderr!r}",
+    )
+    proc, verdict = r.run("shadow mode", plan_text())
+    T.check("shadow mode: no warning", proc.returncode == 0 and proc.stderr == "", repr(proc.stderr))
+    plan = r.sb.write_plan("human mode", plan_text())
+    proc, verdict = r.sb.floor(["--plan", plan, "--components", "docs", "--base", r.commits["human"]])
+    T.check(
+        "human mode: the floor does not run: exit 2, no verdict, the reason",
+        proc.returncode == 2
+        and verdict is None
+        and proc.stdout == ""
+        and proc.stderr.strip() == f"{FLOOR_PREFIX}{HUMAN_REFUSED}",
+        f"exit {proc.returncode}, verdict {'left' if verdict is not None else 'gone'}: {proc.stderr.strip()}",
     )
 
 
@@ -2445,6 +2496,8 @@ def check_unusable_input(sb: Sandbox, commits: dict) -> None:
         "old-shape",
         "unknown-key",
         "mode-sometimes",
+        "mode-always",
+        "mode-never",
         "limit-negative",
         "limit-true",
         "undefined-component",
@@ -2547,6 +2600,15 @@ def check_unusable_input(sb: Sandbox, commits: dict) -> None:
                 proc.stderr.strip() == f"{FLOOR_PREFIX}{messages[name]}",
                 proc.stderr.strip(),
             )
+
+    for old, new in (("always", "human"), ("never", "dangerously-auto")):
+        proc, verdict = sb.floor(["--plan", good, "--components", "docs", "--base", commits[f"mode-{old}"]])
+        T.check(
+            f"unusable config mode-{old}: the reason names {new}",
+            proc.stderr.strip().startswith(f"{FLOOR_PREFIX}config: pipeline.plan.approval.mode")
+            and proc.stderr.strip().endswith(f"; {old} is now {new}"),
+            proc.stderr.strip(),
+        )
 
     if RUST:
         skip_under_rust("unusable yq missing", "runs_no_yq_and_no_python", "crates/runner/tests/plan_approval.rs")
@@ -2952,6 +3014,47 @@ class Decider:
         """verdict: "floor" (the real one), None (missing), a function editing the JSON, or bytes; screen:
         "ctx" (the plan's screen record, if any), None (no --screen) or a path; components: the --components
         value, the one the plan's floor ran with when None."""
+        return self.decide(name, config, plan, verdict, assessment, harness, model, artifact, screen, components)
+
+    def run_floor_only(self, name: str, config: str = "dangerously-auto", plan: str = "clean", verdict="floor"):
+        """decision.py without the assessment arguments, as under dangerously-auto, with its record checked.
+
+        Not through run(), whose every call plan_decision_capture.py records with the assessment arguments."""
+        return self.decide(name, config, plan, verdict, NO_ASSESSMENT, None, None, None, "ctx", None)
+
+    def run_unusable(self, name: str, config: str, plan: str = "clean", extra: list = ()):
+        """decision.py at config, with ctx's documents and the extra arguments, which must exit 2 with no record."""
+        ctx = self.prepare("judged", plan)
+        args = [
+            "--issue",
+            "34",
+            "--components",
+            ctx["components"],
+            "--plan",
+            ctx["plan"],
+            "--issue-document",
+            ctx["issue"],
+            "--analysis",
+            ctx["analysis"],
+            "--base",
+            self.commits[config],
+            *extra,
+        ]
+        record = self.sb.repo / RECORD
+        record.write_text('{"stale": true}\n', encoding="utf-8")
+        proc = self.sb.exec(args, script=DECISION)
+        T.check(
+            f"{name}: exit 2, no record, empty stdout, one stderr line",
+            proc.returncode == 2
+            and not record.exists()
+            and proc.stdout == ""
+            and len(proc.stderr.strip().splitlines()) == 1,
+            f"exit {proc.returncode}, record {'left' if record.exists() else 'gone'}: {proc.stderr.strip()}",
+        )
+        return proc
+
+    def decide(self, name, config, plan, verdict, assessment, harness, model, artifact, screen, components):
+        """run() and run_floor_only(): assessment NO_ASSESSMENT gives no assessment arguments."""
         ctx = self.prepare(config, plan)
         path = self.sb.repo / VERDICT
         path.unlink(missing_ok=True)
@@ -2964,7 +3067,9 @@ class Decider:
         elif verdict is not None:
             path.write_bytes(verdict)
         expected = assessment if isinstance(assessment, dict) else None
-        if assessment is None:
+        if assessment is NO_ASSESSMENT:
+            rel = None
+        elif assessment is None:
             rel = "cases/no-such-assessment.md"
         else:
             content = assessment_text(assessment) if expected is not None else assessment
@@ -2980,17 +3085,11 @@ class Decider:
             ctx["issue"],
             "--analysis",
             ctx["analysis"],
-            "--assessment",
-            rel,
-            "--assessment-artifact",
-            artifact,
             "--base",
             ctx["commit"],
-            "--harness",
-            harness,
-            "--model",
-            model,
         ]
+        if rel is not None:
+            args += ["--assessment", rel, "--assessment-artifact", artifact, "--harness", harness, "--model", model]
         screen = ctx["screen"] if screen == "ctx" else screen
         if screen is not None:
             args += ["--screen", screen]
@@ -3026,7 +3125,7 @@ def check_record(name: str, proc, record, expect: dict, repo: Path) -> bool:
     threshold = CONFIG_MIN_CONFIDENCE.get(expect["config"], 90)
     if list(record) != RECORD_KEYS:
         return T.check(f"{name}: record shape", False, f"keys {list(record)}")
-    if (record["tool"], record["version"], record["approval"]) != ("mintswarm-approval-decision", 3, "plan"):
+    if (record["tool"], record["version"], record["approval"]) != ("mintswarm-approval-decision", 4, "plan"):
         problems.append("tool, version or approval")
     plan_sha = hashlib.sha256((repo / ctx["plan"]).read_bytes()).hexdigest()
     subject = {
@@ -3049,12 +3148,15 @@ def check_record(name: str, proc, record, expect: dict, repo: Path) -> bool:
         return T.check(f"{name}: record shape", False, f"floor layer keys {list(fl)}")
     if list(jd) != JUDGEMENT_LAYER_KEYS:
         return T.check(f"{name}: record shape", False, f"judgement layer keys {list(jd)}")
+    not_run = jd["status"] == "not-run"
+    if not_run != (mode == "dangerously-auto"):
+        problems.append(f"judgement status {jd['status']!r} under mode {mode!r}")
     for label, layer in (("floor", fl), ("judgement", jd)):
-        if layer["status"] not in ("usable", "unusable"):
+        if layer["status"] not in ("usable", "unusable") and not (label == "judgement" and not_run):
             problems.append(f"{label} status {layer['status']!r}")
         if not isinstance(layer["problems"], list) or not all(isinstance(x, str) for x in layer["problems"]):
             problems.append(f"{label} problems not strings")
-        elif (layer["status"] == "usable") == bool(layer["problems"]):
+        elif (layer["status"] != "unusable") == bool(layer["problems"]):
             problems.append(f"{label} {layer['status']} with {len(layer['problems'])} problems")
 
     verdict_path = repo / VERDICT
@@ -3078,19 +3180,33 @@ def check_record(name: str, proc, record, expect: dict, repo: Path) -> bool:
     elif (fl["verdict"], fl["rules"], fl["not_evaluated"]) != (None, [], []):
         problems.append("unusable floor layer holds content")
 
-    assessment = repo / expect["assessment"]
-    assessment_sha = hashlib.sha256(assessment.read_bytes()).hexdigest() if assessment.exists() else None
-    as_configured = {"harness": expect["harness"], "model": expect["model"]} == EXPECTED_JUDGE
-    fixed = {
-        "stage": "assess",
-        "path": expect["assessment"],
-        "sha256": assessment_sha,
-        "artifact": expect["artifact"],
-        "harness": expect["harness"],
-        "model": expect["model"],
-        "expected": EXPECTED_JUDGE,
-        "as_configured": as_configured,
-    }
+    if expect["assessment"] is None:
+        # No assessment arguments: the not-run layer of dangerously-auto.
+        as_configured = False
+        fixed = {
+            "stage": "assess",
+            "path": "",
+            "sha256": None,
+            "artifact": "",
+            "harness": "",
+            "model": "",
+            "expected": EXPECTED_JUDGE,
+            "as_configured": False,
+        }
+    else:
+        assessment = repo / expect["assessment"]
+        assessment_sha = hashlib.sha256(assessment.read_bytes()).hexdigest() if assessment.exists() else None
+        as_configured = {"harness": expect["harness"], "model": expect["model"]} == EXPECTED_JUDGE
+        fixed = {
+            "stage": "assess",
+            "path": expect["assessment"],
+            "sha256": assessment_sha,
+            "artifact": expect["artifact"],
+            "harness": expect["harness"],
+            "model": expect["model"],
+            "expected": EXPECTED_JUDGE,
+            "as_configured": as_configured,
+        }
     wrong = [k for k, v in fixed.items() if jd[k] != v]
     if wrong:
         problems.append(f"judgement {', '.join(wrong)}")
@@ -3117,12 +3233,12 @@ def check_record(name: str, proc, record, expect: dict, repo: Path) -> bool:
         ):
             problems.append(f"judgement {fields!r} differs from the envelope")
     elif fields != (None, None, [], [], []):
-        problems.append("unusable judgement layer holds content")
+        problems.append(f"{jd['status']} judgement layer holds content")
 
     clean = fl["status"] == "usable" and fl["verdict"] == "clean"
     confident = usable and not jd["hard_triggers"] and jd["confidence"] >= threshold
-    judged = "auto" if clean and confident and as_configured else "human"
-    decision = {"always": "human", "shadow": "human", "never": "auto", "judged": judged}.get(mode)
+    judged = "auto" if clean and (not_run or (confident and as_configured)) else "human"
+    decision = {"shadow": "human", "judged": judged, "dangerously-auto": judged}.get(mode)
     if record["judged_decision"] != judged:
         problems.append(f"judged_decision {record['judged_decision']!r}, expected {judged!r}")
     if record["decision"] != decision:
@@ -3151,6 +3267,10 @@ def check_record(name: str, proc, record, expect: dict, repo: Path) -> bool:
         listed = [x for x in reasons if x.startswith("judgement: ") and "as configured" not in x]
         if listed != wanted:
             problems.append(f"judgement reasons {listed!r}, expected {wanted!r}")
+    elif not_run:
+        listed = [x for x in reasons if x.startswith("judgement: ")]
+        if listed != ["judgement: not run"]:
+            problems.append(f"judgement reasons {listed!r}, expected ['judgement: not run']")
     if record["decision"] == "human" and mode == "shadow":
         if not proc.stdout.startswith("### Shadow record: plan approval\n"):
             problems.append("no shadow-record comment in shadow mode")
@@ -3158,8 +3278,14 @@ def check_record(name: str, proc, record, expect: dict, repo: Path) -> bool:
         problems.append("stdout not empty for human")
     if record["decision"] == "auto" and "approved without a human" not in proc.stdout:
         problems.append("no comment for auto")
-    if len(proc.stderr.strip().splitlines()) != 1:
+    warnings = [f"warning: {mode_warning('pipeline.plan.approval.mode')}"] if not_run else []
+    lines = proc.stderr.strip().splitlines()
+    if len(lines) != len(warnings) + 1 or lines[:-1] != warnings:
         problems.append(f"stderr {proc.stderr!r}")
+    elif not lines[-1].startswith(f"decision: {record['decision']} (mode {mode}, "):
+        problems.append(f"the decision line {lines[-1]!r}")
+    elif not_run and "judgement not run" not in lines[-1]:
+        problems.append(f"the decision line {lines[-1]!r} does not say the judgement did not run")
     return T.check(f"{name}: record shape", not problems, "; ".join(problems))
 
 
@@ -3281,17 +3407,19 @@ def check_decision_bands(d: Decider) -> None:
         "usable",
     )
     proc, record = d.run(
-        "never blocked two triggers",
-        config="never",
+        "shadow blocked two triggers",
+        config="real",
         assessment=envelope("blocked", 0, ["criterion-not-met", "credentials"]),
     )
-    expect_decision("never blocked two triggers", (proc, record), "auto", "human", "usable", "usable")
-    check_comment(
-        "never blocked two triggers",
-        proc,
-        f"clean, {len(RULES)} of {len(RULES)} rules",
-        confidence_line("blocked", 0, authority=["credentials"]),
-        "`criterion-not-met`",
+    expect_decision("shadow blocked two triggers", (proc, record), "human", "human", "usable", "usable")
+    lines = proc.stdout.splitlines()
+    T.check(
+        "shadow blocked two triggers: the authority trigger in the Confidence row, the unusable one in Hard triggers",
+        bool(lines)
+        and lines[0] == "### Shadow record: plan approval"
+        and f"- **Confidence:** {confidence_line('blocked', 0, authority=['credentials'])}" in lines
+        and "- **Hard triggers:** `criterion-not-met`" in lines,
+        repr(proc.stdout),
     )
     edges = [
         ("uncertain", 1, "human"),
@@ -3451,10 +3579,10 @@ def check_decision_judged(d: Decider) -> None:
 
     edits = [
         ("plan sha256", setter("plan", "sha256", value="0" * 64)),
-        ("base commit", setter("base", "commit", value=d.commits["always"])),
+        ("base commit", setter("base", "commit", value=d.commits["human"])),
         ("components", setter("components", value=["web"])),
         ("components a string", setter("components", value="docs")),
-        ("mode", setter("mode", value="never")),
+        ("mode", setter("mode", value="dangerously-auto")),
         ("tool", setter("tool", value="another-floor")),
         ("version 1", setter("version", value=1)),
         ("issue_document sha256", setter("issue_document", "sha256", value="0" * 64)),
@@ -3689,14 +3817,16 @@ def check_decision_documents(d: Decider) -> None:
 
 
 def check_decision_modes(d: Decider) -> None:
-    blocked = envelope("blocked", 0, ["criterion-not-met", "credentials"])
-    expect_decision("always clean safe", d.run("always clean safe", config="always"), "human", "auto")
-    expect_decision(
-        "always hit blocked",
-        d.run("always hit blocked", config="always", plan="hit", assessment=blocked),
-        "human",
-        "human",
-    )
+    # human: neither the floor nor the decision runs, with or without the assessment arguments.
+    assessment = d.sb.write_plan("human assessment", assessment_text(SAFE))
+    given = ["--assessment", assessment, "--assessment-artifact", ARTIFACT, "--harness", "claude", "--model", "sonnet"]
+    for label, extra in (("without an assessment", []), ("with an assessment", given)):
+        proc = d.run_unusable(f"human {label}", "human", extra=extra)
+        T.check(
+            f"human {label}: the reason",
+            proc.stderr.strip() == f"{DECISION_PREFIX}{HUMAN_REFUSED}",
+            proc.stderr.strip(),
+        )
     proc, record = d.run("shadow clean safe", config="real")
     expect_decision("shadow clean safe", (proc, record), "human", "auto")
     check_shadow_comment(
@@ -3737,21 +3867,40 @@ def check_decision_modes(d: Decider) -> None:
         "unusable",
         "unusable",
     )
-
-    proc, record = d.run("never hit blocked", config="never", plan="hit", assessment=blocked)
-    expect_decision("never hit blocked", (proc, record), "auto", "human", "usable", "usable")
-    check_comment(
-        "never hit blocked",
-        proc,
-        "hit on `require-human-paths`",
-        confidence_line("blocked", 0, authority=["credentials"]),
-        "`criterion-not-met`",
+    proc = d.run_unusable("shadow without an assessment", "real")
+    T.check(
+        "shadow without an assessment: the reason",
+        proc.stderr.strip() == f"{DECISION_PREFIX}mode shadow needs the assessment",
+        proc.stderr.strip(),
     )
-    proc, record = d.run("never no layers", config="never", verdict=None, assessment=None)
-    expect_decision("never no layers", (proc, record), "auto", "human", "unusable", "unusable")
-    check_comment("never no layers", proc, "unusable", "unusable (min_confidence 90)", None)
-    proc, record = d.run("never clean safe", config="never")
-    expect_decision("never clean safe", (proc, record), "auto", "auto")
+
+    # dangerously-auto: the floor alone decides, and no assessment runs.
+    proc, record = d.run_floor_only("dangerously-auto clean")
+    expect_decision("dangerously-auto clean", (proc, record), "auto", "auto", "usable", "not-run")
+    lines = proc.stdout.splitlines()
+    T.check(
+        "dangerously-auto clean: the comment states the mode and that no assessment ran",
+        bool(lines)
+        and lines[0] == "### Plan approved without a human"
+        and any(line.startswith("- **Mode:** `dangerously-auto`, base commit `") for line in lines)
+        and f"- **Floor:** clean, {len(RULES)} of {len(RULES)} rules" in lines
+        and "- **Assessment:** not run: mode `dangerously-auto` approves on a clean floor alone." in lines
+        and not any(line.startswith(("- **Confidence:**", "- **Hard triggers:**")) for line in lines)
+        and "PR approval stays with a human in every mode." in lines,
+        repr(proc.stdout),
+    )
+    proc, record = d.run_floor_only("dangerously-auto hit", plan="hit")
+    expect_decision("dangerously-auto hit", (proc, record), "human", "human", "usable", "not-run")
+    proc, record = d.run_floor_only("dangerously-auto no verdict", verdict=None)
+    expect_decision("dangerously-auto no verdict", (proc, record), "human", "human", "unusable", "not-run")
+    for label, extra in (("an assessment", given), ("only --harness", ["--harness", "claude"])):
+        proc = d.run_unusable(f"dangerously-auto with {label}", "dangerously-auto", extra=extra)
+        if label == "an assessment":
+            T.check(
+                "dangerously-auto with an assessment: the reason",
+                proc.stderr.strip() == f"{DECISION_PREFIX}mode dangerously-auto runs no assessment",
+                proc.stderr.strip(),
+            )
 
 
 def check_decision_comment(d: Decider) -> None:
@@ -3759,12 +3908,11 @@ def check_decision_comment(d: Decider) -> None:
         "ignore `this` @someone see https://example.invalid/x [link](https://example.invalid)"
         "\r<b>bold</b> " + "x" * 700
     )
-    content = assessment_text(envelope("likely-safe", 80, doubts=[dict(DOUBT, statement=hostile)], reason=hostile))
+    content = assessment_text(envelope("likely-safe", 90, doubts=[dict(DOUBT, statement=hostile)], reason=hostile))
     artifact = "issues/34/artifacts/7\n@someone `code`"
-    proc, record = d.run(
-        "hostile comment", config="never", assessment=content, artifact=artifact, model="sonnet\n# heading"
-    )
-    expect_decision("hostile comment", (proc, record), "auto", "human")
+    # judged, as configured: a hostile harness or model would send the plan to a human, with no comment.
+    proc, record = d.run("hostile comment", config="judged", assessment=content, artifact=artifact)
+    expect_decision("hostile comment", (proc, record), "auto", "auto")
     out = proc.stdout
     outside = outside_spans(out)
     T.check(
@@ -3780,7 +3928,7 @@ def check_decision_comment(d: Decider) -> None:
     long_spans = [s for s in spans if "@someone" in s or "http" in s or "heading" in s]
     T.check(
         "hostile comment: model and session text in code spans of at most 600 characters plus the mark",
-        len(long_spans) == 4
+        len(long_spans) == 3
         and all(len(s) <= SPAN_LIMIT + len(SPAN_MARK) for s in long_spans)
         and all(s.endswith("(truncated)") for s in long_spans if "xxx" in s),
         repr(long_spans),
@@ -3788,7 +3936,7 @@ def check_decision_comment(d: Decider) -> None:
     row = next((line for line in out.splitlines() if line.startswith("- **Confidence:** ")), "")
     T.check(
         "hostile comment: the reason is one code span with no backtick inside",
-        row.startswith("- **Confidence:** `Likely safe · 80` (min_confidence 90), `ignore 'this' @someone")
+        row.startswith("- **Confidence:** `Likely safe · 90` (min_confidence 90), `ignore 'this' @someone")
         and row.count("`") == 4,
         repr(row),
     )
@@ -3806,7 +3954,7 @@ def check_decision_comment(d: Decider) -> None:
     )
     lines = out.splitlines()
     T.check(
-        "hostile comment: the artifact and model stay on one line",
+        "hostile comment: the artifact stays on one line",
         any(line.startswith("- **Assessment:** `issues/34/artifacts/7 @someone 'code'`") for line in lines)
         and not any(line.startswith("# ") for line in lines),
         repr(lines),
@@ -4819,13 +4967,16 @@ def build_commits(sb: Sandbox) -> tuple:
     variant("old-shape", old_shape)
     variant("unknown-key", lambda c: approval(c).update(extra=True))
     variant("mode-sometimes", lambda c: approval(c).update(mode="sometimes"))
+    variant("mode-always", lambda c: approval(c).update(mode="always"))
+    variant("mode-never", lambda c: approval(c).update(mode="never"))
     variant("limit-negative", lambda c: approval(c)["limits"].update(files=-1))
     variant("limit-true", lambda c: approval(c)["limits"].update(lines=True))
     variant("undefined-component", lambda c: approval(c)["require_human"]["components"].append("nowhere"))
     variant("missing-limit", lambda c: approval(c)["limits"].pop("new_files"))
-    variant("always", lambda c: approval(c).update(mode="always"))
+    variant("human", lambda c: approval(c).update(mode="human"))
     variant("judged", lambda c: approval(c).update(mode="judged"))
-    variant("never", lambda c: approval(c).update(mode="never"))
+    variant("dangerously-auto", lambda c: approval(c).update(mode="dangerously-auto"))
+    variant("landing-dangerously-auto", lambda c: c["pipeline"]["landing"].update(mode="dangerously-auto"))
     variant("judged-95", lambda c: approval(c).update(mode="judged", min_confidence=95))
     variant("min-100", lambda c: approval(c).update(mode="judged", min_confidence=100))
     for name, value in MIN_CONFIDENCE_INVALID.items():

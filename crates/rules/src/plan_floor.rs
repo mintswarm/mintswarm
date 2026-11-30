@@ -179,12 +179,19 @@ impl Bundle {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Floor {
     record: FloorRecord,
+    warnings: Vec<String>,
 }
 
 impl Floor {
     /// The verdict record, as `floor.json` holds it.
     pub fn record(&self) -> &FloorRecord {
         &self.record
+    }
+
+    /// The config's warnings, `RepoConfig::warnings`: one for each mode set to
+    /// `dangerously-auto`.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// The outcome: [`Verdict::Hit`] when any rule is hit, else [`Verdict::Clean`].
@@ -235,15 +242,6 @@ pub(crate) fn verdict_name(verdict: RuleVerdict) -> &'static str {
     }
 }
 
-pub(crate) fn mode_name(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Always => "always",
-        Mode::Shadow => "shadow",
-        Mode::Judged => "judged",
-        Mode::Never => "never",
-    }
-}
-
 /// The record as a JSON tree in `floor.py`'s key order.
 fn record_json(record: &FloorRecord) -> Json {
     let rules = record
@@ -282,7 +280,7 @@ fn record_json(record: &FloorRecord) -> Json {
             ]),
         ),
         ("config".into(), string(&record.config)),
-        ("mode".into(), string(mode_name(record.mode))),
+        ("mode".into(), string(record.mode.name())),
         ("verdict".into(), string(verdict_name(record.verdict))),
         ("rules".into(), Json::Array(rules)),
         (
@@ -339,6 +337,9 @@ pub(crate) fn evaluate(bundle: &Bundle) -> Result<Evaluation, Unusable> {
     }
     let plan = text("plan", &bundle.plan)?;
     let view = config::view(&bundle.config.bytes, &bundle.components)?;
+    if view.mode == Mode::Human {
+        return Err(Unusable::new(HUMAN_REFUSED));
+    }
     let issue = optional_text("issue document", bundle.issue_document.as_ref())?;
     let analysis = optional_text("analysis", bundle.analysis.as_ref())?;
     let screen = optional_text("screen record", bundle.screen.as_ref())?;
@@ -386,11 +387,16 @@ pub(crate) fn evaluate(bundle: &Bundle) -> Result<Evaluation, Unusable> {
     })
 }
 
+/// Why the floor and the decision refuse a config whose plan mode is `human`: under it neither
+/// runs, and a person decides from the package.
+pub const HUMAN_REFUSED: &str = "mode human: the floor does not run";
+
 /// The verdict `floor.py` reaches on the inputs `bundle` holds, or why they cannot be used.
 ///
 /// Every item's binding is checked first: an item whose bytes do not have the sha256 it holds is
 /// unusable input. Then, as `floor.py` reads them: the plan, the documents and the result records
-/// must be UTF-8; the config must load and define each of the bundle's components. The rules run in
+/// must be UTF-8; the config must load and define each of the bundle's components, and its plan
+/// mode must not be `human` ([`HUMAN_REFUSED`]). The rules run in
 /// [`RULES`] order; after a `footprint` hit, the rules that read the footprint are not evaluated.
 pub fn floor(bundle: &Bundle) -> Result<Floor, Unusable> {
     let evaluation = evaluate(bundle)?;
@@ -415,5 +421,6 @@ pub fn floor(bundle: &Bundle) -> Result<Floor, Unusable> {
             rules: evaluation.rules,
             not_evaluated: evaluation.not_evaluated,
         },
+        warnings: evaluation.view.warnings,
     })
 }

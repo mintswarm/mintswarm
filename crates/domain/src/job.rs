@@ -14,6 +14,8 @@
 
 mod table;
 
+use crate::records::Mode;
+
 pub use table::{
     Action, Guard, Row, Target, Transition, TransitionError, rows_for, table, transition,
 };
@@ -682,10 +684,19 @@ impl WorkItem {
 
 /// The facts a guard needs that the domain cannot know by itself; the caller evaluates them, and
 /// they are what `transitions.guard_inputs` records (§12).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+///
+/// There is no default: [`Facts::new`] takes the review cap and both approval modes, so whoever
+/// builds the facts reads them from the base config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Facts {
     /// `pipeline.review.max_rounds`, read from the base ref.
     pub review_max_rounds: u32,
+    /// `pipeline.plan.approval.mode`, read from the base ref as `RepoConfig::plan_approval().mode`:
+    /// which of `plan_floor`, `assessing` and `deciding` the plan goes through.
+    pub plan_mode: Mode,
+    /// `pipeline.landing.mode`, read from the base ref as `RepoConfig::landing().mode`: which of
+    /// `landing_floor`, `landing_judging` and `landing_deciding` the change goes through.
+    pub landing_mode: Mode,
     /// The work item is trusted, no blocker is unmerged, the account is not throttled, a worker is
     /// free, and the runner has the required harness, model and probes.
     pub dispatchable: bool,
@@ -717,11 +728,25 @@ pub struct Facts {
 }
 
 impl Facts {
-    /// Facts with every flag false and the given review cap.
-    pub fn new(review_max_rounds: u32) -> Self {
+    /// Facts with every flag false, the given review cap and the given plan and landing modes.
+    pub fn new(review_max_rounds: u32, plan_mode: Mode, landing_mode: Mode) -> Self {
         Self {
             review_max_rounds,
-            ..Self::default()
+            plan_mode,
+            landing_mode,
+            dispatchable: false,
+            split_proposed: false,
+            approval_matches: false,
+            base_current: false,
+            decision_auto: false,
+            gates_summary_agent: false,
+            pushed_before: false,
+            blocking_findings_open: false,
+            trusted_answer: false,
+            merge_ready: false,
+            merged_head_matches: false,
+            external_steps: false,
+            item_cancelled: false,
         }
     }
 }

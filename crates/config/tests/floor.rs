@@ -7,7 +7,7 @@
 #![cfg(test)]
 
 use mintswarm_config::{
-    DependencyReview, GatesSummary, ReviewClear, Stage, load_repo_config, parse_yaml,
+    DependencyReview, GatesSummary, Mode, ReviewClear, Stage, load_repo_config, parse_yaml,
 };
 use mintswarm_domain::field::LabelPattern;
 use serde_json::{Value, json};
@@ -111,6 +111,8 @@ fn plan_approval_rejected() -> Vec<(&'static str, Change)> {
             "mode-sometimes",
             approval_update("mode", json!("sometimes")),
         ),
+        ("mode-always", approval_update("mode", json!("always"))),
+        ("mode-never", approval_update("mode", json!("never"))),
         (
             "limit-negative",
             Box::new(|c| set(c, &format!("{APPROVAL}/limits"), "files", json!(-1))),
@@ -192,10 +194,10 @@ fn plan_approval_rejected() -> Vec<(&'static str, Change)> {
 #[test]
 fn plan_approval_selftest_variants_rejected() {
     let variants = plan_approval_rejected();
-    // Eight named in `check_unusable_input`, the four of `MIN_CONFIDENCE_INVALID`, the eight of
+    // Ten named in `check_unusable_input`, the four of `MIN_CONFIDENCE_INVALID`, the eight of
     // `SIZE_INVALID` and the two of `REMOVED_LIMIT`; `variant_names_match_selftests` checks the
     // names.
-    assert_eq!(variants.len(), 22);
+    assert_eq!(variants.len(), 24);
     for (name, change) in variants {
         let text = variant(change);
         let got = load_repo_config(&text);
@@ -229,6 +231,8 @@ fn landing_rejected() -> Vec<(&'static str, Change)> {
             Box::new(move |c| set(c, &footprint(), "files_factor", json!(2))),
         ),
         ("mode-sometimes", landing_update("mode", json!("sometimes"))),
+        ("mode-always", landing_update("mode", json!("always"))),
+        ("mode-never", landing_update("mode", json!("never"))),
         ("mode-missing", Box::new(|c| remove(c, LANDING, "mode"))),
         ("factor-0.9", factor(json!(0.9))),
         ("factor-true", factor(json!(true))),
@@ -277,9 +281,9 @@ fn landing_rejected() -> Vec<(&'static str, Change)> {
 #[test]
 fn landing_selftest_variants_rejected() {
     let variants = landing_rejected();
-    // The 22 rejected `variant(...)` calls of `landing/floor-selftest.py` `build_commits`;
+    // The 24 rejected `variant(...)` calls of `landing/floor-selftest.py` `build_commits`;
     // `variant_names_match_selftests` checks the names.
-    assert_eq!(variants.len(), 22);
+    assert_eq!(variants.len(), 24);
     for (name, change) in variants {
         let mut text = variant(change);
         // As the self-test splices raw text in place of a placeholder string.
@@ -306,9 +310,16 @@ fn unusable_input_rejected() {
 /// The variants `plan-approval/selftest.py` `build_commits` builds and the floor accepts.
 fn plan_approval_accepted() -> Vec<(&'static str, Change)> {
     vec![
-        ("always", approval_update("mode", json!("always"))),
+        ("human", approval_update("mode", json!("human"))),
         ("judged", approval_update("mode", json!("judged"))),
-        ("never", approval_update("mode", json!("never"))),
+        (
+            "dangerously-auto",
+            approval_update("mode", json!("dangerously-auto")),
+        ),
+        (
+            "landing-dangerously-auto",
+            landing_update("mode", json!("dangerously-auto")),
+        ),
         (
             "judged-95",
             Box::new(|c| {
@@ -358,10 +369,32 @@ fn plan_approval_accepted() -> Vec<(&'static str, Change)> {
     ]
 }
 
+/// Plan approval under `human`, landing under `landing`, with `web` among the landing's
+/// require-human components, as `landing/floor-selftest.py` builds `plan-human-<landing>`.
+fn plan_human(landing: &'static str) -> Change {
+    Box::new(move |c| {
+        set(c, APPROVAL, "mode", json!("human"));
+        set(c, LANDING, "mode", json!(landing));
+        set(
+            c,
+            &format!("{LANDING}/require_human"),
+            "components",
+            json!(["web"]),
+        );
+    })
+}
+
 /// The variants `landing/floor-selftest.py` `build_commits` builds and the floor accepts.
 fn landing_accepted() -> Vec<(&'static str, Change)> {
     vec![
         ("shadow", landing_update("mode", json!("shadow"))),
+        ("human", landing_update("mode", json!("human"))),
+        (
+            "dangerously-auto",
+            landing_update("mode", json!("dangerously-auto")),
+        ),
+        ("plan-human-shadow", plan_human("shadow")),
+        ("plan-human-judged", plan_human("judged")),
         ("factor-1.15", factor(json!(1.15))),
         ("factor-1", factor(json!(1))),
         (
@@ -647,7 +680,7 @@ fn tracker_verdict_values() {
 }
 
 /// A config with `summary: on`, which yq reads as the string "on" (YAML 1.2), not a bool.
-const SUMMARY_ON: &str = "components: {}\npipeline:\n  plan:\n    approval:\n      mode: never\n      limits: {files: 1, lines: 1, new_files: 1}\n  landing:\n    mode: never\n    footprint: {lines_factor: 1}\n  gates:\n    summary: on\n";
+const SUMMARY_ON: &str = "components: {}\npipeline:\n  plan:\n    approval:\n      mode: human\n      limits: {files: 1, lines: 1, new_files: 1}\n  landing:\n    mode: human\n    footprint: {lines_factor: 1}\n  gates:\n    summary: on\n";
 
 #[test]
 fn max_rounds_values() {
@@ -1106,4 +1139,93 @@ fn variant_names_match_selftests() {
     // `globs` varies the tree to exercise the floor's glob matcher, not the config's schema.
     assert!(built.remove("globs"), "landing: no globs variant");
     assert_eq!(landing, built);
+}
+
+/// Each mode key, as the error path and the warning name it.
+const MODE_KEYS: [(&str, &str); 2] = [
+    (APPROVAL, "pipeline.plan.approval.mode"),
+    (LANDING, "pipeline.landing.mode"),
+];
+
+/// Each key accepts exactly `human`, `shadow`, `judged` and `dangerously-auto`.
+#[test]
+fn modes_accept_the_four_names() {
+    for (pointer, key) in MODE_KEYS {
+        for mode in Mode::ALL {
+            let config =
+                load_repo_config(&variant(|c| set(c, pointer, "mode", json!(mode.name()))))
+                    .unwrap_or_else(|error| panic!("{key} {}: {error}", mode.name()));
+            let loaded = if pointer == APPROVAL {
+                config.plan_approval().mode
+            } else {
+                config.landing().mode
+            };
+            assert_eq!(loaded, mode, "{key}");
+        }
+    }
+    let names: Vec<_> = Mode::ALL.into_iter().map(Mode::name).collect();
+    assert_eq!(names, ["human", "shadow", "judged", "dangerously-auto"]);
+}
+
+/// `always` and `never` are refused, and the error names the mode that replaced each.
+#[test]
+fn old_mode_names_are_refused_with_their_replacement() {
+    for (pointer, key) in MODE_KEYS {
+        for (old, new) in [("always", "human"), ("never", "dangerously-auto")] {
+            let error =
+                load_repo_config(&variant(|c| set(c, pointer, "mode", json!(old)))).expect_err(old);
+            assert_eq!(error.path(), key, "{error}");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{key}: must be one of human, shadow, judged, dangerously-auto, not \"{old}\"; \
+                     {old} is now {new}"
+                )
+            );
+        }
+        let error = load_repo_config(&variant(|c| set(c, pointer, "mode", json!("sometimes"))))
+            .expect_err("sometimes");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{key}: must be one of human, shadow, judged, dangerously-auto, not \"sometimes\""
+            )
+        );
+    }
+}
+
+/// Loading a config that sets a mode to `dangerously-auto` warns, naming the key.
+#[test]
+fn dangerously_auto_warns_for_each_key() {
+    let warning = |key: &str| {
+        format!(
+            "{key} is dangerously-auto: no assessment runs, and a clean floor approves without a \
+             person"
+        )
+    };
+    let modes = |plan: &str, landing: &str| {
+        load_repo_config(&variant(|c| {
+            set(c, APPROVAL, "mode", json!(plan));
+            set(c, LANDING, "mode", json!(landing));
+        }))
+        .expect("loads")
+        .warnings()
+    };
+    assert!(modes("shadow", "judged").is_empty());
+    assert!(modes("human", "human").is_empty());
+    assert_eq!(
+        modes("dangerously-auto", "shadow"),
+        [warning("pipeline.plan.approval.mode")]
+    );
+    assert_eq!(
+        modes("judged", "dangerously-auto"),
+        [warning("pipeline.landing.mode")]
+    );
+    assert_eq!(
+        modes("dangerously-auto", "dangerously-auto"),
+        [
+            warning("pipeline.plan.approval.mode"),
+            warning("pipeline.landing.mode")
+        ]
+    );
 }

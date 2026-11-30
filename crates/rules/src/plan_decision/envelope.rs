@@ -377,6 +377,28 @@ pub(crate) fn judgement_layer(
     layer
 }
 
+/// The judgement layer under `dangerously-auto`, which runs no assessment: `not-run`, with no
+/// assessment, judge or content, the `expected` judge recorded and `as_configured` false.
+pub(crate) fn not_run_layer(expected: &ExpectedJudge) -> JudgementLayer {
+    JudgementLayer {
+        status: LayerStatus::NotRun,
+        problems: Vec::new(),
+        stage: "assess".to_owned(),
+        path: String::new(),
+        sha256: None,
+        artifact: String::new(),
+        harness: String::new(),
+        model: String::new(),
+        expected: expected.clone(),
+        as_configured: false,
+        confidence: None,
+        band: None,
+        hard_triggers: Vec::new(),
+        doubts: Vec::new(),
+        reasons: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

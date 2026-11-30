@@ -35,6 +35,13 @@ Checks:
 - clean cases, a dependency manifest declared only through
   new_dependencies, a path with a space and a non-ASCII character, and
   `mode: shadow`;
+- modes: `mode: dangerously-auto` runs the floor, with one stderr warning
+  naming `pipeline.landing.mode`; `mode: human` is unusable input, and so
+  are the old `always` and `never`, each naming its replacement; with plan
+  approval under `human`, the facts' human approval has no decision record,
+  so under landing `shadow` and `judged` a declared CLAUDE.md, a path of a
+  require_human component and CODEOWNERS each hit `require-human-paths`,
+  `require-human-components` and `protected` with the not-approved reason;
 - the default facts' approver is `mintswarm[bot]`, so no path is covered
   and every require_human and protected hit ends with the not-approved
   reason;
@@ -1742,6 +1749,52 @@ def check_coverage(r: Runner, commits: dict) -> None:
     )
 
 
+# What the floor's message holds for the old mode names and for mode human.
+RENAMED_FRAGMENTS = {
+    "mode-always": ("; always is now human",),
+    "mode-never": ("; never is now dangerously-auto",),
+    "human": ("mode human: the landing floor does not run",),
+}
+
+
+def check_modes(r: Runner) -> None:
+    """dangerously-auto runs the floor and warns; with plan approval under human, the facts' human approval has no
+    decision record, so a declared require-human or protected path is not covered under landing shadow or judged."""
+    proc, _ = r.expect(
+        "dangerously-auto mode",
+        footprint(["docs/guide.md"], estimated_lines=4),
+        appended("docs/guide.md", 2),
+        {},
+        config="dangerously-auto",
+    )
+    warning = "pipeline.landing.mode is dangerously-auto: no assessment runs, and a clean floor approves without a person"
+    T.check(
+        "dangerously-auto mode: one warning on stderr, naming the key",
+        proc.stderr.splitlines() == [f"warning: {warning}"],
+        repr(proc.stderr),
+    )
+    cause = "no decision record ties the approval to this plan"
+    cases = [
+        ("CLAUDE.md", "docs", "require-human-paths", "CLAUDE.md matches require_human.paths CLAUDE.md"),
+        ("web/index.html", "web", "require-human-components", "the issue's component web is in require_human.components"),
+        ("CODEOWNERS", "docs", "protected", "CODEOWNERS is a CODEOWNERS location"),
+    ]
+    for landing_mode in ("shadow", "judged"):
+        config = f"plan-human-{landing_mode}"
+        for path, components, rule, reason in cases:
+            name = f"plan human, landing {landing_mode}: declared {path}"
+            _, verdict = r.expect(
+                name,
+                footprint([path], [path], estimated_lines=2),
+                {path: text(1)},
+                {rule: not_approved(cause)},
+                components=components,
+                config=config,
+                facts={"approval": human_approval()},
+            )
+            T.check(f"{name}: the path's reason", reason in reasons_of(verdict, rule), str(reasons_of(verdict, rule)))
+
+
 def check_unusable(sb: Sandbox, commits: dict) -> None:
     good = sb.write_plan("good", plan_text(footprint(["docs/guide.md"], estimated_lines=10)))
     not_utf8 = sb.write_plan("not utf-8", b"# Plan\n\n\xff\xfe\n")
@@ -1918,7 +1971,10 @@ def check_unusable(sb: Sandbox, commits: dict) -> None:
         "require-human-unknown-key",
         "footprint-unknown-key",
         "mode-sometimes",
+        "mode-always",
+        "mode-never",
         "mode-missing",
+        "human",
         "factor-0.9",
         "factor-true",
         "factor-string",
@@ -1943,6 +1999,8 @@ def check_unusable(sb: Sandbox, commits: dict) -> None:
                 (
                     ("pipeline.landing.min_confidence must be an integer from 90 to 100, not",)
                     if variant.startswith("min-confidence-")
+                    else RENAMED_FRAGMENTS[variant]
+                    if variant in RENAMED_FRAGMENTS
                     else (
                         ("config: pipeline.plan.approval is missing",)
                         if variant == "old-shape"
@@ -2688,7 +2746,24 @@ def build_commits(sb: Sandbox) -> tuple:
     variant("require-human-unknown-key", lambda c: landing(c)["require_human"].update(limits=[]))
     variant("footprint-unknown-key", lambda c: landing(c)["footprint"].update(files_factor=2))
     variant("mode-sometimes", lambda c: landing(c).update(mode="sometimes"))
+    variant("mode-always", lambda c: landing(c).update(mode="always"))
+    variant("mode-never", lambda c: landing(c).update(mode="never"))
     variant("mode-missing", lambda c: landing(c).pop("mode"))
+    variant("human", lambda c: landing(c).update(mode="human"))
+    variant("dangerously-auto", lambda c: landing(c).update(mode="dangerously-auto"))
+    # Plan approval under human: the facts carry a human approval with no decision record.
+    for name, mode in (
+        ("shadow", "shadow"),
+        ("judged", "judged"),
+    ):
+        variant(
+            f"plan-human-{name}",
+            lambda c, mode=mode: (
+                c["pipeline"]["plan"]["approval"].update(mode="human"),
+                landing(c).update(mode=mode),
+                landing(c)["require_human"].update(components=["web"]),
+            ),
+        )
     variant("factor-0.9", factor(0.9))
     variant("factor-true", factor(True))
     variant("factor-string", factor("1.5"))
@@ -2725,6 +2800,7 @@ def main() -> int:
         check_clean(runner)
         check_single_rules(runner)
         check_protected(runner, commits)
+        check_modes(runner)
         check_footprint_hit(runner)
         check_submodules(runner, sb)
         check_protected_entries(runner)

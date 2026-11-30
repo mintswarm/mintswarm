@@ -16,10 +16,10 @@ const NONE: [&str; 0] = [];
 const PIPELINE: &str = "pipeline:
   plan:
     approval:
-      mode: always
+      mode: human
       limits: { files: 10, lines: 500, new_files: 3 }
   landing:
-    mode: always
+    mode: human
     footprint: { lines_factor: 1.5 }
 ";
 

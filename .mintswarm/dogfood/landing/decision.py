@@ -2,14 +2,19 @@
 """Decide whether a finished change needs a human, from the landing floor and the landing stage.
 
     decision.py --pr N --components NAMES --plan PATH --base REF --head REF
-                --facts PATH --landing PATH [--landing-model MODEL]
+                --facts PATH [--landing PATH [--landing-model MODEL]]
 
 Dogfooding stand-in for the control plane's landing decision, which combines
 the two layers of landing in code: the deterministic landing floor
 (landing/floor.py) and the judgement of the landing stage (landing/
 judgement.py). Paths are relative to the working directory, which is the
-root of a checkout holding both commits. Every argument but --landing-model
-is required; each is given at most once, as `--name value`; anything else,
+root of a checkout holding both commits. Every argument but --landing and
+--landing-model is required; --landing is required under the base config's
+`pipeline.landing.mode` `shadow` and `judged`, and under `dangerously-auto`,
+which runs no landing stage, both are refused. Under `human` no landing
+floor, stage or decision runs, and any run is unusable input (`mode human:
+the landing decision does not run`). Each is given at most once, as
+`--name value`; anything else,
 an empty value or a value that is an argument name is unusable input. N is a positive decimal integer, the PR's
 number, and neither REF may start with `-`. The first action is to delete
 any stale .mintswarm/job/outputs/landing.json; when that fails, the input is
@@ -37,16 +42,24 @@ as they are:
    --components, --base, --head and --facts as below;
 4. delete any earlier landing.md, then run the landing stage
    (.mintswarm/stages/landing.md), which writes a fresh landing.md; except
-   under `never`, whose judge is skipped;
+   under `dangerously-auto`, which runs no landing stage;
 5. run this script from the same base-ref copy, in the worktree, with
-   --landing-model set to the model the landing stage was dispatched with;
+   --landing and --landing-model set to the model the landing stage was
+   dispatched with; under `dangerously-auto`, without either;
 6. publish landing.md and .mintswarm/job/outputs/landing.json as issue
    artifacts, and post this script's stdout on the PR as the bee (the runner App)
    through .mintswarm/dogfood/github/bot-gh.sh (`-F body=@<file>`), with
    one appended line holding the artifact URLs.
 
-Under `always`, steps 3 and 4 may be skipped: this script still runs and
-records `effective: human`, and prints no comment.
+Each mode runs the steps as follows:
+
+  human             none of steps 1 to 6: no landing floor, stage or
+                    decision runs, and the only post is the ready-for-review
+                    comment of step 4 of .mintswarm/dogfood/github/README.md,
+                    which states the modes and is the change's package
+                    record
+  shadow, judged    every step
+  dangerously-auto  every step but 4, the landing stage
 
 Running from the base-ref copy matters: run from the worktree, both this
 script and the floor are the branch's own versions.
@@ -111,9 +124,13 @@ The decision
 ------------
 
 `would_be` is judgement.judged_decision(the floor's verdict when the floor
-layer is usable, else none; the judgement layer; min_confidence), in every
-mode: `auto` only for a clean floor and a usable judgement with no hard
-trigger and a confidence of at least min_confidence; otherwise `human`.
+layer is usable, else none; the judgement layer; min_confidence), under
+`shadow` and `judged`: `auto` only for a clean floor and a usable judgement
+with no hard trigger and a confidence of at least min_confidence; otherwise
+`human`. Under `dangerously-auto` the floor is the only layer: `would_be` is
+`auto` exactly when the floor layer is usable and clean, and the judgement
+layer is `not-run`, with an empty `path`, null `sha256`, `confidence` and
+`band` and empty lists.
 The approval in the facts is an input only: no branch reads it, so a plan
 approved by a human with no kickoff record leaves `would_be` as it is. The
 landing floor, not a branch here, uses the approval to decide which
@@ -121,11 +138,10 @@ require_human paths the plan covered.
 
 `effective` follows the mode:
 
-  always   `human`; neither the floor nor the judge is required
-  shadow   `human`; `would_be` is recorded and changes nothing
-  judged   `would_be`
-  never    the judge is skipped: `auto` exactly when the floor layer is
-           usable and clean
+  shadow            `human`; `would_be` is recorded and changes nothing
+  judged            `would_be`
+  dangerously-auto  no landing stage runs: `would_be`, `auto` exactly when
+                    the floor layer is usable and clean
 
 The record
 ----------
@@ -136,7 +152,7 @@ record's, with its `judged_decision` and `decision` named `would_be` and
 `effective`, and `acts`, `inputs` and `agents` added:
 
   tool             `mintswarm-landing-decision`
-  version          4
+  version          5
   approval         `landing`
   subject          {`pr`, `issue` (from the facts, null when they are
                    unusable), `components`, `plan` {`path`, `sha256`},
@@ -157,7 +173,7 @@ record's, with its `judged_decision` and `decision` named `would_be` and
                    hard trigger as `hard trigger`, the authority triggers
                    as `requires the maintainer`, or, with no trigger, a
                    confidence below min_confidence; or its problems;
-                   `would_be` and `effective`
+                   or `judgement: not run`; `would_be` and `effective`
   acts             false
   inputs           `facts` {`path`, `sha256`} and `approval` {`approver`,
                    `approved_at`, `approval_ref`, `kickoff_records`, each
@@ -177,8 +193,8 @@ A field that cannot be filled is null, or [] for a list.
 The comment
 -----------
 
-After the record is written, the PR comment goes to stdout in `shadow`,
-`judged` and `never`; `always` prints nothing there. Its heading is
+After the record is written, the PR comment goes to stdout in every mode
+that runs. Its heading is
 `### Shadow record: landing` in `shadow` and `### Landing decision`
 otherwise. It states the mode, that the decision changes nothing and that
 the maintainer approves and the bot merges as before; the PR, head and base
@@ -186,7 +202,8 @@ commits; the floor (clean with its rule count, each hit rule with its
 reasons, the rules not evaluated, or unusable with its problems); the
 judgement rows of plan-approval/decision.py (Confidence as the band's name
 and score with min_confidence and the decisive reason, Hard triggers and
-Doubts); the would-be and the effective decision; the plan approver and
+Doubts), or under `dangerously-auto` one Judgement row saying no landing
+stage ran; the would-be and the effective decision; the plan approver and
 the plan approval time, which decision.py records but does not decide on,
 and which the landing floor uses for coverage; and the harness, model and
 effort of implement, review and landing, with the configured model after
@@ -200,7 +217,9 @@ Exits 0 when `effective` is `auto` and 1 when it is `human`. Exits 2 on
 unusable input, with no record unless a stale one could not be deleted: bad
 arguments, an unreadable plan, an unresolvable base or head, a partial
 clone, a failed fetch into the object store, no config at the base, an
-invalid config, an empty, repeated or unknown component name, git or yq
+invalid config, landing mode `human`, --landing or --landing-model under
+`dangerously-auto` or no --landing under `shadow` or `judged`, an empty,
+repeated or unknown component name, git or yq
 missing or failing, a missing landing/floor.py, plan-approval/floor.py, landing/judgement.py or
 plan-approval/decision.py, a record that cannot be deleted or written, or
 any unexpected error. A missing or mismatched verdict, facts file or
@@ -224,7 +243,7 @@ LANDING_FLOOR = HERE / "floor.py"
 JUDGEMENT = HERE / "judgement.py"
 RECORD = Path(".mintswarm/job/outputs/landing.json")
 TOOL = "mintswarm-landing-decision"
-VERSION = 4
+VERSION = 5
 STAGE = "landing"
 CONFIG = ".mintswarm/config.yaml"
 FLOOR_TOOL = "mintswarm-landing-floor"
@@ -250,21 +269,23 @@ FACTS_VERSION = 3
 KICKOFF_KINDS = ("decision", "kickoff_floor", "assessment")
 AGENT_STAGES = ("implement", "review", "landing")
 AGENT_KEYS = ("harness", "model", "effort")
-ARGS = ("--pr", "--components", "--plan", "--base", "--head", "--facts", "--landing")
-OPTIONAL = ("--landing-model",)
+ARGS = ("--pr", "--components", "--plan", "--base", "--head", "--facts")
+# Required (--landing) or allowed under shadow and judged, refused under dangerously-auto.
+OPTIONAL = ("--landing", "--landing-model")
 NAMES = ARGS + OPTIONAL
 USAGE = (
     "usage: decision.py --pr N --components NAMES --plan PATH --base REF --head REF "
-    "--facts PATH --landing PATH [--landing-model MODEL]"
+    "--facts PATH [--landing PATH [--landing-model MODEL]]"
 )
 UNCHANGED = "This decision changes nothing: the maintainer approves this PR and the bot merges it as before."
 MODE_REASONS = {
-    "always": "mode always: every change goes to a human; neither the floor nor the judge is required",
     "shadow": "mode shadow: every change goes to a human; would_be is recorded for comparison and changes nothing",
     "judged": "mode judged: effective is would_be; nothing merges on effective yet",
-    "never": "mode never: the judge is skipped and effective is auto exactly on a clean floor; "
-    "nothing merges on effective yet",
+    "dangerously-auto": "mode dangerously-auto: no landing stage runs and effective is auto exactly on a clean "
+    "floor; nothing merges on effective yet",
 }
+HUMAN_REFUSED = "mode human: the landing decision does not run"
+LANDING_REFUSED = "mode dangerously-auto runs no landing stage: --landing and --landing-model are refused"
 
 floor: ModuleType  # landing/floor.py with its plan floor, set by main()
 judgement: ModuleType  # landing/judgement.py, set by main()
@@ -342,9 +363,21 @@ def parse_args(argv: list) -> dict:
         "base": args["--base"],
         "head": args["--head"],
         "facts": args["--facts"],
-        "landing": args["--landing"],
+        "landing": args.get("--landing"),
         "landing_model": args.get("--landing-model"),
     }
+
+
+def check_mode(mode: str, args: dict) -> None:
+    """Unusable input when the mode runs no decision (human), when the landing stage's arguments are given under
+    dangerously-auto, or when --landing is missing under shadow and judged."""
+    if mode == "human":
+        raise InputError(HUMAN_REFUSED)
+    if mode == "dangerously-auto":
+        if args["landing"] is not None or args["landing_model"] is not None:
+            raise InputError(LANDING_REFUSED)
+    elif args["landing"] is None:
+        raise InputError(f"missing --landing: mode {mode} runs the landing stage; {USAGE}")
 
 
 def configured_agents(config: dict) -> dict:
@@ -549,6 +582,22 @@ def floor_layer(expected: dict, facts_problems: list) -> dict:
 # --- judgement layer -----------------------------------------------------
 
 
+def not_run_layer() -> dict:
+    """The judgement layer under dangerously-auto, which runs no landing stage."""
+    return {
+        "status": "not-run",
+        "problems": [],
+        "stage": STAGE,
+        "path": "",
+        "sha256": None,
+        "confidence": None,
+        "band": None,
+        "hard_triggers": [],
+        "doubts": [],
+        "reasons": [],
+    }
+
+
 def judgement_layer(path: str) -> dict:
     layer = {"status": "unusable", "problems": [], "stage": STAGE, "path": path, "sha256": None}
     fields = {"confidence": None, "band": None, "hard_triggers": [], "doubts": [], "reasons": []}
@@ -583,13 +632,13 @@ def hit_rules(layer: dict) -> list:
 def decide(mode: str, min_confidence: int, floor_: dict, judged: dict) -> tuple:
     """(would_be, effective, reasons)."""
     verdict = floor_["verdict"] if floor_["status"] == "usable" else None
-    would_be = judgement.judged_decision(verdict, judged, min_confidence)
-    if mode == "judged":
-        effective = would_be
-    elif mode == "never":
-        effective = "auto" if verdict == "clean" else "human"
+    not_run = judged["status"] == "not-run"
+    if not_run:
+        # With no judgement, the floor is the only layer, so its decision is the would-be one.
+        would_be = "auto" if verdict == "clean" else "human"
     else:
-        effective = "human"
+        would_be = judgement.judged_decision(verdict, judged, min_confidence)
+    effective = would_be if mode in ("judged", "dangerously-auto") else "human"
     reasons = [MODE_REASONS[mode]]
     result = floor_result(floor_)
     if result == "clean":
@@ -602,7 +651,9 @@ def decide(mode: str, min_confidence: int, floor_: dict, judged: dict) -> tuple:
         reasons.append("floor: unusable")
         reasons += [f"floor: {problem}" for problem in floor_["problems"]]
     reasons += [f"floor evidence: {entry}" for entry in floor_["evidence"]]
-    if judged["status"] == "usable":
+    if not_run:
+        reasons.append("judgement: not run")
+    elif judged["status"] == "usable":
         reasons.append(f"judgement: {judged['band']} {judged['confidence']}: {judged['reasons'][0]}")
         authority = [t for t in judged["hard_triggers"] if t in judgement.AUTHORITY_TRIGGERS]
         reasons += [
@@ -652,6 +703,16 @@ def floor_rows(layer: dict) -> list:
     return rows
 
 
+def judgement_rows(record: dict, suffix: str) -> list:
+    """The judgement rows of plan-approval/decision.py; with a not-run judgement, one row saying so."""
+    judged = record["layers"]["judgement"]
+    if judged["status"] == "not-run":
+        return [f"- **Judgement:** not run: mode `{record['mode']}` runs no landing stage and decides on the floor."]
+    return judgement.decision.judgement_rows(
+        judged, record["min_confidence"], suffix, authority=judgement.AUTHORITY_TRIGGERS
+    )
+
+
 def agent_row(entry: dict) -> str:
     model = maybe(entry["model"])
     if entry["model_differs"]:
@@ -666,7 +727,7 @@ def comment(record: dict) -> str:
     approval = record["inputs"]["approval"]
     mode = record["mode"]
     heading = "### Shadow record: landing" if mode == "shadow" else "### Landing decision"
-    suffix = f": {'; '.join(judged['problems'])}" if judged["status"] != "usable" else ""
+    suffix = f": {'; '.join(judged['problems'])}" if judged["status"] == "unusable" else ""
     agents = "; ".join(f"{stage} {agent_row(entry)}" for stage, entry in record["agents"].items())
     lines = [
         heading,
@@ -676,9 +737,7 @@ def comment(record: dict) -> str:
         f"- **PR:** #{subject['pr']}, head commit `{subject['head']['commit']}`, "
         f"base commit `{subject['base']['commit']}`",
         *floor_rows(floor_),
-        *judgement.decision.judgement_rows(
-            judged, record["min_confidence"], suffix, authority=judgement.AUTHORITY_TRIGGERS
-        ),
+        *judgement_rows(record, suffix),
         f"- **Would-be decision:** `{record['would_be']}`",
         f"- **Effective decision:** `{record['effective']}`",
         f"- **Plan approval (input; the landing floor uses it for coverage):** approver {maybe(approval['approver'])}, "
@@ -748,6 +807,7 @@ def run(argv: list) -> int:
     args = parse_args(argv)
     config, landing, base, head, merge, plan = read_base(args)
     mode = landing["mode"]
+    check_mode(mode, args)
     min_confidence = landing["min_confidence"]
     plan_sha = sha256(plan)
 
@@ -762,7 +822,7 @@ def run(argv: list) -> int:
         "mode": mode,
     }
     floor_ = floor_layer(expected, facts_problems)
-    judged = judgement_layer(args["landing"])
+    judged = not_run_layer() if mode == "dangerously-auto" else judgement_layer(args["landing"])
     would_be, effective, reasons = decide(mode, min_confidence, floor_, judged)
     issue = facts.get("issue") if facts is not None else None
     record = {
@@ -791,9 +851,14 @@ def run(argv: list) -> int:
         },
         "agents": agents(config, args["landing_model"]),
     }
-    text = comment(record) if mode != "always" else None
+    text = comment(record)
     write_record(record)
-    judged_as = f"{judged['band']} {judged['confidence']}" if judged["status"] == "usable" else "unusable"
+    if judged["status"] == "usable":
+        judged_as = f"{judged['band']} {judged['confidence']}"
+    elif judged["status"] == "not-run":
+        judged_as = "not run"
+    else:
+        judged_as = "unusable"
     print(
         f"landing decision: {effective} (mode {mode}, floor {floor_result(floor_)}, "
         f"judgement {judged_as}, would_be {would_be})",

@@ -14,9 +14,9 @@ use std::process::Command;
 use std::{env, fs, process};
 
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::records::BaseRef;
+use mintswarm_domain::records::{BaseRef, Decision, LayerStatus, Mode, Verdict};
 use mintswarm_rules::exit;
-use mintswarm_rules::plan_decision::{self, Input, Inputs};
+use mintswarm_rules::plan_decision::{self, ASSESSMENT_REFUSED, Assessment, Input, Inputs};
 use mintswarm_rules::plan_floor::{self, Bundle, CONFIG, Item, Subjects};
 use mintswarm_rules::render::{AUTHORITY_TRIGGERS, HARD_TRIGGERS};
 use serde_json::Value;
@@ -188,6 +188,17 @@ fn input(bytes: Option<&Vec<u8>>) -> Input<'_> {
     bytes.map_or(Input::Missing, |bytes| Input::Bytes(bytes))
 }
 
+/// The run's assessment and who judged it, read as `input`.
+fn assessment<'r>(run: &'r Run, input: Input<'r>) -> Option<Assessment<'r>> {
+    Some(Assessment {
+        path: &run.assessment_path,
+        input,
+        artifact: &run.artifact,
+        harness: &run.harness,
+        model: &run.model,
+    })
+}
+
 /// A record without what the Rust floor words itself: the rules' reasons and the verdict's
 /// sha256.
 fn without_floor_wording(text: &[u8]) -> Value {
@@ -235,11 +246,7 @@ fn every_selftest_decision_case_matches() {
             bundle: &run.bundle,
             issue: run.issue,
             verdict: input(verdict),
-            assessment_path: &run.assessment_path,
-            assessment: input(run.assessment.as_ref()),
-            artifact: &run.artifact,
-            harness: &run.harness,
-            model: &run.model,
+            assessment: assessment(run, input(run.assessment.as_ref())),
             glossary: Some(&run.glossary),
         };
         let decided = plan_decision::decide(&inputs);
@@ -330,11 +337,7 @@ fn a_bundle_without_the_documents_is_unusable() {
         bundle: &bundle,
         issue: run.issue,
         verdict: Input::Missing,
-        assessment_path: &run.assessment_path,
-        assessment: Input::Unreadable,
-        artifact: &run.artifact,
-        harness: &run.harness,
-        model: &run.model,
+        assessment: assessment(&run, Input::Unreadable),
         glossary: Some(&run.glossary),
     };
     assert!(plan_decision::decide(&inputs).is_err());
@@ -440,11 +443,7 @@ fn a_verdict_for_other_components_names_them() {
             bundle: &run.bundle,
             issue: run.issue,
             verdict: Input::Bytes(verdict.as_bytes()),
-            assessment_path: &run.assessment_path,
-            assessment: Input::Missing,
-            artifact: &run.artifact,
-            harness: &run.harness,
-            model: &run.model,
+            assessment: assessment(run, Input::Missing),
             glossary: Some(&run.glossary),
         };
         let decided = plan_decision::decide(&inputs).expect("usable input");
@@ -453,5 +452,160 @@ fn a_verdict_for_other_components_names_them() {
             ["the floor verdict's components do not match --components"],
             "{name}"
         );
+    }
+}
+
+/// `bundle` with its config's plan mode, `"mode": "judged"` in the self-test's JSON configs, set
+/// to `mode`.
+fn in_mode(bundle: &Bundle, mode: Mode) -> Bundle {
+    let config = String::from_utf8(bundle.config.bytes.clone()).expect("a UTF-8 config");
+    let changed = config.replacen(
+        "\"mode\": \"judged\"",
+        &format!("\"mode\": \"{}\"", mode.name()),
+        1,
+    );
+    assert!(
+        config.contains("\"mode\": \"judged\""),
+        "the config sets the plan mode to judged"
+    );
+    let mut bundle = bundle.clone();
+    bundle.config = Item::new(bundle.config.path.clone(), changed.into_bytes());
+    bundle
+}
+
+/// The real-verdict runs at a `judged` config, the first with a clean floor and the first with a
+/// hit, each with its bundle under `mode` and the floor's verdict for it.
+fn floor_only_runs(mode: Mode) -> Vec<(Run, Bundle, String, Verdict)> {
+    let mut found: Vec<(Run, Bundle, String, Verdict)> = Vec::new();
+    for run in fixture().runs {
+        if run.verdict_bundle.is_none() || !run.name.starts_with("judged ") {
+            continue;
+        }
+        let bundle = in_mode(&run.bundle, mode);
+        let Ok(floor) = plan_floor::floor(&bundle) else {
+            continue;
+        };
+        let verdict = floor.record().verdict;
+        if found.iter().all(|(_, _, _, v)| *v != verdict) {
+            found.push((run, bundle, floor.text(), verdict));
+        }
+    }
+    assert_eq!(found.len(), 2, "a clean and a hit floor");
+    found
+}
+
+#[test]
+fn dangerously_auto_decides_on_the_floor_alone() {
+    for (run, bundle, verdict, result) in floor_only_runs(Mode::DangerouslyAuto) {
+        let inputs = Inputs {
+            bundle: &bundle,
+            issue: run.issue,
+            verdict: Input::Bytes(verdict.as_bytes()),
+            assessment: None,
+            glossary: Some(&run.glossary),
+        };
+        let decided = plan_decision::decide(&inputs).expect("usable input");
+        let record = decided.record();
+        let expected = if result == Verdict::Clean {
+            Decision::Auto
+        } else {
+            Decision::Human
+        };
+        assert_eq!(record.mode, Mode::DangerouslyAuto);
+        assert_eq!(record.version, 4);
+        assert_eq!(
+            (record.decision, record.judged_decision),
+            (expected, expected)
+        );
+        assert_eq!(record.layers.floor.status, LayerStatus::Usable);
+        let judgement = &record.layers.judgement;
+        assert_eq!(judgement.status, LayerStatus::NotRun);
+        assert!(judgement.problems.is_empty() && judgement.reasons.is_empty());
+        assert_eq!(
+            (judgement.path.as_str(), judgement.sha256.as_ref()),
+            ("", None)
+        );
+        assert!(!judgement.as_configured);
+        assert_eq!(
+            record.reasons.first().map(String::as_str),
+            Some(
+                "mode dangerously-auto: no assessment runs; a clean floor approves without a human"
+            )
+        );
+        assert!(record.reasons.contains(&"judgement: not run".to_owned()));
+        assert!(!record.reasons.iter().any(|r| r.contains("as configured")));
+        assert_eq!(
+            decided.warnings(),
+            [
+                "pipeline.plan.approval.mode is dangerously-auto: no assessment runs, and a clean \
+              floor approves without a person"
+            ]
+        );
+        match expected {
+            Decision::Auto => {
+                let comment = decided.comment().expect("the auto-approval comment");
+                assert!(
+                    comment.contains("- **Mode:** `dangerously-auto`"),
+                    "{comment}"
+                );
+                assert!(
+                    comment.contains(
+                        "- **Assessment:** not run: mode `dangerously-auto` approves on a clean \
+                         floor alone."
+                    ),
+                    "{comment}"
+                );
+            }
+            Decision::Human => assert_eq!(decided.comment(), None),
+        }
+
+        // An assessment is refused: the mode runs none.
+        let given = Inputs {
+            assessment: assessment(&run, input(run.assessment.as_ref())),
+            ..inputs
+        };
+        let refused = plan_decision::decide(&given).expect_err("an assessment is refused");
+        assert_eq!(refused.message(), ASSESSMENT_REFUSED);
+
+        // A missing verdict leaves the floor unusable, and the plan goes to a person.
+        let missing = Inputs {
+            verdict: Input::Missing,
+            ..inputs
+        };
+        let decided = plan_decision::decide(&missing).expect("usable input");
+        assert_eq!(decided.record().decision, Decision::Human);
+    }
+}
+
+#[test]
+fn human_runs_neither_the_floor_nor_the_decision() {
+    let (run, _, _, _) = floor_only_runs(Mode::Judged).remove(0);
+    let human = in_mode(&run.bundle, Mode::Human);
+    let refused = plan_floor::floor(&human).expect_err("the floor does not run");
+    assert_eq!(refused.message(), plan_floor::HUMAN_REFUSED);
+    for given in [None, assessment(&run, input(run.assessment.as_ref()))] {
+        let inputs = Inputs {
+            bundle: &human,
+            issue: run.issue,
+            verdict: Input::Missing,
+            assessment: given,
+            glossary: Some(&run.glossary),
+        };
+        let refused = plan_decision::decide(&inputs).expect_err("the decision does not run");
+        assert_eq!(refused.message(), plan_floor::HUMAN_REFUSED);
+    }
+
+    // Under shadow and judged the assessment is required.
+    for mode in [Mode::Shadow, Mode::Judged] {
+        let bundle = in_mode(&run.bundle, mode);
+        let inputs = Inputs {
+            bundle: &bundle,
+            issue: run.issue,
+            verdict: Input::Missing,
+            assessment: None,
+            glossary: Some(&run.glossary),
+        };
+        let refused = plan_decision::decide(&inputs).expect_err("the assessment is required");
+        assert_eq!(refused.message(), plan_decision::assessment_required(mode));
     }
 }

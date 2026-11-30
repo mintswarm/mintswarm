@@ -73,7 +73,7 @@ T = SelfTest()
 # --- fixtures ---------------------------------------------------------------
 
 
-APPROVAL = {"mode": "always", "limits": {"files": 10, "lines": 500, "new_files": 3}}
+APPROVAL = {"mode": "human", "limits": {"files": 10, "lines": 500, "new_files": 3}}
 
 
 def config(review=None) -> bytes:

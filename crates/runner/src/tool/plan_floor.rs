@@ -4,9 +4,10 @@
 //! [`super::plan_args`], reads the base from a [`FreshStore`] of the working directory's
 //! repository, builds the bundle with [`plan_floor_bundle`], applies
 //! [`mintswarm_rules::plan_floor::floor`], writes `floor.json` atomically, and prints one line
-//! per rule and then `floor: hit` or `floor: clean`. The arguments, files, stdout and exit codes
-//! follow `floor.py`; stderr is one `plan-floor: ` line in Rust's wording, and it runs no `yq`
-//! and no Python.
+//! per rule and then `floor: hit` or `floor: clean`. Each config warning, one for each mode set to
+//! `dangerously-auto`, goes to stderr as a `warning: ` line, as `floor.py` prints it. The arguments, files,
+//! stdout and exit codes follow `floor.py`; an unusable run's stderr is one `plan-floor: ` line in
+//! Rust's wording, and it runs no `yq` and no Python.
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
@@ -64,7 +65,10 @@ pub fn run(
     stderr: &mut impl Write,
 ) -> Outcome {
     match floor(argv, cwd) {
-        Ok((lines, outcome)) => {
+        Ok((lines, warnings, outcome)) => {
+            for warning in warnings {
+                let _ = writeln!(stderr, "warning: {warning}");
+            }
             let _ = stdout.write_all(lines.as_bytes());
             outcome
         }
@@ -75,8 +79,8 @@ pub fn run(
     }
 }
 
-/// The floor's stdout and outcome, or why there is no verdict.
-fn floor(argv: &[OsString], cwd: &Path) -> Result<(String, Outcome), Unusable> {
+/// The floor's stdout, the config's warnings and the outcome, or why there is no verdict.
+fn floor(argv: &[OsString], cwd: &Path) -> Result<(String, Vec<String>, Outcome), Unusable> {
     if !remove_stale(cwd, VERDICT) {
         return Err(Unusable::new(format!(
             "cannot delete the stale verdict {VERDICT}"
@@ -123,5 +127,5 @@ fn floor(argv: &[OsString], cwd: &Path) -> Result<(String, Outcome), Unusable> {
         RuleVerdict::Clean => "clean",
     };
     lines.push_str(&format!("floor: {verdict}\n"));
-    Ok((lines, floor.outcome()))
+    Ok((lines, floor.warnings().to_vec(), floor.outcome()))
 }

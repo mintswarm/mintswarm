@@ -2,14 +2,20 @@
 """Decide whether a plan needs a human, from the floor verdict and the assessment.
 
     decision.py --issue N --components NAMES --plan PATH --issue-document PATH
-                --analysis PATH --assessment PATH --assessment-artifact REF
-                --base REF --harness NAME --model NAME [--screen PATH]
+                --analysis PATH [--assessment PATH --assessment-artifact REF
+                --harness NAME --model NAME] --base REF [--screen PATH]
 
 Dogfooding stand-in for the control plane's plan-approval decision, which
 combines the two layers of plan approval in code: the deterministic floor
 (floor.py) and the judgement of the assess stage. Paths are relative to the
 working directory, which is the worktree root. Every argument but --screen
-is required; each is given at most once, as `--name value`; anything else,
+and the four assessment arguments (--assessment, --assessment-artifact,
+--harness and --model) is required; the assessment arguments are given
+together or not at all: under the base config's mode `shadow` or `judged`
+they are required, and under `dangerously-auto`, which runs no assessment,
+they are refused. Under mode `human` neither the floor nor the decision
+runs, and any run is unusable input (`mode human: the floor does not run`).
+Each argument is given at most once, as `--name value`; anything else,
 an empty value or a value that is an argument name is unusable input. N is a
 positive decimal integer, the issue's number, and REF given to --base must
 not start with `-`. The first action is to delete any stale
@@ -112,22 +118,28 @@ Problems in either layer are fixed strings that never quote the files.
 `judged_decision` is `auto` only when the floor layer is usable and clean,
 the judgement layer is usable with no hard trigger of either kind and a
 confidence of at least `min_confidence`, and the judge's harness and model are the
-configured ones (`as_configured`); otherwise `human`.
-`decision` follows the mode: `always` and `shadow` give `human`, `never`
-gives `auto`, and `judged` gives `judged_decision`. Both layers are always
-read and recorded, whatever the mode.
+configured ones (`as_configured`); otherwise `human`. Under
+`dangerously-auto` the floor is the only layer: `judged_decision` is `auto`
+exactly when the floor layer is usable and clean.
+`decision` follows the mode: `shadow` gives `human`, and `judged` and
+`dangerously-auto` give `judged_decision`. Under `shadow` and `judged` both
+layers are read and recorded; under `dangerously-auto` the judgement layer
+is `not-run` (not_run_layer): empty `path`, `artifact`, `harness` and
+`model`, null `sha256`, `confidence` and `band`, empty lists, `expected`
+as configured and `as_configured` false.
 
 The record is .mintswarm/job/outputs/decision.json, written to a temporary
 file and renamed onto it, with these keys in this order: `tool`
-(`mintswarm-approval-decision`), `version` (3), `approval` (`plan`),
+(`mintswarm-approval-decision`), `version` (4), `approval` (`plan`),
 `subject` ({`issue`, `components`, `plan` {`path`, `sha256`}, `base`
 {`ref`, `commit`}}), `mode`, `min_confidence`, `layers`, `judged_decision`,
-`decision` and `reasons` (the mode's rule, each layer's outcome, the
+`decision` and `reasons` (the mode's rule, each layer's outcome, with
+`judgement: not run` under `dangerously-auto`, the
 judgement's confidence and band, then `judgement: hard trigger …` for the
 unusable triggers listed and `judgement: requires the maintainer: …` for
 the authority triggers listed, or, when none is listed, a confidence below
 `min_confidence`). `layers.floor` holds
-`status` (`usable` or `unusable`), `problems`, `path`, `sha256` (of the
+`status` (`usable` or `unusable`; the judgement's may also be `not-run`), `problems`, `path`, `sha256` (of the
 verdict's bytes), `verdict`, `rules` (the verdict's rule objects,
 unchanged) and `not_evaluated`. `layers.judgement` holds `status`,
 `problems`, `stage` (`assess`), `path`, `sha256`, `artifact`, `harness`,
@@ -135,14 +147,17 @@ unchanged) and `not_evaluated`. `layers.judgement` holds `status`,
 `band` (the identifier), `hard_triggers`, `doubts` and `reasons`. A field that cannot be filled, including the content of an
 unusable layer, is null, or [] for a list.
 
-One status line goes to stderr, with the band and confidence or `unusable`.
+One status line goes to stderr, with the band and confidence, `not run` or
+`unusable`, after a `warning: …` line for each mode the base
+config sets to `dangerously-auto` (floor.py's mode_warnings).
 After the record is written, the issue comment the session posts goes to
 stdout, in two cases only:
 
 - for `auto`, the auto-approval comment: it says the plan was approved
   without a human, the mode and base commit, the floor result, the
   Package rows, the judgement rows, the assessment artifact and who
-  judged, the glossary part, and how to veto;
+  judged (under `dangerously-auto`, in place of those two, one Assessment
+  row saying no assessment ran), the glossary part, and how to veto;
 - in `shadow` mode, the shadow-record comment: the plan's path, sha256 and
   footprint in brief, the assess harness, model and artifact and whether
   they are as configured, the judgement rows, the floor's base, result,
@@ -197,7 +212,8 @@ Exits 0 for `auto` and 1 for `human`. Exits 2 on unusable input, with no
 record unless a stale one could not be deleted: bad arguments, an
 unresolvable base ref, a partial clone, a failed fetch into the object store
 (a forged or missing object, a shallow history), no config at it, an invalid
-config, an empty, repeated or unknown component name, an unreadable plan,
+config, plan mode `human`, assessment arguments the mode refuses or lacks,
+an empty, repeated or unknown component name, an unreadable plan,
 issue document, analysis or screen record, git or yq missing or failing
 (reading the history too), a record that cannot be deleted or written, or
 any unexpected error. A missing
@@ -223,7 +239,7 @@ RECORD = Path(".mintswarm/job/outputs/decision.json")
 VERDICT = Path(".mintswarm/job/outputs/floor.json")
 FLOOR = Path(__file__).resolve().parent / "floor.py"
 TOOL = "mintswarm-approval-decision"
-VERSION = 3
+VERSION = 4
 FLOOR_TOOL = "mintswarm-plan-floor"
 FLOOR_VERSION = 4
 FLOOR_KEYS = [
@@ -272,25 +288,23 @@ REQUIRED = (
     "--plan",
     "--issue-document",
     "--analysis",
-    "--assessment",
-    "--assessment-artifact",
     "--base",
-    "--harness",
-    "--model",
 )
-OPTIONAL = ("--screen",)
+# Given together or not at all: required under shadow and judged, refused under dangerously-auto.
+ASSESSMENT = ("--assessment", "--assessment-artifact", "--harness", "--model")
+OPTIONAL = ASSESSMENT + ("--screen",)
 ARGS = REQUIRED + OPTIONAL
 USAGE = (
     "usage: decision.py --issue N --components NAMES --plan PATH --issue-document PATH "
-    "--analysis PATH --assessment PATH --assessment-artifact REF --base REF "
-    "--harness NAME --model NAME [--screen PATH]"
+    "--analysis PATH [--assessment PATH --assessment-artifact REF --harness NAME --model NAME] "
+    "--base REF [--screen PATH]"
 )
 MODE_REASONS = {
-    "always": "mode always: every plan goes to a human",
     "shadow": "mode shadow: every plan goes to a human; judged_decision is recorded for comparison",
     "judged": "mode judged: the decision is judged_decision",
-    "never": "mode never: every plan is approved without a human",
+    "dangerously-auto": "mode dangerously-auto: no assessment runs; a clean floor approves without a human",
 }
+ASSESSMENT_REFUSED = "mode dangerously-auto runs no assessment"
 SUMMARY = re.compile(r"(0|[1-9][0-9]{0,2}) confidence: (.*)", re.DOTALL)
 
 floor: ModuleType  # floor.py, set by main() before anything uses it
@@ -336,6 +350,10 @@ def parse_args(argv: list) -> dict:
     missing = [name for name in REQUIRED if name not in args]
     if missing:
         raise InputError(f"missing {', '.join(missing)}; {USAGE}")
+    if any(name in args for name in ASSESSMENT):
+        missing = [name for name in ASSESSMENT if name not in args]
+        if missing:
+            raise InputError(f"missing {', '.join(missing)}; {USAGE}")
     if not re.fullmatch(r"[1-9][0-9]*", args["--issue"]):
         raise InputError(f"--issue must be a positive decimal integer: {args['--issue']!r}")
     if args["--base"].startswith("-"):
@@ -346,11 +364,11 @@ def parse_args(argv: list) -> dict:
         "plan": args["--plan"],
         "issue_document": args["--issue-document"],
         "analysis": args["--analysis"],
-        "assessment": args["--assessment"],
-        "artifact": args["--assessment-artifact"],
+        "assessment": args.get("--assessment"),
+        "artifact": args.get("--assessment-artifact"),
         "base": args["--base"],
-        "harness": args["--harness"],
-        "model": args["--model"],
+        "harness": args.get("--harness"),
+        "model": args.get("--model"),
         "screen": args.get("--screen"),
     }
 
@@ -594,6 +612,27 @@ def envelope_problems(text: str, triggers=HARD_TRIGGERS, noun="assessment", auth
     return [], envelope
 
 
+def not_run_layer(expected: dict) -> dict:
+    """The judgement layer under dangerously-auto, which runs no assessment."""
+    return {
+        "status": "not-run",
+        "problems": [],
+        "stage": "assess",
+        "path": "",
+        "sha256": None,
+        "artifact": "",
+        "harness": "",
+        "model": "",
+        "expected": expected,
+        "as_configured": False,
+        "confidence": None,
+        "band": None,
+        "hard_triggers": [],
+        "doubts": [],
+        "reasons": [],
+    }
+
+
 def judgement_layer(args: dict, expected: dict) -> dict:
     layer = {
         "status": "unusable",
@@ -657,9 +696,11 @@ def hit_rules(layer: dict) -> list:
 def decide(mode: str, min_confidence: int, floor_: dict, judgement: dict) -> tuple:
     clean = floor_result(floor_) == "clean"
     usable = judgement["status"] == "usable"
+    not_run = judgement["status"] == "not-run"
     confident = usable and not judgement["hard_triggers"] and judgement["confidence"] >= min_confidence
-    judged = "auto" if clean and confident and judgement["as_configured"] else "human"
-    decision = {"always": "human", "shadow": "human", "never": "auto", "judged": judged}[mode]
+    # With no judgement, the floor is the only layer, so its decision is the judged one.
+    judged = "auto" if clean and (not_run or (confident and judgement["as_configured"])) else "human"
+    decision = {"shadow": "human", "judged": judged, "dangerously-auto": judged}[mode]
     reasons = [MODE_REASONS[mode]]
     result = floor_result(floor_)
     if result == "clean":
@@ -668,7 +709,9 @@ def decide(mode: str, min_confidence: int, floor_: dict, judgement: dict) -> tup
         reasons.append(f"floor: hit on {', '.join(hit_rules(floor_))}")
     else:
         reasons.append("floor: unusable")
-    if usable:
+    if not_run:
+        reasons.append("judgement: not run")
+    elif usable:
         reasons.append(f"judgement: confidence {judgement['confidence']} (band {judgement['band']})")
         unusable = [t for t in judgement["hard_triggers"] if t not in AUTHORITY_TRIGGERS]
         authority = [t for t in judgement["hard_triggers"] if t in AUTHORITY_TRIGGERS]
@@ -680,7 +723,7 @@ def decide(mode: str, min_confidence: int, floor_: dict, judgement: dict) -> tup
             reasons.append(f"judgement: confidence below min_confidence {min_confidence}")
     else:
         reasons.append("judgement: unusable")
-    if not judgement["as_configured"]:
+    if not not_run and not judgement["as_configured"]:
         reasons.append("judgement: harness or model not as configured")
     reasons.append(f"judged_decision: {judged}")
     return judged, decision, reasons
@@ -1082,9 +1125,7 @@ def comment(record: dict, packages: list = (), glossary: list = ()) -> str:
         f"- **Mode:** `{record['mode']}`, base commit `{record['subject']['base']['commit']}`",
         f"- **Floor:** {floor_line(floor_)}",
         *packages,
-        *judgement_rows(judgement, record["min_confidence"]),
-        f"- **Assessment:** {span(judgement['artifact'])}, judged by "
-        f"{span(judgement['harness'])} with {span(judgement['model'])}",
+        *assessment_rows(record),
         "",
         *glossary,
         "",
@@ -1095,6 +1136,19 @@ def comment(record: dict, packages: list = (), glossary: list = ()) -> str:
         "PR approval stays with a human in every mode.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def assessment_rows(record: dict) -> list:
+    """The judgement rows and the Assessment row of the auto-approval comment; with a not-run judgement, one
+    Assessment row saying so."""
+    judgement = record["layers"]["judgement"]
+    if judgement["status"] == "not-run":
+        return [f"- **Assessment:** not run: mode `{record['mode']}` approves on a clean floor alone."]
+    return [
+        *judgement_rows(judgement, record["min_confidence"]),
+        f"- **Assessment:** {span(judgement['artifact'])}, judged by "
+        f"{span(judgement['harness'])} with {span(judgement['model'])}",
+    ]
 
 
 def footprint_brief(footprint) -> str:
@@ -1189,6 +1243,18 @@ def write_record(record: dict) -> None:
         raise
 
 
+def check_mode(mode: str, args: dict) -> None:
+    """Unusable input when the mode runs no decision (human), or when the assessment is given under
+    dangerously-auto or missing under shadow and judged."""
+    if mode == "human":
+        raise InputError(floor.HUMAN_REFUSED)
+    given = args["assessment"] is not None
+    if mode == "dangerously-auto" and given:
+        raise InputError(ASSESSMENT_REFUSED)
+    if mode != "dangerously-auto" and not given:
+        raise InputError(f"mode {mode} needs the assessment")
+
+
 def run(argv: list) -> int:
     try:
         remove(RECORD)
@@ -1200,6 +1266,7 @@ def run(argv: list) -> int:
             commit = commits["base"]
             plan = floor.read_plan(args["plan"])
             config, cfg = floor.prepare(commit, args["components"], plan, git_dir=store)
+            check_mode(cfg["mode"], args)
             issue = floor.read_document(args["issue_document"], "issue document")
             analysis = floor.read_document(args["analysis"], "analysis")
             screen = None if args["screen"] is None else floor.read_document(args["screen"], "screen record")
@@ -1220,7 +1287,10 @@ def run(argv: list) -> int:
     }
 
     floor_ = floor_layer(plan_sha, commit, args["components"], mode, documents, (rules, skipped))
-    judgement = judgement_layer(args, expected_judge(config))
+    if mode == "dangerously-auto":
+        judgement = not_run_layer(expected_judge(config))
+    else:
+        judgement = judgement_layer(args, expected_judge(config))
     judged, decision, reasons = decide(mode, cfg["min_confidence"], floor_, judgement)
     record = {
         "tool": TOOL,
@@ -1247,8 +1317,12 @@ def run(argv: list) -> int:
     else:
         text = None
     write_record(record)
+    for warning in floor.mode_warnings(config):
+        print(f"warning: {warning}", file=sys.stderr)
     if judgement["status"] == "usable":
         judged_as = f"{judgement['band']} {judgement['confidence']}"
+    elif judgement["status"] == "not-run":
+        judged_as = "not run"
     else:
         judged_as = "unusable"
     print(

@@ -120,7 +120,9 @@ among them: each non-empty, given once and a defined component).
 `pipeline.landing` must then be present, a mapping or null (read as empty),
 with only `agent` and these keys; any failure is unusable input:
 
-  mode             required: `always`, `shadow`, `judged` or `never`
+  mode             required: `human`, `shadow`, `judged` or
+                   `dangerously-auto`; the old `always` and `never` are
+                   refused with the name that replaced each
   require_human    optional mapping with optional lists `components` (each
                    a defined component) and `paths` (globs)
   footprint        required mapping with exactly `lines_factor`, an integer
@@ -287,11 +289,22 @@ paragraph separators in a printed reason are printed as JSON escapes
 (`\\n`, `\\u2028`), so a reason cannot add a line. Then `floor: hit` or
 `floor: clean`.
 
+Under `pipeline.landing.mode: human` the landing floor does not run: a
+person decides from the ready-for-review comment, so after the stale
+verdict is deleted the run is unusable input (`mode human: the landing
+floor does not run`) and writes no verdict. validate_landing, which
+readiness/check.py reuses, accepts `human`; only this run refuses it. For
+each of `pipeline.plan.approval.mode` and `pipeline.landing.mode` set to
+`dangerously-auto`, a run that writes a verdict prints
+`warning: <key> is dangerously-auto: …` to stderr first
+(the plan floor's mode_warnings).
+
 Exits 0 when clean, 1 on a rule hit only (evidence never makes one), 2 on
 unusable input: bad arguments, a missing or broken plan-approval/floor.py,
 an unresolvable base or head, a partial clone, a failed fetch into the
 object store (a forged or missing object, a shallow history), no merge base,
 a head the base already contains, no config at the base, an invalid config,
+landing mode `human`,
 a missing, unreadable, malformed or mismatched facts file, an unreadable
 plan, a diff that does not parse, git or yq missing or failing, a stale
 verdict that cannot be deleted, or any unexpected error. Unusable input
@@ -322,7 +335,11 @@ VERDICT = Path(".mintswarm/job/outputs/landing-floor.json")
 CONFIG = ".mintswarm/config.yaml"
 TOOL = "mintswarm-landing-floor"
 VERSION = 3
-MODES = ("always", "shadow", "judged", "never")
+MODES = ("human", "shadow", "judged", "dangerously-auto")
+# The old mode names, refused with the name that replaced each.
+RENAMED_MODES = {"always": "human", "never": "dangerously-auto"}
+# Why the landing floor refuses landing mode `human`: under it no landing floor runs.
+HUMAN_REFUSED = "mode human: the landing floor does not run"
 MIN_CONFIDENCE = 90  # the lowest pipeline.landing.min_confidence allowed
 DEFAULT_MIN_CONFIDENCE = 95  # pipeline.landing.min_confidence when absent
 RULES = (
@@ -475,7 +492,8 @@ def validate_landing(config: dict, components: dict) -> dict:
         raise InputError(f"config: unknown keys in pipeline.landing: {', '.join(unknown)}")
     mode = landing.get("mode")
     if mode not in MODES:
-        raise InputError(f"config: pipeline.landing.mode must be one of {', '.join(MODES)}, not {mode!r}")
+        renamed = f"; {mode} is now {RENAMED_MODES[mode]}" if mode in RENAMED_MODES else ""
+        raise InputError(f"config: pipeline.landing.mode must be one of {', '.join(MODES)}, not {mode!r}{renamed}")
 
     require = landing.get("require_human")
     if require is None:
@@ -1158,6 +1176,8 @@ def judge(args: dict, store: str, base: str, head: str) -> int:
     config = P.load_config(base, git_dir=store)
     cfg = P.validate_config(config, args["components"])
     landing = validate_landing(config, cfg["paths"])
+    if landing["mode"] == "human":
+        raise InputError(HUMAN_REFUSED)
     merge = merge_base(base, head, store)
     facts_data, facts = read_facts(args["facts"], base, head)
     data = P.read_plan(args["plan"])
@@ -1202,6 +1222,8 @@ def judge(args: dict, store: str, base: str, head: str) -> int:
         "evidence": evidence,
     }
     write_verdict(verdict)
+    for warning in P.mode_warnings(config):
+        print(f"warning: {warning}", file=sys.stderr)
     for r in results:
         line = f"{r['result']:7} {r['rule']}"
         if r["reasons"]:

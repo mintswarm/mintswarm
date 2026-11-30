@@ -4,6 +4,7 @@ use super::{
     ATTEMPT_CAP, AssignReason, Escalation, EscalationCause, Event, Facts, GATE_ROUND_CAP, JobState,
     Step, WorkItem, WorkItemKind, named_enum,
 };
+use crate::records::Mode;
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -61,8 +62,10 @@ named_enum! {
         ReviewRoundsLeft => "review_rounds_left",
         /// A `blocker` or `major` finding is open, and the round is at the review cap.
         ReviewCapReached => "review_cap_reached",
-        /// No `blocker` or `major` finding is open.
+        /// No `blocker` or `major` finding is open, and the landing mode runs the landing floor.
         NoBlockingFindings => "no_blocking_findings",
+        /// No `blocker` or `major` finding is open, and the landing mode is `human`.
+        NoBlockingFindingsLandingHuman => "no_blocking_findings_landing_human",
         /// The PR is approved, clean and at the recorded head.
         MergeReady => "merge_ready",
         /// The merged PR's head equals the recorded head.
@@ -77,6 +80,26 @@ named_enum! {
         EscalatedByReviewCap => "escalated_by_review_cap",
         /// The open escalation came from anything but the review cap.
         EscalatedOtherwise => "escalated_otherwise",
+        /// The plan mode is `human`: no plan floor, assessment or decision runs.
+        PlanModeHuman => "plan_mode_human",
+        /// The plan mode is not `human`: the plan floor runs.
+        PlanFloorRuns => "plan_floor_runs",
+        /// The plan mode is `shadow` or `judged`: the assessment runs after the floor.
+        PlanAssessed => "plan_assessed",
+        /// The plan mode is `dangerously-auto`: the decision follows the floor alone.
+        PlanFloorOnly => "plan_floor_only",
+        /// The landing mode is `human`: no landing floor, landing stage or landing decision runs.
+        LandingModeHuman => "landing_mode_human",
+        /// The landing mode is not `human`: the landing floor runs.
+        LandingFloorRuns => "landing_floor_runs",
+        /// The landing mode is `shadow` or `judged`: the landing stage runs after the floor.
+        LandingAssessed => "landing_assessed",
+        /// The landing mode is `dangerously-auto`: the landing decision follows the floor alone.
+        LandingFloorOnly => "landing_floor_only",
+        /// The open escalation came from the review cap, and the landing mode is `human`.
+        ReviewCapAcceptedHuman => "review_cap_accepted_human",
+        /// The open escalation came from the review cap, and the landing floor runs.
+        ReviewCapAcceptedFloor => "review_cap_accepted_floor",
     }
 }
 
@@ -92,6 +115,9 @@ impl Guard {
         let merged_already = c
             .escalation
             .is_some_and(|e| e.cause == EscalationCause::MergedHeadMismatch);
+        let assessed = |mode| matches!(mode, Mode::Shadow | Mode::Judged);
+        let plan_human = facts.plan_mode == Mode::Human;
+        let landing_human = facts.landing_mode == Mode::Human;
         match self {
             Self::Always => true,
             Self::Dispatchable => facts.dispatchable && !item.paused,
@@ -117,7 +143,8 @@ impl Guard {
             Self::GateRoundsExhausted => !gates_left,
             Self::ReviewRoundsLeft => facts.blocking_findings_open && below_cap,
             Self::ReviewCapReached => facts.blocking_findings_open && !below_cap,
-            Self::NoBlockingFindings => !facts.blocking_findings_open,
+            Self::NoBlockingFindings => !facts.blocking_findings_open && !landing_human,
+            Self::NoBlockingFindingsLandingHuman => !facts.blocking_findings_open && landing_human,
             Self::MergeReady => facts.merge_ready,
             Self::MergedHeadMatches => facts.merged_head_matches,
             Self::MergedHeadDiffers => !facts.merged_head_matches,
@@ -125,6 +152,16 @@ impl Guard {
             Self::ExternalSteps => facts.external_steps,
             Self::EscalatedByReviewCap => by_review_cap == Some(true),
             Self::EscalatedOtherwise => by_review_cap == Some(false),
+            Self::PlanModeHuman => plan_human,
+            Self::PlanFloorRuns => !plan_human,
+            Self::PlanAssessed => assessed(facts.plan_mode),
+            Self::PlanFloorOnly => facts.plan_mode == Mode::DangerouslyAuto,
+            Self::LandingModeHuman => landing_human,
+            Self::LandingFloorRuns => !landing_human,
+            Self::LandingAssessed => assessed(facts.landing_mode),
+            Self::LandingFloorOnly => facts.landing_mode == Mode::DangerouslyAuto,
+            Self::ReviewCapAcceptedHuman => by_review_cap == Some(true) && landing_human,
+            Self::ReviewCapAcceptedFloor => by_review_cap == Some(true) && !landing_human,
         }
     }
 }
@@ -207,7 +244,8 @@ pub enum Action {
     PrepareMerge,
     /// Posts the escalation comment, which links the last rounds and lists the commands.
     PostEscalationComment,
-    /// Marks the PR ready, requests review and posts the approval comment.
+    /// Marks the PR ready, requests review and posts the approval comment, which states the plan
+    /// and landing modes; under landing `human` that comment is the change's package record.
     MarkPrReady,
     /// Re-requests review from the reviewer who requested changes.
     ReRequestReview,
@@ -786,19 +824,40 @@ fn build() -> Vec<Row> {
     );
 
     // Plan: "`planning` → `plan_floor` → `assessing` → `deciding` → `awaiting_plan_approval` or
-    // `implementing`".
+    // `implementing`". The plan mode skips states: `human` goes from `planning` straight to
+    // `awaiting_plan_approval` with the package, and `dangerously-auto` from `plan_floor` straight
+    // to `deciding`, with no assessment.
     row(
         S::Planning,
         E::StageComplete,
-        G::Always,
+        G::PlanFloorRuns,
         Fixed(S::PlanFloor),
         &[A::PublishArtefact],
     );
     row(
+        S::Planning,
+        E::StageComplete,
+        G::PlanModeHuman,
+        Fixed(S::AwaitingPlanApproval),
+        &[
+            A::PublishArtefact,
+            A::PostTldr,
+            A::PostApprovalPackage,
+            A::Assign(AssignReason::PlanApproval),
+        ],
+    );
+    row(
         S::PlanFloor,
         E::FloorRecorded,
-        G::Always,
+        G::PlanAssessed,
         Fixed(S::Assessing),
+        &[A::PostTldr, A::ResetAttempts],
+    );
+    row(
+        S::PlanFloor,
+        E::FloorRecorded,
+        G::PlanFloorOnly,
+        Fixed(S::Deciding),
         &[A::PostTldr, A::ResetAttempts],
     );
     row(
@@ -978,15 +1037,29 @@ fn build() -> Vec<Row> {
         &conflict,
     );
 
-    // Review: "Only `blocker` and `major` findings continue the loop."
+    // Review: "Only `blocker` and `major` findings continue the loop." Under landing `human` a
+    // passed review goes straight to `ready`: no landing floor, stage or decision runs, and the
+    // ready-for-review comment that `mark_pr_ready` posts is the change's package record.
     let review = S::Reviewing;
     let changes_required = E::VerdictChangesRequired;
+    let ready = [
+        A::PublishArtefact,
+        A::MarkPrReady,
+        A::Assign(AssignReason::Review),
+    ];
     row(
         review,
         E::VerdictPass,
-        G::Always,
+        G::LandingFloorRuns,
         Fixed(S::LandingFloor),
         &[A::PublishArtefact],
+    );
+    row(
+        review,
+        E::VerdictPass,
+        G::LandingModeHuman,
+        Fixed(S::Ready),
+        &ready,
     );
     let address = [&[A::PublishArtefact][..], &new_address].concat();
     row(
@@ -1015,14 +1088,30 @@ fn build() -> Vec<Row> {
         Fixed(S::LandingFloor),
         &[A::PublishArtefact],
     );
+    row(
+        review,
+        changes_required,
+        G::NoBlockingFindingsLandingHuman,
+        Fixed(S::Ready),
+        &ready,
+    );
 
-    // Landing: "`landing_floor` → `landing_judging` → `landing_deciding` → `ready`".
+    // Landing: "`landing_floor` → `landing_judging` → `landing_deciding` → `ready`". Landing
+    // `human` never enters these states, and `dangerously-auto` goes from `landing_floor` straight
+    // to `landing_deciding`, with no landing stage.
     row(
         S::LandingFloor,
         E::FloorRecorded,
-        G::Always,
+        G::LandingAssessed,
         Fixed(S::LandingJudging),
         &[A::ResetAttempts],
+    );
+    row(
+        S::LandingFloor,
+        E::FloorRecorded,
+        G::LandingFloorOnly,
+        Fixed(S::LandingDeciding),
+        &[],
     );
     row(
         S::LandingJudging,
@@ -1156,12 +1245,26 @@ fn build() -> Vec<Row> {
         Resume,
         &[&leave[..], &fresh].concat(),
     );
+    // `accept` lands the change as it stands: through the landing floor, or under landing `human`
+    // straight to `ready`.
+    let accept = [&[A::RecordDocumentedLimits][..], &leave].concat();
     row(
         esc,
         E::Accept,
-        G::EscalatedByReviewCap,
+        G::ReviewCapAcceptedFloor,
         Fixed(S::LandingFloor),
-        &[&[A::RecordDocumentedLimits][..], &leave].concat(),
+        &accept,
+    );
+    row(
+        esc,
+        E::Accept,
+        G::ReviewCapAcceptedHuman,
+        Fixed(S::Ready),
+        &[
+            &accept[..],
+            &[A::MarkPrReady, A::Assign(AssignReason::Review)],
+        ]
+        .concat(),
     );
     let replan = [
         &[
@@ -1191,10 +1294,11 @@ fn build() -> Vec<Row> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Guard, table};
+    use super::{Action, Guard, rows_for, table};
     use crate::job::{
-        Counters, Escalation, EscalationCause, Facts, JobState, Step, WorkItem, WorkItemKind,
+        Counters, Escalation, EscalationCause, Event, Facts, JobState, Step, WorkItem, WorkItemKind,
     };
+    use crate::records::Mode;
 
     /// A small deterministic generator, so the overlap check samples the same inputs every run.
     struct XorShift(u64);
@@ -1214,6 +1318,10 @@ mod tests {
         fn below(&mut self, n: u64) -> u32 {
             u32::try_from(self.next() % n).unwrap()
         }
+    }
+
+    fn mode(rng: &mut XorShift) -> Mode {
+        Mode::ALL[rng.below(Mode::ALL.len() as u64) as usize]
     }
 
     fn sample(rng: &mut XorShift) -> (WorkItem, Facts) {
@@ -1244,6 +1352,8 @@ mod tests {
         };
         let facts = Facts {
             review_max_rounds: rng.below(4) + 1,
+            plan_mode: mode(rng),
+            landing_mode: mode(rng),
             dispatchable: rng.flag(),
             split_proposed: rng.flag(),
             approval_matches: rng.flag(),
@@ -1282,6 +1392,95 @@ mod tests {
             for guards in &pairs {
                 let holding = guards.iter().filter(|g| g.holds(&item, &facts)).count();
                 assert!(holding <= 1, "{guards:?} overlap for {item:?} {facts:?}");
+            }
+        }
+    }
+
+    /// When, apart from the modes, one guard of a split pair must hold.
+    type Condition = fn(&WorkItem, &Facts) -> bool;
+
+    /// A (state, event) pair the modes split, with its guards and its [`Condition`].
+    type Split = (JobState, Event, Vec<Guard>, Condition);
+
+    /// The (state, event) pairs the modes split, with the guards of each and the condition, apart
+    /// from the modes, under which one of them must hold.
+    fn mode_splits() -> Vec<Split> {
+        let always: Condition = |_, _| true;
+        let plan_floor: Condition = |_, f| f.plan_mode != Mode::Human;
+        let landing_floor: Condition = |_, f| f.landing_mode != Mode::Human;
+        let no_blocking: Condition = |_, f| !f.blocking_findings_open;
+        let by_review_cap: Condition = |item, _| {
+            item.counters
+                .escalation
+                .is_some_and(|e| e.cause == EscalationCause::ReviewCap)
+        };
+        let pairs = [
+            (JobState::Planning, Event::StageComplete, always),
+            // Under `human` the plan never reaches the floor, so neither guard holds there.
+            (JobState::PlanFloor, Event::FloorRecorded, plan_floor),
+            (JobState::Reviewing, Event::VerdictPass, always),
+            (
+                JobState::Reviewing,
+                Event::VerdictChangesRequired,
+                no_blocking,
+            ),
+            (JobState::Escalated, Event::Accept, by_review_cap),
+            (JobState::LandingFloor, Event::FloorRecorded, landing_floor),
+        ];
+        pairs
+            .into_iter()
+            .map(|(from, event, condition)| {
+                let guards = rows_for(from, event)
+                    .expect("a pair of the table")
+                    .into_iter()
+                    .map(|(_, row)| row.guard)
+                    .filter(|guard| {
+                        // On `verdict_changes_required`, the findings guards that do not look at
+                        // the mode.
+                        !matches!(guard, Guard::ReviewRoundsLeft | Guard::ReviewCapReached)
+                    })
+                    .collect();
+                (from, event, guards, condition)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mode_guard_pairs_are_exhaustive() {
+        let splits = mode_splits();
+        let mut rng = XorShift(0x2545_f491_4f6c_dd1d);
+        for plan_mode in Mode::ALL {
+            for landing_mode in Mode::ALL {
+                for _ in 0..2000 {
+                    let (item, mut facts) = sample(&mut rng);
+                    facts.plan_mode = plan_mode;
+                    facts.landing_mode = landing_mode;
+                    for (from, event, guards, condition) in &splits {
+                        let holding: Vec<_> =
+                            guards.iter().filter(|g| g.holds(&item, &facts)).collect();
+                        let expected = usize::from(condition(&item, &facts));
+                        assert_eq!(
+                            holding.len(),
+                            expected,
+                            "{from} {event} {plan_mode:?}/{landing_mode:?}: {holding:?} for \
+                             {item:?} {facts:?}"
+                        );
+                    }
+                    // At the review cap, `steer` and `continue` hold whatever the modes are.
+                    let by_review_cap = item
+                        .counters
+                        .escalation
+                        .is_some_and(|e| e.cause == EscalationCause::ReviewCap);
+                    for event in [Event::Steer, Event::Continue] {
+                        let rows = rows_for(JobState::Escalated, event).expect("a pair");
+                        let cap_rows = rows
+                            .iter()
+                            .filter(|(_, row)| row.guard == Guard::EscalatedByReviewCap);
+                        for (_, row) in cap_rows {
+                            assert_eq!(row.guard.holds(&item, &facts), by_review_cap, "{event}");
+                        }
+                    }
+                }
             }
         }
     }

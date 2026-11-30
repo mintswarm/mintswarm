@@ -4,10 +4,14 @@ This directory stands in for the control plane's plan approval: the deterministi
 
 The mode is `pipeline.plan.approval.mode` in `.mintswarm/config.yaml` at the job's base commit, never the worktree's copy:
 
-- `always`: every plan goes to a human.
-- `shadow`: floor, assess and the decision run and are recorded, and every plan still goes to a human. The maintainer's own decisions become the comparison for the threshold review.
-- `judged`: a plan is approved without a human only when the floor is clean, the assessment names no hard trigger, its confidence is at least `min_confidence`, and assess ran on the configured harness and model.
-- `never`: every plan is approved without a human.
+| Mode | Floor and assessment | Who decides | What is posted |
+| --- | --- | --- | --- |
+| `human` | not run | a person, always | the approval package |
+| `shadow` | run | a person, always | the approval package and the shadow record: the decision `judged` would have made |
+| `judged` | run | approved without a human when the floor is clean, the assessment names no hard trigger, its confidence is at least `min_confidence` and assess ran on the configured harness and model; otherwise a person | the auto-approval comment, or the approval package with the assessment |
+| `dangerously-auto` | the floor runs, the assessment does not | approved without a human when the floor is clean; otherwise a person | the auto-approval comment stating the mode, or the approval package with the floor's record |
+
+In `shadow` the maintainer's own decisions become the comparison for the threshold review. The old names `always` and `never` are refused as unusable input, with the name that replaced each (`human`, `dangerously-auto`). `dangerously-auto` takes the assessment out, so it is loud: `floor.py` and `decision.py` print a `warning:` line on stderr for `pipeline.plan.approval.mode` and for `pipeline.landing.mode` when either is set to it, and the record and the comment it approves with state the mode.
 
 The threshold is `pipeline.plan.approval.min_confidence` at the same base commit: an integer from 90 to 100, 90 when absent. `floor.py` and `decision.py` reject any other value as unusable input. Like the rest of the config, it is changed only through a reviewed PR.
 
@@ -15,7 +19,13 @@ The size limits are `pipeline.plan.approval.limits` at the same base commit, wit
 
 Assess rates each plan by an auto-approval confidence from 0 to 100 in one of five named bands, defined in `.mintswarm/stages/assess.md`: `blocked` (Blocked, 0, an unusable hard trigger), `uncertain` (Uncertain, 1 to 49), `needs-review` (Needs review, 50 to 79), `likely-safe` (Likely safe, 80 to 94) and `safe` (Safe, 95 to 100). An authority trigger (`not-revertible`, `credentials`, `weakens-safeguard`, `undeclared-high`) keeps the band and the confidence the judge gives and only sends the plan to the maintainer, so no plan that lists one is ever approved without a human. It returns them in one JSON envelope with the hard triggers of both kinds, the decisive reason and its doubts; an envelope that breaks the stage's rules makes the judgement unusable, so a human decides.
 
-Both layers run in every mode, so a disagreement between them, or with the maintainer, is always visible.
+Which steps below run depends on the mode:
+
+- `shadow` and `judged`: every step. Both layers run, so a disagreement between them, or with the maintainer, is always visible.
+- `human`: steps 3 to 8 and 10 are skipped. No floor, assessment or decision runs: `floor.py` and `decision.py` exit 2 under it (`mode human: the floor does not run`). The plan goes to the maintainer with the approval package (see "The approval package" for its shape under `human`).
+- `dangerously-auto`: steps 4 to 6 and 10 are skipped, and step 7 runs without `--assessment`, `--assessment-artifact`, `--harness` and `--model`, which it refuses under this mode; its record's judgement layer is `not-run`, and the decision is `auto` exactly on a usable clean floor.
+
+The TL;DR (step 1), the assess job's layout (step 2), the dependency screen, the size and step 9 run in every mode.
 
 ## Steps
 
@@ -42,7 +52,7 @@ After the plan stage returns a plan, in this order:
    `<components>` is the issue's components, comma-separated in the issue's order with no spaces, for example `domain,agents`. It writes `.mintswarm/job/outputs/floor.json`. Besides the footprint, it checks for blocking questions in the analysis and the plan, for a Verification table that does not quote the issue's acceptance criteria, and for the first job of its kind (a component of the issue that no earlier commit on the base has in its scope: each component needs a commit scoped `(<component>)` or with it in a comma-separated scope such as `(domain,agents)`). It reads `analysis.result.json` and `plan.result.json` beside the two documents. With a record, every `must_decide` or `recommended` question in it is a hit, and so are `## Questions` bullets whose counts per kind disagree with it; without one, the floor reads the document's Markdown, where a `Must decide`, `Recommended` or old `Blocking` bullet is a hit. A blocking question stops being a hit only when the analysis is rerun with the answer applied to the issue.
 4. **Run assess** (`msw-assess`) in a fresh subagent that receives only `issue.md`, `analysis.md`, `plan.md` and `ancestors.md`, and reads the glossary in its worktree at the job's base: no summary of the plan stage, no floor verdict, no other context. Run it on the model `pipeline.assess.agent` names in the base config, which differs from the plan stage's model.
 5. **Save the assessment** from the subagent's reply with `.mintswarm/dogfood/save-output.py --round n` to `.mintswarm/job/outputs/assessment.md`, n being the stage round: 1 for the plan's first assessment and one more for each re-run.
-6. **Publish the assessment as an issue artifact named exactly `Plan assessment`** on the implementation issue, through `bot-gh.sh api` (see "Session procedure" in `.mintswarm/dogfood/github/README.md`). This is done on every plan, whatever `pipeline.plan.approval.mode` is, for traceability.
+6. **Publish the assessment as an issue artifact named exactly `Plan assessment`** on the implementation issue, through `bot-gh.sh api` (see "Session procedure" in `.mintswarm/dogfood/github/README.md`). This is done on every plan that is assessed, under `shadow` and `judged`, for traceability.
 7. **Run the decision** with the same plan file, issue document, analysis and screen record, the assessment, the assessment's artifact, the same base, and the harness and model assess actually ran on:
 
    ```
@@ -54,10 +64,10 @@ After the plan stage returns a plan, in this order:
      --screen .mintswarm/job/outputs/screen.json
    ```
 
-   It reads the result records beside the analysis and the plan as the floor does, and recomputes the floor's rules with them, so a record changed after the floor ran makes the floor layer unusable. It writes `.mintswarm/job/outputs/decision.json` (version 2: the threshold, and the judgement's confidence, band, hard triggers, doubts and reason) and exits 0 for `auto` and 1 for `human`. The screen record is bound in `floor.json` and not copied into `decision.json`. For `auto` it prints the auto-approval comment to stdout, and in `shadow` mode the shadow-record comment; otherwise stdout is empty. Both comments carry one `Package` row per declared package with its screen results. The auto-approval comment also lists the glossary changes the approval commits, read against the glossary at the base commit from the same object store (see "Glossary changes in a package"). Keep stdout in a file for the comment.
-8. **Publish `decision.json` as an issue artifact** on the same issue, in every mode, for traceability.
-9. **Record the decision in the session's plan artifact**: the mode, the decision and `judged_decision`, the floor result, the band and confidence against `min_confidence`, any hard triggers, the reason, and links to the assessment and decision artifacts.
-10. **Record the verdict** on the issue, in every mode, when the judgement in `decision.json` is usable: `msw-state.py verdict set <issue> plan <band> --base <base commit>` (`.mintswarm/dogfood/github/`), with the judgement's band. It sets the issue's `msw-plan` field, or its one `msw-plan:<band>` label, as `tracker.plan_verdict` at the base chooses, and writes nothing when the band is already set. Run it again after every re-assessment, so the issue carries the latest band. An unusable judgement records nothing. Session procedure step 16 in `.mintswarm/dogfood/github/README.md` covers an older base and an id that does not resolve.
+   Under `dangerously-auto` leave out `--assessment`, `--assessment-artifact`, `--harness` and `--model`. It reads the result records beside the analysis and the plan as the floor does, and recomputes the floor's rules with them, so a record changed after the floor ran makes the floor layer unusable. It writes `.mintswarm/job/outputs/decision.json` (version 4: the threshold, and the judgement's confidence, band, hard triggers, doubts and reason, or a `not-run` judgement under `dangerously-auto`) and exits 0 for `auto` and 1 for `human`. The screen record is bound in `floor.json` and not copied into `decision.json`. For `auto` it prints the auto-approval comment to stdout, and in `shadow` mode the shadow-record comment; otherwise stdout is empty. Both comments carry one `Package` row per declared package with its screen results. The auto-approval comment also lists the glossary changes the approval commits, read against the glossary at the base commit from the same object store (see "Glossary changes in a package"). Keep stdout in a file for the comment.
+8. **Publish `decision.json` as an issue artifact** on the same issue, in every mode that runs the decision, for traceability.
+9. **Record the decision in the session's plan artifact**: the mode, the decision and `judged_decision`, the floor result, the band and confidence against `min_confidence`, any hard triggers, the reason, and links to the assessment and decision artifacts, each where it ran; under `human`, the mode alone.
+10. **Record the verdict** on the issue, under `shadow` and `judged`, when the judgement in `decision.json` is usable: `msw-state.py verdict set <issue> plan <band> --base <base commit>` (`.mintswarm/dogfood/github/`), with the judgement's band. It sets the issue's `msw-plan` field, or its one `msw-plan:<band>` label, as `tracker.plan_verdict` at the base chooses, and writes nothing when the band is already set. Run it again after every re-assessment, so the issue carries the latest band. An unusable judgement records nothing. Session procedure step 16 in `.mintswarm/dogfood/github/README.md` covers an older base and an id that does not resolve.
 
 ## Sizes
 
@@ -96,8 +106,8 @@ The record goes to the floor (step 3) and the decision (step 7) as `--screen`. T
   - the maintainer decision, pending.
 
   The plan then goes to the maintainer as before, with the approval package below; once it is posted, the session assigns the issue with `.mintswarm/dogfood/github/assign-approvers.py assign <issue> plan --base <base commit>`. When the maintainer decides, record that decision beside the judgement, in the shadow-record comment and in the `Plan approval decision` artifact, never in the plan artifact: approved or rejected, whether it agrees with `judged_decision`, and any observation for the threshold review, such as a rule that should have hit or a path that should require a human. In the decision artifact the decision is the record's last key, a `maintainer` object with `ruling` (`approved` or `rejected`), `approver` (the login), `time` (the command's RFC 3339 time), `agrees` (`true` or `false`) and `record` (the decision record's URL), and the whole record is written back in Python's disk form, `json.dumps(record, indent=2, ensure_ascii=False)` and a final newline, so it stays parseable and every other byte is kept.
-- **`auto`:** post the printed comment on the issue through `.mintswarm/dogfood/github/keeper-gh.sh` (`-F body=@<file>`), unchanged: it records the approval, so it is the keeper's. Implement then starts without the maintainer, and nobody is assigned, because nobody is waited on. The PR description of an auto-approved item says that the plan was auto-approved and why: the mode, the floor clean on all 16 rules, the band and confidence against `min_confidence`, the reason and the doubts, and links to the assessment and decision artifacts.
-- **`human`** (under `always`, `shadow`, or `judged` with a hit, a hard trigger, a confidence below `min_confidence`, an unusable layer, or assess run on a harness or model other than the configured one): the plan goes to the maintainer with the approval package; once it is posted, the session assigns the issue with `.mintswarm/dogfood/github/assign-approvers.py assign <issue> plan --base <base commit>`.
+- **`auto`:** post the printed comment on the issue through `.mintswarm/dogfood/github/keeper-gh.sh` (`-F body=@<file>`), unchanged: it records the approval, so it is the keeper's. Implement then starts without the maintainer, and nobody is assigned, because nobody is waited on. The PR description of an auto-approved item says that the plan was auto-approved and why: the mode, the floor clean on all 16 rules, the band and confidence against `min_confidence`, the reason and the doubts, and links to the assessment and decision artifacts; under `dangerously-auto`, that no assessment ran.
+- **`human`** (under `human`, where no decision runs, under `shadow`, under `judged` with a hit, a hard trigger, a confidence below `min_confidence`, an unusable layer, or assess run on a harness or model other than the configured one, or under `dangerously-auto` with a hit or an unusable floor): the plan goes to the maintainer with the approval package; once it is posted, the session assigns the issue with `.mintswarm/dogfood/github/assign-approvers.py assign <issue> plan --base <base commit>`.
 
 ## The approval package
 
@@ -111,6 +121,8 @@ For every plan that goes to the maintainer, the session posts the approval packa
 - the band and confidence, then "requires the maintainer" and the authority triggers listed (for example `Needs review · 62` · requires the maintainer: `weakens-safeguard`), with the threshold, the unusable hard triggers, the reason and the doubts, and the `Plan assessment` artifact;
 - the mode and the decision, with `judged_decision` and the decision artifact;
 - the open questions of the plan, if any.
+
+Under `human` no floor, assessment or decision ran, so the package holds only the plan artifact with its approach and footprint in brief, the glossary changes, the size, the `Package` rows read from `screen.json`, the open questions and the Mode line `- **Mode `human`:** a person decides; no floor, assessment or decision ran.`: no Floor or Confidence row, and no assessment, decision or shadow-record link. Under `dangerously-auto` its Confidence row says `- **Confidence: not run** (mode `dangerously-auto`)`, with no `Plan assessment` link.
 
 The comment's first two lines are exactly these, the second naming the sha256 of the `plan.md` published as the plan artifact, so that an approval from the tracker can be bound to this package (see "Approval from the tracker"):
 
@@ -197,7 +209,7 @@ Right after the prefetch, in every round, the session runs `python3 -I .mintswar
 
 ## PR approval
 
-PR approval stays with a human in every mode, including `never`. Plan approval only decides whether implement may start without the maintainer.
+PR approval stays with a human in every mode, including `dangerously-auto`. Plan approval only decides whether implement may start without the maintainer.
 
 ## Records
 

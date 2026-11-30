@@ -2,10 +2,11 @@
 //! The acceptance tests of the job loop's transition table (§6).
 
 use mintswarm_domain::job::{
-    ATTEMPT_CAP, Action, AttemptOutcome, Escalation, EscalationCause, Event, Facts, GATE_ROUND_CAP,
-    Guard, JobState, Row, Step, Target, TransitionError, WorkItem, WorkItemKind, rows_for, table,
-    transition,
+    ATTEMPT_CAP, Action, AssignReason, AttemptOutcome, Escalation, EscalationCause, Event, Facts,
+    GATE_ROUND_CAP, Guard, JobState, Row, Step, Target, TransitionError, WorkItem, WorkItemKind,
+    rows_for, table, transition,
 };
+use mintswarm_domain::records::Mode;
 use std::collections::{BTreeSet, VecDeque};
 
 fn targets(row: &Row) -> Vec<JobState> {
@@ -18,7 +19,7 @@ const MAX_ROUNDS: u32 = 3;
 fn setup(row: &Row) -> (WorkItem, Facts) {
     let mut job = WorkItem::new(WorkItemKind::Implementation);
     job.state = row.from;
-    let mut facts = Facts::new(MAX_ROUNDS);
+    let mut facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     let c = &mut job.counters;
     if row.from == JobState::AwaitingInput {
         c.resume = Some(JobState::Analysing);
@@ -79,6 +80,23 @@ fn setup(row: &Row) -> (WorkItem, Facts) {
             });
         }
         Guard::EscalatedOtherwise => {}
+        Guard::PlanModeHuman => facts.plan_mode = Mode::Human,
+        Guard::PlanFloorRuns | Guard::PlanAssessed => {}
+        Guard::PlanFloorOnly => facts.plan_mode = Mode::DangerouslyAuto,
+        Guard::LandingModeHuman | Guard::NoBlockingFindingsLandingHuman => {
+            facts.landing_mode = Mode::Human;
+        }
+        Guard::LandingFloorRuns | Guard::LandingAssessed => {}
+        Guard::LandingFloorOnly => facts.landing_mode = Mode::DangerouslyAuto,
+        Guard::ReviewCapAcceptedHuman | Guard::ReviewCapAcceptedFloor => {
+            c.escalation = Some(Escalation {
+                cause: EscalationCause::ReviewCap,
+                resume: JobState::Addressing,
+            });
+            if row.guard == Guard::ReviewCapAcceptedHuman {
+                facts.landing_mode = Mode::Human;
+            }
+        }
     }
     (job, facts)
 }
@@ -99,7 +117,7 @@ fn job_in(state: JobState) -> WorkItem {
 
 #[test]
 fn unknown_pairs_are_rejected() {
-    let facts = Facts::new(MAX_ROUNDS);
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     let mut accepted = 0;
     for &state in JobState::ALL {
         for &event in Event::ALL {
@@ -187,7 +205,7 @@ fn every_state_reaches_terminal_or_human_wait() {
 // escalates, so a fourth round never starts.
 #[test]
 fn fourth_gate_round_escalates() {
-    let facts = Facts::new(MAX_ROUNDS);
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     let mut job = job_in(JobState::Gating);
     for round in 1..GATE_ROUND_CAP {
         job = step(&job, Event::GatesFailed, &facts);
@@ -224,7 +242,7 @@ fn fourth_gate_round_escalates() {
 // escalates, so a fourth attempt never starts.
 #[test]
 fn fourth_failed_attempt_escalates() {
-    let facts = Facts::new(MAX_ROUNDS);
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     let failures: Vec<_> = AttemptOutcome::ALL
         .iter()
         .filter(|o| o.counts_as_attempt())
@@ -253,7 +271,7 @@ fn fourth_failed_attempt_escalates() {
 
 #[test]
 fn model_unavailable_escalates_at_once() {
-    let facts = Facts::new(MAX_ROUNDS);
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     for &stage in JobState::STAGES {
         let job = job_in(stage);
         let event = AttemptOutcome::ModelUnavailable.event().expect("an event");
@@ -267,7 +285,7 @@ fn model_unavailable_escalates_at_once() {
 
 #[test]
 fn throttled_is_not_an_attempt() {
-    let facts = Facts::new(MAX_ROUNDS);
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     let mut job = job_in(JobState::Reviewing);
     job.counters.attempts = 1;
     let event = AttemptOutcome::Throttled.event().expect("an event");
@@ -298,7 +316,7 @@ fn throttled_is_not_an_attempt() {
 
 /// A work item at the review cap, escalated with findings open.
 fn at_review_cap() -> (WorkItem, Facts) {
-    let mut facts = Facts::new(MAX_ROUNDS);
+    let mut facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     facts.blocking_findings_open = true;
     facts.pushed_before = true;
     let mut job = job_in(JobState::Reviewing);
@@ -412,15 +430,18 @@ fn accept_goes_through_landing() {
         job = step(&job, event, &facts);
         assert_eq!(job.state, state);
     }
+    // Only landing `human`, which runs no landing state, goes from `escalated` to `ready`.
     let escalated = table().iter().filter(|r| r.from == JobState::Escalated);
     for row in escalated {
-        assert_ne!(row.target, Target::Fixed(JobState::Ready), "{row:?}");
+        if row.target == Target::Fixed(JobState::Ready) {
+            assert_eq!(row.guard, Guard::ReviewCapAcceptedHuman, "{row:?}");
+        }
     }
 }
 
 #[test]
 fn accept_refused_outside_review_cap() {
-    let facts = Facts::new(MAX_ROUNDS);
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     let others = EscalationCause::ALL
         .iter()
         .filter(|c| **c != EscalationCause::ReviewCap);
@@ -444,7 +465,7 @@ fn accept_refused_outside_review_cap() {
 
 #[test]
 fn replan_ends_a_human_round() {
-    let mut facts = Facts::new(MAX_ROUNDS);
+    let mut facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     facts.pushed_before = true;
     let job = job_in(JobState::Ready);
     let mut job = step(&job, Event::ReviewChangesRequested, &facts);
@@ -474,7 +495,7 @@ fn replan_ends_a_human_round() {
 
 #[test]
 fn replan_refused_for_design_and_plan_jobs() {
-    let facts = Facts::new(MAX_ROUNDS);
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     for kind in [WorkItemKind::Design, WorkItemKind::Plan] {
         let mut job = WorkItem::new(kind);
         job.state = JobState::Escalated;
@@ -495,7 +516,7 @@ fn replan_refused_for_design_and_plan_jobs() {
 
 #[test]
 fn cancel_ends_every_live_state() {
-    let facts = Facts::new(MAX_ROUNDS);
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     for &state in JobState::ALL {
         if state.is_terminal() {
             continue;
@@ -513,7 +534,7 @@ fn cancel_ends_every_live_state() {
 
 #[test]
 fn merged_at_another_head_escalates() {
-    let facts = Facts::new(MAX_ROUNDS);
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     let job = step(&job_in(JobState::Merging), Event::Merged, &facts);
     assert_eq!(job.state, JobState::Escalated);
     let escalation = job.counters.escalation.map(|e| (e.cause, e.resume));
@@ -527,7 +548,7 @@ fn merged_at_another_head_escalates() {
 
 #[test]
 fn replan_refused_once_merged_at_another_head() {
-    let facts = Facts::new(MAX_ROUNDS);
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     let job = step(&job_in(JobState::Merging), Event::Merged, &facts);
     assert_eq!(job.state, JobState::Escalated);
     assert_eq!(
@@ -541,7 +562,7 @@ fn replan_refused_once_merged_at_another_head() {
 
 #[test]
 fn replan_stays_open_after_a_refused_merge() {
-    let facts = Facts::new(MAX_ROUNDS);
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     let job = step(&job_in(JobState::Merging), Event::MergeRefused, &facts);
     assert_eq!(job.state, JobState::Escalated);
     assert_eq!(
@@ -550,4 +571,146 @@ fn replan_stays_open_after_a_refused_merge() {
     );
     let job = step(&job, Event::Replan, &facts);
     assert_eq!(job.state, JobState::Planning);
+}
+
+/// Applies `event`, which exactly one row must accept, and returns the work item and the row's
+/// actions.
+fn one_row(job: &WorkItem, event: Event, facts: &Facts) -> (WorkItem, &'static [Action]) {
+    let rows = rows_for(job.state, event).unwrap_or_else(|e| panic!("{e}"));
+    let holding = rows
+        .iter()
+        .filter(|(_, r)| r.guard.holds(job, facts))
+        .count();
+    assert_eq!(holding, 1, "{} {event}: {holding} rows hold", job.state);
+    let t = transition(job, event, facts).unwrap_or_else(|e| panic!("{e}"));
+    (t.item, t.actions)
+}
+
+/// Drives `job` with `first`, then with each state's own event, until it reaches one of `stops`;
+/// returns the states visited, the last work item and the actions of the row that reached it.
+fn drive(
+    job: WorkItem,
+    first: Event,
+    facts: &Facts,
+    stops: &[JobState],
+) -> (Vec<JobState>, WorkItem, &'static [Action]) {
+    let mut visited = vec![job.state];
+    let (mut job, mut actions) = one_row(&job, first, facts);
+    while !stops.contains(&job.state) {
+        visited.push(job.state);
+        let event = match job.state {
+            JobState::PlanFloor | JobState::LandingFloor => Event::FloorRecorded,
+            JobState::Assessing | JobState::LandingJudging => Event::StageComplete,
+            JobState::Deciding | JobState::LandingDeciding => Event::Decided,
+            other => panic!("{other} is not on an approval path"),
+        };
+        (job, actions) = one_row(&job, event, facts);
+    }
+    visited.push(job.state);
+    (visited, job, actions)
+}
+
+/// Every pair of plan mode and landing mode routes the plan and the change through exactly the
+/// states its modes run, and a change in `ready` still merges only once `merge_ready`.
+#[test]
+fn modes_route_every_combination() {
+    let plan_states = [JobState::PlanFloor, JobState::Assessing, JobState::Deciding];
+    let landing_states = [
+        JobState::LandingFloor,
+        JobState::LandingJudging,
+        JobState::LandingDeciding,
+    ];
+    for plan_mode in Mode::ALL {
+        for landing_mode in Mode::ALL {
+            let modes = format!("{plan_mode:?}/{landing_mode:?}");
+            let mut facts = Facts::new(MAX_ROUNDS, plan_mode, landing_mode);
+
+            // The plan, with the decision `auto` and `human`.
+            for decision_auto in [true, false] {
+                facts.decision_auto = decision_auto;
+                let stops = [JobState::Implementing, JobState::AwaitingPlanApproval];
+                let (visited, job, actions) = drive(
+                    job_in(JobState::Planning),
+                    Event::StageComplete,
+                    &facts,
+                    &stops,
+                );
+                let visits = |state| visited.contains(&state);
+                match plan_mode {
+                    Mode::Human => {
+                        assert!(!plan_states.iter().any(|&s| visits(s)), "{modes}");
+                        assert_eq!(job.state, JobState::AwaitingPlanApproval, "{modes}");
+                        assert!(actions.contains(&Action::PostApprovalPackage), "{modes}");
+                    }
+                    Mode::DangerouslyAuto => {
+                        assert!(!visits(JobState::Assessing), "{modes}");
+                        assert!(visits(JobState::PlanFloor), "{modes}");
+                        assert!(visits(JobState::Deciding), "{modes}");
+                    }
+                    Mode::Shadow | Mode::Judged => {
+                        assert!(plan_states.iter().all(|&s| visits(s)), "{modes}");
+                    }
+                }
+                if plan_mode != Mode::Human {
+                    let decided = if decision_auto {
+                        JobState::Implementing
+                    } else {
+                        JobState::AwaitingPlanApproval
+                    };
+                    assert_eq!(job.state, decided, "{modes}");
+                }
+            }
+            facts.decision_auto = false;
+
+            // The change: a passed review, a review with no blocking finding, and `accept` at the
+            // review cap.
+            let mut at_cap = job_in(JobState::Escalated);
+            at_cap.counters.escalation = Some(Escalation {
+                cause: EscalationCause::ReviewCap,
+                resume: JobState::Addressing,
+            });
+            for (job, event) in [
+                (job_in(JobState::Reviewing), Event::VerdictPass),
+                (job_in(JobState::Reviewing), Event::VerdictChangesRequired),
+                (at_cap, Event::Accept),
+            ] {
+                let (visited, ready, actions) = drive(job, event, &facts, &[JobState::Ready]);
+                let visits = |state| visited.contains(&state);
+                match landing_mode {
+                    Mode::Human => {
+                        assert_eq!(visited.len(), 2, "{modes} {event}: {visited:?}");
+                        assert!(!landing_states.iter().any(|&s| visits(s)), "{modes}");
+                        assert!(actions.contains(&Action::MarkPrReady), "{modes} {event}");
+                        assert!(
+                            actions.contains(&Action::Assign(AssignReason::Review)),
+                            "{modes} {event}"
+                        );
+                    }
+                    Mode::DangerouslyAuto => {
+                        assert!(!visits(JobState::LandingJudging), "{modes} {event}");
+                        assert!(visits(JobState::LandingFloor), "{modes} {event}");
+                        assert!(visits(JobState::LandingDeciding), "{modes} {event}");
+                    }
+                    Mode::Shadow | Mode::Judged => {
+                        assert!(landing_states.iter().all(|&s| visits(s)), "{modes} {event}");
+                    }
+                }
+                assert!(actions.contains(&Action::MarkPrReady), "{modes} {event}");
+
+                // In `ready` the change still waits for a required reviewer's approval.
+                assert_eq!(
+                    transition(&ready, Event::PrApproved, &facts).err(),
+                    Some(TransitionError::GuardRefused {
+                        state: JobState::Ready,
+                        event: Event::PrApproved
+                    }),
+                    "{modes} {event}"
+                );
+                let mut approved = facts;
+                approved.merge_ready = true;
+                let merging = step(&ready, Event::PrApproved, &approved);
+                assert_eq!(merging.state, JobState::Merging, "{modes} {event}");
+            }
+        }
+    }
 }

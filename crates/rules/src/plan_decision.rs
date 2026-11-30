@@ -25,7 +25,7 @@ use mintswarm_domain::records::{
 use crate::binding::{bind, digest};
 use crate::exit::{Outcome, Unusable, Verdict};
 use crate::json::{self, Style};
-use crate::plan_floor::{self, Bundle, Item, RULES, mode_name};
+use crate::plan_floor::{self, Bundle, HUMAN_REFUSED, Item, RULES};
 use crate::render::AUTHORITY_TRIGGERS;
 use crate::render::comment::{self, package_rows};
 use crate::render::glossary;
@@ -41,6 +41,21 @@ pub enum Input<'a> {
     Bytes(&'a [u8]),
 }
 
+/// The assessment the decision reads under `shadow` and `judged`, and who judged it.
+#[derive(Clone, Copy, Debug)]
+pub struct Assessment<'a> {
+    /// The assessment's path, as the record names it.
+    pub path: &'a str,
+    /// The assessment.
+    pub input: Input<'a>,
+    /// Where the assessment was published.
+    pub artifact: &'a str,
+    /// The harness assess ran on.
+    pub harness: &'a str,
+    /// The model assess ran on.
+    pub model: &'a str,
+}
+
 /// What the decision reads besides the floor's bundle, which must hold the issue document and
 /// the analysis.
 #[derive(Clone, Copy, Debug)]
@@ -51,16 +66,9 @@ pub struct Inputs<'a> {
     pub issue: u64,
     /// `.mintswarm/job/outputs/floor.json`.
     pub verdict: Input<'a>,
-    /// The assessment's path, as the record names it.
-    pub assessment_path: &'a str,
-    /// The assessment.
-    pub assessment: Input<'a>,
-    /// Where the assessment was published.
-    pub artifact: &'a str,
-    /// The harness assess ran on.
-    pub harness: &'a str,
-    /// The model assess ran on.
-    pub model: &'a str,
+    /// The assessment: required under `shadow` and `judged`, refused under `dangerously-auto`,
+    /// which runs no assessment.
+    pub assessment: Option<Assessment<'a>>,
     /// The glossary files at the base commit, each with its path: [`FILE`] and the `*.yaml` files
     /// right under [`DIR`], none when there is no glossary; `None` when the store could not read
     /// them.
@@ -70,12 +78,21 @@ pub struct Inputs<'a> {
     pub glossary: Option<&'a [Item]>,
 }
 
+/// Why the decision refuses an assessment under `dangerously-auto`.
+pub const ASSESSMENT_REFUSED: &str = "mode dangerously-auto runs no assessment";
+
+/// Why the decision refuses to run without an assessment under `mode`, `shadow` or `judged`.
+pub fn assessment_required(mode: Mode) -> String {
+    format!("mode {} needs the assessment", mode.name())
+}
+
 /// The decision reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decided {
     record: DecisionRecord,
     text: String,
     comment: Option<String>,
+    warnings: Vec<String>,
 }
 
 impl Decided {
@@ -96,6 +113,12 @@ impl Decided {
         self.comment.as_deref()
     }
 
+    /// The config's warnings, `RepoConfig::warnings`: one for each mode set to
+    /// `dangerously-auto`.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     /// The outcome: [`Verdict::Clean`] (exit 0) for `auto`, [`Verdict::Hit`] (exit 1) for
     /// `human`.
     pub fn outcome(&self) -> Outcome {
@@ -108,12 +131,14 @@ impl Decided {
 
 fn mode_reason(mode: Mode) -> &'static str {
     match mode {
-        Mode::Always => "mode always: every plan goes to a human",
+        Mode::Human => "mode human: every plan goes to a human",
         Mode::Shadow => {
             "mode shadow: every plan goes to a human; judged_decision is recorded for comparison"
         }
         Mode::Judged => "mode judged: the decision is judged_decision",
-        Mode::Never => "mode never: every plan is approved without a human",
+        Mode::DangerouslyAuto => {
+            "mode dangerously-auto: no assessment runs; a clean floor approves without a human"
+        }
     }
 }
 
@@ -147,15 +172,16 @@ fn judge(
     let judged_usable = judgement.status == LayerStatus::Usable;
     let confident =
         judged_usable && judgement.hard_triggers.is_empty() && confidence >= min_confidence;
-    let judged = if clean && confident && judgement.as_configured {
+    let not_run = judgement.status == LayerStatus::NotRun;
+    // With no judgement, the floor is the only layer, so its decision is the judged one.
+    let judged = if clean && (not_run || (confident && judgement.as_configured)) {
         Decision::Auto
     } else {
         Decision::Human
     };
     let decision = match mode {
-        Mode::Always | Mode::Shadow => Decision::Human,
-        Mode::Never => Decision::Auto,
-        Mode::Judged => judged,
+        Mode::Human | Mode::Shadow => Decision::Human,
+        Mode::Judged | Mode::DangerouslyAuto => judged,
     };
     let mut reasons = vec![mode_reason(mode).to_owned()];
     reasons.push(if !usable {
@@ -169,7 +195,9 @@ fn judge(
     } else {
         format!("floor: hit on {}", hit_rules(floor).join(", "))
     });
-    if judged_usable {
+    if not_run {
+        reasons.push("judgement: not run".to_owned());
+    } else if judged_usable {
         let band = judgement.band.map_or("", |band| {
             envelope::BANDS
                 .iter()
@@ -199,7 +227,7 @@ fn judge(
     } else {
         reasons.push("judgement: unusable".to_owned());
     }
-    if !judgement.as_configured {
+    if !not_run && !judgement.as_configured {
         reasons.push("judgement: harness or model not as configured".to_owned());
     }
     reasons.push(format!("judged_decision: {}", decision_name(judged)));
@@ -208,10 +236,14 @@ fn judge(
 
 /// The decision `decision.py` reaches on `inputs`, or why they cannot be used.
 ///
-/// The bundle is unusable input when the floor cannot use it (see [`plan_floor::floor`]), when
-/// it lacks the issue document or the analysis, which the decision requires, or when the config's
-/// `min_confidence` does not fit the record. A missing or unusable verdict or assessment is not:
-/// it makes that layer unusable.
+/// The bundle is unusable input when the floor cannot use it (see [`plan_floor::floor`]; under
+/// `human` neither runs), when it lacks the issue document or the analysis, which the decision
+/// requires, or when the config's `min_confidence` does not fit the record. An assessment is
+/// unusable input when the mode is `dangerously-auto`, and its absence when the mode is `shadow`
+/// or `judged`. A missing or unusable verdict or assessment is not: it makes that layer unusable.
+///
+/// Under `dangerously-auto` the judgement layer is `not-run`, and the decision and
+/// `judged_decision` are `auto` exactly on a usable clean floor.
 pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
     let bundle = inputs.bundle;
     let (Some(issue_document), Some(analysis)) = (&bundle.issue_document, &bundle.analysis) else {
@@ -224,8 +256,17 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
     let min_confidence = u32::try_from(view.min_confidence).map_err(|_| {
         Unusable::new("config: pipeline.plan.approval.min_confidence is out of range")
     })?;
+    let assessment = match (view.mode, inputs.assessment) {
+        (Mode::Human, _) => return Err(Unusable::new(HUMAN_REFUSED)),
+        (Mode::DangerouslyAuto, Some(_)) => return Err(Unusable::new(ASSESSMENT_REFUSED)),
+        (Mode::DangerouslyAuto, None) => None,
+        (Mode::Shadow | Mode::Judged, None) => {
+            return Err(Unusable::new(assessment_required(view.mode)));
+        }
+        (Mode::Shadow | Mode::Judged, Some(assessment)) => Some(assessment),
+    };
     let plan_sha = digest(&bundle.plan.bytes);
-    let mode = mode_name(view.mode);
+    let mode = view.mode.name();
     let binding = verdict::Binding {
         plan: &plan_sha,
         issue_document: &issue_document.sha256,
@@ -241,14 +282,17 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
         &evaluation.rules,
         &evaluation.not_evaluated,
     );
-    let judgement = envelope::judgement_layer(
-        inputs.assessment,
-        inputs.assessment_path,
-        inputs.artifact,
-        inputs.harness,
-        inputs.model,
-        &view.expected_judge,
-    );
+    let judgement = match assessment {
+        Some(assessment) => envelope::judgement_layer(
+            assessment.input,
+            assessment.path,
+            assessment.artifact,
+            assessment.harness,
+            assessment.model,
+            &view.expected_judge,
+        ),
+        None => envelope::not_run_layer(&view.expected_judge),
+    };
     let (judged, decision, reasons) = judge(view.mode, view.min_confidence, &floor, &judgement);
     let record = DecisionRecord {
         tool: DecisionRecord::TOOL.to_owned(),
@@ -289,5 +333,6 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
         record,
         text,
         comment,
+        warnings: view.warnings.clone(),
     })
 }

@@ -174,7 +174,7 @@ pipeline:
   plan:
     # Read from the base ref, never the worktree, by the session, plan-approval/floor.py and plan-approval/decision.py.
     approval:
-      mode: shadow                   # always | shadow | judged | never
+      mode: shadow                   # human | shadow | judged | dangerously-auto
                                      # shadow: floor, assess and the decision run and are recorded on every plan, while a human decides
       require_human:                 # any declared match sends the plan to a human
         components: [agents]
@@ -285,7 +285,7 @@ pipeline:
   # Read from the base ref, never the worktree, by landing/floor.py and landing/decision.py.
   landing:
     agent: { model: sonnet }         # must differ from the implement and review stages' model (opus, through pipeline.agent)
-    mode: shadow                     # always | shadow | judged | never
+    mode: shadow                     # human | shadow | judged | dangerously-auto
                                      # shadow: floor, landing stage and landing/decision.py run and are recorded on every PR, while a human decides
     require_human:                   # a matching changed path that the human-approved plan does not cover sends the change to a human
       paths: [".mintswarm/**", ".github/**", "AGENTS.md", "CLAUDE.md", ".claude/agents/**", ".claude/skills/**"]
