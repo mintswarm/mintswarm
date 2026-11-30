@@ -1,5 +1,5 @@
 {
-  "_comment": "The project setup cases both readers run: crates/config's load_project_setup and BranchName::is_valid in crates/config/tests/setup.rs, and .mintswarm/dogfood/project-setup.py in .mintswarm/dogfood/github/selftest.sh. base is the committed setup's shape. Each name of valid_names, invalid_names and invalid_by_rule is set in turn at every branch_keys entry's at in base: a valid name loads, and at repositories[0].work_branch is the work branch; any other is refused at the entry's path. A valid name passes git check-ref-format refs/heads/<name>, does not start with - and is not HEAD. Each valid_documents entry loads with its work_branch. Each documents entry holds exactly one fault, so that the order in which a reader meets unknown keys never matters, and is refused at its path, empty for the root.",
+  "_comment": "The project setup cases both readers run: crates/config's load_project_setup and BranchName::is_valid in crates/config/tests/setup.rs, and .mintswarm/dogfood/project-setup.py in .mintswarm/dogfood/github/selftest.sh. base is the committed setup's shape. Each name of valid_names, invalid_names and invalid_by_rule is set in turn at every branch_keys entry's at in base: a valid name loads, and at repositories[0].work_branch is the work branch; any other is refused at the entry's path. A valid name passes git check-ref-format refs/heads/<name>, does not start with - and is not HEAD. Each valid_documents entry loads with its work_branch. Each documents entry is refused at its path, empty for the root; a mapping with more than one unknown key is refused at the first in sorted key order.",
   "base": {
     "project": "mintswarm",
     "repositories": [
@@ -144,6 +144,11 @@
       "name": "an unknown key at the root",
       "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\nowner: \"mintswarm\"\n",
       "path": "owner"
+    },
+    {
+      "name": "two unknown keys at the root, refused at the first in sorted order",
+      "yaml": "project: \"mintswarm\"\nrepositories: [{\"repo_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\", \"work_branch\": \"master\"}]\ntrackers: [{\"tracker_key\": \"mintswarm--mintswarm\", \"repo\": \"mintswarm/mintswarm\"}]\nlocations: {\"definitions\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}, \"settings\": {\"repo\": \"mintswarm/mintswarm\", \"ref\": \"master\", \"path\": \".mintswarm\"}}\nmemories: {\"backend\": \"github-branch\", \"repo\": \"mintswarm/mintswarm\", \"branch\": \"mintswarm-memories\"}\ndecision_tracker: \"mintswarm--mintswarm\"\nzeta: 1\nalpha: 2\n",
+      "path": "alpha"
     },
     {
       "name": "an unknown key in a repository",

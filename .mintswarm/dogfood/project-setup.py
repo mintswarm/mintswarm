@@ -119,7 +119,7 @@ def load(path: Path = SETUP) -> dict:
 
 
 def only_keys(mapping: dict, prefix: str, keys: tuple) -> None:
-    for key in mapping:
+    for key in sorted(mapping):
         if key not in keys:
             raise SetupError(f"{prefix}{key}", "unknown key")
 
