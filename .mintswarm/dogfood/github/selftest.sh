@@ -4020,9 +4020,10 @@ wpa_lines() {  # wpa_lines ARGS...: the watcher's stdout, or (failed) and its ou
 }
 wpa_sha="$(printf '%064d' 0 | tr 0 a)"
 wpa_url() { printf 'https://github.com/mintswarm/mintswarm/issues/%s#issuecomment-%s' "$1" "$2"; }
-wpa_comment() {  # wpa_comment ISSUE ID LOGIN MINUTE BODY [UPDATED_MINUTE] [TYPE]: one comment, as JSON
+wpa_day=2026-11-24  # the day of every comment and event: before the bee's cut-over, 2026-12-01
+wpa_comment() {  # wpa_comment ISSUE ID LOGIN MINUTE BODY [UPDATED_MINUTE] [TYPE]: one comment on $wpa_day, as JSON
   jq -nc --argjson id "$2" --arg login "$3" --arg body "$5" --arg url "$(wpa_url "$1" "$2")" \
-    --arg created "2026-11-24T10:$4:00Z" --arg updated "2026-11-24T10:${6:-$4}:00Z" --arg type "${7:-User}" \
+    --arg created "${wpa_day}T10:$4:00Z" --arg updated "${wpa_day}T10:${6:-$4}:00Z" --arg type "${7:-User}" \
     '{id: $id, user: {login: $login, type: $type}, body: $body, html_url: $url,
       created_at: $created, updated_at: $updated}'
 }
@@ -4038,8 +4039,8 @@ wpa_seed() {  # wpa_seed ISSUE VALUE COMMENT_JSON...: a field-mode issue by $wpa
   seed "$n" "$(jq -nc --argjson f "$(wpa_field "$value")" --argjson c "$(printf '%s\n' "$@" | jq -sc .)" \
     --argjson u "$wpa_author" '{user: $u, fields: $f, comments: $c}')"
 }
-wpa_labeled() {  # wpa_labeled ID LOGIN MINUTE [TYPE]: a labeled event for msw-state:plan approved
-  jq -nc --argjson id "$1" --arg login "$2" --arg t "2026-11-24T10:$3:00Z" --arg type "${4:-User}" \
+wpa_labeled() {  # wpa_labeled ID LOGIN MINUTE [TYPE]: a labeled event for msw-state:plan approved on $wpa_day
+  jq -nc --argjson id "$1" --arg login "$2" --arg t "${wpa_day}T10:$3:00Z" --arg type "${4:-User}" \
     '{id: $id, event: "labeled", label: {name: "msw-state:plan approved"}, actor: {login: $login, type: $type}, created_at: $t}'
 }
 wpa_seed_labels() {  # wpa_seed_labels ISSUE EVENTS_JSON COMMENT_JSON...: a labels-mode issue by $wpa_author set to plan approved
@@ -4123,16 +4124,30 @@ check "an answer marker from anyone but the bot does not answer, and the bot's o
   eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 11
 refuse #81 comment 11 by mallory: mallory is not a trusted approver"
 check "the owner is read from the issue through bot-gh.sh" gh_argv_seen '["api","repos/{owner}/{repo}/issues/81"]'
+wpa_bee_approved="$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')"
+wpa_seed 81 implementing "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
+  "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$wpa_bee_approved" 06 Bot)"
+check "an approval command the bee answered before the cut-over gives no line" eq "$(wpa_lines 81 --base "$real_base")" ""
+wpa_seed 81 implementing "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/help')" \
+  "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: command-reply 11 -->\nCommands')" 06 Bot)"
+check "a /help the bee answered before the cut-over gives no line" eq "$(wpa_lines 81 --base "$real_base")" ""
 wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
-  "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->\n<!-- mintswarm: approve-plan 11 -->')" 06 Bot)"
-check "an answer marker by the bee does not answer the command" eq "$(wpa_lines 81 --base "$real_base")" \
+  "$(wpa_comment 81 12 'helper[bot]' 06 "$wpa_bee_approved" 06 Bot)"
+check "an answer marker by another bot before the cut-over does not answer the command" \
+  eq "$(wpa_lines 81 --base "$real_base")" "react #81 comment 11
+approve #81 comment 11 by zmij $p81"
+wpa_day=2026-12-02
+wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')" \
+  "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$wpa_bee_approved" 06 Bot)"
+check "an answer marker by the bee after the cut-over does not answer the command" eq "$(wpa_lines 81 --base "$real_base")" \
   "react #81 comment 11
 approve #81 comment 11 by zmij $p81"
 wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/help')" \
   "$(wpa_comment 81 12 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: command-reply 11 -->\nCommands')" 06 Bot)"
-check "a command-reply marker by the bee does not answer the command" eq "$(wpa_lines 81 --base "$real_base")" \
+check "a command-reply marker by the bee after the cut-over does not answer the command" eq "$(wpa_lines 81 --base "$real_base")" \
   "react #81 comment 11
 help #81 comment 11 by zmij commands plan"
+wpa_day=2026-11-24
 wpa_seed 81 "awaiting approval" \
   "$(wpa_comment 81 10 'mintswarm-dev-keeper[bot]' 00 "$(printf '<!-- mintswarm: plan approval package -->\nPlan sha256: %s\nPlease approve.' "$wpa_sha")" 00 Bot)" \
   "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
@@ -4339,6 +4354,15 @@ check "field mode: a hand-set is set back, its actor unknown" eq "$(wpa_lines 82
 wpa_seed 82 "plan approved" "$(wpa_package 82 20 00)" \
   "$(wpa_comment 82 21 'mintswarm-dev-keeper[bot]' 05 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 05 Bot)"
 check "field mode: a value with the session's record gives no line" eq "$(wpa_lines 82 --base "$real_base")" ""
+wpa_seed 82 "plan approved" "$(wpa_package 82 20 00)" \
+  "$(wpa_comment 82 21 'mintswarm-dev-bee[bot]' 05 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 05 Bot)"
+check "field mode: the bee's record before the cut-over gives no line" eq "$(wpa_lines 82 --base "$real_base")" ""
+wpa_day=2026-12-02
+wpa_seed 82 "plan approved" "$(wpa_package 82 20 00)" \
+  "$(wpa_comment 82 21 'mintswarm-dev-bee[bot]' 05 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 05 Bot)"
+check "field mode: the bee's record after the cut-over is set back" eq "$(wpa_lines 82 --base "$real_base")" \
+  "set-back #82 by unknown: who set it cannot be read; comment /approve-plan instead"
+wpa_day=2026-11-24
 
 p83="package $(wpa_url 83 30) sha256 $wpa_sha"
 wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 05)]" "$(wpa_package 83 30 00)"
@@ -4352,8 +4376,14 @@ wpa_seed_labels 83 "[$(wpa_labeled 1 'mintswarm-dev-bee[bot]' 05 Bot)]" "$(wpa_p
 check "labels mode: by the bot with a record, no line" eq "$(wpa_lines 83 --base "$wpa_labels_base")" ""
 wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 05)]" "$(wpa_package 83 30 00)" \
   "$(wpa_comment 83 31 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 06 Bot)"
-check "labels mode: a record by the bee does not count, so the value is hand-set" \
+check "labels mode: a record by the bee before the cut-over counts, no line" \
+  eq "$(wpa_lines 83 --base "$wpa_labels_base")" ""
+wpa_day=2026-12-02
+wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 05)]" "$(wpa_package 83 30 00)" \
+  "$(wpa_comment 83 31 'mintswarm-dev-bee[bot]' 06 "$(printf '<!-- mintswarm: plan approved -->\n<!-- mintswarm: steer -->')" 06 Bot)"
+check "labels mode: a record by the bee after the cut-over does not count, so the value is hand-set" \
   eq "$(wpa_lines 83 --base "$wpa_labels_base")" "hand-set #83 by zmij $p83"
+wpa_day=2026-11-24
 wpa_seed_labels 83 "[$(wpa_labeled 1 'mintswarm-dev-bee[bot]' 05 Bot)]" "$(wpa_package 83 30 00)"
 check "labels mode: by the bot without a record, set-back" eq "$(wpa_lines 83 --base "$wpa_labels_base")" \
   "set-back #83 by mintswarm-dev-bee[bot]: it was set without a recorded approval"

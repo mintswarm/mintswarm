@@ -271,7 +271,7 @@ Every push, PR, issue and artifact the session makes as the runner goes through 
     - `help #N comment ID by LOGIN commands CONTEXT`: reply on the issue with a comment whose first line is `<!-- mintswarm: command-reply ID -->`, followed by the output of `watch-plan-approvals.py --commands CONTEXT`.
     - `hint #N comment ID by LOGIN command /X suggest /Y commands CONTEXT`: the same reply, saying "did you mean `/Y`?" before the Commands section, or, when `/Y` is `none`, that `/X` is not a command. `/Y` is a command valid in CONTEXT, so it may be one without a `/`, such as `approve` for a decomposition or a design. Nothing else is done for the comment.
 
-    The approval record, of a plan, a design or a decomposition, is laid out as the control plane's record (`crates/rules/src/render/decision.rs`, `record()`), `<kind>` being `plan`, `design` or `decomposition` and `<Kind>` the same capitalised:
+    The approval record, of a plan, a design or a decomposition, is laid out as below, `<kind>` being `plan`, `design` or `decomposition` and `<Kind>` the same capitalised:
 
     ```
     <!-- mintswarm: <kind> approved -->
@@ -285,9 +285,11 @@ Every push, PR, issue and artifact the session makes as the runner goes through 
     <the note: the command's or the maintainer's words, quoted>
     ```
 
+    The layout follows the control plane's record (`crates/rules/src/render/decision.rs`, `record()`) except for the answer line: `record()` writes `<!-- mintswarm: answer ID -->`, while the session writes `<!-- mintswarm: approve-plan ID -->`, the marker `watch-plan-approvals.py` reads.
+
     The `- <Kind> sha256:` line is what lets `land.py --glossary` take a plan or design record as a glossary PR's source (step 18). The answer marker is what marks a command as handled, so each command is reported once; the `command-reply` marker does the same for a help or a hint. Only the keeper's records and markers count. An approval given in the session also gets the approval record (without the answer marker) before `plan approved` is set.
 
-    Records, steers and answers the bee posted before `keeper-gh.sh` no longer count anywhere, except as ancestor decisions created before 2026-12-01 (step 17).
+    Records, steers and answers the bee posted count only when created before the cut-over, 2026-12-01 (`BEE_CUTOVER` in `ancestor-decisions.py`): as ancestor decisions (step 17), and in `watch-plan-approvals.py`, where the commands the bee answered and the `plan approved` records it posted before then stay handled. Elsewhere, in `land.py` and `collect-facts.py`, they no longer count.
 15. **Commits and merges:** the session makes its own commits on a job branch, including a stage's work that the permission classifier refused to commit, with `.mintswarm/dogfood/commit.py -m <msg> -- <paths>`, never with plain `git commit`. It concludes a merge of the work branch (`master` here) into a job branch the same way: it stages the conflict resolutions by name and runs `commit.py` without `-m`, which keeps git's merge message. The helper runs the `pipeline.gates.format` formatters whose `paths` match a staged path, re-stages only the staged paths and commits them formatted; it refuses a partially staged or unmerged path and stops when a formatter fails, committing nothing. Any other file a formatter changed is put back and named on stderr.
 16. **Verdicts:** the session records each approval stage's band with `msw-state.py verdict set` (see [Verdicts](#verdicts)):
     - the plan assessment: `verdict set <issue> plan <band> --base <base commit>`, after the plan-approval decision is recorded (`.mintswarm/dogfood/plan-approval/README.md`, step 10), and again after a re-assessment;

@@ -35,9 +35,11 @@ the bee's: the runner App's login, `<slug>[bot]`, derived from its config
 bee_login(). The approval records and the answers to commands are the
 keeper's: the control plane's App, whose login is derived the same way from
 its config ($MSW_KEEPER_CONFIG or ~/.config/mintswarm/keeper-app.json) by
-keeper_login(). A record or answer by the bee does not count. Each config is
-read at the first comparison that needs it and never at import; a missing or
-malformed config fails with exit 1.
+keeper_login(). A record or answer by the bee counts only when its created_at
+is before BEE_CUTOVER, ancestor-decisions.py's cut-over (2026-12-01T00:00:00Z):
+the bee posted them until the keeper took them over, so the commands it
+answered then stay handled. Each config is read at the first comparison that
+needs it and never at import; a missing or malformed config fails with exit 1.
 
 The current approval package is the latest comment by the bee whose
 first line is `<!-- mintswarm: plan approval package -->` and whose second is
@@ -55,7 +57,7 @@ comment's other lines are a note. A line holding a token and more text, such as
 the bee or the keeper have no command.
 
 A comment whose command is `/approve-plan` is an approval command. It is
-answered when a comment by the keeper holds a line
+answered when a comment by the keeper (or by the bee before the cut-over) holds a line
 that is exactly `<!-- mintswarm: approve-plan ID -->`, and answered with an
 approval when that comment also opens with `<!-- mintswarm: plan approved -->`
 (the session's record). An answered command is not checked again: it prints
@@ -75,7 +77,8 @@ order, and the first check that fails is its reason:
 An unanswered approval command prints `approve #N comment ID by LOGIN package PKG
 sha256 SHA` or `refuse #N comment ID by LOGIN: REASON`.
 
-When the value is `plan approved` and no comment by the keeper opening
+When the value is `plan approved` and no comment by the keeper (or by the bee
+before the cut-over) opening
 with `<!-- mintswarm: plan approved -->` (the session's record) follows the
 current package, or exists at all when there is none, the value was set by
 hand. Its actor is the actor of the latest `labeled` event for the
@@ -92,7 +95,7 @@ prints `set-back #N by LOGIN: REASON` (LOGIN `unknown` when it cannot be read);
 otherwise it prints `hand-set #N by LOGIN package PKG sha256 SHA`.
 
 Any other command gets a reply, once: a help or hint is answered when a
-comment by the keeper holds a line that is exactly
+comment by the keeper (or by the bee before the cut-over) holds a line that is exactly
 `<!-- mintswarm: command-reply ID -->`, and an answered one prints nothing.
 Comments by bots get no reply and print nothing. An unanswered `/help` prints
 `help #N comment ID by LOGIN commands CONTEXT`; any other token prints
@@ -135,6 +138,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts it loads
@@ -195,6 +199,7 @@ def load(name: str, file: str):
 
 ms = load("msw_state", "msw-state.py")
 aa = load("assign_approvers", "assign-approvers.py")
+ad = load("ancestor_decisions", "ancestor-decisions.py")
 
 
 def lines(body) -> list:
@@ -240,6 +245,20 @@ def by_us(item: dict) -> bool:
 def by_keeper(item: dict) -> bool:
     """By the keeper, whose comments are the approval records and the answers to commands; read only for a bot."""
     return is_bot(item) and login(item) == keeper_login()
+
+
+def before_cutover(item: dict) -> bool:
+    """Whether ITEM's created_at is a UTC time before ancestor-decisions.py's BEE_CUTOVER."""
+    try:
+        stamp = datetime.strptime(item.get("created_at") or "", ad.TIME_FORMAT)
+    except (TypeError, ValueError):
+        return False
+    return stamp < datetime.strptime(ad.BEE_CUTOVER, ad.TIME_FORMAT)
+
+
+def answers(item: dict) -> bool:
+    """Whether ITEM's records and markers count: by the keeper, or by the bee before the cut-over."""
+    return by_keeper(item) or (is_bot(item) and by_us(item) and before_cutover(item))
 
 
 def by_an_app(item: dict) -> bool:
@@ -331,7 +350,7 @@ def answered(comments: list) -> tuple:
     """Answered command ids, each mapped to whether an answer was the approval record, and replied ids."""
     ids, replied = {}, set()
     for comment in comments:
-        if by_keeper(comment):
+        if answers(comment):
             record = first_line(comment) == RECORD
             for line in lines(comment.get("body")):
                 if m := ANSWER.fullmatch(line):
@@ -390,7 +409,7 @@ def commands(number: int, value: str, comments: list, package, trusted: set) -> 
 
 def hand_set(number: int, config: dict, comments: list, package, trusted: set) -> list:
     after = order(package) if package is not None else ("", -1)
-    if any(by_keeper(c) and first_line(c) == RECORD and order(c) > after for c in comments):
+    if any(answers(c) and first_line(c) == RECORD and order(c) > after for c in comments):
         return []
     event = None
     if config["source"] == "labels":
