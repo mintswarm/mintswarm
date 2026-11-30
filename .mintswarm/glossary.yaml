@@ -47,8 +47,9 @@ terms:
 
   - term: "job"
     definition: >-
-      One run of a stage for one work item, with its inputs under .mintswarm/job/inputs and its
-      outputs under .mintswarm/job/outputs.
+      One unit of the pipeline model for one work item, such as a stage run, a gate run or a
+      landing step, run by the control plane or handed to a runner. A stage job's inputs are
+      under .mintswarm/job/inputs and its outputs under .mintswarm/job/outputs.
     kind: "project"
     see: ["stage", "work item"]
 
@@ -56,9 +57,10 @@ terms:
     aliases: ["item"]
     definition: >-
       One tracker issue the factory works on: a Design, a Plan or a Task (an implementation
-      issue). Ideas are never work items.
+      issue). It breaks down into jobs as the pipeline model says. Ideas are never work items.
     kind: "project"
     see: ["job", "Idea"]
+    symbols: ["WorkItem", "WorkItemKind"]
 
   - term: "Idea"
     definition: >-
