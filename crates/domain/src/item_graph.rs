@@ -170,7 +170,8 @@ impl<K: Ord + Clone> EdgeDelta<K> {
 #[derive(Clone, Debug)]
 struct Node<K> {
     state: ItemState,
-    /// Whether the node was observed or given a state itself; a node that is not is a stub.
+    /// Whether the node was observed, or added by `set_state` while unheld; a node that is not
+    /// is a stub.
     observed: bool,
     parent: Option<K>,
     blockers: BTreeSet<K>,
@@ -200,9 +201,11 @@ impl<K> Node<K> {
 /// An in-memory graph of issues keyed by `K`, with each node's state, its outgoing `parent`
 /// and `blocked_by` edges, and an index of its incoming edges.
 ///
-/// A node is either observed, through [`observe`](Self::observe) or
-/// [`set_state`](Self::set_state), or a stub: the target of an edge that was never observed
-/// itself. A stub starts [`ItemState::Unknown`] and is dropped once no edge points at it.
+/// A node is either observed, through [`observe`](Self::observe), or a stub: the target of an
+/// edge that was never observed itself. [`set_state`](Self::set_state) adds a node the graph
+/// does not hold as observed, but only changes the state of a node it holds: a stub given a
+/// state stays a stub. A stub starts [`ItemState::Unknown`] and is dropped, with its state,
+/// once no edge points at it.
 #[derive(Clone, Debug)]
 pub struct ItemGraph<K> {
     nodes: BTreeMap<K, Node<K>>,
@@ -291,7 +294,8 @@ impl<K: Ord + Clone> ItemGraph<K> {
     /// nodes `node` blocks, when its state moves between counting as open and not.
     ///
     /// A node the graph does not hold is added as an observed node with no edges; nothing
-    /// points at it yet, so the set is empty.
+    /// points at it yet, so the set is empty. A stub stays a stub: it keeps the new state only
+    /// while an edge points at it.
     pub fn set_state(&mut self, node: K, state: ItemState) -> BTreeSet<K> {
         let Some(held) = self.nodes.get_mut(&node) else {
             self.nodes.insert(node, Node::new(state, true));

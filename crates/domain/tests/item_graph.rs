@@ -87,6 +87,18 @@ fn observe_keeps_an_existing_state() {
 }
 
 #[test]
+fn set_state_leaves_a_stub_a_stub() {
+    let mut graph = ItemGraph::new();
+    graph.observe(item(1), None, set(&[2]));
+    graph.set_state(item(2), ItemState::Closed);
+    assert!(graph.is_stub(&item(2)));
+    assert_eq!(graph.state(&item(2)), Some(ItemState::Closed));
+
+    graph.observe(item(1), None, []);
+    assert!(!graph.contains(&item(2)));
+}
+
+#[test]
 fn set_state_ripples_to_blocked_nodes() {
     let mut graph = ItemGraph::new();
     graph.observe(item(1), None, set(&[2]));
