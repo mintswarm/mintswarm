@@ -253,7 +253,9 @@ pub enum ReplanCause {
     Closed,
     /// The full row's issue reopened.
     Reopened,
-    /// The row's `blocked_by` targets changed.
+    /// The row's blockers changed: its `blocked_by` targets, or how many blockers the read
+    /// could not list. `added` and `removed` name the targets, and are both empty when only
+    /// the unlisted count changed.
     BlockersChanged {
         added: BTreeSet<ItemKey>,
         removed: BTreeSet<ItemKey>,
@@ -412,8 +414,8 @@ fn next(current: Option<&TrackedItem>, observed: &Observed) -> Next {
 ///   queue work item. A change of admission gives `Admissible` or `Inadmissible` (a new row
 ///   starts inadmissible). A change of open state gives `Closed` or `Reopened` on a full row,
 ///   and `BlockerStateChanged` on a stub. A kind change between full rows gives
-///   `KindChanged`, changed blocker targets `BlockersChanged` and a changed parent
-///   `ParentChanged`. Labels alone give none, and no cause is given for any other row.
+///   `KindChanged`, changed blocker targets or a changed count of blockers the read could
+///   not list `BlockersChanged`, and a changed parent `ParentChanged`. Labels alone give none, and no cause is given for any other row.
 pub fn diff(
     current: Option<&TrackedItem>,
     observed: &Observed,
@@ -471,7 +473,9 @@ pub fn diff(
     }
     let old_blockers = targets(&old_edges, EdgeKind::BlockedBy);
     let new_blockers = targets(&new_edges, EdgeKind::BlockedBy);
-    if old_blockers != new_blockers {
+    let old_unread = before.map_or(0, |row| row.unread_blockers);
+    let new_unread = after.map_or(0, |row| row.unread_blockers);
+    if old_blockers != new_blockers || old_unread != new_unread {
         causes.insert(ReplanCause::BlockersChanged {
             added: new_blockers.difference(&old_blockers).cloned().collect(),
             removed: old_blockers.difference(&new_blockers).cloned().collect(),
@@ -859,6 +863,39 @@ mod tests {
                 "{context}"
             );
 
+            let unlisted = ObservedIssue {
+                unread_blockers: 1,
+                ..base.clone()
+            };
+            assert_eq!(
+                causes_of(&current, unlisted.clone(), queued),
+                causes([ReplanCause::BlockersChanged {
+                    added: BTreeSet::new(),
+                    removed: BTreeSet::new(),
+                }]),
+                "{context}: an unlisted blocker appears"
+            );
+            let unlisted_item = TrackedItem {
+                row: ItemRow {
+                    unread_blockers: 1,
+                    ..current.row.clone()
+                },
+                ..current.clone()
+            };
+            assert_eq!(
+                causes_of(&unlisted_item, base.clone(), queued),
+                causes([ReplanCause::BlockersChanged {
+                    added: BTreeSet::new(),
+                    removed: BTreeSet::new(),
+                }]),
+                "{context}: the unlisted blocker goes"
+            );
+            assert_eq!(
+                causes_of(&unlisted_item, unlisted, queued),
+                BTreeSet::new(),
+                "{context}: the same unlisted count"
+            );
+
             let parented = ObservedIssue {
                 parent: Some(key(2)),
                 ..base.clone()
@@ -902,6 +939,10 @@ mod tests {
             },
             ObservedIssue {
                 parent: Some(key(2)),
+                ..idea.clone()
+            },
+            ObservedIssue {
+                unread_blockers: 1,
                 ..idea.clone()
             },
             ObservedIssue {
