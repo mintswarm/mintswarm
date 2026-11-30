@@ -13,7 +13,8 @@
 //! path.
 //!
 //! The stage settings sit under `pipeline`, which holds two kinds of key: the shared keys
-//! `agent`, `clear`, `reviewers` and `non_production`, owned by no stage, and one optional block
+//! `agent`, `clear`, `reviewers`, `non_production` and `retries`, owned by no stage, and one
+//! optional block
 //! per [`Stage`], keyed by [`Stage::name`]. A block is a mapping or null, null reading as an
 //! empty block that is present. Each block allows `agent`, which falls back key by key to
 //! `pipeline.agent`, and the stage's own keys, which `block_keys` gives: `pipeline.design.store`,
@@ -39,6 +40,11 @@
 //! `trusted_ingest` reports it as not any or all.
 //!
 //! The `pipeline.gates.format` check is the loader's own: no dogfood tool checks it.
+//!
+//! The `pipeline.retries` check is the loader's own as well. It holds only `max_attempts`, an
+//! integer of 1 or more, and `backoff_seconds`, a non-negative integer; each key it lacks, or the
+//! whole of it when absent or null, falls back to [`Retries::default`], 3 attempts and 30
+//! seconds. Its resolved pair applies to every job kind until a stage block may override it.
 //!
 //! The `pipeline.gates.run` and `pipeline.gates.run_all` checks below are the loader's own: no
 //! dogfood floor refuses them on load. The loader refuses:
@@ -77,6 +83,7 @@ pub use mintswarm_domain::records::Mode;
 use mintswarm_domain::field::{
     FieldMap, FieldMapError, FieldMapSpec, FieldSource, LabelPattern, OptionSpec, SourceSpec,
 };
+use mintswarm_domain::queue::{Retries, RetrySettings};
 use mintswarm_domain::role::{Role, RoleDescriptor, roles};
 use mintswarm_domain::tenets::{Conventions, Profile, Settings, Source};
 use mintswarm_domain::tracker::Login;
@@ -226,6 +233,7 @@ pub struct RepoConfig {
     dependency_review: DependencyReview,
     review_max_rounds: Option<u64>,
     review_clear: ReviewClear,
+    retries: Retries,
     gates_summary: GatesSummary,
     formatters: Vec<Formatter>,
     gates: Vec<RunGate>,
@@ -270,7 +278,7 @@ const DEFAULT_GATE_TIMEOUT_S: u64 = 1800;
 /// The report formats with a built-in converter, besides `ctrf`.
 const BUILT_IN_FORMATS: [&str; 1] = ["junit"];
 /// The `pipeline` keys owned by no stage. No [`Stage`] is named after one of them.
-const SHARED_KEYS: [&str; 4] = ["agent", "clear", "reviewers", "non_production"];
+const SHARED_KEYS: [&str; 5] = ["agent", "clear", "reviewers", "non_production", "retries"];
 /// The keys of an agent choice, `pipeline.agent` and each block's `agent`.
 const AGENT_KEYS: [&str; 3] = ["harness", "model", "effort"];
 
@@ -380,6 +388,7 @@ impl RepoConfig {
             check_dependencies(block(Stage::Review), &block_path(Stage::Review))?;
         let (review_max_rounds, review_clear) =
             check_review(pipeline, &pipeline_path, block(Stage::Review))?;
+        let retries = check_retries(pipeline.get("retries"), &pipeline_path.key("retries"))?;
         let Gates {
             summary: gates_summary,
             formatters,
@@ -397,6 +406,7 @@ impl RepoConfig {
             dependency_review,
             review_max_rounds,
             review_clear,
+            retries,
             gates_summary,
             formatters,
             gates,
@@ -461,6 +471,20 @@ impl RepoConfig {
     /// `pipeline.review.max_rounds`, absent when `pipeline.review` is.
     pub fn review_max_rounds(&self) -> Option<u64> {
         self.review_max_rounds
+    }
+
+    /// `pipeline.retries`, resolved: each key it lacks falls back to [`Retries::default`].
+    pub fn retries(&self) -> Retries {
+        self.retries
+    }
+
+    /// The retry settings of every job kind: [`RepoConfig::retries`] as the default, with no
+    /// per-kind overrides.
+    pub fn retry_settings(&self) -> RetrySettings {
+        RetrySettings {
+            default: self.retries,
+            ..RetrySettings::default()
+        }
     }
 
     /// `pipeline.clear`, `major` when absent.
@@ -1427,6 +1451,31 @@ fn check_review(
         None => return Err(Error::schema(&path.key("max_rounds"), "is missing")),
     };
     Ok((Some(max_rounds), clear))
+}
+
+/// `pipeline.retries` at `path`: a mapping of only `max_attempts`, an integer of 1 or more, and
+/// `backoff_seconds`, a non-negative integer. Absent or null, and each key it lacks, fall back to
+/// [`Retries::default`].
+fn check_retries(value: Option<&Value>, path: &Path) -> Result<Retries, Error> {
+    let mut retries = Retries::default();
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(retries);
+    };
+    let map = mapping(value, path)?;
+    known(map, path, &["max_attempts", "backoff_seconds"])?;
+    if let Some(value) = map.get("max_attempts") {
+        let max = bounded(
+            value,
+            &path.key("max_attempts"),
+            1,
+            Some(u64::from(u32::MAX)),
+        )?;
+        retries.max_attempts = u32::try_from(max).unwrap_or(u32::MAX);
+    }
+    if let Some(value) = map.get("backoff_seconds") {
+        retries.backoff_seconds = bounded(value, &path.key("backoff_seconds"), 0, None)?;
+    }
+    Ok(retries)
 }
 
 /// What `check_gates` reads from `pipeline.gates`.

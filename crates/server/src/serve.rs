@@ -10,7 +10,8 @@
 //!
 //! Beside them, [`spawn_trust`] starts one trust loop per project, which reads the project's
 //! trusted authors from its work branch through the keeper App; until a project's read
-//! succeeds, its senders are SELF-only.
+//! succeeds, its senders are SELF-only. [`spawn_executor`] waits for the job queue and then
+//! runs the instance's plane executor, on standbys and the leader alike.
 //!
 //! A stop shuts the health and webhook server down within [`Limits::stop_deadline`], closes
 //! the receiver's queue, and gives the host task one more [`Limits::stop_deadline`], plus
@@ -31,11 +32,16 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use mintswarm_config::{PlaneConfig, ProjectEntry, Trust};
+use mintswarm_core::executor::prune::PruneAttempts;
+use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, Timings};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
+use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, ProjectSenders, Retention, Senders, TrustReport,
     WatchLog, WatchService, follow_head, keeper_config, prune_periodically, serve_grpc, trust_loop,
 };
+use mintswarm_domain::job::JobKind;
+use mintswarm_domain::queue::{Kind, RetrySettings};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{Clock, GITHUB_API, KeyStoreEnv, KeyStoreError, TokenClient, Tools};
 use serde::Serialize;
@@ -174,6 +180,63 @@ pub enum Report {
         /// How many trusted authors it names.
         authors: usize,
     },
+    /// The job queue did not open, for this reason, and is tried again every second.
+    QueueWaiting(String),
+    /// The plane executor reported an event.
+    Executor {
+        /// What happened: `queue_failed`, `listen_failed`, `revoked`, `overdue`, `panicked`,
+        /// `stale`, `failed` or `exhausted`.
+        event: &'static str,
+        /// The executor's step, for `queue_failed`.
+        step: Option<&'static str>,
+        /// The job, when the event is about one.
+        job: Option<String>,
+        /// The error, or a failed job's outcome and retry decision.
+        detail: Option<String>,
+    },
+}
+
+impl Report {
+    /// The serve report of the executor's `report`.
+    pub fn executor(report: &ExecutorReport<'_>) -> Self {
+        let event =
+            |event, step, job: Option<&mintswarm_domain::ids::JobId>, detail| Self::Executor {
+                event,
+                step,
+                job: job.map(|job| job.0.clone()),
+                detail,
+            };
+        match report {
+            ExecutorReport::QueueFailed { step, error } => event(
+                "queue_failed",
+                Some(step.as_str()),
+                None,
+                Some(chain(*error)),
+            ),
+            ExecutorReport::ListenFailed(error) => {
+                event("listen_failed", None, None, Some(chain(*error)))
+            }
+            ExecutorReport::Aborted { job, revoked } => event(
+                if *revoked { "revoked" } else { "overdue" },
+                None,
+                Some(job),
+                None,
+            ),
+            ExecutorReport::Panicked(job) => event("panicked", None, Some(job), None),
+            ExecutorReport::Stale(job) => event("stale", None, Some(job), None),
+            ExecutorReport::Failed {
+                job,
+                outcome,
+                decision,
+            } => event(
+                "failed",
+                None,
+                Some(job),
+                Some(format!("{outcome}: {decision:?}")),
+            ),
+            ExecutorReport::Exhausted(job) => event("exhausted", None, Some(job), None),
+        }
+    }
 }
 
 /// A lost delivery's line.
@@ -192,6 +255,27 @@ struct StoreLine<'a> {
     at: String,
     watch_log: &'static str,
     error: Option<&'a str>,
+}
+
+/// An executor line.
+#[derive(Serialize)]
+struct ExecutorLine<'a> {
+    at: String,
+    executor: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'a str>,
+}
+
+/// A job queue line.
+#[derive(Serialize)]
+struct QueueLine<'a> {
+    at: String,
+    job_queue: &'static str,
+    error: &'a str,
 }
 
 /// A trust line.
@@ -266,6 +350,23 @@ impl Report {
                 class: None,
                 error: None,
                 authors: Some(*authors),
+            }),
+            Self::QueueWaiting(error) => serde_json::to_string(&QueueLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                job_queue: "waiting_to_open",
+                error,
+            }),
+            Self::Executor {
+                event,
+                step,
+                job,
+                detail,
+            } => serde_json::to_string(&ExecutorLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                executor: event,
+                step: *step,
+                job: job.as_deref(),
+                detail: detail.as_deref(),
             }),
         };
         line.expect("a struct of strings always serialises")
@@ -622,6 +723,36 @@ pub fn spawn_trust(
     loops
 }
 
+/// Spawns the task that waits for `open`, the job queue, and then runs the instance's
+/// [`PlaneExecutor`] with the `prune_attempts` handler, the default retry settings and the
+/// default timings, listening on `database`. Dropping the returned set aborts the task and,
+/// with it, the executor.
+pub fn spawn_executor(
+    open: impl Future<Output = PgJobQueue> + Send + 'static,
+    database: plane::Config,
+    report: impl Fn(&Report) + Send + Sync + 'static,
+) -> JoinSet<()> {
+    let mut task = JoinSet::new();
+    task.spawn(async move {
+        let queue = open.await;
+        let mut handlers = Handlers::new();
+        handlers.insert(
+            Kind::Job(JobKind::PruneAttempts),
+            Arc::new(PruneAttempts::new(queue.clone())),
+        );
+        let _executor = PlaneExecutor::start(
+            queue,
+            database,
+            handlers,
+            RetrySettings::default(),
+            Timings::default(),
+            move |event: &ExecutorReport<'_>| report(&Report::executor(event)),
+        );
+        std::future::pending::<()>().await;
+    });
+    task
+}
+
 /// Runs the plane of `config` with the watch of `settings` until `stop` resolves.
 ///
 /// In order, it checks the listen and watch addresses before anything connects, loads the
@@ -632,7 +763,8 @@ pub fn spawn_trust(
 /// watch all the same.
 ///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
-/// [`GITHUB_API`], and holds them until it returns.
+/// [`GITHUB_API`], and the plane executor with [`spawn_executor`] once the job queue opens, and
+/// holds both until it returns.
 ///
 /// A stop at any point returns `Ok` once the servers and the host task have stopped, within
 /// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`]. An error from the start, the server or
@@ -650,6 +782,9 @@ pub async fn run(
         .map_err(ServeError::Secret)?;
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
+    })?;
+    let open_queue = plane::open_job_queue(&database, OPEN_INTERVAL, |error| {
+        write_report(&Report::QueueWaiting(chain(error)));
     })?;
     let listener = webhooks::bind(config.listen)
         .await
@@ -682,6 +817,8 @@ pub async fn run(
         KeyStoreEnv::from_process(),
         write_report,
     );
+    // Held until `run` returns, which aborts the executor and its running jobs.
+    let _executor = spawn_executor(open_queue, database.clone(), write_report);
     let mut host = tokio::spawn(host_when_open(
         open,
         senders,
@@ -1117,6 +1254,52 @@ mod tests {
                     authors: 2,
                 },
                 serde_json::json!({ "project": "widgets", "trust": "loaded", "authors": 2 }),
+            ),
+        ];
+        for (report, expected) in cases {
+            let line = report.line();
+            assert!(!line.contains('\n'), "{line}");
+            let mut value: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+            let at = value
+                .as_object_mut()
+                .and_then(|object| object.remove("at"))
+                .expect("an at key");
+            assert!(at.is_string(), "{line}");
+            assert_eq!(value, expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn each_executor_and_queue_report_is_one_json_line_with_its_keys() {
+        use mintswarm_core::executor::ExecutorReport;
+        use mintswarm_domain::ids::JobId;
+        use mintswarm_domain::job::AttemptOutcome;
+        use mintswarm_domain::queue::RetryDecision;
+
+        let job = JobId("7".to_owned());
+        let cases = [
+            (
+                Report::QueueWaiting("not migrated".to_owned()),
+                serde_json::json!({ "job_queue": "waiting_to_open", "error": "not migrated" }),
+            ),
+            (
+                Report::executor(&ExecutorReport::Aborted {
+                    job: &job,
+                    revoked: true,
+                }),
+                serde_json::json!({ "executor": "revoked", "job": "7" }),
+            ),
+            (
+                Report::executor(&ExecutorReport::Exhausted(&job)),
+                serde_json::json!({ "executor": "exhausted", "job": "7" }),
+            ),
+            (
+                Report::executor(&ExecutorReport::Failed {
+                    job: &job,
+                    outcome: AttemptOutcome::Failed,
+                    decision: RetryDecision::Escalate,
+                }),
+                serde_json::json!({ "executor": "failed", "job": "7", "detail": "failed: Escalate" }),
             ),
         ];
         for (report, expected) in cases {

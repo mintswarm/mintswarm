@@ -8,8 +8,8 @@
 //!   and keeps for the rest of the transaction, read back as `clock!()`. All of a primitive's
 //!   stamps are one instant, and a wait for the lock neither shortens a lease nor back-dates a
 //!   stamp, as `now()`, the transaction's start, before the lock wait, would;
-//! - in the lock-free [`RENEW`] and [`ANY_EXPIRED`], `statement_timestamp()`, the time that
-//!   statement began.
+//! - in the lock-free [`RENEW`], [`ANY_EXPIRED`] and [`PRUNE_ATTEMPTS`],
+//!   `statement_timestamp()`, the time that statement began.
 //!
 //! A bound parameter only ever reaches a stamped column as a duration added to one of the two,
 //! as `… + make_interval(secs => $n)`. The tests at the end of this file check that rule over
@@ -147,7 +147,8 @@ pub(super) const DELETE_EMPTY_WORK_ITEMS: &str = "DELETE FROM mintswarm.work_ite
 ///
 /// - `$1` the executor, `$2` the assigned runner or NULL;
 /// - `$3` the default `max_attempts`, `$4` and `$5` the per-kind overrides' kinds and maxima;
-/// - `$6` the limit, `$7` the holder, `$8` the lease in seconds.
+/// - `$6` the limit, `$7` the holder, `$8` the lease in seconds;
+/// - `$9` the kinds to select, or NULL for any kind.
 ///
 /// A job with no work item is never paused. The attempt id is minted here, one per row. The
 /// rows come back in no particular order.
@@ -166,6 +167,7 @@ pub(super) const TAKE: &str = concat!(
      AND j.attempts < coalesce(o.max_attempts, $3::bigint) \
      AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
      AND ($2::text IS NULL OR j.assigned_runner = $2::text) \
+     AND ($9::text[] IS NULL OR j.kind = ANY($9::text[])) \
      ORDER BY j.priority DESC, j.open_since, j.id \
      LIMIT $6) \
      UPDATE mintswarm.jobs j SET status = 'leased', lease_epoch = j.lease_epoch + 1, \
@@ -181,7 +183,7 @@ pub(super) const TAKE: &str = concat!(
 );
 
 /// The leased job fenced by attempt `$1` and epoch `$2`, with the project and number its attempt
-/// row records.
+/// row records; both are NULL for a plane-wide job.
 pub(super) const FENCED_JOB: &str = concat!(
     "SELECT ",
     job_columns!(),
@@ -198,6 +200,29 @@ pub(super) const RERUN: &str = concat!(
     clock!(),
     " WHERE id = $1"
 );
+
+/// Re-opens job `$1` after a completed attempt that plans it again: `not_before` is `$2` seconds
+/// from the plane's clock, and the counted failures start again from none.
+pub(super) const REPEAT: &str = concat!(
+    "UPDATE mintswarm.jobs SET status = 'open', rerun = false, attempts = 0, \
+     lease_holder = NULL, lease_attempt = NULL, lease_granted_at = NULL, \
+     lease_expires_at = NULL, open_since = ",
+    clock!(),
+    ", not_before = ",
+    clock!(),
+    " + make_interval(secs => $2) WHERE id = $1"
+);
+
+/// The job that holds coalesce key `$1`: its id, kind and status. Run under the lock, so the
+/// holder cannot change before the transaction writes.
+pub(super) const COALESCE_FIND: &str =
+    "SELECT id, kind, status FROM mintswarm.jobs WHERE coalesce_key = $1";
+
+/// Merges payload `$2` into job `$1`'s, key by key with the new values winning, and sets
+/// `rerun` when the job is leased, so it runs once more when its attempt completes.
+pub(super) const COALESCE_MERGE: &str = "UPDATE mintswarm.jobs \
+     SET payload = payload || $2::text::jsonb, rerun = rerun OR status = 'leased' \
+     WHERE id = $1";
 
 /// Fails job `$1` with retries left: the backoff is `$2` seconds from the plane's clock.
 pub(super) const FAIL_RETRY: &str = concat!(
@@ -220,7 +245,7 @@ pub(super) const ANY_EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.job
      WHERE status = 'leased' AND lease_expires_at <= statement_timestamp())";
 
 /// Takes back every expired lease (design 8.4), mirroring `Job::expire`, and logs each lost
-/// attempt as `expired`: `$1` and `$2` are the per-kind overrides' kinds and maxima, `$3` the
+/// attempt as `lost`, `AttemptOutcome::Lost`: `$1` and `$2` are the per-kind overrides' kinds and maxima, `$3` the
 /// default `max_attempts`. Gives each job's id and whether the lost attempt exhausted it.
 ///
 /// The update checks the lapse again on the row as it stands when it reaches it, so a lease a
@@ -251,7 +276,7 @@ pub(super) const EXPIRE: &str = concat!(
      SELECT l.id, l.project_id, l.issue, l.kind, l.lease_attempt, l.lease_epoch, \
      l.lease_holder, l.lease_granted_at, ",
     clock!(),
-    ", 'expired', 'null'::jsonb \
+    ", 'lost', 'null'::jsonb \
      FROM lapsed l JOIN reopened r ON r.id = l.id) \
      SELECT r.id, r.attempts >= coalesce(o.max_attempts, $3::bigint) \
      FROM reopened r LEFT JOIN overrides o ON o.kind = r.kind \
@@ -284,6 +309,21 @@ pub(super) const RENEW: &str = "UPDATE mintswarm.jobs j \
      AND j.status = 'leased' AND j.lease_expires_at > statement_timestamp() \
      RETURNING j.lease_attempt, j.lease_epoch";
 
+/// Deletes the attempt log's rows that ended more than `$1` whole seconds before the plane's
+/// clock, and gives how many. It runs on its own, without the lock, since the attempt log is not
+/// queue state, so it reads the clock as `statement_timestamp()`. `ended_at` is not a stamped
+/// column; the cut-off is computed without `make_interval`.
+pub(super) const PRUNE_ATTEMPTS: &str = "WITH pruned AS (\
+     DELETE FROM mintswarm.job_attempts \
+     WHERE ended_at < statement_timestamp() - $1::bigint * interval '1 second' \
+     RETURNING 1) \
+     SELECT count(*) FROM pruned";
+
+/// Whether the queue's schema has the plane-wide jobs' `jobs_scope` constraint, which the
+/// `20261203000000_plane_jobs` migration adds: false until the leader has migrated.
+pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
+     WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs'))";
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 pub(super) const ALL: &[&str] = &[
@@ -307,6 +347,9 @@ pub(super) const ALL: &[&str] = &[
     TAKE,
     FENCED_JOB,
     RERUN,
+    REPEAT,
+    COALESCE_FIND,
+    COALESCE_MERGE,
     FAIL_RETRY,
     FAIL_ESCALATE,
     ANY_EXPIRED,
@@ -314,11 +357,15 @@ pub(super) const ALL: &[&str] = &[
     LOG_ENDED_ATTEMPT,
     LOG_RECORD,
     RENEW,
+    PRUNE_ATTEMPTS,
+    SCHEMA_READY,
 ];
 
 #[cfg(test)]
 mod tests {
-    use super::{ALL, ANY_EXPIRED, CLOCK, PLANE_TIME, RENEW};
+    use mintswarm_domain::job::AttemptOutcome;
+
+    use super::{ALL, ANY_EXPIRED, CLOCK, EXPIRE, PLANE_TIME, PRUNE_ATTEMPTS, RENEW};
 
     /// The columns only the plane's clock may stamp or be compared with.
     const STAMPED: &[&str] = &[
@@ -603,13 +650,20 @@ mod tests {
     #[test]
     fn each_statement_reads_its_own_clock() {
         for sql in ALL.iter().copied() {
-            let lock_free = [RENEW, ANY_EXPIRED].contains(&sql);
+            let lock_free = [RENEW, ANY_EXPIRED, PRUNE_ATTEMPTS].contains(&sql);
             assert_eq!(sql.contains(STATEMENT), lock_free || sql == CLOCK, "{sql}");
             if lock_free {
                 assert!(!sql.contains(KEPT), "{sql}");
             }
         }
         assert!(CLOCK.contains("'mintswarm.clock'") && KEPT.contains("'mintswarm.clock'"));
+    }
+
+    #[test]
+    fn expiry_logs_the_lost_outcome() {
+        let literal = format!("'{}'", AttemptOutcome::Lost.as_str());
+        assert!(EXPIRE.contains(&literal), "{EXPIRE}");
+        assert!(!EXPIRE.contains("'expired'"), "{EXPIRE}");
     }
 
     #[test]

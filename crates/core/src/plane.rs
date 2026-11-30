@@ -12,7 +12,8 @@
 //! lock's session ends.
 //!
 //! [`open_watch_log`] opens the watch log on every instance, leader or standby, once the leader
-//! has applied its migration.
+//! has applied its migration, and [`open_job_queue`] opens the job queue the same way, for the
+//! instance's plane executor.
 
 use std::future::Future;
 use std::time::Duration;
@@ -23,9 +24,13 @@ use mintswarm_domain::ids::ProjectId;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Client, Config, NoTls, Row};
+use tokio_postgres::{Client, NoTls, Row};
+
+/// A database's connection config, as [`database_config`] gives it.
+pub use tokio_postgres::Config;
 
 use crate::migrations::{self, ApplyError, Outcome, plan_database, validate};
+use crate::queue::{PgJobQueue, PgJobQueueError};
 use crate::store::{PgStore, Store, StoreError, Transaction, Versioned};
 use crate::watch::{PgWatchLog, PgWatchLogError, WatchLog};
 
@@ -52,6 +57,13 @@ const WATCH_POOL_SIZE: usize = 16;
 
 /// How long a watch log call waits for a pooled connection.
 const WATCH_POOL_WAIT: Duration = Duration::from_secs(10);
+
+/// The most connections the job queue's pool holds: the executor's takes, renewals, expiry
+/// passes and its running jobs' ends share it.
+const QUEUE_POOL_SIZE: usize = 8;
+
+/// How long a job queue call waits for a pooled connection.
+const QUEUE_POOL_WAIT: Duration = Duration::from_secs(10);
 
 /// How often the plane polls and checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,6 +511,43 @@ pub fn open_watch_log(
                     let class = PgWatchLog::failure(&error);
                     if reported != Some(class) {
                         reported = Some(class);
+                        report(&error);
+                    }
+                }
+            }
+            tokio::time::sleep(interval).await;
+        }
+    })
+}
+
+/// Opens the job queue on the database of `config`, on a pool of its own, from any instance.
+///
+/// The returned future tries [`PgJobQueue::schema_ready`] every `interval` until the queue's
+/// schema, plane-wide jobs included, exists, which means the leader has applied its migrations,
+/// and calls `report` with the error whenever its kind changes, not on every try. It never
+/// fails, so its caller races it against its stop. Fails only when the pool cannot be built.
+pub fn open_job_queue(
+    config: &Config,
+    interval: Duration,
+    mut report: impl FnMut(&PgJobQueueError) + Send + 'static,
+) -> Result<impl Future<Output = PgJobQueue> + Send + 'static, StartError> {
+    let pool = Pool::builder(Manager::new(config.clone(), NoTls))
+        .max_size(QUEUE_POOL_SIZE)
+        .wait_timeout(Some(QUEUE_POOL_WAIT))
+        .create_timeout(Some(QUEUE_POOL_WAIT))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .map_err(|_| StartError::Pool)?;
+    Ok(async move {
+        let queue = PgJobQueue::new(pool);
+        let mut reported = None;
+        loop {
+            match queue.schema_ready().await {
+                Ok(()) => return queue,
+                Err(error) => {
+                    let kind = std::mem::discriminant(&error);
+                    if reported != Some(kind) {
+                        reported = Some(kind);
                         report(&error);
                     }
                 }

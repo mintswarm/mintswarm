@@ -10,13 +10,13 @@ use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
 use mintswarm_domain::job::{
-    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus,
+    ATTEMPT_CAP, AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus,
 };
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{
-    AttemptRecord, Edge, EdgeEnd, Expired, Expiry, Fenced, Holder, Job, JobQueue, JobScope, Kind,
-    LoggedOutcome, NewEdge, NewJob, NewJobScope, Retries, RetryDecision, RetrySettings, RuleError,
-    ServiceScope, Successors, TakeFilter, Taken,
+    AttemptRecord, Coalesced, DEFAULT_BACKOFF_SECONDS, Edge, EdgeEnd, Expired, Expiry, Fenced,
+    Holder, Job, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob, NewJobScope, Retries,
+    RetryDecision, RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
 };
 use serde_json::Value;
 
@@ -448,6 +448,10 @@ impl JobQueue for Primitives {
         unimplemented!()
     }
 
+    async fn coalesce(&self, _: NewJob) -> Result<Coalesced, Self::Error> {
+        unimplemented!()
+    }
+
     async fn link(&self, _: Edge) -> Result<(), Self::Error> {
         unimplemented!()
     }
@@ -508,6 +512,7 @@ fn a_store_of_the_primitives_implements_job_queue() {
     let filter = TakeFilter {
         executor: Executor::Runner,
         runner: Some(RunnerId("r1".into())),
+        kinds: None,
         limit: 4,
         retries: RetrySettings {
             default: RETRIES,
@@ -518,7 +523,7 @@ fn a_store_of_the_primitives_implements_job_queue() {
 }
 
 #[test]
-fn only_reconcile_replan_and_sweep_may_lack_a_work_item() {
+fn only_the_service_jobs_may_lack_a_work_item() {
     let lacking: Vec<_> = JobKind::ALL
         .iter()
         .map(|kind| Kind::Job(*kind))
@@ -535,8 +540,55 @@ fn only_reconcile_replan_and_sweep_may_lack_a_work_item() {
             Kind::Job(JobKind::Sweep),
             Kind::Job(JobKind::Reconcile),
             Kind::Job(JobKind::Replan),
+            Kind::Job(JobKind::PruneAttempts),
         ]
     );
+}
+
+#[test]
+fn only_prune_attempts_is_plane_wide() {
+    let plane_wide: Vec<_> = JobKind::ALL
+        .iter()
+        .map(|kind| Kind::Job(*kind))
+        .chain(
+            InteractionKind::ALL
+                .iter()
+                .map(|kind| Kind::Interaction(*kind)),
+        )
+        .filter(|kind| kind.plane_wide())
+        .collect();
+    assert_eq!(plane_wide, [Kind::Job(JobKind::PruneAttempts)]);
+    assert!(plane_wide.iter().all(|kind| kind.may_lack_work_item()));
+}
+
+#[test]
+fn retries_default_to_the_attempt_cap_and_thirty_seconds() {
+    assert_eq!(
+        Retries::default(),
+        Retries {
+            max_attempts: ATTEMPT_CAP,
+            backoff_seconds: 30,
+        }
+    );
+    assert_eq!(DEFAULT_BACKOFF_SECONDS, 30);
+    let settings = RetrySettings::default();
+    assert!(settings.by_kind.is_empty());
+    for kind in JobKind::ALL {
+        assert_eq!(settings.for_kind(Kind::Job(*kind)), Retries::default());
+    }
+}
+
+#[test]
+fn coalesced_names_the_key_holder() {
+    let id = JobId("9".into());
+    for coalesced in [
+        Coalesced::Inserted(id.clone()),
+        Coalesced::Merged(id.clone()),
+        Coalesced::Rerun(id.clone()),
+        Coalesced::Unchanged(id.clone()),
+    ] {
+        assert_eq!(coalesced.job(), &id);
+    }
 }
 
 #[test]
@@ -544,6 +596,7 @@ fn successors_default_to_none() {
     let none = Successors::default();
     assert!(none.jobs.is_empty());
     assert!(none.edges.is_empty());
+    assert_eq!(none.repeat_after, None);
 
     // A service job's successor, released at once and blocking an existing job.
     let reconcile = NewJob {
@@ -566,6 +619,7 @@ fn successors_default_to_none() {
             blocker: EdgeEnd::New(0),
             reason: BlockReason::Pipeline,
         }],
+        repeat_after: None,
     };
     assert_ne!(successors, Successors::default());
 }

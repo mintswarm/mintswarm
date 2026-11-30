@@ -19,7 +19,8 @@ use serde_json::Value;
 
 use crate::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId};
 use crate::job::{
-    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+    ATTEMPT_CAP, AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus,
+    WorkItemKind,
 };
 use crate::plane::Fence;
 
@@ -42,13 +43,22 @@ impl Kind {
         }
     }
 
-    /// Whether a job of this kind may have no work item: true for the `reconcile`, `replan` and
-    /// `sweep` service jobs only, whose [`JobScope`] is a [`ServiceScope`] instead.
+    /// Whether a job of this kind may have no work item: true for the service jobs only, the
+    /// `reconcile`, `replan` and `sweep` jobs, whose [`JobScope`] is a [`ServiceScope`] instead,
+    /// and the plane-wide ones ([`Kind::plane_wide`]), whose scope is [`JobScope::Plane`].
     pub const fn may_lack_work_item(self) -> bool {
         matches!(
             self,
-            Self::Job(JobKind::Reconcile | JobKind::Replan | JobKind::Sweep)
+            Self::Job(
+                JobKind::Reconcile | JobKind::Replan | JobKind::Sweep | JobKind::PruneAttempts
+            )
         )
+    }
+
+    /// Whether a job of this kind is a plane-wide service job, with neither a work item nor a
+    /// project: true for `prune_attempts` alone. Its scope is always [`JobScope::Plane`].
+    pub const fn plane_wide(self) -> bool {
+        matches!(self, Self::Job(JobKind::PruneAttempts))
     }
 
     /// The kind named `name`, or `None` when no job or interaction kind has that name.
@@ -101,7 +111,7 @@ pub struct ServiceScope {
 }
 
 /// What a queued job belongs to: a work item, or, for a service job with none, a project and
-/// number.
+/// number, or nothing at all for a plane-wide service job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobScope {
     /// The work item the job belongs to.
@@ -109,6 +119,9 @@ pub enum JobScope {
     /// A `reconcile`, `replan` or `sweep` service job's project and number
     /// ([`Kind::may_lack_work_item`]).
     Service(ServiceScope),
+    /// A plane-wide service job, such as `prune_attempts`, with neither a work item nor a
+    /// project ([`Kind::plane_wide`]).
+    Plane,
 }
 
 /// A job's lease: the time-limited hold of one executor on it, kept on the job's row.
@@ -168,6 +181,9 @@ pub struct Job {
     pub lease_epoch: LeaseEpoch,
 }
 
+/// The `backoff_seconds` of [`Retries::default`], the backoff `pipeline.retries` falls back to.
+pub const DEFAULT_BACKOFF_SECONDS: u64 = 30;
+
 /// The resolved retry settings of one job kind: the `pipeline.retries` pair, after the per-stage
 /// override.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +192,17 @@ pub struct Retries {
     pub max_attempts: u32,
     /// The backoff after the first failure; it doubles with each further one.
     pub backoff_seconds: u64,
+}
+
+impl Default for Retries {
+    /// The pair `pipeline.retries` falls back to: [`ATTEMPT_CAP`] attempts and a backoff of
+    /// [`DEFAULT_BACKOFF_SECONDS`].
+    fn default() -> Self {
+        Self {
+            max_attempts: ATTEMPT_CAP,
+            backoff_seconds: DEFAULT_BACKOFF_SECONDS,
+        }
+    }
 }
 
 impl Retries {
@@ -207,6 +234,16 @@ pub struct RetrySettings {
     pub default: Retries,
     /// The job kinds whose stage block overrides the default.
     pub by_kind: BTreeMap<JobKind, Retries>,
+}
+
+impl Default for RetrySettings {
+    /// [`Retries::default`] for every kind, with no overrides.
+    fn default() -> Self {
+        Self {
+            default: Retries::default(),
+            by_kind: BTreeMap::new(),
+        }
+    }
 }
 
 impl RetrySettings {
@@ -462,6 +499,8 @@ pub enum NewJobScope {
     /// A `reconcile`, `replan` or `sweep` service job's project and number
     /// ([`Kind::may_lack_work_item`]).
     Service(ServiceScope),
+    /// A plane-wide service job, with neither a work item nor a project ([`Kind::plane_wide`]).
+    Plane,
 }
 
 /// A job to insert.
@@ -514,6 +553,35 @@ pub struct Successors {
     pub jobs: Vec<NewJob>,
     /// The edges to insert.
     pub edges: Vec<NewEdge>,
+    /// When set, the completed job is not deleted but re-opened, with the same id and key, and
+    /// is not ready until this long after the store's clock: a job that plans itself again,
+    /// such as `prune_attempts`. A `rerun` takes precedence and re-opens the job at once.
+    pub repeat_after: Option<Duration>,
+}
+
+/// What a [`JobQueue::coalesce`] did, with the id of the job that holds the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Coalesced {
+    /// No job held the key: the job was inserted.
+    Inserted(JobId),
+    /// An `open` or `failed` job held the key: the payload was merged into it.
+    Merged(JobId),
+    /// A `leased` job held the key: the payload was merged into it and `rerun` set, so it runs
+    /// once more when the current attempt completes.
+    Rerun(JobId),
+    /// A `cancelled` job held the key: nothing changed, since a person decides on it.
+    Unchanged(JobId),
+}
+
+impl Coalesced {
+    /// The id of the job that holds the key.
+    pub fn job(&self) -> &JobId {
+        match self {
+            Self::Inserted(job) | Self::Merged(job) | Self::Rerun(job) | Self::Unchanged(job) => {
+                job
+            }
+        }
+    }
 }
 
 /// A blocking edge between two jobs in the queue.
@@ -534,6 +602,9 @@ pub struct TakeFilter {
     pub executor: Executor,
     /// For runner jobs, only those assigned to this runner.
     pub runner: Option<RunnerId>,
+    /// Only jobs of these kinds; `None` for any kind. An executor names the kinds it has
+    /// handlers for, so a job it cannot run is never taken and never burns an attempt.
+    pub kinds: Option<Vec<Kind>>,
     /// At most this many.
     pub limit: u32,
     /// The retry settings, so the selection refuses exhausted jobs as [`Job::ready`] does.
@@ -565,8 +636,6 @@ pub enum LoggedOutcome {
     Attempt(AttemptOutcome),
     /// The job was suspended and its lease released.
     Suspended,
-    /// The lease expired.
-    Expired,
     /// The runner assignment went stale and moved to another runner.
     Reassigned,
     /// The job was dropped, for example when its issue closed.
@@ -583,7 +652,6 @@ impl LoggedOutcome {
         match self {
             Self::Attempt(outcome) => outcome.as_str(),
             Self::Suspended => "suspended",
-            Self::Expired => "expired",
             Self::Reassigned => "reassigned",
             Self::Dropped => "dropped",
             Self::Rejected => "rejected",
@@ -603,8 +671,8 @@ impl fmt::Display for LoggedOutcome {
 pub struct AttemptRecord {
     /// The job; it may be gone.
     pub job: JobId,
-    /// The project.
-    pub project: ProjectId,
+    /// The project; `None` for a plane-wide service job.
+    pub project: Option<ProjectId>,
     /// The tracker number, when the job had a work item.
     pub issue: Option<IssueNumber>,
     /// The job's kind.
@@ -639,21 +707,32 @@ pub struct AttemptRecord {
 /// History goes to the attempt log, which is never read for readiness.
 ///
 /// The behaviour operations are added by the work that needs them: `cancel`, `resume`, `drop`
-/// and `restart` for the lifecycle, `assign` for runner assignment, `suspend` and `answer` for
-/// interaction jobs, and the `evaluate` upsert for evaluations.
+/// and `restart` for the lifecycle, `assign` for runner assignment, and `suspend` and `answer`
+/// for interaction jobs.
 pub trait JobQueue: Send + Sync {
     /// The store's error.
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Inserts `jobs` and `edges` in one transaction and returns the new jobs' ids, in order.
     /// An edge's [`EdgeEnd::New`] indexes `jobs`. Refuses an edge that would close a cycle,
-    /// and a job with no work item whose kind is not [`Kind::may_lack_work_item`]. Each job's
-    /// `not_before` is the store's clock plus its `delay`.
+    /// a job with no work item whose kind is not [`Kind::may_lack_work_item`], and a job whose
+    /// scope is [`NewJobScope::Plane`] exactly when its kind is not [`Kind::plane_wide`]. Each
+    /// job's `not_before` is the store's clock plus its `delay`.
     fn insert(
         &self,
         jobs: Vec<NewJob>,
         edges: Vec<NewEdge>,
     ) -> impl Future<Output = Result<Vec<JobId>, Self::Error>> + Send;
+
+    /// Plans `job` under its `coalesce_key` in one transaction, so at most one job holds the
+    /// key. When no job holds it, `job` is inserted as [`JobQueue::insert`] does. Otherwise the
+    /// merge rule applies to the job that holds it: an `open` or `failed` job has `job`'s payload
+    /// merged into its own, key by key, the new values winning; a `leased` job is merged too, and
+    /// its `rerun` set, so [`JobQueue::complete`] re-opens it once instead of deleting it; a
+    /// `cancelled` job is left unchanged. Only the payload merges: the holder's kind, scope,
+    /// priority and `not_before` stay. Refuses a job with no key, and a key held by a job of
+    /// another kind.
+    fn coalesce(&self, job: NewJob) -> impl Future<Output = Result<Coalesced, Self::Error>> + Send;
 
     /// Adds a blocking edge; refuses one that would close a cycle.
     fn link(&self, edge: Edge) -> impl Future<Output = Result<(), Self::Error>> + Send;
@@ -666,9 +745,9 @@ pub trait JobQueue: Send + Sync {
         blocker: JobId,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Selects up to `filter.limit` jobs that [`Job::ready`] accepts under
-    /// `filter.retries.for_kind(job.kind)`, by priority and then age in the open list, and
-    /// grants each a lease of `lease` to `holder`.
+    /// Selects up to `filter.limit` jobs of `filter.kinds`, when set, that [`Job::ready`]
+    /// accepts under `filter.retries.for_kind(job.kind)`, by priority and then age in the open
+    /// list, and grants each a lease of `lease` to `holder`.
     fn take(
         &self,
         filter: TakeFilter,
@@ -677,10 +756,12 @@ pub trait JobQueue: Send + Sync {
     ) -> impl Future<Output = Result<Vec<Taken>, Self::Error>> + Send;
 
     /// Ends the fenced attempt in one transaction: inserts `successors` as [`JobQueue::insert`]
-    /// does, deletes the job with its edges, or re-opens it when `rerun` is set, deletes its work
-    /// item when it was the item's last job, gives every job it left with no blocker a new
-    /// `open_since`, and logs the attempt with `outcome` and `usage`. Returns the successors'
-    /// ids, in order.
+    /// does, then ends the job. When `rerun` is set the job re-opens at once, with `rerun`
+    /// cleared; otherwise, when `successors.repeat_after` is set, it re-opens with the same id
+    /// and key and `not_before` that long after the store's clock; otherwise it is deleted with
+    /// its edges, its work item too when it was the item's last job, and every job it left with
+    /// no blocker gets a new `open_since`. The attempt is logged with `outcome` and `usage`.
+    /// Returns the successors' ids, in order.
     ///
     /// The successors are written before the job is deleted, so a job they block, such as a work
     /// item's `release`, is never left with no blocker in between.

@@ -18,9 +18,9 @@ use mintswarm_domain::job::{
     AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
 };
 use mintswarm_domain::queue::{
-    Edge, EdgeEnd, Fenced, Holder, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob,
-    NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, ServiceScope, Successors,
-    TakeFilter, Taken,
+    Coalesced, Edge, EdgeEnd, Fenced, Holder, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge,
+    NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, ServiceScope,
+    Successors, TakeFilter, Taken,
 };
 use serde_json::{Value, json};
 use tokio_postgres::error::SqlState;
@@ -106,6 +106,7 @@ fn plane_filter(limit: u32) -> TakeFilter {
     TakeFilter {
         executor: Executor::Plane,
         runner: None,
+        kinds: None,
         limit,
         retries: settings(),
     }
@@ -280,6 +281,7 @@ async fn complete_swaps_the_job_for_its_successors() {
             Successors {
                 jobs: vec![plane_job(1, JobKind::Gates)],
                 edges: vec![edge(EdgeEnd::Job(r.clone()), EdgeEnd::New(0))],
+                repeat_after: None,
             },
         )
         .await
@@ -350,6 +352,7 @@ async fn complete_with_a_cycle_in_its_successors_changes_nothing() {
                     edge(EdgeEnd::New(0), EdgeEnd::New(1)),
                     edge(EdgeEnd::New(1), EdgeEnd::New(0)),
                 ],
+                repeat_after: None,
             },
         )
         .await;
@@ -673,6 +676,7 @@ async fn complete_rolls_back_as_one_transaction() {
             Successors {
                 jobs: vec![plane_job(3, JobKind::Prepare)],
                 edges: vec![],
+                repeat_after: None,
             },
         )
         .await;
@@ -777,7 +781,7 @@ async fn each_ended_attempt_logs_one_row() {
     for (index, (taken, outcome)) in [
         (&completed, "succeeded"),
         (&failed, "timed_out"),
-        (&expired, "expired"),
+        (&expired, "lost"),
     ]
     .into_iter()
     .enumerate()
@@ -900,6 +904,9 @@ async fn every_kind_round_trips_through_an_insert_and_a_take() {
         .map(|(index, kind)| {
             let mut job = plane_job(index as u64 + 1, JobKind::Implement);
             job.kind = *kind;
+            if kind.plane_wide() {
+                job.scope = NewJobScope::Plane;
+            }
             job
         })
         .collect();
@@ -910,7 +917,11 @@ async fn every_kind_round_trips_through_an_insert_and_a_take() {
         let index = inserted.iter().position(|id| *id == taken.job.id).unwrap();
         assert_eq!(taken.job.kind, kinds[index]);
         assert_eq!(taken.job.status, JobStatus::Leased);
-        assert!(matches!(taken.job.scope, JobScope::Item(_)));
+        if kinds[index].plane_wide() {
+            assert_eq!(taken.job.scope, JobScope::Plane);
+        } else {
+            assert!(matches!(taken.job.scope, JobScope::Item(_)));
+        }
         assert_eq!(taken.job.payload, json!({"n": index + 1}));
     }
 }
@@ -978,6 +989,7 @@ async fn take_refuses_executors_without_leases() {
         let filter = TakeFilter {
             executor,
             runner,
+            kinds: None,
             limit: 1,
             retries: settings(),
         };
@@ -992,6 +1004,7 @@ async fn take_refuses_executors_without_leases() {
             TakeFilter {
                 executor: Executor::Runner,
                 runner: Some(RunnerId("r1".into())),
+                kinds: None,
                 limit: 1,
                 retries: settings(),
             },
@@ -1021,6 +1034,7 @@ async fn a_runner_takes_only_its_assigned_jobs() {
     let filter = |runner: &str| TakeFilter {
         executor: Executor::Runner,
         runner: Some(RunnerId(runner.into())),
+        kinds: None,
         limit: 10,
         retries: settings(),
     };
@@ -1070,4 +1084,331 @@ async fn an_edge_index_past_the_new_jobs_is_refused() {
         count(&admin, "SELECT count(*) FROM mintswarm.jobs", &[]).await,
         0
     );
+}
+
+/// A plane job of `kind` on issue `issue`'s work item, planned under `key` with `payload`.
+fn keyed(issue: u64, kind: JobKind, key: &str, payload: Value) -> NewJob {
+    NewJob {
+        payload,
+        coalesce_key: Some(key.to_owned()),
+        ..plane_job(issue, kind)
+    }
+}
+
+async fn payload(admin: &Client, id: &JobId) -> (Value, bool) {
+    let row = admin
+        .query_one(
+            "SELECT payload::text, rerun FROM mintswarm.jobs WHERE id = $1",
+            &[&key(id)],
+        )
+        .await
+        .expect("the test database answers");
+    let text: String = row.get(0);
+    (
+        serde_json::from_str(&text).expect("a stored payload is JSON"),
+        row.get(1),
+    )
+}
+
+#[tokio::test]
+async fn coalesce_inserts_on_a_free_key_and_merges_into_an_open_job() {
+    let (_db, queue, admin) = setup().await;
+    let inserted = queue
+        .coalesce(keyed(
+            1,
+            JobKind::Evaluate,
+            "evaluate:p:1",
+            json!({"a": 1, "b": 1}),
+        ))
+        .await
+        .unwrap();
+    let Coalesced::Inserted(id) = inserted else {
+        panic!("{inserted:?}");
+    };
+    let merged = queue
+        .coalesce(keyed(
+            1,
+            JobKind::Evaluate,
+            "evaluate:p:1",
+            json!({"b": 2, "c": 3}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(merged, Coalesced::Merged(id.clone()));
+    assert_eq!(
+        payload(&admin, &id).await,
+        (json!({"a": 1, "b": 2, "c": 3}), false)
+    );
+    assert_eq!(
+        count(
+            &admin,
+            "SELECT count(*) FROM mintswarm.jobs WHERE coalesce_key = 'evaluate:p:1'",
+            &[]
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn coalesce_onto_a_leased_job_sets_rerun_and_completion_reopens_it_once() {
+    let (_db, queue, admin) = setup().await;
+    let id = queue
+        .coalesce(keyed(1, JobKind::Evaluate, "evaluate:p:1", json!({"a": 1})))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    assert_eq!(taken.job.id, id);
+    let rerun = queue
+        .coalesce(keyed(1, JobKind::Evaluate, "evaluate:p:1", json!({"b": 2})))
+        .await
+        .unwrap();
+    assert_eq!(rerun, Coalesced::Rerun(id.clone()));
+    assert_eq!(payload(&admin, &id).await, (json!({"a": 1, "b": 2}), true));
+
+    let done = LoggedOutcome::Attempt(AttemptOutcome::Succeeded);
+    let first = queue
+        .complete(taken.fence, done, Value::Null, Successors::default())
+        .await
+        .unwrap();
+    assert_eq!(first, Fenced::Accepted(vec![]));
+    assert_eq!(status(&admin, &id).await, "open");
+    assert!(!payload(&admin, &id).await.1);
+
+    let again = take(&queue, 1, LEASE).await.remove(0);
+    assert_eq!(again.job.id, id);
+    queue
+        .complete(again.fence, done, Value::Null, Successors::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        job_count(&admin, &id).await,
+        0,
+        "the second completion deletes"
+    );
+}
+
+#[tokio::test]
+async fn coalesce_merges_into_a_failed_job_and_leaves_a_cancelled_one() {
+    let (_db, queue, admin) = setup().await;
+    let failed = queue
+        .coalesce(keyed(1, JobKind::Evaluate, "evaluate:p:1", json!({"a": 1})))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    queue
+        .fail(taken.fence, AttemptOutcome::TimedOut, Value::Null, RETRIES)
+        .await
+        .unwrap();
+    let merged = queue
+        .coalesce(keyed(1, JobKind::Evaluate, "evaluate:p:1", json!({"a": 2})))
+        .await
+        .unwrap();
+    assert_eq!(merged, Coalesced::Merged(failed.clone()));
+    assert_eq!(payload(&admin, &failed).await, (json!({"a": 2}), false));
+
+    let cancelled = queue
+        .coalesce(keyed(2, JobKind::Evaluate, "evaluate:p:2", json!({"a": 1})))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'cancelled' WHERE id = $1",
+            &[&key(&cancelled)],
+        )
+        .await
+        .unwrap();
+    let unchanged = queue
+        .coalesce(keyed(2, JobKind::Evaluate, "evaluate:p:2", json!({"a": 2})))
+        .await
+        .unwrap();
+    assert_eq!(unchanged, Coalesced::Unchanged(cancelled.clone()));
+    assert_eq!(payload(&admin, &cancelled).await, (json!({"a": 1}), false));
+}
+
+#[tokio::test]
+async fn coalesce_refuses_a_job_without_a_key_and_a_key_of_another_kind() {
+    let (_db, queue, _admin) = setup().await;
+    let refused = queue.coalesce(plane_job(1, JobKind::Evaluate)).await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::NoCoalesceKey(_))),
+        "{refused:?}"
+    );
+    queue
+        .coalesce(keyed(1, JobKind::Evaluate, "k", json!({})))
+        .await
+        .unwrap();
+    let refused = queue
+        .coalesce(keyed(1, JobKind::Effect, "k", json!({})))
+        .await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::CoalesceKind { .. })),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn repeat_after_reopens_the_job_with_a_delayed_not_before() {
+    let (_db, queue, admin) = setup().await;
+    let id = queue
+        .insert(vec![plane_job(1, JobKind::Evaluate)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    let repeat = Duration::from_secs(3600);
+    let before = queue.plane_time().await.unwrap();
+    queue
+        .complete(
+            taken.fence,
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors {
+                repeat_after: Some(repeat),
+                ..Successors::default()
+            },
+        )
+        .await
+        .unwrap();
+    let after = queue.plane_time().await.unwrap();
+    assert_eq!(status(&admin, &id).await, "open");
+    let row = admin
+        .query_one(
+            "SELECT not_before, rerun, lease_holder FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .unwrap();
+    let not_before: SystemTime = row.get(0);
+    assert!(not_before >= before + repeat && not_before <= after + repeat);
+    assert!(!row.get::<_, bool>(1));
+    assert_eq!(row.get::<_, Option<String>>(2), None);
+    assert!(
+        take(&queue, 1, LEASE).await.is_empty(),
+        "not before the delay"
+    );
+    assert_eq!(attempt_rows(&admin, &id).await, 1);
+}
+
+#[tokio::test]
+async fn take_selects_only_the_named_kinds() {
+    let (_db, queue, _admin) = setup().await;
+    let jobs = queue
+        .insert(
+            vec![
+                plane_job(1, JobKind::Evaluate),
+                plane_job(2, JobKind::Effect),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let filter = TakeFilter {
+        kinds: Some(vec![Kind::Job(JobKind::Effect)]),
+        ..plane_filter(10)
+    };
+    let taken = queue.take(filter.clone(), holder(), LEASE).await.unwrap();
+    assert_eq!(ids(&taken), [jobs[1].clone()]);
+    assert!(
+        queue
+            .take(filter, holder(), LEASE)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let none = TakeFilter {
+        kinds: Some(vec![]),
+        ..plane_filter(10)
+    };
+    assert!(queue.take(none, holder(), LEASE).await.unwrap().is_empty());
+    assert_eq!(ids(&take(&queue, 10, LEASE).await), [jobs[0].clone()]);
+}
+
+/// The plane-wide `prune_attempts` job.
+fn prune_job() -> NewJob {
+    NewJob {
+        scope: NewJobScope::Plane,
+        kind: Kind::Job(JobKind::PruneAttempts),
+        executor: Executor::Plane,
+        requirements: json!({}),
+        payload: json!({}),
+        priority: 0,
+        delay: Duration::ZERO,
+        coalesce_key: Some("prune_attempts".to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn a_plane_wide_job_has_no_project_and_logs_its_attempt_without_one() {
+    let (_db, queue, admin) = setup().await;
+    let id = queue
+        .insert(vec![prune_job()], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    assert_eq!(taken.job.scope, JobScope::Plane);
+    queue
+        .complete(
+            taken.fence,
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors::default(),
+        )
+        .await
+        .unwrap();
+    let row = admin
+        .query_one(
+            "SELECT project_id, issue, kind, outcome FROM mintswarm.job_attempts \
+             WHERE job_id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, Option<String>>(0), None);
+    assert_eq!(row.get::<_, Option<i64>>(1), None);
+    assert_eq!(row.get::<_, String>(2), "prune_attempts");
+    assert_eq!(row.get::<_, String>(3), "succeeded");
+
+    let in_item = NewJob {
+        scope: plane_job(1, JobKind::Evaluate).scope,
+        ..prune_job()
+    };
+    let refused = queue.insert(vec![in_item], vec![]).await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::KindScope(_))),
+        "{refused:?}"
+    );
+    let plane_evaluate = NewJob {
+        kind: Kind::Job(JobKind::Evaluate),
+        ..prune_job()
+    };
+    let refused = queue.insert(vec![plane_evaluate], vec![]).await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::KindScope(_))),
+        "{refused:?}"
+    );
+    let raw = admin
+        .execute(
+            "INSERT INTO mintswarm.jobs (kind, executor) VALUES ('evaluate', 'plane')",
+            &[],
+        )
+        .await
+        .expect_err("only a plane-wide kind may have neither a work item nor a project");
+    assert_eq!(raw.code(), Some(&SqlState::CHECK_VIOLATION));
+    let raw = admin
+        .execute(
+            "INSERT INTO mintswarm.jobs (project_id, kind, executor) \
+             VALUES ($1, 'prune_attempts', 'plane')",
+            &[&PROJECT],
+        )
+        .await
+        .expect_err("a plane-wide job has no project");
+    assert_eq!(raw.code(), Some(&SqlState::CHECK_VIOLATION));
 }

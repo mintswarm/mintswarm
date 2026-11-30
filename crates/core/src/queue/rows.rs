@@ -112,6 +112,7 @@ pub(super) fn scope(
     issue: Option<i64>,
 ) -> Result<JobScope, PgJobQueueError> {
     match (work_item, project) {
+        (None, None) if issue.is_none() => Ok(JobScope::Plane),
         (Some(item), None) => Ok(JobScope::Item(WorkItemId(item.to_string()))),
         (None, Some(project)) => Ok(JobScope::Service(ServiceScope {
             project: ProjectId(project),
@@ -120,7 +121,7 @@ pub(super) fn scope(
                 .transpose()?,
         })),
         _ => Err(out_of_range(
-            "a job with both or neither of a work item and a project",
+            "a job with both a work item and a project, or a number and no project",
         )),
     }
 }
@@ -243,7 +244,8 @@ mod tests {
                 issue: Some(IssueNumber(3)),
             })
         );
-        assert!(scope(None, None, None).is_err());
+        assert_eq!(scope(None, None, None).unwrap(), JobScope::Plane);
+        assert!(scope(None, None, Some(3)).is_err());
         assert!(scope(Some(7), Some("p".into()), None).is_err());
         assert!(scope(None, Some("p".into()), Some(-3)).is_err());
     }

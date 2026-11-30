@@ -12,18 +12,18 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::ids::JobId;
-use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor};
+use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor, JobStatus};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{
-    AttemptRecord, Edge, EdgeEnd, Expired, Expiry, Fenced, Holder, JobQueue, Kind, LoggedOutcome,
-    NewEdge, NewJob, NewJobScope, Retries, RetryDecision, RetrySettings, Successors, TakeFilter,
-    Taken,
+    AttemptRecord, Coalesced, Edge, EdgeEnd, Expired, Expiry, Fenced, Holder, JobQueue, Kind,
+    LoggedOutcome, NewEdge, NewJob, NewJobScope, Retries, RetryDecision, RetrySettings, Successors,
+    TakeFilter, Taken,
 };
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 
 use super::locked::{LockBounds, LockedTx, TxError, TxFailure};
-use super::rows::{self, get, job_id, job_key, json_text, to_bigint};
+use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
 use super::{DELAY_MAX, sql};
 
 /// Why a [`PgJobQueue`] call failed.
@@ -52,9 +52,22 @@ pub enum PgJobQueueError {
     /// An edge's new end indexes past the call's new jobs.
     #[error("an edge names new job {0}, past the call's new jobs")]
     EdgeIndex(usize),
-    /// A job of this kind must belong to a work item.
-    #[error("a {0} job must belong to a work item")]
+    /// A job of this kind cannot have the scope it was given: only a service job may lack a
+    /// work item, and a plane-wide job has neither a work item nor a project, as no other job
+    /// does.
+    #[error("a {0} job cannot have that scope")]
     KindScope(Kind),
+    /// A coalesce was asked for a job with no coalesce key.
+    #[error("a {0} job with no coalesce key cannot be coalesced")]
+    NoCoalesceKey(Kind),
+    /// The coalesce key is held by a job of another kind.
+    #[error("the coalesce key {key:?} is held by a {held} job")]
+    CoalesceKind {
+        /// The key.
+        key: String,
+        /// The kind of the job that holds it.
+        held: Kind,
+    },
     /// The take filter names an executor that takes no lease, or a runner job with no runner.
     #[error("a take cannot select {0}")]
     Filter(String),
@@ -64,6 +77,9 @@ pub enum PgJobQueueError {
     /// A runner id that would read back as a plane instance.
     #[error("the runner id {0:?} would read back as a plane instance")]
     Holder(mintswarm_domain::ids::RunnerId),
+    /// The database does not hold the queue's schema yet: the leader has not migrated it.
+    #[error("the job queue's schema is not migrated yet")]
+    NotMigrated,
     /// A value is out of the store's or the domain's range.
     #[error("a job queue value is out of range: {0}")]
     OutOfRange(String),
@@ -147,7 +163,7 @@ struct FencedJob {
     attempts: u32,
     holder: Holder,
     started_at: SystemTime,
-    project: String,
+    project: Option<String>,
     issue: Option<i64>,
 }
 
@@ -178,6 +194,36 @@ impl PgJobQueue {
         get(&row, 0)
     }
 
+    /// Succeeds once the database holds the queue's schema, plane-wide jobs included, and
+    /// fails with [`PgJobQueueError::NotMigrated`] before that.
+    pub async fn schema_ready(&self) -> Result<(), PgJobQueueError> {
+        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
+        let row = object.query_one(sql::SCHEMA_READY, &[]).await.map_err(pg)?;
+        if get::<bool>(&row, 0)? {
+            Ok(())
+        } else {
+            Err(PgJobQueueError::NotMigrated)
+        }
+    }
+
+    /// Deletes the attempt log's rows that ended more than `retention`, in whole seconds, before
+    /// the plane's clock, and returns how many it deleted. It takes no lock: the attempt log is
+    /// append-only and never read for readiness.
+    pub async fn prune_attempts(&self, retention: Duration) -> Result<u64, PgJobQueueError> {
+        let whole_seconds = i64::try_from(retention.min(DELAY_MAX).as_secs())
+            .map_err(|_| PgJobQueueError::OutOfRange(format!("retention {retention:?}")))?;
+        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
+        let statement = object
+            .prepare_cached(sql::PRUNE_ATTEMPTS)
+            .await
+            .map_err(pg)?;
+        let row = object
+            .query_one(&statement, &[&whole_seconds])
+            .await
+            .map_err(pg)?;
+        from_bigint(get(&row, 0)?, "pruned rows")
+    }
+
     /// Runs `body` in one [`LockedTx`]: the prologue, the lock as the first statement that
     /// reads or writes, the clock reading the body stamps with, the body, the notification, and
     /// the commit, in that order.
@@ -196,7 +242,12 @@ async fn scope_columns(
     tx: &LockedTx,
     job: &NewJob,
 ) -> Result<(Option<i64>, Option<String>, Option<i64>), PgJobQueueError> {
+    let plane_wide = matches!(job.scope, NewJobScope::Plane);
+    if plane_wide != job.kind.plane_wide() {
+        return Err(PgJobQueueError::KindScope(job.kind));
+    }
     match &job.scope {
+        NewJobScope::Plane => Ok((None, None, None)),
         NewJobScope::Item(item) => {
             let issue = to_bigint(item.issue.0, "issue")?;
             let parent = item
@@ -405,6 +456,40 @@ impl JobQueue for PgJobQueue {
             .await
     }
 
+    async fn coalesce(&self, job: NewJob) -> Result<Coalesced, PgJobQueueError> {
+        let Some(key) = job.coalesce_key.clone() else {
+            return Err(PgJobQueueError::NoCoalesceKey(job.kind));
+        };
+        let payload = json_text(&job.payload);
+        self.locked(async |tx| {
+            let Some(row) = tx.query_opt(sql::COALESCE_FIND, &[&key]).await? else {
+                let ids = insert_in(tx, vec![job], Vec::new()).await?;
+                let id = ids.into_iter().next().ok_or_else(|| {
+                    PgJobQueueError::OutOfRange("an insert gave no id".to_owned())
+                })?;
+                return Ok(Coalesced::Inserted(id));
+            };
+            let held_key: i64 = get(&row, 0)?;
+            let held = rows::kind(&get::<String>(&row, 1)?)?;
+            if held != job.kind {
+                return Err(PgJobQueueError::CoalesceKind { key, held });
+            }
+            let id = job_id(held_key);
+            let status = rows::status(&get::<String>(&row, 2)?)?;
+            if status == JobStatus::Cancelled {
+                return Ok(Coalesced::Unchanged(id));
+            }
+            tx.execute(sql::COALESCE_MERGE, &[&held_key, &payload])
+                .await?;
+            Ok(if status == JobStatus::Leased {
+                Coalesced::Rerun(id)
+            } else {
+                Coalesced::Merged(id)
+            })
+        })
+        .await
+    }
+
     async fn link(&self, edge: Edge) -> Result<(), PgJobQueueError> {
         let blocked = job_key(&edge.blocked)?;
         let blocker = job_key(&edge.blocker)?;
@@ -447,6 +532,10 @@ impl JobQueue for PgJobQueue {
         let holder = rows::holder_text(&holder)?;
         let runner = filter.runner.as_ref().map(|runner| runner.0.clone());
         let (kinds, maxima, default) = overrides(&filter.retries);
+        let selected: Option<Vec<String>> = filter
+            .kinds
+            .as_ref()
+            .map(|kinds| kinds.iter().map(|kind| kind.as_str().to_owned()).collect());
         let limit = i64::from(filter.limit);
         let lease = seconds(lease);
         let rows = self
@@ -462,6 +551,7 @@ impl JobQueue for PgJobQueue {
                         &limit,
                         &holder,
                         &lease,
+                        &selected,
                     ],
                 )
                 .await
@@ -503,10 +593,15 @@ impl JobQueue for PgJobQueue {
                 return Ok(Fenced::Stale);
             };
             let ids = insert_in(tx, successors.jobs, successors.edges).await?;
-            if job.rerun {
-                tx.execute(sql::RERUN, &[&job.key]).await?;
-            } else {
-                delete_in(tx, &[job.key]).await?;
+            match successors.repeat_after {
+                _ if job.rerun => {
+                    tx.execute(sql::RERUN, &[&job.key]).await?;
+                }
+                Some(delay) => {
+                    tx.execute(sql::REPEAT, &[&job.key, &seconds(delay)])
+                        .await?;
+                }
+                None => delete_in(tx, &[job.key]).await?,
             }
             log_ended_in(tx, &job, &fence, outcome, &usage).await?;
             Ok(Fenced::Accepted(ids))
@@ -628,7 +723,7 @@ impl JobQueue for PgJobQueue {
                 sql::LOG_RECORD,
                 &[
                     &job,
-                    &record.project.0,
+                    &record.project.as_ref().map(|project| project.0.clone()),
                     &issue,
                     &record.kind.as_str(),
                     &record.attempt.0,

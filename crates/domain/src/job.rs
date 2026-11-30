@@ -158,6 +158,9 @@ named_enum! {
         /// A per-number service job, which has no work item: plans a tracker number's jobs again
         /// (#831).
         Replan => "replan",
+        /// A plane-wide service job, which has neither a work item nor a project: deletes the
+        /// attempt log's old rows, then plans itself again.
+        PruneAttempts => "prune_attempts",
     }
 }
 

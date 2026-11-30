@@ -329,6 +329,9 @@ enum JobKind {
   // A per-number service job, which has no work item: plans a tracker
   // number's jobs again (#831).
   JOB_KIND_REPLAN = 33;
+  // A plane-wide service job, which has neither a work item nor a project:
+  // deletes the attempt log's old rows, then plans itself again.
+  JOB_KIND_PRUNE_ATTEMPTS = 34;
 }
 
 // The kind of an interaction job: a job that waits for a person, completed by

@@ -113,6 +113,7 @@ fn plane_filter(limit: u32) -> TakeFilter {
     TakeFilter {
         executor: Executor::Plane,
         runner: None,
+        kinds: None,
         limit,
         retries: settings(),
     }
@@ -160,7 +161,7 @@ async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
     tokio::time::sleep(LAPSE).await;
     let record = AttemptRecord {
         job: jobs[3].clone(),
-        project: ProjectId(PROJECT.into()),
+        project: Some(ProjectId(PROJECT.into())),
         issue: Some(IssueNumber(4)),
         kind: Kind::Job(JobKind::Implement),
         attempt: AttemptId("a".into()),
@@ -506,7 +507,7 @@ async fn expire_keeps_a_lease_renewed_while_it_waits_for_the_row() {
         row.get::<_, Option<String>>(1),
         Some(taken.fence.attempt.0.clone())
     );
-    assert_eq!(row.get::<_, i64>(2), 0, "a kept lease is logged as expired");
+    assert_eq!(row.get::<_, i64>(2), 0, "a kept lease is logged as lost");
     assert!(
         queue
             .renew(vec![taken.fence], LEASE)

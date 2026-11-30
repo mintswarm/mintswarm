@@ -101,6 +101,7 @@ fn filter(limit: u32) -> TakeFilter {
     TakeFilter {
         executor: Executor::Plane,
         runner: None,
+        kinds: None,
         limit,
         retries: settings(),
     }
@@ -391,6 +392,17 @@ async fn expiry_matches(attempts: i32, expiry: Expiry) {
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].job, id);
     assert_eq!(expired[0].expiry, expiry);
+    let outcomes: Vec<String> = admin
+        .query(
+            "SELECT outcome FROM mintswarm.job_attempts WHERE job_id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(outcomes, [AttemptOutcome::Lost.as_str()]);
 }
 
 #[tokio::test]
