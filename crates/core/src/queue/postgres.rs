@@ -1,15 +1,16 @@
 //! [`PgJobQueue`], the [`JobQueue`] in Postgres. Its SQL texts are all in `sql.rs`.
 //!
-//! A transaction owns its pooled connection and sends `BEGIN`, `COMMIT` and `ROLLBACK` itself.
-//! An error that leaves the session healthy rolls back and returns the connection to the pool; a
-//! transport error, a failed `ROLLBACK` or a future dropped while the transaction is open takes
-//! the connection out of the pool and closes it, so the server rolls back and releases the lock.
+//! Every locking primitive runs in a [`LockedTx`] (`locked.rs`), which owns its pooled
+//! connection and sends `BEGIN`, `COMMIT` and `ROLLBACK` itself. An error that leaves the
+//! session healthy rolls back and returns the connection to the pool; a transport error, a
+//! failed `ROLLBACK` or a future dropped while the transaction is open takes the connection out
+//! of the pool and closes it, so the server rolls back and releases the lock.
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
-use deadpool_postgres::{Object, Pool, PoolError};
+use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::ids::JobId;
 use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor};
 use mintswarm_domain::plane::Fence;
@@ -19,12 +20,11 @@ use mintswarm_domain::queue::{
     Taken,
 };
 use serde_json::Value;
-use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
-use tokio_postgres::types::ToSql;
 
+use super::locked::{LockBounds, LockedTx, TxError, TxFailure};
 use super::rows::{self, get, job_id, job_key, json_text, to_bigint};
-use super::{DELAY_MAX, JOB_QUEUE_LOCK_KEY, LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, sql};
+use super::{DELAY_MAX, sql};
 
 /// Why a [`PgJobQueue`] call failed.
 #[derive(Debug, thiserror::Error)]
@@ -74,22 +74,24 @@ impl PgJobQueueError {
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Lock(_))
     }
+}
 
-    /// Whether the session is still healthy after this error, so a rollback can return the
-    /// connection to the pool.
+impl From<TxError> for PgJobQueueError {
+    fn from(error: TxError) -> Self {
+        match error {
+            TxError::Pool(error) => Self::Pool(error),
+            TxError::Postgres(error) => Self::Postgres(error),
+            TxError::Lock(error) => Self::Lock(error),
+        }
+    }
+}
+
+impl TxFailure for PgJobQueueError {
     fn keeps_session(&self) -> bool {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
             Self::Pool(_) => false,
             _ => true,
-        }
-    }
-
-    /// The SQLSTATE and constraint of a refused statement.
-    fn refusal(&self) -> Option<(&SqlState, Option<&str>)> {
-        match self {
-            Self::Postgres(error) => error.as_db_error().map(|db| (db.code(), db.constraint())),
-            _ => None,
         }
     }
 }
@@ -102,13 +104,6 @@ pub(super) fn pg(error: tokio_postgres::Error) -> PgJobQueueError {
     } else {
         PgJobQueueError::Postgres(error)
     }
-}
-
-/// `duration` in whole milliseconds, rounded up, at least 1 (Postgres reads 0 as no limit) and
-/// at most `i32::MAX`, the settings' range, as the settings' text.
-fn millis(duration: Duration) -> String {
-    let ms = duration.as_nanos().div_ceil(1_000_000);
-    i32::try_from(ms).unwrap_or(i32::MAX).max(1).to_string()
 }
 
 /// `duration` in seconds for `make_interval`, at most [`DELAY_MAX`].
@@ -131,16 +126,15 @@ fn overrides(retries: &RetrySettings) -> (Vec<String>, Vec<i64>, i64) {
 #[derive(Clone)]
 pub struct PgJobQueue {
     pool: Pool,
-    lock_wait: String,
-    idle: String,
+    bounds: LockBounds,
 }
 
 impl std::fmt::Debug for PgJobQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PgJobQueue")
             .field("pool", &self.pool.status())
-            .field("lock_wait_ms", &self.lock_wait)
-            .field("idle_ms", &self.idle)
+            .field("lock_wait_ms", &self.bounds.lock_wait())
+            .field("idle_ms", &self.bounds.idle())
             .finish()
     }
 }
@@ -163,8 +157,7 @@ impl PgJobQueue {
     pub fn new(pool: Pool) -> Self {
         Self {
             pool,
-            lock_wait: millis(LOCK_WAIT_DEFAULT),
-            idle: millis(LOCK_IDLE_DEFAULT),
+            bounds: LockBounds::default(),
         }
     }
 
@@ -173,8 +166,7 @@ impl PgJobQueue {
     #[must_use]
     pub fn with_lock_bounds(self, lock_wait: Duration, idle: Duration) -> Self {
         Self {
-            lock_wait: millis(lock_wait),
-            idle: millis(idle),
+            bounds: LockBounds::new(lock_wait, idle),
             ..self
         }
     }
@@ -186,32 +178,22 @@ impl PgJobQueue {
         get(&row, 0)
     }
 
-    /// Runs `body` in one locking transaction: the prologue, the lock as the first statement
-    /// that reads or writes, the clock reading the body stamps with, the body, the notification,
-    /// and the commit, in that order.
+    /// Runs `body` in one [`LockedTx`]: the prologue, the lock as the first statement that
+    /// reads or writes, the clock reading the body stamps with, the body, the notification, and
+    /// the commit, in that order.
     async fn locked<T>(
         &self,
-        body: impl AsyncFnOnce(&Tx) -> Result<T, PgJobQueueError>,
+        body: impl AsyncFnOnce(&LockedTx) -> Result<T, PgJobQueueError>,
     ) -> Result<T, PgJobQueueError> {
-        let tx = Tx::new(&self.pool).await?;
-        let result = async {
-            tx.batch(sql::BEGIN).await?;
-            tx.execute(sql::SETTINGS, &[&self.lock_wait, &self.idle])
-                .await?;
-            tx.execute(sql::LOCK, &[&JOB_QUEUE_LOCK_KEY]).await?;
-            tx.execute(sql::CLOCK, &[]).await?;
-            let value = body(&tx).await?;
-            tx.batch(sql::NOTIFY).await?;
-            Ok(value)
-        }
-        .await;
+        let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
+        let result = body(&tx).await;
         tx.finish(result).await
     }
 }
 
 /// The work item, project and number columns of a new job.
 async fn scope_columns(
-    tx: &Tx,
+    tx: &LockedTx,
     job: &NewJob,
 ) -> Result<(Option<i64>, Option<String>, Option<i64>), PgJobQueueError> {
     match &job.scope {
@@ -246,7 +228,7 @@ async fn scope_columns(
 
 /// Inserts `jobs` and `edges` in the open transaction and gives the new jobs' ids.
 async fn insert_in(
-    tx: &Tx,
+    tx: &LockedTx,
     jobs: Vec<NewJob>,
     edges: Vec<NewEdge>,
 ) -> Result<Vec<JobId>, PgJobQueueError> {
@@ -285,7 +267,7 @@ async fn insert_in(
                 (Some((&SqlState::UNIQUE_VIOLATION, _)), Some(key)) => {
                     PgJobQueueError::DuplicateCoalesceKey(key.clone())
                 }
-                _ => error,
+                _ => error.into(),
             })?;
         keys.push(get::<i64>(&row, 0)?);
     }
@@ -301,7 +283,7 @@ async fn insert_in(
 
 /// Adds the edge "`blocked` blocked by `blocker`" in the open transaction, refusing a cycle.
 async fn link_in(
-    tx: &Tx,
+    tx: &LockedTx,
     blocked: i64,
     blocker: i64,
     reason: BlockReason,
@@ -326,14 +308,14 @@ async fn link_in(
                 };
                 PgJobQueueError::UnknownJob(job_id(missing))
             }
-            _ => error,
+            _ => error.into(),
         })?;
     Ok(())
 }
 
 /// Deletes the jobs `keys` in the open transaction, with every work item left with no job, and
 /// gives a new `open_since` to every job left with no blocker.
-async fn delete_in(tx: &Tx, keys: &[i64]) -> Result<(), PgJobQueueError> {
+async fn delete_in(tx: &LockedTx, keys: &[i64]) -> Result<(), PgJobQueueError> {
     let keys = keys.to_vec();
     let dependants: Vec<i64> = tx
         .query(sql::DEPENDANTS, &[&keys])
@@ -354,7 +336,7 @@ async fn delete_in(tx: &Tx, keys: &[i64]) -> Result<(), PgJobQueueError> {
 }
 
 /// The leased job `fence` names, or `None` when the fence is not its current one.
-async fn fenced_in(tx: &Tx, fence: &Fence) -> Result<Option<FencedJob>, PgJobQueueError> {
+async fn fenced_in(tx: &LockedTx, fence: &Fence) -> Result<Option<FencedJob>, PgJobQueueError> {
     let Ok(epoch) = i64::try_from(fence.lease_epoch.0) else {
         return Ok(None);
     };
@@ -384,7 +366,7 @@ async fn fenced_in(tx: &Tx, fence: &Fence) -> Result<Option<FencedJob>, PgJobQue
 
 /// Logs the end of `job`'s attempt under `fence`, at the plane's clock.
 async fn log_ended_in(
-    tx: &Tx,
+    tx: &LockedTx,
     job: &FencedJob,
     fence: &Fence,
     outcome: LoggedOutcome,
@@ -483,6 +465,7 @@ impl JobQueue for PgJobQueue {
                     ],
                 )
                 .await
+                .map_err(Into::into)
             })
             .await?;
         let mut taken = rows
@@ -604,7 +587,11 @@ impl JobQueue for PgJobQueue {
         }
         let (kinds, maxima, default) = overrides(&retries);
         let rows = self
-            .locked(async |tx| tx.query(sql::EXPIRE, &[&kinds, &maxima, &default]).await)
+            .locked(async |tx| {
+                tx.query(sql::EXPIRE, &[&kinds, &maxima, &default])
+                    .await
+                    .map_err(Into::into)
+            })
             .await?;
         rows.iter()
             .map(|row| {
@@ -660,119 +647,11 @@ impl JobQueue for PgJobQueue {
     }
 }
 
-/// A transaction of a [`PgJobQueue`], owning its pooled connection.
-struct Tx {
-    /// Always `Some` until `Drop` takes it.
-    object: Option<Object>,
-    /// Set from before `BEGIN` is sent until `COMMIT` or `ROLLBACK` succeeds.
-    open: bool,
-}
-
-impl Drop for Tx {
-    fn drop(&mut self) {
-        if self.open
-            && let Some(object) = self.object.take()
-        {
-            // Out of the pool for good: dropping the client closes its connection, the server
-            // rolls back and releases the lock, and the pool gets its permit back.
-            drop(Object::take(object));
-        }
-    }
-}
-
-impl Tx {
-    /// A connection from `pool`, counted as open before anything is sent on it.
-    async fn new(pool: &Pool) -> Result<Self, PgJobQueueError> {
-        let object = pool.get().await.map_err(PgJobQueueError::Pool)?;
-        Ok(Self {
-            object: Some(object),
-            open: true,
-        })
-    }
-
-    fn object(&self) -> &Object {
-        self.object
-            .as_ref()
-            .expect("the connection is taken only by Drop")
-    }
-
-    async fn batch(&self, text: &str) -> Result<(), PgJobQueueError> {
-        self.object().batch_execute(text).await.map_err(pg)
-    }
-
-    async fn execute(
-        &self,
-        text: &str,
-        params: &[&(dyn ToSql + Sync)],
-    ) -> Result<u64, PgJobQueueError> {
-        let object = self.object();
-        let statement = object.prepare_cached(text).await.map_err(pg)?;
-        object.execute(&statement, params).await.map_err(pg)
-    }
-
-    async fn query(
-        &self,
-        text: &str,
-        params: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<Row>, PgJobQueueError> {
-        let object = self.object();
-        let statement = object.prepare_cached(text).await.map_err(pg)?;
-        object.query(&statement, params).await.map_err(pg)
-    }
-
-    async fn query_one(
-        &self,
-        text: &str,
-        params: &[&(dyn ToSql + Sync)],
-    ) -> Result<Row, PgJobQueueError> {
-        let object = self.object();
-        let statement = object.prepare_cached(text).await.map_err(pg)?;
-        object.query_one(&statement, params).await.map_err(pg)
-    }
-
-    async fn query_opt(
-        &self,
-        text: &str,
-        params: &[&(dyn ToSql + Sync)],
-    ) -> Result<Option<Row>, PgJobQueueError> {
-        let object = self.object();
-        let statement = object.prepare_cached(text).await.map_err(pg)?;
-        object.query_opt(&statement, params).await.map_err(pg)
-    }
-
-    /// Ends the transaction after `result`: commit on success, rollback on an error that leaves
-    /// the session healthy. Any other error, or a failed commit or rollback, leaves it open, so
-    /// the drop takes the connection out of the pool.
-    async fn finish<T>(mut self, result: Result<T, PgJobQueueError>) -> Result<T, PgJobQueueError> {
-        match result {
-            Ok(value) => {
-                self.batch(sql::COMMIT).await?;
-                self.open = false;
-                Ok(value)
-            }
-            Err(error) => {
-                if error.keeps_session() && self.batch(sql::ROLLBACK).await.is_ok() {
-                    self.open = false;
-                }
-                Err(error)
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use super::{DELAY_MAX, millis, seconds};
-
-    #[test]
-    fn bounds_round_up_and_clamp() {
-        assert_eq!(millis(Duration::from_nanos(1)), "1");
-        assert_eq!(millis(Duration::from_micros(1500)), "2");
-        assert_eq!(millis(Duration::MAX), i32::MAX.to_string());
-        assert_eq!(millis(Duration::ZERO), "1");
-    }
+    use super::{DELAY_MAX, seconds};
 
     #[test]
     fn delays_are_clamped() {

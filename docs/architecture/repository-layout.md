@@ -106,6 +106,7 @@ mintswarm/
 ├── docs/
 │   ├── architecture/       # how the system is built
 │   │   ├── authentication.md     # auth contracts
+│   │   ├── item-dag.md           # the work-item DAG store
 │   │   ├── job-queue.md          # the job DAG model
 │   │   ├── metrics.md            # factory metrics and facts
 │   │   ├── repository-layout.md  # where each thing goes

@@ -1,5 +1,5 @@
-//! Every SQL text [`PgJobQueue`](super::PgJobQueue) sends, the transaction control included, and
-//! nowhere else.
+//! Every SQL text [`PgJobQueue`](super::PgJobQueue) and [`LockedTx`](super::LockedTx) send, the
+//! transaction control included, and nowhere else.
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
 //! `assigned_at` or `lease_granted_at`, it reads the Postgres clock:
@@ -14,7 +14,8 @@
 //! A bound parameter only ever reaches a stamped column as a duration added to one of the two,
 //! as `… + make_interval(secs => $n)`. The tests at the end of this file check that rule over
 //! `ALL`, check which statements read which clock, check that only [`PLANE_TIME`], a statement
-//! on its own, reads `now()`, and check that `postgres.rs` holds no SQL text of its own.
+//! on its own, reads `now()`, and check that `postgres.rs`, `locked.rs` and the work-item DAG's
+//! `item_dag/postgres.rs` hold no SQL text of their own.
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
 
@@ -727,13 +728,18 @@ mod tests {
 
     #[test]
     fn the_store_holds_no_sql_text_of_its_own() {
-        let found: Vec<(String, Vec<&str>)> = string_literals(include_str!("postgres.rs"))
-            .into_iter()
-            .filter_map(|literal| {
-                let words = sql_words_in(&literal);
-                (!words.is_empty()).then_some((literal, words))
-            })
-            .collect();
+        let found: Vec<(String, Vec<&str>)> = [
+            include_str!("postgres.rs"),
+            include_str!("locked.rs"),
+            include_str!("../item_dag/postgres.rs"),
+        ]
+        .into_iter()
+        .flat_map(string_literals)
+        .filter_map(|literal| {
+            let words = sql_words_in(&literal);
+            (!words.is_empty()).then_some((literal, words))
+        })
+        .collect();
         assert!(found.is_empty(), "{found:#?}");
     }
 

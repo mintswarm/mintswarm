@@ -1,0 +1,105 @@
+//! The work-item DAG specification, `mintswarm_core::testing::item_dag`, run against
+//! `MemoryItemDag`, and the memory store's own guarantees.
+
+#![cfg(test)]
+
+use std::time::Duration;
+
+use mintswarm_core::item_dag::{ItemDag, LockedItems, MemoryItemDag};
+use mintswarm_core::testing::item_dag::{self as spec};
+
+async fn memory() -> MemoryItemDag {
+    MemoryItemDag::new()
+}
+
+#[tokio::test]
+async fn item_reads_fields_and_edges() {
+    spec::item_reads_fields_and_edges(memory).await;
+}
+
+#[tokio::test]
+async fn item_reads_a_stub() {
+    spec::item_reads_a_stub(memory).await;
+}
+
+#[tokio::test]
+async fn item_of_an_absent_key_is_none() {
+    spec::item_of_an_absent_key_is_none(memory).await;
+}
+
+#[tokio::test]
+async fn open_blockers_counts_open_and_unknown_plus_unread() {
+    spec::open_blockers_counts_open_and_unknown_plus_unread(memory).await;
+}
+
+#[tokio::test]
+async fn lock_free_reads_see_committed_state_only() {
+    spec::lock_free_reads_see_committed_state_only(memory).await;
+}
+
+#[tokio::test]
+async fn full_row_write_creates_stubs_for_absent_targets() {
+    spec::full_row_write_creates_stubs_for_absent_targets(memory).await;
+}
+
+#[tokio::test]
+async fn stub_no_edge_points_at_is_deleted() {
+    spec::stub_no_edge_points_at_is_deleted(memory).await;
+}
+
+#[tokio::test]
+async fn demoted_row_pointed_at_becomes_a_stub() {
+    spec::demoted_row_pointed_at_becomes_a_stub(memory).await;
+}
+
+#[tokio::test]
+async fn demoted_row_nobody_points_at_is_deleted() {
+    spec::demoted_row_nobody_points_at_is_deleted(memory).await;
+}
+
+#[tokio::test]
+async fn stale_row_version_conflicts_and_leaves_the_row() {
+    spec::stale_row_version_conflicts_and_leaves_the_row(memory).await;
+}
+
+#[tokio::test]
+async fn insert_of_a_taken_key_conflicts() {
+    spec::insert_of_a_taken_key_conflicts(memory).await;
+}
+
+#[tokio::test]
+async fn update_of_a_missing_row_is_not_found() {
+    spec::update_of_a_missing_row_is_not_found(memory).await;
+}
+
+#[tokio::test]
+async fn conflict_leaves_the_transaction_usable() {
+    spec::conflict_leaves_the_transaction_usable(memory).await;
+}
+
+#[tokio::test]
+async fn dropped_transaction_leaves_nothing() {
+    spec::dropped_transaction_leaves_nothing(memory).await;
+}
+
+#[tokio::test]
+async fn malformed_writes_are_invalid() {
+    spec::malformed_writes_are_invalid(memory).await;
+}
+
+#[tokio::test]
+async fn a_second_writer_waits_for_the_first() {
+    let dag = MemoryItemDag::new();
+    let first = dag.begin().await.unwrap();
+    let waiting = tokio::time::timeout(Duration::from_millis(50), dag.begin()).await;
+    assert!(
+        waiting.is_err(),
+        "a second transaction began beside the first"
+    );
+    first.commit().await.unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(5), dag.begin())
+        .await
+        .expect("the second transaction begins once the first ends")
+        .unwrap();
+    second.rollback().await.unwrap();
+}

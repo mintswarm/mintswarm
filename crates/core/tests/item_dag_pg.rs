@@ -1,0 +1,483 @@
+//! The work-item DAG specification, `mintswarm_core::testing::item_dag`, run against
+//! `PgItemDag`, and the Postgres store's own guarantees: the migration's keys, foreign keys and
+//! index, the cascade, every write path waiting for `JOB_QUEUE_LOCK_KEY`, and the lock-free
+//! reads not waiting for it.
+//!
+//! Runs only with `--features pg-tests` and a local Postgres or container image.
+
+#![cfg(all(test, feature = "pg-tests"))]
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+
+use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::item_dag::{
+    ItemDag, ItemWrite, LockedItems, PgItemDag, TrackedItems, TrackedItemsError,
+};
+use mintswarm_core::migrations;
+use mintswarm_core::queue::JOB_QUEUE_LOCK_KEY;
+use mintswarm_core::store::RowVersion;
+use mintswarm_core::testing::item_dag::{self as spec, PROJECT, full_row, key};
+use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::item_dag::{Edge, EdgeKind, ItemState, RowWrite};
+use tokio_postgres::{Client, NoTls};
+
+const DEADLINE: Duration = Duration::from_secs(10);
+
+/// The statement every locked transaction waits in.
+const LOCK_STATEMENT: &str = "SELECT pg_advisory_xact_lock($1)";
+
+async fn admin(db: &TestDatabase) -> Client {
+    let (client, connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    tokio::spawn(connection);
+    client
+}
+
+/// A fresh migrated database holding the project, the DAG on it, and an admin connection.
+async fn setup() -> (TestDatabase, PgItemDag, Client) {
+    let (db, _) = pg::migrated_database(migrations::embedded())
+        .await
+        .expect("the test database is migrated");
+    let admin = admin(&db).await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, repo, host, installation_id, weight, row_version) \
+             VALUES ($1, 'o/r', 'github.com', 1, 1, 1)",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+    let pool = Pool::builder(Manager::new(db.config().clone(), NoTls))
+        .max_size(4)
+        .wait_timeout(Some(Duration::from_secs(5)))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid");
+    (db, PgItemDag::new(pool), admin)
+}
+
+async fn postgres() -> PgItemDag {
+    setup().await.1
+}
+
+#[tokio::test]
+async fn item_reads_fields_and_edges() {
+    spec::item_reads_fields_and_edges(postgres).await;
+}
+
+#[tokio::test]
+async fn item_reads_a_stub() {
+    spec::item_reads_a_stub(postgres).await;
+}
+
+#[tokio::test]
+async fn item_of_an_absent_key_is_none() {
+    spec::item_of_an_absent_key_is_none(postgres).await;
+}
+
+#[tokio::test]
+async fn open_blockers_counts_open_and_unknown_plus_unread() {
+    spec::open_blockers_counts_open_and_unknown_plus_unread(postgres).await;
+}
+
+#[tokio::test]
+async fn lock_free_reads_see_committed_state_only() {
+    spec::lock_free_reads_see_committed_state_only(postgres).await;
+}
+
+#[tokio::test]
+async fn full_row_write_creates_stubs_for_absent_targets() {
+    spec::full_row_write_creates_stubs_for_absent_targets(postgres).await;
+}
+
+#[tokio::test]
+async fn stub_no_edge_points_at_is_deleted() {
+    spec::stub_no_edge_points_at_is_deleted(postgres).await;
+}
+
+#[tokio::test]
+async fn demoted_row_pointed_at_becomes_a_stub() {
+    spec::demoted_row_pointed_at_becomes_a_stub(postgres).await;
+}
+
+#[tokio::test]
+async fn demoted_row_nobody_points_at_is_deleted() {
+    spec::demoted_row_nobody_points_at_is_deleted(postgres).await;
+}
+
+#[tokio::test]
+async fn stale_row_version_conflicts_and_leaves_the_row() {
+    spec::stale_row_version_conflicts_and_leaves_the_row(postgres).await;
+}
+
+#[tokio::test]
+async fn insert_of_a_taken_key_conflicts() {
+    spec::insert_of_a_taken_key_conflicts(postgres).await;
+}
+
+#[tokio::test]
+async fn update_of_a_missing_row_is_not_found() {
+    spec::update_of_a_missing_row_is_not_found(postgres).await;
+}
+
+#[tokio::test]
+async fn conflict_leaves_the_transaction_usable() {
+    spec::conflict_leaves_the_transaction_usable(postgres).await;
+}
+
+#[tokio::test]
+async fn dropped_transaction_leaves_nothing() {
+    spec::dropped_transaction_leaves_nothing(postgres).await;
+}
+
+#[tokio::test]
+async fn malformed_writes_are_invalid() {
+    spec::malformed_writes_are_invalid(postgres).await;
+}
+
+/// The column names of `array`, a catalogue query's one `text[]` result.
+async fn names(client: &Client, query: &str) -> Vec<Vec<String>> {
+    client
+        .query(query, &[])
+        .await
+        .expect("the catalogue answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn migration_creates_item_dag_tables_keys_and_index() {
+    let (_db, _dag, admin) = setup().await;
+    let constraint_columns = |table: &str, kind: &str| {
+        format!(
+            "SELECT array_agg(a.attname::text ORDER BY k.ord) FROM pg_constraint c \
+             CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) \
+             JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum \
+             WHERE c.conrelid = 'mintswarm.{table}'::regclass AND c.contype = '{kind}' \
+             GROUP BY c.oid ORDER BY 1"
+        )
+    };
+    assert_eq!(
+        names(&admin, &constraint_columns("item_dag_nodes", "p")).await,
+        [["project_id", "repository", "issue"]]
+    );
+    assert_eq!(
+        names(&admin, &constraint_columns("item_dag_edges", "p")).await,
+        [[
+            "project_id",
+            "kind",
+            "src_repository",
+            "src_issue",
+            "dst_repository",
+            "dst_issue"
+        ]]
+    );
+    assert_eq!(
+        names(&admin, &constraint_columns("item_dag_nodes", "f")).await,
+        [["project_id"]]
+    );
+    let foreign = admin
+        .query(
+            "SELECT c.confrelid::regclass::text, c.confdeltype::text, \
+             array_agg(a.attname::text ORDER BY k.ord) FROM pg_constraint c \
+             CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) \
+             JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum \
+             WHERE c.conrelid = 'mintswarm.item_dag_edges'::regclass AND c.contype = 'f' \
+             GROUP BY c.oid, c.confrelid, c.confdeltype ORDER BY 3",
+            &[],
+        )
+        .await
+        .expect("the catalogue answers");
+    let foreign: Vec<(String, String, Vec<String>)> = foreign
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    let nodes = "mintswarm.item_dag_nodes".to_owned();
+    let cascade = "c".to_owned();
+    let columns = |end: &str| {
+        vec![
+            "project_id".to_owned(),
+            format!("{end}_repository"),
+            format!("{end}_issue"),
+        ]
+    };
+    assert_eq!(
+        foreign,
+        [
+            (nodes.clone(), cascade.clone(), columns("dst")),
+            (nodes, cascade, columns("src")),
+        ]
+    );
+    assert_eq!(
+        names(
+            &admin,
+            "SELECT array_agg(a.attname::text ORDER BY k.ord) FROM pg_index i \
+             JOIN pg_class c ON c.oid = i.indexrelid \
+             CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
+             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+             WHERE c.relname = 'item_dag_edges_dst' \
+             AND i.indrelid = 'mintswarm.item_dag_edges'::regclass GROUP BY c.oid"
+        )
+        .await,
+        [["project_id", "dst_repository", "dst_issue", "kind"]]
+    );
+}
+
+fn blocked_by(issue: u64) -> Edge {
+    Edge {
+        kind: EdgeKind::BlockedBy,
+        to: key(issue),
+    }
+}
+
+fn insert(issue: u64, edges: impl IntoIterator<Item = Edge>) -> ItemWrite {
+    ItemWrite::new(key(issue), RowWrite::Insert(full_row(key(issue))), None)
+        .with_edges(edges.into_iter().collect())
+}
+
+/// Applies `writes` in one locked transaction and commits it.
+async fn seed(dag: &PgItemDag, writes: impl IntoIterator<Item = ItemWrite>) {
+    let mut tx = dag.begin().await.expect("begin");
+    for write in writes {
+        tx.write(write).await.expect("a seed write");
+    }
+    tx.commit().await.expect("commit of a seed");
+}
+
+/// The number of edges, and of edges naming a row that is not there.
+async fn edges(admin: &Client) -> (i64, i64) {
+    let row = admin
+        .query_one(
+            "SELECT count(*), count(*) FILTER (WHERE NOT EXISTS (\
+             SELECT 1 FROM mintswarm.item_dag_nodes n WHERE n.project_id = e.project_id \
+             AND n.repository = e.src_repository AND n.issue = e.src_issue) OR NOT EXISTS (\
+             SELECT 1 FROM mintswarm.item_dag_nodes n WHERE n.project_id = e.project_id \
+             AND n.repository = e.dst_repository AND n.issue = e.dst_issue)) \
+             FROM mintswarm.item_dag_edges e",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    (row.get(0), row.get(1))
+}
+
+#[tokio::test]
+async fn deleted_rows_take_their_edges_by_cascade() {
+    let (_db, dag, admin) = setup().await;
+    seed(
+        &dag,
+        [
+            insert(5, [blocked_by(6)]),
+            insert(1, [blocked_by(2), blocked_by(3)]),
+            insert(4, [blocked_by(3), blocked_by(5)]),
+        ],
+    )
+    .await;
+    assert_eq!(edges(&admin).await, (5, 0));
+    // The store's deletion: #1 goes with its two edges, and #2 with it.
+    seed(
+        &dag,
+        [ItemWrite::new(
+            key(1),
+            RowWrite::Demote {
+                state: ItemState::Closed,
+            },
+            Some(RowVersion::FIRST),
+        )],
+    )
+    .await;
+    assert_eq!(edges(&admin).await, (3, 0));
+    // The schema's cascade: deleting #5 takes the edge to it and the edge from it.
+    admin
+        .execute(
+            "DELETE FROM mintswarm.item_dag_nodes \
+             WHERE project_id = $1 AND repository = 'o/r' AND issue = 5",
+            &[&PROJECT],
+        )
+        .await
+        .unwrap();
+    assert_eq!(edges(&admin).await, (1, 0));
+}
+
+/// Holds the key on `admin` in an open transaction.
+async fn hold(admin: &Client) {
+    admin
+        .batch_execute(&format!(
+            "BEGIN; SELECT pg_advisory_xact_lock({JOB_QUEUE_LOCK_KEY})"
+        ))
+        .await
+        .expect("the test database answers");
+}
+
+async fn release(admin: &Client) {
+    admin
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the test database answers");
+}
+
+/// The session waiting on the advisory lock in the lock statement, once there is one, seen from
+/// `observer`, a connection outside the holder's transaction.
+async fn waiter(observer: &Client) -> i32 {
+    let begun = Instant::now();
+    loop {
+        let row = observer
+            .query_opt(
+                "SELECT pid FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND wait_event = 'advisory' AND query = $1",
+                &[&LOCK_STATEMENT],
+            )
+            .await
+            .expect("the test database answers");
+        if let Some(row) = row {
+            return row.get(0);
+        }
+        assert!(begun.elapsed() < DEADLINE, "no session waits on the key");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Everything the two tables hold, as text, to see whether a write touched them.
+async fn tables(observer: &Client) -> String {
+    observer
+        .query_one(
+            "SELECT coalesce((SELECT string_agg(n::text, ';' ORDER BY n::text) \
+             FROM mintswarm.item_dag_nodes n), '') || '|' || \
+             coalesce((SELECT string_agg(e::text, ';' ORDER BY e::text) \
+             FROM mintswarm.item_dag_edges e), '')",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+type Call = Pin<Box<dyn Future<Output = Result<(), TrackedItemsError>> + Send>>;
+
+/// A locked transaction applying `write` and committing.
+fn call(dag: &PgItemDag, write: ItemWrite) -> Call {
+    let dag = dag.clone();
+    Box::pin(async move {
+        let mut tx = dag.begin().await?;
+        tx.write(write).await?;
+        tx.commit().await
+    })
+}
+
+#[tokio::test]
+async fn every_write_path_waits_for_the_queue_lock() {
+    let (db, dag, admin) = setup().await;
+    let observer = self::admin(&db).await;
+    seed(
+        &dag,
+        [insert(1, [blocked_by(2)]), insert(3, []), insert(4, [])],
+    )
+    .await;
+    let mut updated = full_row(key(1));
+    updated.state = ItemState::Closed;
+    let calls = [
+        ("insert", insert(9, [blocked_by(10)])),
+        (
+            "update",
+            ItemWrite::new(key(1), RowWrite::Update(updated), Some(RowVersion::FIRST)),
+        ),
+        (
+            "demotion",
+            ItemWrite::new(
+                key(3),
+                RowWrite::Demote {
+                    state: ItemState::Closed,
+                },
+                Some(RowVersion::FIRST),
+            ),
+        ),
+        (
+            "edge-only write",
+            ItemWrite::new(key(4), RowWrite::Unchanged, Some(RowVersion::FIRST))
+                .with_edges(BTreeSet::from([blocked_by(1)])),
+        ),
+    ];
+    for (name, write) in calls {
+        hold(&admin).await;
+        let before = tables(&observer).await;
+        let handle = tokio::spawn(call(&dag, write));
+        let pid = waiter(&observer).await;
+        let touched: i64 = observer
+            .query_one(
+                "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                 WHERE l.pid = $1 AND c.relname IN ('item_dag_nodes', 'item_dag_edges')",
+                &[&pid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(touched, 0, "the {name} touched a DAG table before the lock");
+        assert_eq!(
+            tables(&observer).await,
+            before,
+            "the {name} wrote before the lock"
+        );
+        assert!(!handle.is_finished(), "the {name} did not wait");
+        release(&admin).await;
+        tokio::time::timeout(DEADLINE, handle)
+            .await
+            .unwrap_or_else(|_| panic!("the {name} did not finish"))
+            .unwrap()
+            .unwrap_or_else(|error| panic!("the {name} failed: {error:?}"));
+        assert_ne!(tables(&observer).await, before, "the {name} wrote nothing");
+    }
+}
+
+#[tokio::test]
+async fn lock_free_reads_do_not_wait_for_the_queue_lock() {
+    let (db, dag, admin) = setup().await;
+    let observer = self::admin(&db).await;
+    seed(&dag, [insert(1, [blocked_by(2)])]).await;
+    let before = tables(&observer).await;
+    hold(&admin).await;
+    let item = tokio::time::timeout(DEADLINE, dag.item(&key(1)))
+        .await
+        .expect("item does not wait for the key")
+        .unwrap()
+        .expect("the row is read");
+    assert_eq!(item.item.blockers.len(), 1);
+    let open = tokio::time::timeout(DEADLINE, dag.open_blockers(&key(1)))
+        .await
+        .expect("open_blockers does not wait for the key")
+        .unwrap();
+    assert_eq!(open, Some(1));
+    release(&admin).await;
+    assert_eq!(tables(&observer).await, before, "a lock-free read wrote");
+}
+
+#[tokio::test]
+async fn lock_wait_running_out_is_retryable() {
+    let (_db, dag, admin) = setup().await;
+    let bounded = dag.with_lock_bounds(Duration::from_millis(100), Duration::from_secs(5));
+    hold(&admin).await;
+    let result = tokio::time::timeout(DEADLINE, bounded.begin())
+        .await
+        .expect("the wait gives up");
+    match result {
+        Err(error) => {
+            assert!(matches!(error, TrackedItemsError::Lock(_)), "{error:?}");
+            assert!(error.is_retryable());
+        }
+        Ok(_) => panic!("a transaction began while the key was held"),
+    }
+    release(&admin).await;
+    let tx = tokio::time::timeout(DEADLINE, bounded.begin())
+        .await
+        .expect("the key is free")
+        .unwrap();
+    tx.rollback().await.unwrap();
+}

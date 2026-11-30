@@ -1,0 +1,649 @@
+//! [`PgItemDag`], the work-item DAG in Postgres. Its SQL texts are all in `sql.rs`.
+//!
+//! - A locked transaction is a [`LockedTx`]: [`PgLockedItems`] owns one, and
+//!   [`PgTrackedItems`] works over one its caller holds, so a caller can write the DAG and the
+//!   job queue in one transaction under one lock. A write is possible only through a
+//!   `LockedTx`, whose `begin` takes `JOB_QUEUE_LOCK_KEY` first.
+//! - The read functions run on a connection and serve both the locked reads, on the
+//!   transaction's connection, and the lock-free reads, in a pooled read-only snapshot that
+//!   takes no lock. A snapshot dropped while open takes its connection out of the pool and
+//!   closes it, so no transaction is left open on a pooled connection.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use deadpool_postgres::{Object, Pool};
+use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::item_dag::{
+    Depth, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, RowWrite, Surface,
+};
+use mintswarm_domain::tracker::Login;
+use tokio_postgres::Row;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::{FromSql, ToSql};
+
+use super::sql;
+use super::{
+    ItemDag, ItemWrite, LockedItems, StoredItem, TrackedItems, TrackedItemsError, Written, check,
+    check_against, issue_bigint, kind_name, kind_of, open_blockers_of, unread_integer, with_edges,
+};
+use crate::queue::{LockBounds, LockedTx, TxFailure};
+use crate::store::RowVersion;
+
+/// A Postgres error as a [`TrackedItemsError`]: [`TrackedItemsError::Lock`] for a lock wait
+/// that ran out.
+fn pg(error: tokio_postgres::Error) -> TrackedItemsError {
+    if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
+        TrackedItemsError::Lock(error)
+    } else {
+        TrackedItemsError::Postgres(error)
+    }
+}
+
+/// Column `index` of `row`.
+fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, TrackedItemsError> {
+    row.try_get(index).map_err(pg)
+}
+
+/// The value of `all` whose name is `text`.
+fn named<T: Copy>(
+    all: &[T],
+    name: fn(T) -> &'static str,
+    text: &str,
+    what: &str,
+) -> Result<T, TrackedItemsError> {
+    all.iter()
+        .copied()
+        .find(|value| name(*value) == text)
+        .ok_or_else(|| TrackedItemsError::OutOfRange(format!("{what} {text:?}")))
+}
+
+/// A stored `bigint` issue number as an [`IssueNumber`].
+fn issue_number(value: i64) -> Result<IssueNumber, TrackedItemsError> {
+    u64::try_from(value)
+        .map(IssueNumber)
+        .map_err(|_| TrackedItemsError::OutOfRange(format!("issue {value}")))
+}
+
+/// The key of `repository` and `issue` in `project`.
+fn key_of(
+    project: &ProjectId,
+    repository: String,
+    issue: i64,
+) -> Result<ItemKey, TrackedItemsError> {
+    Ok(ItemKey::new(
+        project.clone(),
+        repository,
+        issue_number(issue)?,
+    ))
+}
+
+/// Runs `text` with `params` on `client`.
+async fn query(
+    client: &Object,
+    text: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<Vec<Row>, TrackedItemsError> {
+    let statement = client.prepare_cached(text).await.map_err(pg)?;
+    client.query(&statement, params).await.map_err(pg)
+}
+
+/// The stored row of `key` with its edges, read on `client`, in a transaction the caller
+/// holds.
+async fn read_item(
+    client: &Object,
+    key: &ItemKey,
+) -> Result<Option<StoredItem>, TrackedItemsError> {
+    let project = key.project();
+    let repository = key.repository();
+    let issue = issue_bigint(key)?;
+    let params: [&(dyn ToSql + Sync); 3] = [&project.0, &repository, &issue];
+    let Some(row) = query(client, sql::ROW, &params).await?.into_iter().next() else {
+        return Ok(None);
+    };
+    let outgoing = query(client, sql::OUTGOING, &params)
+        .await?
+        .iter()
+        .map(|edge| {
+            Ok((
+                named(EdgeKind::ALL, EdgeKind::as_str, get(edge, 0)?, "edge kind")?,
+                key_of(project, get(edge, 1)?, get(edge, 2)?)?,
+                named(ItemState::ALL, ItemState::as_str, get(edge, 3)?, "state")?,
+                named(Depth::ALL, Depth::as_str, get(edge, 4)?, "depth")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, TrackedItemsError>>()?;
+    let incoming = query(client, sql::INCOMING, &params)
+        .await?
+        .iter()
+        .map(|edge| {
+            Ok((
+                named(EdgeKind::ALL, EdgeKind::as_str, get(edge, 0)?, "edge kind")?,
+                key_of(project, get(edge, 1)?, get(edge, 2)?)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, TrackedItemsError>>()?;
+    let author: Option<String> = get(&row, 4)?;
+    let provenance = author
+        .map(|author| {
+            let author_is_bot: Option<bool> = get(&row, 5)?;
+            let surface: Option<&str> = get(&row, 6)?;
+            let owner: Option<String> = get(&row, 7)?;
+            let missing = |column: &str| {
+                TrackedItemsError::OutOfRange(format!("{column} missing beside an author"))
+            };
+            Ok::<_, TrackedItemsError>(ItemProvenance {
+                author: Login(author),
+                author_is_bot: author_is_bot.ok_or_else(|| missing("author_is_bot"))?,
+                surface: named(
+                    Surface::ALL,
+                    Surface::as_str,
+                    surface.ok_or_else(|| missing("surface"))?,
+                    "surface",
+                )?,
+                owner: owner.map(Login),
+            })
+        })
+        .transpose()?;
+    let unread: i32 = get(&row, 8)?;
+    let item_row = ItemRow {
+        key: key.clone(),
+        depth: named(Depth::ALL, Depth::as_str, get(&row, 0)?, "depth")?,
+        state: named(ItemState::ALL, ItemState::as_str, get(&row, 1)?, "state")?,
+        kind: get::<Option<&str>>(&row, 2)?.map(kind_of).transpose()?,
+        labels: get(&row, 3)?,
+        provenance,
+        unread_blockers: u64::try_from(unread)
+            .map_err(|_| TrackedItemsError::OutOfRange(format!("unread_blockers {unread}")))?,
+        admissible: get(&row, 9)?,
+        admitted: get(&row, 10)?,
+    };
+    Ok(Some(StoredItem {
+        item: with_edges(item_row, outgoing, incoming),
+        inadmissible_since: get(&row, 11)?,
+        judged_with: get(&row, 12)?,
+        reconciled_at: get(&row, 13)?,
+        version: RowVersion(get(&row, 14)?),
+    }))
+}
+
+/// The stored version a statement that returns `row_version` gave, or `None` when it matched
+/// no row.
+fn returned_version(rows: &[Row]) -> Result<Option<RowVersion>, TrackedItemsError> {
+    rows.first()
+        .map(|row| get(row, 0).map(RowVersion))
+        .transpose()
+}
+
+/// The column values of `row`, from `depth` to `admitted`, as [`sql::INSERT_ROW`] and
+/// [`sql::UPDATE_ROW`] bind them.
+struct RowParams<'a> {
+    depth: &'static str,
+    state: &'static str,
+    kind: Option<&'static str>,
+    labels: &'a Vec<String>,
+    author: Option<&'a str>,
+    author_is_bot: Option<bool>,
+    surface: Option<&'static str>,
+    owner: Option<&'a str>,
+    unread: i32,
+    admissible: bool,
+    admitted: bool,
+}
+
+impl<'a> RowParams<'a> {
+    fn of(row: &'a ItemRow) -> Result<Self, TrackedItemsError> {
+        let provenance = row.provenance.as_ref();
+        Ok(Self {
+            depth: row.depth.as_str(),
+            state: row.state.as_str(),
+            kind: row.kind.map(kind_name),
+            labels: &row.labels,
+            author: provenance.map(|p| p.author.0.as_str()),
+            author_is_bot: provenance.map(|p| p.author_is_bot),
+            surface: provenance.map(|p| p.surface.as_str()),
+            owner: provenance
+                .and_then(|p| p.owner.as_ref())
+                .map(|o| o.0.as_str()),
+            unread: unread_integer(row.unread_blockers)?,
+            admissible: row.admissible,
+            admitted: row.admitted,
+        })
+    }
+}
+
+/// Reads and writes of the work-item DAG over a [`LockedTx`] the caller holds, so the caller
+/// can write the DAG and the job queue in one transaction under one lock.
+pub(crate) struct PgTrackedItems<'a> {
+    tx: &'a LockedTx,
+}
+
+impl<'a> PgTrackedItems<'a> {
+    /// The DAG over `tx`.
+    pub(crate) fn new(tx: &'a LockedTx) -> Self {
+        Self { tx }
+    }
+
+    async fn write_in(&self, write: ItemWrite) -> Result<Written, TrackedItemsError> {
+        check(&write)?;
+        let tx = self.tx;
+        let key = write.key.clone();
+        let project = key.project().0.as_str();
+        let repository = key.repository();
+        let issue = issue_bigint(&key)?;
+        let at: [&(dyn ToSql + Sync); 3] = [&project, &repository, &issue];
+        let mark = write.bookkeeping.inadmissible_since.as_str();
+        let judged_with = &write.bookkeeping.judged_with;
+
+        let mut version = match &write.row {
+            RowWrite::Unchanged if write.edges.is_none() => {
+                return Ok(Written {
+                    version: write.expected,
+                    ..Written::default()
+                });
+            }
+            RowWrite::Insert(row) => {
+                let p = RowParams::of(row)?;
+                let rows = tx
+                    .query(
+                        sql::INSERT_ROW,
+                        &[
+                            &project,
+                            &repository,
+                            &issue,
+                            &p.depth,
+                            &p.state,
+                            &p.kind,
+                            p.labels,
+                            &p.author,
+                            &p.author_is_bot,
+                            &p.surface,
+                            &p.owner,
+                            &p.unread,
+                            &p.admissible,
+                            &p.admitted,
+                            &mark,
+                            judged_with,
+                        ],
+                    )
+                    .await?;
+                Some(returned_version(&rows)?.ok_or(TrackedItemsError::Conflict)?)
+            }
+            RowWrite::Update(_) | RowWrite::Unchanged | RowWrite::Demote { .. } => {
+                let current = tx
+                    .query_opt(sql::CURRENT, &at)
+                    .await?
+                    .ok_or(TrackedItemsError::NotFound)?;
+                let depth = named(Depth::ALL, Depth::as_str, get(&current, 0)?, "depth")?;
+                let stored = RowVersion(get(&current, 1)?);
+                let expected = write.expected.ok_or(TrackedItemsError::Conflict)?;
+                if stored != expected {
+                    return Err(TrackedItemsError::Conflict);
+                }
+                check_against(&write, depth)?;
+                let rows = match &write.row {
+                    RowWrite::Update(row) => {
+                        let p = RowParams::of(row)?;
+                        tx.query(
+                            sql::UPDATE_ROW,
+                            &[
+                                &project,
+                                &repository,
+                                &issue,
+                                &p.depth,
+                                &p.state,
+                                &p.kind,
+                                p.labels,
+                                &p.author,
+                                &p.author_is_bot,
+                                &p.surface,
+                                &p.owner,
+                                &p.unread,
+                                &p.admissible,
+                                &p.admitted,
+                                &mark,
+                                judged_with,
+                                &expected.0,
+                            ],
+                        )
+                        .await?
+                    }
+                    RowWrite::Unchanged => {
+                        tx.query(sql::BUMP, &[&project, &repository, &issue, &expected.0])
+                            .await?
+                    }
+                    // A demotion writes the row below, once its edges are gone.
+                    _ => return self.demote_in(&write, stored).await,
+                };
+                Some(returned_version(&rows)?.ok_or(TrackedItemsError::Conflict)?)
+            }
+        };
+
+        let mut written = Written::default();
+        let mut candidates = Vec::new();
+        if let Some(edges) = &write.edges {
+            candidates = self.take_outgoing(&at).await?;
+            for edge in edges {
+                let to_repository = edge.to.repository();
+                let to_issue = issue_bigint(&edge.to)?;
+                let state = write
+                    .stub_states
+                    .get(&edge.to)
+                    .copied()
+                    .unwrap_or(ItemState::Unknown)
+                    .as_str();
+                let created = tx
+                    .query(
+                        sql::INSERT_STUB,
+                        &[&project, &to_repository, &to_issue, &state],
+                    )
+                    .await?;
+                if !created.is_empty() {
+                    written.created.insert(edge.to.clone());
+                }
+                tx.execute(
+                    sql::INSERT_EDGE,
+                    &[
+                        &project,
+                        &edge.kind.as_str(),
+                        &repository,
+                        &issue,
+                        &to_repository,
+                        &to_issue,
+                    ],
+                )
+                .await?;
+            }
+        }
+        candidates.push((repository.to_owned(), issue));
+        written.deleted = self.delete_orphans(key.project(), candidates).await?;
+        if written.deleted.contains(&key) {
+            version = None;
+        }
+        written.version = version;
+        Ok(written)
+    }
+
+    /// Demotes the row of `write`, at version `stored`: its outgoing edges go, and it becomes a
+    /// stub when an edge still points at it, and is deleted otherwise. Stubs left with no edge
+    /// pointing at them are deleted too.
+    async fn demote_in(
+        &self,
+        write: &ItemWrite,
+        stored: RowVersion,
+    ) -> Result<Written, TrackedItemsError> {
+        let RowWrite::Demote { state } = write.row else {
+            return Err(TrackedItemsError::Invalid("not a demotion".to_owned()));
+        };
+        let tx = self.tx;
+        let key = &write.key;
+        let project = key.project().0.as_str();
+        let repository = key.repository();
+        let issue = issue_bigint(key)?;
+        let at: [&(dyn ToSql + Sync); 3] = [&project, &repository, &issue];
+        let candidates = self.take_outgoing(&at).await?;
+        let pointed_at: bool = get(&tx.query_one(sql::POINTED_AT, &at).await?, 0)?;
+        let mut written = Written::default();
+        if pointed_at {
+            let rows = tx
+                .query(
+                    sql::DEMOTE,
+                    &[&project, &repository, &issue, &state.as_str()],
+                )
+                .await?;
+            written.version = Some(returned_version(&rows)?.unwrap_or(stored.next()));
+        } else {
+            tx.execute(sql::DELETE_ROW, &at).await?;
+            written.deleted.insert(key.clone());
+        }
+        let orphans = self.delete_orphans(key.project(), candidates).await?;
+        written.deleted.extend(orphans);
+        Ok(written)
+    }
+
+    /// Deletes the outgoing edges of the key `at` and gives their targets.
+    async fn take_outgoing(
+        &self,
+        at: &[&(dyn ToSql + Sync); 3],
+    ) -> Result<Vec<(String, i64)>, TrackedItemsError> {
+        self.tx
+            .query(sql::DELETE_OUTGOING, at)
+            .await?
+            .iter()
+            .map(|row| Ok((get(row, 0)?, get(row, 1)?)))
+            .collect()
+    }
+
+    /// Deletes every stub of `project` among `candidates` that no edge points at, and gives
+    /// their keys.
+    async fn delete_orphans(
+        &self,
+        project: &ProjectId,
+        candidates: Vec<(String, i64)>,
+    ) -> Result<BTreeSet<ItemKey>, TrackedItemsError> {
+        let (repositories, issues): (Vec<String>, Vec<i64>) = candidates.into_iter().unzip();
+        self.tx
+            .query(sql::DELETE_ORPHANS, &[&project.0, &repositories, &issues])
+            .await?
+            .iter()
+            .map(|row| key_of(project, get(row, 0)?, get(row, 1)?))
+            .collect()
+    }
+}
+
+impl TrackedItems for PgTrackedItems<'_> {
+    async fn item(&mut self, key: &ItemKey) -> Result<Option<StoredItem>, TrackedItemsError> {
+        read_item(self.tx.client(), key).await
+    }
+
+    async fn open_blockers(&mut self, key: &ItemKey) -> Result<Option<u64>, TrackedItemsError> {
+        Ok(read_item(self.tx.client(), key)
+            .await?
+            .map(|stored| open_blockers_of(&stored.item)))
+    }
+
+    async fn write(&mut self, write: ItemWrite) -> Result<Written, TrackedItemsError> {
+        self.write_in(write).await
+    }
+}
+
+/// The work-item DAG in Postgres, taking a connection from its pool for each transaction or
+/// lock-free read. Any number of plane instances can share it: its writes are serialised by
+/// `JOB_QUEUE_LOCK_KEY`.
+#[derive(Clone)]
+pub struct PgItemDag {
+    pool: Pool,
+    bounds: LockBounds,
+}
+
+impl std::fmt::Debug for PgItemDag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgItemDag")
+            .field("pool", &self.pool.status())
+            .field("lock_wait_ms", &self.bounds.lock_wait())
+            .field("idle_ms", &self.bounds.idle())
+            .finish()
+    }
+}
+
+impl PgItemDag {
+    /// The DAG on `pool`, whose database holds the DAG's tables, with the job queue's default
+    /// lock wait and idle limit.
+    pub fn new(pool: Pool) -> Self {
+        Self {
+            pool,
+            bounds: LockBounds::default(),
+        }
+    }
+
+    /// The DAG with a lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to
+    /// whole milliseconds, at least 1 and at most `i32::MAX`.
+    #[must_use]
+    pub fn with_lock_bounds(self, lock_wait: Duration, idle: Duration) -> Self {
+        Self {
+            bounds: LockBounds::new(lock_wait, idle),
+            ..self
+        }
+    }
+
+    /// The stored row of `key`, read in a snapshot of its own without the lock.
+    async fn snapshot_item(&self, key: &ItemKey) -> Result<Option<StoredItem>, TrackedItemsError> {
+        let snapshot = Snapshot::begin(&self.pool).await?;
+        let result = read_item(snapshot.client(), key).await;
+        snapshot.end(result).await
+    }
+}
+
+/// A read-only snapshot on a pooled connection, taking no lock.
+struct Snapshot {
+    /// Always `Some` until `Drop` takes it.
+    object: Option<Object>,
+    /// Set from before `BEGIN` is sent until `ROLLBACK` succeeds.
+    open: bool,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if self.open
+            && let Some(object) = self.object.take()
+        {
+            // Out of the pool for good: dropping the client closes its connection and the
+            // server ends the snapshot.
+            drop(Object::take(object));
+        }
+    }
+}
+
+impl Snapshot {
+    async fn begin(pool: &Pool) -> Result<Self, TrackedItemsError> {
+        let object = pool.get().await.map_err(TrackedItemsError::Pool)?;
+        let snapshot = Self {
+            object: Some(object),
+            open: true,
+        };
+        match snapshot.client().batch_execute(sql::SNAPSHOT_BEGIN).await {
+            Ok(()) => Ok(snapshot),
+            Err(error) => snapshot.end(Err(pg(error))).await,
+        }
+    }
+
+    fn client(&self) -> &Object {
+        self.object
+            .as_ref()
+            .expect("the connection is taken only by Drop")
+    }
+
+    /// Ends the snapshot after `result`. A failed rollback, or an error that leaves the
+    /// session unhealthy, leaves it open, so the drop takes the connection out of the pool.
+    async fn end<T>(
+        mut self,
+        result: Result<T, TrackedItemsError>,
+    ) -> Result<T, TrackedItemsError> {
+        if result.as_ref().err().is_none_or(TxFailure::keeps_session) {
+            match self.client().batch_execute(sql::ROLLBACK).await {
+                Ok(()) => self.open = false,
+                Err(error) => return Err(result.err().unwrap_or_else(|| pg(error))),
+            }
+        }
+        result
+    }
+}
+
+/// A locked transaction of a [`PgItemDag`], owning its [`LockedTx`]. A database error poisons
+/// it: its [`commit`](LockedItems::commit) then rolls back and gives
+/// [`TrackedItemsError::Aborted`].
+pub struct PgLockedItems {
+    tx: LockedTx,
+    poisoned: bool,
+}
+
+impl std::fmt::Debug for PgLockedItems {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgLockedItems")
+            .field("poisoned", &self.poisoned)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PgLockedItems {
+    /// `result`, marking the transaction poisoned when it is an error that aborts it.
+    fn noted<T>(&mut self, result: Result<T, TrackedItemsError>) -> Result<T, TrackedItemsError> {
+        if let Err(error) = &result
+            && error.poisons()
+        {
+            self.poisoned = true;
+        }
+        result
+    }
+}
+
+impl TrackedItems for PgLockedItems {
+    async fn item(&mut self, key: &ItemKey) -> Result<Option<StoredItem>, TrackedItemsError> {
+        let result = PgTrackedItems::new(&self.tx).item(key).await;
+        self.noted(result)
+    }
+
+    async fn open_blockers(&mut self, key: &ItemKey) -> Result<Option<u64>, TrackedItemsError> {
+        let result = PgTrackedItems::new(&self.tx).open_blockers(key).await;
+        self.noted(result)
+    }
+
+    async fn write(&mut self, write: ItemWrite) -> Result<Written, TrackedItemsError> {
+        let result = PgTrackedItems::new(&self.tx).write(write).await;
+        self.noted(result)
+    }
+}
+
+impl LockedItems for PgLockedItems {
+    async fn commit(self) -> Result<(), TrackedItemsError> {
+        if self.poisoned {
+            // A failed rollback leaves the transaction open, and its drop closes the
+            // connection, which rolls back too.
+            let _ = self.tx.rollback().await;
+            return Err(TrackedItemsError::Aborted);
+        }
+        Ok(self.tx.commit().await?)
+    }
+
+    async fn rollback(self) -> Result<(), TrackedItemsError> {
+        Ok(self.tx.rollback().await?)
+    }
+}
+
+impl ItemDag for PgItemDag {
+    type Locked = PgLockedItems;
+
+    async fn begin(&self) -> Result<PgLockedItems, TrackedItemsError> {
+        Ok(PgLockedItems {
+            tx: LockedTx::begin(&self.pool, &self.bounds).await?,
+            poisoned: false,
+        })
+    }
+
+    async fn item(&self, key: &ItemKey) -> Result<Option<StoredItem>, TrackedItemsError> {
+        self.snapshot_item(key).await
+    }
+
+    async fn open_blockers(&self, key: &ItemKey) -> Result<Option<u64>, TrackedItemsError> {
+        Ok(self
+            .snapshot_item(key)
+            .await?
+            .map(|stored| open_blockers_of(&stored.item)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{issue_number, named};
+    use mintswarm_domain::item_dag::Depth;
+
+    #[test]
+    fn stored_values_out_of_range_are_errors() {
+        assert!(issue_number(-1).is_err());
+        assert!(named(Depth::ALL, Depth::as_str, "deep", "depth").is_err());
+        assert_eq!(
+            named(Depth::ALL, Depth::as_str, "stub", "depth").ok(),
+            Some(Depth::Stub)
+        );
+    }
+}

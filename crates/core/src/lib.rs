@@ -3,6 +3,7 @@
 
 pub mod approvals;
 pub mod blob;
+pub mod item_dag;
 pub mod keeper;
 pub mod migrations;
 pub mod plane;

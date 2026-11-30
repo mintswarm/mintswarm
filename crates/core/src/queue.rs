@@ -24,12 +24,14 @@
 //!
 //! [`JobQueue`]: mintswarm_domain::queue::JobQueue
 
+mod locked;
 mod postgres;
 mod rows;
 mod sql;
 
 use std::time::Duration;
 
+pub(crate) use locked::{LockBounds, LockedTx, TxError, TxFailure};
 pub use postgres::{PgJobQueue, PgJobQueueError};
 
 /// The transaction-level advisory lock of the job queue: `b"mswmjobq"`, distinct from the
