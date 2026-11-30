@@ -4,7 +4,7 @@ use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{InstallationId, ProjectId, RepoKey, TrackerKey};
 use mintswarm_domain::project::{
     CodeRepository, Installation, Location, MemoryBackend, MemoryStore, ProjectMode, ProjectParts,
-    ProjectRecord, ProjectRecordError, Tracker,
+    ProjectRecord, ProjectRecordError, Tracker, TrackerRole,
 };
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::Login;
@@ -34,6 +34,8 @@ fn tracker(key: &str, locator: &str) -> Tracker {
         locator: locator.into(),
         field_account: None,
         installation_id: None,
+        role: TrackerRole::Tracking,
+        mapping: "github-issues".into(),
     }
 }
 
@@ -47,7 +49,7 @@ fn location(repository: &str, git_ref: &str, path: &str) -> Location {
     }
 }
 
-/// The dogfood stand-in's shape (§5.7): one repository on `master`, one tracker, both locations
+/// The dogfood stand-in's shape (§5.7): one repository on `master`, one tracking tracker, both locations
 /// at `.mintswarm` on `master`, memories on `mintswarm-memories`, no installation ids and no
 /// owner.
 fn stand_in() -> ProjectParts {
@@ -135,6 +137,44 @@ fn a_record_with_no_tracker_is_refused() {
         ProjectRecord::new(parts),
         Err(ProjectRecordError::NoTracker)
     );
+}
+
+#[test]
+fn a_record_with_no_tracking_tracker_is_refused() {
+    let mut parts = stand_in();
+    parts.trackers[0].role = TrackerRole::Source;
+    assert_eq!(
+        ProjectRecord::new(parts),
+        Err(ProjectRecordError::NoTrackingTracker)
+    );
+}
+
+#[test]
+fn a_source_tracker_as_decision_tracker_is_refused() {
+    let mut parts = stand_in();
+    let mut source = tracker("upstream", "mintswarm/upstream");
+    source.role = TrackerRole::Source;
+    parts.trackers.push(source);
+    parts.decision_tracker = TrackerKey::new("upstream").expect("a tracker key");
+    let error = ProjectRecord::new(parts).expect_err("a source decision tracker");
+    assert_eq!(
+        error,
+        ProjectRecordError::SourceDecisionTracker(
+            TrackerKey::new("upstream").expect("a tracker key")
+        )
+    );
+    assert!(error.to_string().contains("upstream"), "{error}");
+}
+
+#[test]
+fn a_source_tracker_beside_a_tracking_one_is_accepted() {
+    let mut parts = stand_in();
+    let mut source = tracker("upstream", "mintswarm/upstream");
+    source.role = TrackerRole::Source;
+    parts.trackers.push(source);
+    let record = ProjectRecord::new(parts).expect("a record");
+    assert_eq!(record.trackers()[0].role, TrackerRole::Tracking);
+    assert_eq!(record.trackers()[1].role, TrackerRole::Source);
 }
 
 #[test]

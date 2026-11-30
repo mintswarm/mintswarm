@@ -42,6 +42,16 @@ named_enum! {
 }
 
 named_enum! {
+    /// What the factory does with a tracker (§4.3).
+    pub enum TrackerRole {
+        /// The factory tracks the project's work on it: it reads it and writes to it.
+        Tracking => "tracking",
+        /// The factory reads work from it and never writes to it.
+        Source => "source",
+    }
+}
+
+named_enum! {
     /// Where a memory store keeps its memories (§4.5).
     pub enum MemoryBackend {
         /// A branch of a hosted git repository, such as `mintswarm-memories`.
@@ -89,6 +99,10 @@ pub struct Tracker {
     pub field_account: Option<Login>,
     /// The installation the plane mints tokens from for this tracker, when one is named.
     pub installation_id: Option<InstallationId>,
+    /// Whether the factory tracks work on the tracker or only reads it.
+    pub role: TrackerRole,
+    /// The name of the mapping the tracker uses, opaque here.
+    pub mapping: String,
 }
 
 /// A hosting App installation the project's repositories, trackers or locations use (§4.4). It
@@ -160,7 +174,7 @@ pub struct ProjectParts {
     pub settings: Location,
     /// Where the memories are kept.
     pub memories: MemoryStore,
-    /// The tracker every Decision issue is filed on, one of `trackers`.
+    /// The tracker every Decision issue is filed on, one of `trackers` with the tracking role.
     pub decision_tracker: TrackerKey,
 }
 
@@ -204,8 +218,12 @@ pub enum ProjectRecordError {
     },
     /// The record has no tracker.
     NoTracker,
+    /// The record has trackers, but none with the tracking role.
+    NoTrackingTracker,
     /// The decision tracker is not one of the record's trackers.
     UnknownDecisionTracker(TrackerKey),
+    /// The decision tracker is a source tracker, which is never written.
+    SourceDecisionTracker(TrackerKey),
     /// An installation id is named that is not among the record's installations for its host.
     UnknownInstallation {
         /// The host.
@@ -259,9 +277,17 @@ impl fmt::Display for ProjectRecordError {
                 kind = kind.name()
             ),
             Self::NoTracker => f.write_str("the project has no tracker"),
+            Self::NoTrackingTracker => {
+                f.write_str("the project has no tracker with the tracking role")
+            }
             Self::UnknownDecisionTracker(key) => write!(
                 f,
                 "the decision tracker {key:?} is not a tracker of the project",
+                key = key.as_str()
+            ),
+            Self::SourceDecisionTracker(key) => write!(
+                f,
+                "the decision tracker {key:?} is a source tracker",
                 key = key.as_str()
             ),
             Self::UnknownInstallation { host, id } => write!(
@@ -311,8 +337,8 @@ fn folded(locator: &str) -> String {
 impl ProjectRecord {
     /// The record `parts` make, once every invariant holds. It is refused when two repositories
     /// share a repo key, two trackers share a tracker key, two repositories share a host and
-    /// locator, two trackers share a kind and locator, there is no tracker, the decision tracker
-    /// is not a tracker, an installation id is named that is not among the installations for its
+    /// locator, two trackers share a kind and locator, there is no tracker, no tracker has the
+    /// tracking role, the decision tracker is not a tracker or is a source tracker, an installation id is named that is not among the installations for its
     /// host, two installations share a host and id, the weight is not positive, a location's ref
     /// or the memory branch is not a valid branch name, or a location's path is not a relative
     /// path. These are checked in that order, and the first that fails is the error.
@@ -357,10 +383,29 @@ impl ProjectRecord {
         if parts.trackers.is_empty() {
             return Err(ProjectRecordError::NoTracker);
         }
-        if !tracker_keys.contains(&parts.decision_tracker) {
-            return Err(ProjectRecordError::UnknownDecisionTracker(
-                parts.decision_tracker,
-            ));
+        if parts
+            .trackers
+            .iter()
+            .all(|tracker| tracker.role != TrackerRole::Tracking)
+        {
+            return Err(ProjectRecordError::NoTrackingTracker);
+        }
+        match parts
+            .trackers
+            .iter()
+            .find(|tracker| tracker.tracker_key == parts.decision_tracker)
+        {
+            None => {
+                return Err(ProjectRecordError::UnknownDecisionTracker(
+                    parts.decision_tracker,
+                ));
+            }
+            Some(tracker) if tracker.role == TrackerRole::Source => {
+                return Err(ProjectRecordError::SourceDecisionTracker(
+                    parts.decision_tracker,
+                ));
+            }
+            Some(_) => {}
         }
         let known: HashSet<(Host, &InstallationId)> = parts
             .installations
@@ -469,7 +514,7 @@ impl ProjectRecord {
         &self.repositories
     }
 
-    /// The project's trackers, in the order given; never empty.
+    /// The project's trackers, in the order given; at least one has the tracking role.
     pub fn trackers(&self) -> &[Tracker] {
         &self.trackers
     }
@@ -494,7 +539,8 @@ impl ProjectRecord {
         &self.memories
     }
 
-    /// The tracker every Decision issue is filed on; always one of [`trackers`](Self::trackers).
+    /// The tracker every Decision issue is filed on; always one of [`trackers`](Self::trackers),
+    /// with the tracking role.
     pub fn decision_tracker(&self) -> &TrackerKey {
         &self.decision_tracker
     }
