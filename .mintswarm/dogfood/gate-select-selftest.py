@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Self-test for the merge-base helper gate-select.sh, run by the gate-select-selftest gate.
+"""Self-test for the merge-base helpers gate-select.sh and runner-at-base.sh, run by the
+gate-select-selftest gate.
 
     gate-select-selftest.py
 
 Each case builds a scratch git repository under build/gate-select-selftest/<run>/<case>/ of this
-repository, with `/build/` in its .gitignore, and runs .mintswarm/dogfood/gate-select.sh in it
-with stub `cargo` and `rustup` first on PATH. The environment is neutral: no GIT_* variables, no
+repository, with `/build/` in its .gitignore, and runs .mintswarm/dogfood/gate-select.sh, or
+.mintswarm/dogfood/runner-at-base.sh directly, in it with stub `cargo` and `rustup` first on PATH.
+gate-select.sh delegates to runner-at-base.sh, so the layout under build/runner-at-base/, the
+MSW_RUNNER_AT_BASE_* variables and the `runner-at-base.sh: ` prefix of the helper's own failures
+are the same for both. The environment is neutral: no GIT_* variables, no
 global or system git config, pinned identities, and HOME and TMPDIR inside the case's directory.
 
 The stubs, written once per run under <run>/bin, are Python scripts that count their calls and take
@@ -15,11 +19,14 @@ list the calls that wait for a `<stub>.release.<n>` file or start a long-lived g
 of the helper's wrapper that started it, then `<stub>.prior.<n>`, whether `<stub>.release.<n-1>`
 existed when it started, then `<stub>.started.<n>`, which the cases wait on as handshakes, never on
 sleeps. Stub `cargo` writes $CARGO_TARGET_DIR/debug/mintswarm-runner, a stub tool that prints the
-commit it was built from, its working directory and its arguments on stdout, one fixed line on
-stderr, and exits with the code in `tool.exit` (0 when absent).
+commit it was built from, the content of `file.txt` at that commit, its working directory and its
+arguments on stdout, one fixed line on stderr, and exits with the code in `tool.exit` (0 when
+absent). When the run's environment sets GATE_SELECT_STUB_TOOL_BLOCK=1, the stub tool writes
+`tool.started` and waits for `tool.release`.
 
-The cases cover the helper's protocol, pass-through, locks, bounded steps, crash leftovers and
-pruning. After each case the scratch repository shows nothing outside build/ in
+The cases cover gate-select.sh's protocol and refusals, and the helper's pass-through of any tool,
+default base of origin/<work branch>, refusals, shared and exclusive locks, bounded steps, crash
+leftovers and pruning. After each case the scratch repository shows nothing outside build/ in
 `git status --porcelain --untracked-files=all`; every process a case started is reaped or killed
 by process group. Prints one line per case; exits 0 only when every case passes, the whole run
 takes under 120 s and this repository's `git status --porcelain --untracked-files=all` is the
@@ -40,6 +47,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HELPER = HERE / "gate-select.sh"
+RUNNER = HERE / "runner-at-base.sh"
 SOURCE = HERE.parent.parent
 TOOL = "gate-select-selftest"
 LIMIT = 120
@@ -104,22 +112,30 @@ if name == "rustup":
 if sys.argv[1:] != ["build", "--locked", "-p", "mintswarm-runner"]:
     sys.exit(9)
 commit = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+with open("file.txt") as handle:
+    source = handle.read().strip()
 debug = os.path.join(os.environ["CARGO_TARGET_DIR"], "debug")
 os.makedirs(debug, exist_ok=True)
 binary = os.path.join(debug, "mintswarm-runner")
 with open(binary + ".new", "w") as handle:
-    handle.write(TOOL.replace("@COMMIT@", commit))
+    handle.write(TOOL.replace("@COMMIT@", commit).replace("@SOURCE@", source))
 os.chmod(binary + ".new", 0o755)
 os.replace(binary + ".new", binary)
 """
 
 TOOL_STUB = """#!{python}
-import json, os, sys
+import json, os, sys, time
 
-sys.stdout.write("commit=@COMMIT@\\ncwd=" + os.getcwd() + "\\nargs=" + json.dumps(sys.argv[1:]) + "\\n")
+ctl = os.environ["GATE_SELECT_STUB_DIR"]
+if os.environ.get("GATE_SELECT_STUB_TOOL_BLOCK") == "1":
+    open(os.path.join(ctl, "tool.started"), "w").close()
+    deadline = time.monotonic() + 300
+    while not os.path.exists(os.path.join(ctl, "tool.release")) and time.monotonic() < deadline:
+        time.sleep(0.01)
+sys.stdout.write("commit=@COMMIT@\\nsource=@SOURCE@\\ncwd=" + os.getcwd() + "\\nargs=" + json.dumps(sys.argv[1:]) + "\\n")
 sys.stderr.write("stub tool stderr\\n")
 try:
-    with open(os.path.join(os.environ["GATE_SELECT_STUB_DIR"], "tool.exit")) as handle:
+    with open(os.path.join(ctl, "tool.exit")) as handle:
         code = int(handle.read())
 except FileNotFoundError:
     code = 0
@@ -159,7 +175,7 @@ def kill_group(pid: int) -> None:
 class Run:
     """One helper process, in its own session, with stdout and stderr in files."""
 
-    def __init__(self, case, args, extra_env, cwd):
+    def __init__(self, case, script, args, extra_env, cwd):
         case.runs += 1
         stem = case.base / f"run{case.runs}"
         self.out_path = Path(f"{stem}.out")
@@ -168,7 +184,7 @@ class Run:
         env.update(extra_env or {})
         with open(self.out_path, "wb") as out, open(self.err_path, "wb") as err:
             self.proc = subprocess.Popen(
-                ["bash", str(HELPER), *args],
+                ["bash", str(script), *args],
                 cwd=cwd or case.repo,
                 env=env,
                 stdin=subprocess.DEVNULL,
@@ -207,7 +223,11 @@ class Case:
         tmp = base / "tmp"
         for directory in (self.repo, self.ctl, home, tmp):
             directory.mkdir(parents=True)
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "MSW_GATE_SELECT_", "CARGO_"))}
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "MSW_GATE_SELECT_", "MSW_RUNNER_AT_BASE_", "CARGO_"))
+        }
         env.update(
             PATH=f"{self.stubs}{os.pathsep}{os.environ.get('PATH', '')}",
             HOME=str(home),
@@ -236,7 +256,7 @@ class Case:
             self.git("add", ".gitignore", "sub/keep", "file.txt")
             self.git("commit", "-q", "-m", f"c{n}")
             self.c.append(self.head())
-        self.root = self.repo / "build" / "gate-select"
+        self.root = self.repo / "build" / "runner-at-base"
 
     def write(self, name: str, text: str) -> None:
         path = self.repo / name
@@ -259,8 +279,12 @@ class Case:
     def head(self) -> str:
         return self.git("rev-parse", "HEAD").strip()
 
-    def start(self, *args, extra_env=None, cwd=None) -> Run:
-        return Run(self, args, extra_env, cwd)
+    def start(self, *args, extra_env=None, cwd=None, script=HELPER) -> Run:
+        return Run(self, script, args, extra_env, cwd)
+
+    def runner(self, *args, extra_env=None, cwd=None) -> Run:
+        """runner-at-base.sh started directly, with ARGS as its whole command line."""
+        return self.start(*args, extra_env=extra_env, cwd=cwd, script=RUNNER)
 
     def helper(self, *args, extra_env=None, cwd=None) -> tuple:
         return self.start(*args, extra_env=extra_env, cwd=cwd).finish()
@@ -292,12 +316,27 @@ class Case:
                 raise Failed(f"no {leaf} within {WAIT} s")
             time.sleep(0.01)
 
-    def hold(self, name: str):
-        """Hold locks/<name> from this process until the case ends."""
+    def hold(self, name: str, mode: str = "ex"):
+        """Hold locks/<name> from this process, exclusive (`ex`) or shared (`sh`), until the case
+        ends or the returned handle is closed."""
         (self.root / "locks").mkdir(parents=True, exist_ok=True)
         handle = open(self.root / "locks" / name, "a")
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        fcntl.flock(handle, fcntl.LOCK_EX if mode == "ex" else fcntl.LOCK_SH)
         self.held.append(handle)
+        return handle
+
+    def work_branch(self) -> str:
+        """The work branch, as project-setup.py beside the helper reads it."""
+        proc = subprocess.run(
+            [sys.executable, "-I", str(HERE / "project-setup.py"), "work-branch"],
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise Failed(f"project-setup.py work-branch failed: {proc.stderr.strip()}")
+        return proc.stdout.strip()
 
     def mb(self, commit: str) -> Path:
         return self.root / commit
@@ -320,10 +359,11 @@ class Case:
             handle.close()
 
 
-def expect_tool(f: Case, out: bytes, commit: str, args, cwd=None) -> None:
+def expect_tool(f: Case, out: bytes, commit: str, args, cwd=None, tool="gate-select") -> None:
     where = os.path.realpath(cwd or f.repo)
-    argv = json.dumps(["tool", "gate-select", *args])
-    expected = f"commit={commit}\ncwd={where}\nargs={argv}\n".encode()
+    argv = json.dumps(["tool", tool, *args])
+    source = f.git("show", f"{commit}:file.txt").strip()
+    expected = f"commit={commit}\nsource={source}\ncwd={where}\nargs={argv}\n".encode()
     expect(out == expected, f"tool stdout {out!r}, expected {expected!r}")
 
 
@@ -343,7 +383,7 @@ def case_refusals(f: Case) -> None:
         code, out, err = f.helper(*args)
         expect(code == 2 and out == b"", f"{args} gave {code}, {out!r}")
         expect(err.startswith(b"gate-select.sh: ") and err.count(b"\n") == 1, f"{args}: stderr {err!r}")
-    code, _, _ = f.helper("--protocol", "1", "--base", f.c[1], extra_env={"MSW_GATE_SELECT_BACKSTOP": "soon"})
+    code, _, _ = f.helper("--protocol", "1", "--base", f.c[1], extra_env={"MSW_RUNNER_AT_BASE_BACKSTOP": "soon"})
     expect(code == 2, f"a non-numeric backstop gave {code}")
 
 
@@ -412,7 +452,7 @@ def case_backstop(f: Case) -> None:
     f.control("cargo.block", "1")
     holder = f.select(f.c[3])
     f.wait_for("cargo.started.1", holder)
-    waiter = f.select(f.c[3], extra_env={"MSW_GATE_SELECT_BACKSTOP": "3"})
+    waiter = f.select(f.c[3], extra_env={"MSW_RUNNER_AT_BASE_BACKSTOP": "3"})
     code, out, err = waiter.finish()
     elapsed = time.monotonic() - waiter.started
     expect(holder.alive(), "the holder ended before the waiter")
@@ -482,12 +522,12 @@ def capped(f: Case, stub: str, variable: str) -> tuple:
 
 
 def case_rustup_cap(f: Case) -> None:
-    capped(f, "rustup", "MSW_GATE_SELECT_RUSTUP_CAP")
+    capped(f, "rustup", "MSW_RUNNER_AT_BASE_RUSTUP_CAP")
     expect(f.calls("cargo") == 0, "the helper built after rustup hit its cap")
 
 
 def case_cargo_cap(f: Case) -> None:
-    capped(f, "cargo", "MSW_GATE_SELECT_BUILD_CAP")
+    capped(f, "cargo", "MSW_RUNNER_AT_BASE_BUILD_CAP")
     expect(not (f.mb(f.c[2]) / "src").exists(), "a timed-out build kept src")
     expect(not (f.mb(f.c[2]) / "mintswarm-runner").exists(), "a timed-out build installed a binary")
 
@@ -582,7 +622,7 @@ def case_failed_build_removes_src(f: Case) -> None:
     f.control("cargo.exit", "1")
     code, out, err = f.select(f.c[2]).finish()
     expect(code == 2 and out == b"", f"a failed build gave {code}, {out!r}")
-    expect(err.endswith(b"\n") and err.splitlines()[-1].startswith(b"gate-select.sh: "), f"stderr: {err!r}")
+    expect(err.endswith(b"\n") and err.splitlines()[-1].startswith(b"runner-at-base.sh: "), f"stderr: {err!r}")
     src = f.mb(f.c[2]) / "src"
     expect(not src.exists(), "a failed build kept src")
     expect(str(src) not in f.worktrees(), "a failed build kept src registered")
@@ -621,7 +661,7 @@ def case_merge_base_refusals(f: Case) -> None:
     for base, head in ((m1, m2), (orphan, f.c[5])):
         code, out, err = f.helper("--protocol", "1", "--base", base, "--head", head)
         expect(code == 2 and out == b"", f"{base}..{head} gave {code}, {out!r}")
-        expect(err.startswith(b"gate-select.sh: ") and err.count(b"\n") == 1, f"stderr: {err!r}")
+        expect(err.startswith(b"runner-at-base.sh: ") and err.count(b"\n") == 1, f"stderr: {err!r}")
     expect(f.calls("cargo") == 0, "the helper built without a single merge base")
 
 
@@ -633,6 +673,130 @@ def case_writes_under_build(f: Case) -> None:
     code, _, err = f.select(f.c[3]).finish()
     expect(code == 0, f"the helper exited {code}: {err!r}")
     expect((f.root / "locks" / f.c[3]).is_file() and (f.root / "target").is_dir(), "the layout is not under build/")
+
+
+def case_any_tool(f: Case) -> None:
+    args = ["one", "--flag", "two", ""]
+    f.control("tool.exit", "5")
+    code, out, err = f.runner("--base", f.c[2], "--head", f.c[4], "some-tool", *args).finish()
+    expect(code == 5, f"the tool's exit code 5 came back as {code}: {err!r}")
+    expect_tool(f, out, f.c[2], args, tool="some-tool")
+
+
+def case_head_only_change(f: Case) -> None:
+    work = f.work_branch()
+    fork = f.c[5]
+    f.git("update-ref", f"refs/remotes/origin/{work}", fork)
+    f.git("checkout", "-q", "-b", "topic", fork)
+    f.write("file.txt", "changed only on HEAD\n")
+    f.git("add", "file.txt")
+    f.git("commit", "-q", "-m", "head only")
+    head = f.head()
+    code, out, err = f.runner("some-tool", "--x").finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect_tool(f, out, fork, ["--x"], tool="some-tool")
+    expect(b"changed only on HEAD" not in out, "the binary was built with the change on HEAD")
+    expect(not f.mb(head).exists(), "the helper made a directory for the HEAD commit")
+    expect(sorted(p.name for p in f.root.iterdir() if len(p.name) >= 40) == [fork], "a merge base other than the fork")
+
+
+def case_explicit_base(f: Case) -> None:
+    f.git("update-ref", f"refs/remotes/origin/{f.work_branch()}", f.c[5])
+    code, out, err = f.runner("--base", f.c[2], "some-tool").finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect_tool(f, out, f.c[2], [], tool="some-tool")
+    expect(not f.mb(f.c[5]).exists(), "--base did not override origin/<work branch>")
+
+
+def case_runner_refusals(f: Case) -> None:
+    cases = (
+        ((), {}),
+        (("--base",), {}),
+        (("--base", f.c[1], "--head"), {}),
+        (("--frob", f.c[1], "some-tool"), {}),
+        (("some-tool",), {}),
+        (("--base", f.c[1], "some-tool"), {"MSW_RUNNER_AT_BASE_BACKSTOP": "soon"}),
+    )
+    for args, env in cases:
+        code, out, err = f.runner(*args, extra_env=env).finish()
+        expect(code == 2 and out == b"", f"{args} {env} gave {code}, {out!r}")
+        expect(err.startswith(b"runner-at-base.sh: ") and err.count(b"\n") == 1, f"{args} {env}: stderr {err!r}")
+    expect((f.calls("cargo"), f.calls("rustup")) == (0, 0), "a refused run built")
+
+
+def case_shared_run(f: Case) -> None:
+    args = ("--base", f.c[3], "--head", f.c[3], "some-tool")
+    code, _, err = f.runner(*args).finish()
+    expect(code == 0, f"the installing run exited {code}: {err!r}")
+    first = f.runner(*args, extra_env={"GATE_SELECT_STUB_TOOL_BLOCK": "1"})
+    f.wait_for("tool.started", first)
+    code, out, err = f.runner(*args).finish()
+    expect(code == 0, f"the second run exited {code}: {err!r}")
+    expect_tool(f, out, f.c[3], [], tool="some-tool")
+    expect(first.alive(), "the first run's tool ended before the second run")
+    f.control("tool.release", "")
+    code, out, err = first.finish()
+    expect(code == 0, f"the first run exited {code}: {err!r}")
+    expect_tool(f, out, f.c[3], [], tool="some-tool")
+    expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
+
+
+def waits_exclusive(run: Run) -> bool:
+    """Whether a child of run is a lock process waiting in `ex` mode."""
+    table = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE, text=True).stdout
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) != 2 or fields[1] != str(run.proc.pid):
+            continue
+        args = subprocess.run(
+            ["ps", "-ww", "-o", "args=", "-p", fields[0]], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+        ).stdout.split()
+        if args and args[-1] == "ex" and "fcntl.flock(fd," in " ".join(args):
+            return True
+    return False
+
+
+def case_concurrent_build(f: Case) -> None:
+    handle = f.hold(f.c[3], "sh")
+    args = ("--base", f.c[3], "--head", f.c[3], "some-tool")
+    runs = [f.runner(*args), f.runner(*args)]
+    deadline = time.monotonic() + WAIT
+    while not all(waits_exclusive(run) for run in runs):
+        for run in runs:
+            if not run.alive():
+                raise Failed(f"a run exited before waiting for the exclusive lock: {run.err_path.read_text()!r}")
+        if time.monotonic() > deadline:
+            raise Failed(f"the runs did not both wait for the exclusive lock within {WAIT} s")
+        time.sleep(0.05)
+    expect(f.calls("cargo") == 0, "a run built while the lock was held shared")
+    handle.close()
+    for run in runs:
+        code, out, err = run.finish()
+        expect(code == 0, f"a run exited {code}: {err!r}")
+        expect_tool(f, out, f.c[3], [], tool="some-tool")
+    expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
+
+
+def case_prune_skips_shared(f: Case) -> None:
+    prune_layout(f)
+    f.hold(f.c[4], "sh")
+    code, _, err = f.select(f.c[5]).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect_kept(f, [f.c[5], f.c[1], f.c[3], f.c[4]], [f.c[2]])
+
+
+def case_runner_writes_under_build(f: Case) -> None:
+    run_dir = str(f.base)
+    for key in ("HOME", "TMPDIR"):
+        expect(f.env[key].startswith(run_dir), f"{key} is outside the case directory")
+    code, _, err = f.runner("--base", f.c[3], "--head", f.c[3], "some-tool").finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect(
+        sorted(p.name for p in (f.repo / "build").iterdir()) == ["runner-at-base"], "output beside build/runner-at-base"
+    )
+    for path in (f.root / "locks" / f.c[3], f.mb(f.c[3]) / "mintswarm-runner", f.mb(f.c[3]) / "last-used"):
+        expect(path.is_file(), f"no {path.relative_to(f.repo)}")
+    expect((f.root / "target").is_dir(), "no shared target under build/runner-at-base")
 
 
 CASES = [
@@ -658,6 +822,14 @@ CASES = [
     ("reuse-binary", case_reuse_binary),
     ("merge-base-refusals", case_merge_base_refusals),
     ("writes-under-build", case_writes_under_build),
+    ("any-tool", case_any_tool),
+    ("head-only-change", case_head_only_change),
+    ("explicit-base", case_explicit_base),
+    ("runner-refusals", case_runner_refusals),
+    ("shared-run", case_shared_run),
+    ("concurrent-build", case_concurrent_build),
+    ("prune-skips-shared", case_prune_skips_shared),
+    ("runner-writes-under-build", case_runner_writes_under_build),
 ]
 
 

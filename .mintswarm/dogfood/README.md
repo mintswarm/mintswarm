@@ -29,3 +29,17 @@ Ported tools:
 | `msw-vcs` | `msw-vcs` | `mintswarm-runner tool msw-vcs` | `msw-vcs-selftest-rust` |
 | `plan-floor` | `plan-approval/floor.py` | `mintswarm-runner tool plan-floor` | `plan-approval-selftest-rust` |
 | `plan-decision` | `plan-approval/decision.py` | `mintswarm-runner tool plan-decision` | `plan-approval-selftest-rust` |
+
+## Running a ported tool
+
+The session runs a ported tool from a `mintswarm-runner` built at the work branch, never at the job's own branch, so a change cannot rewrite the tools that judge it:
+
+```sh
+bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh [--base REF] [--head REF] <tool> [ARGS...]
+```
+
+- It runs from the job worktree as its working directory, using the work-branch checkout's copy of `runner-at-base.sh`, never the job worktree's own copy.
+- `--base` defaults to `origin/<work branch>`, read by `project-setup.py`, and `--head` to `HEAD`. The helper never fetches, so callers fetch `origin/<work branch>` first; a stale ref gives an older merge base, and a missing one a refusal, never a build from `HEAD`.
+- The binary is built at the one merge base of `--base` and `--head`, under `build/runner-at-base/<merge-base>/` of the working directory's repository, with a shared cargo target and `flock` locks under `build/runner-at-base/`; the three most recently used merge bases are kept. `MSW_RUNNER_AT_BASE_BACKSTOP`, `MSW_RUNNER_AT_BASE_RUSTUP_CAP` and `MSW_RUNNER_AT_BASE_BUILD_CAP` bound the lock waits, `rustup` and `cargo`.
+- Everything after the tool name goes to `mintswarm-runner tool <tool>` unchanged, and stdout belongs to the tool alone. The helper exits with the tool's own code, and with 2 and one `runner-at-base.sh: ` line on stderr for any failure of its own: usage, setup, merge base, lock, build or cap.
+- `gate-select.sh` is a caller of the helper: it keeps its `--protocol` handshake and runs `runner-at-base.sh --base B --head H gate-select ARGS`. `gate-select-selftest` covers both.
