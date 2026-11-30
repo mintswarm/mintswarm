@@ -1196,6 +1196,8 @@ dependencies = [
 name = "mintswarm-domain"
 version = "0.1.0"
 dependencies = [
+ "prost-reflect",
+ "protox",
  "schemars",
  "serde",
  "serde_json",

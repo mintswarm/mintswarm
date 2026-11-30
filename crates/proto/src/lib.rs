@@ -44,8 +44,11 @@ pub mod runner {
     /// (`runner.proto`), with the generated tonic client and server; the
     /// `Connect` stream's envelopes, `ConnectRequest` and `ConnectResponse`,
     /// and the messages they carry (`connect.proto`); `StepKind`
-    /// (`steps.proto`); and the runner events, `RunnerEvent` and `EventBatch`
-    /// (`events.proto`). Its secrets are `common::v1::Secret`.
+    /// (`steps.proto`); the runner events, `RunnerEvent` and `EventBatch`
+    /// (`events.proto`); and the artefact kinds, `ArtefactKind` and the
+    /// `ArtefactClass` of its `artefact_class` value option (`artefact.proto`),
+    /// from which `mintswarm-domain` generates its own `ArtefactKind`. Its
+    /// secrets are `common::v1::Secret`.
     ///
     /// The client has no `connect(dst)` constructor, since it would clash
     /// with the `Connect` RPC's method: build one with

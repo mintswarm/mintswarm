@@ -12,13 +12,15 @@
 //! - [`commands`]: the Commands section of a plan, design or decomposition approval, the only copy
 //!   of it, listing every [`Command`];
 //! - [`decision`]: the decision records, answers, set-backs and merge records of design #548 §7,
-//!   the readers of their markers, and the shadow record's maintainer decision row.
+//!   the readers of their markers, and the shadow record's maintainer decision row;
+//! - [`artefact`]: the name of an artefact on the tracker, from its kind, issue and round.
 //!
 //! Deliberate divergence: [`inert`] removes the characters of the Unicode categories Cc, Cf, Zl and
 //! Zp from a table written for Unicode 14.0, the version of the Python that captured the parity
 //! fixture; a Python on another Unicode version may remove other code points.
 
 pub mod approval;
+pub mod artefact;
 pub mod comment;
 pub mod decision;
 pub mod glossary;

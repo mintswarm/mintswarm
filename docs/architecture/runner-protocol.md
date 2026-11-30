@@ -176,6 +176,22 @@ The plane drops a fenced event whose fence is stale. A stale fence does not fail
 - Until the exchange is live, a field or message that goes is deleted outright, without `reserved`: no deployed peer has seen it. Once it is live, a deletion reserves the number and the name.
 - The feature list and the support window for minor versions are in design §10.
 
+## Artefact kinds
+
+`ArtefactKind` in `artefact.proto` is the closed set of documents the pipeline writes for a work item. Each value carries an `artefact_class` option, an `ArtefactClass` extension on `google.protobuf.EnumValueOptions`:
+
+| Kind | Class |
+| --- | --- |
+| `analysis`, `design`, `plan`, `decomposition` | approvable: a person approves it, and an approval binds it |
+| `assessment`, `handoff`, `address`, `gates`, `review`, `landing`, `decision` | evidence: recorded and read, never approved itself |
+
+- The proto is the one source of the kinds. `crates/domain/build.rs` compiles it with `protox`, reads each value's option through the `prost-reflect` pool, and generates the domain `ArtefactKind` into `OUT_DIR`, with `ALL`, `as_str`, `is_approvable` and `is_evidence`. No variant is written by hand.
+- The serde name of a kind is its proto value's name after `ARTEFACT_KIND_`, in lower case, as the result blocks of `.mintswarm/stages.md` write it.
+- A value without the option, or with it `ARTEFACT_CLASS_UNSPECIFIED`, fails the build of `crates/domain`, naming the value.
+- `crates/proto/tests/artefact_kind.rs` reads the proto descriptor and fails when the generated enum's values, their order or their approvable/evidence split differ from the proto.
+- `rules::render::artefact::name` renders an artefact's name on the tracker as `<Label> <issue> r<round>`, such as `Design 848 r2`; the label holds no colon and no comma. Nothing parses a name.
+- The set is not the selection axis of the tenets, `tenets::Kind` (see [tenets](tenets.md)).
+
 ## Not yet defined
 
 Assignment and credential messages are not yet defined. In the protos:

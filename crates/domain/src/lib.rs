@@ -2,6 +2,7 @@
 //! tools.
 
 pub mod approval;
+pub mod artefact;
 pub mod auth;
 pub mod codeowners;
 pub mod cost;
@@ -27,6 +28,7 @@ pub mod tracker;
 pub mod vcs;
 pub mod work;
 
+pub use artefact::ArtefactKind;
 pub use question::{
     Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
     Reference, ReferenceKind,

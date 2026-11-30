@@ -1,0 +1,58 @@
+syntax = "proto3";
+
+package mintswarm.runner.v1;
+
+import "google/protobuf/descriptor.proto";
+
+// Whether a person approves an artefact of a kind, or it is evidence the
+// pipeline records beside the approved ones.
+//
+// Every `ArtefactKind` value but the unspecified one carries an
+// `artefact_class` option; `crates/domain/build.rs` fails the build when one
+// is missing or unspecified.
+enum ArtefactClass {
+  // Not set; a value without a class fails the domain build.
+  ARTEFACT_CLASS_UNSPECIFIED = 0;
+  // A person approves it; an approval binds it.
+  ARTEFACT_CLASS_APPROVABLE = 1;
+  // Evidence: recorded and read, never approved itself.
+  ARTEFACT_CLASS_EVIDENCE = 2;
+}
+
+extend google.protobuf.EnumValueOptions {
+  // The class of an `ArtefactKind` value.
+  ArtefactClass artefact_class = 50100;
+}
+
+// The closed set of documents the pipeline writes for a work item.
+//
+// This enum is the one source of the kinds: `crates/domain/build.rs`
+// generates the domain `ArtefactKind` from it, each value's lower-case name
+// after the prefix as its serde name. It is not the selection axis of the
+// tenets (`tenets::Kind`).
+enum ArtefactKind {
+  // Not set; never sent.
+  ARTEFACT_KIND_UNSPECIFIED = 0;
+  // The analysis of an issue.
+  ARTEFACT_KIND_ANALYSIS = 1 [(artefact_class) = ARTEFACT_CLASS_APPROVABLE];
+  // A design.
+  ARTEFACT_KIND_DESIGN = 2 [(artefact_class) = ARTEFACT_CLASS_APPROVABLE];
+  // An implementation plan.
+  ARTEFACT_KIND_PLAN = 3 [(artefact_class) = ARTEFACT_CLASS_APPROVABLE];
+  // The decomposition of a plan into child issues.
+  ARTEFACT_KIND_DECOMPOSITION = 4 [(artefact_class) = ARTEFACT_CLASS_APPROVABLE];
+  // The assessment of a plan, a decomposition or a landing.
+  ARTEFACT_KIND_ASSESSMENT = 5 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  // The implement stage's handoff.
+  ARTEFACT_KIND_HANDOFF = 6 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  // The answer to a round of review findings.
+  ARTEFACT_KIND_ADDRESS = 7 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  // The results of a gate round.
+  ARTEFACT_KIND_GATES = 8 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  // A review round's findings.
+  ARTEFACT_KIND_REVIEW = 9 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  // The landing stage's report.
+  ARTEFACT_KIND_LANDING = 10 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  // A decision record.
+  ARTEFACT_KIND_DECISION = 11 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+}

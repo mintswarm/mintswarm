@@ -17,3 +17,9 @@ tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 yaml-rust2 = { workspace = true }
+
+[build-dependencies]
+# `build.rs` compiles `api/proto/mintswarm/runner/v1/artefact.proto` with `protox` and reads its
+# `artefact_class` value options through the `prost-reflect` pool, to generate `ArtefactKind`.
+prost-reflect = { workspace = true }
+protox = { workspace = true }
