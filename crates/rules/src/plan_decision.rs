@@ -4,7 +4,8 @@
 //! [`decide`] takes the floor's [`Bundle`], the floor verdict's and the assessment's bytes, and
 //! who judged; it recomputes the floor from the bundle, reads both layers as `decision.py` reads
 //! them, applies the mode, and gives the `decision.json` record, its text, the outcome and the
-//! comment `decision.py` prints. It reads and writes nothing itself.
+//! comment `decision.py` prints, which for `auto` lists the plan's glossary changes against the
+//! glossary at the base ([`crate::render::glossary`]). It reads and writes nothing itself.
 //!
 //! - [`envelope`]: the judgement layer, the assessment's envelope;
 //! - [`verdict`]: the floor layer, the floor verdict held to the bundle.
@@ -24,9 +25,10 @@ use mintswarm_domain::records::{
 use crate::binding::{bind, digest};
 use crate::exit::{Outcome, Unusable, Verdict};
 use crate::json::{self, Style};
-use crate::plan_floor::{self, Bundle, RULES, mode_name};
+use crate::plan_floor::{self, Bundle, Item, RULES, mode_name};
 use crate::render::AUTHORITY_TRIGGERS;
 use crate::render::comment::{self, package_rows};
+use crate::render::glossary;
 
 /// A file the decision reads: its bytes, or why there are none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +61,13 @@ pub struct Inputs<'a> {
     pub harness: &'a str,
     /// The model assess ran on.
     pub model: &'a str,
+    /// The glossary files at the base commit, each with its path: [`FILE`] and the `*.yaml` files
+    /// right under [`DIR`], none when there is no glossary; `None` when the store could not read
+    /// them.
+    ///
+    /// [`FILE`]: mintswarm_domain::glossary::FILE
+    /// [`DIR`]: mintswarm_domain::glossary::DIR
+    pub glossary: Option<&'a [Item]>,
 }
 
 /// The decision reached.
@@ -269,7 +278,8 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
     let footprint = evaluation.footprint.as_ref();
     let packages = package_rows(screen, footprint);
     let comment = if decision == Decision::Auto {
-        Some(comment::comment(&record, &packages))
+        let glossary = glossary::glossary_part(&bundle.plan.bytes, inputs.glossary);
+        Some(comment::comment(&record, &packages, &glossary))
     } else if view.mode == Mode::Shadow {
         Some(comment::shadow_comment(&record, footprint, &packages))
     } else {

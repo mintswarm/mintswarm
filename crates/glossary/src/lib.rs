@@ -4,7 +4,11 @@
 //! rules that span entries. This crate reads the files: `.mintswarm/glossary.yaml`, or every
 //! `*.yaml` under `.mintswarm/glossary/`. A file that isn't a glossary is a problem, not an
 //! error, so every file's problems are reported in one run. It is a library linked by
-//! `mintswarm-glossary` and by `mintswarm-runner`.
+//! `mintswarm-glossary`, by `mintswarm-runner` and by `mintswarm-rules`.
+//!
+//! - [`changes`]: the changes a stage artefact's `## Glossary` section proposes.
+
+pub mod changes;
 
 use std::path::Path;
 

@@ -31,7 +31,7 @@ use mintswarm_domain::vcs::{
     Workspace,
 };
 
-pub use bundle::{BundleError, Documents, plan_floor_bundle};
+pub use bundle::{BundleError, Documents, glossary_files, plan_floor_bundle};
 pub use commit_files::FileChange;
 pub use diff::{DIFF_OPTIONS, PATCH_OPTIONS, PINNED_OPTIONS};
 pub use fresh_store::{FreshStore, FreshStoreError, STORE_PREFIX};

@@ -5,9 +5,11 @@
 //! [`super::plan_args`], builds the floor's bundle from a [`FreshStore`] as
 //! [`super::plan_floor`] does, reads the floor verdict and the assessment, applies
 //! [`mintswarm_rules::plan_decision::decide`], writes `decision.json` atomically, prints the
-//! `decision:` line to stderr and the comment, when there is one, to stdout. The arguments,
-//! files, stdout and exit codes follow `decision.py`; an unusable run's stderr is one
-//! `plan-decision: ` line in Rust's wording, and it runs no `yq` and no Python.
+//! `decision:` line to stderr and the comment, when there is one, to stdout. The glossary files
+//! the auto-approval comment lists the plan's changes against are read from the same store at
+//! the base ([`glossary_files`]); a store that cannot read them leaves the comment saying so.
+//! The arguments, files, stdout and exit codes follow `decision.py`; an unusable run's stderr is
+//! one `plan-decision: ` line in Rust's wording, and it runs no `yq` and no Python.
 //!
 //! Intended differences from `decision.py`, besides those of [`super::plan_args`]: an `--issue`
 //! past `u64::MAX`, which matches `[1-9][0-9]*` and which Python's `int()` takes, is refused, exit
@@ -24,7 +26,7 @@ use mintswarm_rules::plan_decision::{self, Input, Inputs};
 use super::plan_args::{self, Spec};
 use super::plan_floor::{self, git_probe, remove_stale};
 use super::save_output::write_both;
-use crate::exec::git::{Documents, FreshStore, plan_floor_bundle};
+use crate::exec::git::{Documents, FreshStore, glossary_files, plan_floor_bundle};
 
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool plan-decision --issue N --components NAMES \
@@ -111,6 +113,7 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<(String, Option<String>, Ou
         &documents,
     )
     .map_err(|error| error.unusable())?;
+    let glossary = glossary_files(fresh.store(), &bundle.base.commit).ok();
     drop(fresh);
 
     let verdict = read_input(&cwd.join(plan_floor::VERDICT));
@@ -125,6 +128,7 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<(String, Option<String>, Ou
         artifact: args.required("--assessment-artifact"),
         harness: args.required("--harness"),
         model: args.required("--model"),
+        glossary: glossary.as_deref(),
     })?;
     write_both(&[(cwd.join(RECORD), decided.text())])
         .map_err(|_| Unusable::new(format!("cannot write the record {RECORD}")))?;

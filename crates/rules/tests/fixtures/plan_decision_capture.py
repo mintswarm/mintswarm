@@ -11,11 +11,12 @@ makes is recorded, as one JSON object per line of OUT:
 - `{"kind": "config", "sha256", "bytes"}`: the bytes of a `.mintswarm/config.yaml` at a base commit;
 - `{"kind": "history", "sha256", "bytes"}`: the raw `git log -z --format=%s` output from a base
   commit;
-- `{"kind": "run", "case", "base", "components", "config", "history", "plan", "issue_document",
-  "analysis", "screen", "analysis_record", "plan_record", "verdict", "assessment", "issue",
-  "artifact", "harness", "model", "exit", "record", "stdout"}`: one run, named by the self-test's
-  case name. `components` is the list `decision.py` was given. Its config and history are named
-  by sha256, and each document is `{"path", "bytes"}` or null, as `decision.py` read it. `verdict` is null when `floor.json` is missing, else `{"real",
+- `{"kind": "run", "case", "base", "components", "config", "history", "glossary", "plan",
+  "issue_document", "analysis", "screen", "analysis_record", "plan_record", "verdict",
+  "assessment", "issue", "artifact", "harness", "model", "exit", "record", "stdout"}`: one run,
+  named by the self-test's case name. `components` is the list `decision.py` was given. Its config
+  and history are named by sha256, `glossary` is the list of the glossary files at the base commit
+  that `decision.py`'s `glossary_files` reads, each `{"path", "bytes"}`, and each document is `{"path", "bytes"}` or null, as `decision.py` read it. `verdict` is null when `floor.json` is missing, else `{"real",
   "bytes", "documents", "components"}`: whether it is the verdict floor.py wrote when the case's
   plan was prepared, its bytes, and for the real one the documents floor.py read then, in the same
   form as the run's, and the components it was given (null for any other verdict). `assessment` is `{"path", "bytes"}`, its bytes null when the file is missing. `exit` is
@@ -142,6 +143,18 @@ class Capture:
             self.prepared[key] = self.documents(sb, ctx["plan"], ctx["issue"], ctx["analysis"], ctx["screen"])
             self.components[key] = ctx["components"].split(",")
 
+    def glossary(self, sb, commit: str) -> list:
+        """The glossary files at commit, as decision.py's glossary_files picks them, in the tree's order."""
+        files = []
+        for record in self.git(sb, "ls-tree", "-r", "-z", "--full-tree", commit).stdout.split(b"\0"):
+            meta, _, raw = record.partition(b"\t")
+            mode, _, rest = meta.decode("ascii").partition(" ")
+            path = raw.decode("utf-8")
+            if record and mode in self.decision.REGULAR_MODES and self.decision.is_glossary_path(path):
+                data = self.git(sb, "cat-file", "blob", rest.partition(" ")[2]).stdout
+                files.append({"path": path, "bytes": blob(data)})
+        return files
+
     def before(self, sb, argv: list) -> dict:
         args = self.decision.parse_args(argv)
         commit = self.git(sb, "rev-parse", "--verify", "--end-of-options", f"{args['base']}^{{commit}}")
@@ -155,6 +168,7 @@ class Capture:
             "components": args["components"],
             "config": self.keep("config", config),
             "history": self.keep("history", history),
+            "glossary": self.glossary(sb, commit),
         }
         run.update(self.documents(sb, args["plan"], args["issue_document"], args["analysis"], args["screen"]))
         verdict = sb.repo / self.decision.VERDICT

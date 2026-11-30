@@ -142,7 +142,7 @@ stdout, in two cases only:
 - for `auto`, the auto-approval comment: it says the plan was approved
   without a human, the mode and base commit, the floor result, the
   Package rows, the judgement rows, the assessment artifact and who
-  judged, and how to veto;
+  judged, the glossary part, and how to veto;
 - in `shadow` mode, the shadow-record comment: the plan's path, sha256 and
   footprint in brief, the assess harness, model and artifact and whether
   they are as configured, the judgement rows, the floor's base, result,
@@ -156,6 +156,25 @@ or `unusable` with the problems), and for a usable judgement `Hard triggers`
 (the unusable triggers listed, or `none`) and one `Doubt` row per doubt
 (its statement, consequence if wrong and resolution).
 
+The glossary part lists what the approval commits to the glossary, as
+"Glossary changes in a package" in README.md defines it: the plan's
+`## Glossary` section, read as `mintswarm-runner tool glossary propose
+--changes-from` reads it (section_changes, changes_of), against the
+glossary at the base commit, .mintswarm/glossary.yaml or the *.yaml files
+right under .mintswarm/glossary/, read from the same object store. It is
+GLOSSARY_HEADING, a blank line and one `Adds` row per entry of `terms` no
+entry of the glossary has by its term, ignoring case (the term, its kind
+and its definition), one `Changes` row per other entry (the term, its kind,
+its new definition, the definition it replaces, its old kind when that
+differs, and the aliases, `see`, `not` and `replaces` it gains or loses),
+and one `Removes` row per term of `remove` (with the definition the
+glossary has for it, or that it has none). A section that is `None.`,
+empty or missing, or a block that lists nothing, gives NO_GLOSSARY_CHANGES;
+a section or block `propose` would refuse gives UNUSABLE_GLOSSARY_SECTION,
+listing none of it; a glossary at the base that git cannot read, that is
+both the file and the directory, or with a file that is not a glossary
+gives UNUSABLE_GLOSSARY.
+
 The Package rows are one `Package` row per entry of the footprint's
 new_dependencies, none when the footprint is unreadable: its name and
 manifest, and the screen record's entry for that (name, manifest), each
@@ -168,7 +187,8 @@ record is not usable (as floor.py's parse_screen reads it) or that the
 package is not in it. The record is not part of decision.json.
 
 Model and session text in either, the screen record's and the footprint's
-package text among it, is flattened to one line, stripped of control and
+package text and the glossary part's terms and definitions among it, is
+flattened to one line, stripped of control and
 format characters, its backticks replaced, cut to 600 characters and marked
 `… (truncated)` when cut, and set in a code span; layer problems are this
 script's fixed strings. Nothing else is ever printed to stdout.
@@ -186,7 +206,7 @@ with that layer unusable. The interpreter itself exits 1 when it crashes
 outside main(), so exit 0 counts only together with a record whose
 `decision` is `auto`; exit 2 never comes with a valid record, and exit 2 or
 no record counts as `human`. Standard library only, apart from running git
-and yq through floor.py."""
+and yq through floor.py's helpers."""
 
 import hashlib
 import importlib.util
@@ -803,7 +823,255 @@ def package_rows(screen, footprint) -> list:
     return rows
 
 
-def comment(record: dict, packages: list = ()) -> str:
+# --- glossary --------------------------------------------------------------
+
+GLOSSARY_FILE = ".mintswarm/glossary.yaml"
+GLOSSARY_DIR = ".mintswarm/glossary"
+GLOSSARY_SECTION = "## Glossary"
+NO_GLOSSARY_CHANGES = "No glossary changes."
+UNUSABLE_GLOSSARY_SECTION = (
+    "The plan's `## Glossary` section is unusable, so `propose` would refuse it; none of it is listed here."
+)
+UNUSABLE_GLOSSARY = "The glossary at the base commit is unusable, so the plan's glossary changes are not listed here."
+GLOSSARY_HEADING = "Glossary changes this approval commits, against the glossary at the base commit:"
+ENTRY_LINES = ("aliases", "see", "not", "replaces")
+ENTRY_STRINGS = ("refs", "symbols")
+ENTRY_KEYS = ("term", "definition", "kind", *ENTRY_LINES, *ENTRY_STRINGS)
+TERM_KINDS = ("domain", "project")
+REGULAR_MODES = ("100644", "100755")
+
+
+class GlossaryError(Exception):
+    """A glossary section, changes block or glossary file that is not usable."""
+
+
+def rust_space(c: str) -> bool:
+    """Whether c is whitespace as Rust's char::is_whitespace has it: Python's, without U+001C to U+001F."""
+    return c.isspace() and c not in "\x1c\x1d\x1e\x1f"
+
+
+def rust_strip(text: str, start: bool = True, end: bool = True) -> str:
+    """text without leading and trailing whitespace, as Rust's trim, trim_start and trim_end take it."""
+    i, j = 0, len(text)
+    while start and i < j and rust_space(text[i]):
+        i += 1
+    while end and j > i and rust_space(text[j - 1]):
+        j -= 1
+    return text[i:j]
+
+
+def rust_lines(text: str) -> list:
+    """text split as Rust's str::lines splits it: at LF, a CR right before an LF dropped, no last empty line."""
+    pieces = text.split("\n")
+    last = pieces.pop()
+    lines = [piece[:-1] if piece.endswith("\r") else piece for piece in pieces]
+    return lines + [last] if last else lines
+
+
+def section_changes(markdown: str):
+    """The text of the plan's `## Glossary` section's one ```yaml block, or None when the section is
+    `None.`, empty or absent; GlossaryError otherwise. mintswarm_glossary::changes::section_changes."""
+    lines = rust_lines(markdown)
+    fence = None
+    headings = []
+    for i, line in enumerate(lines):
+        trimmed = rust_strip(line, end=False)
+        mark = trimmed[:1] if trimmed[:1] in ("`", "~") else None
+        run = len(trimmed) - len(trimmed.lstrip(mark)) if mark else 0
+        if fence is not None:
+            if mark == fence[0] and run >= fence[1] and rust_strip(trimmed[run:]) == "":
+                fence = None
+        elif mark is not None and run >= 3:
+            fence = (mark, run)
+        elif line.startswith("# ") or line.startswith("## "):
+            headings.append(i)
+    sections = [i for i in headings if rust_strip(lines[i], start=False) == GLOSSARY_SECTION]
+    if not sections:
+        return None
+    if len(sections) > 1:
+        raise GlossaryError("more than one section")
+    start = sections[0]
+    end = next((i for i in headings if i > start), len(lines))
+    body = lines[start + 1 : end]
+    blocks = []
+    nones = 0
+    at = 0
+    while at < len(body):
+        line = rust_strip(body[at], start=False)
+        at += 1
+        if rust_strip(line) == "":
+            continue
+        if line == "None.":
+            nones += 1
+            continue
+        if line == "```yaml":
+            close = next((k for k in range(at, len(body)) if rust_strip(body[k], start=False) == "```"), None)
+            if close is None:
+                raise GlossaryError("the block is not closed")
+            blocks.append("".join(f"{l}\n" for l in body[at:close]))
+            at = close + 1
+            continue
+        raise GlossaryError("neither None. nor a block")
+    if not blocks and nones <= 1:
+        return None
+    if len(blocks) == 1 and nones == 0:
+        return blocks[0]
+    raise GlossaryError("more than one block or None.")
+
+
+def yaml_value(text: str):
+    """text read as YAML, through yq into strict JSON; GlossaryError when it is not."""
+    try:
+        return floor.strict_json(floor.run(["yq", "-p=yaml", "-o=json", "."], text.encode("utf-8")).decode("utf-8"))
+    except (floor.InputError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise GlossaryError("not YAML") from exc
+
+
+def is_line(value) -> bool:
+    """A tenets Line: a non-empty string without a line feed."""
+    return isinstance(value, str) and value != "" and "\n" not in value
+
+
+def entry_of(value) -> dict:
+    """A glossary entry as mintswarm_domain::glossary::Entry reads it, its lists filled in; GlossaryError
+    when it is not one."""
+    if not isinstance(value, dict) or any(key not in ENTRY_KEYS for key in value):
+        raise GlossaryError("not an entry")
+    if not is_line(value.get("term")) or not isinstance(value.get("definition"), str):
+        raise GlossaryError("not an entry")
+    if value.get("kind") not in TERM_KINDS:
+        raise GlossaryError("not an entry")
+    entry = {"term": value["term"], "definition": value["definition"], "kind": value["kind"]}
+    for key, check in [(k, is_line) for k in ENTRY_LINES] + [(k, lambda v: isinstance(v, str)) for k in ENTRY_STRINGS]:
+        items = value.get(key, [])
+        if not isinstance(items, list) or not all(check(item) for item in items):
+            raise GlossaryError("not an entry")
+        entry[key] = items
+    return entry
+
+
+def changes_of(text: str) -> tuple:
+    """A changes block as (terms, remove), as mintswarm_glossary::changes::parse_changes reads it."""
+    value = yaml_value(text)
+    if not isinstance(value, dict) or any(key not in ("terms", "remove") for key in value):
+        raise GlossaryError("not a changes block")
+    terms, remove = value.get("terms", []), value.get("remove", [])
+    if not isinstance(terms, list) or not isinstance(remove, list) or not all(is_line(t) for t in remove):
+        raise GlossaryError("not a changes block")
+    return [entry_of(entry) for entry in terms], remove
+
+
+def is_glossary_path(path: str) -> bool:
+    """Whether path is the glossary file or a *.yaml file right under the glossary directory."""
+    if path == GLOSSARY_FILE:
+        return True
+    name = path[len(GLOSSARY_DIR) + 1 :] if path.startswith(GLOSSARY_DIR + "/") else None
+    return name is not None and "/" not in name and name.endswith(".yaml")
+
+
+def glossary_files(commit: str, store: str):
+    """The glossary files at commit in the store, as (path, bytes) in the tree's order; None when git cannot
+    read them."""
+    try:
+        listing = floor.run(floor.git_argv(store, "ls-tree", "-r", "-z", "--full-tree", commit))
+        files = []
+        for record in listing.split(b"\0"):
+            if not record:
+                continue
+            meta, _, raw = record.partition(b"\t")
+            mode, _, rest = meta.decode("ascii").partition(" ")
+            oid = rest.partition(" ")[2]
+            try:
+                path = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if mode in REGULAR_MODES and is_glossary_path(path):
+                files.append((path, floor.run(floor.git_argv(store, "cat-file", "blob", oid))))
+        return files
+    except (floor.InputError, UnicodeDecodeError):
+        return None
+
+
+def base_entries(files: list) -> list:
+    """The entries of the glossary files, the glossary file first and then the others in path order;
+    GlossaryError when both the file and the directory are there, or a file is not a glossary."""
+    files = sorted(files, key=lambda f: (f[0] != GLOSSARY_FILE, f[0]))
+    if any(path == GLOSSARY_FILE for path, _ in files) and len(files) > 1:
+        raise GlossaryError("a file and a directory")
+    entries = []
+    for _, data in files:
+        try:
+            value = yaml_value(data.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise GlossaryError("not UTF-8") from exc
+        if not isinstance(value, dict) or list(value) != ["terms"] or not isinstance(value["terms"], list):
+            raise GlossaryError("not a glossary")
+        entries.extend(entry_of(entry) for entry in value["terms"])
+    return entries
+
+
+def spans(items) -> str:
+    return ", ".join(span(item) for item in items)
+
+
+def change_row(entry: dict, old: dict) -> str:
+    """The Changes row of entry, which replaces old."""
+    row = (
+        f"- **Changes:** {span(entry['term'])} ({entry['kind']}): {span(entry['definition'])}; "
+        f"was {span(old['definition'])}"
+    )
+    if entry["kind"] != old["kind"]:
+        row += f"; kind was {old['kind']}"
+    for name in ENTRY_LINES:
+        gained = [item for item in entry[name] if item not in old[name]]
+        lost = [item for item in old[name] if item not in entry[name]]
+        if gained:
+            row += f"; gains {name} {spans(gained)}"
+        if lost:
+            row += f"; loses {name} {spans(lost)}"
+    return row
+
+
+def glossary_part(plan: bytes, files) -> list:
+    """The glossary part of the auto-approval comment for the plan, against the glossary files at the base
+    commit (None when they could not be read): rules::render::glossary::glossary_part."""
+    try:
+        block = section_changes(plan.decode("utf-8"))
+        if block is None:
+            return [NO_GLOSSARY_CHANGES]
+        terms, remove = changes_of(block)
+    except (UnicodeDecodeError, GlossaryError):
+        return [UNUSABLE_GLOSSARY_SECTION]
+    if not terms and not remove:
+        return [NO_GLOSSARY_CHANGES]
+    try:
+        if files is None:
+            raise GlossaryError("unreadable")
+        entries = base_entries(files)
+    except GlossaryError:
+        return [UNUSABLE_GLOSSARY]
+
+    def find(term: str):
+        return next((e for e in entries if e["term"].lower() == term.lower()), None)
+
+    adds, changed = [], []
+    for entry in terms:
+        old = find(entry["term"])
+        if old is None:
+            adds.append(f"- **Adds:** {span(entry['term'])} ({entry['kind']}): {span(entry['definition'])}")
+        else:
+            changed.append(change_row(entry, old))
+    removes = []
+    for term in remove:
+        old = find(term)
+        if old is None:
+            removes.append(f"- **Removes:** {span(term)}: not in the glossary at the base commit")
+        else:
+            removes.append(f"- **Removes:** {span(term)}: {span(old['definition'])}")
+    return [GLOSSARY_HEADING, "", *adds, *changed, *removes]
+
+
+def comment(record: dict, packages: list = (), glossary: list = ()) -> str:
     floor_ = record["layers"]["floor"]
     judgement = record["layers"]["judgement"]
     lines = [
@@ -817,6 +1085,8 @@ def comment(record: dict, packages: list = ()) -> str:
         *judgement_rows(judgement, record["min_confidence"]),
         f"- **Assessment:** {span(judgement['artifact'])}, judged by "
         f"{span(judgement['harness'])} with {span(judgement['model'])}",
+        "",
+        *glossary,
         "",
         "**To veto:** a trusted author comments on this issue with `veto` as the first line. "
         "Until implement finishes, a veto cancels the job and returns the issue to awaiting plan approval; "
@@ -938,6 +1208,7 @@ def run(argv: list) -> int:
             rules, skipped, footprint = floor_rules(
                 plan, issue, analysis, args["components"], cfg, commit, store, screen, analysis_record, plan_record
             )
+            glossary = glossary_files(commit, store)
     except floor.InputError as exc:
         raise InputError(str(exc)) from exc
     mode = cfg["mode"]
@@ -970,7 +1241,7 @@ def run(argv: list) -> int:
     }
     packages = package_rows(None if screen is None else screen.decode("utf-8"), footprint)
     if decision == "auto":
-        text = comment(record, packages)
+        text = comment(record, packages, glossary_part(plan, glossary))
     elif mode == "shadow":
         text = shadow_comment(record, footprint, packages)
     else:

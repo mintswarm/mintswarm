@@ -239,8 +239,9 @@ pub fn package_rows(screen: Option<&str>, footprint: Option<&Footprint>) -> Vec<
     rows
 }
 
-/// The auto-approval comment: `comment`.
-pub fn comment(record: &DecisionRecord, packages: &[String]) -> String {
+/// The auto-approval comment: `comment`. `glossary` is the glossary part,
+/// [`glossary_part`](super::glossary::glossary_part), a paragraph after the rows.
+pub fn comment(record: &DecisionRecord, packages: &[String], glossary: &[String]) -> String {
     let floor = &record.layers.floor;
     let judgement = &record.layers.judgement;
     let mut lines = vec![
@@ -264,6 +265,8 @@ pub fn comment(record: &DecisionRecord, packages: &[String]) -> String {
         span(&judgement.harness),
         span(&judgement.model)
     ));
+    lines.push(String::new());
+    lines.extend(glossary.iter().cloned());
     lines.push(String::new());
     lines.push(
         "**To veto:** a trusted author comments on this issue with `veto` as the first line. \

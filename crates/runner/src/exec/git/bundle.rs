@@ -4,11 +4,13 @@
 
 use std::path::{Path, PathBuf};
 
+use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::BaseRef;
 use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::io_phrase;
 use mintswarm_rules::plan_floor::{Bundle, CONFIG, Item, Subjects};
+use mintswarm_rules::render::glossary::is_glossary_path;
 
 use super::{GitError, GitStore, read};
 
@@ -141,6 +143,24 @@ pub fn plan_floor_bundle(
         analysis_record,
         plan_record,
     })
+}
+
+/// The glossary files at `commit` in `store`, each with its path: the regular files whose path
+/// [`is_glossary_path`] takes, in the tree's order; none when the commit has no glossary.
+pub fn glossary_files(store: &GitStore, commit: &RevId) -> Result<Vec<Item>, GitError> {
+    let mut files = Vec::new();
+    for entry in store.list_tree(commit)? {
+        let Ok(path) = std::str::from_utf8(&entry.path.0) else {
+            continue;
+        };
+        if !matches!(entry.mode, 0o100644 | 0o100755) || !is_glossary_path(path) {
+            continue;
+        }
+        if let Some(bytes) = store.read_blob(commit, &entry.path)? {
+            files.push(Item::new(path, bytes));
+        }
+    }
+    Ok(files)
 }
 
 /// A document at `path` under `root`, which must be a regular file after following links.

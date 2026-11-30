@@ -233,6 +233,16 @@ Checks:
   judgement; and in both, model and session text, a hostile reason and
   doubt among it, only inside code spans of at most 600 characters, a long
   doubt's and reason's marked `… (truncated)`;
+- decision and the glossary: under `judged`, with a glossary at the base,
+  a plan whose `## Glossary` block adds, changes and removes terms gives
+  `auto` and an auto-approval comment listing them between the Assessment
+  row and the veto paragraph: an Adds row with the term, kind and
+  definition, a Changes row with the new and old definitions, the old kind
+  and the aliases, `see` and `replaces` gained and lost, and Removes rows
+  with the old definition or none, its hostile text only in code spans; a
+  section of `None.`, no section, an unusable section and an unusable
+  glossary at the base each give their one line; with no glossary at the
+  base every term is an add; the shadow record lists no glossary changes;
 - decision unusable input: bad arguments (an empty, a repeated and an
   undefined name in --components among them), plans, refs and configs, a
   missing, unreadable or non-UTF-8 issue document, analysis or screen
@@ -319,6 +329,7 @@ FIXTURES = HERE / "fixtures"
 ROOT = HERE.parents[2]
 CONFIG = ROOT / ".mintswarm" / "config.yaml"
 CONFIG_PATH = ".mintswarm/config.yaml"
+GLOSSARY_PATH = ".mintswarm/glossary.yaml"
 VERDICT = Path(".mintswarm/job/outputs/floor.json")
 RECORD = Path(".mintswarm/job/outputs/decision.json")
 
@@ -586,6 +597,20 @@ class Sandbox:
         """A config commit on top of HEAD, kept under refs/selftest/<name>, with HEAD and the worktree put back."""
         head = self.git("rev-parse", "HEAD")
         commit = self.commit_config(data, name)
+        self.git("update-ref", f"refs/selftest/{name}", commit)
+        self.git("reset", "-q", "--hard", head)
+        return commit
+
+    def commit_files_aside(self, files: dict, name: str) -> str:
+        """A commit of files ({path: bytes}) on top of HEAD, kept under refs/selftest/<name>, with HEAD and the
+        worktree put back."""
+        head = self.git("rev-parse", "HEAD")
+        for path, data in files.items():
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_bytes(data)
+            self.git("add", path)
+        self.git("commit", "-q", "--allow-empty", "-m", name)
+        commit = self.git("rev-parse", "HEAD")
         self.git("update-ref", f"refs/selftest/{name}", commit)
         self.git("reset", "-q", "--hard", head)
         return commit
@@ -2651,7 +2676,13 @@ DOUBT = {
     "resolution": "check the index after the change",
 }
 # The mode and min_confidence of each base config Decider runs at, where they are not the config's name and 90.
-CONFIG_MODES = {"real": EXPECTED_APPROVAL["mode"], "judged-95": "judged", "min-100": "judged"}
+CONFIG_MODES = {
+    "real": EXPECTED_APPROVAL["mode"],
+    "judged-95": "judged",
+    "min-100": "judged",
+    "judged-glossary": "judged",
+    "judged-broken-glossary": "judged",
+}
 CONFIG_MIN_CONFIDENCE = {"judged-95": 95, "min-100": 100}
 
 
@@ -2708,6 +2739,30 @@ def outside_spans(text: str) -> str:
     return re.sub(r"`[^`\n]*`", "", text)
 
 
+# The glossary at the `judged-glossary` base commit, and the plan section that changes it.
+BASE_GLOSSARY = (
+    "# The vocabulary.\nterms:\n"
+    '  - term: "bee"\n    definition: >-\n      Pushes.\n    kind: "project"\n\n'
+    '  - term: "keeper"\n    aliases: ["merger"]\n    definition: >-\n      Merges.\n    kind: "project"\n'
+    '    replaces: ["steward"]\n'
+)
+GLOSSARY_SECTION = (
+    "\n## Glossary\n\n```yaml\nterms:\n"
+    '  - { term: "decision", definition: "A standing choice @someone https://example.invalid/x", kind: "domain" }\n'
+    '  - { term: "Keeper", definition: "Merges at the approved head.", kind: "domain", aliases: ["lander"],'
+    ' see: ["bee"] }\n'
+    'remove: ["BEE", "nobody"]\n```\n'
+)
+GLOSSARY_ROWS = [
+    "Glossary changes this approval commits, against the glossary at the base commit:",
+    "",
+    "- **Adds:** `decision` (domain): `A standing choice @someone https://example.invalid/x`",
+    "- **Changes:** `Keeper` (domain): `Merges at the approved head.`; was `Merges.`; kind was project; "
+    "gains aliases `lander`; loses aliases `merger`; gains see `bee`; loses replaces `steward`",
+    "- **Removes:** `BEE`: `Pushes.`",
+    "- **Removes:** `nobody`: not in the glossary at the base commit",
+]
+
 # The plans Decider prepares: (plan text, issue document, analysis, floor.py's exit code).
 HOSTILE_PACKAGE = "evil`pkg @someone https://example.invalid/x"
 DECIDER_PLANS = {
@@ -2757,6 +2812,9 @@ DECIDER_PLANS = {
         analysis_document("- **Non-blocking (assumed):** Is the name free? → Yes.\n"),
         0,
     ),
+    "glossary": (plan_text(after=GLOSSARY_SECTION), issue_document(), analysis_document(), 0),
+    "glossary none": (plan_text(after="\n## Glossary\n\nNone.\n"), issue_document(), analysis_document(), 0),
+    "glossary unusable": (plan_text(after="\n## Glossary\n\nSome prose.\n"), issue_document(), analysis_document(), 0),
 }
 # The --components value Decider gives floor.py, and decision.py by default, for a plan; "docs" when not listed.
 DECIDER_COMPONENTS = {"two components": "docs,web"}
@@ -3882,6 +3940,79 @@ def check_decision(sb: Sandbox, commits: dict) -> None:
     check_decision_comment(d)
     check_decision_unusable(sb, d)
     check_decision_screen(d)
+    check_decision_glossary(d)
+
+
+def glossary_part(out: str) -> list:
+    """The lines of an auto-approval comment between its Assessment row and its veto paragraph, blank ends
+    dropped."""
+    lines = out.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.startswith("- **Assessment:** ")), None)
+    end = next((i for i, line in enumerate(lines) if line.startswith("**To veto:**")), None)
+    if start is None or end is None:
+        return []
+    part = lines[start + 1 : end]
+    while part and not part[0]:
+        part.pop(0)
+    while part and not part[-1]:
+        part.pop()
+    return part
+
+
+def check_decision_glossary(d: Decider) -> None:
+    """A judged approval lists the glossary changes it commits, as the approval package does."""
+    proc, record = d.run("judged glossary changes", config="judged-glossary", plan="glossary")
+    expect_decision("judged glossary changes", (proc, record), "auto", "auto", "usable", "usable")
+    part = glossary_part(proc.stdout)
+    T.check("judged glossary changes: the comment lists Adds, Changes and Removes", part == GLOSSARY_ROWS, repr(part))
+    T.check(
+        "judged glossary changes: no @ or link outside code spans",
+        "@" not in outside_spans(proc.stdout) and "http" not in outside_spans(proc.stdout),
+        repr(proc.stdout),
+    )
+    for name, config, plan, line in (
+        ("judged glossary none", "judged-glossary", "glossary none", "No glossary changes."),
+        ("judged glossary no section", "judged-glossary", "clean", "No glossary changes."),
+        (
+            "judged glossary unusable section",
+            "judged-glossary",
+            "glossary unusable",
+            "The plan's `## Glossary` section is unusable, so `propose` would refuse it; none of it is listed here.",
+        ),
+        (
+            "judged glossary unusable base",
+            "judged-broken-glossary",
+            "glossary",
+            "The glossary at the base commit is unusable, so the plan's glossary changes are not listed here.",
+        ),
+    ):
+        proc, record = d.run(name, config=config, plan=plan)
+        expect_decision(name, (proc, record), "auto", "auto", "usable", "usable")
+        part = glossary_part(proc.stdout)
+        T.check(f"{name}: the comment's glossary part is the one line", part == [line], repr(part))
+    proc, record = d.run("judged glossary empty base", plan="glossary")
+    expect_decision("judged glossary empty base", (proc, record), "auto", "auto", "usable", "usable")
+    part = glossary_part(proc.stdout)
+    T.check(
+        "judged glossary empty base: every term is an add, and no removed term is in the glossary",
+        part[2:]
+        == [
+            GLOSSARY_ROWS[2],
+            "- **Adds:** `Keeper` (domain): `Merges at the approved head.`",
+            "- **Removes:** `BEE`: not in the glossary at the base commit",
+            GLOSSARY_ROWS[-1],
+        ],
+        repr(part),
+    )
+    proc, record = d.run("shadow glossary changes", config="real", plan="glossary")
+    expect_decision("shadow glossary changes", (proc, record), "human", "auto")
+    T.check(
+        "shadow glossary changes: the shadow record lists no glossary changes",
+        proc.stdout.startswith("### Shadow record")
+        and not any(row and row in proc.stdout for row in GLOSSARY_ROWS)
+        and "No glossary changes." not in proc.stdout,
+        repr(proc.stdout),
+    )
 
 
 def check_decision_screen(d: Decider) -> None:
@@ -4698,6 +4829,10 @@ def build_commits(sb: Sandbox) -> tuple:
     commits["not-utf8"] = sb.commit_config_aside(b'a: "\xff"\n', "not-utf8")
     # yq converts a duplicate key, repeating it in its JSON; strict JSON then refuses it
     commits["duplicate-key"] = sb.commit_config_aside(b"a:\n  b: 1\n  b: 2\n", "duplicate-key")
+    judged = copy.deepcopy(real)
+    approval(judged).update(mode="judged")
+    for name, glossary in (("judged-glossary", BASE_GLOSSARY.encode("utf-8")), ("judged-broken-glossary", b"- a\n")):
+        commits[name] = sb.commit_files_aside({CONFIG_PATH: as_json(judged), GLOSSARY_PATH: glossary}, name)
     return commits, approval(real)["limits"]
 
 

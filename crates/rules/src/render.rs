@@ -5,6 +5,8 @@
 //!   without control or format characters or backticks, set in a bounded code span;
 //! - [`comment`]: the auto-approval comment and the shadow record `decision.py` prints, with their
 //!   Confidence, Hard triggers, Doubt and Package rows;
+//! - [`glossary`]: the glossary changes a judged plan approval commits, as the auto-approval
+//!   comment lists them;
 //! - [`approval`]: the TL;DR check and comment of step 1 of `plan-approval/README.md`, and the
 //!   approval package the session posts and the readers of its links and `judged_decision`;
 //! - [`commands`]: the Commands section of a plan, design or decomposition approval, the only copy
@@ -19,6 +21,7 @@
 pub mod approval;
 pub mod comment;
 pub mod decision;
+pub mod glossary;
 
 use mintswarm_domain::records::Json;
 

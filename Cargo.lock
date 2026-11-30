@@ -1227,6 +1227,7 @@ version = "0.1.0"
 dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
+ "serde",
  "serde_json",
  "tempfile",
 ]
@@ -1255,6 +1256,7 @@ version = "0.1.0"
 dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
+ "mintswarm-glossary",
  "serde",
  "serde_json",
  "sha2",

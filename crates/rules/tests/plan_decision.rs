@@ -62,6 +62,8 @@ struct Run {
     /// The bundle of the real verdict: the documents `floor.py` read when it was written.
     verdict_bundle: Option<Bundle>,
     verdict: Option<Vec<u8>>,
+    /// The glossary files at the base commit.
+    glossary: Vec<Item>,
     assessment_path: String,
     assessment: Option<Vec<u8>>,
     issue: u64,
@@ -157,6 +159,12 @@ fn fixture() -> Fixture {
             bundle,
             verdict_bundle,
             verdict: (!verdict.is_null()).then(|| bytes(&verdict["bytes"])),
+            glossary: entry["glossary"]
+                .as_array()
+                .expect("a glossary list")
+                .iter()
+                .map(|file| item(file).expect("a glossary file"))
+                .collect(),
             assessment_path: entry["assessment"]["path"]
                 .as_str()
                 .expect("a path")
@@ -232,6 +240,7 @@ fn every_selftest_decision_case_matches() {
             artifact: &run.artifact,
             harness: &run.harness,
             model: &run.model,
+            glossary: Some(&run.glossary),
         };
         let decided = plan_decision::decide(&inputs);
         // decision.py prints nothing on unusable input, so the error goes only into the failure
@@ -326,6 +335,7 @@ fn a_bundle_without_the_documents_is_unusable() {
         artifact: &run.artifact,
         harness: &run.harness,
         model: &run.model,
+        glossary: Some(&run.glossary),
     };
     assert!(plan_decision::decide(&inputs).is_err());
     let inputs = Inputs {
@@ -435,6 +445,7 @@ fn a_verdict_for_other_components_names_them() {
             artifact: &run.artifact,
             harness: &run.harness,
             model: &run.model,
+            glossary: Some(&run.glossary),
         };
         let decided = plan_decision::decide(&inputs).expect("usable input");
         assert_eq!(
