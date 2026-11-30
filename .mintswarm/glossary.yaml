@@ -47,17 +47,21 @@ terms:
 
   - term: "job"
     definition: >-
-      One unit of the pipeline model for one work item, such as a stage run, a gate run or a
-      landing step, run by the control plane or handed to a runner. A stage job's inputs are
-      under .mintswarm/job/inputs and its outputs under .mintswarm/job/outputs.
+      One unit of the pipeline model, such as a stage run, a gate run, a landing step, a service
+      step or a wait for a person, run by the control plane, handed to a runner, taken by an
+      interactive session or completed by an observed fact. It belongs to one work item, except
+      a per-number service job, which has none. A stage job's inputs are under
+      .mintswarm/job/inputs and its outputs under .mintswarm/job/outputs.
     kind: "project"
-    see: ["stage", "work item"]
+    see: ["stage", "work item", "job queue", "executor"]
+    symbols: ["Job", "JobKind", "JobStatus"]
 
   - term: "work item"
     aliases: ["item"]
     definition: >-
       One tracker issue the factory works on: a Design, a Plan or a Task (an implementation
-      issue). It breaks down into jobs as the pipeline model says. Ideas are never work items.
+      issue), or an external item that stands for a blocker outside the factory until it closes.
+      It breaks down into jobs as the pipeline model says. Ideas are never work items.
     kind: "project"
     see: ["job", "Idea"]
     symbols: ["WorkItem", "WorkItemKind"]
@@ -367,3 +371,54 @@ terms:
     kind: "project"
     see: ["command"]
     refs: ["crates/rules/src/command.rs"]
+
+  - term: "job queue"
+    aliases: ["job DAG"]
+    definition: >-
+      The control plane's live-only graph of jobs: a finished job is deleted, blocking edges
+      join jobs, and every change except lease renewal runs under one transaction advisory lock.
+    kind: "project"
+    see: ["job", "blocking edge", "lease"]
+    symbols: ["JobQueue"]
+
+  - term: "blocking edge"
+    definition: >-
+      A record that one job waits on another, with a reason: pipeline, blocked_by, children,
+      landing_order, interaction or capacity. A job is ready only when no blocking edge has it
+      as the blocked job.
+    kind: "project"
+    see: ["job queue"]
+    symbols: ["BlockReason"]
+
+  - term: "interaction job"
+    definition: >-
+      A job that waits for a person, such as an answer, an approval, an escalation or an empty
+      runner pool. The UI, an MCP session or a tracker command completes it, and the first
+      answer wins. The open interaction jobs are the attention list.
+    kind: "project"
+    see: ["job", "executor"]
+    symbols: ["InteractionKind"]
+
+  - term: "executor"
+    definition: >-
+      Who takes a job: the control plane, a runner, an interactive session, or an observed
+      external fact. Each job has exactly one.
+    kind: "project"
+    see: ["job", "runner"]
+    symbols: ["Executor"]
+
+  - term: "lease"
+    definition: >-
+      A time-limited hold of one executor on a job, kept on the job's row: granted under the job
+      queue's lock, renewed without it, and taken back when it expires.
+    kind: "project"
+    see: ["fence", "job queue"]
+
+  - term: "fence"
+    definition: >-
+      The pair of an attempt id and a lease epoch that every write for an attempt carries. The
+      epoch only grows, so a fence from an earlier grant never matches again.
+    kind: "project"
+    see: ["lease"]
+    refs: ["docs/architecture/runner-protocol.md#fencing"]
+    symbols: ["Fence", "LeaseEpoch"]
