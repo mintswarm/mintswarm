@@ -6,6 +6,7 @@ pub mod artefact;
 pub mod auth;
 pub mod codeowners;
 pub mod cost;
+pub mod ctrf;
 pub mod facts;
 pub mod field;
 pub mod glossary;

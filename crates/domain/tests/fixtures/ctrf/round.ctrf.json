@@ -1,0 +1,134 @@
+{
+  "reportFormat": "CTRF",
+  "specVersion": "0.3.0",
+  "reportId": "8b0f488c-a40e-4858-8a55-68fdea056b1d",
+  "timestamp": "2026-11-30T20:39:24+00:00",
+  "generatedBy": "mintswarm run-gates.py",
+  "results": {
+    "tool": {
+      "name": "mintswarm-gates"
+    },
+    "summary": {
+      "tests": 6,
+      "passed": 3,
+      "failed": 3,
+      "skipped": 0,
+      "pending": 0,
+      "other": 0,
+      "start": 1796071164624,
+      "stop": 1796071165184,
+      "duration": 559
+    },
+    "tests": [
+      {
+        "name": "pass-output",
+        "status": "passed",
+        "duration": 2,
+        "start": 1796071164666,
+        "stop": 1796071164669,
+        "stdout": [
+          "line one",
+          "line two"
+        ],
+        "extra": {
+          "mintswarm.gate": {
+            "command": "printf 'line one\\nline two\\n'",
+            "exitCode": 0,
+            "timedOut": false,
+            "timeoutSeconds": 60
+          }
+        }
+      },
+      {
+        "name": "pass-silent",
+        "status": "passed",
+        "duration": 2,
+        "start": 1796071164669,
+        "stop": 1796071164672,
+        "extra": {
+          "mintswarm.gate": {
+            "command": "true",
+            "exitCode": 0,
+            "timedOut": false,
+            "timeoutSeconds": 60
+          }
+        }
+      },
+      {
+        "name": "fail-output",
+        "status": "failed",
+        "duration": 2,
+        "start": 1796071164672,
+        "stop": 1796071164675,
+        "stdout": [
+          "something broke"
+        ],
+        "message": "exit code 3",
+        "trace": "something broke",
+        "extra": {
+          "mintswarm.gate": {
+            "command": "echo 'something broke' >&2; exit 3",
+            "exitCode": 3,
+            "timedOut": false,
+            "timeoutSeconds": 60
+          }
+        }
+      },
+      {
+        "name": "fail-silent",
+        "status": "failed",
+        "duration": 2,
+        "start": 1796071164675,
+        "stop": 1796071164677,
+        "message": "exit code 1",
+        "extra": {
+          "mintswarm.gate": {
+            "command": "exit 1",
+            "exitCode": 1,
+            "timedOut": false,
+            "timeoutSeconds": 60
+          }
+        }
+      },
+      {
+        "name": "time-out",
+        "status": "failed",
+        "duration": 503,
+        "start": 1796071164677,
+        "stop": 1796071165181,
+        "stdout": [
+          "waiting"
+        ],
+        "message": "timed out after 0.5 s",
+        "trace": "waiting",
+        "rawStatus": "timeout",
+        "extra": {
+          "mintswarm.gate": {
+            "command": "echo waiting; sleep 5",
+            "exitCode": null,
+            "timedOut": true,
+            "timeoutSeconds": 0.5
+          }
+        }
+      },
+      {
+        "name": "default-timeout",
+        "status": "passed",
+        "duration": 2,
+        "start": 1796071165181,
+        "stop": 1796071165184,
+        "stdout": [
+          "done"
+        ],
+        "extra": {
+          "mintswarm.gate": {
+            "command": "echo done",
+            "exitCode": 0,
+            "timedOut": false,
+            "timeoutSeconds": 1800
+          }
+        }
+      }
+    ]
+  }
+}

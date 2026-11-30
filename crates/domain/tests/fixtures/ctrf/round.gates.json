@@ -1,0 +1,33 @@
+{
+  "gates": [
+    {
+      "name": "pass-output",
+      "command": "printf 'line one\\nline two\\n'",
+      "timeout": 60
+    },
+    {
+      "name": "pass-silent",
+      "command": "true",
+      "timeout": 60
+    },
+    {
+      "name": "fail-output",
+      "command": "echo 'something broke' >&2; exit 3",
+      "timeout": 60
+    },
+    {
+      "name": "fail-silent",
+      "command": "exit 1",
+      "timeout": 60
+    },
+    {
+      "name": "time-out",
+      "command": "echo waiting; sleep 5",
+      "timeout": 0.5
+    },
+    {
+      "name": "default-timeout",
+      "command": "echo done"
+    }
+  ]
+}
