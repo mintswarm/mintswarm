@@ -53,7 +53,13 @@ a second. A unit, a `.fingerprint/<name>-<hash>` directory, was used when
 the newest access or modification time of it and its files is not older.
 Each unused hash no used unit shares is removed whole: its `.fingerprint`
 and `build` directories and the `deps` and `examples` entries named
-`<anything>-<hash>`, whole or followed by `.`. So is a regular file at the
+`<anything>-<hash>`, whole or followed by `.`. So is each such `build`,
+`deps` or `examples` entry whose hashes name no used unit, such as one whose
+unit is gone, when the newest access or modification time of it (and of its
+own entries, for a directory) is older, and each `deps` `*.rcgu.o` object
+file, whatever its hash, whose newest access or modification time is older:
+incremental builds leave them, and with incremental compilation off no build
+reads or writes them. So is a regular file at the
 top of the profile directory that shares its inode with one of those removed
 `build`, `deps` or `examples` files, whatever its times. So are `incremental`'s
 entries older than the start, and the other
@@ -377,6 +383,15 @@ def last_use(st: os.stat_result, with_change: bool = False) -> int:
     return max(st.st_atime_ns, st.st_mtime_ns, st.st_ctime_ns if with_change else 0)
 
 
+def entry_use(entry: os.DirEntry) -> int:
+    """The newest access or modification time of entry and, for a directory, of its own entries."""
+    newest = last_use(entry.stat(follow_symlinks=False))
+    if entry.is_dir(follow_symlinks=False):
+        for child in os.scandir(entry.path):
+            newest = max(newest, last_use(child.stat(follow_symlinks=False)))
+    return newest
+
+
 def remove(path: Path) -> int:
     """Remove path, a file or a whole directory; return the bytes it held."""
     try:
@@ -433,7 +448,12 @@ def prune_profile(profile: Path, floor: int, reset: dict) -> tuple:
         if not folder.is_dir():
             continue
         for entry in os.scandir(folder):
-            if set(HASHED.findall(entry.name)) & stale:
+            hashes = set(HASHED.findall(entry.name))
+            # an orphan: its hash names no kept unit, as when its unit is gone, and it is older than the start
+            orphan = hashes and not hashes & used and entry_use(entry) < floor
+            # an object file an incremental build left: with incremental compilation off no build reads it
+            leftover = keyed == "deps" and entry.name.endswith(".rcgu.o") and entry_use(entry) < floor
+            if hashes & stale or orphan or leftover:
                 if entry.is_file(follow_symlinks=False):
                     st = entry.stat(follow_symlinks=False)
                     pruned_inodes.add((st.st_dev, st.st_ino))

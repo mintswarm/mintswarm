@@ -9,8 +9,10 @@ dependency-free crate (a lib, a bin and an `extra` feature) with an empty
 [workspace] table, its own .cargo/config.toml with target-dir build/target,
 so that it never builds into or prunes the worktree's own target, and
 .mintswarm/job/inputs/gates.json. run-gates.py runs there with
-CARGO_TARGET_DIR removed and CARGO_INCREMENTAL=1 set, which its gates must
-override. The cases:
+CARGO_TARGET_DIR and CARGO_BUILD_TARGET_DIR removed and CARGO_INCREMENTAL=1
+set, which its gates must override. Before any case, `cargo metadata` in the
+fixture must name the fixture's own build/target as the target directory;
+otherwise no case runs and the self-test fails. The cases:
 
     1  a round on an empty target leaves debug/incremental absent or empty
     2  after a seed build with --features extra and incremental compilation,
@@ -22,7 +24,9 @@ override. The cases:
        regular file by its access or modification time, anything else also
        by its change time); a regular file planted at the profile root with old access
        and modification times is removed, and so are a profile-root hard link
-       to one of the seed's deps files and that deps file
+       to one of the seed's deps files and that deps file, and so are an
+       old deps file and an old build directory planted with a hash no unit has,
+       and an old deps/*.rcgu.o planted with a used unit's hash, whose .rlib stays
     3  two more such rounds compile nothing, keep the names in the profile
        directory, its fingerprint and its deps, and report removed 0 units
     4  in-process, with atime_works patched to False, a round removes nothing
@@ -90,6 +94,9 @@ mod tests {
 MAIN = 'fn main() {\n    println!("{}", fixture::value());\n}\n'
 ROUND = ["cargo build", "cargo test --no-run", "false"]
 COMPILING = re.compile(r"^\s*Compiling ", re.MULTILINE)
+# the environment's ways to move Cargo's target directory, which the fixture's builds must not inherit
+TARGET_VARS = {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"}
+ORPHAN = "0123456789abcdef"
 
 
 class Failed(Exception):
@@ -102,7 +109,7 @@ def expect(condition: bool, message: str) -> None:
 
 
 def child_env() -> dict:
-    env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+    env = {k: v for k, v in os.environ.items() if k not in TARGET_VARS}
     env["CARGO_INCREMENTAL"] = "1"
     return env
 
@@ -144,6 +151,19 @@ class Fixture:
 
     def cargo(self, *args: str) -> None:
         subprocess.run(["cargo", *args, "-q"], cwd=self.root, env=child_env(), check=True, stdin=subprocess.DEVNULL)
+
+    def target(self) -> Path:
+        """The target directory Cargo resolves for the fixture, by `cargo metadata` there."""
+        proc = subprocess.run(
+            ["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"],
+            cwd=self.root,
+            env=child_env(),
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        return Path(json.loads(proc.stdout)["target_directory"]).resolve()
 
     def names(self, folder: str) -> set:
         path = self.profile / folder
@@ -231,6 +251,25 @@ def case_prune(fixture: Fixture) -> None:
     # an uplift hard-linking a deps file the round prunes: the prune of that file sets their shared ctime
     uplift = fixture.profile / "seeduplift"
     os.link(linked, uplift)
+    # orphans: hash-named entries whose hash no unit has, older than the start
+    orphans = [fixture.profile / "deps" / f"liborphan-{ORPHAN}.rlib", fixture.profile / "build" / f"orphan-{ORPHAN}"]
+    orphans[0].write_bytes(b"orphan")
+    (orphans[1] / "out").mkdir(parents=True)
+    # a leftover incremental object file next to a unit the round uses
+    used_hash = next(
+        (
+            n.rsplit("-", 1)[1]
+            for n in earlier
+            if (fixture.profile / "deps" / f"libfixture-{n.rsplit('-', 1)[1]}.rlib").exists()
+        ),
+        None,
+    )
+    expect(used_hash is not None, "case 1 left no libfixture rlib")
+    used_rlib = fixture.profile / "deps" / f"libfixture-{used_hash}.rlib"
+    leftover = fixture.profile / "deps" / f"fixture-{used_hash}.0abc123.rcgu.o"
+    leftover.write_bytes(b"object")
+    for path in (orphans[1] / "out", *orphans, leftover):
+        os.utime(path, ns=(old, old))
     time.sleep(1.1)
     before = fixture.tree()
     code, output, report = fixture.round(ROUND)
@@ -239,10 +278,17 @@ def case_prune(fixture: Fixture) -> None:
         expect_skipped(fixture, output, before)
         stale.unlink()
         uplift.unlink()
+        orphans[0].unlink()
+        shutil.rmtree(orphans[1])
+        leftover.unlink()
         return
     expect(not stale.exists(), "the stale profile-root file stale.d survived the round")
     expect(not linked.exists(), f"the seeded deps file {linked.name} survived the round")
     expect(not uplift.exists(), f"the uplift seeduplift of {linked.name} survived the round")
+    for path in orphans:
+        expect(not path.exists(), f"the orphan {path.parent.name}/{path.name} survived the round")
+    expect(not leftover.exists(), f"the old object file deps/{leftover.name} survived the round")
+    expect(used_rlib.exists(), f"the used unit's deps/{used_rlib.name} was removed")
     line = prune_line(output)
     expect(re.match(r"build prune: removed [1-9]\d* units", line), line)
     survived = seeded & fixture.names(".fingerprint")
@@ -353,6 +399,10 @@ def main() -> int:
     failed = 0
     try:
         fixture = Fixture(root / "repo")
+        target = fixture.target()
+        if target != (fixture.root / "build" / "target").resolve():
+            print(f"FAIL  the fixture's target directory is {target}, outside the fixture: no case runs")
+            return 1
         fixture.atime = load_module().atime_works(fixture.root)
         if not fixture.atime:
             print("note  no access times on the fixture's filesystem: cases 2 and 3 run in skip mode")
