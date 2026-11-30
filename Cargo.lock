@@ -1210,6 +1210,7 @@ dependencies = [
 name = "mintswarm-github"
 version = "0.1.0"
 dependencies = [
+ "hmac",
  "jsonwebtoken",
  "mintswarm-config",
  "mintswarm-domain",
@@ -1217,6 +1218,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",

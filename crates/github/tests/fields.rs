@@ -929,3 +929,99 @@ async fn the_state_field_ref_refuses_an_unlisted_value() {
     assert_eq!(error, FieldError::Field(FieldFinding::OptionUnmapped));
     assert!(responder.requests().is_empty());
 }
+
+/// Issue field values with a single-select `msw-state`, a text `Notes` and an empty `Owner`.
+const NAMED_VALUES: &str = r#"[
+  {"issue_field_id": 301, "issue_field_name": "msw-state", "data_type": "single_select",
+   "value": "ready", "single_select_option": {"id": 3001, "name": "ready", "color": "green"}},
+  {"issue_field_id": 302, "issue_field_name": "Notes", "data_type": "text",
+   "value": "waiting on the board"},
+  {"issue_field_id": 303, "issue_field_name": "Owner", "data_type": "text", "value": ""}
+]"#;
+
+#[tokio::test]
+async fn read_named_returns_a_single_select_option_s_name() {
+    let responder = Responder::start().await;
+    responder.reply(200, NAMED_VALUES);
+    let client = client(&responder);
+    let read = client.pass(&token()).read_named(ISSUE, "msw-state").await;
+    assert_eq!(read, Ok(Some(String::from("ready"))));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, VALUES_PATH);
+}
+
+#[tokio::test]
+async fn read_named_returns_a_text_value() {
+    let responder = Responder::start().await;
+    responder.reply(200, NAMED_VALUES);
+    let client = client(&responder);
+    let read = client.pass(&token()).read_named(ISSUE, "Notes").await;
+    assert_eq!(read, Ok(Some(String::from("waiting on the board"))));
+}
+
+#[tokio::test]
+async fn read_named_without_that_field_is_none() {
+    let responder = Responder::start().await;
+    responder.reply(200, NAMED_VALUES);
+    let client = client(&responder);
+    let read = client.pass(&token()).read_named(ISSUE, "Priority").await;
+    assert_eq!(read, Ok(None));
+}
+
+#[tokio::test]
+async fn read_named_of_an_empty_value_is_none() {
+    let responder = Responder::start().await;
+    responder.reply(200, NAMED_VALUES);
+    let client = client(&responder);
+    let read = client.pass(&token()).read_named(ISSUE, "Owner").await;
+    assert_eq!(read, Ok(None));
+}
+
+#[tokio::test]
+async fn read_named_of_values_that_are_not_a_list_is_transport() {
+    let responder = Responder::start().await;
+    responder.reply(200, r#"{"message": "not a list"}"#);
+    let client = client(&responder);
+    let read = client.pass(&token()).read_named(ISSUE, "msw-state").await;
+    assert!(matches!(read, Err(FieldError::Transport(_))), "{read:?}");
+}
+
+#[tokio::test]
+async fn named_reads_and_the_field_id_share_one_request_in_a_pass() {
+    let responder = Responder::start().await;
+    responder.reply(200, NAMED_VALUES);
+    let client = client(&responder);
+    let pass = client.pass(&token());
+    assert_eq!(
+        pass.read_named(ISSUE, "msw-state").await,
+        Ok(Some(String::from("ready")))
+    );
+    assert_eq!(
+        pass.read_named(ISSUE, "Notes").await,
+        Ok(Some(String::from("waiting on the board")))
+    );
+    assert_eq!(pass.issue_field_id(ISSUE, "msw-state").await, Ok(Some(301)));
+    assert_eq!(responder.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_second_pass_of_named_reads_revalidates_with_the_etag() {
+    let responder = Responder::start().await;
+    responder.reply_with(200, &[("ETag", "\"n1\"")], NAMED_VALUES);
+    responder.reply_with(304, &[("ETag", "\"n1\"")], "");
+    let client = client(&responder);
+    assert_eq!(
+        client.pass(&token()).read_named(ISSUE, "msw-state").await,
+        Ok(Some(String::from("ready")))
+    );
+    assert_eq!(
+        client.pass(&token()).read_named(ISSUE, "Notes").await,
+        Ok(Some(String::from("waiting on the board")))
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].header("if-none-match"), None);
+    assert_eq!(requests[1].header("if-none-match"), Some("\"n1\""));
+}

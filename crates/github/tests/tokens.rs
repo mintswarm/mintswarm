@@ -431,3 +431,132 @@ async fn a_server_error_on_mint_is_retried() {
     );
     assert_eq!(requests, [lookup.clone(), lookup, mint.clone(), mint]);
 }
+
+const APP_ID: u64 = 987_654;
+
+/// A client acting as the App [`APP_ID`], with the test key given in memory: no App
+/// configuration, key store or tools exist for it.
+async fn setup_in_memory(key: &[u8]) -> (TokenClient, Responder) {
+    capture();
+    let server = Responder::start().await;
+    let client = TokenClient::with_app_key(
+        server.base.clone(),
+        APP_ID,
+        mintswarm_github::SecretBytes::new(key.to_vec()),
+        Clock::from_fn(|| NOW),
+    )
+    .unwrap()
+    .with_retry(RetryPolicy {
+        attempts: 1,
+        ..RetryPolicy::default()
+    });
+    (client, server)
+}
+
+#[tokio::test]
+async fn an_in_memory_key_mints_by_the_installation_then_the_access_tokens() {
+    let (client, server) = setup_in_memory(&support::key_pair().private_pem).await;
+    script_mint(&server, TOKEN);
+    let token = client
+        .token("mintswarm", "mintswarm", &contents_read())
+        .await
+        .unwrap();
+    assert_eq!(token.expose(), TOKEN);
+    assert_eq!(token.expires_at(), NOW + 3600);
+    let requests: Vec<_> = server
+        .requests()
+        .into_iter()
+        .map(|request| (request.method, request.path))
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            (
+                String::from("GET"),
+                String::from("/repos/mintswarm/mintswarm/installation"),
+            ),
+            (
+                String::from("POST"),
+                String::from("/app/installations/4242/access_tokens"),
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_in_memory_key_signs_a_jwt_issued_by_the_app_id() {
+    let (client, server) = setup_in_memory(&support::key_pair().private_pem).await;
+    script_mint(&server, TOKEN);
+    client
+        .token("mintswarm", "mintswarm", &contents_read())
+        .await
+        .unwrap();
+    let issuer = APP_ID.to_string();
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.validate_exp = false;
+    validation.set_issuer(&[issuer.as_str()]);
+    let key = DecodingKey::from_rsa_pem(&support::key_pair().public_pem).unwrap();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let jwt = request
+            .header("authorization")
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap();
+        let claims = jsonwebtoken::decode::<Claims>(jwt, &key, &validation)
+            .unwrap()
+            .claims;
+        assert_eq!(claims.iss, issuer);
+        assert_eq!((claims.iat, claims.exp), (NOW - 60, NOW + 540));
+    }
+}
+
+#[tokio::test]
+async fn an_in_memory_key_s_token_is_cached() {
+    let (client, server) = setup_in_memory(&support::key_pair().private_pem).await;
+    script_mint(&server, TOKEN);
+    let first = client
+        .token("mintswarm", "mintswarm", &contents_read())
+        .await
+        .unwrap();
+    let second = client
+        .token("mintswarm", "mintswarm", &contents_read())
+        .await
+        .unwrap();
+    assert_eq!(second, first);
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_malformed_in_memory_key_is_refused_before_any_request() {
+    let (client, server) = setup_in_memory(b"-----BEGIN PRIVATE KEY-----\nnot a key\n").await;
+    let error = client
+        .token("mintswarm", "mintswarm", &contents_read())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TokenError::Jwt(_)), "{error}");
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn no_debug_of_an_in_memory_client_shows_the_key_or_the_token() {
+    let private_pem = &support::key_pair().private_pem;
+    let (client, server) = setup_in_memory(private_pem).await;
+    script_mint(&server, TOKEN);
+    client
+        .token("mintswarm", "mintswarm", &contents_read())
+        .await
+        .unwrap();
+    let pem = String::from_utf8_lossy(private_pem);
+    let key_line = pem
+        .lines()
+        .find(|line| !line.starts_with("-----") && !line.is_empty())
+        .unwrap();
+    for text in [format!("{client:?}"), format!("{client:#?}")] {
+        assert!(text.contains(&APP_ID.to_string()), "{text}");
+        assert!(!text.contains("PRIVATE KEY"), "{text}");
+        assert!(!text.contains(key_line), "{text}");
+        assert!(!text.contains(TOKEN), "{text}");
+        assert!(!text.contains("T0kenSecret"), "{text}");
+    }
+}

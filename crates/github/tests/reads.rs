@@ -14,8 +14,8 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
-    Exhausted, Failure, GitHubReads, IssueQuery, IssueState, Kinds, NOTE_MARKER, ReadError,
-    RetryPolicy, STEER_MARKER, Token, comment_mark,
+    Exhausted, Failure, GitHubReads, IssueQuery, IssueState, IssueSummary, Kinds, NOTE_MARKER,
+    ReadError, RetryPolicy, STEER_MARKER, Token, comment_mark,
 };
 use support::{Request, Responder};
 
@@ -1342,4 +1342,241 @@ async fn a_listing_for_a_label_holding_a_comma_is_refused_before_anything_is_sen
         "{error:?}"
     );
     assert!(responder.requests().is_empty());
+}
+
+/// One issue as an issue listing shows it, with marker strings in its title, body and logins.
+fn summary_issue(number: u64) -> serde_json::Value {
+    serde_json::json!({
+        "id": 4_000_000 + number,
+        "number": number,
+        "title": "TITLE-MARKER",
+        "body": "BODY-MARKER",
+        "state": "open",
+        "html_url": format!("https://github.com/acme/widgets/issues/{number}"),
+        "user": { "login": "author-login-marker", "id": 1, "type": "User" },
+        "labels": [{ "id": 11, "name": "mintswarm" }],
+        "assignees": [],
+        "created_at": "2026-11-25T09:00:00Z",
+        "updated_at": "2026-11-26T09:50:00Z",
+        "closed_at": null,
+    })
+}
+
+/// The summaries of a one-page listing answering with `issues`.
+async fn summaries(issues: &[serde_json::Value]) -> Result<Vec<IssueSummary>, ReadError> {
+    let responder = Responder::start().await;
+    responder.reply(200, serde_json::Value::from(issues.to_vec()).to_string());
+    client(&responder)
+        .list_issue_summaries(&token(), &open_query())
+        .await
+}
+
+/// The one summary of a listing answering with `issue` alone.
+async fn summary(issue: serde_json::Value) -> IssueSummary {
+    let mut summaries = summaries(&[issue]).await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    summaries.remove(0)
+}
+
+fn open_query() -> IssueQuery {
+    IssueQuery {
+        state: IssueState::Open,
+        since: None,
+        labels: Vec::new(),
+        creator: None,
+    }
+}
+
+#[tokio::test]
+async fn a_summary_carries_exactly_its_fields() {
+    let mut issue = summary_issue(204);
+    issue["state"] = "closed".into();
+    issue["labels"] = serde_json::json!([{ "id": 11, "name": "mintswarm" }, "component:core"]);
+    issue["assignees"] = serde_json::json!([{ "login": "zmij", "id": 2, "type": "User" }]);
+    issue["closed_at"] = "2026-11-27T11:00:00Z".into();
+    issue["issue_dependencies_summary"] =
+        serde_json::json!({ "blocked_by": 2, "total_blocked_by": 3 });
+    assert_eq!(
+        summary(issue).await,
+        IssueSummary {
+            number: IssueNumber(204),
+            open: false,
+            labels: vec!["mintswarm".to_owned(), "component:core".to_owned()],
+            person_assigned: true,
+            updated_at: "2026-11-26T09:50:00Z".to_owned(),
+            closed_at: Some("2026-11-27T11:00:00Z".to_owned()),
+            blocked_by: 3,
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_summary_is_open_only_in_the_open_state() {
+    assert!(summary(summary_issue(1)).await.open);
+    let mut closed = summary_issue(2);
+    closed["state"] = "closed".into();
+    assert!(!summary(closed).await.open);
+}
+
+#[tokio::test]
+async fn a_summary_reads_labels_as_objects_and_as_names() {
+    let mut issue = summary_issue(3);
+    issue["labels"] = serde_json::json!([{ "id": 11, "name": "a" }, "b", { "name": "c" }]);
+    assert_eq!(summary(issue).await.labels, ["a", "b", "c"]);
+    let mut none = summary_issue(4);
+    none["labels"] = serde_json::json!([]);
+    assert!(summary(none).await.labels.is_empty());
+}
+
+#[tokio::test]
+async fn a_summary_has_a_person_assigned_only_for_an_assignee_that_is_not_a_bot() {
+    let person = serde_json::json!({ "login": "zmij", "id": 2, "type": "User" });
+    let bot_by_type = serde_json::json!({ "login": "keeper", "id": 3, "type": "Bot" });
+    let bot_by_login =
+        serde_json::json!({ "login": "mintswarm-dev-bee[bot]", "id": 4, "type": "User" });
+    for (assignees, expected) in [
+        (serde_json::json!([person.clone()]), true),
+        (
+            serde_json::json!([bot_by_type.clone(), person.clone()]),
+            true,
+        ),
+        (serde_json::json!([bot_by_type, bot_by_login]), false),
+        (serde_json::json!([]), false),
+        (serde_json::Value::Null, false),
+    ] {
+        let mut issue = summary_issue(5);
+        issue["assignees"] = assignees.clone();
+        assert_eq!(
+            summary(issue).await.person_assigned,
+            expected,
+            "{assignees}"
+        );
+    }
+    let mut missing = summary_issue(6);
+    missing.as_object_mut().unwrap().remove("assignees");
+    assert!(!summary(missing).await.person_assigned);
+}
+
+#[tokio::test]
+async fn a_summary_carries_its_update_time() {
+    let mut issue = summary_issue(7);
+    issue["updated_at"] = "2026-11-29T23:59:59Z".into();
+    assert_eq!(summary(issue).await.updated_at, "2026-11-29T23:59:59Z");
+}
+
+#[tokio::test]
+async fn a_summary_carries_its_close_time_or_none() {
+    let mut closed = summary_issue(8);
+    closed["state"] = "closed".into();
+    closed["closed_at"] = "2026-11-28T08:00:00Z".into();
+    assert_eq!(
+        summary(closed).await.closed_at.as_deref(),
+        Some("2026-11-28T08:00:00Z")
+    );
+    assert_eq!(summary(summary_issue(9)).await.closed_at, None);
+}
+
+#[tokio::test]
+async fn a_summary_carries_its_blocked_by_total_or_zero() {
+    let mut blocked = summary_issue(10);
+    blocked["issue_dependencies_summary"] = serde_json::json!({
+        "blocked_by": 1, "total_blocked_by": 2, "blocking": 0, "total_blocking": 0
+    });
+    assert_eq!(summary(blocked).await.blocked_by, 2);
+    assert_eq!(summary(summary_issue(11)).await.blocked_by, 0);
+}
+
+#[tokio::test]
+async fn summaries_drop_pull_requests() {
+    let mut pull = summary_issue(12);
+    pull["pull_request"] = serde_json::json!({
+        "url": "https://api.github.com/repos/acme/widgets/pulls/12", "merged_at": null
+    });
+    let mut not_a_pull = summary_issue(13);
+    not_a_pull["pull_request"] = serde_json::Value::Null;
+    let numbers: Vec<u64> = summaries(&[pull, not_a_pull, summary_issue(14)])
+        .await
+        .unwrap()
+        .iter()
+        .map(|summary| summary.number.0)
+        .collect();
+    assert_eq!(numbers, [13, 14]);
+}
+
+#[tokio::test]
+async fn a_summary_with_a_time_in_another_form_is_refused() {
+    for (key, value) in [
+        ("updated_at", "2026-11-26 09:50:00"),
+        ("updated_at", "2026-11-26T09:50:00.000Z"),
+        ("closed_at", "yesterday"),
+    ] {
+        let mut issue = summary_issue(15);
+        issue[key] = value.into();
+        let error = summaries(&[issue]).await.unwrap_err();
+        assert!(
+            matches!(error, ReadError::Unexpected { .. }),
+            "{key}={value}: {error:?}"
+        );
+    }
+    let mut missing = summary_issue(16);
+    missing.as_object_mut().unwrap().remove("updated_at");
+    assert!(matches!(
+        summaries(&[missing]).await,
+        Err(ReadError::Unexpected { .. })
+    ));
+}
+
+#[tokio::test]
+async fn the_summary_listing_sends_its_query() {
+    let responder = Responder::start().await;
+    responder.reply(200, "[]");
+    let query = IssueQuery {
+        state: IssueState::All,
+        since: Some("2026-11-26T09:00:00Z".to_owned()),
+        labels: vec!["mintswarm".to_owned(), "component:domain".to_owned()],
+        creator: None,
+    };
+    let summaries = client(&responder)
+        .list_issue_summaries(&token(), &query)
+        .await
+        .unwrap();
+    assert!(summaries.is_empty());
+    let requests = responder.requests();
+    assert_eq!(
+        paths(&requests),
+        vec![format!(
+            "{LIST_PATH}?state=all&since=2026-11-26T09%3A00%3A00Z\
+             &labels=mintswarm,component%3Adomain&per_page=100&page=1"
+        )]
+    );
+    assert_token_only_in_authorization(&requests);
+}
+
+#[tokio::test]
+async fn a_summary_listing_for_a_label_holding_a_comma_is_refused_before_anything_is_sent() {
+    let responder = Responder::start().await;
+    let mut query = open_query();
+    query.labels.push("needs input, urgent".to_owned());
+    let error = client(&responder)
+        .list_issue_summaries(&token(), &query)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ReadError::CommaInLabel { .. }), "{error:?}");
+    assert!(responder.requests().is_empty());
+}
+
+#[tokio::test]
+async fn no_summary_holds_a_title_body_or_login() {
+    let mut issue = summary_issue(17);
+    issue["assignees"] =
+        serde_json::json!([{ "login": "assignee-login-marker", "id": 2, "type": "User" }]);
+    let text = format!("{:?}", summary(issue).await);
+    for marker in [
+        "TITLE-MARKER",
+        "BODY-MARKER",
+        "author-login-marker",
+        "assignee-login-marker",
+    ] {
+        assert!(!text.contains(marker), "{text} shows {marker}");
+    }
 }

@@ -3,8 +3,10 @@
 //! tokens narrowed to one repository and the permissions each use asks for, each at read or
 //! write level.
 //! The App's private key is read from the key store its configuration names, for each JWT, and
-//! dropped after signing. [`FieldClient`] and [`GitHubFieldCatalogue`] read and write a role's
-//! issue field or labels with a token their caller passes in.
+//! dropped after signing; or [`TokenClient::with_app_key`] holds it in memory as
+//! [`SecretBytes`], with the App id as the JWT's issuer. [`FieldClient`] and
+//! [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
+//! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
 //!
 //! [`GitHubReads`] is the read-only view of one repository, design §9 "Reads and writes":
 //! issues with their comments since a cursor, an issue's parent and its sub-issue links, a
@@ -13,7 +15,10 @@
 //! clock at its first reply, issue artifacts, and pull requests with their reviews, review
 //! comments, review threads (a read-only GraphQL query), requested reviewers and changed files,
 //! and the check runs, check suites and statuses on a commit, paged, revalidated with ETags and
-//! paused by `retry-after`. [`comment_mark`] tells steers and notes from other comments.
+//! paused by `retry-after`. [`GitHubReads::list_issue_summaries`] and
+//! [`GitHubReads::list_pulls`] list issues and pull requests as [`IssueSummary`] and
+//! [`PullSummary`], which carry no title, body or login. [`comment_mark`] tells steers and notes
+//! from other comments.
 //! [`GitHubRepoReads`] reads a branch's head, the default branch's name, a file's bytes or text
 //! and the CODEOWNERS file in force at a commit through the same GET path, so the plane needs no
 //! clone.
@@ -34,6 +39,9 @@
 //! [`GitHubReads::read_assignees`] and [`GitHubReads::read_assigned_events`] read an issue's
 //! assignees and its [`AssignedEvent`]s, and [`releasable`] names the assignments the plane's own
 //! logins, or the App one of them acts as, made, keeping those a person made.
+//!
+//! [`verify`] checks a webhook delivery's `X-Hub-Signature-256` against the [`WebhookSecret`]
+//! in constant time, giving a [`Verdict`]; the `signature` module holds the check.
 //!
 //! Every request goes through one retry layer: a transient failure is retried within a
 //! [`RetryPolicy`], with bounded, jittered backoff and the waits a rate limit names, and a call
@@ -56,6 +64,7 @@ mod repo;
 mod rest;
 mod retry;
 mod secret;
+mod signature;
 mod status;
 mod token;
 mod writes;
@@ -71,14 +80,16 @@ pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use merges::{MergeClient, MergeError};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
+pub use pulls::{PullState, PullSummary};
 pub use reads::{
-    GitHubReads, IssueList, IssueQuery, IssueState, KindSource, Kinds, MAX_PAGES, NOTE_MARKER,
-    PER_PAGE, ReadError, STEER_MARKER, comment_mark,
+    GitHubReads, IssueList, IssueQuery, IssueState, IssueSummary, KindSource, Kinds, MAX_PAGES,
+    NOTE_MARKER, PER_PAGE, ReadError, STEER_MARKER, comment_mark,
 };
 pub use repo::{GitHubRepoReads, is_commit_id};
 pub use rest::ClientError;
 pub use retry::SECONDARY_LIMIT_WAIT;
 pub use secret::{SecretBytes, Token};
+pub use signature::{Verdict, WebhookSecret, parse_signature, verify};
 pub use status::{StatusClient, StatusError, StatusPass};
 pub use token::{
     Access, CONNECT_TIMEOUT, Clock, GITHUB_API, Permissions, REFRESH_MARGIN_SECS, REQUEST_TIMEOUT,

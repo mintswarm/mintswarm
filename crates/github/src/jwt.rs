@@ -32,12 +32,18 @@ struct Claims<'a> {
 
 /// Signs an App JWT for `config` with the private key `key`, at the Unix time `now`.
 pub fn app_jwt(config: &AppConfig, key: &SecretBytes, now: u64) -> Result<Token, JwtError> {
+    sign_jwt(&config.client_id, key, now)
+}
+
+/// Signs an App JWT issued by `iss`, the App's client id or App id, with the private key `key`,
+/// at the Unix time `now`.
+pub(crate) fn sign_jwt(iss: &str, key: &SecretBytes, now: u64) -> Result<Token, JwtError> {
     let key = EncodingKey::from_rsa_pem(key.expose()).map_err(|_| JwtError::Key)?;
     let exp = now + JWT_LIFETIME_SECS;
     let claims = Claims {
         iat: now.saturating_sub(JWT_BACKDATE_SECS),
         exp,
-        iss: &config.client_id,
+        iss,
     };
     let jwt = jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &key)
         .map_err(|_| JwtError::Sign)?;

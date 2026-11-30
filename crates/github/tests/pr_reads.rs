@@ -11,7 +11,7 @@ use mintswarm_domain::tracker::{
     ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::{GitHubReads, Kinds, ReadError, RetryPolicy, Token};
+use mintswarm_github::{GitHubReads, Kinds, PullState, PullSummary, ReadError, RetryPolicy, Token};
 use serde_json::Value;
 use support::{Request, Responder};
 
@@ -494,4 +494,217 @@ async fn a_changed_file_list_at_the_3000_cap_is_refused() {
         .unwrap_err();
     assert!(matches!(error, ReadError::TooManyPages { .. }), "{error:?}");
     assert_eq!(responder.requests().len(), 30);
+}
+
+const PULLS_PATH: &str = "/repos/acme/widgets/pulls";
+
+/// One pull request as a pull request listing shows it, open and not a draft, with marker
+/// strings in its title, body and logins.
+fn listed_pull(number: u64) -> Value {
+    serde_json::json!({
+        "id": 5_000_000 + number,
+        "number": number,
+        "title": "TITLE-MARKER",
+        "body": "BODY-MARKER",
+        "state": "open",
+        "draft": false,
+        "html_url": format!("https://github.com/acme/widgets/pull/{number}"),
+        "user": { "login": "author-login-marker", "id": 1, "type": "User" },
+        "assignees": [{ "login": "assignee-login-marker", "id": 2, "type": "User" }],
+        "head": { "ref": format!("mintswarm/{number}-branch"), "sha": HEAD },
+        "base": { "ref": "master", "sha": HEAD },
+        "created_at": "2026-11-25T09:00:00Z",
+        "updated_at": "2026-11-26T09:50:00Z",
+        "closed_at": null,
+        "merged_at": null,
+    })
+}
+
+/// The summaries of a one-page listing of `state` answering with `pulls`.
+async fn pull_summaries(state: PullState, pulls: &[Value]) -> Result<Vec<PullSummary>, ReadError> {
+    let responder = Responder::start().await;
+    responder.reply(200, Value::from(pulls.to_vec()).to_string());
+    client(&responder).list_pulls(&token(), state, 1).await
+}
+
+/// The one summary of a listing answering with `pull` alone.
+async fn pull_summary(pull: Value) -> PullSummary {
+    let mut summaries = pull_summaries(PullState::Open, &[pull]).await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    summaries.remove(0)
+}
+
+#[tokio::test]
+async fn a_pull_summary_carries_exactly_its_fields() {
+    let mut pull = listed_pull(401);
+    pull["state"] = "closed".into();
+    pull["merged_at"] = "2026-11-27T10:00:00Z".into();
+    pull["closed_at"] = "2026-11-27T10:00:01Z".into();
+    assert_eq!(
+        pull_summary(pull).await,
+        PullSummary {
+            number: PrNumber(401),
+            head: BranchName("mintswarm/401-branch".to_owned()),
+            state: PullState::Closed,
+            draft: false,
+            merged_at: Some("2026-11-27T10:00:00Z".to_owned()),
+            closed_at: Some("2026-11-27T10:00:01Z".to_owned()),
+            updated_at: "2026-11-26T09:50:00Z".to_owned(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_pull_summary_carries_its_number_and_head_branch() {
+    let summary = pull_summary(listed_pull(402)).await;
+    assert_eq!(summary.number, PrNumber(402));
+    assert_eq!(summary.head, BranchName("mintswarm/402-branch".to_owned()));
+}
+
+#[tokio::test]
+async fn an_open_pull_has_no_close_or_merge_time() {
+    let summary = pull_summary(listed_pull(403)).await;
+    assert_eq!(summary.state, PullState::Open);
+    assert_eq!((summary.merged_at, summary.closed_at), (None, None));
+}
+
+#[tokio::test]
+async fn a_closed_unmerged_pull_has_a_close_time_only() {
+    let mut pull = listed_pull(404);
+    pull["state"] = "closed".into();
+    pull["closed_at"] = "2026-11-28T12:00:00Z".into();
+    let summary = pull_summary(pull).await;
+    assert_eq!(summary.state, PullState::Closed);
+    assert_eq!(summary.merged_at, None);
+    assert_eq!(summary.closed_at.as_deref(), Some("2026-11-28T12:00:00Z"));
+}
+
+#[tokio::test]
+async fn a_merged_pull_has_its_merge_time() {
+    let mut pull = listed_pull(405);
+    pull["state"] = "closed".into();
+    pull["merged_at"] = "2026-11-28T12:30:00Z".into();
+    pull["closed_at"] = "2026-11-28T12:30:00Z".into();
+    let summary = pull_summary(pull).await;
+    assert_eq!(summary.state, PullState::Closed);
+    assert_eq!(summary.merged_at.as_deref(), Some("2026-11-28T12:30:00Z"));
+}
+
+#[tokio::test]
+async fn a_pull_summary_is_a_draft_only_when_it_says_so() {
+    let mut draft = listed_pull(406);
+    draft["draft"] = true.into();
+    assert!(pull_summary(draft).await.draft);
+    assert!(!pull_summary(listed_pull(407)).await.draft);
+    let mut missing = listed_pull(408);
+    missing.as_object_mut().unwrap().remove("draft");
+    assert!(!pull_summary(missing).await.draft);
+}
+
+#[tokio::test]
+async fn a_pull_summary_carries_its_update_time() {
+    let mut pull = listed_pull(409);
+    pull["updated_at"] = "2026-11-29T23:59:59Z".into();
+    assert_eq!(pull_summary(pull).await.updated_at, "2026-11-29T23:59:59Z");
+}
+
+#[tokio::test]
+async fn a_pull_summary_with_an_unknown_state_or_time_is_refused() {
+    for (key, value) in [
+        ("state", Value::from("merged")),
+        ("updated_at", Value::from("2026-11-26 09:50:00")),
+        ("merged_at", Value::from("soon")),
+        ("closed_at", Value::from(42)),
+        ("draft", Value::from("yes")),
+    ] {
+        let mut pull = listed_pull(410);
+        pull[key] = value.clone();
+        let error = pull_summaries(PullState::Open, &[pull]).await.unwrap_err();
+        assert!(
+            matches!(error, ReadError::Unexpected { .. }),
+            "{key}={value}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_pull_listing_sends_its_state_and_newest_first_order() {
+    for (state, name) in [(PullState::Open, "open"), (PullState::Closed, "closed")] {
+        let responder = Responder::start().await;
+        responder.reply(200, "[]");
+        let summaries = client(&responder)
+            .list_pulls(&token(), state, 3)
+            .await
+            .unwrap();
+        assert!(summaries.is_empty());
+        let requests = responder.requests();
+        assert_eq!(
+            paths(&requests),
+            vec![format!(
+                "{PULLS_PATH}?state={name}&sort=updated&direction=desc&per_page=100&page=1"
+            )]
+        );
+        assert_gets_with_the_token(&requests);
+    }
+}
+
+/// A full page of pull requests numbered from `first`.
+fn pulls_page(first: u64) -> String {
+    Value::from((first..first + 100).map(listed_pull).collect::<Vec<_>>()).to_string()
+}
+
+#[tokio::test]
+async fn a_pull_listing_stops_after_max_pages_and_returns_what_it_read() {
+    let responder = Responder::start().await;
+    responder.reply(200, pulls_page(1));
+    responder.reply(200, pulls_page(101));
+    let summaries = client(&responder)
+        .list_pulls(&token(), PullState::Closed, 2)
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 200);
+    assert_eq!(summaries[199].number, PrNumber(200));
+    assert_eq!(
+        paths(&responder.requests()),
+        vec![
+            format!("{PULLS_PATH}?state=closed&sort=updated&direction=desc&per_page=100&page=1"),
+            format!("{PULLS_PATH}?state=closed&sort=updated&direction=desc&per_page=100&page=2"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_short_page_ends_a_pull_listing_before_max_pages() {
+    let responder = Responder::start().await;
+    responder.reply(200, Value::from(vec![listed_pull(1)]).to_string());
+    let summaries = client(&responder)
+        .list_pulls(&token(), PullState::Open, 5)
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(responder.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_pull_listing_of_zero_pages_sends_nothing() {
+    let responder = Responder::start().await;
+    let summaries = client(&responder)
+        .list_pulls(&token(), PullState::Open, 0)
+        .await
+        .unwrap();
+    assert!(summaries.is_empty());
+    assert!(responder.requests().is_empty());
+}
+
+#[tokio::test]
+async fn no_pull_summary_holds_a_title_body_or_login() {
+    let text = format!("{:?}", pull_summary(listed_pull(411)).await);
+    for marker in [
+        "TITLE-MARKER",
+        "BODY-MARKER",
+        "author-login-marker",
+        "assignee-login-marker",
+    ] {
+        assert!(!text.contains(marker), "{text} shows {marker}");
+    }
 }

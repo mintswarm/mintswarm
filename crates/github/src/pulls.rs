@@ -4,6 +4,8 @@
 //! [`GitHubReads::read_pr`] reads the pull with its reviews and checks in one record; the other
 //! reads each read one resource, so a caller can re-read just that one before it acts. Review
 //! threads are read through GraphQL, since REST does not say whether a thread is resolved.
+//! [`GitHubReads::list_pulls`] lists open or closed pull requests as [`PullSummary`]s, most
+//! recently updated first, up to a number of pages.
 
 use serde_json::Value;
 
@@ -16,7 +18,7 @@ use mintswarm_domain::vcs::BranchName;
 
 use crate::reads::{
     GitHubReads, GraphQlReply, MAX_PAGES, PER_PAGE, ReadError, graphql_reply, login_at, opt_str_at,
-    str_at, text_at, u64_at, unexpected, user_is_bot,
+    opt_utc_at, str_at, text_at, u64_at, unexpected, user_is_bot, utc_at,
 };
 use crate::rest::{GRAPHQL_PATH, Reply, path_segment};
 use crate::secret::Token;
@@ -34,6 +36,40 @@ const MAX_PR_FILES: usize = 3000;
 
 // The paged read must be able to reach GitHub's limit, or a cut-off list would come back short.
 const _: () = assert!(MAX_PAGES as usize * PER_PAGE >= MAX_PR_FILES);
+
+/// A pull request's state, as [`GitHubReads::list_pulls`] asks for it and a [`PullSummary`]
+/// shows it. A merged pull request is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullState {
+    Open,
+    Closed,
+}
+
+impl PullState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// A pull request as a listing shows it, without its title, body or any login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullSummary {
+    pub number: PrNumber,
+    /// The head branch, from `head.ref`.
+    pub head: BranchName,
+    pub state: PullState,
+    /// Whether it is a draft; a listing without `draft` reads as not.
+    pub draft: bool,
+    /// When it was merged, as `YYYY-MM-DDTHH:MM:SSZ`; `None` unless it was.
+    pub merged_at: Option<String>,
+    /// When it was closed, as `YYYY-MM-DDTHH:MM:SSZ`; `None` while it is open.
+    pub closed_at: Option<String>,
+    /// When it was last updated, as `YYYY-MM-DDTHH:MM:SSZ`.
+    pub updated_at: String,
+}
 
 impl GitHubReads {
     /// Pull request `pr`: its head, state, mergeable state and requested reviewers, its
@@ -295,6 +331,28 @@ impl GitHubReads {
             .collect()
     }
 
+    /// The pull requests in `state`, most recently updated first, from at most `max_pages`
+    /// pages of [`PER_PAGE`]: a longer list is cut at that bound, not refused. A `max_pages` of 0
+    /// sends nothing, and one above [`MAX_PAGES`] reads [`MAX_PAGES`] pages.
+    pub async fn list_pulls(
+        &self,
+        token: &Token,
+        state: PullState,
+        max_pages: u32,
+    ) -> Result<Vec<PullSummary>, ReadError> {
+        let path = format!(
+            "{}/pulls?state={}&sort=updated&direction=desc",
+            self.repo_path(),
+            state.as_str()
+        );
+        let endpoint = format!("GET {path}");
+        self.get_paged_upto(token, &path, max_pages)
+            .await?
+            .iter()
+            .map(|pull| map_pull_summary(pull, &endpoint))
+            .collect()
+    }
+
     fn pull_path(&self, pr: &PrNumber) -> String {
         format!("{}/pulls/{}", self.repo_path(), pr.0)
     }
@@ -302,6 +360,30 @@ impl GitHubReads {
     fn commit_path(&self, sha: &str) -> String {
         format!("{}/commits/{}", self.repo_path(), path_segment(sha))
     }
+}
+
+/// One entry of a pull request listing as a [`PullSummary`].
+fn map_pull_summary(body: &Value, endpoint: &str) -> Result<PullSummary, ReadError> {
+    let head = body.get("head").ok_or_else(|| unexpected(endpoint))?;
+    let state = match str_at(body, "state", endpoint)?.as_str() {
+        "open" => PullState::Open,
+        "closed" => PullState::Closed,
+        _ => return Err(unexpected(endpoint)),
+    };
+    let draft = match body.get("draft") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(draft)) => *draft,
+        Some(_) => return Err(unexpected(endpoint)),
+    };
+    Ok(PullSummary {
+        number: PrNumber(u64_at(body, "number", endpoint)?),
+        head: BranchName(str_at(head, "ref", endpoint)?),
+        state,
+        draft,
+        merged_at: opt_utc_at(body, "merged_at", endpoint)?,
+        closed_at: opt_utc_at(body, "closed_at", endpoint)?,
+        updated_at: utc_at(body, "updated_at", endpoint)?,
+    })
 }
 
 /// Whether the author at `key` is a bot; a missing author is not.

@@ -31,7 +31,7 @@ use mintswarm_domain::tracker::{
 use crate::etag::{ETAG_CACHE_LIMIT, EtagCache};
 use crate::rest::{ClientError, Reply, Rest, check_names, path_segment};
 use crate::secret::Token;
-use crate::token::{Permissions, http_date_to_rfc3339};
+use crate::token::{Permissions, http_date_to_rfc3339, parse_utc};
 
 /// Items asked for per page.
 pub const PER_PAGE: usize = 100;
@@ -229,6 +229,24 @@ pub struct IssueList {
     pub date: String,
 }
 
+/// An issue as a listing shows it, without its title, body or any login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueSummary {
+    pub number: IssueNumber,
+    /// Whether its `state` is `open`.
+    pub open: bool,
+    pub labels: Vec<String>,
+    /// Whether any of its assignees is a person rather than a bot.
+    pub person_assigned: bool,
+    /// When it was last updated, as `YYYY-MM-DDTHH:MM:SSZ`.
+    pub updated_at: String,
+    /// When it was closed, as `YYYY-MM-DDTHH:MM:SSZ`; `None` while it is open or was reopened.
+    pub closed_at: Option<String>,
+    /// How many issues block it, from `issue_dependencies_summary.total_blocked_by`; 0 without
+    /// the summary.
+    pub blocked_by: u64,
+}
+
 /// Reads of one repository with a token its caller passes in: GETs, and read-only GraphQL
 /// queries.
 #[derive(Debug)]
@@ -250,6 +268,14 @@ pub(crate) struct Paged {
     /// The first page's JSON, for the fields beside the list, such as a `total_count`.
     pub first: Arc<Value>,
     pub date: Option<String>,
+}
+
+/// The pages of a list read up to a bound: their items, the first page's body and raw `Date`
+/// header when a page was read, and whether the list goes on after the last page read.
+struct Pages {
+    items: Vec<Value>,
+    first: Option<(Arc<Value>, Option<String>)>,
+    more: bool,
 }
 
 /// One read's JSON and whether the list it is a page of goes on.
@@ -378,6 +404,42 @@ impl GitHubReads {
         token: &Token,
         query: &IssueQuery,
     ) -> Result<IssueList, ReadError> {
+        let path = self.issue_list_path(query)?;
+        let endpoint = format!("GET {path}");
+        let (items, date) = self.get_paged_dated(token, &path, None).await?;
+        let date = date
+            .as_deref()
+            .and_then(http_date_to_rfc3339)
+            .ok_or_else(|| unexpected(&endpoint))?;
+        let issues = items
+            .iter()
+            .filter(|item| item.get("pull_request").is_none_or(Value::is_null))
+            .map(|item| self.map_issue(item, &endpoint).map(|(issue, _)| issue))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(IssueList { issues, date })
+    }
+
+    /// The repository's issues that `query` asks for, without pull requests, each as an
+    /// [`IssueSummary`]: no title, body or login is read. A label holding a comma is
+    /// [`ReadError::CommaInLabel`], and nothing is sent.
+    pub async fn list_issue_summaries(
+        &self,
+        token: &Token,
+        query: &IssueQuery,
+    ) -> Result<Vec<IssueSummary>, ReadError> {
+        let path = self.issue_list_path(query)?;
+        let endpoint = format!("GET {path}");
+        self.get_paged(token, &path, None)
+            .await?
+            .iter()
+            .filter(|item| item.get("pull_request").is_none_or(Value::is_null))
+            .map(|item| map_issue_summary(item, &endpoint))
+            .collect()
+    }
+
+    /// The path of the issue listing `query` asks for. A label holding a comma is
+    /// [`ReadError::CommaInLabel`].
+    fn issue_list_path(&self, query: &IssueQuery) -> Result<String, ReadError> {
         if let Some(label) = query.labels.iter().find(|label| label.contains(',')) {
             return Err(ReadError::CommaInLabel {
                 label: label.clone(),
@@ -399,18 +461,7 @@ impl GitHubReads {
         if let Some(Login(creator)) = &query.creator {
             path.push_str(&format!("&creator={}", path_segment(creator)));
         }
-        let endpoint = format!("GET {path}");
-        let (items, date) = self.get_paged_dated(token, &path, None).await?;
-        let date = date
-            .as_deref()
-            .and_then(http_date_to_rfc3339)
-            .ok_or_else(|| unexpected(&endpoint))?;
-        let issues = items
-            .iter()
-            .filter(|item| item.get("pull_request").is_none_or(Value::is_null))
-            .map(|item| self.map_issue(item, &endpoint).map(|(issue, _)| issue))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(IssueList { issues, date })
+        Ok(path)
     }
 
     /// `issue`'s parent, if it has one, and its sub-issues.
@@ -569,18 +620,7 @@ impl GitHubReads {
     }
 
     fn map_issue(&self, body: &Value, endpoint: &str) -> Result<(Issue, String), ReadError> {
-        let bad = || unexpected(endpoint);
-        let labels = body
-            .get("labels")
-            .and_then(Value::as_array)
-            .ok_or_else(bad)?
-            .iter()
-            .map(|label| match label {
-                Value::String(name) => Some(name.clone()),
-                other => other.get("name").and_then(Value::as_str).map(str::to_owned),
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(bad)?;
+        let labels = labels_at(body, endpoint)?;
         let type_name = body
             .get("type")
             .and_then(|kind| kind.get("name"))
@@ -689,10 +729,47 @@ impl GitHubReads {
         path: &str,
         items: Option<&str>,
     ) -> Result<Paged, ReadError> {
+        let pages = self.get_pages(token, path, items, MAX_PAGES).await?;
+        match pages.first {
+            Some((first, date)) if !pages.more => Ok(Paged {
+                items: pages.items,
+                first,
+                date,
+            }),
+            _ => Err(ReadError::TooManyPages {
+                endpoint: format!("GET {path}"),
+            }),
+        }
+    }
+
+    /// The items of the first `max_pages` pages of the list at `path`, read as
+    /// [`GitHubReads::get_paged`] reads them, without refusing a list that goes on after them.
+    /// A `max_pages` of 0 sends nothing, and one above [`MAX_PAGES`] reads [`MAX_PAGES`] pages.
+    pub(crate) async fn get_paged_upto(
+        &self,
+        token: &Token,
+        path: &str,
+        max_pages: u32,
+    ) -> Result<Vec<Value>, ReadError> {
+        Ok(self
+            .get_pages(token, path, None, max_pages.min(MAX_PAGES))
+            .await?
+            .items)
+    }
+
+    /// Up to `max_pages` pages of the list at `path`, [`PER_PAGE`] a page, as
+    /// [`GitHubReads::get_paged`] describes, and whether the list goes on after them.
+    async fn get_pages(
+        &self,
+        token: &Token,
+        path: &str,
+        items: Option<&str>,
+        max_pages: u32,
+    ) -> Result<Pages, ReadError> {
         let separator = if path.contains('?') { '&' } else { '?' };
         let mut all = Vec::new();
         let mut first = None;
-        for number in 1..=MAX_PAGES {
+        for number in 1..=max_pages {
             let page_path = format!("{path}{separator}per_page={PER_PAGE}&page={number}");
             let (page, date) = self.get_page(token, &page_path).await?;
             let list = match items {
@@ -707,17 +784,17 @@ impl GitHubReads {
                 first = Some((Arc::clone(&page.body), date));
             }
             if last {
-                // Set on page 1 above; the fallback is never taken.
-                let (body, date) = first.unwrap_or((page.body, None));
-                return Ok(Paged {
+                return Ok(Pages {
                     items: all,
-                    first: body,
-                    date,
+                    first,
+                    more: false,
                 });
             }
         }
-        Err(ReadError::TooManyPages {
-            endpoint: format!("GET {path}"),
+        Ok(Pages {
+            items: all,
+            more: first.is_some(),
+            first,
         })
     }
 
@@ -740,6 +817,65 @@ fn map_dependency(body: &Value, endpoint: &str) -> Result<Dependency, ReadError>
         number: IssueNumber(u64_at(body, "number", endpoint)?),
         open: str_at(body, "state", endpoint)? == "open",
     })
+}
+
+/// One entry of an issue listing as an [`IssueSummary`].
+fn map_issue_summary(body: &Value, endpoint: &str) -> Result<IssueSummary, ReadError> {
+    let person_assigned = match body.get("assignees") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(assignees)) => assignees.iter().any(|user| !user_is_bot(user)),
+        Some(_) => return Err(unexpected(endpoint)),
+    };
+    Ok(IssueSummary {
+        number: IssueNumber(u64_at(body, "number", endpoint)?),
+        open: str_at(body, "state", endpoint)? == "open",
+        labels: labels_at(body, endpoint)?,
+        person_assigned,
+        updated_at: utc_at(body, "updated_at", endpoint)?,
+        closed_at: opt_utc_at(body, "closed_at", endpoint)?,
+        blocked_by: summary_total_at(
+            body,
+            "issue_dependencies_summary",
+            "total_blocked_by",
+            endpoint,
+        )?,
+    })
+}
+
+/// The names of the `labels` array, whose entries are label objects or bare names.
+fn labels_at(body: &Value, endpoint: &str) -> Result<Vec<String>, ReadError> {
+    let bad = || unexpected(endpoint);
+    body.get("labels")
+        .and_then(Value::as_array)
+        .ok_or_else(bad)?
+        .iter()
+        .map(|label| match label {
+            Value::String(name) => Some(name.clone()),
+            other => other.get("name").and_then(Value::as_str).map(str::to_owned),
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(bad)
+}
+
+/// The time at `key`, which must be `YYYY-MM-DDTHH:MM:SSZ`.
+pub(crate) fn utc_at(body: &Value, key: &str, endpoint: &str) -> Result<String, ReadError> {
+    let time = str_at(body, key, endpoint)?;
+    parse_utc(&time)
+        .map(|_| time)
+        .ok_or_else(|| unexpected(endpoint))
+}
+
+/// The time at `key`, `None` for `null` or a missing key; any other value must be
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+pub(crate) fn opt_utc_at(
+    body: &Value,
+    key: &str,
+    endpoint: &str,
+) -> Result<Option<String>, ReadError> {
+    match opt_str_at(body, key, endpoint)? {
+        Some(time) if parse_utc(&time).is_none() => Err(unexpected(endpoint)),
+        time => Ok(time),
+    }
 }
 
 pub(crate) fn map_comment(body: &Value, endpoint: &str) -> Result<Comment, ReadError> {

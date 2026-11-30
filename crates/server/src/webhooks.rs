@@ -32,17 +32,17 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_domain::time::civil_from_days;
-use mintswarm_github::{KeyStore, KeyStoreEnv, KeyStoreError, SecretBytes, Tools, read_key};
+use mintswarm_github::{KeyStore, KeyStoreEnv, KeyStoreError, Tools, read_key};
 use serde::Serialize;
 use serde_json::Value;
-use sha2::Sha256;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+
+pub use mintswarm_github::{Verdict, WebhookSecret as Secret, parse_signature, verify};
 
 /// The keeper's path before the role paths, still served as the keeper's. Each role's own path
 /// is this followed by `/` and [`App::name`].
@@ -142,32 +142,6 @@ pub const EVENT_HEADER: &str = "x-github-event";
 /// The variable the secret is read from by default.
 pub const DEFAULT_SECRET_ENV: &str = "MSW_WEBHOOK_SECRET";
 
-/// The webhook secret. Its `Debug` output is redacted, and it has no `Display`.
-#[derive(Clone)]
-pub struct Secret(SecretBytes);
-
-impl Secret {
-    /// Wraps `bytes`, without one trailing `\n` or `\r\n`. `None` when nothing is left.
-    pub fn new(mut bytes: Vec<u8>) -> Option<Self> {
-        if bytes.ends_with(b"\r\n") {
-            bytes.truncate(bytes.len() - 2);
-        } else if bytes.ends_with(b"\n") {
-            bytes.truncate(bytes.len() - 1);
-        }
-        if bytes.is_empty() {
-            None
-        } else {
-            Some(Self(SecretBytes::new(bytes)))
-        }
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Secret").field(&self.0).finish()
-    }
-}
-
 /// Where the webhook secret is read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretSource {
@@ -248,70 +222,6 @@ pub async fn load_secret(
                 from: format!("{} key store {service}/{account}", store.name()),
             })
         }
-    }
-}
-
-/// The outcome of a signature check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// The signature matches the body.
-    Valid,
-    /// There is no signature header.
-    Missing,
-    /// The header is malformed, or its signature does not match.
-    Bad,
-}
-
-impl Verdict {
-    /// The name a rejection is logged under, `None` for [`Verdict::Valid`].
-    fn rejection(self) -> Option<&'static str> {
-        match self {
-            Self::Valid => None,
-            Self::Missing => Some("missing_signature"),
-            Self::Bad => Some("bad_signature"),
-        }
-    }
-}
-
-/// Parses `sha256=<64 hex digits>`, in either case, into the 32 signature bytes.
-pub fn parse_signature(header: &[u8]) -> Option<[u8; 32]> {
-    let hex = header.strip_prefix(b"sha256=")?;
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
-        *byte = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
-    }
-    Some(out)
-}
-
-fn hex_digit(digit: u8) -> Option<u8> {
-    match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        b'A'..=b'F' => Some(digit - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Checks `header`, the `X-Hub-Signature-256` value if there is one, against the HMAC-SHA256
-/// of `body` under `secret`. The comparison is `Mac::verify_slice`, which runs in constant time.
-pub fn verify(secret: &Secret, body: &[u8], header: Option<&[u8]>) -> Verdict {
-    let Some(header) = header else {
-        return Verdict::Missing;
-    };
-    let Some(signature) = parse_signature(header) else {
-        return Verdict::Bad;
-    };
-    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.0.expose()) else {
-        // HMAC takes keys of any length, so this does not happen; refuse rather than accept.
-        return Verdict::Bad;
-    };
-    mac.update(body);
-    match mac.verify_slice(&signature) {
-        Ok(()) => Verdict::Valid,
-        Err(_) => Verdict::Bad,
     }
 }
 

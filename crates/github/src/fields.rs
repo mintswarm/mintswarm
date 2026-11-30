@@ -163,6 +163,39 @@ impl FieldPass<'_> {
             .and_then(|entry| entry.get("issue_field_id").and_then(Value::as_u64)))
     }
 
+    /// The raw value of the field named `name` on `issue`: the first entry of its
+    /// `issue-field-values` whose `issue_field_name` is `name` gives its single-select option's
+    /// name, or else its text `value`. `None` when no entry has that name or its value is empty.
+    ///
+    /// It reads the pass's copy of the values, revalidated with the client's ETag cache, so
+    /// further reads of the issue in the same pass send no second request.
+    pub async fn read_named(
+        &self,
+        issue: IssueNumber,
+        name: &str,
+    ) -> Result<Option<String>, FieldError> {
+        let entries = self.fetch(issue.0, Resource::FieldValues).await?;
+        let entries = entries.as_array().ok_or_else(|| {
+            FieldError::Transport(format!(
+                "GET {}: not the expected JSON",
+                self.client.path(issue.0, Resource::FieldValues)
+            ))
+        })?;
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.get("issue_field_name").and_then(Value::as_str) == Some(name))
+        else {
+            return Ok(None);
+        };
+        let value = entry
+            .get("single_select_option")
+            .and_then(|option| option.get("name"))
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("value").and_then(Value::as_str))
+            .unwrap_or_default();
+        Ok((!value.is_empty()).then(|| value.to_owned()))
+    }
+
     /// Sets the role's field on `issue` to the option `option`, or clears it for `None`.
     ///
     /// `field_id` is the id the caller resolved from the field's name, as for

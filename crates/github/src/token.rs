@@ -14,10 +14,10 @@ use tokio::sync::Mutex;
 use mintswarm_domain::retry::{Exhausted, RetryPolicy};
 
 use crate::config::{AppConfig, ConfigError};
-use crate::jwt::{JwtError, app_jwt};
+use crate::jwt::{JwtError, app_jwt, sign_jwt};
 use crate::key_store::{KeyStoreEnv, KeyStoreError, Tools, read_key};
 use crate::rest::Rest;
-use crate::secret::Token;
+use crate::secret::{SecretBytes, Token};
 
 /// GitHub's REST API.
 pub const GITHUB_API: &str = "https://api.github.com";
@@ -206,13 +206,28 @@ impl fmt::Debug for Cache {
     }
 }
 
-/// Mints installation tokens as the App configured at `app_config_path`.
-pub struct TokenClient {
-    rest: Rest,
-    api_base: String,
+/// Where the App's identity and private key come from.
+enum KeySource {
+    /// An App configuration, whose key is read from the key store it names at each mint.
+    Store(Box<StoreKey>),
+    /// The App id and its PEM private key, held only in memory.
+    Memory { app_id: u64, key: SecretBytes },
+}
+
+/// The App configuration at `app_config_path`, whose key is read with `tools` in `env`.
+struct StoreKey {
     app_config_path: PathBuf,
     tools: Tools,
     env: KeyStoreEnv,
+}
+
+/// Mints installation tokens as one App: the App configured at an `app_config_path`, whose key
+/// is read from a key store ([`TokenClient::new`]), or the App whose id and private key are
+/// held in memory ([`TokenClient::with_app_key`]).
+pub struct TokenClient {
+    rest: Rest,
+    api_base: String,
+    key: KeySource,
     clock: Clock,
     cache: Mutex<Cache>,
 }
@@ -223,10 +238,13 @@ impl fmt::Debug for TokenClient {
             Ok(cache) => format!("{:?}", *cache),
             Err(_) => String::from("locked"),
         };
-        f.debug_struct("TokenClient")
-            .field("api_base", &self.api_base)
-            .field("app_config_path", &self.app_config_path)
-            .field("clock", &self.clock)
+        let mut out = f.debug_struct("TokenClient");
+        out.field("api_base", &self.api_base);
+        match &self.key {
+            KeySource::Store(store) => out.field("app_config_path", &store.app_config_path),
+            KeySource::Memory { app_id, .. } => out.field("app_id", app_id),
+        };
+        out.field("clock", &self.clock)
             .field("cache", &cache)
             .finish_non_exhaustive()
     }
@@ -258,9 +276,31 @@ impl TokenClient {
         Ok(Self {
             rest: Rest::new(&api_base, RetryPolicy::default()).map_err(|_| TokenError::Client)?,
             api_base,
-            app_config_path,
-            tools,
-            env,
+            key: KeySource::Store(Box::new(StoreKey {
+                app_config_path,
+                tools,
+                env,
+            })),
+            clock,
+            cache: Mutex::new(Cache::default()),
+        })
+    }
+
+    /// A client for the API at `api_base` (normally [`GITHUB_API`]) acting as the App
+    /// `app_id`, whose PEM private key `key` it holds only in memory, retrying with the default
+    /// [`RetryPolicy`]. Its App JWTs are issued by the App id. The key is parsed at each mint,
+    /// so a key that is not an RSA private key in PEM fails there as [`TokenError::Jwt`].
+    pub fn with_app_key(
+        api_base: impl Into<String>,
+        app_id: u64,
+        key: SecretBytes,
+        clock: Clock,
+    ) -> Result<Self, TokenError> {
+        let api_base = api_base.into().trim_end_matches('/').to_owned();
+        Ok(Self {
+            rest: Rest::new(&api_base, RetryPolicy::default()).map_err(|_| TokenError::Client)?,
+            api_base,
+            key: KeySource::Memory { app_id, key },
             clock,
             cache: Mutex::new(Cache::default()),
         })
@@ -327,18 +367,21 @@ impl TokenClient {
         now: u64,
     ) -> Result<Token, TokenError> {
         tracing::debug!(owner, repo, ?permissions, "minting an installation token");
-        let config = AppConfig::load(&self.app_config_path)?;
-        let store = config.key_store()?;
-        let jwt = {
-            let key = read_key(
-                store,
-                &config.keychain_service,
-                &config.client_id,
-                &self.tools,
-                &self.env,
-            )
-            .await?;
-            app_jwt(&config, &key, now)?
+        let jwt = match &self.key {
+            KeySource::Store(source) => {
+                let config = AppConfig::load(&source.app_config_path)?;
+                let store = config.key_store()?;
+                let key = read_key(
+                    store,
+                    &config.keychain_service,
+                    &config.client_id,
+                    &source.tools,
+                    &source.env,
+                )
+                .await?;
+                app_jwt(&config, &key, now)?
+            }
+            KeySource::Memory { app_id, key } => sign_jwt(&app_id.to_string(), key, now)?,
         };
 
         let path = format!("/repos/{owner}/{repo}/installation");
@@ -398,7 +441,7 @@ impl TokenClient {
 }
 
 /// Parses `YYYY-MM-DDTHH:MM:SSZ` into a Unix time.
-fn parse_utc(text: &str) -> Option<u64> {
+pub(crate) fn parse_utc(text: &str) -> Option<u64> {
     let b = text.as_bytes();
     if !text.is_ascii()
         || b.len() != 20
