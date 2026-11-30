@@ -49,9 +49,9 @@ fn location(repository: &str, git_ref: &str, path: &str) -> Location {
     }
 }
 
-/// The dogfood stand-in's shape (§5.7): one repository on `master`, one tracking tracker, both locations
-/// at `.mintswarm` on `master`, memories on `mintswarm-memories`, no installation ids and no
-/// owner.
+/// The dogfood stand-in's shape (§5.7): one repository on `master`, one tracking tracker, both
+/// locations at `.mintswarm` on `master`, memories on `mintswarm-memories`, no installation ids and
+/// no owner.
 fn stand_in() -> ProjectParts {
     ProjectParts {
         id: ProjectId("mintswarm".into()),

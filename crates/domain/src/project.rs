@@ -338,10 +338,11 @@ impl ProjectRecord {
     /// The record `parts` make, once every invariant holds. It is refused when two repositories
     /// share a repo key, two trackers share a tracker key, two repositories share a host and
     /// locator, two trackers share a kind and locator, there is no tracker, no tracker has the
-    /// tracking role, the decision tracker is not a tracker or is a source tracker, an installation id is named that is not among the installations for its
-    /// host, two installations share a host and id, the weight is not positive, a location's ref
-    /// or the memory branch is not a valid branch name, or a location's path is not a relative
-    /// path. These are checked in that order, and the first that fails is the error.
+    /// tracking role, the decision tracker is not a tracker or is a source tracker, an installation
+    /// id is named that is not among the installations for its host, two installations share a host
+    /// and id, the weight is not positive, a location's ref or the memory branch is not a valid
+    /// branch name, or a location's path is not a relative path. These are checked in that order,
+    /// and the first that fails is the error.
     ///
     /// A location's repository is not checked against the code repositories or the trackers: it
     /// may be any repository.
