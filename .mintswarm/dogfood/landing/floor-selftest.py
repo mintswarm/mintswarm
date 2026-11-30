@@ -1767,7 +1767,9 @@ def check_modes(r: Runner) -> None:
         {},
         config="dangerously-auto",
     )
-    warning = "pipeline.landing.mode is dangerously-auto: no assessment runs, and a clean floor approves without a person"
+    warning = (
+        "pipeline.landing.mode is dangerously-auto: no assessment runs, and a clean floor approves without a person"
+    )
     T.check(
         "dangerously-auto mode: one warning on stderr, naming the key",
         proc.stderr.splitlines() == [f"warning: {warning}"],
@@ -1776,7 +1778,12 @@ def check_modes(r: Runner) -> None:
     cause = "no decision record ties the approval to this plan"
     cases = [
         ("CLAUDE.md", "docs", "require-human-paths", "CLAUDE.md matches require_human.paths CLAUDE.md"),
-        ("web/index.html", "web", "require-human-components", "the issue's component web is in require_human.components"),
+        (
+            "web/index.html",
+            "web",
+            "require-human-components",
+            "the issue's component web is in require_human.components",
+        ),
         ("CODEOWNERS", "docs", "protected", "CODEOWNERS is a CODEOWNERS location"),
     ]
     for landing_mode in ("shadow", "judged"):
@@ -1999,12 +2006,14 @@ def check_unusable(sb: Sandbox, commits: dict) -> None:
                 (
                     ("pipeline.landing.min_confidence must be an integer from 90 to 100, not",)
                     if variant.startswith("min-confidence-")
-                    else RENAMED_FRAGMENTS[variant]
-                    if variant in RENAMED_FRAGMENTS
                     else (
-                        ("config: pipeline.plan.approval is missing",)
-                        if variant == "old-shape"
-                        else ("config", "yq -p=yaml failed")
+                        RENAMED_FRAGMENTS[variant]
+                        if variant in RENAMED_FRAGMENTS
+                        else (
+                            ("config: pipeline.plan.approval is missing",)
+                            if variant == "old-shape"
+                            else ("config", "yq -p=yaml failed")
+                        )
                     )
                 ),
             )

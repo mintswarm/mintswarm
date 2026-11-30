@@ -646,11 +646,7 @@ def check_modes(r: Runner) -> None:
         stderr = proc.stderr.strip().splitlines()
         T.check(
             f"modes: {name} exits 2 with no record and the reason",
-            proc.returncode == 2
-            and record is None
-            and proc.stdout == ""
-            and len(stderr) == 1
-            and reason in stderr[0],
+            proc.returncode == 2 and record is None and proc.stdout == "" and len(stderr) == 1 and reason in stderr[0],
             f"exit {proc.returncode}, record {record!r}, stderr {stderr}",
         )
     for old, new in (("always", "human"), ("never", "dangerously-auto")):

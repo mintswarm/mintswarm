@@ -954,7 +954,9 @@ def mode_warnings(config: dict) -> list:
         for part in path:
             value = value.get(part) if isinstance(value, dict) else None
         if value == "dangerously-auto":
-            warnings.append(f"{key} is dangerously-auto: no assessment runs, and a clean floor approves without a person")
+            warnings.append(
+                f"{key} is dangerously-auto: no assessment runs, and a clean floor approves without a person"
+            )
     return warnings
 
 
