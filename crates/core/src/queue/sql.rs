@@ -2,10 +2,19 @@
 //! nowhere else.
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
-//! `assigned_at` or `lease_granted_at`, it reads Postgres `now()`, and a bound parameter only
-//! ever reaches one of them as a duration inside `now() + make_interval(secs => $n)`. The test
-//! at the end of this file checks that rule over [`ALL`], and checks that `postgres.rs` holds no
-//! SQL text of its own.
+//! `assigned_at` or `lease_granted_at`, it reads the Postgres clock:
+//!
+//! - in a locking transaction, the one reading [`CLOCK`] takes right after the lock is granted
+//!   and keeps for the rest of the transaction, read back as `clock!()`. All of a primitive's
+//!   stamps are one instant, and a wait for the lock neither shortens a lease nor back-dates a
+//!   stamp, as `now()`, the transaction's start, before the lock wait, would;
+//! - in the lock-free [`RENEW`] and [`ANY_EXPIRED`], `statement_timestamp()`, the time that
+//!   statement began.
+//!
+//! A bound parameter only ever reaches a stamped column as a duration added to one of the two,
+//! as `… + make_interval(secs => $n)`. The tests at the end of this file check that rule over
+//! [`ALL`], check which statements read which clock, check that only [`PLANE_TIME`], a statement
+//! on its own, reads `now()`, and check that `postgres.rs` holds no SQL text of its own.
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
 
@@ -17,6 +26,14 @@ macro_rules! job_columns {
          j.created_at, j.attempts, j.gate_rounds, j.coalesce_key, j.rerun, j.assigned_runner, \
          j.assigned_at, j.last_executor, j.lease_holder, j.lease_attempt, j.lease_expires_at, \
          j.lease_epoch, j.lease_granted_at"
+    };
+}
+
+/// The plane's clock in a locking transaction: the reading [`CLOCK`] keeps. Outside a locking
+/// transaction the setting is unset or empty, so a statement that reads it fails.
+macro_rules! clock {
+    () => {
+        "current_setting('mintswarm.clock')::timestamptz"
     };
 }
 
@@ -32,6 +49,11 @@ pub(super) const SETTINGS: &str = "SELECT set_config('lock_timeout', $1, true), 
 /// reads or writes.
 pub(super) const LOCK: &str = "SELECT pg_advisory_xact_lock($1)";
 
+/// Reads the plane's clock once the lock is granted and keeps the reading, local to the
+/// transaction, for `clock!()`: the statement right after [`LOCK`].
+pub(super) const CLOCK: &str =
+    "SELECT set_config('mintswarm.clock', statement_timestamp()::text, true)";
+
 /// Wakes every listener once the transaction commits.
 pub(super) const NOTIFY: &str = "NOTIFY msw_jobs";
 
@@ -41,7 +63,8 @@ pub(super) const COMMIT: &str = "COMMIT";
 /// Abandons a transaction.
 pub(super) const ROLLBACK: &str = "ROLLBACK";
 
-/// The plane's clock.
+/// The plane's clock. It runs as a statement on its own, so `now()` here is that statement's
+/// time, the same reading `statement_timestamp()` gives.
 pub(super) const PLANE_TIME: &str = "SELECT now()";
 
 /// The id of the work item of project `$1` and number `$2`, inserted with kind `$3` and the
@@ -59,13 +82,17 @@ pub(super) const UPSERT_WORK_ITEM: &str = "WITH inserted AS (\
      SELECT w.id FROM mintswarm.work_items w \
      WHERE w.project_id = $1::text AND w.issue = $2::bigint";
 
-/// Inserts a job; `not_before` is the plane's clock plus `$9` seconds.
-pub(super) const INSERT_JOB: &str = "INSERT INTO mintswarm.jobs \
+/// Inserts a job, created at the plane's clock; `not_before` is that clock plus `$9` seconds.
+pub(super) const INSERT_JOB: &str = concat!(
+    "INSERT INTO mintswarm.jobs \
      (work_item_id, project_id, issue, kind, executor, requirements, payload, priority, \
-      not_before, coalesce_key) \
-     VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8, \
-             now() + make_interval(secs => $9), $10) \
-     RETURNING id";
+      not_before, coalesce_key, created_at) \
+     VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8, ",
+    clock!(),
+    " + make_interval(secs => $9), $10, ",
+    clock!(),
+    ") RETURNING id"
+);
 
 /// Whether job `$1` is among the transitive blockers of job `$2`, `$2` itself included: an
 /// edge "`$1` blocked by `$2`" would close a cycle.
@@ -89,9 +116,12 @@ pub(super) const DEPENDANTS: &str = "SELECT DISTINCT b.blocked_id FROM mintswarm
      WHERE b.blocker_id = ANY($1) AND NOT (b.blocked_id = ANY($1))";
 
 /// Of the jobs `$1`, those left with no blocker join the open list again.
-pub(super) const REFRESH_OPEN_SINCE: &str = "UPDATE mintswarm.jobs j SET open_since = now() \
-     WHERE j.id = ANY($1) \
-     AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id)";
+pub(super) const REFRESH_OPEN_SINCE: &str = concat!(
+    "UPDATE mintswarm.jobs j SET open_since = ",
+    clock!(),
+    " WHERE j.id = ANY($1) \
+     AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id)"
+);
 
 /// Deletes the jobs `$1`, with their edges and checkpoints by cascade, and gives their work
 /// items.
@@ -121,8 +151,9 @@ pub(super) const TAKE: &str = concat!(
      LEFT JOIN overrides o ON o.kind = j.kind \
      WHERE j.executor = $1 \
      AND j.status IN ('open', 'failed') \
-     AND j.not_before <= now() \
-     AND NOT coalesce(w.paused, false) \
+     AND j.not_before <= ",
+    clock!(),
+    " AND NOT coalesce(w.paused, false) \
      AND j.attempts < coalesce(o.max_attempts, $3::bigint) \
      AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
      AND ($2::text IS NULL OR j.assigned_runner = $2::text) \
@@ -130,7 +161,11 @@ pub(super) const TAKE: &str = concat!(
      LIMIT $6) \
      UPDATE mintswarm.jobs j SET status = 'leased', lease_epoch = j.lease_epoch + 1, \
      lease_holder = $7, last_executor = $7, lease_attempt = gen_random_uuid()::text, \
-     lease_granted_at = now(), lease_expires_at = now() + make_interval(secs => $8) \
+     lease_granted_at = ",
+    clock!(),
+    ", lease_expires_at = ",
+    clock!(),
+    " + make_interval(secs => $8) \
      FROM picked WHERE j.id = picked.id \
      RETURNING ",
     job_columns!()
@@ -147,17 +182,23 @@ pub(super) const FENCED_JOB: &str = concat!(
 );
 
 /// Re-opens job `$1` after a completed attempt under `rerun`.
-pub(super) const RERUN: &str = "UPDATE mintswarm.jobs SET status = 'open', rerun = false, \
+pub(super) const RERUN: &str = concat!(
+    "UPDATE mintswarm.jobs SET status = 'open', rerun = false, \
      lease_holder = NULL, lease_attempt = NULL, lease_granted_at = NULL, \
-     lease_expires_at = NULL, open_since = now() \
-     WHERE id = $1";
+     lease_expires_at = NULL, open_since = ",
+    clock!(),
+    " WHERE id = $1"
+);
 
 /// Fails job `$1` with retries left: the backoff is `$2` seconds from the plane's clock.
-pub(super) const FAIL_RETRY: &str = "UPDATE mintswarm.jobs SET status = 'failed', \
+pub(super) const FAIL_RETRY: &str = concat!(
+    "UPDATE mintswarm.jobs SET status = 'failed', \
      attempts = attempts + 1, lease_holder = NULL, lease_attempt = NULL, \
      lease_granted_at = NULL, lease_expires_at = NULL, \
-     not_before = now() + make_interval(secs => $2) \
-     WHERE id = $1";
+     not_before = ",
+    clock!(),
+    " + make_interval(secs => $2) WHERE id = $1"
+);
 
 /// Fails job `$1` whose retries ran out: `not_before` is left alone.
 pub(super) const FAIL_ESCALATE: &str = "UPDATE mintswarm.jobs SET status = 'failed', \
@@ -167,38 +208,56 @@ pub(super) const FAIL_ESCALATE: &str = "UPDATE mintswarm.jobs SET status = 'fail
 
 /// The lock-free probe for an expired lease.
 pub(super) const ANY_EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.jobs \
-     WHERE status = 'leased' AND lease_expires_at <= now())";
+     WHERE status = 'leased' AND lease_expires_at <= statement_timestamp())";
 
 /// Takes back every expired lease (design 8.4), mirroring `Job::expire`, and logs each lost
 /// attempt as `expired`: `$1` and `$2` are the per-kind overrides' kinds and maxima, `$3` the
 /// default `max_attempts`. Gives each job's id and whether the lost attempt exhausted it.
-pub(super) const EXPIRE: &str = "WITH overrides(kind, max_attempts) AS (\
+///
+/// The update checks the lapse again on the row as it stands when it reaches it, so a lease a
+/// concurrent lock-free `renew` has just renewed is kept, and is neither logged nor given.
+pub(super) const EXPIRE: &str = concat!(
+    "WITH overrides(kind, max_attempts) AS (\
      SELECT * FROM unnest($1::text[], $2::bigint[])), \
      lapsed AS (\
      SELECT j.id, j.kind, j.lease_attempt, j.lease_epoch, j.lease_holder, j.lease_granted_at, \
      coalesce(j.project_id, w.project_id) AS project_id, coalesce(j.issue, w.issue) AS issue \
      FROM mintswarm.jobs j LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
-     WHERE j.status = 'leased' AND j.lease_expires_at <= now()), \
+     WHERE j.status = 'leased' AND j.lease_expires_at <= ",
+    clock!(),
+    "), \
      reopened AS (\
      UPDATE mintswarm.jobs j SET status = 'open', lease_holder = NULL, lease_attempt = NULL, \
-     lease_granted_at = NULL, lease_expires_at = NULL, open_since = now(), \
-     attempts = j.attempts + 1 \
+     lease_granted_at = NULL, lease_expires_at = NULL, open_since = ",
+    clock!(),
+    ", attempts = j.attempts + 1 \
      FROM lapsed WHERE j.id = lapsed.id \
-     RETURNING j.id, j.kind, j.attempts), \
+     AND j.status = 'leased' AND j.lease_attempt = lapsed.lease_attempt \
+     AND j.lease_expires_at <= ",
+    clock!(),
+    " RETURNING j.id, j.kind, j.attempts), \
      logged AS (\
      INSERT INTO mintswarm.job_attempts (job_id, project_id, issue, kind, attempt, lease_epoch, \
      executor, started_at, ended_at, outcome, usage) \
      SELECT l.id, l.project_id, l.issue, l.kind, l.lease_attempt, l.lease_epoch, \
-     l.lease_holder, l.lease_granted_at, now(), 'expired', 'null'::jsonb FROM lapsed l) \
+     l.lease_holder, l.lease_granted_at, ",
+    clock!(),
+    ", 'expired', 'null'::jsonb \
+     FROM lapsed l JOIN reopened r ON r.id = l.id) \
      SELECT r.id, r.attempts >= coalesce(o.max_attempts, $3::bigint) \
      FROM reopened r LEFT JOIN overrides o ON o.kind = r.kind \
-     ORDER BY r.id";
+     ORDER BY r.id"
+);
 
 /// Appends to the attempt log, ending the attempt at the plane's clock.
-pub(super) const LOG_ENDED_ATTEMPT: &str = "INSERT INTO mintswarm.job_attempts \
+pub(super) const LOG_ENDED_ATTEMPT: &str = concat!(
+    "INSERT INTO mintswarm.job_attempts \
      (job_id, project_id, issue, kind, attempt, lease_epoch, executor, started_at, ended_at, \
       outcome, usage) \
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10::text::jsonb)";
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ",
+    clock!(),
+    ", $9, $10::text::jsonb)"
+);
 
 /// Appends a caller's record to the attempt log, as it stands.
 pub(super) const LOG_RECORD: &str = "INSERT INTO mintswarm.job_attempts \
@@ -208,12 +267,12 @@ pub(super) const LOG_RECORD: &str = "INSERT INTO mintswarm.job_attempts \
 
 /// Renews the leases fenced by the attempts `$1` and epochs `$2` that have not expired, by `$3`
 /// seconds from the plane's clock, and gives the fences it renewed. It runs on its own, without
-/// the lock.
+/// the lock, so it reads the clock as `statement_timestamp()`.
 pub(super) const RENEW: &str = "UPDATE mintswarm.jobs j \
-     SET lease_expires_at = now() + make_interval(secs => $3) \
+     SET lease_expires_at = statement_timestamp() + make_interval(secs => $3) \
      FROM unnest($1::text[], $2::bigint[]) AS f(attempt, epoch) \
      WHERE j.lease_attempt = f.attempt AND j.lease_epoch = f.epoch \
-     AND j.status = 'leased' AND j.lease_expires_at > now() \
+     AND j.status = 'leased' AND j.lease_expires_at > statement_timestamp() \
      RETURNING j.lease_attempt, j.lease_epoch";
 
 /// Every SQL text above, for the checks below.
@@ -222,6 +281,7 @@ pub(super) const ALL: &[&str] = &[
     BEGIN,
     SETTINGS,
     LOCK,
+    CLOCK,
     NOTIFY,
     COMMIT,
     ROLLBACK,
@@ -249,7 +309,7 @@ pub(super) const ALL: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::ALL;
+    use super::{ALL, ANY_EXPIRED, CLOCK, PLANE_TIME, RENEW};
 
     /// The columns only the plane's clock may stamp or be compared with.
     const STAMPED: &[&str] = &[
@@ -260,8 +320,14 @@ mod tests {
         "lease_granted_at",
     ];
 
-    /// The one form a bound duration may take next to a stamped column.
-    const INTERVAL: &str = "now() + make_interval(";
+    /// The reading a locking transaction keeps, as `clock!()` expands.
+    const KEPT: &str = clock!();
+
+    /// The clock of a statement on its own.
+    const STATEMENT: &str = "statement_timestamp()";
+
+    /// The plane's clocks a stamped column may be set from or compared with.
+    const CLOCKS: &[&str] = &[KEPT, STATEMENT];
 
     /// Words that end the expression a stamped column stands in, at its own depth.
     const KEYWORDS: &[&str] = &[
@@ -283,18 +349,23 @@ mod tests {
         "order",
     ];
 
-    /// `sql` with each `now() + make_interval(…)` call replaced by `now()`, or an error when
-    /// `make_interval` appears in any other form.
+    /// `sql` with each `<clock> + make_interval(…)` call replaced by `<clock>`, for each of
+    /// [`CLOCKS`], or an error when `make_interval` appears in any other form.
     fn strip_intervals(sql: &str) -> Result<String, String> {
         let mut out = String::new();
         let mut rest = sql;
         while let Some(at) = rest.find("make_interval(") {
             let before = &rest[..at];
-            if !rest[..at + "make_interval(".len()].ends_with(INTERVAL) {
-                return Err(format!("make_interval not after `now() + ` in {sql}"));
-            }
-            out.push_str(&before[..before.len() - "now() + ".len()]);
-            out.push_str("now()");
+            let Some(clock) = CLOCKS
+                .iter()
+                .find(|clock| before.ends_with(&format!("{clock} + ")))
+            else {
+                return Err(format!(
+                    "make_interval not after a clock and ` + ` in {sql}"
+                ));
+            };
+            out.push_str(&before[..before.len() - clock.len() - " + ".len()]);
+            out.push_str(clock);
             let mut depth = 0usize;
             let mut end = None;
             for (index, c) in rest[at..].char_indices() {
@@ -470,23 +541,93 @@ mod tests {
         assert!(found.is_empty(), "{found:#?}");
     }
 
+    /// The Postgres functions that read the transaction's start, which in a locking transaction
+    /// comes before the lock wait.
+    const TRANSACTION_CLOCKS: &[&str] = &[
+        "now",
+        "transaction_timestamp",
+        "current_timestamp",
+        "current_time",
+        "current_date",
+        "localtimestamp",
+        "localtime",
+    ];
+
+    /// The transaction clocks `sql` reads.
+    fn transaction_clocks(sql: &str) -> Vec<&'static str> {
+        let lower = sql.to_ascii_lowercase();
+        let words: Vec<&str> = lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        TRANSACTION_CLOCKS
+            .iter()
+            .copied()
+            .filter(|clock| words.contains(clock))
+            .collect()
+    }
+
+    #[test]
+    fn only_the_plane_time_reads_the_transaction_clock() {
+        let found: Vec<(&str, Vec<&str>)> = ALL
+            .iter()
+            .copied()
+            .filter(|sql| *sql != PLANE_TIME)
+            .filter_map(|sql| {
+                let clocks = transaction_clocks(sql);
+                (!clocks.is_empty()).then_some((sql, clocks))
+            })
+            .collect();
+        assert!(found.is_empty(), "{found:#?}");
+        assert_eq!(transaction_clocks(PLANE_TIME), ["now"]);
+        assert_eq!(
+            transaction_clocks("UPDATE mintswarm.jobs SET open_since = CURRENT_TIMESTAMP"),
+            ["current_timestamp"]
+        );
+        for clock in CLOCKS {
+            assert!(transaction_clocks(clock).is_empty(), "{clock}");
+        }
+    }
+
+    /// Only the lock-free statements read the statement's own clock, besides [`CLOCK`], which
+    /// takes the reading the others keep; the lock-free ones never read the kept reading, which
+    /// is unset outside a locking transaction.
+    #[test]
+    fn each_statement_reads_its_own_clock() {
+        for sql in ALL.iter().copied() {
+            let lock_free = [RENEW, ANY_EXPIRED].contains(&sql);
+            assert_eq!(sql.contains(STATEMENT), lock_free || sql == CLOCK, "{sql}");
+            if lock_free {
+                assert!(!sql.contains(KEPT), "{sql}");
+            }
+        }
+        assert!(CLOCK.contains("'mintswarm.clock'") && KEPT.contains("'mintswarm.clock'"));
+    }
+
     #[test]
     fn the_scan_finds_bound_stamps() {
         for sql in [
             "UPDATE mintswarm.jobs SET not_before = $1 WHERE id = $2",
             "SELECT 1 FROM mintswarm.jobs WHERE lease_expires_at <= $1",
             "UPDATE mintswarm.jobs SET open_since = $1 + make_interval(secs => $2)",
+            "UPDATE mintswarm.jobs SET open_since = now() + make_interval(secs => $1)",
             "INSERT INTO mintswarm.jobs (kind, assigned_at) VALUES ($1, $2)",
             "INSERT INTO mintswarm.jobs (kind, lease_granted_at) SELECT $1, $2",
-            "UPDATE mintswarm.jobs SET open_since = now() + make_interval(secs => $1) + $2",
-            "UPDATE mintswarm.jobs SET not_before = coalesce($1, now()) WHERE id = $2",
-            "SELECT 1 FROM mintswarm.jobs j WHERE greatest($1, now()) > j.assigned_at",
+            "UPDATE mintswarm.jobs \
+             SET open_since = statement_timestamp() + make_interval(secs => $1) + $2",
+            "UPDATE mintswarm.jobs SET not_before = coalesce($1, statement_timestamp()) \
+             WHERE id = $2",
+            "SELECT 1 FROM mintswarm.jobs j \
+             WHERE greatest($1, current_setting('mintswarm.clock')::timestamptz) > j.assigned_at",
         ] {
             assert!(!violations(sql).is_empty(), "{sql}");
         }
         for sql in [
-            "UPDATE mintswarm.jobs SET not_before = now() + make_interval(secs => $1) WHERE id = $2",
-            "INSERT INTO mintswarm.jobs (kind, not_before) VALUES ($1, now())",
+            "UPDATE mintswarm.jobs \
+             SET not_before = statement_timestamp() + make_interval(secs => $1) WHERE id = $2",
+            "UPDATE mintswarm.jobs SET not_before = \
+             current_setting('mintswarm.clock')::timestamptz + make_interval(secs => $1) \
+             WHERE id = $2",
+            "INSERT INTO mintswarm.jobs (kind, not_before) VALUES ($1, statement_timestamp())",
         ] {
             assert!(violations(sql).is_empty(), "{sql}: {:?}", violations(sql));
         }

@@ -8,11 +8,16 @@
 //!   [`JOB_QUEUE_LOCK_KEY`], and commit or rollback releases it. `log_attempt` takes it too.
 //!   `renew` is the one exception: a single statement without the lock, fenced by attempt,
 //!   epoch and an unexpired lease, which a grant under the lock makes match nothing.
-//! - **One clock.** Postgres `now()` is the only clock for leases, retry backoff and the open
+//! - **One clock.** The Postgres clock is the only clock for leases, retry backoff and the open
 //!   list. Every stamp of `lease_granted_at`, `lease_expires_at`, `not_before`, `open_since` and
-//!   `assigned_at`, and every comparison with them, is computed in SQL from `now()`; the store
-//!   binds only durations. [`PgJobQueue::plane_time`] reads the same clock, the source of
-//!   `HeartbeatAck.plane_time`. Attempt ids are minted by Postgres in the grant.
+//!   `assigned_at`, and every comparison with them, is computed in SQL; the store binds only
+//!   durations. A locking transaction reads `statement_timestamp()` once, in the statement right
+//!   after the lock, keeps it as the transaction-local setting `mintswarm.clock`, and stamps and
+//!   compares with that one instant, so a wait for the lock neither shortens a lease nor
+//!   back-dates a stamp, as `now()`, the transaction's start, would. The lock-free `renew` and
+//!   expiry probe read `statement_timestamp()`. [`PgJobQueue::plane_time`] reads `now()` in a
+//!   statement on its own, the same clock, the source of `HeartbeatAck.plane_time`. Attempt ids
+//!   are minted by Postgres in the grant.
 //! - **One notification.** Every locking transaction sends `NOTIFY msw_jobs` before it commits,
 //!   so listeners wake once the change is visible.
 //!

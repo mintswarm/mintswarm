@@ -129,6 +129,14 @@ async fn take(queue: &PgJobQueue, limit: u32, lease: Duration) -> Vec<Taken> {
         .expect("the queue answers")
 }
 
+fn ids(taken: &[Taken]) -> Vec<JobId> {
+    taken.iter().map(|taken| taken.job.id.clone()).collect()
+}
+
+fn key(id: &JobId) -> i64 {
+    id.0.parse().expect("a stored id is a decimal")
+}
+
 type Call = Pin<Box<dyn Future<Output = Result<(), PgJobQueueError>> + Send>>;
 
 /// One call of each locking primitive, on fixtures made before the key is held: the name and
@@ -324,6 +332,136 @@ async fn renew_does_not_wait_for_the_key() {
         .unwrap();
     assert!(revoked.is_empty());
     release(&admin).await;
+}
+
+/// Postgres' clock as it reads at the call.
+async fn clock(client: &Client) -> SystemTime {
+    client
+        .query_one("SELECT clock_timestamp()", &[])
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+#[tokio::test]
+async fn a_take_that_waited_for_the_key_grants_the_whole_lease() {
+    let (db, queue, admin) = setup(4).await;
+    let observer = self::admin(&db).await;
+    let job = queue
+        .insert(vec![plane_job(1, JobKind::Implement)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let lease = Duration::from_secs(1);
+    hold(&admin).await;
+    let taker = queue.clone();
+    let handle = tokio::spawn(async move { taker.take(plane_filter(1), holder(), lease).await });
+    waiter(&observer).await;
+    // The take waits for longer than the lease it asks for.
+    tokio::time::sleep(lease + Duration::from_millis(500)).await;
+    let released = clock(&observer).await;
+    release(&admin).await;
+    let taken = tokio::time::timeout(DEADLINE, handle)
+        .await
+        .expect("the take finishes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ids(&taken), std::slice::from_ref(&job));
+    let row = observer
+        .query_one(
+            "SELECT lease_granted_at, lease_expires_at, lease_expires_at > clock_timestamp() \
+             FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&job)],
+        )
+        .await
+        .unwrap();
+    let (granted, expires, live): (SystemTime, SystemTime, bool) =
+        (row.get(0), row.get(1), row.get(2));
+    assert!(live, "the lease had expired when the take returned");
+    assert!(granted >= released, "the grant is stamped before the lock");
+    assert_eq!(expires.duration_since(granted).unwrap(), lease);
+}
+
+#[tokio::test]
+async fn expire_keeps_a_lease_renewed_while_it_waits_for_the_row() {
+    let (db, queue, admin) = setup(4).await;
+    let observer = self::admin(&db).await;
+    let job = queue
+        .insert(vec![plane_job(1, JobKind::Implement)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let taken = take(&queue, 1, SHORT_LEASE).await.remove(0);
+    tokio::time::sleep(LAPSE).await;
+    // A renewal in flight: the row is renewed but not yet committed when `expire` selects it as
+    // lapsed, and is committed while `expire`'s update waits for the row.
+    admin
+        .batch_execute("BEGIN")
+        .await
+        .expect("the test database answers");
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs \
+             SET lease_expires_at = statement_timestamp() + interval '1 hour' WHERE id = $1",
+            &[&key(&job)],
+        )
+        .await
+        .unwrap();
+    let expirer = queue.clone();
+    let handle = tokio::spawn(async move { expirer.expire(settings()).await });
+    let begun = Instant::now();
+    loop {
+        let waiting = observer
+            .query_opt(
+                "SELECT pid FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND wait_event = 'transactionid' AND query LIKE '%lapsed AS%'",
+                &[],
+            )
+            .await
+            .unwrap();
+        if waiting.is_some() {
+            break;
+        }
+        assert!(
+            begun.elapsed() < DEADLINE,
+            "expire does not wait for the row"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    admin
+        .batch_execute("COMMIT")
+        .await
+        .expect("the test database answers");
+    let expired = tokio::time::timeout(DEADLINE, handle)
+        .await
+        .expect("expire finishes")
+        .unwrap()
+        .unwrap();
+    assert!(expired.is_empty(), "{expired:?}");
+    let row = observer
+        .query_one(
+            "SELECT j.status, j.lease_attempt, \
+             (SELECT count(*) FROM mintswarm.job_attempts a WHERE a.job_id = j.id) \
+             FROM mintswarm.jobs j WHERE j.id = $1",
+            &[&key(&job)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "leased");
+    assert_eq!(
+        row.get::<_, Option<String>>(1),
+        Some(taken.fence.attempt.0.clone())
+    );
+    assert_eq!(row.get::<_, i64>(2), 0, "a kept lease is logged as expired");
+    assert!(
+        queue
+            .renew(vec![taken.fence], LEASE)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the renewed lease was taken back"
+    );
 }
 
 #[tokio::test]

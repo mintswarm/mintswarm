@@ -187,7 +187,8 @@ impl PgJobQueue {
     }
 
     /// Runs `body` in one locking transaction: the prologue, the lock as the first statement
-    /// that reads or writes, the body, the notification, and the commit, in that order.
+    /// that reads or writes, the clock reading the body stamps with, the body, the notification,
+    /// and the commit, in that order.
     async fn locked<T>(
         &self,
         body: impl AsyncFnOnce(&Tx) -> Result<T, PgJobQueueError>,
@@ -198,6 +199,7 @@ impl PgJobQueue {
             tx.execute(sql::SETTINGS, &[&self.lock_wait, &self.idle])
                 .await?;
             tx.execute(sql::LOCK, &[&JOB_QUEUE_LOCK_KEY]).await?;
+            tx.execute(sql::CLOCK, &[]).await?;
             let value = body(&tx).await?;
             tx.batch(sql::NOTIFY).await?;
             Ok(value)
