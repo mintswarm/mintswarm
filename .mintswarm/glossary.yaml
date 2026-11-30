@@ -348,3 +348,20 @@ terms:
     see: ["stage", "glossary"]
     not: ["part"]
     refs: [".mintswarm/stages/README.md"]
+
+  - term: "command"
+    definition: >-
+      A line of a tracker comment, standing alone outside quotes and code, that gives one of the
+      command words the plane acts on: approve, reject or help; a reject may name a target
+      stage, and the comment's other lines are its note.
+    kind: "project"
+    see: ["partial reading", "stage"]
+    refs: ["crates/rules/src/command.rs"]
+
+  - term: "partial reading"
+    definition: >-
+      A comment line that starts with a command word but does not read as a full command, such
+      as "reject the plan" or "approve plan"; it never counts as a command.
+    kind: "project"
+    see: ["command"]
+    refs: ["crates/rules/src/command.rs"]
