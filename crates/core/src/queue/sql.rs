@@ -13,7 +13,7 @@
 //!
 //! A bound parameter only ever reaches a stamped column as a duration added to one of the two,
 //! as `… + make_interval(secs => $n)`. The tests at the end of this file check that rule over
-//! [`ALL`], check which statements read which clock, check that only [`PLANE_TIME`], a statement
+//! `ALL`, check which statements read which clock, check that only [`PLANE_TIME`], a statement
 //! on its own, reads `now()`, and check that `postgres.rs` holds no SQL text of its own.
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
@@ -276,7 +276,7 @@ pub(super) const RENEW: &str = "UPDATE mintswarm.jobs j \
      RETURNING j.lease_attempt, j.lease_epoch";
 
 /// Every SQL text above, for the checks below.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) const ALL: &[&str] = &[
     BEGIN,
     SETTINGS,
