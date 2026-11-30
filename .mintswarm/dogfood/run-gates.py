@@ -55,8 +55,9 @@ Each unused hash no used unit shares is removed whole: its `.fingerprint`
 and `build` directories and the `deps` and `examples` entries named
 `<anything>-<hash>`, whole or followed by `.`. So is each such `build`,
 `deps` or `examples` entry whose hashes name no used unit, such as one whose
-unit is gone, when the newest access or modification time of it (and of its
-own entries, for a directory) is older, and each `deps` `*.rcgu.o` object
+unit is gone, when the newest access or modification time of it and of its
+own entries, a directory counting by its modification time alone, is older
+(a listing can move a directory's access time), and each `deps` `*.rcgu.o` object
 file, whatever its hash, whose newest access or modification time is older:
 incremental builds leave them, and with incremental compilation off no build
 reads or writes them. So is a regular file at the
@@ -383,12 +384,19 @@ def last_use(st: os.stat_result, with_change: bool = False) -> int:
     return max(st.st_atime_ns, st.st_mtime_ns, st.st_ctime_ns if with_change else 0)
 
 
+def dated_use(entry: os.DirEntry) -> int:
+    """A file's newest access or modification time; a directory's modification time alone, since any
+    listing of it, such as a `du` or the prune's own, may move its access time (Linux `relatime`)."""
+    st = entry.stat(follow_symlinks=False)
+    return st.st_mtime_ns if entry.is_dir(follow_symlinks=False) else last_use(st)
+
+
 def entry_use(entry: os.DirEntry) -> int:
-    """The newest access or modification time of entry and, for a directory, of its own entries."""
-    newest = last_use(entry.stat(follow_symlinks=False))
+    """The last use of entry and, for a directory, of its own entries, each by dated_use."""
+    newest = dated_use(entry)
     if entry.is_dir(follow_symlinks=False):
         for child in os.scandir(entry.path):
-            newest = max(newest, last_use(child.stat(follow_symlinks=False)))
+            newest = max(newest, dated_use(child))
     return newest
 
 
