@@ -36,7 +36,7 @@ Give each dimension a verdict, `holds`, `partly` or `fails`, with the reasons fo
 - **Atomicity:** whether each implementation child is one reviewable change whose components are the ones it must touch, judged from the texts, and whether plan children are used for groups too large to list now. Do not check component names against the config; that is the floor's job.
 - **Dependencies and order:** derive the dependencies the work needs from the parent and the children's content, compare them with each child's `depends_on` and with `## Order`, and check that there is no cycle. Do not trust the Order.
 
-A decomposition coins no terms and has no `## Glossary` section ("Glossary section" in `.mintswarm/stages.md`), so there is no glossary to judge.
+A decomposition coins no terms and has no `## Glossary` section ("Glossary section" in `.mintswarm/stages/fragments/glossary.md`), so there is no glossary to judge.
 
 ## Bands
 

@@ -125,7 +125,7 @@ The maintainer approves, asks for changes or rejects; nothing starts implement u
 
 ### Glossary changes in a package
 
-The plan approval package shows what its approval commits to the glossary: the changes of the plan's `## Glossary` section ("Glossary section" in `.mintswarm/stages.md`), which the session proposes as a glossary PR once the plan is approved (Session procedure, step 18, in `.mintswarm/dogfood/github/README.md`), read against the glossary at the job's base commit. The design approval package shows a design's the same way. They come under a `Glossary changes` line, in three groups, each left out when it is empty:
+The plan approval package shows what its approval commits to the glossary: the changes of the plan's `## Glossary` section ("Glossary section" in `.mintswarm/stages/fragments/glossary.md`), which the session proposes as a glossary PR once the plan is approved (Session procedure, step 18, in `.mintswarm/dogfood/github/README.md`), read against the glossary at the job's base commit. The design approval package shows a design's the same way. They come under a `Glossary changes` line, in three groups, each left out when it is empty:
 
 - **Adds:** each entry of `terms` whose term, ignoring case, no entry of the glossary has: the term in a code span, its kind and its definition;
 - **Changes:** each other entry of `terms`: the term, its kind and its new definition, then the definition it replaces, and the aliases, `see`, `not` or `replaces` it gains or loses;

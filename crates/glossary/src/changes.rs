@@ -1,7 +1,8 @@
 //! The glossary changes a stage artefact proposes: the changes file's format, [`Changes`], and
-//! the reader of an artefact's `## Glossary` section, [`section_changes`], as
-//! `.mintswarm/stages.md` defines it. `mintswarm-runner tool glossary propose --changes-from`
-//! commits what they read, and `tool plan-decision` lists it in a judged plan approval.
+//! the reader of an artefact's `## Glossary` section, [`section_changes`], as the stage fragment
+//! `.mintswarm/stages/fragments/glossary.md` defines it. `mintswarm-runner tool glossary propose
+//! --changes-from` commits what they read, and `tool plan-decision` lists it in a judged plan
+//! approval.
 
 use mintswarm_config::parse_yaml;
 use mintswarm_domain::glossary::Entry;
