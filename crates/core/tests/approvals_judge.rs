@@ -6,15 +6,15 @@
 #![cfg(test)]
 
 use mintswarm_config::{
-    AWAITING_APPROVAL, Action, ActionTable, ActionTrust, People, Trust, TrustMatch,
+    AWAITING_APPROVAL, Action, ActionTable, ActionTrust, People, Stage, Trust, TrustMatch,
 };
 use mintswarm_core::approvals::judge::{
-    Approver, ApproverNotRead, Binding, Facts, Judged, Refusal, Verdict, judge, latest_package,
-    needs_approver,
+    Approver, ApproverNotRead, Binding, Facts, Judged, Refusal, Verdict, decision_before, judge,
+    latest_package, needs_approver,
 };
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{Comment, Issue, IssueType, Login, RepoRole};
-use mintswarm_rules::command::PackageKind;
+use mintswarm_rules::command::{Command, Hint, PackageKind};
 use mintswarm_rules::render::decision::{Marker, Ruling};
 
 const BOT: &str = "mintswarm-dev-keeper[bot]";
@@ -729,4 +729,74 @@ fn the_latest_package_is_the_planes_own() {
     assert_eq!(latest.comment.id, 10);
     assert_eq!(latest.kind, PackageKind::Plan);
     assert_eq!(latest.sha256.as_deref(), Some(SHA));
+}
+
+// A reject that names a target stage, and partial readings.
+
+#[test]
+fn a_targeted_reject_is_refused_and_releases_nothing() {
+    let targeted = case(vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "reject plan\nWrong direction."),
+    ]);
+    assert_eq!(targeted.classes(), [(11, Class::Check(10))]);
+    let refusal = refusal_of(&targeted, 11);
+    assert_eq!(refusal, Refusal::TargetNotActedOn(Stage::Plan));
+    assert!(refusal.reason().contains("`plan`"), "{refusal}");
+
+    // It decides nothing, so a later bare reject still decides.
+    let later = case(vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "reject plan\nWrong direction."),
+        comment(12, OWNER, 6, "reject"),
+    ]);
+    assert_eq!(
+        later.classes(),
+        [(11, Class::Check(10)), (12, Class::Reject)]
+    );
+}
+
+#[test]
+fn a_targeted_reject_fails_its_earlier_checks_first() {
+    let case = case(vec![
+        package(10, 0),
+        comment(11, "mallory", 5, "reject plan"),
+    ]);
+    assert_eq!(case.classes(), [(11, Class::Check(3))]);
+}
+
+#[test]
+fn a_targeted_reject_needs_the_approver_but_does_not_come_before_a_label() {
+    let own = [Login(BOT.to_owned())];
+    let owner = Login(OWNER.to_owned());
+    let targeted = [package(10, 0), comment(11, OWNER, 5, "reject analysis")];
+    assert!(needs_approver(&targeted, &own));
+    assert!(!decision_before(&targeted, &own, Some(&owner), &at(9)));
+    let bare = [package(10, 0), comment(11, OWNER, 5, "reject")];
+    assert!(decision_before(&bare, &own, Some(&owner), &at(9)));
+}
+
+#[test]
+fn a_partial_line_gives_no_outcome() {
+    let comments = vec![package(10, 0), comment(11, OWNER, 5, "reject the plan")];
+    assert!(!needs_approver(&comments, &[Login(BOT.to_owned())]));
+    let case = case(comments);
+    assert_eq!(case.classes(), []);
+}
+
+#[test]
+fn a_partial_line_keeps_the_hint_of_a_near_miss() {
+    let case = case(vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "approved\nreject the plan"),
+    ]);
+    let judged = case.run().unwrap();
+    assert_eq!(judged.len(), 1);
+    assert_eq!(
+        judged[0].verdict,
+        Verdict::Hint {
+            hint: Hint::DidYouMean(Command::Approve),
+            context: Some(PackageKind::Plan),
+        }
+    );
 }

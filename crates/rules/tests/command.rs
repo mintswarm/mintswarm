@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::Path;
 
+use mintswarm_config::Stage;
 use mintswarm_domain::records::{DecisionRecord, FloorRecord};
 use mintswarm_rules::binding::digest;
 use mintswarm_rules::command::{Command, Hint, PackageKind, PackageRead, Reading, package, read};
@@ -14,7 +15,25 @@ use serde_json::Value;
 
 fn command(body: &str) -> Option<(Command, String)> {
     match read(body) {
-        Some(Reading::Command { command, note }) => Some((command, note)),
+        Some(Reading::Command { command, note, .. }) => Some((command, note)),
+        _ => None,
+    }
+}
+
+/// The command and target of a full command line.
+fn target(body: &str) -> Option<(Command, Option<Stage>)> {
+    match read(body) {
+        Some(Reading::Command {
+            command, target, ..
+        }) => Some((command, target)),
+        _ => None,
+    }
+}
+
+/// The command word and hint of a partial reading.
+fn partial(body: &str) -> Option<(Command, Option<Hint>)> {
+    match read(body) {
+        Some(Reading::Partial { command, hint, .. }) => Some((command, hint)),
         _ => None,
     }
 }
@@ -162,7 +181,6 @@ fn hidden_and_mixed_near_misses_get_nothing() {
         "```\nrejct\n```",
         "    /approve-plan",
         "Approve.",
-        "approve please",
         "/approve-plan please",
     ] {
         assert_eq!(read(body), None, "{body:?}");
@@ -183,6 +201,96 @@ fn session_and_prose_words_get_nothing() {
         "This looks fine to me, thanks.",
     ] {
         assert_eq!(read(word), None, "{word:?}");
+    }
+}
+
+#[test]
+fn a_reject_names_its_target_in_any_case() {
+    let cases = [
+        ("reject plan", Stage::Plan),
+        ("REJECT Design", Stage::Design),
+        ("reject Analysis", Stage::Analyse),
+        ("  reject \t decompose  ", Stage::Decompose),
+    ];
+    for (body, stage) in cases {
+        assert_eq!(
+            target(body),
+            Some((Command::Reject, Some(stage))),
+            "{body:?}"
+        );
+    }
+    for command in Command::ALL {
+        assert_eq!(target(command.word()), Some((command, None)), "{command:?}");
+    }
+}
+
+#[test]
+fn approve_with_a_target_is_not_a_full_command() {
+    assert_eq!(partial("approve plan"), Some((Command::Approve, None)));
+    assert_eq!(partial("help plan"), Some((Command::Help, None)));
+    assert_eq!(target("approve plan"), None);
+    assert_eq!(
+        read("approve plan"),
+        Some(Reading::Partial {
+            command: Command::Approve,
+            line: "approve plan".to_owned(),
+            hint: None,
+        })
+    );
+}
+
+#[test]
+fn a_command_word_with_more_text_is_partial() {
+    for (body, line) in [
+        ("reject the plan", "reject the plan"),
+        ("reject decomposition", "reject decomposition"),
+        ("  Reject plan now  ", "Reject plan now"),
+    ] {
+        assert_eq!(
+            read(body),
+            Some(Reading::Partial {
+                command: Command::Reject,
+                line: line.to_owned(),
+                hint: None,
+            }),
+            "{body:?}"
+        );
+    }
+    assert_eq!(partial("approve please"), Some((Command::Approve, None)));
+    for body in ["Approve.", "rejecting this", "> reject the plan"] {
+        assert_eq!(read(body), None, "{body:?}");
+    }
+}
+
+#[test]
+fn a_full_command_beats_a_partial_and_a_partial_keeps_the_hint() {
+    assert_eq!(
+        target("reject the plan\napprove"),
+        Some((Command::Approve, None))
+    );
+    assert_eq!(
+        partial("approved\nreject the plan"),
+        Some((Command::Reject, Some(Hint::DidYouMean(Command::Approve))))
+    );
+    assert_eq!(partial("reject the plan"), Some((Command::Reject, None)));
+    assert_eq!(
+        partial("reject the plan\napprove please"),
+        Some((Command::Reject, None)),
+        "the first partial line wins"
+    );
+}
+
+#[test]
+fn a_targeted_reject_keeps_the_base_note() {
+    for body in [
+        "Too broad.\nreject design\nRedo it.",
+        "Too broad.\r\nreject design\r\nRedo it.\r\n",
+    ] {
+        assert_eq!(
+            command(body),
+            Some((Command::Reject, "Too broad.\nRedo it.".to_owned())),
+            "{body:?}"
+        );
     }
 }
 

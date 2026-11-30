@@ -1,15 +1,20 @@
 //! The commands a comment carries and the approval package a comment is.
 //!
-//! - [`read`]: the command a comment gives, with its note, or a hint for a near miss;
+//! - [`read`]: the command a comment gives, with its note, or a partial reading, or a hint for a
+//!   near miss;
 //! - [`package`]: the kind and bound digest of an approval package.
 //!
 //! [`Command`] and [`PackageKind`] are the only copy of the command words and package markers:
-//! the readers here and [`crate::render::commands`] take them from these enums.
+//! the readers here and [`crate::render::commands`] take them from these enums. [`TARGETS`] is
+//! the only copy of the words a `reject` may name its target stage by: `analysis`, `design`,
+//! `decompose` and `plan`.
 //!
 //! The reader reports what a comment says, never whether its author counts: who may approve is
 //! the caller's check.
 
 use std::fmt;
+
+use mintswarm_config::Stage;
 
 use crate::markdown::{is_py_space, py_strip, scan_fences};
 
@@ -43,6 +48,15 @@ impl fmt::Display for Command {
         f.write_str(self.word())
     }
 }
+
+/// The words a `reject` may name its target stage by, in any case, with the stage each names;
+/// the only copy of these words.
+pub const TARGETS: [(&str, Stage); 4] = [
+    ("analysis", Stage::Analyse),
+    ("design", Stage::Design),
+    ("decompose", Stage::Decompose),
+    ("plan", Stage::Plan),
+];
 
 /// What an approval package asks the maintainer to approve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -130,22 +144,40 @@ pub enum Reading {
     Command {
         /// The command the line gives.
         command: Command,
+        /// The stage the line names after the command word; only ever set on
+        /// [`Command::Reject`].
+        target: Option<Stage>,
         /// Every other line of the comment, joined by LF, without leading and trailing
         /// whitespace-only lines; the rest verbatim.
         note: String,
+    },
+    /// No full command line, but a line that starts with a command word and does not read as a
+    /// full command, such as `reject the plan` or `approve plan`. It never counts as a command.
+    Partial {
+        /// The command word the line starts with.
+        command: Command,
+        /// The line, stripped, as written.
+        line: String,
+        /// The comment's first near miss, as [`Reading::Hint`] would give it.
+        hint: Option<Hint>,
     },
     /// No command line, but a near miss.
     Hint(Hint),
 }
 
-/// The command `body` gives, with its note, or the hint for its first near miss, or nothing.
+/// The command `body` gives, with its note, or its first partial line, or the hint for its first
+/// near miss, or nothing.
 ///
 /// CRLF becomes LF. Lines in fenced blocks, `>` quote lines, their lazy continuations (non-blank
 /// lines after a quote line with text, up to a blank line or a fence) and lines indented by four
-/// spaces or a tab do not count. A remaining line that is, stripped, exactly one command word in
-/// any case is a command line, and the first one wins.
+/// spaces or a tab do not count. A remaining line is split on whitespace into tokens. It is a
+/// full command line when it is one command word, or `reject` and one of the [`TARGETS`] words,
+/// each in any case; the first full command line wins. Any other remaining line whose first
+/// token is a command word is a partial line.
 ///
-/// Only when there is no command line, the first remaining line that is a single `/` token
+/// Only when there is no full command line, the first partial line gives [`Reading::Partial`],
+/// with the comment's first near miss as its hint. Only when there is no partial line either,
+/// the first remaining line that is a single `/` token
 /// (`/[A-Za-z][A-Za-z0-9-]*`) or a single word of ASCII letters within two edits of a command
 /// word gives a hint; the nearest command wins, ties going to the earlier one in
 /// [`Command::ALL`].
@@ -155,6 +187,7 @@ pub fn read(body: &str) -> Option<Reading> {
     let mut quoted = false;
     let mut previous: Option<usize> = None;
     let mut hint = None;
+    let mut partial = None;
     for (index, line) in scan_fences(&lines).outside {
         if previous.is_some_and(|p| index != p + 1) {
             quoted = false;
@@ -172,17 +205,67 @@ pub fn read(body: &str) -> Option<Reading> {
         if quoted || line.starts_with("    ") || line.starts_with('\t') {
             continue;
         }
-        if let Some(command) = command_of(stripped) {
-            return Some(Reading::Command {
-                command,
-                note: note(&lines, index),
-            });
+        match line_of(stripped) {
+            Some(Line::Full(command, target)) => {
+                return Some(Reading::Command {
+                    command,
+                    target,
+                    note: note(&lines, index),
+                });
+            }
+            Some(Line::Partial(command)) => {
+                if partial.is_none() {
+                    partial = Some((command, stripped.to_owned()));
+                }
+            }
+            None => {}
         }
         if hint.is_none() {
             hint = hint_of(stripped);
         }
     }
-    hint.map(Reading::Hint)
+    match partial {
+        Some((command, line)) => Some(Reading::Partial {
+            command,
+            line,
+            hint,
+        }),
+        None => hint.map(Reading::Hint),
+    }
+}
+
+/// What a stripped line is, when it starts with a command word.
+enum Line {
+    /// A full command line: the command and, for a `reject`, its target.
+    Full(Command, Option<Stage>),
+    /// A line that starts with this command word but is no full command line.
+    Partial(Command),
+}
+
+/// What the stripped line `stripped` is: a full command line, a partial line, or neither.
+fn line_of(stripped: &str) -> Option<Line> {
+    let mut tokens = stripped
+        .split(is_py_space)
+        .filter(|token| !token.is_empty());
+    let command = command_of(tokens.next()?)?;
+    let second = tokens.next();
+    let more = tokens.next().is_some();
+    Some(match (second, more) {
+        (None, _) => Line::Full(command, None),
+        (Some(word), false) if command == Command::Reject => match target_of(word) {
+            Some(stage) => Line::Full(command, Some(stage)),
+            None => Line::Partial(command),
+        },
+        _ => Line::Partial(command),
+    })
+}
+
+/// The stage the target word `word` names, in any case.
+fn target_of(word: &str) -> Option<Stage> {
+    TARGETS
+        .into_iter()
+        .find(|(target, _)| word.eq_ignore_ascii_case(target))
+        .map(|(_, stage)| stage)
 }
 
 /// The command `word` is, in any case.

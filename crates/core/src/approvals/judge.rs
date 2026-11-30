@@ -4,8 +4,10 @@
 //! role, and its `msw-state` value, and passes them in [`Facts`]; nothing here reads or
 //! writes. Each `approve` or `reject` a person posted is judged by the nine ordered checks of
 //! §6.3, and the first that fails is its [`Refusal`]; one that passes every check is bound to
-//! the current approval package's kind, URL, comment id and sha256. A `help` or a near miss
-//! gets its answer's context.
+//! the current approval package's kind, URL, comment id and sha256. A `reject` that names a
+//! target stage and passes all nine is refused by a tenth check, because the plane does not act
+//! on targets yet; it decides nothing. A `help` or a near miss gets its answer's context, and a
+//! partial reading is answered only by its near miss, if it has one.
 //!
 //! [`judge_label`] judges the sender of a `plan approved` label the same way, by checks 1–4, 6
 //! and 7: the label is the command, the `approve_plan` row is its action whatever the package,
@@ -22,10 +24,10 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use mintswarm_config::{AWAITING_APPROVAL, Action, ActionTable, People, Trust};
+use mintswarm_config::{AWAITING_APPROVAL, Action, ActionTable, People, Stage, Trust};
 use mintswarm_domain::tracker::{Comment, Issue, Login, RepoRole, is_bot};
 use mintswarm_rules::approver::{NotApprover, issue_approver};
-use mintswarm_rules::command::{self, Command, Hint, PackageKind, PackageRead, Reading};
+use mintswarm_rules::command::{self, Command, Hint, PackageKind, PackageRead, Reading, TARGETS};
 use mintswarm_rules::render::decision::{self, Marker, Ruling};
 
 use super::trigger::Sender;
@@ -122,10 +124,12 @@ pub enum Refusal {
     Edited,
     /// Check 9: the current package is already decided.
     AlreadyDecided,
+    /// Check 10: the `reject` names this target stage, which the plane does not act on yet.
+    TargetNotActedOn(Stage),
 }
 
 impl Refusal {
-    /// The number of the failing check, 1 to 9.
+    /// The number of the failing check, 1 to 10.
     pub fn check(&self) -> u8 {
         match self {
             Self::Bot => 1,
@@ -137,6 +141,7 @@ impl Refusal {
             Self::Predates => 7,
             Self::Edited => 8,
             Self::AlreadyDecided => 9,
+            Self::TargetNotActedOn(_) => 10,
         }
     }
 
@@ -159,6 +164,16 @@ impl Refusal {
             Self::Predates => "it predates the current approval package".to_owned(),
             Self::Edited => "it was edited after it was posted".to_owned(),
             Self::AlreadyDecided => "the current approval package is already decided".to_owned(),
+            Self::TargetNotActedOn(stage) => {
+                let word = TARGETS
+                    .into_iter()
+                    .find(|(_, target)| target == stage)
+                    .map_or_else(|| stage.name(), |(word, _)| word);
+                format!(
+                    "it names the target `{word}`, which the plane does not act on yet; \
+                     nothing changed"
+                )
+            }
         }
     }
 }
@@ -317,6 +332,7 @@ pub fn decision_before(
         .iter()
         .any(|(comment, reading, bot)| {
             !bot && is_decision(reading)
+                && !is_targeted(reading)
                 && comment.author.0.eq_ignore_ascii_case(&approver.0)
                 && comment.created_at.as_str() < at
         })
@@ -328,6 +344,17 @@ fn is_decision(reading: &Reading) -> bool {
         reading,
         Reading::Command {
             command: Command::Approve | Command::Reject,
+            ..
+        }
+    )
+}
+
+/// Whether `reading` is a command that names a target stage, which decides nothing yet.
+fn is_targeted(reading: &Reading) -> bool {
+    matches!(
+        reading,
+        Reading::Command {
+            target: Some(_),
             ..
         }
     )
@@ -361,7 +388,11 @@ pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
     let mut judged = Vec::new();
     for (comment, reading, bot) in open_commands(facts.comments, facts.self_logins) {
         let verdict = match reading {
-            Reading::Hint(hint) if !bot => Verdict::Hint { hint, context },
+            Reading::Hint(hint)
+            | Reading::Partial {
+                hint: Some(hint), ..
+            } if !bot => Verdict::Hint { hint, context },
+            Reading::Partial { .. } => continue,
             Reading::Command {
                 command: Command::Help,
                 ..
@@ -371,21 +402,28 @@ pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
                 command: Command::Help,
                 ..
             } => continue,
-            Reading::Command { command, note } => {
-                match checks(
+            Reading::Command {
+                command,
+                target,
+                note,
+            } => {
+                let passed = checks(
                     facts,
                     comment,
                     bot,
                     package.as_ref(),
                     current.as_ref(),
                     taken,
-                )? {
-                    Err(refusal) => Verdict::Refused(refusal),
-                    Ok(binding) if command == Command::Reject => {
+                )?;
+                match (passed, target.filter(|_| command == Command::Reject)) {
+                    (Err(refusal), _) => Verdict::Refused(refusal),
+                    // Check 10: a target is not acted on yet, so the reject decides nothing.
+                    (Ok(_), Some(stage)) => Verdict::Refused(Refusal::TargetNotActedOn(stage)),
+                    (Ok(binding), None) if command == Command::Reject => {
                         taken = true;
                         Verdict::Reject { binding, note }
                     }
-                    Ok(binding) => {
+                    (Ok(binding), None) => {
                         taken = true;
                         Verdict::Approve { binding, note }
                     }
