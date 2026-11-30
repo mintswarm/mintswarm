@@ -57,10 +57,15 @@ and `build` directories and the `deps` and `examples` entries named
 `deps` or `examples` entry whose hashes name no used unit, such as one whose
 unit is gone, when the newest access or modification time of it and of its
 own entries, a directory counting by its modification time alone, is older
-(a listing can move a directory's access time), and each `deps` `*.rcgu.o` object
-file, whatever its hash, whose newest access or modification time is older:
-incremental builds leave them, and with incremental compilation off no build
-reads or writes them. So is a regular file at the
+(a listing can move a directory's access time). So is each `deps` `*.rcgu.o`
+object file, whatever its hash, whose newest access or modification time is
+older and that no current link refers to: on macOS a linked binary's debug
+map points at the objects its link wrote, so one stays while its binary,
+`deps/<stem>` (the name up to the first `.`), stays and it is not older than
+that binary's dep-info `deps/<stem>.d`, which every compile of the binary
+rewrites before its objects; it is removed when that binary is gone or pruned
+in the round, or when it is older than the dep-info, left over from an
+earlier link or an incremental build. So is a regular file at the
 top of the profile directory that shares its inode with one of those removed
 `build`, `deps` or `examples` files, whatever its times. So are `incremental`'s
 entries older than the start, and the other
@@ -400,6 +405,23 @@ def entry_use(entry: os.DirEntry) -> int:
     return newest
 
 
+def leftover_object(deps: Path, entry: os.DirEntry, gone: set, floor: int) -> bool:
+    """Whether a deps/*.rcgu.o object, last used before the start, is one no current link refers to.
+    Its binary is deps/<stem>, the name up to the first '.'. On macOS the binary's debug map points at
+    the objects its link wrote, which rustc writes after the binary's dep-info deps/<stem>.d and before
+    the binary itself. So the object is left over when the binary is gone or pruned in this round, or
+    when the object is older than deps/<stem>.d, which every compile of the binary rewrites."""
+    if entry_use(entry) >= floor:
+        return False
+    stem = entry.name.split(".", 1)[0]
+    if stem in gone or not (deps / stem).exists():
+        return True
+    try:
+        return entry.stat(follow_symlinks=False).st_mtime_ns < (deps / f"{stem}.d").stat().st_mtime_ns
+    except FileNotFoundError:
+        return False
+
+
 def remove(path: Path) -> int:
     """Remove path, a file or a whole directory; return the bytes it held."""
     try:
@@ -451,24 +473,37 @@ def prune_profile(profile: Path, floor: int, reset: dict) -> tuple:
         for name in unused[unit_hash]:
             removed += remove(profile / ".fingerprint" / name)
     kept_inodes, pruned_inodes = set(), set()
+
+    def drop(entry: os.DirEntry, doomed: bool, keyed: str) -> int:
+        """Remove entry when doomed, noting its inode; otherwise note a kept deps or examples file's inode."""
+        if not doomed:
+            if keyed != "build" and entry.is_file(follow_symlinks=False):
+                st = entry.stat(follow_symlinks=False)
+                kept_inodes.add((st.st_dev, st.st_ino))
+            return 0
+        if entry.is_file(follow_symlinks=False):
+            st = entry.stat(follow_symlinks=False)
+            pruned_inodes.add((st.st_dev, st.st_ino))
+        return remove(Path(entry.path))
+
     for keyed in ("build", "deps", "examples"):
         folder = profile / keyed
         if not folder.is_dir():
             continue
+        objects, gone = [], set()
         for entry in os.scandir(folder):
+            if keyed == "deps" and entry.name.endswith(".rcgu.o"):
+                objects.append(entry)
+                continue
             hashes = set(HASHED.findall(entry.name))
             # an orphan: its hash names no kept unit, as when its unit is gone, and it is older than the start
             orphan = hashes and not hashes & used and entry_use(entry) < floor
-            # an object file an incremental build left: with incremental compilation off no build reads it
-            leftover = keyed == "deps" and entry.name.endswith(".rcgu.o") and entry_use(entry) < floor
-            if hashes & stale or orphan or leftover:
-                if entry.is_file(follow_symlinks=False):
-                    st = entry.stat(follow_symlinks=False)
-                    pruned_inodes.add((st.st_dev, st.st_ino))
-                removed += remove(Path(entry.path))
-            elif keyed != "build" and entry.is_file(follow_symlinks=False):
-                st = entry.stat(follow_symlinks=False)
-                kept_inodes.add((st.st_dev, st.st_ino))
+            if hashes & stale or orphan:
+                gone.add(entry.name)
+            removed += drop(entry, entry.name in gone, keyed)
+        # object files go last, since whether one is left over depends on whether its binary goes
+        for entry in objects:
+            removed += drop(entry, leftover_object(folder, entry, gone, floor), keyed)
     incremental = profile / "incremental"
     if incremental.is_dir() and not incremental.is_symlink():
         for entry in os.scandir(incremental):

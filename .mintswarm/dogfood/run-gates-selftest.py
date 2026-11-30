@@ -26,7 +26,11 @@ otherwise no case runs and the self-test fails. The cases:
        and modification times is removed, and so are a profile-root hard link
        to one of the seed's deps files and that deps file, and so are an
        old deps file and an old build directory planted with a hash no unit has,
-       and an old deps/*.rcgu.o planted with a used unit's hash, whose .rlib stays
+       and an old deps/*.rcgu.o planted with a used unit's hash and no binary
+       named after its stem, whose .rlib stays; of a binary planted with a
+       used unit's hash, its dep-info, its own object written after that and
+       before it, and itself, all old, stay, and its object older than its
+       dep-info, from an earlier link, is removed
     3  two more such rounds compile nothing, keep the names in the profile
        directory, its fingerprint and its deps, and report removed 0 units
     4  in-process, with atime_works patched to False, a round removes nothing
@@ -270,6 +274,15 @@ def case_prune(fixture: Fixture) -> None:
     leftover.write_bytes(b"object")
     for path in (orphans[1] / "out", *orphans, leftover):
         os.utime(path, ns=(old, old))
+    # a binary linked before the round, as on macOS, whose debug map points at its own objects: its
+    # dep-info, then its object, then the binary; and an object of that binary older than its dep-info
+    binary = fixture.profile / "deps" / f"fixturebin-{used_hash}"
+    own = fixture.profile / "deps" / f"{binary.name}.fixturebin.0abc123-cgu.0.rcgu.o"
+    earlier_link = fixture.profile / "deps" / f"{binary.name}.fixturebin.0def456-cgu.0.rcgu.o"
+    linked_files = (earlier_link, binary.with_name(f"{binary.name}.d"), own, binary)
+    for offset, path in enumerate(linked_files):
+        path.write_bytes(b"linked")
+        os.utime(path, ns=(old + offset * NS, old + offset * NS))
     time.sleep(1.1)
     before = fixture.tree()
     code, output, report = fixture.round(ROUND)
@@ -281,6 +294,8 @@ def case_prune(fixture: Fixture) -> None:
         orphans[0].unlink()
         shutil.rmtree(orphans[1])
         leftover.unlink()
+        for path in linked_files:
+            path.unlink()
         return
     expect(not stale.exists(), "the stale profile-root file stale.d survived the round")
     expect(not linked.exists(), f"the seeded deps file {linked.name} survived the round")
@@ -289,6 +304,9 @@ def case_prune(fixture: Fixture) -> None:
         expect(not path.exists(), f"the orphan {path.parent.name}/{path.name} survived the round")
     expect(not leftover.exists(), f"the old object file deps/{leftover.name} survived the round")
     expect(used_rlib.exists(), f"the used unit's deps/{used_rlib.name} was removed")
+    for path in linked_files[1:]:
+        expect(path.exists(), f"the kept binary's deps/{path.name} was removed")
+    expect(not earlier_link.exists(), f"the object deps/{earlier_link.name} from an earlier link survived")
     line = prune_line(output)
     expect(re.match(r"build prune: removed [1-9]\d* units", line), line)
     survived = seeded & fixture.names(".fingerprint")
