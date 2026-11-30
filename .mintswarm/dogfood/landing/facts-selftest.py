@@ -80,8 +80,8 @@ Checks:
   after the approval, a human before and at the approval time, comments
   edited after the approval and before it, the approval by URL and by id,
   a review comment sharing the approval's id, bots without the marker,
-  acme-bee[bot] with the marker line, indented and inside a code
-  fence, the marker mid-line, another bot with the marker, a pending
+  acme-keeper[bot] with the marker line, indented and inside a code
+  fence, the marker mid-line, the bee and another bot with the marker, a pending
   review, an inline review comment, a deleted user); review_requests, the
   pull's requested_reviewers with an APPROVED or CHANGES_REQUESTED review
   ([] for none, a first request and a COMMENTED reviewer, two sorted, a
@@ -91,7 +91,8 @@ Checks:
   decision, kickoff floor and assessment, and by acme-bee[bot], the
   assessment's confidence and band read from its envelope, and null for a
   document with two envelopes; exit 2
-  with no facts file for a bee config without a usable slug, a head
+  with no facts file for a keeper config that is missing or has no usable
+  slug, a head
   mismatch, a bad fetched_at, a tampered kept
   file, a version 1 round.json, a gates round without its input, a gap in
   round numbers, an unreadable review verdict, a bad --approved-at or
@@ -213,10 +214,13 @@ class Sandbox:
                 "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
             }
         )
-        # The bee as a fixture config names it, with a slug no code names.
+        # The bee and the keeper as fixture configs name them, with slugs no code names.
         self.bee = tmp / "bee-app.json"
         write(self.bee, json.dumps({"slug": "acme-bee", "bot_user_id": 7}) + "\n")
         env["MSW_APP_CONFIG"] = str(self.bee)
+        self.keeper = tmp / "keeper-app.json"
+        write(self.keeper, json.dumps({"slug": "acme-keeper", "bot_user_id": 8}) + "\n")
+        env["MSW_KEEPER_CONFIG"] = str(self.keeper)
         self.env = env
         self.git("init", "-q", "-b", "master")
         write(self.repo / "README.md", "a tracked file\n")
@@ -1126,6 +1130,7 @@ def user(login: str, kind: str = "User") -> dict:
 
 
 BOT_USER = user("acme-bee[bot]", "Bot")
+KEEPER_USER = user("acme-keeper[bot]", "Bot")
 
 
 def comment(ident: int, who, created: str, body: str, where: str = "pull", updated: Optional[str] = None) -> dict:
@@ -1148,13 +1153,13 @@ def at(hhmmss: str) -> str:
 def build_responses(head: str) -> dict:
     fillers = [comment(1000 + i, BOT_USER, at("12:05:00"), f"pipeline state {i}\n", "issue") for i in range(98)]
     issue_page_1 = fillers + [
-        comment(1100, BOT_USER, at("12:06:00"), f"see {MARKER} here\n", "issue"),
-        comment(1101, BOT_USER, at("12:10:00"), f"A quoted relay:\n\n```\n{MARKER}\n```\n", "issue"),
+        comment(1100, KEEPER_USER, at("12:06:00"), f"see {MARKER} here\n", "issue"),
+        comment(1101, KEEPER_USER, at("12:10:00"), f"A quoted relay:\n\n```\n{MARKER}\n```\n", "issue"),
     ]
     issue_page_2 = [
         comment(1200, user("zmij"), at("11:00:00"), "before the approval\n", "issue"),
         comment(1201, user("zmij"), at("12:00:00"), "at the approval time\n", "issue"),
-        comment(1202, BOT_USER, at("13:00:00"), f"{MARKER}\n## Decision\n\nDo it.\n", "issue"),
+        comment(1202, KEEPER_USER, at("13:00:00"), f"{MARKER}\n## Decision\n\nDo it.\n", "issue"),
         comment(
             1203,
             user("erin"),
@@ -1169,8 +1174,9 @@ def build_responses(head: str) -> dict:
         comment(APPROVAL_ID, user("zmij"), at("12:00:01"), "approved\n"),
         comment(2001, user("alice"), at("12:20:00"), "please also do X\n", updated=at("12:25:00")),
         comment(2002, BOT_USER, at("12:30:00"), "<!-- mintswarm: state -->\npipeline state\n"),
-        comment(2003, BOT_USER, at("12:40:00"), f"## Decision\r\n   {MARKER}  \r\nchange it\r\n"),
+        comment(2003, KEEPER_USER, at("12:40:00"), f"## Decision\r\n   {MARKER}  \r\nchange it\r\n"),
         comment(2004, user("github-actions[bot]", "Bot"), at("12:45:00"), f"{MARKER}\n"),
+        comment(2005, BOT_USER, at("12:47:00"), f"{MARKER}\nrelayed by the bee\n"),
     ]
     reviews = [
         {
@@ -1281,10 +1287,10 @@ PULL_URL = f"https://github.com/mintswarm/mintswarm/pull/{PR}"
 ISSUE_URL = f"https://github.com/mintswarm/mintswarm/issues/{ISSUE}"
 EXPECTED_STEERS = [
     steer("issue-comment", "erin", at("11:30:00"), f"{ISSUE_URL}#issuecomment-1203", "account", at("12:50:00")),
-    steer("issue-comment", "acme-bee[bot]", at("12:10:00"), f"{ISSUE_URL}#issuecomment-1101", "marker"),
+    steer("issue-comment", "acme-keeper[bot]", at("12:10:00"), f"{ISSUE_URL}#issuecomment-1101", "marker"),
     steer("pr-comment", "alice", at("12:20:00"), f"{PULL_URL}#issuecomment-2001", "account", at("12:25:00")),
-    steer("pr-comment", "acme-bee[bot]", at("12:40:00"), f"{PULL_URL}#issuecomment-2003", "marker"),
-    steer("issue-comment", "acme-bee[bot]", at("13:00:00"), f"{ISSUE_URL}#issuecomment-1202", "marker"),
+    steer("pr-comment", "acme-keeper[bot]", at("12:40:00"), f"{PULL_URL}#issuecomment-2003", "marker"),
+    steer("issue-comment", "acme-keeper[bot]", at("13:00:00"), f"{ISSUE_URL}#issuecomment-1202", "marker"),
     steer("review", "bob", at("14:00:00"), f"{PULL_URL}#pullrequestreview-3001", "account"),
     steer("review-comment", "dave", at("15:00:00"), f"{PULL_URL}#discussion_r4001", "account"),
     steer("review-comment", "ghost", at("15:30:00"), f"{PULL_URL}#discussion_r4002", "account"),
@@ -1718,24 +1724,35 @@ def assemble_tests(sb: Sandbox, short: Path, stale_rounds: Path) -> None:
             json.dumps(r),
         )
     T.check(
-        "assemble: steers (human, marked acme-bee[bot], review, inline, ghost; not the rest)",
+        "assemble: steers (human, marked acme-keeper[bot], review, inline, ghost; not the bee or the rest)",
         facts["steers"] == EXPECTED_STEERS,
         json.dumps(facts["steers"], indent=1),
     )
     baseline = facts
-    for name, config in (("a malformed slug", {"slug": "acme bee"}), ("no slug", {"bot_user_id": 7})):
-        bad = sb.tmp / "bad-bee-app.json"
+    for name, config in (("a malformed slug", {"slug": "acme keeper"}), ("no slug", {"bot_user_id": 8})):
+        bad = sb.tmp / "bad-keeper-app.json"
         write(bad, json.dumps(config) + "\n")
-        sb.env["MSW_APP_CONFIG"] = str(bad)
+        sb.env["MSW_KEEPER_CONFIG"] = str(bad)
         try:
             proc, _ = assemble(sb)
         finally:
-            sb.env["MSW_APP_CONFIG"] = str(sb.bee)
+            sb.env["MSW_KEEPER_CONFIG"] = str(sb.keeper)
         T.check(
-            f"assemble: a bee config with {name} is unusable input (exit 2)",
+            f"assemble: a keeper config with {name} is unusable input (exit 2)",
             proc.returncode == 2 and f"{bad} has no usable slug" in proc.stderr,
             detail(proc),
         )
+    missing = sb.tmp / "no-keeper-app.json"
+    sb.env["MSW_KEEPER_CONFIG"] = str(missing)
+    try:
+        proc, _ = assemble(sb)
+    finally:
+        sb.env["MSW_KEEPER_CONFIG"] = str(sb.keeper)
+    T.check(
+        "assemble: a missing keeper config is unusable input (exit 2)",
+        proc.returncode == 2 and f"cannot read the keeper's config {missing}" in proc.stderr,
+        detail(proc),
+    )
     proc, short_facts = assemble(sb, replace={"--rounds": str(short)})
     gates = short_facts.get("gate_rounds", []) if written(proc, short_facts) else []
     T.check(
