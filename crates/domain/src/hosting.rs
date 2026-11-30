@@ -8,6 +8,22 @@ use std::time::Duration;
 use crate::ids::RevId;
 use crate::vcs::{BranchName, RepoPath};
 
+/// The code host of a project, of one of its repositories, or the kind of one of its trackers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Host {
+    /// `github`.
+    Github,
+}
+
+impl Host {
+    /// The host's name in the config and in the `projects` table.
+    pub fn name(self) -> &'static str {
+        match self {
+            Host::Github => "github",
+        }
+    }
+}
+
 /// Why a repository read failed. Every host maps its own errors into these classes, with this
 /// type's text, so a caller can tell a rate limit from any other failure without knowing the
 /// host.

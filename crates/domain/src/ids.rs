@@ -30,7 +30,8 @@ id!(
     WorkerId(String)
 );
 id!(
-    /// A project the plane serves: one repository with its config.
+    /// A project the plane serves: one or more code repositories, trackers and locations under
+    /// one record (design #892 §4).
     ProjectId(String)
 );
 id!(
@@ -95,6 +96,27 @@ id!(
     /// `bigint` hold it.
     GitHubUserId(i64)
 );
+id!(
+    /// A hosting App installation, such as a GitHub App installation on an account, by the id
+    /// the host gives it; `i64`, as Postgres `bigint` holds it.
+    InstallationId(i64)
+);
+
+/// What makes `key` not one path component, or `None` when it is one: never empty, never
+/// starting with `.`, and with no `/` or NUL. Repo keys and tracker keys share this rule.
+fn path_component_problem(key: &str) -> Option<&'static str> {
+    if key.is_empty() {
+        Some("the key is empty")
+    } else if key.starts_with('.') {
+        Some("the key starts with `.`")
+    } else if key.contains('/') {
+        Some("the key holds `/`")
+    } else if key.contains('\0') {
+        Some("the key holds NUL")
+    } else {
+        None
+    }
+}
 
 /// The key a runner names a repository's store, snapshots and job refs by, such as
 /// `mintswarm--mintswarm`.
@@ -109,21 +131,13 @@ impl RepoKey {
     /// The key `key`; one that is not a single path component is rejected.
     pub fn new(key: impl Into<String>) -> Result<Self, RepoKeyError> {
         let key = key.into();
-        let message = if key.is_empty() {
-            "the key is empty"
-        } else if key.starts_with('.') {
-            "the key starts with `.`"
-        } else if key.contains('/') {
-            "the key holds `/`"
-        } else if key.contains('\0') {
-            "the key holds NUL"
-        } else {
-            return Ok(RepoKey(key));
-        };
-        Err(RepoKeyError {
-            key,
-            message: message.to_owned(),
-        })
+        match path_component_problem(&key) {
+            None => Ok(RepoKey(key)),
+            Some(message) => Err(RepoKeyError {
+                key,
+                message: message.to_owned(),
+            }),
+        }
     }
 
     /// The key as text.
@@ -173,6 +187,79 @@ impl TryFrom<String> for RepoKey {
 
 impl From<RepoKey> for String {
     fn from(key: RepoKey) -> Self {
+        key.0
+    }
+}
+
+/// The key a project names one of its trackers by, such as `mintswarm--mintswarm`: it names the
+/// tracker's settings file and the project's decision tracker (design #892 §4.3).
+///
+/// It is one path component under the same rule as [`RepoKey`]: never empty, never starting
+/// with `.`, and with no `/` or NUL. The field is private, so every key held has been checked.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TrackerKey(String);
+
+impl TrackerKey {
+    /// The key `key`; one that is not a single path component is rejected.
+    pub fn new(key: impl Into<String>) -> Result<Self, TrackerKeyError> {
+        let key = key.into();
+        match path_component_problem(&key) {
+            None => Ok(TrackerKey(key)),
+            Some(message) => Err(TrackerKeyError {
+                key,
+                message: message.to_owned(),
+            }),
+        }
+    }
+
+    /// The key as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TrackerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A string that is not a tracker key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackerKeyError {
+    /// The string as given.
+    pub key: String,
+    /// What is wrong.
+    pub message: String,
+}
+
+impl fmt::Display for TrackerKeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} is not a tracker key: {}", self.key, self.message)
+    }
+}
+
+impl std::error::Error for TrackerKeyError {}
+
+impl FromStr for TrackerKey {
+    type Err = TrackerKeyError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        TrackerKey::new(text)
+    }
+}
+
+impl TryFrom<String> for TrackerKey {
+    type Error = TrackerKeyError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        TrackerKey::new(text)
+    }
+}
+
+impl From<TrackerKey> for String {
+    fn from(key: TrackerKey) -> Self {
         key.0
     }
 }

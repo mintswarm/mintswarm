@@ -17,6 +17,7 @@ pub mod ownership;
 pub mod plane;
 pub mod priority;
 pub mod probe;
+pub mod project;
 pub mod question;
 pub mod queue;
 pub mod records;

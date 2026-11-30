@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::net::SocketAddr;
 
+pub use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::vcs::BranchName;
@@ -67,22 +68,6 @@ pub struct DatabaseSettings {
     pub url: Secret,
     /// `database.password`: replaces the URL's password when given.
     pub password: Option<Secret>,
-}
-
-/// The code host of a project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Host {
-    /// `github`.
-    Github,
-}
-
-impl Host {
-    /// The host's name in the config and in the `projects` table.
-    pub fn name(self) -> &'static str {
-        match self {
-            Host::Github => "github",
-        }
-    }
 }
 
 /// One entry of `projects`.
