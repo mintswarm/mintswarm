@@ -49,11 +49,12 @@ terms:
     definition: >-
       One unit of work on the control plane's job queue, run by an executor: a stage run, a gate
       run, a landing step, a plane task such as a replan, or a wait for a person. It belongs to
-      one work item, except a per-number service job, which has none. A stage job has its inputs
-      under .mintswarm/job/inputs and its outputs under .mintswarm/job/outputs.
+      one work item, except a reconcile, replan or sweep service job, which has none. A stage
+      job has its inputs under .mintswarm/job/inputs and its outputs under
+      .mintswarm/job/outputs.
     kind: "project"
-    see: ["stage", "work item", "job DAG", "job queue", "executor"]
-    symbols: ["Job", "JobKind", "JobStatus"]
+    see: ["stage", "work item", "job DAG", "job queue", "executor", "service job"]
+    symbols: ["Job", "JobKind", "JobStatus", "JobScope"]
 
   - term: "work item"
     aliases: ["item"]
@@ -521,3 +522,31 @@ terms:
     not: ["selection"]
     refs: ["api/proto/mintswarm/runner/v1", ".mintswarm/stages.md"]
     symbols: ["ArtefactKind"]
+
+  - term: "service job"
+    definition: >-
+      A job the control plane runs for its own upkeep rather than as a stage or step of a work
+      item: an evaluation, an effect, an interpretation, a sweep, a sweep commit, a reconcile or
+      a replan. Only a reconcile, replan or sweep service job has no work item.
+    kind: "project"
+    see: ["job", "replan", "sweep"]
+    refs: ["crates/domain/src/job.rs"]
+    symbols: ["ServiceScope"]
+
+  - term: "attempt log"
+    definition: >-
+      The append-only record, outside the job queue, of every job attempt that ended: its job,
+      fence, executor, start and end times and outcome. It outlives the job and is never read
+      for readiness.
+    kind: "project"
+    see: ["job queue", "fence", "lease"]
+    refs: ["docs/architecture/job-queue.md"]
+    symbols: ["AttemptRecord", "LoggedOutcome"]
+
+  - term: "plane time"
+    definition: >-
+      The control plane's Postgres now(), the one clock for leases, retry backoff and the open
+      list, which runners receive as HeartbeatAck.plane_time.
+    kind: "project"
+    see: ["lease", "job queue"]
+    refs: ["docs/architecture/runner-protocol.md"]
