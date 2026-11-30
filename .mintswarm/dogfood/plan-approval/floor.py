@@ -342,8 +342,8 @@ RENAMED_MODES = {"always": "human", "never": "dangerously-auto"}
 HUMAN_REFUSED = "mode human: the floor does not run"
 # The mode keys a `dangerously-auto` warning names, with where each sits in the config.
 MODE_KEYS = (
-    ("pipeline.plan.approval.mode", ("pipeline", "plan", "approval", "mode")),
-    ("pipeline.landing.mode", ("pipeline", "landing", "mode")),
+    ("pipeline.plan.approval.mode", ("pipeline", "plan", "approval", "mode"), "assessment"),
+    ("pipeline.landing.mode", ("pipeline", "landing", "mode"), "landing stage"),
 )
 LIMITS = ("files", "lines", "new_files")
 MIN_CONFIDENCE = 90  # the default and lowest pipeline.plan.approval.min_confidence
@@ -949,13 +949,13 @@ def mode_warnings(config: dict) -> list:
     """A warning for each of pipeline.plan.approval.mode and pipeline.landing.mode set to dangerously-auto, in
     that order: the wording of mintswarm_config's RepoConfig::warnings."""
     warnings = []
-    for key, path in MODE_KEYS:
+    for key, path, skipped in MODE_KEYS:
         value = config
         for part in path:
             value = value.get(part) if isinstance(value, dict) else None
         if value == "dangerously-auto":
             warnings.append(
-                f"{key} is dangerously-auto: no assessment runs, and a clean floor approves without a person"
+                f"{key} is dangerously-auto: no {skipped} runs, and a clean floor approves without a person"
             )
     return warnings
 

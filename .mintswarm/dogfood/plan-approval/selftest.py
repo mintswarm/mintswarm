@@ -479,7 +479,8 @@ HUMAN_REFUSED = "mode human: the floor does not run"
 
 def mode_warning(key: str) -> str:
     """The warning a config with key set to dangerously-auto gives, after the tool's prefix and `warning: `."""
-    return f"{key} is dangerously-auto: no assessment runs, and a clean floor approves without a person"
+    skipped = "landing stage" if key == "pipeline.landing.mode" else "assessment"
+    return f"{key} is dangerously-auto: no {skipped} runs, and a clean floor approves without a person"
 
 
 CLEAN_BASE = {

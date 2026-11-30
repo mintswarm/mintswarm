@@ -1198,8 +1198,13 @@ fn old_mode_names_are_refused_with_their_replacement() {
 #[test]
 fn dangerously_auto_warns_for_each_key() {
     let warning = |key: &str| {
+        let skipped = if key == "pipeline.landing.mode" {
+            "landing stage"
+        } else {
+            "assessment"
+        };
         format!(
-            "{key} is dangerously-auto: no assessment runs, and a clean floor approves without a \
+            "{key} is dangerously-auto: no {skipped} runs, and a clean floor approves without a \
              person"
         )
     };

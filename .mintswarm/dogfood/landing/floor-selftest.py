@@ -1768,7 +1768,7 @@ def check_modes(r: Runner) -> None:
         config="dangerously-auto",
     )
     warning = (
-        "pipeline.landing.mode is dangerously-auto: no assessment runs, and a clean floor approves without a person"
+        "pipeline.landing.mode is dangerously-auto: no landing stage runs, and a clean floor approves without a person"
     )
     T.check(
         "dangerously-auto mode: one warning on stderr, naming the key",

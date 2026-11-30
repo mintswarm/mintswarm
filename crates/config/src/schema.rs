@@ -419,14 +419,18 @@ impl RepoConfig {
     /// `dangerously-auto`, in that order: loading such a config is never silent.
     pub fn warnings(&self) -> Vec<String> {
         [
-            ("pipeline.plan.approval.mode", self.plan_approval.mode),
-            ("pipeline.landing.mode", self.landing.mode),
+            (
+                "pipeline.plan.approval.mode",
+                "assessment",
+                self.plan_approval.mode,
+            ),
+            ("pipeline.landing.mode", "landing stage", self.landing.mode),
         ]
         .into_iter()
-        .filter(|(_, mode)| *mode == Mode::DangerouslyAuto)
-        .map(|(key, _)| {
+        .filter(|(_, _, mode)| *mode == Mode::DangerouslyAuto)
+        .map(|(key, skipped, _)| {
             format!(
-                "{key} is dangerously-auto: no assessment runs, and a clean floor approves \
+                "{key} is dangerously-auto: no {skipped} runs, and a clean floor approves \
                  without a person"
             )
         })
