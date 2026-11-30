@@ -7,10 +7,10 @@ use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, ConnectRequest, ConnectResponse, GetBlobHeader,
-    GetBlobRequest, GetBlobResponse, PutBlobHeader, PutBlobRequest, PutBlobResponse,
-    Reauthenticate, RegisterRequest, RegisterResponse, Repository, StatBlobsRequest,
-    StatBlobsResponse, connect_request, get_blob_response, put_blob_request, runner_service_client,
-    runner_service_server,
+    GetBlobRequest, GetBlobResponse, ProjectRepository, PutBlobHeader, PutBlobRequest,
+    PutBlobResponse, Reauthenticate, RegisterRequest, RegisterResponse, Repository,
+    StatBlobsRequest, StatBlobsResponse, connect_request, get_blob_response, put_blob_request,
+    runner_service_client, runner_service_server,
 };
 
 /// A value no formatting should ever print.
@@ -33,9 +33,10 @@ fn register_request() -> RegisterRequest {
     RegisterRequest {
         registration_token: secret(),
         public_key: vec![7; 32],
-        repository: Some(Repository {
+        repositories: vec![Repository {
+            repo_key: "mintswarm".to_owned(),
             remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
-        }),
+        }],
         host: "build-1".to_owned(),
         os: "linux".to_owned(),
         arch: "aarch64".to_owned(),
@@ -214,16 +215,43 @@ fn secret_lives_in_common_v1() {
 /// §9.1 or §9.2 that goes missing fails to compile.
 #[test]
 fn messages_carry_the_design_fields() {
-    assert_eq!(register_request().public_key.len(), 32);
+    let requested = register_request();
+    assert_eq!(requested.public_key.len(), 32);
+    let [Repository { repo_key, remote }] = requested.repositories.as_slice() else {
+        panic!("one store, got {:?}", requested.repositories);
+    };
+    assert_eq!(repo_key, "mintswarm");
+    assert!(remote.ends_with(".git"));
     let registered = RegisterResponse {
         runner_id: "runner-1".to_owned(),
         project: "mintswarm".to_owned(),
         default_tags: vec!["linux".to_owned()],
         audience: "https://plane.example".to_owned(),
-        work_branch: "develop".to_owned(),
+        repositories: vec![ProjectRepository {
+            repo_key: "mintswarm".to_owned(),
+            remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+            work_branch: "develop".to_owned(),
+        }],
     };
     assert_eq!(registered.runner_id, "runner-1");
-    assert_eq!(registered.work_branch, "develop");
+    let [
+        ProjectRepository {
+            repo_key,
+            remote,
+            work_branch,
+        },
+    ] = registered.repositories.as_slice()
+    else {
+        panic!("one repository, got {:?}", registered.repositories);
+    };
+    assert_eq!(
+        (repo_key.as_str(), remote.as_str(), work_branch.as_str()),
+        (
+            "mintswarm",
+            "https://github.com/mintswarm/mintswarm.git",
+            "develop"
+        )
+    );
     assert!(authenticate_request().client_assertion.is_some());
     assert!(authenticate_response().expires_at.is_some());
 

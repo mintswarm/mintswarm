@@ -7,10 +7,10 @@ use crate::runner::v1::{
     AttemptStartFailedReason, AuthenticateRequest, AuthenticateResponse, ClaimRefusalReason,
     ConnectRequest, ConnectResponse, Directive, DirectiveDisposition, GateResult, GetBlobRequest,
     GetBlobResponse, GoAwayReason, GoodbyeReason, Harness, HeldAttempt, Hello, HelloAck,
-    HelloRejectionStatus, PlaneAttemptState, ProbeResult, PutBlobRequest, PutBlobResponse,
-    RegisterRequest, RegisterResponse, RunnerEvent, RunnerMode, RunnerState, StatBlobsRequest,
-    StatBlobsResponse, StepKind, claim_result, connect_request, connect_response, directive,
-    get_blob_response, hello_ack, lease_state, probe_result, progress, put_blob_request,
+    HelloRejectionStatus, PlaneAttemptState, ProbeResult, ProjectRepository, PutBlobRequest,
+    PutBlobResponse, RegisterRequest, RegisterResponse, RunnerEvent, RunnerMode, RunnerState,
+    StatBlobsRequest, StatBlobsResponse, StepKind, claim_result, connect_request, connect_response,
+    directive, get_blob_response, hello_ack, lease_state, probe_result, progress, put_blob_request,
     runner_event,
 };
 
@@ -52,8 +52,8 @@ type Checked = Result<(), ReceiveError>;
 fn register_request(at: &At<'_>, m: &RegisterRequest) -> Checked {
     at.secret("registration_token", &m.registration_token)?;
     at.non_empty("public_key", &m.public_key)?;
-    let repository = at.present("repository", &m.repository)?;
-    at.child("repository").text("remote", &repository.remote)?;
+    let entries = m.repositories.iter().map(|r| (&*r.repo_key, &*r.remote));
+    repositories(at, "repositories", entries)?;
     at.text("runner_version", &m.runner_version)
 }
 
@@ -149,10 +149,38 @@ fn hello(at: &At<'_>, m: &Hello) -> Checked {
     }
     harnesses(at, &m.harnesses)?;
     probe_results(at, &m.capabilities)?;
-    let repository = at.present("repository", &m.repository)?;
-    at.child("repository").text("remote", &repository.remote)?;
+    let entries = m.repositories.iter().map(|r| (&*r.repo_key, &*r.remote));
+    repositories(at, "repositories", entries)?;
     at.required::<RunnerMode>("mode", m.mode)?;
     held_attempts(at, "held_attempts", &m.held_attempts)
+}
+
+/// A runner-sent list of stores, as `(repo_key, remote)` pairs: any length,
+/// and each entry names a valid key and a remote.
+fn repositories<'m>(
+    at: &At<'_>,
+    name: &str,
+    entries: impl Iterator<Item = (&'m str, &'m str)>,
+) -> Checked {
+    for (index, (repo_key, remote)) in entries.enumerate() {
+        let at = at.item(name, index);
+        at.repo_key("repo_key", repo_key)?;
+        at.text("remote", remote)?;
+    }
+    Ok(())
+}
+
+/// A plane-sent list of the project's repositories: never empty, and each
+/// entry names a valid key, a remote and a valid work branch.
+fn project_repositories(at: &At<'_>, entries: &[ProjectRepository]) -> Checked {
+    at.non_empty("repositories", entries)?;
+    for (index, entry) in entries.iter().enumerate() {
+        let at = at.item("repositories", index);
+        at.repo_key("repo_key", &entry.repo_key)?;
+        at.text("remote", &entry.remote)?;
+        at.branch("work_branch", &entry.work_branch)?;
+    }
+    Ok(())
 }
 
 fn harnesses(at: &At<'_>, harnesses: &[Harness]) -> Checked {
@@ -286,7 +314,7 @@ fn register_response(at: &At<'_>, m: &RegisterResponse) -> Checked {
     at.id("runner_id", &m.runner_id)?;
     at.text("project", &m.project)?;
     at.text("audience", &m.audience)?;
-    at.branch("work_branch", &m.work_branch)
+    project_repositories(at, &m.repositories)
 }
 
 fn authenticate_response(at: &At<'_>, m: &AuthenticateResponse) -> Checked {
@@ -376,6 +404,7 @@ fn hello_ack(at: &At<'_>, m: &HelloAck) -> Checked {
             at.id("session_id", &accepted.session_id)?;
             at.present("limits", &accepted.limits)?;
             at.present("timings", &accepted.timings)?;
+            project_repositories(&at, &accepted.repositories)?;
             for (index, attempt) in accepted.held_attempts.iter().enumerate() {
                 let at = at.item("held_attempts", index);
                 at.id("attempt_id", &attempt.attempt_id)?;

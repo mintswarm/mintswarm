@@ -106,8 +106,8 @@ message Hello {
   string account = 14;
   // How many workers the runner runs at once.
   uint32 workers_total = 15;
-  // The repository the runner serves, from its trusted store.
-  HelloRepository repository = 16;
+  // The stores the runner holds, from its trusted store; possibly none.
+  repeated HelloRepository repositories = 16;
   // Whether the runner claims work.
   RunnerMode mode = 17;
   // Every attempt the runner believes it is running.
@@ -172,17 +172,31 @@ message ProbeResult {
   }
 }
 
-// The repository a runner serves, as `Hello` reports it (design §6.1).
+// A store the runner holds, as `Hello` reports it (design §6.1).
 //
-// The plane checks `remote` against the project's repository at every
-// `Hello`. It reads the work branch's head itself, so the runner's head only
-// says how far behind its store is.
+// The plane checks each listed `remote` against the project's repositories at
+// every `Hello`. It reads each work branch's head itself, so the runner's head
+// only says how far behind its store is.
 message HelloRepository {
+  // The repository's repo key: one path component naming it in the project.
+  string repo_key = 1;
   // The repository's remote URL.
-  string remote = 1;
+  string remote = 2;
   // The work branch's head in the runner's trusted store; the work branch is
-  // the one `RegisterResponse.work_branch` named.
-  string work_branch_head = 2;
+  // the one the project's `ProjectRepository` entry with the same `repo_key`
+  // names.
+  string work_branch_head = 3;
+}
+
+// One repository of the project, as the plane tells a runner.
+message ProjectRepository {
+  // The repository's repo key: one path component naming it in the project.
+  string repo_key = 1;
+  // The repository's remote URL.
+  string remote = 2;
+  // The repository's work branch: the branch the factory integrates into,
+  // chosen at setup. The runner is told it and never discovers it.
+  string work_branch = 3;
 }
 
 // An attempt as the runner sees it (design §6.1, §7.3).
@@ -240,7 +254,7 @@ enum HelloRejectionStatus {
   HELLO_REJECTION_STATUS_UPGRADE_REQUIRED = 1;
   // The runner's public key was deleted.
   HELLO_REJECTION_STATUS_REVOKED = 2;
-  // The runner's remote no longer matches the project's repository.
+  // A listed remote is not among the project's repositories.
   HELLO_REJECTION_STATUS_REPOSITORY_MISMATCH = 3;
 }
 
@@ -262,6 +276,9 @@ message HelloAccepted {
   repeated PlaneHeldAttempt held_attempts = 7;
   // Directives sent before and not yet receipted (design §7.6).
   repeated Directive pending_directives = 8;
+  // The project's current repositories, each with its work branch; never
+  // empty.
+  repeated ProjectRepository repositories = 9;
 }
 
 // What a runner must stay within on a stream (design §6.2, §8.3).

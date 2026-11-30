@@ -18,6 +18,7 @@
 
 use std::fmt;
 
+use mintswarm_domain::ids::RepoKey;
 use mintswarm_domain::vcs::BranchName;
 use prost::Name;
 
@@ -88,9 +89,12 @@ pub enum Rule {
     /// A runner event sets some of its fence fields (`job_id`, `attempt_id`,
     /// `lease_epoch`) but not all of them.
     PartialFence,
-    /// A branch name, such as `RegisterResponse.work_branch`, is not a valid
-    /// branch name, as `BranchName::is_valid` reads it.
+    /// A branch name, such as `RegisterResponse.repositories[].work_branch`,
+    /// is not a valid branch name, as `BranchName::is_valid` reads it.
     InvalidBranch,
+    /// A repo key, such as `Hello.repositories[].repo_key`, is not one path
+    /// component, as `RepoKey::new` reads it.
+    InvalidRepoKey,
     /// A question of a stage result, or the result's status, breaks the stage
     /// contract.
     Question(QuestionViolation),
@@ -108,6 +112,7 @@ impl fmt::Display for Rule {
             Rule::Zero => f.write_str("is zero"),
             Rule::PartialFence => f.write_str("is empty while other fence fields are set"),
             Rule::InvalidBranch => f.write_str("is not a valid branch name"),
+            Rule::InvalidRepoKey => f.write_str("is not a valid repo key"),
             Rule::Question(violation) => violation.fmt(f),
         }
     }
@@ -222,6 +227,16 @@ impl<'a> At<'a> {
         self.text(name, value)?;
         if !BranchName::is_valid(value) {
             return Err(self.fail(name, Rule::InvalidBranch));
+        }
+        Ok(())
+    }
+
+    /// `Missing` when the required repo key `value` is empty, and
+    /// `InvalidRepoKey` when it is not one path component.
+    fn repo_key(&self, name: &str, value: &str) -> Result<(), ReceiveError> {
+        self.text(name, value)?;
+        if RepoKey::new(value).is_err() {
+            return Err(self.fail(name, Rule::InvalidRepoKey));
         }
         Ok(())
     }

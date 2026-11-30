@@ -17,12 +17,13 @@ use mintswarm_proto::runner::v1::{
     GateResult, GetBlobHeader, GetBlobRequest, GetBlobResponse, GoAway, GoAwayReason, Goodbye,
     GoodbyeReason, Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck,
     HelloRejected, HelloRejectionStatus, HelloRepository, HostMetrics, LeaseState, LoadSummary,
-    NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress, PutBlobHeader,
-    PutBlobRequest, PutBlobResponse, Reauthenticate, Reauthenticated, RecordPut, RegisterRequest,
-    RegisterResponse, Repository, Resend, RunnerEvent, RunnerMode, RunnerState, SessionLimits,
-    SessionTimings, StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepKind, Usage,
-    Warning, connect_request, connect_response, directive, get_blob_response, hello_ack,
-    lease_state, probe_result, progress, put_blob_request, runner_event,
+    NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
+    ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse, Reauthenticate,
+    Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository, Resend, RunnerEvent,
+    RunnerMode, RunnerState, SessionLimits, SessionTimings, StageResult, StageStatus,
+    StatBlobsRequest, StatBlobsResponse, StepKind, Usage, Warning, connect_request,
+    connect_response, directive, get_blob_response, hello_ack, lease_state, probe_result, progress,
+    put_blob_request, runner_event,
 };
 
 const REQUEST: &str = "mintswarm.runner.v1.ConnectRequest";
@@ -75,9 +76,7 @@ fn register_request() -> RegisterRequest {
     RegisterRequest {
         registration_token: secret("token"),
         public_key: vec![1, 2, 3],
-        repository: Some(Repository {
-            remote: "git@github.com:o/r.git".to_owned(),
-        }),
+        repositories: vec![store("app")],
         host: String::new(),
         os: String::new(),
         arch: String::new(),
@@ -166,10 +165,7 @@ fn hello() -> Hello {
         tags: Vec::new(),
         account: String::new(),
         workers_total: 1,
-        repository: Some(HelloRepository {
-            remote: "git@github.com:o/r.git".to_owned(),
-            work_branch_head: String::new(),
-        }),
+        repositories: vec![hello_store("app")],
         mode: RunnerMode::Worker.into(),
         held_attempts: vec![held()],
     }
@@ -181,6 +177,29 @@ fn register_response() -> RegisterResponse {
         project: "mintswarm".to_owned(),
         default_tags: Vec::new(),
         audience: "plane".to_owned(),
+        repositories: vec![project_repository("app")],
+    }
+}
+
+fn store(repo_key: &str) -> Repository {
+    Repository {
+        repo_key: repo_key.to_owned(),
+        remote: format!("git@github.com:o/{repo_key}.git"),
+    }
+}
+
+fn hello_store(repo_key: &str) -> HelloRepository {
+    HelloRepository {
+        repo_key: repo_key.to_owned(),
+        remote: format!("git@github.com:o/{repo_key}.git"),
+        work_branch_head: String::new(),
+    }
+}
+
+fn project_repository(repo_key: &str) -> ProjectRepository {
+    ProjectRepository {
+        repo_key: repo_key.to_owned(),
+        remote: format!("git@github.com:o/{repo_key}.git"),
         work_branch: "develop".to_owned(),
     }
 }
@@ -357,6 +376,7 @@ fn accepted_hello() -> HelloAccepted {
             state: PlaneAttemptState::Started.into(),
         }],
         pending_directives: vec![cancel()],
+        repositories: vec![project_repository("app")],
     }
 }
 
@@ -497,8 +517,13 @@ fn a_missing_required_field_is_missing() {
         Rule::Missing,
     );
     let mut m = register_request();
-    m.repository = Some(Repository::default());
-    refused(m.receive(), message, "repository.remote", Rule::Missing);
+    m.repositories[0].remote = String::new();
+    refused(
+        m.receive(),
+        message,
+        "repositories[0].remote",
+        Rule::Missing,
+    );
     refused(
         PutBlobRequest { part: None }.receive(),
         "mintswarm.runner.v1.PutBlobRequest",
@@ -512,11 +537,11 @@ fn a_missing_required_field_is_missing() {
         Rule::Missing,
     );
     let mut h = hello();
-    h.repository = None;
+    h.repositories[0].remote = String::new();
     refused(
         request(connect_request::Body::Hello(h)).receive(),
         REQUEST,
-        "body.hello.repository",
+        "body.hello.repositories[0].remote",
         Rule::Missing,
     );
     refused(
@@ -918,21 +943,154 @@ fn errors_display_the_message_the_field_and_the_rule() {
 }
 
 #[test]
-fn a_register_response_names_a_valid_work_branch() {
+fn a_hello_lists_zero_one_or_two_repositories() {
+    for repositories in [
+        Vec::new(),
+        vec![hello_store("app")],
+        vec![hello_store("app"), hello_store("lib")],
+    ] {
+        let mut h = hello();
+        h.repositories = repositories;
+        accepted(request(connect_request::Body::Hello(h)));
+    }
+    let mut m = register_request();
+    m.repositories = Vec::new();
+    accepted(m);
+}
+
+#[test]
+fn a_listed_repository_needs_a_key_and_a_remote() {
+    for index in [0, 1] {
+        let mut h = hello();
+        h.repositories = vec![hello_store("app"), hello_store("lib")];
+        h.repositories[index].repo_key = String::new();
+        refused(
+            request(connect_request::Body::Hello(h)).receive(),
+            REQUEST,
+            &format!("body.hello.repositories[{index}].repo_key"),
+            Rule::Missing,
+        );
+        let mut h = hello();
+        h.repositories = vec![hello_store("app"), hello_store("lib")];
+        h.repositories[index].remote = String::new();
+        refused(
+            request(connect_request::Body::Hello(h)).receive(),
+            REQUEST,
+            &format!("body.hello.repositories[{index}].remote"),
+            Rule::Missing,
+        );
+        let message = "mintswarm.runner.v1.RegisterRequest";
+        let mut m = register_request();
+        m.repositories = vec![store("app"), store("lib")];
+        m.repositories[index].repo_key = String::new();
+        refused(
+            m.receive(),
+            message,
+            &format!("repositories[{index}].repo_key"),
+            Rule::Missing,
+        );
+        let mut m = register_request();
+        m.repositories = vec![store("app"), store("lib")];
+        m.repositories[index].remote = String::new();
+        refused(
+            m.receive(),
+            message,
+            &format!("repositories[{index}].remote"),
+            Rule::Missing,
+        );
+    }
+}
+
+#[test]
+fn a_repo_key_is_one_path_component() {
+    for key in [".hidden", "a/b", "a\0b"] {
+        let mut h = hello();
+        h.repositories[0].repo_key = key.to_owned();
+        refused(
+            request(connect_request::Body::Hello(h)).receive(),
+            REQUEST,
+            "body.hello.repositories[0].repo_key",
+            Rule::InvalidRepoKey,
+        );
+        let mut m = register_request();
+        m.repositories[0].repo_key = key.to_owned();
+        refused(
+            m.receive(),
+            "mintswarm.runner.v1.RegisterRequest",
+            "repositories[0].repo_key",
+            Rule::InvalidRepoKey,
+        );
+        let mut registered = register_response();
+        registered.repositories[0].repo_key = key.to_owned();
+        refused(
+            registered.receive(),
+            "mintswarm.runner.v1.RegisterResponse",
+            "repositories[0].repo_key",
+            Rule::InvalidRepoKey,
+        );
+    }
+}
+
+#[test]
+fn plane_sent_repository_lists_are_non_empty_and_valid() {
+    let message = "mintswarm.runner.v1.RegisterResponse";
     let mut registered = register_response();
-    registered.work_branch = String::new();
+    registered.repositories = Vec::new();
+    refused(registered.receive(), message, "repositories", Rule::Missing);
+    let mut registered = register_response();
+    registered.repositories[0].remote = String::new();
     refused(
         registered.receive(),
-        "mintswarm.runner.v1.RegisterResponse",
-        "work_branch",
+        message,
+        "repositories[0].remote",
         Rule::Missing,
     );
     let mut registered = register_response();
-    registered.work_branch = "a..b".to_owned();
+    registered.repositories[0].work_branch = String::new();
     refused(
         registered.receive(),
-        "mintswarm.runner.v1.RegisterResponse",
-        "work_branch",
+        message,
+        "repositories[0].work_branch",
+        Rule::Missing,
+    );
+    let mut registered = register_response();
+    registered.repositories[0].work_branch = "a..b".to_owned();
+    refused(
+        registered.receive(),
+        message,
+        "repositories[0].work_branch",
         Rule::InvalidBranch,
     );
+
+    let ack = |accepted: HelloAccepted| {
+        response(connect_response::Body::HelloAck(HelloAck {
+            result: Some(hello_ack::Result::Accepted(accepted)),
+        }))
+        .receive()
+    };
+    let path = "body.hello_ack.result.accepted.repositories";
+    let mut accepted = accepted_hello();
+    accepted.repositories = Vec::new();
+    refused(ack(accepted), RESPONSE, path, Rule::Missing);
+    let mut accepted = accepted_hello();
+    accepted.repositories[0].work_branch = String::new();
+    refused(
+        ack(accepted),
+        RESPONSE,
+        &format!("{path}[0].work_branch"),
+        Rule::Missing,
+    );
+    let mut accepted = accepted_hello();
+    accepted.repositories[0].work_branch = "a..b".to_owned();
+    refused(
+        ack(accepted),
+        RESPONSE,
+        &format!("{path}[0].work_branch"),
+        Rule::InvalidBranch,
+    );
+    let mut accepted = accepted_hello();
+    accepted.repositories = vec![project_repository("app"), project_repository("lib")];
+    self::accepted(response(connect_response::Body::HelloAck(HelloAck {
+        result: Some(hello_ack::Result::Accepted(accepted)),
+    })));
 }

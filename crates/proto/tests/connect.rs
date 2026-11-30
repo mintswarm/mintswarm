@@ -15,10 +15,10 @@ use mintswarm_proto::runner::v1::{
     ConnectRequest, ConnectResponse, Directive, EventBatch, GoAway, GoAwayReason, Goodbye,
     GoodbyeReason, Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck,
     HelloRejected, HelloRejectionStatus, HelloRepository, HostMetrics, LeaseState, LoadSummary,
-    NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Reauthenticate,
-    Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits, SessionTimings, StepKind,
-    claim_result, connect_request, connect_response, directive, hello_ack, lease_state,
-    probe_result,
+    NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, ProjectRepository,
+    Reauthenticate, Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits,
+    SessionTimings, StepKind, claim_result, connect_request, connect_response, directive,
+    hello_ack, lease_state, probe_result,
 };
 use prost::Message;
 use std::collections::BTreeMap;
@@ -102,10 +102,11 @@ fn hello() -> Hello {
         tags: vec!["gpu".to_owned()],
         account: "main".to_owned(),
         workers_total: 2,
-        repository: Some(HelloRepository {
+        repositories: vec![HelloRepository {
+            repo_key: "mintswarm".to_owned(),
             remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
             work_branch_head: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-        }),
+        }],
         mode: RunnerMode::Worker.into(),
         held_attempts: vec![held()],
     }
@@ -183,6 +184,11 @@ fn hello_accepted() -> HelloAccepted {
             state: PlaneAttemptState::Started.into(),
         }],
         pending_directives: directives(),
+        repositories: vec![ProjectRepository {
+            repo_key: "mintswarm".to_owned(),
+            remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+            work_branch: "develop".to_owned(),
+        }],
     }
 }
 
@@ -344,7 +350,7 @@ fn hello_carries_the_design_fields() {
         tags,
         account,
         workers_total,
-        repository,
+        repositories,
         mode,
         held_attempts,
     } = hello();
@@ -403,10 +409,17 @@ fn hello_carries_the_design_fields() {
     assert_eq!(tags, ["gpu"]);
     assert_eq!(account, "main");
     assert_eq!(workers_total, 2);
-    let HelloRepository {
-        remote,
-        work_branch_head,
-    } = repository.expect("repository is set");
+    let [
+        HelloRepository {
+            repo_key,
+            remote,
+            work_branch_head,
+        },
+    ] = repositories.as_slice()
+    else {
+        panic!("one store, got {repositories:?}");
+    };
+    assert_eq!(repo_key, "mintswarm");
     assert!(remote.ends_with(".git"));
     assert_eq!(work_branch_head.len(), 40);
     assert_eq!(mode, i32::from(RunnerMode::Worker));
@@ -460,6 +473,7 @@ fn hello_ack_is_a_rejection_or_an_acceptance() {
         timings,
         held_attempts,
         pending_directives,
+        repositories,
     } = hello_accepted();
     assert_eq!(session_id, "session-1");
     assert_eq!(protocol_minor, 0);
@@ -488,6 +502,19 @@ fn hello_ack_is_a_rejection_or_an_acceptance() {
     );
     assert_eq!(held_attempts.len(), 1);
     assert_eq!(pending_directives.len(), 5);
+    let [
+        ProjectRepository {
+            repo_key,
+            remote,
+            work_branch,
+        },
+    ] = repositories.as_slice()
+    else {
+        panic!("one repository, got {repositories:?}");
+    };
+    assert_eq!(repo_key, "mintswarm");
+    assert!(remote.ends_with(".git"));
+    assert_eq!(work_branch, "develop");
 
     for ack in [rejected, accepted] {
         let decoded = HelloAck::decode(ack.encode_to_vec().as_slice()).expect("decodes");

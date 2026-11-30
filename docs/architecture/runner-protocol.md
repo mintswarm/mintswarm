@@ -8,14 +8,14 @@ A runner talks to the control plane through one gRPC service in the package `min
 
 | RPC | Shape | Authentication | Errors | Purpose |
 | --- | --- | --- | --- | --- |
-| `Register` | unary: `RegisterRequest` → `RegisterResponse` | none; the request carries the one-time registration token | `UNAUTHENTICATED` for an unknown, expired, used-up or revoked token; `FAILED_PRECONDITION` with reason `repository_mismatch` or `upgrade_required` | registers a new runner with its Ed25519 public key, repository, host and protocol minor version (design §9.1) |
+| `Register` | unary: `RegisterRequest` → `RegisterResponse` | none; the request carries the one-time registration token | `UNAUTHENTICATED` for an unknown, expired, used-up or revoked token; `FAILED_PRECONDITION` with reason `repository_mismatch` when a listed remote is not among the project's repositories, or `upgrade_required` | registers a new runner with its Ed25519 public key, the stores it already holds (`repositories`, possibly none), its host and protocol minor version (design §9.1) |
 | `Authenticate` | unary: `AuthenticateRequest` → `AuthenticateResponse` | none; the request carries a client assertion signed with the runner key | `UNAUTHENTICATED` when the assertion fails the plane's checks | exchanges the assertion for an access token, with RFC 7523's names (design §9.2) |
 | `Connect` | bidirectional stream: `ConnectRequest` ⇄ `ConnectResponse` | `authorization: Bearer <access token>` | `FAILED_PRECONDITION` when the first message is not `Hello` or `HelloAck` | the session stream that carries all live traffic (design §5) |
 | `StatBlobs` | unary: `StatBlobsRequest` → `StatBlobsResponse` | access token | none stated | returns which of the given blobs the plane lacks (design §8.2) |
 | `PutBlob` | client stream: `PutBlobRequest` → `PutBlobResponse` | access token | `DATA_LOSS` when the bytes do not hash to the header's sha256; `RESOURCE_EXHAUSTED` when the blob is over `max_blob_bytes` | uploads one blob (design §8.2) |
 | `GetBlob` | server stream: `GetBlobRequest` → `GetBlobResponse` | access token | none stated | downloads one blob that belongs to the fenced attempt's job (design §8.2) |
 
-`RegisterResponse` gives the runner its `runner_id`, its `project`, the `default_tags` the plane applied, the `audience` its client assertions use and the project's `work_branch`, the branch the factory integrates into, chosen at setup: the runner is told it and never discovers it. `AuthenticateResponse` carries the opaque `access_token` and its `expires_at`. The registration token, the client assertion and the access token are all `mintswarm.common.v1.Secret` messages, from `api/proto/mintswarm/common/v1/secret.proto`.
+`RegisterResponse` gives the runner its `runner_id`, its `project`, the `default_tags` the plane applied, the `audience` its client assertions use and the project's `repositories`, never empty: each a `ProjectRepository` (`repo_key`, `remote`, `work_branch`) whose work branch, the branch the factory integrates into, is chosen at setup, so the runner is told it and never discovers it. `AuthenticateResponse` carries the opaque `access_token` and its `expires_at`. The registration token, the client assertion and the access token are all `mintswarm.common.v1.Secret` messages, from `api/proto/mintswarm/common/v1/secret.proto`.
 
 ## Envelope
 
@@ -60,20 +60,21 @@ The envelope rules, as the proto comments state them (design §5.3):
 - its `runner_version`, its `protocol_minor`, the optional `features` it supports and every `StepKind` it executes (`step_kinds`);
 - its outbox position: `outbox_epoch`, a random 128-bit id, with `first_unacked_seq` and `last_seq`;
 - its host, `Harness` list, probe results (`ProbeResult`, whose schema is contract C7), tags, harness account and `workers_total`;
-- the repository it serves (`HelloRepository`: `remote` and the `work_branch_head` of its trusted store). The plane checks `remote` against the project's repository at every `Hello` and reads the work branch's head itself, so `work_branch_head` only shows how far behind the runner's store is;
+- the stores it holds, possibly none (`repositories`, each a `HelloRepository`: `repo_key`, `remote` and the `work_branch_head` of its trusted store). The plane checks each listed `remote` against the project's repositories at every `Hello` and reads each work branch's head itself, so `work_branch_head` only shows how far behind the runner's store is;
 - its `RunnerMode`: `worker` claims work, `observer` never does;
 - every attempt it believes it runs, as `HeldAttempt` (`attempt_id`, `lease_epoch`, `phase`).
 
 `HelloAck` (design §6.2) has one of two results:
 
-- `HelloRejected`: the plane refuses the session and closes the stream. Its `HelloRejectionStatus` is `upgrade_required`, `revoked` or `repository_mismatch`, with a `detail`. For `upgrade_required` it also sets `min_protocol_minor` and `plane_version`. A superseded stream is never refused here; it gets a `GoAway`.
+- `HelloRejected`: the plane refuses the session and closes the stream. Its `HelloRejectionStatus` is `upgrade_required`, `revoked` or `repository_mismatch` (a listed remote is not among the project's repositories), with a `detail`. For `upgrade_required` it also sets `min_protocol_minor` and `plane_version`. A superseded stream is never refused here; it gets a `GoAway`.
 - `HelloAccepted`: the plane accepts the session. It carries:
   - the stream's `session_id`, the plane's `protocol_minor` and the negotiated `features`;
   - `acked_seq`, the last `seq` acknowledged for the runner's `outbox_epoch`;
   - `SessionLimits`: `max_message_bytes`, `max_blob_bytes`, `max_in_flight_events`, `max_in_flight_bytes` and `claim_wait_seconds`;
   - `SessionTimings`: `heartbeat_seconds`, `lease_seconds` and `metrics_seconds`, so a plane tunes them without a runner release;
   - every attempt the plane believes the runner holds, as `PlaneHeldAttempt` with a `PlaneAttemptState` of `assigned` or `started` (design §6.3; the message that carries an assignment is not yet defined, see [Not yet defined](#not-yet-defined));
-  - the `pending_directives` sent before and not yet receipted.
+  - the `pending_directives` sent before and not yet receipted;
+  - the project's current `repositories`, never empty, as `ProjectRepository` entries, so a repository added to the project reaches the runner on its next stream.
 
 During the session:
 
@@ -159,11 +160,13 @@ The plane drops a fenced event whose fence is stale. A stale fence does not fail
   - `MalformedSha256`: a sha256 is not 64 lowercase hex characters;
   - `Zero`: a number that counts from one, such as `seq`, `lease_epoch` or a revision, is zero;
   - `PartialFence`: a `RunnerEvent` sets some of its fence fields but not all;
-  - `InvalidBranch`: a branch name, such as `RegisterResponse.work_branch`, is not a valid branch name;
+  - `InvalidBranch`: a branch name, such as `RegisterResponse.repositories[].work_branch`, is not a valid branch name;
+  - `InvalidRepoKey`: a repo key, such as `Hello.repositories[].repo_key`, is not one path component;
   - `Question`: a `StageResult` question, or its status, breaks the stage contract.
 - The wire checks return the first violation; a receiver closes the stream on a refused message (design §5.3 rule 6). The `StageResult` check returns every violation at once.
 - `NoBody` is the exception: prost decodes a body case added by a newer peer as no body, so a receiver ignores and counts such an envelope rather than closing the stream (design §5.3 rule 5).
 - An `AttemptOutcome` keeps an `AttemptOutcomeKind` it does not know as its raw value, and `effective_kind` reads it as `failed` (design §10).
+- A runner-sent repository list (`RegisterRequest.repositories`, `Hello.repositories`) may be empty; a plane-sent one (`RegisterResponse.repositories`, `HelloAccepted.repositories`) is refused when empty. Each entry needs a valid `repo_key` and a `remote`, and a plane-sent entry a valid `work_branch`.
 - The default instance of every checked message is refused, except `StatBlobsResponse`: an empty list means the plane holds every blob.
 
 ## Versioning and features
