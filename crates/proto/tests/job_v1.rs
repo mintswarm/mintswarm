@@ -17,7 +17,7 @@ const JOB_PROTO: &str = "mintswarm/job/v1/job.proto";
 
 /// The five enums the package holds.
 const VOCABULARY: [&str; 5] = [
-    "JobKind",
+    "WorkItemKind",
     "JobState",
     "Event",
     "EscalationCause",
@@ -96,7 +96,7 @@ macro_rules! parity {
     };
 }
 
-parity!(job_kind_matches_the_domain, JobKind);
+parity!(work_item_kind_matches_the_domain, WorkItemKind);
 parity!(job_state_matches_the_domain, JobState);
 parity!(event_matches_the_domain, Event);
 parity!(escalation_cause_matches_the_domain, EscalationCause);

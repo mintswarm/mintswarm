@@ -3,26 +3,27 @@ syntax = "proto3";
 package mintswarm.job.v1;
 
 // The job vocabulary of design §12.2 "Stored job values": the names of a
-// job's kinds, states, events, escalation causes and assignment reasons,
-// shared by the runner's and the plane's stores.
+// work item's kinds, states, events, escalation causes and assignment
+// reasons, shared by the runner's and the plane's stores.
 //
 // How one stage attempt ended is `mintswarm.runner.v1.AttemptOutcomeKind`;
 // this package has no copy of it.
 
-// The kind of a job, from the issue type per `tracker.kinds` (§6, "States").
-enum JobKind {
+// The kind of a work item, from the issue type per `tracker.kinds` (§6,
+// "States").
+enum WorkItemKind {
   // Not set; never sent.
-  JOB_KIND_UNSPECIFIED = 0;
+  WORK_ITEM_KIND_UNSPECIFIED = 0;
   // A design issue: analyse, design, approval, then decompose.
-  JOB_KIND_DESIGN = 1;
+  WORK_ITEM_KIND_DESIGN = 1;
   // A plan issue: analyse, then decompose into children.
-  JOB_KIND_PLAN = 2;
+  WORK_ITEM_KIND_PLAN = 2;
   // An implementation issue: analyse, plan, implement, review and land.
-  JOB_KIND_IMPLEMENTATION = 3;
+  WORK_ITEM_KIND_IMPLEMENTATION = 3;
 }
 
-// A state of the job loop (§6, "States"). `paused` is a flag on the job, never
-// a state.
+// A state of the job loop (§6, "States"). `paused` is a flag on the work
+// item, never a state.
 enum JobState {
   // Not set; never sent.
   JOB_STATE_UNSPECIFIED = 0;
@@ -91,7 +92,7 @@ enum JobState {
   JOB_STATE_AWAITING_EXTERNAL_STEPS = 30;
   // Human wait, left only by a maintainer command.
   JOB_STATE_ESCALATED = 31;
-  // Terminal: the job's work landed.
+  // Terminal: the work item's work landed.
   JOB_STATE_DONE = 32;
   // Terminal: rejected at an approval.
   JOB_STATE_REJECTED = 33;
@@ -99,13 +100,13 @@ enum JobState {
   JOB_STATE_CANCELLED = 34;
 }
 
-// An event that moves a job (§6, "Main guards and events", and the states and
-// commands it implies). The approval commands `approve` and `changes` arrive
-// as `approved` and `changes_requested`.
+// An event that moves a work item (§6, "Main guards and events", and the
+// states and commands it implies). The approval commands `approve` and
+// `changes` arrive as `approved` and `changes_requested`.
 enum Event {
   // Not set; never sent.
   EVENT_UNSPECIFIED = 0;
-  // The queue starts a queued job.
+  // The queue starts a queued work item.
   EVENT_DISPATCH = 1;
   // `prepare` wrote the inputs.
   EVENT_PREPARED = 2;
@@ -130,7 +131,7 @@ enum Event {
   // `file_children` refused a parent whose type is neither `Plan` nor
   // `Design`.
   EVENT_PARENT_TYPE_REFUSED = 12;
-  // Every child of the job is done.
+  // Every child of the work item is done.
   EVENT_CHILDREN_DONE = 13;
   // A floor (plan or landing) was recorded.
   EVENT_FLOOR_RECORDED = 14;
@@ -189,7 +190,7 @@ enum Event {
   EVENT_CANCEL = 40;
 }
 
-// Why a job is in `escalated` (§6, "States", `escalated`).
+// Why a work item is in `escalated` (§6, "States", `escalated`).
 enum EscalationCause {
   // Not set; never sent.
   ESCALATION_CAUSE_UNSPECIFIED = 0;
@@ -229,6 +230,6 @@ enum AssignReason {
   ASSIGN_REASON_REVIEW = 5;
   // The PR's external steps wait for a person.
   ASSIGN_REASON_EXTERNAL_STEPS = 6;
-  // The job escalated; assigned to the approvers.
+  // The work item escalated; assigned to the approvers.
   ASSIGN_REASON_ESCALATION = 7;
 }

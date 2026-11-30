@@ -57,7 +57,7 @@ pub mod runner {
 
 /// The `mintswarm.job.v1` package.
 pub mod job {
-    /// Version 1 of the job vocabulary: `JobKind`, `JobState`, `Event`,
+    /// Version 1 of the job vocabulary: `WorkItemKind`, `JobState`, `Event`,
     /// `EscalationCause` and `AssignReason` (`job.proto`).
     ///
     /// `Event` is a generic name; use it qualified, as `job::v1::Event`.

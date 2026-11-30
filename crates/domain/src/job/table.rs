@@ -1,18 +1,19 @@
 //! The transition table of §6 as rows of data, its named guards and actions, and the lookup.
 
 use super::{
-    ATTEMPT_CAP, AssignReason, Escalation, EscalationCause, Event, Facts, GATE_ROUND_CAP, Job,
-    JobKind, JobState, Step, named_enum,
+    ATTEMPT_CAP, AssignReason, Escalation, EscalationCause, Event, Facts, GATE_ROUND_CAP, JobState,
+    Step, WorkItem, WorkItemKind, named_enum,
 };
 use std::fmt;
 use std::sync::LazyLock;
 
 named_enum! {
-    /// A named guard of a row; [`Guard::holds`] evaluates it on the job and the caller's facts.
+    /// A named guard of a row; [`Guard::holds`] evaluates it on the work item and the caller's
+    /// facts.
     pub enum Guard {
         /// Holds always.
         Always => "always",
-        /// The facts allow dispatch and the job is not paused.
+        /// The facts allow dispatch and the work item is not paused.
         Dispatchable => "dispatchable",
         /// Kind `implementation`, and the analysis proposes a split.
         AnalysisSplit => "analysis_split",
@@ -23,7 +24,7 @@ named_enum! {
         /// Kind `plan`.
         KindPlan => "kind_plan",
         /// Kind `implementation`, and the open escalation did not come after the merge; only
-        /// implementation jobs plan, and a merged change cannot be planned again.
+        /// implementation work items plan, and a merged change cannot be planned again.
         Replannable => "replannable",
         /// The approval refers to the current artefact's sha256.
         ArtefactApproved => "artefact_approved",
@@ -40,9 +41,9 @@ named_enum! {
         AttemptsLeft => "attempts_left",
         /// The failure that just ended is the last of [`ATTEMPT_CAP`].
         AttemptsExhausted => "attempts_exhausted",
-        /// The job itself was cancelled.
+        /// The work item itself was cancelled.
         JobCancelled => "job_cancelled",
-        /// The job was not cancelled; only the attempt was.
+        /// The work item was not cancelled; only the attempt was.
         JobNotCancelled => "job_not_cancelled",
         /// The branch has not been pushed yet.
         NotYetPushed => "not_yet_pushed",
@@ -80,10 +81,10 @@ named_enum! {
 }
 
 impl Guard {
-    /// Whether the guard holds for `job` under `facts`.
-    pub fn holds(self, job: &Job, facts: &Facts) -> bool {
-        let c = &job.counters;
-        let implementation = job.kind == JobKind::Implementation;
+    /// Whether the guard holds for `item` under `facts`.
+    pub fn holds(self, item: &WorkItem, facts: &Facts) -> bool {
+        let c = &item.counters;
+        let implementation = item.kind == WorkItemKind::Implementation;
         let gates_left = c.gate_rounds + 1 < GATE_ROUND_CAP;
         let below_cap = c.review_round < c.review_cap(facts.review_max_rounds);
         let auto = facts.decision_auto && !c.plan_approval_forced;
@@ -93,11 +94,11 @@ impl Guard {
             .is_some_and(|e| e.cause == EscalationCause::MergedHeadMismatch);
         match self {
             Self::Always => true,
-            Self::Dispatchable => facts.dispatchable && !job.paused,
+            Self::Dispatchable => facts.dispatchable && !item.paused,
             Self::AnalysisSplit => implementation && facts.split_proposed,
             Self::AnalysisNoSplit => implementation && !facts.split_proposed,
-            Self::KindDesign => job.kind == JobKind::Design,
-            Self::KindPlan => job.kind == JobKind::Plan,
+            Self::KindDesign => item.kind == WorkItemKind::Design,
+            Self::KindPlan => item.kind == WorkItemKind::Plan,
             Self::Replannable => implementation && !merged_already,
             Self::ArtefactApproved => facts.approval_matches,
             Self::PlanApproved => facts.approval_matches && facts.base_current,
@@ -106,8 +107,8 @@ impl Guard {
             Self::TrustedAnswer => facts.trusted_answer,
             Self::AttemptsLeft => c.attempts + 1 < ATTEMPT_CAP,
             Self::AttemptsExhausted => c.attempts + 1 >= ATTEMPT_CAP,
-            Self::JobCancelled => facts.job_cancelled,
-            Self::JobNotCancelled => !facts.job_cancelled,
+            Self::JobCancelled => facts.item_cancelled,
+            Self::JobNotCancelled => !facts.item_cancelled,
             Self::NotYetPushed => !facts.pushed_before,
             Self::AgentRoundPush => facts.pushed_before && !c.human_round,
             Self::HumanRoundPush => facts.pushed_before && c.human_round,
@@ -128,8 +129,8 @@ impl Guard {
     }
 }
 
-/// What a row does besides moving the job. The domain applies the counter actions to the next
-/// [`Job`]; the plane that runs the table carries out the others.
+/// What a row does besides moving the work item. The domain applies the counter actions to the next
+/// [`WorkItem`]; the plane that runs the table carries out the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     /// Counts one failed attempt of the current stage.
@@ -144,7 +145,7 @@ pub enum Action {
     StartReviewRound,
     /// Resets the review round count to 0 (`steer`, `replan`; decision 6).
     ResetReviewRounds,
-    /// Raises the review cap by one for this job (`continue`).
+    /// Raises the review cap by one for this work item (`continue`).
     RaiseReviewCap,
     /// Records the step that produces the next change.
     SetStep(Step),
@@ -164,15 +165,15 @@ pub enum Action {
     RecordResume,
     /// Clears the recorded stage once it resumes.
     ClearResume,
-    /// Sets the job's `paused` flag until the throttle's `resets_at`.
+    /// Sets the work item's `paused` flag until the throttle's `resets_at`.
     Pause,
-    /// Changes the job's kind to `plan` (#146).
+    /// Changes the work item's kind to `plan` (#146).
     SetKindPlan,
     /// Saves the stage's envelope and publishes it as an issue artifact.
     PublishArtefact,
     /// Assigns the issue or PR.
     Assign(AssignReason),
-    /// Releases the job's assignments.
+    /// Releases the work item's assignments.
     ReleaseIssue,
     /// Records the approval with the sha256 of the artefact it refers to.
     RecordApproval,
@@ -276,8 +277,8 @@ impl Action {
         }
     }
 
-    /// Applies the action's counter change, if it has one, to `next`, the job leaving `from`.
-    fn apply(self, from: JobState, next: &mut Job) {
+    /// Applies the action's counter change, if it has one, to `next`, the work item leaving `from`.
+    fn apply(self, from: JobState, next: &mut WorkItem) {
         let c = &mut next.counters;
         match self {
             Self::CountAttempt => c.attempts += 1,
@@ -300,7 +301,7 @@ impl Action {
             Self::RecordResume => c.resume = Some(from),
             Self::ClearResume => c.resume = None,
             Self::Pause => next.paused = true,
-            Self::SetKindPlan => next.kind = JobKind::Plan,
+            Self::SetKindPlan => next.kind = WorkItemKind::Plan,
             _ => {}
         }
     }
@@ -373,8 +374,8 @@ impl Row {
 pub struct Transition {
     /// The index of the matched row in [`table`].
     pub row: usize,
-    /// The job after the transition, with the counter actions applied.
-    pub job: Job,
+    /// The work item after the transition, with the counter actions applied.
+    pub item: WorkItem,
     /// The matched row's actions, for the plane to carry out.
     pub actions: &'static [Action],
 }
@@ -384,21 +385,21 @@ pub struct Transition {
 pub enum TransitionError {
     /// No row of the table has this (state, event) pair.
     NotInTable {
-        /// The job's state.
+        /// The work item's state.
         state: JobState,
         /// The refused event.
         event: Event,
     },
     /// Rows exist for the pair, but none of their guards holds.
     GuardRefused {
-        /// The job's state.
+        /// The work item's state.
         state: JobState,
         /// The refused event.
         event: Event,
     },
-    /// The row resumes a recorded state, and the job has none.
+    /// The row resumes a recorded state, and the work item has none.
     NoResumeState {
-        /// The job's state.
+        /// The work item's state.
         state: JobState,
         /// The refused event.
         event: Event,
@@ -446,35 +447,39 @@ pub fn rows_for(
     }
 }
 
-/// Moves `job` by `event`: takes the first row of the pair whose guard holds, resolves its target
-/// and applies its counter actions to a copy of the job. `job` itself is never changed.
-pub fn transition(job: &Job, event: Event, facts: &Facts) -> Result<Transition, TransitionError> {
-    let state = job.state;
+/// Moves `item` by `event`: takes the first row of the pair whose guard holds, resolves its target
+/// and applies its counter actions to a copy of the item. `item` itself is never changed.
+pub fn transition(
+    item: &WorkItem,
+    event: Event,
+    facts: &Facts,
+) -> Result<Transition, TransitionError> {
+    let state = item.state;
     let (row, matched) = rows_for(state, event)?
         .into_iter()
-        .find(|(_, row)| row.guard.holds(job, facts))
+        .find(|(_, row)| row.guard.holds(item, facts))
         .ok_or(TransitionError::GuardRefused { state, event })?;
     let to = match matched.target {
         Target::Fixed(to) => to,
-        Target::CurrentStep => job.counters.step.state(),
-        Target::Resume if state == JobState::Escalated => job
+        Target::CurrentStep => item.counters.step.state(),
+        Target::Resume if state == JobState::Escalated => item
             .counters
             .escalation
             .map(|e| e.resume)
             .ok_or(TransitionError::NoResumeState { state, event })?,
-        Target::Resume => job
+        Target::Resume => item
             .counters
             .resume
             .ok_or(TransitionError::NoResumeState { state, event })?,
     };
-    let mut next = *job;
+    let mut next = *item;
     next.state = to;
     for action in &matched.actions {
         action.apply(state, &mut next);
     }
     Ok(Transition {
         row,
-        job: next,
+        item: next,
         actions: &matched.actions,
     })
 }
@@ -557,7 +562,8 @@ fn build() -> Vec<Row> {
             Fixed(S::Escalated),
             &unavailable,
         );
-        // `cancelled` is kept distinct: it ends the job only when the job was cancelled.
+        // `cancelled` is kept distinct: it ends the work item only when the work item was
+        // cancelled.
         row(
             stage,
             E::AttemptCancelled,
@@ -572,7 +578,7 @@ fn build() -> Vec<Row> {
             Fixed(stage),
             &[],
         );
-        // `cancel` ends the job whether or not an attempt is in flight.
+        // `cancel` ends the work item whether or not an attempt is in flight.
         let cancel = [&[A::CancelAttempt][..], &hand_over].concat();
         row(stage, E::Cancel, G::Always, Fixed(S::Cancelled), &cancel);
         let needs_input = [A::RecordResume, A::Assign(AssignReason::NeedsInput)];
@@ -1169,8 +1175,8 @@ fn build() -> Vec<Row> {
         &[A::ResetAttempts],
     ]
     .concat();
-    // Only implementation jobs plan, so `replan` is refused for the other kinds. It is refused
-    // too once the PR has merged at another head: the merge cannot be undone.
+    // Only implementation work items plan, so `replan` is refused for the other kinds. It is
+    // refused too once the PR has merged at another head: the merge cannot be undone.
     row(esc, E::Replan, G::Replannable, Fixed(S::Planning), &replan);
     row(
         esc,
@@ -1186,7 +1192,9 @@ fn build() -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::{Action, Guard, table};
-    use crate::job::{Counters, Escalation, EscalationCause, Facts, Job, JobKind, JobState, Step};
+    use crate::job::{
+        Counters, Escalation, EscalationCause, Facts, JobState, Step, WorkItem, WorkItemKind,
+    };
 
     /// A small deterministic generator, so the overlap check samples the same inputs every run.
     struct XorShift(u64);
@@ -1208,11 +1216,11 @@ mod tests {
         }
     }
 
-    fn sample(rng: &mut XorShift) -> (Job, Facts) {
+    fn sample(rng: &mut XorShift) -> (WorkItem, Facts) {
         let causes = EscalationCause::ALL;
         let escalation = rng.below(causes.len() as u64 + 1) as usize;
-        let job = Job {
-            kind: JobKind::ALL[rng.below(3) as usize],
+        let item = WorkItem {
+            kind: WorkItemKind::ALL[rng.below(3) as usize],
             state: JobState::Queued,
             paused: rng.flag(),
             counters: Counters {
@@ -1248,9 +1256,9 @@ mod tests {
             merge_ready: rng.flag(),
             merged_head_matches: rng.flag(),
             external_steps: rng.flag(),
-            job_cancelled: rng.flag(),
+            item_cancelled: rng.flag(),
         };
-        (job, facts)
+        (item, facts)
     }
 
     #[test]
@@ -1270,10 +1278,10 @@ mod tests {
         assert!(!pairs.is_empty());
         let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
         for _ in 0..20_000 {
-            let (job, facts) = sample(&mut rng);
+            let (item, facts) = sample(&mut rng);
             for guards in &pairs {
-                let holding = guards.iter().filter(|g| g.holds(&job, &facts)).count();
-                assert!(holding <= 1, "{guards:?} overlap for {job:?} {facts:?}");
+                let holding = guards.iter().filter(|g| g.holds(&item, &facts)).count();
+                assert!(holding <= 1, "{guards:?} overlap for {item:?} {facts:?}");
             }
         }
     }

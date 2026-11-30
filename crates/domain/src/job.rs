@@ -1,12 +1,12 @@
-//! The job loop of the runner design, §6: a job's states, the events that move it, the counters
-//! and caps that guard it, and the transition table that ties them together as data.
+//! The job loop of the runner design, §6: a work item's states, the events that move it, the
+//! counters and caps that guard it, and the transition table that ties them together as data.
 //!
-//! A **job** is one issue's life in the factory. The table is a list of rows, each
-//! (state, event, guard) → (next state, actions); [`transition`] looks a job's (state, event) pair
-//! up in it, picks the row whose guard holds and returns the next job and the actions the caller
-//! carries out. The domain applies the counter actions itself; every other action is a label for
-//! the plane that runs the table. Facts that need I/O, such as whether an approval refers to the
-//! current artefact, come in through [`Facts`].
+//! A **work item** is one issue's life in the factory. The table is a list of rows, each
+//! (state, event, guard) → (next state, actions); [`transition`] looks a work item's
+//! (state, event) pair up in it, picks the row whose guard holds and returns the next work item
+//! and the actions the caller carries out. The domain applies the counter actions itself; every
+//! other action is a label for the plane that runs the table. Facts that need I/O, such as
+//! whether an approval refers to the current artefact, come in through [`Facts`].
 
 mod table;
 
@@ -17,8 +17,8 @@ pub use table::{
 /// The number of failed attempts after which a stage escalates instead of running again (#3).
 pub const ATTEMPT_CAP: u32 = 3;
 
-/// The number of failed gate rounds per implement or address step after which the job escalates
-/// instead of running another round (decision 5).
+/// The number of failed gate rounds per implement or address step after which the work item
+/// escalates instead of running another round (decision 5).
 pub const GATE_ROUND_CAP: u32 = 3;
 
 /// Declares a closed enum whose values have stable snake_case names, with an `ALL` list, `as_str`
@@ -59,8 +59,8 @@ macro_rules! named_enum {
 pub(crate) use named_enum;
 
 named_enum! {
-    /// The kind of a job, from the issue type per `tracker.kinds` (§6, "States").
-    pub enum JobKind {
+    /// The kind of a work item, from the issue type per `tracker.kinds` (§6, "States").
+    pub enum WorkItemKind {
         /// A design issue: analyse, design, approval, then decompose.
         Design => "design",
         /// A plan issue: analyse, then decompose into children.
@@ -71,7 +71,7 @@ named_enum! {
 }
 
 named_enum! {
-    /// A state of the job loop (§6, "States"). `paused` is a flag on [`Job`], never a state.
+    /// A state of the job loop (§6, "States"). `paused` is a flag on [`WorkItem`], never a state.
     pub enum JobState {
         /// Waiting for a trusted signal, its blockers, the account's throttle and a free worker.
         Queued => "queued",
@@ -135,7 +135,7 @@ named_enum! {
         AwaitingExternalSteps => "awaiting_external_steps",
         /// Human wait, left only by a maintainer command.
         Escalated => "escalated",
-        /// Terminal: the job's work landed.
+        /// Terminal: the work item's work landed.
         Done => "done",
         /// Terminal: rejected at an approval.
         Rejected => "rejected",
@@ -174,7 +174,7 @@ impl JobState {
         Self::Releasing,
     ];
 
-    /// The states in which the job waits for a person.
+    /// The states in which the work item waits for a person.
     pub const HUMAN_WAITS: &'static [Self] = &[
         Self::AwaitingInput,
         Self::AwaitingDesignApproval,
@@ -185,12 +185,12 @@ impl JobState {
         Self::Escalated,
     ];
 
-    /// Whether the job's life has ended: `done`, `rejected` or `cancelled`.
+    /// Whether the work item's life has ended: `done`, `rejected` or `cancelled`.
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Done | Self::Rejected | Self::Cancelled)
     }
 
-    /// Whether the job waits for a person in this state.
+    /// Whether the work item waits for a person in this state.
     pub fn is_human_wait(self) -> bool {
         Self::HUMAN_WAITS.contains(&self)
     }
@@ -207,11 +207,11 @@ impl JobState {
 }
 
 named_enum! {
-    /// An event that moves a job (§6, "Main guards and events", and the states and commands it
-    /// implies). The approval commands `approve` and `changes` arrive as `approved` and
+    /// An event that moves a work item (§6, "Main guards and events", and the states and commands
+    /// it implies). The approval commands `approve` and `changes` arrive as `approved` and
     /// `changes_requested`.
     pub enum Event {
-        /// The queue starts a queued job.
+        /// The queue starts a queued work item.
         Dispatch => "dispatch",
         /// `prepare` wrote the inputs.
         Prepared => "prepared",
@@ -235,7 +235,7 @@ named_enum! {
         ChildrenFiled => "children_filed",
         /// `file_children` refused a parent whose type is neither `Plan` nor `Design`.
         ParentTypeRefused => "parent_type_refused",
-        /// Every child of the job is done.
+        /// Every child of the work item is done.
         ChildrenDone => "children_done",
         /// A floor (plan or landing) was recorded.
         FloorRecorded => "floor_recorded",
@@ -350,7 +350,7 @@ impl AttemptOutcome {
 }
 
 named_enum! {
-    /// Why a job is in `escalated` (§6, "States", `escalated`).
+    /// Why a work item is in `escalated` (§6, "States", `escalated`).
     pub enum EscalationCause {
         /// The review cap was reached with a `blocker` or `major` finding open.
         ReviewCap => "review_cap",
@@ -419,7 +419,7 @@ named_enum! {
         Review => "review",
         /// The PR's external steps wait for a person.
         ExternalSteps => "external_steps",
-        /// The job escalated; assigned to the approvers.
+        /// The work item escalated; assigned to the approvers.
         Escalation => "escalation",
     }
 }
@@ -447,13 +447,13 @@ impl Step {
 /// An escalation's cause and the state that `steer` or `continue` resumes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Escalation {
-    /// Why the job escalated.
+    /// Why the work item escalated.
     pub cause: EscalationCause,
     /// The state to resume.
     pub resume: JobState,
 }
 
-/// The counters a job's guards read, kept with the job (`jobs.counters`, §12).
+/// The counters a work item's guards read, kept with the work item (`jobs.counters`, §12).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Counters {
     /// Counted failed attempts of the current stage.
@@ -462,7 +462,7 @@ pub struct Counters {
     pub gate_rounds: u32,
     /// The number of the current or last agent review round; 0 before the first.
     pub review_round: u32,
-    /// How many times `continue` raised the review cap for this job.
+    /// How many times `continue` raised the review cap for this work item.
     pub review_cap_extensions: u32,
     /// The step that produced the change under gates and review.
     pub step: Step,
@@ -471,7 +471,7 @@ pub struct Counters {
     pub human_round: bool,
     /// Whether the next plan decision must go to a human, whatever the mode (`replan`, N3).
     pub plan_approval_forced: bool,
-    /// The open escalation, while the job is in `escalated`.
+    /// The open escalation, while the work item is in `escalated`.
     pub escalation: Option<Escalation>,
     /// The stage that `awaiting_input` resumes.
     pub resume: Option<JobState>,
@@ -484,23 +484,23 @@ impl Counters {
     }
 }
 
-/// A job as the table sees it: its kind, state, `paused` flag and counters.
+/// A work item as the table sees it: its kind, state, `paused` flag and counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Job {
-    /// The job's kind; re-classification changes it to `plan`.
-    pub kind: JobKind,
-    /// The job's state.
+pub struct WorkItem {
+    /// The work item's kind; re-classification changes it to `plan`.
+    pub kind: WorkItemKind,
+    /// The work item's state.
     pub state: JobState,
-    /// Set by the operator or a throttle signal; a paused job starts nothing new. The caller
+    /// Set by the operator or a throttle signal; a paused work item starts nothing new. The caller
     /// clears it on unpause or at the throttle's `resets_at`.
     pub paused: bool,
     /// The counters the guards read.
     pub counters: Counters,
 }
 
-impl Job {
-    /// A new, queued and unpaused job of `kind`.
-    pub fn new(kind: JobKind) -> Self {
+impl WorkItem {
+    /// A new, queued and unpaused work item of `kind`.
+    pub fn new(kind: WorkItemKind) -> Self {
         Self {
             kind,
             state: JobState::Queued,
@@ -516,7 +516,7 @@ impl Job {
 pub struct Facts {
     /// `pipeline.review.max_rounds`, read from the base ref.
     pub review_max_rounds: u32,
-    /// The job is trusted, no blocker is unmerged, the account is not throttled, a worker is
+    /// The work item is trusted, no blocker is unmerged, the account is not throttled, a worker is
     /// free, and the runner has the required harness, model and probes.
     pub dispatchable: bool,
     /// The analysis proposes a split (machine-readable, #146).
@@ -542,8 +542,8 @@ pub struct Facts {
     pub merged_head_matches: bool,
     /// The PR's `external_steps` are not empty.
     pub external_steps: bool,
-    /// The job itself was cancelled, so a cancelled attempt is not retried.
-    pub job_cancelled: bool,
+    /// The work item itself was cancelled, so a cancelled attempt is not retried.
+    pub item_cancelled: bool,
 }
 
 impl Facts {
@@ -558,7 +558,9 @@ impl Facts {
 
 #[cfg(test)]
 mod tests {
-    use super::{AssignReason, AttemptOutcome, EscalationCause, Event, JobKind, JobState, Step};
+    use super::{
+        AssignReason, AttemptOutcome, EscalationCause, Event, JobState, Step, WorkItemKind,
+    };
     use std::collections::HashSet;
 
     fn assert_names(names: &[&str]) {
@@ -577,7 +579,12 @@ mod tests {
 
     #[test]
     fn names_are_unique_and_snake_case() {
-        assert_names(&JobKind::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
+        assert_names(
+            &WorkItemKind::ALL
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+        );
         assert_names(&JobState::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
         assert_names(&Event::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
         assert_names(

@@ -3,7 +3,8 @@
 
 use mintswarm_domain::job::{
     ATTEMPT_CAP, Action, AttemptOutcome, Escalation, EscalationCause, Event, Facts, GATE_ROUND_CAP,
-    Guard, Job, JobKind, JobState, Row, Step, Target, TransitionError, rows_for, table, transition,
+    Guard, JobState, Row, Step, Target, TransitionError, WorkItem, WorkItemKind, rows_for, table,
+    transition,
 };
 use std::collections::{BTreeSet, VecDeque};
 
@@ -14,8 +15,8 @@ fn targets(row: &Row) -> Vec<JobState> {
 const MAX_ROUNDS: u32 = 3;
 
 /// A job and facts in `row.from` under which `row.guard` holds.
-fn setup(row: &Row) -> (Job, Facts) {
-    let mut job = Job::new(JobKind::Implementation);
+fn setup(row: &Row) -> (WorkItem, Facts) {
+    let mut job = WorkItem::new(WorkItemKind::Implementation);
     job.state = row.from;
     let mut facts = Facts::new(MAX_ROUNDS);
     let c = &mut job.counters;
@@ -33,8 +34,8 @@ fn setup(row: &Row) -> (Job, Facts) {
         Guard::Dispatchable => facts.dispatchable = true,
         Guard::AnalysisSplit => facts.split_proposed = true,
         Guard::AnalysisNoSplit => {}
-        Guard::KindDesign => job.kind = JobKind::Design,
-        Guard::KindPlan => job.kind = JobKind::Plan,
+        Guard::KindDesign => job.kind = WorkItemKind::Design,
+        Guard::KindPlan => job.kind = WorkItemKind::Plan,
         Guard::Replannable => {}
         Guard::ArtefactApproved => facts.approval_matches = true,
         Guard::PlanApproved => {
@@ -46,7 +47,7 @@ fn setup(row: &Row) -> (Job, Facts) {
         Guard::TrustedAnswer => facts.trusted_answer = true,
         Guard::AttemptsLeft => {}
         Guard::AttemptsExhausted => c.attempts = ATTEMPT_CAP - 1,
-        Guard::JobCancelled => facts.job_cancelled = true,
+        Guard::JobCancelled => facts.item_cancelled = true,
         Guard::JobNotCancelled => {}
         Guard::NotYetPushed => {}
         Guard::AgentRoundPush => facts.pushed_before = true,
@@ -83,15 +84,15 @@ fn setup(row: &Row) -> (Job, Facts) {
 }
 
 /// Applies `event`, which must be accepted.
-fn step(job: &Job, event: Event, facts: &Facts) -> Job {
+fn step(job: &WorkItem, event: Event, facts: &Facts) -> WorkItem {
     match transition(job, event, facts) {
-        Ok(t) => t.job,
+        Ok(t) => t.item,
         Err(e) => panic!("{e} (job {job:?})"),
     }
 }
 
-fn job_in(state: JobState) -> Job {
-    let mut job = Job::new(JobKind::Implementation);
+fn job_in(state: JobState) -> WorkItem {
+    let mut job = WorkItem::new(WorkItemKind::Implementation);
     job.state = state;
     job
 }
@@ -137,7 +138,7 @@ fn every_row_is_exercised() {
         assert_eq!(t.row, index, "{row:?}");
         assert_eq!(t.actions, &row.actions[..]);
         if let Target::Fixed(to) = row.target {
-            assert_eq!(t.job.state, to);
+            assert_eq!(t.item.state, to);
         }
         hit[t.row] = true;
     }
@@ -277,7 +278,7 @@ fn throttled_is_not_an_attempt() {
     );
     assert!(next.paused);
 
-    let mut queued = Job::new(JobKind::Implementation);
+    let mut queued = WorkItem::new(WorkItemKind::Implementation);
     queued.paused = true;
     let mut facts = facts;
     facts.dispatchable = true;
@@ -296,7 +297,7 @@ fn throttled_is_not_an_attempt() {
 }
 
 /// A job at the review cap, escalated with findings open.
-fn at_review_cap() -> (Job, Facts) {
+fn at_review_cap() -> (WorkItem, Facts) {
     let mut facts = Facts::new(MAX_ROUNDS);
     facts.blocking_findings_open = true;
     facts.pushed_before = true;
@@ -315,7 +316,7 @@ fn at_review_cap() -> (Job, Facts) {
 }
 
 /// From an implement or address step, through commit, gates and push, to the next review round.
-fn to_next_review(job: &Job, facts: &Facts) -> Job {
+fn to_next_review(job: &WorkItem, facts: &Facts) -> WorkItem {
     let mut job = step(job, Event::StageComplete, facts);
     for event in [Event::Committed, Event::GatesPassed, Event::Pushed] {
         job = step(&job, event, facts);
@@ -354,7 +355,7 @@ fn replan_resets_review_rounds() {
     let (job, mut facts) = at_review_cap();
     let t = transition(&job, Event::Replan, &facts).expect("replan is accepted");
     assert!(t.actions.contains(&Action::PrToDraft));
-    let mut job = t.job;
+    let mut job = t.item;
     assert_eq!(
         (job.state, job.counters.review_round),
         (JobState::Planning, 0)
@@ -399,9 +400,9 @@ fn continue_keeps_count_and_raises_cap_by_one() {
 fn accept_goes_through_landing() {
     let (job, facts) = at_review_cap();
     let t = transition(&job, Event::Accept, &facts).expect("accept is accepted");
-    assert_eq!(t.job.state, JobState::LandingFloor);
+    assert_eq!(t.item.state, JobState::LandingFloor);
     assert!(t.actions.contains(&Action::RecordDocumentedLimits));
-    let mut job = t.job;
+    let mut job = t.item;
     let path = [
         (Event::FloorRecorded, JobState::LandingJudging),
         (Event::StageComplete, JobState::LandingDeciding),
@@ -474,8 +475,8 @@ fn replan_ends_a_human_round() {
 #[test]
 fn replan_refused_for_design_and_plan_jobs() {
     let facts = Facts::new(MAX_ROUNDS);
-    for kind in [JobKind::Design, JobKind::Plan] {
-        let mut job = Job::new(kind);
+    for kind in [WorkItemKind::Design, WorkItemKind::Plan] {
+        let mut job = WorkItem::new(kind);
         job.state = JobState::Escalated;
         job.counters.escalation = Some(Escalation {
             cause: EscalationCause::AttemptsExhausted,
@@ -505,7 +506,7 @@ fn cancel_ends_every_live_state() {
             resume: JobState::Implementing,
         });
         let t = transition(&job, Event::Cancel, &facts).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(t.job.state, JobState::Cancelled, "{state}");
+        assert_eq!(t.item.state, JobState::Cancelled, "{state}");
         assert!(t.actions.contains(&Action::ClosePrKeepBranch), "{state}");
     }
 }
