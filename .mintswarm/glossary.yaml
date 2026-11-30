@@ -338,3 +338,13 @@ terms:
     kind: "project"
     see: ["architecture", "component"]
     not: ["component"]
+
+  - term: "fragment"
+    definition: >-
+      A piece of stage instructions shared by several stages, kept in
+      .mintswarm/stages/fragments/<name>.md. A stage lists the fragments it uses in its
+      includes: front matter, and the renderer splices each one into the stage's agent.
+    kind: "project"
+    see: ["stage", "glossary"]
+    not: ["part"]
+    refs: [".mintswarm/stages/README.md"]
