@@ -17,29 +17,29 @@
 use std::collections::BTreeSet;
 
 use crate::ids::{IssueNumber, ProjectId};
+use crate::item_graph::{self, EdgeDelta, ItemRef};
 use crate::job::named_enum;
 use crate::tracker::{Dependency, IssueType, Login};
 
-/// The key of a node row: a project, a repository in `owner/name` form, and an issue number.
+pub use crate::item_graph::{EdgeKind, ItemState};
+
+/// The key of a node row: a project and an [`ItemRef`], a repository in `owner/name` form and
+/// an issue number.
 ///
 /// [`ItemKey::new`] folds the repository to ASCII lower case, so two spellings of one
 /// repository give one key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ItemKey {
     project: ProjectId,
-    repository: String,
-    issue: IssueNumber,
+    item: ItemRef,
 }
 
 impl ItemKey {
     /// The key of `issue` in `repository` (`owner/name`, any case) for `project`.
     pub fn new(project: ProjectId, repository: impl Into<String>, issue: IssueNumber) -> Self {
-        let mut repository = repository.into();
-        repository.make_ascii_lowercase();
         Self {
             project,
-            repository,
-            issue,
+            item: ItemRef::new(repository, issue),
         }
     }
 
@@ -50,12 +50,12 @@ impl ItemKey {
 
     /// The repository, `owner/name` in ASCII lower case.
     pub fn repository(&self) -> &str {
-        &self.repository
+        self.item.repository()
     }
 
     /// The issue number.
     pub fn issue(&self) -> &IssueNumber {
-        &self.issue
+        self.item.issue()
     }
 }
 
@@ -70,34 +70,6 @@ named_enum! {
 }
 
 named_enum! {
-    /// An issue's state as the plane last read it (§4.2).
-    pub enum ItemState {
-        /// Open on the tracker.
-        Open => "open",
-        /// Closed on the tracker.
-        Closed => "closed",
-        /// Deleted, transferred or no longer readable.
-        Gone => "gone",
-        /// Not read yet, or the read failed.
-        Unknown => "unknown",
-    }
-}
-
-impl ItemState {
-    /// Whether the state counts as open: `Open` and `Unknown` do, `Closed` and `Gone` do not.
-    ///
-    /// An unknown state counts as open so that a blocker the plane cannot read keeps blocking.
-    pub const fn counts_open(self) -> bool {
-        matches!(self, Self::Open | Self::Unknown)
-    }
-
-    /// The state of a read that says whether the issue is open, such as [`Dependency::open`].
-    pub const fn from_open(open: bool) -> Self {
-        if open { Self::Open } else { Self::Closed }
-    }
-}
-
-named_enum! {
     /// Where an issue was filed (§4.2).
     pub enum Surface {
         /// On the tracker, by a person or another App.
@@ -107,22 +79,9 @@ named_enum! {
     }
 }
 
-named_enum! {
-    /// The kind of an outgoing edge (D6).
-    pub enum EdgeKind {
-        /// From a child to its parent.
-        Parent => "parent",
-        /// From a blocked issue to the issue that blocks it.
-        BlockedBy => "blocked_by",
-    }
-}
-
-/// An outgoing edge of a node row. Its source is always the row that owns it (D6).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Edge {
-    pub kind: EdgeKind,
-    pub to: ItemKey,
-}
+/// An outgoing edge of a node row, keyed by [`ItemKey`]. Its source is always the row that
+/// owns it (D6).
+pub type Edge = item_graph::Edge<ItemKey>;
 
 /// Who filed an issue, where, and who owns it for trust (D5).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,7 +150,7 @@ impl TrackedItem {
         if self.row.depth == Depth::Stub {
             return BTreeSet::new();
         }
-        outgoing(
+        item_graph::outgoing(
             self.parent.as_ref(),
             self.blockers.iter().map(|blocker| blocker.key.clone()),
         )
@@ -311,33 +270,6 @@ impl NodeChange {
     }
 }
 
-/// The outgoing edges to `parent` and to `blockers`.
-fn outgoing(
-    parent: Option<&ItemKey>,
-    blockers: impl IntoIterator<Item = ItemKey>,
-) -> BTreeSet<Edge> {
-    parent
-        .map(|to| Edge {
-            kind: EdgeKind::Parent,
-            to: to.clone(),
-        })
-        .into_iter()
-        .chain(blockers.into_iter().map(|to| Edge {
-            kind: EdgeKind::BlockedBy,
-            to,
-        }))
-        .collect()
-}
-
-/// The targets of the edges of `kind` in `edges`.
-fn targets(edges: &BTreeSet<Edge>, kind: EdgeKind) -> BTreeSet<ItemKey> {
-    edges
-        .iter()
-        .filter(|edge| edge.kind == kind)
-        .map(|edge| edge.to.clone())
-        .collect()
-}
-
 /// What the read makes of the row.
 enum Next {
     /// No row, before or after.
@@ -383,7 +315,7 @@ fn next(current: Option<&TrackedItem>, observed: &Observed) -> Next {
                         dependency.number.clone(),
                     )
                 });
-                return Next::Row(row, outgoing(read.parent.as_ref(), blockers));
+                return Next::Row(row, item_graph::outgoing(read.parent.as_ref(), blockers));
             }
             match current {
                 None => Next::Nothing,
@@ -472,17 +404,17 @@ pub fn diff(
             causes.insert(ReplanCause::KindChanged);
         }
     }
-    let old_blockers = targets(&old_edges, EdgeKind::BlockedBy);
-    let new_blockers = targets(&new_edges, EdgeKind::BlockedBy);
+    let delta = EdgeDelta::between(&old_edges, &new_edges);
+    let parent_changed = delta.parent_changed();
     let old_unread = before.map_or(0, |row| row.unread_blockers);
     let new_unread = after.map_or(0, |row| row.unread_blockers);
-    if old_blockers != new_blockers || old_unread != new_unread {
+    if delta.blockers_changed() || old_unread != new_unread {
         causes.insert(ReplanCause::BlockersChanged {
-            added: new_blockers.difference(&old_blockers).cloned().collect(),
-            removed: old_blockers.difference(&new_blockers).cloned().collect(),
+            added: delta.added,
+            removed: delta.removed,
         });
     }
-    if targets(&old_edges, EdgeKind::Parent) != targets(&new_edges, EdgeKind::Parent) {
+    if parent_changed {
         causes.insert(ReplanCause::ParentChanged);
     }
     NodeChange { row, edges, causes }

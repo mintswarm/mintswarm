@@ -12,6 +12,7 @@ pub mod glossary;
 pub mod hosting;
 pub mod ids;
 pub mod item_dag;
+pub mod item_graph;
 pub mod job;
 pub mod ownership;
 pub mod plane;
