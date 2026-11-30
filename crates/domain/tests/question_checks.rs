@@ -1,7 +1,8 @@
 //! `StageOutcome::check`: one test per violation, the positive cases, and all violations of a
 //! case returned together.
 
-use mintswarm_domain::work::{OutcomeStatus, StageOutcome};
+use mintswarm_domain::ArtefactKind;
+use mintswarm_domain::work::{OutcomeStatus, StageOutcome, StageOutput};
 use mintswarm_domain::{
     Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
 };
@@ -62,8 +63,13 @@ fn question(id: &str, kind: QuestionKind, shape: QuestionShape) -> Question {
 fn outcome(status: OutcomeStatus, questions: Vec<Question>) -> StageOutcome {
     StageOutcome {
         status,
-        artefact: "analysis".into(),
-        outputs: vec![".mintswarm/job/outputs/analysis.md".into()],
+        artefact: ArtefactKind::Analysis,
+        round: 1,
+        outputs: vec![StageOutput {
+            kind: ArtefactKind::Analysis,
+            path: ".mintswarm/job/outputs/analysis.md".into(),
+            sha256: "ef".repeat(32),
+        }],
         questions,
         reason: String::new(),
         commit: None,

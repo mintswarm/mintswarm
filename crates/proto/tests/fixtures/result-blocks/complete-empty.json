@@ -1,8 +1,13 @@
 {
   "status": "STAGE_STATUS_COMPLETE",
-  "artefact": "handoff",
+  "artefact": "ARTEFACT_KIND_HANDOFF",
+  "round": 1,
   "outputs": [
-    ".mintswarm/job/outputs/handoff.md"
+    {
+      "kind": "ARTEFACT_KIND_HANDOFF",
+      "path": ".mintswarm/job/outputs/handoff.md",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
   ],
   "commit": "feat(domain): structured Question objects in StageOutcome",
   "prTitle": "feat(domain): structured Question objects in StageOutcome"

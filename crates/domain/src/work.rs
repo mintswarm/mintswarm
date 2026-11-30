@@ -1,8 +1,10 @@
-//! What a runner executes: stage jobs and step jobs, and what a stage returns.
+//! What a runner executes: stage jobs and step jobs, and what a stage returns: its result block
+//! and the outcome a saver records from it.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::artefact::ArtefactKind;
 use crate::facts::catalogue::Tokens;
 use crate::ids::{AttemptId, IssueNumber, JobId, RevId};
 use crate::question::{Question, QuestionViolation, repeated};
@@ -33,8 +35,11 @@ pub struct StageJob {
     pub base: RevId,
     /// The commit the stage definitions are read from.
     pub instructions: RevId,
-    /// The artefact the stage must return, for example `plan`.
-    pub artefact: String,
+    /// The kind of the artefact the stage must return, for example `plan`.
+    pub artefact: ArtefactKind,
+    /// The stage round: the plane assigns it, a stage's first run for a work item is 1, and
+    /// the stage's outcome echoes it.
+    pub round: u32,
     pub inputs: Vec<InputFile>,
 }
 
@@ -92,12 +97,55 @@ pub enum OutcomeStatus {
     Failed,
 }
 
-/// What a stage returns: its result block, whichever producer read it.
+/// The result block that ends a stage agent's reply, as `.mintswarm/stages.md` lays it out: the
+/// artefact's kind and its one output path, with no digest and no stage round.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultBlock {
+    pub status: OutcomeStatus,
+    /// The kind of the artefact the stage returns.
+    pub artefact: ArtefactKind,
+    /// Where the stage's output document is saved.
+    pub outputs: Vec<String>,
+    /// The stage's open questions and assumptions; `needs_input` exactly when one is
+    /// `must_decide` or `recommended`.
+    pub questions: Vec<Question>,
+    /// Non-empty for `failed`.
+    pub reason: String,
+    /// The commit message implement and address propose.
+    pub commit: Option<String>,
+    /// The PR title the first implement round proposes.
+    pub pr_title: Option<String>,
+}
+
+impl ResultBlock {
+    /// Checks the questions and the status rule, as [`StageOutcome::check`] does.
+    pub fn check(&self) -> Result<(), Vec<QuestionViolation>> {
+        check_questions(self.status, &self.questions)
+    }
+}
+
+/// One saved output document of a stage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageOutput {
+    /// The document's artefact kind.
+    pub kind: ArtefactKind,
+    /// Where the document was saved.
+    pub path: String,
+    /// The sha256 of the saved bytes, the document's canonical form, in lower-case hex.
+    pub sha256: String,
+}
+
+/// What a stage returns: its result block with the job's stage round and its outputs typed,
+/// whichever producer read it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageOutcome {
     pub status: OutcomeStatus,
-    pub artefact: String,
-    pub outputs: Vec<String>,
+    /// The kind of the artefact the stage returns.
+    pub artefact: ArtefactKind,
+    /// The job's stage round, from 1, echoed from the [`StageJob`]. An output's path is the
+    /// same in every stage round, so kind, stage round and sha256 identify it.
+    pub round: u32,
+    pub outputs: Vec<StageOutput>,
     /// The stage's open questions and assumptions; `needs_input` exactly when one is
     /// `must_decide` or `recommended`.
     pub questions: Vec<Question>,
@@ -118,33 +166,38 @@ impl StageOutcome {
     ///    `must_decide` or `recommended` question, or one `BlockingNotNeedsInput` per such
     ///    question in a `complete` or `failed` outcome.
     pub fn check(&self) -> Result<(), Vec<QuestionViolation>> {
-        let mut out: Vec<QuestionViolation> = self
-            .questions
-            .iter()
-            .flat_map(Question::violations)
-            .collect();
-        out.extend(
-            repeated(self.questions.iter().map(|q| q.id.as_str()))
-                .into_iter()
-                .map(|id| QuestionViolation::DuplicateId { id: id.into() }),
-        );
-        match self.status {
-            OutcomeStatus::NeedsInput => {
-                if !self.questions.iter().any(Question::is_blocking) {
-                    out.push(QuestionViolation::NeedsInputWithoutBlocking);
-                }
-            }
-            OutcomeStatus::Complete | OutcomeStatus::Failed => {
-                out.extend(self.questions.iter().filter(|q| q.is_blocking()).map(|q| {
-                    QuestionViolation::BlockingNotNeedsInput {
-                        id: q.id.clone(),
-                        status: self.status,
-                    }
-                }));
+        check_questions(self.status, &self.questions)
+    }
+}
+
+/// The question checks and the status rule of [`StageOutcome::check`] and [`ResultBlock::check`],
+/// over `status` and `questions`, in the order [`StageOutcome::check`] lists.
+pub fn check_questions(
+    status: OutcomeStatus,
+    questions: &[Question],
+) -> Result<(), Vec<QuestionViolation>> {
+    let mut out: Vec<QuestionViolation> = questions.iter().flat_map(Question::violations).collect();
+    out.extend(
+        repeated(questions.iter().map(|q| q.id.as_str()))
+            .into_iter()
+            .map(|id| QuestionViolation::DuplicateId { id: id.into() }),
+    );
+    match status {
+        OutcomeStatus::NeedsInput => {
+            if !questions.iter().any(Question::is_blocking) {
+                out.push(QuestionViolation::NeedsInputWithoutBlocking);
             }
         }
-        if out.is_empty() { Ok(()) } else { Err(out) }
+        OutcomeStatus::Complete | OutcomeStatus::Failed => {
+            out.extend(questions.iter().filter(|q| q.is_blocking()).map(|q| {
+                QuestionViolation::BlockingNotNeedsInput {
+                    id: q.id.clone(),
+                    status,
+                }
+            }));
+        }
     }
+    if out.is_empty() { Ok(()) } else { Err(out) }
 }
 
 /// What an attempt cost, and how the figure was obtained.

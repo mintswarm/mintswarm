@@ -36,12 +36,12 @@ Your final reply carries your output document in one fenced block:
 1. The opening line is N backticks immediately followed by `markdown`, at the start of the line with no indentation; N is at least 4. Trailing whitespace is allowed, nothing else.
 2. The closing line is exactly N backticks at the start of the line, optionally followed by whitespace.
 3. N is greater than the longest run of backticks that starts any line of the document, ignoring leading spaces. That is 4 for most documents, and 5 when the document contains a four-backtick block, for example one quoting the decompose or review template.
-4. The runner saves the lines strictly between the opening and closing lines, unchanged, with a final newline. The first of them is the document's `# ` title.
+4. The runner saves the lines strictly between the opening and closing lines in the canonical form: UTF-8, LF line endings and exactly one final newline. The first of them is the document's `# ` title.
 5. The reply contains exactly one such block before the result block. Lines inside it are part of the document, never the start of another block.
 6. After the closing line come only blank lines, then exactly one result block (below). Text after the result block is ignored. A few lines of text may come before the document block.
 
 - Never write the document with a file tool or the shell. Stages write no files under `.mintswarm/job/outputs/`; tools a stage runs, such as the gate script, may record their own results there.
-- The runner saves the block's content unchanged at the path in `outputs`. While mintswarm is dogfooded, the dispatching session saves it with `.mintswarm/dogfood/save-output.py`, which applies exactly these rules. A reply the script rejects gets one corrective message quoting the rule it broke, and is never repaired by hand.
+- The runner saves the block's content in that canonical form at the path in `outputs`. While mintswarm is dogfooded, the dispatching session saves it with `.mintswarm/dogfood/save-output.py`, which applies exactly these rules. A reply the script rejects gets one corrective message quoting the rule it broke, and is never repaired by hand.
 
 ## Result block
 
@@ -50,7 +50,7 @@ End your final reply with exactly one block of this form; anything after it is i
 ```yaml
 msw-result:
   status: complete          # complete | needs_input | failed
-  artefact: analysis        # the document you return: analysis | design | decomposition | plan | assessment | handoff | address | gates | review | landing
+  artefact: analysis        # the kind of the document you return, one value of the closed ArtefactKind set: analysis | design | plan | decomposition | assessment | handoff | address | gates | review | landing | decision
   outputs: [.mintswarm/job/outputs/analysis.md]   # where the runner saves it
   questions: []             # the open questions and assumptions as a JSON array of question objects (see Questions); `[]` when none
   reason: ""                # failed: why, in one sentence
@@ -67,7 +67,9 @@ The keys `status`, `artefact`, `outputs`, `questions` and `reason` are required;
 
 `outputs` is a flow list of plain values on one line. `status` is `complete`, `needs_input` or `failed`. Unknown keys, at any level of the block and in any question object, are rejected, so nothing is dropped from the record.
 
-When the reply is saved, save-output.py also writes `<name>.result.json` beside the document (`analysis.md` → `analysis.result.json`): the block as a `StageOutcome` in serde JSON form, with every key present, `null` for an absent value and `[]` for an absent list.
+`artefact` is one value of the closed set of artefact kinds (`api/proto/mintswarm/runner/v1/artefact.proto`), and `outputs` lists exactly one path; both savers refuse anything else.
+
+When the reply is saved, save-output.py also writes `<name>.result.json` beside the document (`analysis.md` → `analysis.result.json`): the block as a `StageOutcome` in serde JSON form, with every key present, `null` for an absent value and `[]` for an absent list. It adds `round`, the job's stage round from 1, which the block does not carry and the saver takes from its required `--round` option. Its `outputs` entry is the document's `kind`, its `path` and the `sha256` of exactly the saved bytes. The path stays the same in every stage round, so kind, stage round and sha256 identify an output.
 
 ### Questions
 

@@ -12,11 +12,11 @@ mod common;
 use common::full_stage_result;
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
-    ArtefactPut, AttemptOutcome, AttemptOutcomeKind, AttemptStartFailed, AttemptStartFailedReason,
-    AttemptStarted, DirectiveDisposition, DirectiveReceipt, EventBatch, GateResult, Progress,
-    Question, QuestionKind, QuestionOption, QuestionRecommendation, QuestionReference,
-    QuestionReferenceKind, QuestionShape, RecordPut, RunnerEvent, StageResult, StageStatus, Usage,
-    Warning, progress, runner_event, usage,
+    ArtefactKind, ArtefactPut, AttemptOutcome, AttemptOutcomeKind, AttemptStartFailed,
+    AttemptStartFailedReason, AttemptStarted, DirectiveDisposition, DirectiveReceipt, EventBatch,
+    GateResult, Progress, Question, QuestionKind, QuestionOption, QuestionRecommendation,
+    QuestionReference, QuestionReferenceKind, QuestionShape, RecordPut, RunnerEvent, StageOutput,
+    StageResult, StageStatus, Usage, Warning, progress, runner_event, usage,
 };
 use prost::{Message, Name};
 
@@ -88,8 +88,12 @@ fn bodies() -> Vec<runner_event::Body> {
         }),
         runner_event::Body::StageResult(StageResult {
             status: StageStatus::NeedsInput.into(),
-            artefact: "plan".to_owned(),
-            outputs: vec![".mintswarm/job/outputs/plan.md".to_owned()],
+            artefact: ArtefactKind::Plan.into(),
+            outputs: vec![StageOutput {
+                kind: ArtefactKind::Plan.into(),
+                path: ".mintswarm/job/outputs/plan.md".to_owned(),
+                sha256: "cd".repeat(32),
+            }],
             questions: vec![Question {
                 id: "q1".to_owned(),
                 kind: QuestionKind::Recommended.into(),
@@ -124,6 +128,7 @@ fn bodies() -> Vec<runner_event::Body> {
             reason: String::new(),
             commit: Some("feat(api): runner events".to_owned()),
             pr_title: None,
+            round: 2,
         }),
     ]
 }
@@ -356,8 +361,12 @@ fn stage_result_json_uses_camel_case_and_enum_names() {
 fn stage_result_parses_proto_field_names() {
     let json = serde_json::json!({
         "status": "STAGE_STATUS_NEEDS_INPUT",
-        "artefact": "handoff",
-        "outputs": [".mintswarm/job/outputs/handoff.md"],
+        "artefact": "ARTEFACT_KIND_HANDOFF",
+        "outputs": [{
+            "kind": "ARTEFACT_KIND_HANDOFF",
+            "path": ".mintswarm/job/outputs/handoff.md",
+            "sha256": "ab".repeat(32),
+        }],
         "questions": [{
             "id": "q1",
             "kind": "QUESTION_KIND_ASSUMPTION",
@@ -384,6 +393,7 @@ fn stage_result_parses_proto_field_names() {
         "reason": "Waiting on a decision.",
         "commit": "feat(api): proto3 JSON",
         "pr_title": "feat(api): proto3 JSON for runner/v1",
+        "round": 1,
     });
     let parsed: StageResult = from_json(json).expect("parses");
     assert_eq!(parsed, full_stage_result());

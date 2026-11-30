@@ -5,14 +5,15 @@
 //! The walker reads every property and enum value from the descriptors, so
 //! nothing here names a field. It writes the proto3 JSON mapping's output
 //! shape and only a small keyword subset: `type`, `enum`, `properties`,
-//! `additionalProperties` (always `false`) and `items`. Keys are the
-//! lowerCamel JSON names, sorted, enums list their value names without the
-//! zero value, a proto3 `optional` field is its plain type, and no message
-//! has a `required` list. Field kinds the subset cannot say exactly, such as
-//! maps, real oneofs, well-known types, integers of any width, floats and
-//! bytes, enums with negative values, and recursive messages are refused with
-//! an [`Error`], so a proto change that needs more keywords fails generation
-//! instead of drifting.
+//! `additionalProperties` (always `false`), `items`, and `minimum` and
+//! `maximum`. Keys are the lowerCamel JSON names, sorted, enums list their
+//! value names without the zero value, a `uint32` or `fixed32` is an integer
+//! from 0 to `u32::MAX`, a proto3 `optional` field is its plain type, and no
+//! message has a `required` list. Field kinds the subset cannot say exactly,
+//! such as maps, real oneofs, well-known types, signed and 64-bit integers,
+//! floats and bytes, enums with negative values, and recursive messages are
+//! refused with an [`Error`], so a proto change that needs more keywords
+//! fails generation instead of drifting.
 
 use std::collections::BTreeMap;
 
@@ -169,7 +170,9 @@ fn field_schema(field: &FieldDescriptor, stack: &mut Vec<String>) -> Result<Valu
             walk_message(&descriptor, stack)?
         }
         Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => return Err(unsupported("int32")),
-        Kind::Uint32 | Kind::Fixed32 => return Err(unsupported("uint32")),
+        Kind::Uint32 | Kind::Fixed32 => {
+            json!({ "type": "integer", "minimum": 0, "maximum": u32::MAX })
+        }
         Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => return Err(unsupported("int64")),
         Kind::Uint64 | Kind::Fixed64 => return Err(unsupported("uint64")),
         Kind::Float => return Err(unsupported("float")),

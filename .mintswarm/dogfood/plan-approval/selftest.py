@@ -750,7 +750,15 @@ def result_record(questions: list) -> str:
     record = {
         "status": status,
         "artefact": "analysis",
-        "outputs": [".mintswarm/job/outputs/analysis.md"],
+        "round": 1,
+        # the record is written without its document, so the digest is a fixed value
+        "outputs": [
+            {
+                "kind": "analysis",
+                "path": ".mintswarm/job/outputs/analysis.md",
+                "sha256": "5f" * 32,
+            }
+        ],
         "questions": objects,
         "reason": "",
         "commit": None,

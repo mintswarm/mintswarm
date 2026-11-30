@@ -22,10 +22,12 @@ use mintswarm_domain::records::{
     Bound, DecisionRecord, FactsRecord, FloorRecord, Json, LandingFloorRecord, RoundRecord, Ruling,
 };
 use mintswarm_domain::work::{
-    Cost, InputFile, Limit, OutcomeStatus, StageJob, StageOutcome, StepJob, StepKind, Usage,
+    Cost, InputFile, Limit, OutcomeStatus, StageJob, StageOutcome, StageOutput, StepJob, StepKind,
+    Usage,
 };
 use mintswarm_domain::{
-    Question, QuestionKind, QuestionOption, QuestionShape, Recommendation, Reference, ReferenceKind,
+    ArtefactKind, Question, QuestionKind, QuestionOption, QuestionShape, Recommendation, Reference,
+    ReferenceKind,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -189,7 +191,8 @@ fn stage_job() -> StageJob {
         effort: Some("high".into()),
         base: rev('a'),
         instructions: rev('b'),
-        artefact: "handoff".into(),
+        artefact: ArtefactKind::Handoff,
+        round: 2,
         inputs: vec![InputFile {
             path: "issue.md".into(),
             sha256: "0".repeat(64),
@@ -332,8 +335,13 @@ fn plane_types_round_trip() {
         lease_epoch: LeaseEpoch(3),
         outcome: Some(JobOutcome::Stage(StageOutcome {
             status: OutcomeStatus::Complete,
-            artefact: "handoff".into(),
-            outputs: vec![".mintswarm/job/outputs/handoff.md".into()],
+            artefact: ArtefactKind::Handoff,
+            round: 2,
+            outputs: vec![StageOutput {
+                kind: ArtefactKind::Handoff,
+                path: ".mintswarm/job/outputs/handoff.md".into(),
+                sha256: "ab".repeat(32),
+            }],
             questions: vec![],
             reason: String::new(),
             commit: Some("feat(domain): types".into()),
@@ -655,8 +663,13 @@ fn reference(kind: ReferenceKind, target: &str, lines: Option<&str>) -> Referenc
 fn stage_outcome_questions_round_trip() {
     let outcome = StageOutcome {
         status: OutcomeStatus::NeedsInput,
-        artefact: "analysis".into(),
-        outputs: vec![".mintswarm/job/outputs/analysis.md".into()],
+        artefact: ArtefactKind::Analysis,
+        round: 1,
+        outputs: vec![StageOutput {
+            kind: ArtefactKind::Analysis,
+            path: ".mintswarm/job/outputs/analysis.md".into(),
+            sha256: "cd".repeat(32),
+        }],
         questions: vec![
             Question {
                 id: "q1".into(),

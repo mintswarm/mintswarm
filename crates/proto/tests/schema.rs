@@ -26,12 +26,14 @@ use prost_reflect::DescriptorPool;
 use serde_json::Value;
 
 /// The keywords the generated schema may use.
-const KEYWORDS: [&str; 5] = [
+const KEYWORDS: [&str; 7] = [
     "type",
     "enum",
     "properties",
     "additionalProperties",
     "items",
+    "minimum",
+    "maximum",
 ];
 
 /// The committed schema's path.
@@ -214,6 +216,10 @@ fn validate(value: &Value, schema: &Value, at: &str, problems: &mut Vec<String>)
         Some("array") => value.is_array(),
         Some("string") => value.is_string(),
         Some("boolean") => value.is_boolean(),
+        Some("integer") => value.as_u64().is_some_and(|n| {
+            schema["minimum"].as_u64().is_none_or(|min| n >= min)
+                && schema["maximum"].as_u64().is_none_or(|max| n <= max)
+        }),
         other => {
             problems.push(format!("{at}: unknown type {other:?}"));
             return;
@@ -287,7 +293,7 @@ fn a_wrong_type_or_enum_name_fails_validation() {
         .into_iter()
         .find(|(name, _)| name == "needs-input.json")
         .expect("needs-input.json");
-    let mutations: [(&str, Mutation); 5] = [
+    let mutations: [(&str, Mutation); 8] = [
         ("a string for an array", |value| {
             value["outputs"] = Value::from("x");
         }),
@@ -295,13 +301,22 @@ fn a_wrong_type_or_enum_name_fails_validation() {
             value["status"] = Value::from("STAGE_STATUS_DONE");
         }),
         ("an object for a string", |value| {
-            value["artefact"] = serde_json::json!({});
+            value["outputs"][0]["path"] = serde_json::json!({});
         }),
-        ("a number for a string in an array", |value| {
+        ("a number for an object in an array", |value| {
             value["outputs"][0] = Value::from(1);
         }),
         ("an unknown nested enum name", |value| {
             value["questions"][0]["kind"] = Value::from("QUESTION_KIND_MAYBE");
+        }),
+        ("a negative round", |value| {
+            value["round"] = Value::from(-1);
+        }),
+        ("a round above u32", |value| {
+            value["round"] = Value::from(u64::from(u32::MAX) + 1);
+        }),
+        ("a string for an integer", |value| {
+            value["round"] = Value::from("1");
         }),
     ];
     for (name, mutate) in mutations {
@@ -478,7 +493,6 @@ fn generate(name: &str) -> Result<Value, Error> {
 fn unsupported_kinds_are_refused() {
     let refused = [
         ("WithInt32", "int32"),
-        ("WithUint32", "uint32"),
         ("WithInt64", "int64"),
         ("WithUint64", "uint64"),
         ("WithFloat", "float"),
@@ -499,6 +513,11 @@ fn unsupported_kinds_are_refused() {
         generate("Recursive"),
         Err(Error::Recursion { .. })
     ));
+    let unsigned = generate("WithUint32").expect("a uint32 field maps");
+    assert_eq!(
+        unsigned["properties"]["a"],
+        serde_json::json!({ "type": "integer", "minimum": 0, "maximum": u32::MAX })
+    );
     let optional = generate("WithOptional").expect("a proto3 optional field maps");
     assert_eq!(optional["properties"]["a"]["type"], "string");
 }

@@ -3,6 +3,7 @@ syntax = "proto3";
 package mintswarm.runner.v1;
 
 import "google/protobuf/timestamp.proto";
+import "mintswarm/runner/v1/artefact.proto";
 
 // A batch of runner events (design §8.1). Its events have contiguous,
 // ascending `seq` values.
@@ -289,10 +290,11 @@ enum DirectiveDisposition {
 message StageResult {
   // The stage's status.
   StageStatus status = 1;
-  // The artefact the stage returns, for example `plan`.
-  string artefact = 2;
-  // Where the runner saves the stage's output documents.
-  repeated string outputs = 3;
+  // The kind of the artefact the stage returns, for example
+  // `ARTEFACT_KIND_PLAN`.
+  ArtefactKind artefact = 2;
+  // The stage's saved output documents.
+  repeated StageOutput outputs = 3;
   // The stage's open questions and assumptions.
   repeated Question questions = 4;
   // Why the stage failed; non-empty for `failed`.
@@ -301,6 +303,19 @@ message StageResult {
   optional string commit = 6;
   // The PR title the first implement round proposes.
   optional string pr_title = 7;
+  // The job's stage round, from 1, echoed from the stage job.
+  uint32 round = 8;
+}
+
+// One saved output document of a stage.
+message StageOutput {
+  // The document's artefact kind.
+  ArtefactKind kind = 1;
+  // Where the runner saved the document.
+  string path = 2;
+  // The sha256 of the document's canonical form (UTF-8, LF line endings and
+  // exactly one final newline), as 64 lower-case hex characters.
+  string sha256 = 3;
 }
 
 // The status a stage reports in its result block.

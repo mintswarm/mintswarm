@@ -122,7 +122,11 @@ Events (design §8.1, `events.proto`):
   - `Warning`;
   - `RecordPut` and `ArtefactPut`, which name their bytes by sha256; the bytes travel through the blob calls;
   - `DirectiveReceipt`;
-  - `StageResult`, the stage's result block with its `Question` objects.
+  - `StageResult`, the stage's result block with its `Question` objects:
+    - `artefact` is an `ArtefactKind`;
+    - `round` echoes the stage job's stage round, which the plane assigns from 1;
+    - each of `outputs` is a `StageOutput` of `kind`, `path` and `sha256`, the sha256 of the document's canonical bytes: UTF-8, LF line endings and exactly one final newline, the form the savers write;
+    - an output's path is the same in every stage round, so kind, stage round and sha256 identify it.
 
 Acknowledgement (design §8.3):
 
@@ -161,7 +165,7 @@ The plane drops a fenced event whose fence is stale. A stale fence does not fail
   - `PartialFence`: a `RunnerEvent` sets some of its fence fields but not all;
   - `InvalidBranch`: a branch name, such as `RegisterResponse.work_branch`, is not a valid branch name;
   - `Question`: a `StageResult` question, or its status, breaks the stage contract.
-- The wire checks return the first violation; a receiver closes the stream on a refused message (design §5.3 rule 6). The `StageResult` check returns every violation at once.
+- The wire checks return the first violation; a receiver closes the stream on a refused message (design §5.3 rule 6). The `StageResult` check returns every violation at once, in this order: `status` `Unspecified` or `UnknownValue`; `artefact` `Unspecified` or `UnknownValue`; `round` `Zero`; for each output, its `kind` `Unspecified` or `UnknownValue` and its `sha256` `MalformedSha256`; then the question and status rules.
 - `NoBody` is the exception: prost decodes a body case added by a newer peer as no body, so a receiver ignores and counts such an envelope rather than closing the stream (design §5.3 rule 5).
 - An `AttemptOutcome` keeps an `AttemptOutcomeKind` it does not know as its raw value, and `effective_kind` reads it as `failed` (design §10).
 - The default instance of every checked message is refused, except `StatBlobsResponse`: an empty list means the plane holds every blob.
@@ -186,7 +190,7 @@ The plane drops a fenced event whose fence is stale. A stale fence does not fail
 | `assessment`, `handoff`, `address`, `gates`, `review`, `landing`, `decision` | evidence: recorded and read, never approved itself |
 
 - The proto is the one source of the kinds. `crates/domain/build.rs` compiles it with `protox`, reads each value's option through the `prost-reflect` pool, and generates the domain `ArtefactKind` into `OUT_DIR`, with `ALL`, `as_str`, `is_approvable` and `is_evidence`. No variant is written by hand.
-- The serde name of a kind is its proto value's name after `ARTEFACT_KIND_`, in lower case, as the result blocks of `.mintswarm/stages.md` write it.
+- The serde name of a kind is its proto value's name after `ARTEFACT_KIND_`, in lower case, as the result blocks of `.mintswarm/stages.md` write it. Both savers, `save-output.py` and `mintswarm-runner tool save-output`, refuse a result block whose `artefact` is not one of these names, and save nothing.
 - A value without the option, or with it `ARTEFACT_CLASS_UNSPECIFIED`, fails the build of `crates/domain`, naming the value.
 - `crates/proto/tests/artefact_kind.rs` reads the proto descriptor and fails when the generated enum's values, their order or their approvable/evidence split differ from the proto.
 - `rules::render::artefact::name` renders an artefact's name on the tracker as `<Label> <issue> r<round>`, such as `Design 848 r2`; the label holds no colon and no comma. Nothing parses a name.

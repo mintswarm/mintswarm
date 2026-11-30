@@ -39,10 +39,10 @@ enum Tool {
     /// Save a stage's output document and result record from its reply or transcript
     #[command(
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool save-output [--text] INPUT OUTPUT.md"
+        override_usage = "mintswarm-runner tool save-output [--text] --round N INPUT OUTPUT.md"
     )]
     SaveOutput {
-        /// `[--text] INPUT OUTPUT.md`, checked by the tool itself
+        /// `[--text] --round N INPUT OUTPUT.md`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },

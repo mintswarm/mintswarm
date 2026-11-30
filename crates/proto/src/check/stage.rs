@@ -1,5 +1,6 @@
-//! The stage contract over [`StageResult`]: the question checks and the
-//! status rule of `.mintswarm/stages.md`, with the wording and order of
+//! The stage contract over [`StageResult`]: its typed artefact, stage round
+//! and outputs, and the question checks and the status rule of
+//! `.mintswarm/stages.md`, with the wording and order of
 //! `mintswarm_domain::question`.
 
 use std::collections::BTreeSet;
@@ -7,7 +8,8 @@ use std::fmt;
 
 use super::{At, Receive, ReceiveError, Rule, enum_value, full_name};
 use crate::runner::v1::{
-    Question, QuestionKind, QuestionReferenceKind, QuestionShape, StageResult, StageStatus,
+    ArtefactKind, Question, QuestionKind, QuestionReferenceKind, QuestionShape, StageResult,
+    StageStatus,
 };
 
 /// A rule a question or a stage result's questions break. Each names the
@@ -229,14 +231,18 @@ fn is_blocking(kind: i32) -> bool {
 /// Every violation of `result`, at `at`, in this order:
 ///
 /// 1. `status`: `Unspecified` or `UnknownValue`;
-/// 2. each question in turn: first its field rules (an empty `id`, an
+/// 2. `artefact`: `Unspecified` or `UnknownValue`;
+/// 3. `round`: `Zero`;
+/// 4. each output in turn: its `kind` `Unspecified` or `UnknownValue`, then
+///    its `sha256` `MalformedSha256`;
+/// 5. each question in turn: first its field rules (an empty `id`, an
 ///    unspecified or unknown `kind` or `shape`, an empty option id, an
 ///    unspecified or unknown reference kind), then, unless its `kind` or
 ///    `shape` broke a field rule, its own violations (see
 ///    [`question_violations`]);
-/// 3. one `DuplicateId` per id that two or more questions share, in order of
+/// 6. one `DuplicateId` per id that two or more questions share, in order of
 ///    first use, on `questions`;
-/// 4. unless `status` broke its field rule, the status rule on `status`:
+/// 7. unless `status` broke its field rule, the status rule on `status`:
 ///    `NeedsInputWithoutBlocking` when a `needs_input` result has no
 ///    `must_decide` or `recommended` question, or one `BlockingNotNeedsInput`
 ///    per such question in a `complete` or `failed` result.
@@ -249,6 +255,21 @@ pub(super) fn violations(at: &At<'_>, result: &StageResult) -> Vec<ReceiveError>
             None
         }
     };
+    if let Err(error) = at.required::<ArtefactKind>("artefact", result.artefact) {
+        out.push(error);
+    }
+    if let Err(error) = at.non_zero("round", u64::from(result.round)) {
+        out.push(error);
+    }
+    for (index, output) in result.outputs.iter().enumerate() {
+        let at = at.item("outputs", index);
+        if let Err(error) = at.required::<ArtefactKind>("kind", output.kind) {
+            out.push(error);
+        }
+        if let Err(error) = at.sha256("sha256", &output.sha256) {
+            out.push(error);
+        }
+    }
     for (index, question) in result.questions.iter().enumerate() {
         let at = at.item("questions", index);
         if question.id.is_empty() {

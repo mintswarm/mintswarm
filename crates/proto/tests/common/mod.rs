@@ -1,16 +1,20 @@
 //! Helpers shared by the integration tests: a fully populated `StageResult`.
 
 use mintswarm_proto::runner::v1::{
-    Question, QuestionKind, QuestionOption, QuestionRecommendation, QuestionReference,
-    QuestionReferenceKind, QuestionShape, StageResult, StageStatus,
+    ArtefactKind, Question, QuestionKind, QuestionOption, QuestionRecommendation,
+    QuestionReference, QuestionReferenceKind, QuestionShape, StageOutput, StageResult, StageStatus,
 };
 
 /// A `StageResult` with every field set, including each proto3 `optional`.
 pub fn full_stage_result() -> StageResult {
     StageResult {
         status: StageStatus::NeedsInput.into(),
-        artefact: "handoff".to_owned(),
-        outputs: vec![".mintswarm/job/outputs/handoff.md".to_owned()],
+        artefact: ArtefactKind::Handoff.into(),
+        outputs: vec![StageOutput {
+            kind: ArtefactKind::Handoff.into(),
+            path: ".mintswarm/job/outputs/handoff.md".to_owned(),
+            sha256: "ab".repeat(32),
+        }],
         questions: vec![Question {
             id: "q1".to_owned(),
             kind: QuestionKind::Assumption.into(),
@@ -37,5 +41,6 @@ pub fn full_stage_result() -> StageResult {
         reason: "Waiting on a decision.".to_owned(),
         commit: Some("feat(api): proto3 JSON".to_owned()),
         pr_title: Some("feat(api): proto3 JSON for runner/v1".to_owned()),
+        round: 1,
     }
 }

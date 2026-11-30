@@ -1,9 +1,12 @@
-//! `mintswarm-runner tool save-output [--text] INPUT OUTPUT.md`, the Rust port of
+//! `mintswarm-runner tool save-output [--text] --round N INPUT OUTPUT.md`, the Rust port of
 //! `.mintswarm/dogfood/save-output.py`.
 //!
 //! It reads INPUT, a Claude Code transcript or, with `--text`, the reply itself, captures the
 //! document and the `msw-result` block through [`mintswarm_rules::output`], and writes OUTPUT.md
-//! and its result record all or none. The operands, stdout, the exit codes and the saved bytes
+//! in the canonical form (UTF-8, LF line endings, exactly one final newline) and its result
+//! record all or none. The record carries N, the job's stage round, and the document's kind,
+//! path and the sha256 of its saved bytes. `--round` is required, after `--text` when both are
+//! given; N is a decimal from 1 without a sign or leading zero that fits in a `u32`. The operands, stdout, the exit codes and the saved bytes
 //! follow `save-output.py`; the fault text is `mintswarm-rules`' own, and an unreadable INPUT or
 //! an unwritable OUTPUT is reported in this module's words, never the operating system's.
 //!
@@ -21,7 +24,8 @@ use mintswarm_rules::markdown::py_rstrip;
 use mintswarm_rules::output::{capture, capture_transcript};
 
 /// The usage line printed for operands the tool does not accept.
-pub const USAGE: &str = "usage: mintswarm-runner tool save-output [--text] INPUT OUTPUT.md";
+pub const USAGE: &str =
+    "usage: mintswarm-runner tool save-output [--text] --round N INPUT OUTPUT.md";
 
 /// Where the result record of `output` goes: its `.md` suffix replaced by `.result.json`, or
 /// `.result.json` appended. `None` when `output` names no file, as `/` or `..` do.
@@ -79,20 +83,40 @@ pub fn write_both(writes: &[(PathBuf, &str)]) -> io::Result<()> {
     Ok(())
 }
 
-/// Runs the tool on its operands, the arguments after `tool save-output` exactly as given,
-/// writing what it reports to `stdout` and `stderr`. Failures to write either are ignored.
-pub fn run(operands: &[OsString], stdout: &mut impl Write, stderr: &mut impl Write) -> Outcome {
+/// The operands of `[--text] --round N INPUT OUTPUT.md`: the text mode, the stage round, INPUT
+/// and OUTPUT, or `None` for anything else, as `save-output.py`'s `parse_args` decides.
+fn parse_operands(operands: &[OsString]) -> Option<(bool, u32, &OsString, &OsString)> {
     let text_mode = operands.first().is_some_and(|first| first == "--text");
     let args = if text_mode { &operands[1..] } else { operands };
-    let [source, output] = args else {
-        return unusable(stderr, USAGE);
+    let [flag, round, source, output] = args else {
+        return None;
     };
-    if args
+    if flag != "--round" {
+        return None;
+    }
+    let round = round.to_str()?;
+    let mut digits = round.bytes();
+    if !digits.next().is_some_and(|b| matches!(b, b'1'..=b'9'))
+        || !digits.all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let round: u32 = round.parse().ok()?;
+    if [source, output]
         .iter()
         .any(|arg| arg.as_encoded_bytes().starts_with(b"--"))
     {
-        return unusable(stderr, USAGE);
+        return None;
     }
+    Some((text_mode, round, source, output))
+}
+
+/// Runs the tool on its operands, the arguments after `tool save-output` exactly as given,
+/// writing what it reports to `stdout` and `stderr`. Failures to write either are ignored.
+pub fn run(operands: &[OsString], stdout: &mut impl Write, stderr: &mut impl Write) -> Outcome {
+    let Some((text_mode, round, source, output)) = parse_operands(operands) else {
+        return unusable(stderr, USAGE);
+    };
     let shown_source = source.to_string_lossy();
     let shown_output = output.to_string_lossy();
 
@@ -106,9 +130,9 @@ pub fn run(operands: &[OsString], stdout: &mut impl Write, stderr: &mut impl Wri
         }
     };
     let (message, result) = if text_mode {
-        (None, capture(&text))
+        (None, capture(&text, round))
     } else {
-        let found = capture_transcript(&text);
+        let found = capture_transcript(&text, round);
         (found.message.map(|m| m.describe()), found.result)
     };
     let captured = match result {
@@ -253,17 +277,37 @@ mod tests {
         let rejected: &[&[&str]] = &[
             &[],
             &["--text"],
-            &[missing],
-            &["--text", missing],
-            &[missing, out, "third"],
-            &["--text", missing, out, "third"],
-            &[missing, "--text", out],
-            &[missing, out, "--text"],
-            &["--", missing, out],
-            &["--text", "--", out],
-            &["--x", out],
-            &[missing, "--x"],
-            &["--text", "--text", out],
+            &["--round", "1"],
+            &["--round", "1", missing],
+            &["--text", "--round", "1", missing],
+            &["--round", "1", missing, out, "third"],
+            &["--text", "--round", "1", missing, out, "third"],
+            &["--round", "1", missing, "--text", out],
+            &["--round", "1", missing, out, "--text"],
+            &["--round", "1", "--", missing, out],
+            &["--text", "--round", "1", "--", out],
+            &["--round", "1", "--x", out],
+            &["--round", "1", missing, "--x"],
+            &["--text", "--text", "--round", "1", out],
+            // a missing --round
+            &[missing, out],
+            &["--text", missing, out],
+            // a bad value
+            &["--round", "0", missing, out],
+            &["--round", "01", missing, out],
+            &["--round", "+1", missing, out],
+            &["--round", "-1", missing, out],
+            &["--round", "x", missing, out],
+            &["--round", "", missing, out],
+            &["--round", "1.0", missing, out],
+            &["--round", "4294967296", missing, out],
+            &["--round", "99999999999999999999", missing, out],
+            &["--round", "\u{0661}", missing, out],
+            // out of place or twice
+            &["--round", "1", "--text", missing, out],
+            &[missing, out, "--round", "1"],
+            &["--round", "1", "--round", "1", missing, out],
+            &["--round=1", missing, out],
         ];
         for operands in rejected {
             let (code, stdout, stderr) = call(operands);
@@ -274,7 +318,11 @@ mod tests {
             );
         }
         // accepted operands get as far as reading INPUT
-        let accepted: &[&[&str]] = &[&[missing, out], &["--text", missing, out], &["-x", out]];
+        let accepted: &[&[&str]] = &[
+            &["--round", "1", missing, out],
+            &["--text", "--round", "1", missing, out],
+            &["--round", "4294967295", "-x", out],
+        ];
         for operands in accepted {
             let (code, _, stderr) = call(operands);
             assert_eq!(code, 2, "{operands:?}");

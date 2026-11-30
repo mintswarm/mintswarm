@@ -1,8 +1,13 @@
 {
   "status": "STAGE_STATUS_COMPLETE",
-  "artefact": "plan",
+  "artefact": "ARTEFACT_KIND_PLAN",
+  "round": 1,
   "outputs": [
-    ".mintswarm/job/outputs/plan.md"
+    {
+      "kind": "ARTEFACT_KIND_PLAN",
+      "path": ".mintswarm/job/outputs/plan.md",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
   ],
   "questions": [
     {

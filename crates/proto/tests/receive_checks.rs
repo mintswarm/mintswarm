@@ -10,7 +10,7 @@ use mintswarm_proto::check::{Receive, ReceiveError, Rule};
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::prost_types::{Duration, Timestamp};
 use mintswarm_proto::runner::v1::{
-    Ack, ArtefactPut, AttemptOutcome, AttemptOutcomeKind, AttemptStartFailed,
+    Ack, ArtefactKind, ArtefactPut, AttemptOutcome, AttemptOutcomeKind, AttemptStartFailed,
     AttemptStartFailedReason, AttemptStarted, AuthenticateRequest, AuthenticateResponse,
     CancelClaim, CapabilitiesUpdate, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult,
     ConnectRequest, ConnectResponse, Directive, DirectiveDisposition, DirectiveReceipt, EventBatch,
@@ -222,12 +222,13 @@ fn warning() -> runner_event::Body {
 fn stage_result() -> StageResult {
     StageResult {
         status: StageStatus::Complete.into(),
-        artefact: "handoff".to_owned(),
+        artefact: ArtefactKind::Handoff.into(),
         outputs: Vec::new(),
         questions: Vec::new(),
         reason: String::new(),
         commit: None,
         pr_title: None,
+        round: 1,
     }
 }
 

@@ -1,8 +1,13 @@
 {
   "status": "STAGE_STATUS_NEEDS_INPUT",
-  "artefact": "analysis",
+  "artefact": "ARTEFACT_KIND_ANALYSIS",
+  "round": 1,
   "outputs": [
-    ".mintswarm/job/outputs/analysis.md"
+    {
+      "kind": "ARTEFACT_KIND_ANALYSIS",
+      "path": ".mintswarm/job/outputs/analysis.md",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
   ],
   "questions": [
     {

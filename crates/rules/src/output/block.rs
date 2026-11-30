@@ -7,9 +7,10 @@
 //! and Rust's `trim` decides emptiness where the Python uses `rust_blank`. Reply text holds no
 //! lone surrogate, so only decoded JSON strings are checked for one.
 
+use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::question::Question;
 use mintswarm_domain::records::Json;
-use mintswarm_domain::work::{OutcomeStatus, StageOutcome};
+use mintswarm_domain::work::{OutcomeStatus, ResultBlock, check_questions as status_rules};
 
 use super::pyjson::{self, Object, PyStr, Value};
 use crate::markdown::py_strip;
@@ -559,7 +560,7 @@ fn status_of(text: &str) -> Option<OutcomeStatus> {
 }
 
 /// The structural checks, then `Question::violations` on each sound question and, when all are
-/// sound, the id rule and, for a valid status, the status rule of `StageOutcome::check`. Returns
+/// sound, the id rule and, for a valid status, the status rule of `ResultBlock::check`. Returns
 /// the violations and the questions when all are sound.
 fn check_questions(
     questions: &[Value],
@@ -607,21 +608,12 @@ fn check_questions(
     }
     match status {
         Some(status) => {
-            let outcome = StageOutcome {
-                status,
-                artefact: String::new(),
-                outputs: Vec::new(),
-                questions: typed,
-                reason: String::new(),
-                commit: None,
-                pr_title: None,
-            };
-            if let Err(found) = outcome.check() {
+            if let Err(found) = status_rules(status, &typed) {
                 // the per-question part comes first, and is already listed above
-                let own: usize = outcome.questions.iter().map(|q| q.violations().len()).sum();
+                let own: usize = typed.iter().map(|q| q.violations().len()).sum();
                 out.extend(found.iter().skip(own).map(ToString::to_string));
             }
-            (out, Some(outcome.questions))
+            (out, Some(typed))
         }
         None => {
             for id in repeated(typed.iter().map(|q| q.id.as_str())) {
@@ -630,6 +622,19 @@ fn check_questions(
             (out, Some(typed))
         }
     }
+}
+
+/// The artefact kind whose serde name is `text`.
+fn kind_of(text: &str) -> Option<ArtefactKind> {
+    ArtefactKind::ALL
+        .into_iter()
+        .find(|kind| kind.as_str() == text)
+}
+
+/// The serde names of every artefact kind, in proto order, comma-separated.
+fn kind_names() -> String {
+    let names: Vec<&str> = ArtefactKind::ALL.iter().map(|kind| kind.as_str()).collect();
+    names.join(", ")
 }
 
 /// A top-level value as the parser holds it; `None` stands for Python's `None`.
@@ -641,8 +646,11 @@ enum Slot {
 }
 
 /// Parses and checks the result block's lines, `block[0]` being `msw-result:` on reply line
-/// `first`. Returns the outcome, or every violation in `save-output.py`'s order.
-pub(crate) fn parse_result(block: &[&str], first: usize) -> Result<StageOutcome, Vec<String>> {
+/// `first`. Returns the block, or every violation in `save-output.py`'s order.
+///
+/// `artefact` must name an [`ArtefactKind`] and `outputs` must list exactly one path; each
+/// violation is listed where its key is read.
+pub(crate) fn parse_result(block: &[&str], first: usize) -> Result<ResultBlock, Vec<String>> {
     let mut violations = Vec::new();
     let mut values: Vec<(&'static str, Slot)> = Vec::new();
     if !is_tail(&block[0]["msw-result:".len()..]) {
@@ -689,7 +697,15 @@ pub(crate) fn parse_result(block: &[&str], first: usize) -> Result<StageOutcome,
                 questions.map_or(Slot::None, Slot::Questions)
             }
             "outputs" => match read_outputs(raw) {
-                Ok(paths) => Slot::Paths(paths),
+                Ok(paths) => {
+                    if paths.len() != 1 {
+                        violations.push(format!(
+                            "line {here}: outputs: {} paths; a result block lists exactly one",
+                            paths.len()
+                        ));
+                    }
+                    Slot::Paths(paths)
+                }
                 Err(problem) => {
                     violations.push(format!("line {here}: {problem}"));
                     Slot::None
@@ -720,6 +736,14 @@ pub(crate) fn parse_result(block: &[&str], first: usize) -> Result<StageOutcome,
                     violations.push(format!(
                         "line {here}: status must be one of {}, not {status:?}",
                         STATUSES.join(", ")
+                    ));
+                }
+                if let (Slot::Str(artefact), "artefact") = (&value, key)
+                    && kind_of(artefact).is_none()
+                {
+                    violations.push(format!(
+                        "line {here}: artefact: {artefact:?} is not an artefact kind; expected one of {}",
+                        kind_names()
                     ));
                 }
                 value
@@ -753,9 +777,10 @@ pub(crate) fn parse_result(block: &[&str], first: usize) -> Result<StageOutcome,
         Some(Slot::Paths(paths)) => Some(paths.clone()),
         _ => None,
     };
-    match (status, text("artefact"), paths, questions, text("reason")) {
+    let artefact = text("artefact").as_deref().and_then(kind_of);
+    match (status, artefact, paths, questions, text("reason")) {
         (Some(status), Some(artefact), Some(outputs), Some(questions), Some(reason)) => {
-            Ok(StageOutcome {
+            Ok(ResultBlock {
                 status,
                 artefact,
                 outputs,
@@ -774,6 +799,49 @@ pub(crate) fn parse_result(block: &[&str], first: usize) -> Result<StageOutcome,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A result block with `artefact` and `outputs` as given, read from reply line 10.
+    fn read(artefact: &str, outputs: &str) -> Result<ResultBlock, Vec<String>> {
+        let artefact = format!("  artefact: {artefact}");
+        let outputs = format!("  outputs: {outputs}");
+        let block = [
+            "msw-result:",
+            "  status: complete",
+            artefact.as_str(),
+            outputs.as_str(),
+            "  questions: []",
+            "  reason: \"\"",
+        ];
+        parse_result(&block, 10)
+    }
+
+    #[test]
+    fn artefact_is_a_kind() {
+        let block = read("plan", "[.mintswarm/job/outputs/plan.md]").expect("a valid block");
+        assert_eq!(block.artefact, ArtefactKind::Plan);
+        assert_eq!(block.outputs, [".mintswarm/job/outputs/plan.md"]);
+        assert_eq!(
+            read("summary", "[a.md]").expect_err("an unknown kind"),
+            [format!(
+                "line 12: artefact: \"summary\" is not an artefact kind; expected one of {}",
+                "analysis, design, plan, decomposition, assessment, handoff, address, gates, \
+                 review, landing, decision"
+            )]
+        );
+        assert_eq!(kind_of("Plan"), None);
+    }
+
+    #[test]
+    fn outputs_hold_exactly_one_path() {
+        assert_eq!(
+            read("plan", "[]").expect_err("no path"),
+            ["line 13: outputs: 0 paths; a result block lists exactly one"]
+        );
+        assert_eq!(
+            read("plan", "[a.md, b.md]").expect_err("two paths"),
+            ["line 13: outputs: 2 paths; a result block lists exactly one"]
+        );
+    }
 
     #[test]
     fn key_lines() {

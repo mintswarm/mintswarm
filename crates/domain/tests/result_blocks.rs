@@ -5,14 +5,14 @@
 //! and `result.json` holds what it means.
 //!
 //! `result.json` is the block in its one JSON form: the `msw-result` mapping after it is read as
-//! a `StageOutcome` and written back, so every key is present, optional fields the block leaves
+//! a `ResultBlock` and written back, so every key is present, optional fields the block leaves
 //! out or sets to `null` appear as `null`, and absent or `null` lists as `[]`. The raw YAML tree
 //! equals `result.json` only after those defaults are applied; every other reader of these
 //! fixtures, such as the Python self-test, must apply the same defaults before it compares.
 
 use std::path::{Path, PathBuf};
 
-use mintswarm_domain::work::StageOutcome;
+use mintswarm_domain::work::ResultBlock;
 use serde_json::{Map, Number, Value};
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -91,16 +91,16 @@ fn result_blocks_match_their_result_json() {
             case.display()
         );
         let parsed = to_json(result);
-        let outcome: StageOutcome = serde_json::from_value(parsed.clone()).unwrap_or_else(|e| {
+        let outcome: ResultBlock = serde_json::from_value(parsed.clone()).unwrap_or_else(|e| {
             panic!(
-                "{}: the block is a StageOutcome: {e}\n{parsed}",
+                "{}: the block is a ResultBlock: {e}\n{parsed}",
                 case.display()
             )
         });
 
         let expected_text = read(&case.join("result.json"));
-        let expected: StageOutcome = serde_json::from_str(&expected_text)
-            .unwrap_or_else(|e| panic!("{}: result.json is a StageOutcome: {e}", case.display()));
+        let expected: ResultBlock = serde_json::from_str(&expected_text)
+            .unwrap_or_else(|e| panic!("{}: result.json is a ResultBlock: {e}", case.display()));
         let expected_tree: Value =
             serde_json::from_str(&expected_text).expect("result.json is JSON");
 

@@ -8,8 +8,8 @@
 use mintswarm_proto::check::{QuestionViolation, Receive, ReceiveError, Rule};
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
-    Question, QuestionKind, QuestionOption, QuestionRecommendation, QuestionReference,
-    QuestionReferenceKind, QuestionShape, StageResult, StageStatus,
+    ArtefactKind, Question, QuestionKind, QuestionOption, QuestionRecommendation,
+    QuestionReference, QuestionReferenceKind, QuestionShape, StageOutput, StageResult, StageStatus,
 };
 
 const MESSAGE: &str = "mintswarm.runner.v1.StageResult";
@@ -57,12 +57,17 @@ fn must_decide(id: &str) -> Question {
 fn result(status: StageStatus, questions: Vec<Question>) -> StageResult {
     StageResult {
         status: status.into(),
-        artefact: "plan".to_owned(),
-        outputs: vec![".mintswarm/job/outputs/plan.md".to_owned()],
+        artefact: ArtefactKind::Plan.into(),
+        outputs: vec![StageOutput {
+            kind: ArtefactKind::Plan.into(),
+            path: ".mintswarm/job/outputs/plan.md".to_owned(),
+            sha256: "0f".repeat(32),
+        }],
         questions,
         reason: String::new(),
         commit: None,
         pr_title: None,
+        round: 1,
     }
 }
 
@@ -133,8 +138,53 @@ fn the_result_block_fixtures_are_accepted() {
 fn the_default_result_is_refused() {
     assert_eq!(
         StageResult::default().receive(),
-        Err(vec![error("status", Rule::Unspecified)])
+        Err(vec![
+            error("status", Rule::Unspecified),
+            error("artefact", Rule::Unspecified),
+            error("round", Rule::Zero),
+        ])
     );
+}
+
+#[test]
+fn refuses_an_unspecified_artefact_or_output_kind() {
+    let mut r = result(StageStatus::Complete, Vec::new());
+    r.artefact = ArtefactKind::Unspecified.into();
+    assert_eq!(r.receive(), Err(vec![error("artefact", Rule::Unspecified)]));
+    let mut r = result(StageStatus::Complete, Vec::new());
+    r.artefact = 99;
+    r.outputs[0].kind = ArtefactKind::Unspecified.into();
+    assert_eq!(
+        r.receive(),
+        Err(vec![
+            error("artefact", Rule::UnknownValue { raw: 99 }),
+            error("outputs[0].kind", Rule::Unspecified),
+        ])
+    );
+}
+
+#[test]
+fn refuses_a_malformed_output_sha256() {
+    for sha256 in [
+        String::new(),
+        "AB".repeat(32),
+        "ab".repeat(31),
+        "g".repeat(64),
+    ] {
+        let mut r = result(StageStatus::Complete, Vec::new());
+        r.outputs[0].sha256 = sha256;
+        assert_eq!(
+            r.receive(),
+            Err(vec![error("outputs[0].sha256", Rule::MalformedSha256)])
+        );
+    }
+}
+
+#[test]
+fn refuses_round_zero() {
+    let mut r = result(StageStatus::Complete, Vec::new());
+    r.round = 0;
+    assert_eq!(r.receive(), Err(vec![error("round", Rule::Zero)]));
 }
 
 // The field rules.

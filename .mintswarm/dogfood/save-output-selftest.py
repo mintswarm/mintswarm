@@ -19,8 +19,9 @@ Checks:
   ignored; a broken final reply after a good earlier one, whose fault is
   reported; a final message that is an unfenced document after a good
   earlier draft, which is rejected rather than replaced by the draft; a
-  CRLF reply, saved unchanged; a stdout on a closed pipe, or fd 1 closed,
-  which still saves and exits 0 with nothing on stderr; fd 2 closed, which
+  CRLF reply and a document with trailing blank lines, both saved in the
+  canonical form (LF line endings, exactly one final newline); a stdout
+  on a closed pipe, or fd 1 closed, which still saves and exits 0 with nothing on stderr; fd 2 closed, which
   keeps every exit code and leaves stdout as it was. Successes name the assistant
   message used (K of M) and save exactly the document; failures exit 1,
   name the message checked, and write no file; a rejected reply whose
@@ -35,7 +36,14 @@ Checks:
   `artefact` matches that title, with `outputs` equal to
   [.mintswarm/job/outputs/<artefact>.md];
 - every save, which also writes <name>.result.json with the expected
-  record, and every rejection, which leaves no *.result.json;
+  record: the stage round given with --round, and the one output as the
+  block's kind, its path and the sha256 of exactly the saved bytes; and
+  every rejection, which leaves no *.result.json;
+- the block's `artefact` outside the artefact kinds, and `outputs` with
+  other than one path, each refused; --round 2 recorded at the same path;
+  a missing or bad --round, refused with the usage and exit 2; and the
+  saver's canonical function on CRLF, no final newline and several final
+  newlines (Python only);
 - result blocks with questions: every kind with every shape it allows;
   each of the 16 violations of StageOutcome::check with its exact
   message, and several at once in the Rust order; the status rule both
@@ -78,6 +86,7 @@ Standard library only.
 import ast
 import contextlib
 import errno
+import hashlib
 import importlib.util
 import io
 import json
@@ -113,7 +122,14 @@ SUMMARY = "The review is complete: no findings, verdict pass."
 RECORD = {
     "status": "complete",
     "artefact": "review",
-    "outputs": [".mintswarm/job/outputs/review.md"],
+    "round": 1,
+    "outputs": [
+        {
+            "kind": "review",
+            "path": ".mintswarm/job/outputs/review.md",
+            "sha256": hashlib.sha256(DOCUMENT.encode("utf-8")).hexdigest(),
+        }
+    ],
     "questions": [],
     "reason": "",
     "commit": None,
@@ -162,6 +178,15 @@ COMMAND = resolve_command()
 def tool_command():
     """The argv prefix that runs the save-output tool under test."""
     return list(COMMAND)
+
+
+def with_round(args, stage_round="1"):
+    """args with `--round stage_round` after an optional leading --text; unchanged for None."""
+    args = list(args)
+    if stage_round is None:
+        return args
+    at = 1 if args[:1] == ["--text"] else 0
+    return args[:at] + ["--round", stage_round] + args[at:]
 
 
 # The document title each artefact's skeleton carries.
@@ -236,9 +261,9 @@ class Harness(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_script(self, *args):
+    def run_script(self, *args, stage_round="1"):
         return subprocess.run(
-            [*tool_command(), *args],
+            [*tool_command(), *with_round(args, stage_round)],
             cwd=self.dir,
             capture_output=True,
             text=True,
@@ -392,7 +417,7 @@ class SaveOutput(Harness):
         os.close(read)
         try:
             proc = subprocess.Popen(
-                [*tool_command(), "--text", str(path), str(self.out)],
+                [*tool_command(), *with_round(["--text", str(path), str(self.out)])],
                 cwd=self.dir,
                 stdout=write,
                 stderr=subprocess.PIPE,
@@ -411,7 +436,9 @@ class SaveOutput(Harness):
 
     def run_closed(self, args, fd, **streams):
         """Run the tool with file descriptor fd closed in the child; returns (exit, stdout, stderr)."""
-        proc = subprocess.Popen([*tool_command(), *args], cwd=self.dir, preexec_fn=lambda: os.close(fd), **streams)
+        proc = subprocess.Popen(
+            [*tool_command(), *with_round(args)], cwd=self.dir, preexec_fn=lambda: os.close(fd), **streams
+        )
         out, err = proc.communicate()
         return proc.returncode, out, err
 
@@ -446,11 +473,49 @@ class SaveOutput(Harness):
         path = self.reply_file(REPLY)
         self.assert_saved(self.run_script("--text", str(path), str(self.out)))
 
-    def test_crlf_reply_saved_unchanged(self):
+    def test_crlf_reply_saved_canonical(self):
         reply = REPLY.replace("\n", "\r\n")
         path = self.transcript(record("msg_1", handback(reply)))
-        document = DOCUMENT.replace("\n", "\r\n")
-        self.assert_saved(self.run_script(str(path), str(self.out)), document, "assistant message 1 of 1 (msg_1)")
+        self.assert_saved(self.run_script(str(path), str(self.out)), DOCUMENT, "assistant message 1 of 1 (msg_1)")
+
+    def test_trailing_blank_lines_saved_canonical(self):
+        reply = broken(REPLY, "```\n````\n", "```\n\n\n````\n")
+        path = self.reply_file(reply)
+        self.assert_saved(self.run_script("--text", str(path), str(self.out)), DOCUMENT)
+
+    def test_round_two_recorded(self):
+        path = self.reply_file(REPLY)
+        self.assert_saved(self.run_script("--text", str(path), str(self.out)))
+        proc = self.run_script("--text", str(path), str(self.out), stage_round="2")
+        self.assert_saved(proc, record={**RECORD, "round": 2})
+
+    def assert_usage(self, proc):
+        self.assertEqual((proc.returncode, proc.stdout), (2, ""), proc.stderr)
+        self.assertTrue(proc.stderr.startswith("usage: "), proc.stderr)
+        self.assertIn("--round N", proc.stderr)
+        self.assertEqual(proc.stderr.count("\n"), 1, proc.stderr)
+        self.assertEqual(sorted(p.name for p in self.dir.rglob("*")), ["reply.txt"], "a refused run wrote a file")
+
+    def test_missing_round_refused(self):
+        path = self.reply_file(REPLY)
+        for args in (["--text", str(path), str(self.out)], [str(path), str(self.out)]):
+            with self.subTest(args=args):
+                self.assert_usage(self.run_script(*args, stage_round=None))
+
+    def test_bad_round_refused(self):
+        path = self.reply_file(REPLY)
+        operands = [str(path), str(self.out)]
+        values = ["0", "00", "01", "+1", "-1", "x", "", "1.0", " 1", "1 ", "\u0661", "4294967296", "9" * 30]
+        cases = [["--text", "--round", value, *operands] for value in values] + [
+            ["--round", "1", "--text", *operands],
+            ["--text", *operands, "--round", "1"],
+            ["--text", "--round", "1", "--round", "1", *operands],
+            ["--text", "--round=1", *operands],
+            ["--text", "--round", *operands],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                self.assert_usage(self.run_script(*args, stage_round=None))
 
     def test_every_fault_names_its_rule(self):
         cases = [
@@ -535,7 +600,7 @@ class Skeletons(unittest.TestCase):
             out = tmp / f"{stage}-{artefact}.md"
             reply.write_text("\n".join(body) + "\n", encoding="utf-8")
             proc = subprocess.run(
-                [*tool_command(), "--text", str(reply), str(out)],
+                [*tool_command(), *with_round(["--text", str(reply), str(out)])],
                 cwd=tmp,
                 capture_output=True,
                 text=True,
@@ -906,6 +971,24 @@ class Questions(Harness):
             lines, {**RECORD, "commit": 'feat(agents): a "quoted" title', "pr_title": "feat(agents) — plain"}
         )
 
+    def test_unknown_artefact_refused(self):
+        lines = [line.replace("artefact: review", "artefact: summary") for line in block()]
+        kinds = "analysis, design, plan, decomposition, assessment, handoff, address, gates, review, landing, decision"
+        self.assert_violations(
+            lines, f'line {BLOCK_LINE + 2}: artefact: "summary" is not an artefact kind; expected one of {kinds}'
+        )
+
+    def test_outputs_need_exactly_one_path(self):
+        for paths, count in (("[]", 0), ("[.mintswarm/job/outputs/review.md, extra.md]", 2)):
+            with self.subTest(count=count):
+                lines = [
+                    OUTPUTS_LINE.replace("[.mintswarm/job/outputs/review.md]", paths) if line == OUTPUTS_LINE else line
+                    for line in block()
+                ]
+                self.assert_violations(
+                    lines, f"line {BLOCK_LINE + 3}: outputs: {count} paths; a result block lists exactly one"
+                )
+
     def test_record_name_without_md(self):
         self.out = self.dir / "outputs" / "review"
         path = self.reply_file(REPLY)
@@ -964,7 +1047,7 @@ class Failures(Harness):
     def assert_refused(self, where, args, line):
         before = self.contents(where)
         proc = subprocess.run(
-            [*tool_command(), *args],
+            [*tool_command(), *with_round(args)],
             cwd=where,
             capture_output=True,
             text=True,
@@ -1116,7 +1199,7 @@ class ErrorModule(unittest.TestCase):
             reply.write_text(REPLY, encoding="utf-8")
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = module.main(["--text", str(reply), str(Path(tmp) / "out" / "review.md")])
+                code = module.main(["--text", "--round", "1", str(reply), str(Path(tmp) / "out" / "review.md")])
             self.assertEqual(
                 (code, out.getvalue(), err.getvalue()),
                 (2, "", "save-output: internal error: unexpected RuntimeError\n"),
@@ -1149,7 +1232,7 @@ class Fixtures(unittest.TestCase):
                     reply.write_text(result_reply(*lines), encoding="utf-8")
                     out = Path(tmp) / case.name / "document.md"
                     proc = subprocess.run(
-                        [*tool_command(), "--text", str(reply), str(out)],
+                        [*tool_command(), *with_round(["--text", str(reply), str(out)])],
                         cwd=tmp,
                         capture_output=True,
                         text=True,
@@ -1158,8 +1241,37 @@ class Fixtures(unittest.TestCase):
                     )
                     self.assertEqual(proc.returncode, 0, f"{case.name}: {proc.stderr}")
                     self.assertEqual(
-                        out.with_name("document.result.json").read_bytes(), (case / "result.json").read_bytes()
+                        out.with_name("document.result.json").read_text(encoding="utf-8"),
+                        json.dumps(typed(case / "result.json", out), indent=2, ensure_ascii=False) + "\n",
                     )
+
+
+def typed(result, saved):
+    """The record a result.json gives at stage round 1: `round` after `artefact`, and `outputs` as
+    the one entry of the block's kind, its path and the sha256 of the saved document."""
+    block = json.loads(result.read_text(encoding="utf-8"))
+    record = {}
+    for key, value in block.items():
+        if key == "outputs":
+            digest = hashlib.sha256(saved.read_bytes()).hexdigest()
+            value = [{"kind": block["artefact"], "path": value[0], "sha256": digest}]
+        record[key] = value
+        if key == "artefact":
+            record["round"] = 1
+    return record
+
+
+@unittest.skipIf(RUST, "imports save-output.py, which the Rust tool does not use")
+class Canonical(unittest.TestCase):
+    """save-output.py's canonical function, on the inputs of the Rust test of the same purpose."""
+
+    def test_canonical(self):
+        module = load(SCRIPT, "save_output_canonical")
+        form = "# Title\n\nBody.\n"
+        for text in ("# Title\r\n\r\nBody.\r\n", "# Title\n\nBody.", "# Title\n\nBody.\n\n\n", form):
+            with self.subTest(text=text):
+                self.assertEqual(module.canonical(text), form)
+        self.assertEqual(module.canonical("\ufeff# T\r \n"), "\ufeff# T\r \n")
 
 
 if __name__ == "__main__":

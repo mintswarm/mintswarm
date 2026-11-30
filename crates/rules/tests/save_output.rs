@@ -1,6 +1,7 @@
 //! Parity with `.mintswarm/dogfood/save-output.py`: every call its self-test makes, recorded live
 //! by `tests/fixtures/save-output-record.py`, reaches the same decision through
-//! `mintswarm_rules::output`. A saved reply gives the same document and record bytes; a rejected
+//! `mintswarm_rules::output`, at the stage round the call passed with `--round`. A saved reply
+//! gives the same document and record bytes; a rejected
 //! one prints exactly the same error output: the selected message, the fault in
 //! `mintswarm-rules`' words, the broken rule and its quoted text, with nothing on stdout. In
 //! transcript mode the same message is selected. Calls that exit 2 belong to the command line and
@@ -17,6 +18,7 @@ use serde_json::Value;
 
 /// The tests of the self-test that never run save-output.py.
 const UNRECORDED: &[&str] = &[
+    "Canonical.test_canonical",
     "ErrorModule.test_crash_line_for_an_unexpected_exception",
     "ErrorModule.test_decode_position",
     "ErrorModule.test_domain_error_and_crash_line",
@@ -76,10 +78,14 @@ fn broken_rule(stderr: &str) -> Option<(&str, &str)> {
 /// The mismatch between what `entry` recorded and what the Rust port gives, if any.
 fn replay(entry: &Value) -> Option<String> {
     let input = text(entry, "input");
+    let round = entry["round"]
+        .as_u64()
+        .and_then(|round| u32::try_from(round).ok())
+        .unwrap_or_else(|| panic!("a saved or rejected call gives its round: {entry}"));
     let (selected, result) = match text(entry, "mode") {
-        "text" => (None, capture(input)),
+        "text" => (None, capture(input, round)),
         _ => {
-            let found = capture_transcript(input);
+            let found = capture_transcript(input, round);
             (found.message.map(|m| m.describe()), found.result)
         }
     };

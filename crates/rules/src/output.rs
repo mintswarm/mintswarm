@@ -3,14 +3,16 @@
 //! [`capture`] ports `.mintswarm/dogfood/save-output.py --text` without its I/O: it applies rules
 //! 1–6 of "Returning the output" in `.mintswarm/stages.md`, reads the result block in the strict
 //! subset of YAML that "Result block" and "Questions" describe, and runs the question checks. It
-//! gives either the document exactly as `save-output.py` saves it, with the result record it
-//! writes beside it, or a [`Fault`] naming the rule `save-output.py` reports broken, quoted from
-//! `stages.md`. The fault's own wording is this module's: it never reproduces Python's `repr` or
-//! its JSON decoder's messages. [`capture_transcript`] first selects the reply from a Claude Code
-//! transcript, as `save-output.py` does without `--text`.
+//! gives either the document exactly as `save-output.py` saves it, in the [`canonical`] form, with
+//! the result record it writes beside it, or a [`Fault`] naming the rule `save-output.py` reports
+//! broken, quoted from `stages.md`. The fault's own wording is this module's: it never reproduces
+//! Python's `repr` or its JSON decoder's messages. [`capture_transcript`] first selects the reply
+//! from a Claude Code transcript, as `save-output.py` does without `--text`.
 //!
-//! Lines are split at LF only; a trailing CR is ignored when matching and kept in the saved
-//! document. Rule texts are quoted verbatim from `.mintswarm/stages.md`.
+//! Lines are split at LF only, and a trailing CR is ignored when matching and dropped from the
+//! saved document. The record holds the stage round the caller gives, and the document's kind,
+//! path and the sha256 of its canonical bytes. Rule texts are quoted verbatim from
+//! `.mintswarm/stages.md`.
 //!
 //! [`check_expected`] adds what `save-output.py` cannot check, because it does not know the
 //! stage: the `artefact`, the `outputs` and a `failed` outcome's `reason`. The runner calls it
@@ -22,8 +24,10 @@ mod block;
 mod pyjson;
 mod transcript;
 
-use mintswarm_domain::work::{OutcomeStatus, StageOutcome};
+use mintswarm_domain::ArtefactKind;
+use mintswarm_domain::work::{OutcomeStatus, StageOutcome, StageOutput};
 
+use crate::binding::digest;
 use crate::json::{self, Style};
 use crate::markdown::py_strip;
 
@@ -53,8 +57,9 @@ pub const RULES: &[(&str, &str)] = &[
     ),
     (
         "rule 4",
-        "The runner saves the lines strictly between the opening and closing lines, unchanged, \
-         with a final newline. The first of them is the document's `# ` title.",
+        "The runner saves the lines strictly between the opening and closing lines in the \
+         canonical form: UTF-8, LF line endings and exactly one final newline. The first of them \
+         is the document's `# ` title.",
     ),
     (
         "rule 5",
@@ -89,7 +94,7 @@ anything after it is ignored:
 ```yaml
 msw-result:
   status: complete          # complete | needs_input | failed
-  artefact: analysis        # the document you return: analysis | design | decomposition | plan | assessment | handoff | address | gates | review | landing
+  artefact: analysis        # the kind of the document you return, one value of the closed ArtefactKind set: analysis | design | plan | decomposition | assessment | handoff | address | gates | review | landing | decision
   outputs: [.mintswarm/job/outputs/analysis.md]   # where the runner saves it
   questions: []             # the open questions and assumptions as a JSON array of question objects (see Questions); `[]` when none
   reason: \"\"                # failed: why, in one sentence";
@@ -158,11 +163,11 @@ impl std::error::Error for Fault {}
 /// A reply that follows the rules: what `save-output.py` saves and prints for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capture {
-    /// The document: the lines strictly between the fences, unchanged, then a final newline.
+    /// The document: the lines strictly between the fences, in the [`canonical`] form.
     pub document: String,
     /// The result block from `msw-result:` on, without its fences.
     pub result: String,
-    /// The result block, read.
+    /// The result block, read, with the stage round and the document's kind, path and sha256.
     pub outcome: StageOutcome,
     /// The result record: the outcome as `json.dumps(indent=2, ensure_ascii=False)` writes it,
     /// with a final newline.
@@ -341,8 +346,19 @@ fn find_result<'l>(lines: &[&'l str], after: usize) -> Result<(Vec<&'l str>, usi
     Ok((lines[i + 1..j].to_vec(), i + 2))
 }
 
-/// `save-output.py`'s `extract`: the reply's document, result block and outcome.
-fn extract(text: &str) -> Result<Capture, Fault> {
+/// The canonical form of a document: each CRLF turned into LF, the trailing LFs dropped, and
+/// exactly one LF appended. A lone CR, a byte order mark and trailing spaces stay. The UTF-8
+/// bytes of this form are what is saved and what an output's sha256 covers.
+pub fn canonical(text: &str) -> String {
+    let mut out = text.replace("\r\n", "\n");
+    out.truncate(out.trim_end_matches('\n').len());
+    out.push('\n');
+    out
+}
+
+/// `save-output.py`'s `extract`: the reply's document, result block and outcome, at stage round
+/// `round`.
+fn extract(text: &str, round: u32) -> Result<Capture, Fault> {
     let raw: Vec<&str> = text.split('\n').collect();
     let lines: Vec<&str> = raw
         .iter()
@@ -351,10 +367,24 @@ fn extract(text: &str) -> Result<Capture, Fault> {
     let (first, last, fence) = find_document(&lines)?;
     check_document(&lines, first, last, fence)?;
     let (block, at) = find_result(&lines, last + 1)?;
-    let outcome =
+    let read =
         block::parse_result(&block, at).map_err(|found| Fault::violations(&found, CONTENT_RULE))?;
-    let mut document = raw[first..last].join("\n");
-    document.push('\n');
+    let document = canonical(&lines[first..last].join("\n"));
+    let output = StageOutput {
+        kind: read.artefact,
+        path: read.outputs.into_iter().next().unwrap_or_default(),
+        sha256: digest(document.as_bytes()),
+    };
+    let outcome = StageOutcome {
+        status: read.status,
+        artefact: read.artefact,
+        round,
+        outputs: vec![output],
+        questions: read.questions,
+        reason: read.reason,
+        commit: read.commit,
+        pr_title: read.pr_title,
+    };
     let tree = json::to_json(&outcome).expect("a StageOutcome serialises to strict JSON");
     Ok(Capture {
         characters: document.chars().count(),
@@ -365,17 +395,18 @@ fn extract(text: &str) -> Result<Capture, Fault> {
     })
 }
 
-/// Captures the document and result block of `reply`, as `save-output.py --text` reads it.
-pub fn capture(reply: &str) -> Result<Capture, Fault> {
+/// Captures the document and result block of `reply` at stage round `round`, as
+/// `save-output.py --text --round <round>` reads it.
+pub fn capture(reply: &str, round: u32) -> Result<Capture, Fault> {
     if py_strip(reply).is_empty() {
         return Err(Fault::new("no reply text", "rule 1"));
     }
-    extract(reply)
+    extract(reply, round)
 }
 
 /// Checks a captured outcome against the stage that returned it: its `artefact` is `artefact`,
-/// its `outputs` are exactly `[.mintswarm/job/outputs/<artefact>.md]`, and a `failed` outcome has
-/// a non-blank `reason`. Every mismatch is listed at once, each starting with its field, under
+/// its outputs' paths are exactly `[.mintswarm/job/outputs/<artefact>.md]`, and a `failed`
+/// outcome has a non-blank `reason`. Every mismatch is listed at once, each starting with its field, under
 /// `Result block`, quoting [`EXPECTED_RULE`].
 ///
 /// `questions` empty under `needs_input` is not checked here: [`capture`] has already rejected it
@@ -383,19 +414,21 @@ pub fn capture(reply: &str) -> Result<Capture, Fault> {
 /// `needs_input needs a must_decide or recommended question` that the domain's
 /// `StageOutcome::check` gives. That message names the field through the status rule rather than
 /// starting with `questions:`.
-pub fn check_expected(outcome: &StageOutcome, artefact: &str) -> Result<(), Fault> {
+pub fn check_expected(outcome: &StageOutcome, artefact: ArtefactKind) -> Result<(), Fault> {
     let mut found = Vec::new();
     if outcome.artefact != artefact {
         found.push(format!(
-            "artefact: {:?} is not the stage's artefact {artefact:?}",
-            outcome.artefact
+            "artefact: {:?} is not the stage's artefact {:?}",
+            outcome.artefact.as_str(),
+            artefact.as_str()
         ));
     }
-    let expected = format!(".mintswarm/job/outputs/{artefact}.md");
-    if outcome.outputs != [expected.as_str()] {
+    let expected = format!(".mintswarm/job/outputs/{}.md", artefact.as_str());
+    let paths: Vec<&str> = outcome.outputs.iter().map(|o| o.path.as_str()).collect();
+    if paths != [expected.as_str()] {
         found.push(format!(
             "outputs: [{}] must be exactly [{expected}]",
-            outcome.outputs.join(", ")
+            paths.join(", ")
         ));
     }
     if outcome.status == OutcomeStatus::Failed && outcome.reason.trim().is_empty() {

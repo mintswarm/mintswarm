@@ -155,9 +155,9 @@ fn pick_reply(messages: &[(Option<String>, String)]) -> usize {
         .unwrap_or(last)
 }
 
-/// Selects the reply in a Claude Code transcript and captures it, as `save-output.py` does
-/// without `--text`.
-pub fn capture_transcript(transcript: &str) -> TranscriptCapture {
+/// Selects the reply in a Claude Code transcript and captures it at stage round `round`, as
+/// `save-output.py --round <round>` does without `--text`.
+pub fn capture_transcript(transcript: &str, round: u32) -> TranscriptCapture {
     let messages = assistant_messages(transcript);
     if messages.is_empty() {
         return TranscriptCapture {
@@ -175,7 +175,7 @@ pub fn capture_transcript(transcript: &str) -> TranscriptCapture {
             "rule 1",
         ))
     } else {
-        extract(text)
+        extract(text, round)
     };
     TranscriptCapture {
         message: Some(Selected {

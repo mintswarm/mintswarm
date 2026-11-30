@@ -2,6 +2,19 @@
   "additionalProperties": false,
   "properties": {
     "artefact": {
+      "enum": [
+        "ARTEFACT_KIND_ANALYSIS",
+        "ARTEFACT_KIND_DESIGN",
+        "ARTEFACT_KIND_PLAN",
+        "ARTEFACT_KIND_DECOMPOSITION",
+        "ARTEFACT_KIND_ASSESSMENT",
+        "ARTEFACT_KIND_HANDOFF",
+        "ARTEFACT_KIND_ADDRESS",
+        "ARTEFACT_KIND_GATES",
+        "ARTEFACT_KIND_REVIEW",
+        "ARTEFACT_KIND_LANDING",
+        "ARTEFACT_KIND_DECISION"
+      ],
       "type": "string"
     },
     "commit": {
@@ -9,7 +22,32 @@
     },
     "outputs": {
       "items": {
-        "type": "string"
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "ARTEFACT_KIND_ANALYSIS",
+              "ARTEFACT_KIND_DESIGN",
+              "ARTEFACT_KIND_PLAN",
+              "ARTEFACT_KIND_DECOMPOSITION",
+              "ARTEFACT_KIND_ASSESSMENT",
+              "ARTEFACT_KIND_HANDOFF",
+              "ARTEFACT_KIND_ADDRESS",
+              "ARTEFACT_KIND_GATES",
+              "ARTEFACT_KIND_REVIEW",
+              "ARTEFACT_KIND_LANDING",
+              "ARTEFACT_KIND_DECISION"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "type": "object"
       },
       "type": "array"
     },
@@ -118,6 +156,11 @@
     },
     "reason": {
       "type": "string"
+    },
+    "round": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
     },
     "status": {
       "enum": [

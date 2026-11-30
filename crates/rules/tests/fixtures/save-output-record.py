@@ -10,6 +10,8 @@ still exists:
 
 - `test`: the test, as `Class.method`;
 - `mode`: `text` (with `--text`) or `transcript`;
+- `round`: the stage round given with `--round`, or `null` when the call gave no `--round` or no
+  valid value after it, a decimal from 1 that fits in 32 bits (a usage error);
 - `input`: the input file's text, read with `newline=""`, or `null` when it cannot be read as
   UTF-8 text (missing, a directory, unreadable or not UTF-8);
 - `output`: the output argument as passed;
@@ -30,6 +32,7 @@ and writes only OUT and the self-test's own temporary directories.
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -63,6 +66,15 @@ def record_path(output: Path) -> Path:
     return output.with_name(stem + ".result.json")
 
 
+def round_of(argv: list):
+    """The valid stage round after `--round`, after an optional `--text`, or None."""
+    args = argv[1:] if argv and argv[0] == "--text" else argv
+    if len(args) >= 2 and args[0] == "--round" and re.fullmatch(r"[1-9][0-9]{0,9}", args[1]):
+        value = int(args[1])
+        return value if value < 2**32 else None
+    return None
+
+
 def test_name(test) -> str:
     return ".".join(test.id().split(".")[-2:])
 
@@ -89,6 +101,7 @@ class Recorder:
         entry = {
             "test": self.current,
             "mode": "text" if text_mode else "transcript",
+            "round": round_of([str(a) for a in argv]),
             "input": read_text(base / source),
             "output": output,
             "exit": proc.returncode,

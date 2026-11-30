@@ -6,7 +6,8 @@
 //!
 //! The command-line tests run `save-output.py` and the binary side by side, each in its own copy
 //! of the same set-up with the same operands, and require the same exit code, stdout, stderr and
-//! directory contents; they cover the exit-2 cases, a refused run leaving nothing behind.
+//! directory contents; they cover the exit-2 cases, a refused run leaving nothing behind. A
+//! missing or bad `--round` gives each its own usage line, and otherwise the same.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -22,8 +23,11 @@ const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 
 /// The tests of the self-test that never run save-output.py: those of `errors.py` and
 /// `save-output.py`'s source, and `test_write_both_cleans_up_on_any_exception`, mirrored by the
-/// unit test of that name in `src/tool/save_output.rs`.
+/// unit test of that name in `src/tool/save_output.rs`, and the check of `save-output.py`'s
+/// `canonical` function, mirrored by `canonical_maps_line_endings_and_final_newlines` in the rules
+/// crate.
 const UNRECORDED: &[&str] = &[
+    "Canonical.test_canonical",
     "ErrorModule.test_crash_line_for_an_unexpected_exception",
     "ErrorModule.test_decode_position",
     "ErrorModule.test_domain_error_and_crash_line",
@@ -168,11 +172,15 @@ fn replay(entry: &Json) -> Vec<String> {
     let output_str = output.to_str().expect("a UTF-8 path");
     let text_mode = text(entry, "mode") == "text";
 
+    let round = match field(entry, "round") {
+        Json::Int(round) => round.to_string(),
+        other => panic!("a saved or rejected call gives its round, not {other:?}"),
+    };
     let mut operands = Vec::new();
     if text_mode {
         operands.push("--text");
     }
-    operands.extend(["input", output_str]);
+    operands.extend(["--round", round.as_str(), "input", output_str]);
     let run = save_output(dir.path(), &operands);
     let code = run.status.code();
     let stdout = decoded(&run.stdout).replace(output_str, recorded_output);
@@ -382,7 +390,10 @@ fn reply(dir: &Path) -> bool {
 fn the_reply_used_by_the_cli_tests_is_saved() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     fs::write(dir.path().join("input"), REPLY).expect("the input is written");
-    let run = save_output(dir.path(), &["--text", "input", "out/review.md"]);
+    let run = save_output(
+        dir.path(),
+        &["--text", "--round", "1", "input", "out/review.md"],
+    );
     assert_eq!(run.status.code(), Some(0), "{run:?}");
     assert!(
         String::from_utf8_lossy(&run.stdout).ends_with("saved 20 characters to out/review.md\n"),
@@ -398,7 +409,10 @@ fn the_reply_used_by_the_cli_tests_is_saved() {
 fn an_output_with_a_trailing_slash_is_saved_as_pathlib_reads_it() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     fs::write(dir.path().join("input"), REPLY).expect("the input is written");
-    let run = save_output(dir.path(), &["--text", "input", "out/review.md/"]);
+    let run = save_output(
+        dir.path(),
+        &["--text", "--round", "1", "input", "out/review.md/"],
+    );
     assert_eq!(run.status.code(), Some(0), "{run:?}");
     assert!(
         String::from_utf8_lossy(&run.stdout).ends_with("saved 20 characters to out/review.md/\n"),
@@ -414,15 +428,16 @@ fn an_output_with_a_trailing_slash_is_saved_as_pathlib_reads_it() {
 #[test]
 fn usage_errors_leave_the_directory_empty() {
     let dir = tempfile::tempdir().expect("a temporary directory");
-    let usage = "usage: mintswarm-runner tool save-output [--text] INPUT OUTPUT.md\n";
+    let usage = "usage: mintswarm-runner tool save-output [--text] --round N INPUT OUTPUT.md\n";
     let rejected: &[&[&str]] = &[
         &[],
-        &["input"],
-        &["input", "out.md", "more"],
-        &["--", "input", "out.md"],
-        &["--text", "--", "out.md"],
-        &["input", "--text", "out.md"],
-        &["--help", "out.md"],
+        &["--round", "1", "input"],
+        &["--round", "1", "input", "out.md", "more"],
+        &["--round", "1", "--", "input", "out.md"],
+        &["--text", "--round", "1", "--", "out.md"],
+        &["--round", "1", "input", "--text", "out.md"],
+        &["--round", "1", "--help", "out.md"],
+        &["input", "out.md"],
     ];
     for operands in rejected {
         let run = save_output(dir.path(), operands);
@@ -433,6 +448,85 @@ fn usage_errors_leave_the_directory_empty() {
     assert_eq!(names(dir.path()), set(&[]));
 }
 
+/// The operands of every missing or bad `--round` the command-line tests compare.
+const BAD_ROUNDS: &[&[&str]] = &[
+    &["input", "out/review.md"],
+    &["--text", "input", "out/review.md"],
+    &["--text", "--round", "0", "input", "out/review.md"],
+    &["--text", "--round", "01", "input", "out/review.md"],
+    &["--text", "--round", "+1", "input", "out/review.md"],
+    &["--text", "--round", "-1", "input", "out/review.md"],
+    &["--text", "--round", "x", "input", "out/review.md"],
+    &["--text", "--round", "", "input", "out/review.md"],
+    &["--text", "--round", "1.0", "input", "out/review.md"],
+    &["--text", "--round", "\u{0661}", "input", "out/review.md"],
+    &["--text", "--round", "4294967296", "input", "out/review.md"],
+    &[
+        "--text",
+        "--round",
+        "99999999999999999999",
+        "input",
+        "out/review.md",
+    ],
+    &["--round", "1", "--text", "input", "out/review.md"],
+    &["--text", "input", "out/review.md", "--round", "1"],
+    &[
+        "--text",
+        "--round",
+        "1",
+        "--round",
+        "1",
+        "input",
+        "out/review.md",
+    ],
+    &["--text", "--round=1", "input", "out/review.md"],
+    &["--text", "--round", "input", "out/review.md"],
+];
+
+#[test]
+fn a_missing_or_bad_round_is_refused_as_save_output_py_refuses_it() {
+    let python_usage = "usage: save-output.py [--text] --round N INPUT OUTPUT.md\n";
+    let rust_usage =
+        "usage: mintswarm-runner tool save-output [--text] --round N INPUT OUTPUT.md\n";
+    for operands in BAD_ROUNDS {
+        let (python_dir, rust_dir) = (
+            tempfile::tempdir().expect("a temporary directory"),
+            tempfile::tempdir().expect("a temporary directory"),
+        );
+        reply(python_dir.path());
+        reply(rust_dir.path());
+        let python = Command::new("python3")
+            .arg("-I")
+            .arg("-B")
+            .arg(SCRIPT)
+            .args(*operands)
+            .current_dir(python_dir.path())
+            .output()
+            .expect("python3 runs save-output.py");
+        let rust = save_output(rust_dir.path(), operands);
+        let (python, rust) = (
+            Ran::of(&python, python_dir.path()),
+            Ran::of(&rust, rust_dir.path()),
+        );
+        let refused = |stderr: &str| Ran {
+            code: Some(2),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            left: vec!["input".to_string()],
+        };
+        assert_eq!(
+            python,
+            refused(python_usage),
+            "save-output.py on {operands:?}"
+        );
+        assert_eq!(rust, refused(rust_usage), "the binary on {operands:?}");
+    }
+    // round 2 is saved by both alike
+    let ran = side_by_side(reply, &["--text", "--round", "2", "input", "out/review.md"])
+        .expect("no skip");
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+}
+
 #[test]
 fn an_unreadable_input_writes_nothing() {
     let latin1 = |dir: &Path| {
@@ -441,16 +535,25 @@ fn an_unreadable_input_writes_nothing() {
     };
     let cases: &[(&[&str], &str)] = &[
         (
-            &["--text", "latin1", "out/review.md"],
+            &["--text", "--round", "1", "latin1", "out/review.md"],
             "latin1: not UTF-8 text",
         ),
-        (&["latin1", "out/review.md"], "latin1: not UTF-8 text"),
         (
-            &["--text", "missing", "out/review.md"],
+            &["--round", "1", "latin1", "out/review.md"],
+            "latin1: not UTF-8 text",
+        ),
+        (
+            &["--text", "--round", "1", "missing", "out/review.md"],
             "missing: no such file",
         ),
-        (&["--text", "missing", "/"], "missing: no such file"),
-        (&["missing", "out/review.md"], "missing: no such file"),
+        (
+            &["--text", "--round", "1", "missing", "/"],
+            "missing: no such file",
+        ),
+        (
+            &["--round", "1", "missing", "out/review.md"],
+            "missing: no such file",
+        ),
     ];
     for (operands, why) in cases {
         let line = format!("save-output: cannot read {why}");
@@ -465,12 +568,18 @@ fn an_input_that_is_no_file_writes_nothing() {
         true
     };
     assert_refused(
-        side_by_side(directory, &["--text", "input", "out/review.md"]),
+        side_by_side(
+            directory,
+            &["--text", "--round", "1", "input", "out/review.md"],
+        ),
         "save-output: cannot read input: read failed",
         &["input"],
     );
     assert_refused(
-        side_by_side(reply, &["--text", "input/reply", "out/review.md"]),
+        side_by_side(
+            reply,
+            &["--text", "--round", "1", "input/reply", "out/review.md"],
+        ),
         "save-output: cannot read input/reply: read failed",
         &["input"],
     );
@@ -485,7 +594,7 @@ fn a_parent_that_is_a_file_leaves_nothing_behind() {
     };
     for output in ["blocker/review.md", "blocker/sub/review.md"] {
         assert_refused(
-            side_by_side(blocker, &["--text", "input", output]),
+            side_by_side(blocker, &["--text", "--round", "1", "input", output]),
             &format!("save-output: cannot write {output}: a parent is not a directory"),
             &["blocker", "input"],
         );
@@ -502,7 +611,10 @@ fn a_record_blocked_by_a_directory_leaves_no_output_and_no_temporary() {
         true
     };
     assert_refused(
-        side_by_side(blocked, &["--text", "input", "out/review.md"]),
+        side_by_side(
+            blocked,
+            &["--text", "--round", "1", "input", "out/review.md"],
+        ),
         "save-output: cannot write out/review.md: a directory is in the way",
         &[
             "input",
@@ -517,7 +629,7 @@ fn a_record_blocked_by_a_directory_leaves_no_output_and_no_temporary() {
 fn an_output_that_names_no_file_is_refused_after_the_reply_check() {
     for output in ["/", ".", ".."] {
         assert_refused(
-            side_by_side(reply, &["--text", "input", output]),
+            side_by_side(reply, &["--text", "--round", "1", "input", output]),
             &format!("save-output: cannot write {output}: it names no file"),
             &["input"],
         );
@@ -527,7 +639,7 @@ fn an_output_that_names_no_file_is_refused_after_the_reply_check() {
         fs::write(dir.join("input"), "No document here.\n").expect("the input is written");
         true
     };
-    let ran = side_by_side(rejected, &["--text", "input", "/"]).expect("no skip");
+    let ran = side_by_side(rejected, &["--text", "--round", "1", "input", "/"]).expect("no skip");
     assert_eq!(ran.code, Some(1), "{ran:?}");
     assert!(ran.stdout.is_empty(), "{ran:?}");
     assert!(
@@ -544,7 +656,11 @@ fn permission_denied_is_reported_in_the_same_words() {
         fs::create_dir(dir.join("out")).expect("a directory");
         true
     };
-    let ran = side_by_side(readable, &["--text", "input", "out/review.md"]).expect("no skip");
+    let ran = side_by_side(
+        readable,
+        &["--text", "--round", "1", "input", "out/review.md"],
+    )
+    .expect("no skip");
     assert_eq!(ran.code, Some(0), "{ran:?}");
 
     let unreadable = |dir: &Path| {
@@ -554,7 +670,10 @@ fn permission_denied_is_reported_in_the_same_words() {
         fs::File::open(&input).is_err()
     };
     assert_refused(
-        side_by_side(unreadable, &["--text", "input", "out/review.md"]),
+        side_by_side(
+            unreadable,
+            &["--text", "--round", "1", "input", "out/review.md"],
+        ),
         "save-output: cannot read input: permission denied",
         &["input"],
     );
@@ -570,7 +689,10 @@ fn permission_denied_is_reported_in_the_same_words() {
         !writable
     };
     assert_refused(
-        side_by_side(read_only, &["--text", "input", "out/review.md"]),
+        side_by_side(
+            read_only,
+            &["--text", "--round", "1", "input", "out/review.md"],
+        ),
         "save-output: cannot write out/review.md: permission denied",
         &["input", "out"],
     );

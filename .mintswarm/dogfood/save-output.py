@@ -3,7 +3,7 @@
 
 Dogfooding stand-in for the runner's save step.
 
-    save-output.py [--text] INPUT OUTPUT.md
+    save-output.py [--text] --round N INPUT OUTPUT.md
 
 By default INPUT is a Claude Code subagent transcript (JSONL). The script
 reads its assistant messages:
@@ -24,7 +24,10 @@ reported. Only that message is checked, so a final message that has an
 opening line, or that starts with a `# ` title, is never replaced by an
 earlier draft. An earlier message is used only when every later one has
 neither, for example a final hand-back that holds only a summary. With
---text, INPUT is the reply itself as plain text.
+--text, INPUT is the reply itself as plain text. --round N, required and
+after --text when both are given, is the job's stage round, from 1: N is
+a decimal without a sign or leading zero that fits in 32 bits, and the
+record carries it.
 
 The reply must follow "Returning the output" in .mintswarm/stages.md:
 
@@ -36,8 +39,8 @@ The reply must follow "Returning the output" in .mintswarm/stages.md:
 3. N is greater than the longest run of backticks that starts any line of
    the document, ignoring leading spaces.
 4. The runner saves the lines strictly between the opening and closing
-   lines, unchanged, with a final newline. The first of them is the
-   document's `# ` title.
+   lines in the canonical form: UTF-8, LF line endings and exactly one
+   final newline. The first of them is the document's `# ` title.
 5. The reply contains exactly one such block before the result block.
    Lines inside it are part of the document, never the start of another
    block.
@@ -48,8 +51,8 @@ The reply must follow "Returning the output" in .mintswarm/stages.md:
 
 Closing on exactly N backticks is stricter than CommonMark's "at least N";
 a reply that follows rule 3 renders the same in CommonMark. Lines are split
-at LF only; a trailing CR is ignored when matching and kept in the saved
-document.
+at LF only; a trailing CR is ignored when matching and dropped from the
+saved document, which `canonical` then brings to the canonical form.
 
 The result block's content follows "Result block" and "Questions" in
 .mintswarm/stages.md, read in a strict subset of YAML:
@@ -63,8 +66,12 @@ The result block's content follows "Result block" and "Questions" in
   block scalars, a plain scalar holding ': ' or starting with an
   indicator, and a plain scalar that YAML reads as null, a boolean or a
   number (for the string keys) are violations. `status` is complete,
-  needs_input or failed.
-- `outputs` is a one-line flow list of plain scalars.
+  needs_input or failed. `artefact` is one of the artefact kinds, the
+  lower-cased value names after `ARTEFACT_KIND_` in
+  api/proto/mintswarm/runner/v1/artefact.proto, read from this script's
+  checkout, `UNSPECIFIED` excepted.
+- `outputs` is a one-line flow list of plain scalars holding exactly one
+  path.
 - `questions` is a JSON array opened on its line. The lines up to the
   first one indented by fewer than four spaces are decoded; if the array
   does not close there, it is decoded again up to the next key, so that a
@@ -87,8 +94,11 @@ Writes the document to OUTPUT.md (creating its directory) and the record
 to OUTPUT.result.json (the `.md` suffix replaced, or `.result.json`
 appended): the StageOutcome in serde_json's pretty form, keys in serde
 order, every key present, null for an absent value and [] for an absent
-list. Both go through temporary files in the target directory, so either
-both are written or neither. Then prints the result block, which
+list. The record carries the stage round after `artefact`, and `outputs`
+as one entry of the block's kind, its path and the sha256 of exactly the
+saved bytes, the document encoded once as UTF-8. Both go through
+temporary files in the target directory, so either both are written or
+neither. Then prints the result block, which
 assistant message the document came from (transcript mode only) and the
 saved size. A closed stdout or stderr, or a failure to write either, is
 ignored. Exits 0 when saved, 1 when the reply does not follow the rules
@@ -110,6 +120,7 @@ file. If the reply still fails, the stage is `failed`, with this script's
 message as the reason.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -160,7 +171,12 @@ def load_errors():
 
 errors = load_errors()
 
-USAGE = "usage: save-output.py [--text] INPUT OUTPUT.md"
+USAGE = "usage: save-output.py [--text] --round N INPUT OUTPUT.md"
+ROOT = Path(__file__).resolve().parents[2]
+ARTEFACT_PROTO = ROOT / "api" / "proto" / "mintswarm" / "runner" / "v1" / "artefact.proto"
+KIND_VALUE = re.compile(r"^[ \t]*ARTEFACT_KIND_([A-Z0-9_]+)\s*=", re.MULTILINE)
+ROUND = re.compile(r"[1-9][0-9]*")
+U32_MAX = 2**32 - 1
 STAGES = ".mintswarm/stages.md"
 OPENER = re.compile(r"(`{4,})markdown[ \t]*")
 RESULT_FENCE = re.compile(r"```(?!`)(.*)")
@@ -181,8 +197,9 @@ RULES = {
         " block, for example one quoting the decompose or review template."
     ),
     "rule 4": (
-        "The runner saves the lines strictly between the opening and closing lines, unchanged, with a"
-        " final newline. The first of them is the document's `# ` title."
+        "The runner saves the lines strictly between the opening and closing lines in the canonical form:"
+        " UTF-8, LF line endings and exactly one final newline. The first of them is the document's `# `"
+        " title."
     ),
     "rule 5": (
         "The reply contains exactly one such block before the result block. Lines inside it are part of"
@@ -439,6 +456,24 @@ RUST_WHITE_SPACE = frozenset("\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\
     chr(c) for c in range(0x2000, 0x200B)
 )
 SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+_KINDS = []
+
+
+def artefact_kinds() -> list:
+    """The artefact kinds' names, in proto order: each ARTEFACT_KIND_* value name of artefact.proto
+    after the prefix, lower-cased, UNSPECIFIED excepted. Read once."""
+    if not _KINDS:
+        text = ARTEFACT_PROTO.read_text(encoding="utf-8")
+        _KINDS.extend(m.group(1).lower() for m in KIND_VALUE.finditer(text) if m.group(1) != "UNSPECIFIED")
+    return _KINDS
+
+
+def canonical(text: str) -> str:
+    """The canonical form of a document: each CRLF turned into LF, the trailing LFs dropped, and
+    exactly one LF appended. A lone CR, a byte order mark and trailing spaces stay."""
+    return text.replace("\r\n", "\n").rstrip("\n") + "\n"
 
 
 def rust_blank(value: str) -> bool:
@@ -818,8 +853,8 @@ def check_questions(questions: list, status) -> list:
 def parse_result(block: list, first: int) -> tuple:
     """Parse and check the result block's lines, block[0] being `msw-result:` on reply line first.
 
-    Returns (outcome, violations): outcome is the StageOutcome's serde form, with keys in serde
-    order, and is meaningful only when violations is empty.
+    Returns (block, violations): block is the ResultBlock's serde form, with keys in serde order,
+    and is meaningful only when violations is empty.
     """
     violations = []
     values = {}
@@ -853,6 +888,8 @@ def parse_result(block: list, first: int) -> tuple:
             value, problem = read_outputs(raw)
             if problem:
                 violations.append(f"line {here}: {problem}")
+            elif len(value) != 1:
+                violations.append(f"line {here}: outputs: {len(value)} paths; a result block lists exactly one")
         else:
             scalar, problem = read_scalar(raw)
             value = None
@@ -867,6 +904,11 @@ def parse_result(block: list, first: int) -> tuple:
                 violations.append(f'line {here}: {key} must be a string but {what}; quote it, for example ""')
             if key == "status" and value is not None and value not in STATUSES:
                 violations.append(f"line {here}: status must be one of {', '.join(STATUSES)}, not {rust_debug(value)}")
+            if key == "artefact" and value is not None and value not in artefact_kinds():
+                violations.append(
+                    f"line {here}: artefact: {rust_debug(value)} is not an artefact kind;"
+                    f" expected one of {', '.join(artefact_kinds())}"
+                )
         values.setdefault(key, value)
     for key in REQUIRED_KEYS:
         if key not in values:
@@ -913,7 +955,6 @@ def write_both(writes: list) -> None:
 
 def extract(text: str) -> tuple:
     lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
-    raw = text.split("\n")
     first, last, fence = find_document(lines)
     check_document(lines, first, last, fence)
     block, at = find_result(lines, last + 1)
@@ -922,7 +963,7 @@ def extract(text: str) -> tuple:
         count = f"{len(violations)} violation{'s' if len(violations) > 1 else ''}"
         listed = "\n".join(f"- {v}" for v in violations)
         raise ReplyError(f"the result block has {count}:\n{listed}", "Result block", CONTENT_RULE)
-    return "\n".join(raw[first:last]) + "\n", "\n".join(block), outcome
+    return canonical("\n".join(lines[first:last])), "\n".join(block), outcome
 
 
 def main(argv: list) -> int:
@@ -955,13 +996,38 @@ def read_reply(source: str, text_mode: bool) -> tuple:
     return text, where, unfenced
 
 
-def run(argv: list) -> int:
+def parse_args(argv: list):
+    """(text_mode, round, INPUT, OUTPUT) from `[--text] --round N INPUT OUTPUT.md`, or None."""
     text_mode = bool(argv) and argv[0] == "--text"
     args = argv[1:] if text_mode else argv
-    if len(args) != 2 or any(a.startswith("--") for a in args):
+    if len(args) != 4 or args[0] != "--round" or not ROUND.fullmatch(args[1]):
+        return None
+    if len(args[1]) > len(str(U32_MAX)) or int(args[1]) > U32_MAX:
+        return None
+    if any(a.startswith("--") for a in args[2:]):
+        return None
+    return text_mode, int(args[1]), args[2], args[3]
+
+
+def record_of(block: dict, stage_round: int, data: bytes) -> dict:
+    """The StageOutcome's serde form: the block with the stage round after `artefact` and its one
+    output as kind, path and the sha256 of data, the saved bytes."""
+    record = {}
+    for key, value in block.items():
+        if key == "outputs":
+            value = [{"kind": block["artefact"], "path": value[0], "sha256": hashlib.sha256(data).hexdigest()}]
+        record[key] = value
+        if key == "artefact":
+            record["round"] = stage_round
+    return record
+
+
+def run(argv: list) -> int:
+    parsed = parse_args(argv)
+    if parsed is None:
         report(USAGE)
         return 2
-    source, output = args
+    text_mode, stage_round, source, output = parsed
     where = None
     try:
         text, where, unfenced = read_reply(source, text_mode)
@@ -982,12 +1048,13 @@ def run(argv: list) -> int:
         report(f"save-output: {exc.message}")
         return 2
     path = Path(output)
-    record = json.dumps(outcome, indent=2, ensure_ascii=False) + "\n"
     try:
         saved = record_path(path)
         if saved is None:
             raise OutputError(f"cannot write {output}: it names no file")
         try:
+            data = document.encode("utf-8")
+            record = json.dumps(record_of(outcome, stage_round, data), indent=2, ensure_ascii=False) + "\n"
             write_both([(path, document), (saved, record)])
         except (OSError, UnicodeEncodeError) as exc:
             raise OutputError(f"cannot write {output}: {errors.write_phrase(exc)}") from exc
