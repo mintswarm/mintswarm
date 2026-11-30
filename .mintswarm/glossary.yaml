@@ -367,3 +367,11 @@ terms:
     kind: "project"
     see: ["command"]
     refs: ["crates/rules/src/command.rs"]
+
+  - term: "blob"
+    definition: >-
+      Bytes the control plane keeps by the lowercase hex sha256 of their content, stored once
+      whatever puts them and refused when they do not hash to the digest they are put under.
+    kind: "project"
+    see: ["control plane"]
+    refs: ["docs/architecture/runner-protocol.md"]
