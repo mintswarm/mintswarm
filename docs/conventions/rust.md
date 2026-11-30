@@ -41,6 +41,9 @@ How Rust code in this repository is built, formatted, linted, tested and organis
 
 - Unit tests live in a `#[cfg(test)] mod tests` next to the code they test.
 - Integration tests live in the crate's `tests/` directory.
+- A test reads only fixtures under its own crate. It never reaches another file of the repository through `CARGO_MANIFEST_DIR`, `include_str!`, `include_bytes!` or a path that leaves the crate.
+- A check of live project files (for example `.mintswarm/config.yaml`, the docs or the scripts) is a tool command that takes every file, directory and binary it reads as a command-line argument. A gate runs it, and that gate's `paths` in `pipeline.gates.run` list the same paths.
+- #725 moves the existing tests that read files outside their crate. Until it lands, these two rules apply to new code.
 
 ## Dependencies
 
