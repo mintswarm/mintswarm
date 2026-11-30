@@ -40,7 +40,7 @@ After the plan stage returns a plan, in this order:
    ```
 
    `<components>` is the issue's components, comma-separated in the issue's order with no spaces, for example `domain,agents`. It writes `.mintswarm/job/outputs/floor.json`. Besides the footprint, it checks for blocking questions in the analysis and the plan, for a Verification table that does not quote the issue's acceptance criteria, and for the first job of its kind (a component of the issue that no earlier commit on the base has in its scope: each component needs a commit scoped `(<component>)` or with it in a comma-separated scope such as `(domain,agents)`). It reads `analysis.result.json` and `plan.result.json` beside the two documents. With a record, every `must_decide` or `recommended` question in it is a hit, and so are `## Questions` bullets whose counts per kind disagree with it; without one, the floor reads the document's Markdown, where a `Must decide`, `Recommended` or old `Blocking` bullet is a hit. A blocking question stops being a hit only when the analysis is rerun with the answer applied to the issue.
-4. **Run assess** (`msw-assess`) in a fresh subagent that receives only `issue.md`, `analysis.md`, `plan.md` and `ancestors.md`: no summary of the plan stage, no floor verdict, no other context. Run it on the model `agents.stages.assess` names in the base config, which differs from the plan stage's model.
+4. **Run assess** (`msw-assess`) in a fresh subagent that receives only `issue.md`, `analysis.md`, `plan.md` and `ancestors.md`, and reads the glossary in its worktree at the job's base: no summary of the plan stage, no floor verdict, no other context. Run it on the model `agents.stages.assess` names in the base config, which differs from the plan stage's model.
 5. **Save the assessment** from the subagent's reply with `.mintswarm/dogfood/save-output.py` to `.mintswarm/job/outputs/assessment.md`.
 6. **Publish the assessment as an issue artifact named exactly `Plan assessment`** on the implementation issue, through `bot-gh.sh api` (see "Session procedure" in `.mintswarm/dogfood/github/README.md`). This is done on every plan, whatever `pipeline.plan_approval.mode` is, for traceability.
 7. **Run the decision** with the same plan file, issue document, analysis and screen record, the assessment, the assessment's artifact, the same base, and the harness and model assess actually ran on:
@@ -104,6 +104,7 @@ The record goes to the floor (step 3) and the decision (step 7) as `--screen`. T
 For every plan that goes to the maintainer, the session posts the approval package as one comment on the implementation issue through `bot-gh.sh` (`-F body=@<file>`). It gives the full URLs GitHub returned (`html_url`) of the plan artifact, the TL;DR comment for that plan (step 1), the `Plan assessment` artifact, the decision artifact and, in `shadow` mode, the shadow-record comment, and holds:
 
 - the plan artifact, with its approach and footprint in brief;
+- the glossary changes the approval commits (see "Glossary changes in a package");
 - the size: the lines `size.py plan` printed, unchanged, or, when it exits 2, a line saying the size could not be read;
 - the floor verdict: hit rules with their reasons, or clean;
 - the dependency screen of every declared package: the `Package` rows that `decision.py` prints (in `shadow` mode, copied from the shadow-record comment), or in other modes the same fields read from `screen.json`: the name and manifest, the version, the status and its reason, the disqualifiers with the advisory ids and the name a typosquat imitates, the direct and transitive dependencies, the publisher and whether it changed, and the age and number of releases;
@@ -121,6 +122,16 @@ Plan sha256: <sha256 of the published plan.md>
 The comment ends with the output of `.mintswarm/dogfood/github/watch-plan-approvals.py --commands plan`, the Commands section that lists the commands valid on the issue while the plan waits, each in a code span.
 
 The maintainer approves, asks for changes or rejects; nothing starts implement until they approve. Whichever they decide, the session then releases the issue with `.mintswarm/dogfood/github/assign-approvers.py release <issue> plan`. A revised plan is assigned again when it is published, and so is a plan that a veto returns to awaiting plan approval.
+
+### Glossary changes in a package
+
+The plan approval package shows what its approval commits to the glossary: the changes of the plan's `## Glossary` section ("Glossary section" in `.mintswarm/stages.md`), which the session proposes as a glossary PR once the plan is approved (Session procedure, step 18, in `.mintswarm/dogfood/github/README.md`), read against the glossary at the job's base commit. The design approval package shows a design's the same way. They come under a `Glossary changes` line, in three groups, each left out when it is empty:
+
+- **Adds:** each entry of `terms` whose term, ignoring case, no entry of the glossary has: the term in a code span, its kind and its definition;
+- **Changes:** each other entry of `terms`: the term, its kind and its new definition, then the definition it replaces, and the aliases, `see`, `not` or `replaces` it gains or loses;
+- **Removes:** each term of `remove`, with the definition the glossary has for it.
+
+A section that is `None.`, empty or missing gives the single line "No glossary changes.". A section that is neither `None.` nor one such block, such as one with more than one block or with text besides the block, gives a line saying the glossary section is unusable and that `propose` would refuse it; the session copies none of its text into the package.
 
 ## Veto
 

@@ -21,10 +21,11 @@ One comment on the design issue, holding:
 1. the design artifact's full URL and its sha256, which an `approve` must cite;
 2. the design's summary line and its goals;
 3. the decisions it takes, binding and adopted from the analysis;
-4. its open questions, each with its recommendation;
-5. for a revision, what changed and the change request it answers;
-6. the analysis artifact's full URL and the statement that design approval is always human, with no floor, assess or decision;
-7. the Commands section, listing `approve`, `changes`, `reject` and `/help`.
+4. the glossary changes the approval commits, from the design's `## Glossary` section: the terms added, changed and removed, each with its definition, or "No glossary changes.", as "Glossary changes in a package" in `.mintswarm/dogfood/plan-approval/README.md` describes;
+5. its open questions, each with its recommendation;
+6. for a revision, what changed and the change request it answers;
+7. the analysis artifact's full URL and the statement that design approval is always human, with no floor, assess or decision;
+8. the Commands section, listing `approve`, `changes`, `reject` and `/help`.
 
 ## Records
 

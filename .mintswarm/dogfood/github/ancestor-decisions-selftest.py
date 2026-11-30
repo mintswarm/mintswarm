@@ -61,7 +61,7 @@ Checks, by exit code and error class only, never gh's wording:
   section by its issue's created_at and its last edit, and no line counts an undated decision
   as late, and its `inconsistent-inputs` line names ancestors.md; all six
   rank decisions nearest first, the latest winning within one issue,
-  citing the decision; assess.md reads "Read only these four inputs";
+  citing the decision; assess.md reads "Read only these inputs";
   the plan-approval README's "Decisions while a job is in flight" applies a
   decision to the issue it is recorded on, never to its children; the
   landing decision.py docstring step 2 and the landing README name
@@ -740,9 +740,7 @@ def stage_text_tests() -> None:
         "stages: landing.md's inconsistent-inputs line names ancestors.md",
         len(inconsistent) == 1 and "ancestors.md" in inconsistent[0],
     )
-    T.check(
-        "stages: assess.md reads only these four inputs", "Read only these four inputs" in read(STAGES / "assess.md")
-    )
+    T.check("stages: assess.md reads only its inputs", "Read only these inputs" in read(STAGES / "assess.md"))
     readme = read(ROOT / ".mintswarm" / "dogfood" / "plan-approval" / "README.md")
     flight = heading_section(readme, "## Decisions while a job is in flight")
     T.check(
