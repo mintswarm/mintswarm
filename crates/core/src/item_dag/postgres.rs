@@ -236,12 +236,6 @@ impl<'a> PgTrackedItems<'a> {
         let judged_with = &write.bookkeeping.judged_with;
 
         let mut version = match &write.row {
-            RowWrite::Unchanged if write.edges.is_none() => {
-                return Ok(Written {
-                    version: write.expected,
-                    ..Written::default()
-                });
-            }
             RowWrite::Insert(row) => {
                 let p = RowParams::of(row)?;
                 let rows = tx
@@ -308,9 +302,19 @@ impl<'a> PgTrackedItems<'a> {
                         )
                         .await?
                     }
+                    // A write of the edges raises the version; a write that changes nothing
+                    // only stamps the row.
                     RowWrite::Unchanged => {
-                        tx.query(sql::BUMP, &[&project, &repository, &issue, &expected.0])
-                            .await?
+                        let statement = if write.edges.is_some() {
+                            sql::BUMP
+                        } else {
+                            sql::STAMP
+                        };
+                        tx.query(
+                            statement,
+                            &[&project, &repository, &issue, &expected.0, judged_with],
+                        )
+                        .await?
                     }
                     // A demotion writes the row below, once its edges are gone.
                     _ => return self.demote_in(&write, stored).await,

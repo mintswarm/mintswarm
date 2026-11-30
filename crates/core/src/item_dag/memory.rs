@@ -102,12 +102,6 @@ impl State {
             Mark::Now => Some(now),
         };
         let mut version = match &write.row {
-            RowWrite::Unchanged if write.edges.is_none() => {
-                return Ok(Written {
-                    version: write.expected,
-                    ..Written::default()
-                });
-            }
             RowWrite::Insert(row) => {
                 if self.rows.contains_key(&key) {
                     return Err(TrackedItemsError::Conflict);
@@ -131,18 +125,28 @@ impl State {
                 }
                 check_against(&write, node.row.depth)?;
                 let node = self.rows.get_mut(&key).ok_or(TrackedItemsError::NotFound)?;
-                if let RowWrite::Update(row) = &write.row {
-                    node.row = row.clone();
-                    node.judged_with = write.bookkeeping.judged_with.clone();
-                    node.inadmissible_since = mark(
-                        write.bookkeeping.inadmissible_since,
-                        node.inadmissible_since,
-                    );
-                }
-                // A demotion writes the row below, once its edges are gone.
-                if !matches!(write.row, RowWrite::Demote { .. }) {
-                    node.version = node.version.next();
-                    node.reconciled_at = now;
+                match &write.row {
+                    RowWrite::Update(row) => {
+                        node.row = row.clone();
+                        node.judged_with = write.bookkeeping.judged_with.clone();
+                        node.inadmissible_since = mark(
+                            write.bookkeeping.inadmissible_since,
+                            node.inadmissible_since,
+                        );
+                        node.version = node.version.next();
+                        node.reconciled_at = now;
+                    }
+                    // A write of the edges raises the version; a write that changes nothing
+                    // only stamps the row.
+                    RowWrite::Unchanged => {
+                        node.judged_with = write.bookkeeping.judged_with.clone();
+                        if write.edges.is_some() {
+                            node.version = node.version.next();
+                        }
+                        node.reconciled_at = now;
+                    }
+                    // A demotion writes the row below, once its edges are gone.
+                    RowWrite::Insert(_) | RowWrite::Demote { .. } => {}
                 }
                 Some(node.version)
             }

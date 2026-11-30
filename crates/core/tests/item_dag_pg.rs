@@ -113,6 +113,21 @@ async fn demoted_row_nobody_points_at_is_deleted() {
 }
 
 #[tokio::test]
+async fn update_upgrades_a_stub_in_place() {
+    spec::update_upgrades_a_stub_in_place(postgres).await;
+}
+
+#[tokio::test]
+async fn update_writes_bookkeeping_by_its_mark() {
+    spec::update_writes_bookkeeping_by_its_mark(postgres).await;
+}
+
+#[tokio::test]
+async fn unchanged_write_stamps_the_row() {
+    spec::unchanged_write_stamps_the_row(postgres).await;
+}
+
+#[tokio::test]
 async fn stale_row_version_conflicts_and_leaves_the_row() {
     spec::stale_row_version_conflicts_and_leaves_the_row(postgres).await;
 }

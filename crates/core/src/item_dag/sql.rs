@@ -100,12 +100,22 @@ pub(super) const UPDATE_ROW: &str = concat!(
     " AND row_version = $17 RETURNING row_version"
 );
 
-/// Raises the version of a row at version `$4`, for a write of its edges alone. Gives the new
-/// version, or no row when the row is not at `$4`.
+/// Writes `judged_with` `$5` to a row at version `$4`, stamps it and raises its version, for a
+/// write of its edges alone. Gives the new version, or no row when the row is not at `$4`.
 pub(super) const BUMP: &str = concat!(
-    "UPDATE mintswarm.item_dag_nodes SET reconciled_at = ",
+    "UPDATE mintswarm.item_dag_nodes SET judged_with = $5, reconciled_at = ",
     clock!(),
     ", row_version = row_version + 1 WHERE ",
+    node_key!(),
+    " AND row_version = $4 RETURNING row_version"
+);
+
+/// Writes `judged_with` `$5` to a row at version `$4` and stamps it, keeping its version, for a
+/// write that changes nothing. Gives the version, or no row when the row is not at `$4`.
+pub(super) const STAMP: &str = concat!(
+    "UPDATE mintswarm.item_dag_nodes SET judged_with = $5, reconciled_at = ",
+    clock!(),
+    " WHERE ",
     node_key!(),
     " AND row_version = $4 RETURNING row_version"
 );
@@ -174,6 +184,7 @@ const ALL: &[&str] = &[
     INSERT_ROW,
     UPDATE_ROW,
     BUMP,
+    STAMP,
     DELETE_OUTGOING,
     INSERT_STUB,
     INSERT_EDGE,
@@ -185,10 +196,10 @@ const ALL: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{ALL, BUMP, DEMOTE, INSERT_ROW, INSERT_STUB, UPDATE_ROW};
+    use super::{ALL, BUMP, DEMOTE, INSERT_ROW, INSERT_STUB, STAMP, UPDATE_ROW};
 
     /// The statements that stamp a row.
-    const STAMPING: &[&str] = &[INSERT_ROW, UPDATE_ROW, BUMP, INSERT_STUB, DEMOTE];
+    const STAMPING: &[&str] = &[INSERT_ROW, UPDATE_ROW, BUMP, STAMP, INSERT_STUB, DEMOTE];
 
     #[test]
     fn every_stamp_is_the_kept_clock() {

@@ -14,6 +14,9 @@
 //! - [`stub_no_edge_points_at_is_deleted`]
 //! - [`demoted_row_pointed_at_becomes_a_stub`]
 //! - [`demoted_row_nobody_points_at_is_deleted`]
+//! - [`update_upgrades_a_stub_in_place`]
+//! - [`update_writes_bookkeeping_by_its_mark`]
+//! - [`unchanged_write_stamps_the_row`]
 //! - [`stale_row_version_conflicts_and_leaves_the_row`]
 //! - [`insert_of_a_taken_key_conflicts`]
 //! - [`update_of_a_missing_row_is_not_found`]
@@ -23,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{
@@ -492,6 +496,229 @@ where
     assert_eq!(kept.item.blocking, BTreeSet::from([key(5)]));
 }
 
+/// An `Update` of a stored stub upgrades it in place to a full row: it keeps the edges pointing
+/// at it, takes the new edges with stubs for absent targets, and raises its version. A later
+/// `Update` that replaces the edges deletes the stubs only the row pointed at.
+pub async fn update_upgrades_a_stub_in_place<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(
+        &dag,
+        [
+            insert(full_row(key(1)), [blocked_by(key(2))]),
+            insert(full_row(key(5)), [blocked_by(key(3))]),
+        ],
+    )
+    .await;
+    let mut upgrade = ItemWrite::new(
+        key(2),
+        RowWrite::Update(full_row(key(2))),
+        Some(RowVersion::FIRST),
+    )
+    .with_edges(BTreeSet::from([
+        edge(EdgeKind::Parent, key(4)),
+        blocked_by(key(3)),
+        blocked_by(key(6)),
+    ]));
+    upgrade.stub_states = BTreeMap::from([(key(6), ItemState::Closed)]);
+    upgrade.bookkeeping.judged_with = Some("abc123".to_owned());
+    let written = seed(&dag, [upgrade]).await.remove(0);
+    assert_eq!(written.version, Some(RowVersion(2)));
+    assert_eq!(written.created, BTreeSet::from([key(4), key(6)]));
+    assert!(written.deleted.is_empty());
+    let item = read(&dag, &key(2)).await.expect("the upgraded row is read");
+    assert_eq!(item.item.row, full_row(key(2)));
+    assert_eq!(item.version, RowVersion(2));
+    assert_eq!(item.judged_with.as_deref(), Some("abc123"));
+    assert_eq!(item.item.parent, Some(key(4)));
+    assert_eq!(
+        item.item.blockers,
+        vec![
+            Blocker {
+                key: key(3),
+                state: ItemState::Unknown,
+                depth: Depth::Stub,
+            },
+            Blocker {
+                key: key(6),
+                state: ItemState::Closed,
+                depth: Depth::Stub,
+            },
+        ]
+    );
+    assert_eq!(item.item.blocking, BTreeSet::from([key(1)]));
+    assert_eq!(
+        stored(&dag, &key(6)).await.item.row,
+        stub(key(6), ItemState::Closed)
+    );
+
+    let mut replace = full_row(key(2));
+    replace.state = ItemState::Closed;
+    let written = seed(
+        &dag,
+        [ItemWrite::new(
+            key(2),
+            RowWrite::Update(replace.clone()),
+            Some(RowVersion(2)),
+        )
+        .with_edges(BTreeSet::from([blocked_by(key(7))]))],
+    )
+    .await
+    .remove(0);
+    assert_eq!(written.version, Some(RowVersion(3)));
+    assert_eq!(written.created, BTreeSet::from([key(7)]));
+    assert_eq!(written.deleted, BTreeSet::from([key(4), key(6)]));
+    let item = read(&dag, &key(2)).await.expect("the row is read");
+    assert_eq!(item.item.row, replace);
+    assert_eq!(item.version, RowVersion(3));
+    assert_eq!(item.item.parent, None);
+    assert_eq!(
+        item.item
+            .blockers
+            .iter()
+            .map(|blocker| blocker.key.clone())
+            .collect::<Vec<_>>(),
+        vec![key(7)]
+    );
+    assert_eq!(item.item.blocking, BTreeSet::from([key(1)]));
+    for gone in [4, 6] {
+        assert_eq!(read(&dag, &key(gone)).await, None);
+    }
+    let kept = read(&dag, &key(3)).await.expect("a stub still pointed at");
+    assert_eq!(kept.item.blocking, BTreeSet::from([key(5)]));
+}
+
+/// Lets the stores' clocks move on, so that each transaction stamps a later time than the one
+/// before.
+async fn tick() {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+}
+
+/// Commits `write` in a transaction of its own, after the clock has moved on, and gives the
+/// row as stored.
+async fn write_alone<D: ItemDag>(dag: &D, write: ItemWrite) -> (Written, StoredItem) {
+    tick().await;
+    let key = write.key.clone();
+    let written = seed(dag, [write]).await.remove(0);
+    let item = read(dag, &key).await.expect("the written row is read");
+    (written, item)
+}
+
+/// An `Update` writes `judged_with` as given, `None` included, sets `inadmissible_since` by its
+/// mark (stamped now, kept or cleared), stamps `reconciled_at` and raises the version.
+pub async fn update_writes_bookkeeping_by_its_mark<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let mut first = insert(full_row(key(1)), []);
+    first.bookkeeping.judged_with = Some("aaa".to_owned());
+    seed(&dag, [first]).await;
+    let inserted = stored(&dag, &key(1)).await;
+    assert_eq!(inserted.inadmissible_since, None);
+    assert_eq!(inserted.judged_with.as_deref(), Some("aaa"));
+
+    let update = |version: i64, judged_with: Option<&str>, mark: Mark| {
+        let mut row = full_row(key(1));
+        row.admissible = mark == Mark::Clear;
+        let mut write = ItemWrite::new(key(1), RowWrite::Update(row), Some(RowVersion(version)));
+        write.bookkeeping = Bookkeeping {
+            judged_with: judged_with.map(str::to_owned),
+            inadmissible_since: mark,
+        };
+        write
+    };
+
+    let (written, now) = write_alone(&dag, update(1, Some("bbb"), Mark::Now)).await;
+    assert_eq!(written.version, Some(RowVersion(2)));
+    assert_eq!(now.version, RowVersion(2));
+    assert_eq!(now.judged_with.as_deref(), Some("bbb"));
+    assert!(now.reconciled_at > inserted.reconciled_at);
+    assert_eq!(now.inadmissible_since, Some(now.reconciled_at));
+
+    let (_, kept) = write_alone(&dag, update(2, None, Mark::Keep)).await;
+    assert_eq!(kept.version, RowVersion(3));
+    assert_eq!(kept.judged_with, None);
+    assert!(kept.reconciled_at > now.reconciled_at);
+    assert_eq!(kept.inadmissible_since, now.inadmissible_since);
+
+    let (_, cleared) = write_alone(&dag, update(3, Some("ccc"), Mark::Clear)).await;
+    assert_eq!(cleared.version, RowVersion(4));
+    assert_eq!(cleared.judged_with.as_deref(), Some("ccc"));
+    assert!(cleared.reconciled_at > kept.reconciled_at);
+    assert_eq!(cleared.inadmissible_since, None);
+    assert!(cleared.item.row.admissible);
+}
+
+/// An `Unchanged` write records a read of the row: it writes `judged_with` as given and stamps
+/// `reconciled_at`, and keeps `inadmissible_since` whatever its mark. With no edges it keeps
+/// the version and touches no other row; with edges it replaces them and raises the version.
+pub async fn unchanged_write_stamps_the_row<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let mut first = insert(full_row(key(1)), [blocked_by(key(2))]);
+    first.bookkeeping = Bookkeeping {
+        judged_with: Some("aaa".to_owned()),
+        inadmissible_since: Mark::Now,
+    };
+    seed(&dag, [first]).await;
+    let before = stored(&dag, &key(1)).await;
+    let stub_before = stored(&dag, &key(2)).await;
+    let since: Option<SystemTime> = before.inadmissible_since;
+    assert!(since.is_some());
+
+    let mut unchanged = ItemWrite::new(key(1), RowWrite::Unchanged, Some(RowVersion::FIRST));
+    unchanged.bookkeeping = Bookkeeping {
+        judged_with: Some("bbb".to_owned()),
+        inadmissible_since: Mark::Clear,
+    };
+    let (written, after) = write_alone(&dag, unchanged).await;
+    assert_eq!(
+        written,
+        Written {
+            version: Some(RowVersion::FIRST),
+            ..Written::default()
+        }
+    );
+    assert_eq!(after.version, RowVersion::FIRST);
+    assert_eq!(after.judged_with.as_deref(), Some("bbb"));
+    assert!(after.reconciled_at > before.reconciled_at);
+    assert_eq!(after.inadmissible_since, since);
+    assert_eq!(after.item, before.item);
+    assert_eq!(stored(&dag, &key(2)).await, stub_before);
+
+    let mut none = ItemWrite::new(key(1), RowWrite::Unchanged, Some(RowVersion::FIRST));
+    none.bookkeeping.inadmissible_since = Mark::Now;
+    let (_, unjudged) = write_alone(&dag, none).await;
+    assert_eq!(unjudged.version, RowVersion::FIRST);
+    assert_eq!(unjudged.judged_with, None);
+    assert!(unjudged.reconciled_at > after.reconciled_at);
+    assert_eq!(unjudged.inadmissible_since, since);
+
+    let mut edges = ItemWrite::new(key(1), RowWrite::Unchanged, Some(RowVersion::FIRST))
+        .with_edges(BTreeSet::from([blocked_by(key(3))]));
+    edges.bookkeeping.judged_with = Some("ccc".to_owned());
+    let (written, rewired) = write_alone(&dag, edges).await;
+    assert_eq!(written.version, Some(RowVersion(2)));
+    assert_eq!(written.created, BTreeSet::from([key(3)]));
+    assert_eq!(written.deleted, BTreeSet::from([key(2)]));
+    assert_eq!(rewired.version, RowVersion(2));
+    assert_eq!(rewired.judged_with.as_deref(), Some("ccc"));
+    assert!(rewired.reconciled_at > unjudged.reconciled_at);
+    assert_eq!(rewired.inadmissible_since, since);
+    assert_eq!(rewired.item.row, before.item.row);
+}
+
 /// A write at a stale version gets a conflict and leaves the row as it was.
 pub async fn stale_row_version_conflicts_and_leaves_the_row<D, F, Fut>(make: F)
 where
@@ -522,6 +749,7 @@ where
         ItemWrite::new(key(1), RowWrite::Update(stale_row), Some(RowVersion::FIRST)),
         ItemWrite::new(key(1), RowWrite::Unchanged, Some(RowVersion::FIRST))
             .with_edges(BTreeSet::new()),
+        ItemWrite::new(key(1), RowWrite::Unchanged, Some(RowVersion::FIRST)),
         ItemWrite::new(
             key(1),
             RowWrite::Demote {
@@ -586,6 +814,7 @@ where
         ),
         ItemWrite::new(key(1), RowWrite::Unchanged, Some(RowVersion::FIRST))
             .with_edges(BTreeSet::new()),
+        ItemWrite::new(key(1), RowWrite::Unchanged, Some(RowVersion::FIRST)),
     ];
     let mut tx = begin(&dag).await;
     for write in missing {

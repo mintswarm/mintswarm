@@ -54,7 +54,7 @@ pub struct StoredItem {
     pub judged_with: Option<String>,
     /// Since when the row has been inadmissible while admitted (D3).
     pub inadmissible_since: Option<SystemTime>,
-    /// When the row was last written.
+    /// When a write last stamped the row, one that changed nothing included.
     pub reconciled_at: SystemTime,
 }
 
@@ -81,13 +81,14 @@ impl Mark {
     }
 }
 
-/// The bookkeeping an `Insert` or `Update` writes beside the row. Any other write keeps it, and
-/// a demotion to a stub clears it.
+/// The bookkeeping a write gives beside the row. An `Insert` or `Update` writes both fields, an
+/// `Unchanged` write writes `judged_with` and keeps `inadmissible_since` whatever its mark, and
+/// a demotion to a stub clears both.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bookkeeping {
     /// The work-branch commit the row was judged with, written as given.
     pub judged_with: Option<String>,
-    /// How `inadmissible_since` changes.
+    /// How an `Insert` or `Update` changes `inadmissible_since`.
     pub inadmissible_since: Mark,
 }
 
@@ -106,7 +107,7 @@ pub struct ItemWrite {
     pub edges: Option<BTreeSet<Edge>>,
     /// The state of each stub the write creates, by key; a stub not named is `unknown`.
     pub stub_states: BTreeMap<ItemKey, ItemState>,
-    /// The bookkeeping of an `Insert` or `Update`.
+    /// The bookkeeping of an `Insert`, `Update` or `Unchanged` write.
     pub bookkeeping: Bookkeeping,
 }
 
