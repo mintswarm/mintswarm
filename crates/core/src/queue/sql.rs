@@ -29,11 +29,16 @@ macro_rules! job_columns {
     };
 }
 
-/// The plane's clock in a locking transaction: the reading [`CLOCK`] keeps. Outside a locking
-/// transaction the setting is unset or empty, so a statement that reads it fails.
+/// The plane's clock in a locking transaction: the reading [`CLOCK`] keeps, as microseconds
+/// since the Unix epoch, so that it reads back exactly whatever the session's `TimeZone` and
+/// `DateStyle`. Outside a locking transaction the setting is unset or empty, so a statement
+/// that reads it fails.
 macro_rules! clock {
     () => {
-        "current_setting('mintswarm.clock')::timestamptz"
+        concat!(
+            "(timestamptz 'epoch' + ",
+            "current_setting('mintswarm.clock')::bigint * interval '1 microsecond')"
+        )
     };
 }
 
@@ -50,9 +55,12 @@ pub(super) const SETTINGS: &str = "SELECT set_config('lock_timeout', $1, true), 
 pub(super) const LOCK: &str = "SELECT pg_advisory_xact_lock($1)";
 
 /// Reads the plane's clock once the lock is granted and keeps the reading, local to the
-/// transaction, for `clock!()`: the statement right after [`LOCK`].
-pub(super) const CLOCK: &str =
-    "SELECT set_config('mintswarm.clock', statement_timestamp()::text, true)";
+/// transaction, for `clock!()`: the statement right after [`LOCK`]. The reading is kept as
+/// whole microseconds since the Unix epoch, a `timestamptz`'s own resolution, not as the
+/// timestamp's text, which the session's `TimeZone` and `DateStyle` shape and which does not
+/// always read back as the same instant.
+pub(super) const CLOCK: &str = "SELECT set_config('mintswarm.clock', \
+     (extract(epoch FROM statement_timestamp()) * 1000000)::bigint::text, true)";
 
 /// Wakes every listener once the transaction commits.
 pub(super) const NOTIFY: &str = "NOTIFY msw_jobs";
@@ -616,17 +624,22 @@ mod tests {
              SET open_since = statement_timestamp() + make_interval(secs => $1) + $2",
             "UPDATE mintswarm.jobs SET not_before = coalesce($1, statement_timestamp()) \
              WHERE id = $2",
-            "SELECT 1 FROM mintswarm.jobs j \
-             WHERE greatest($1, current_setting('mintswarm.clock')::timestamptz) > j.assigned_at",
+            concat!(
+                "SELECT 1 FROM mintswarm.jobs j WHERE greatest($1, ",
+                clock!(),
+                ") > j.assigned_at"
+            ),
         ] {
             assert!(!violations(sql).is_empty(), "{sql}");
         }
         for sql in [
             "UPDATE mintswarm.jobs \
              SET not_before = statement_timestamp() + make_interval(secs => $1) WHERE id = $2",
-            "UPDATE mintswarm.jobs SET not_before = \
-             current_setting('mintswarm.clock')::timestamptz + make_interval(secs => $1) \
-             WHERE id = $2",
+            concat!(
+                "UPDATE mintswarm.jobs SET not_before = ",
+                clock!(),
+                " + make_interval(secs => $1) WHERE id = $2"
+            ),
             "INSERT INTO mintswarm.jobs (kind, not_before) VALUES ($1, statement_timestamp())",
         ] {
             assert!(violations(sql).is_empty(), "{sql}: {:?}", violations(sql));

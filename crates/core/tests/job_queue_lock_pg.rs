@@ -382,6 +382,59 @@ async fn a_take_that_waited_for_the_key_grants_the_whole_lease() {
     assert_eq!(expires.duration_since(granted).unwrap(), lease);
 }
 
+/// Session settings that change how a `timestamptz` reads as text: a zone whose abbreviation
+/// another zone shares, and a date style other than ISO.
+const SESSION_OPTIONS: &str = "-c TimeZone=Asia/Kolkata -c DateStyle=Postgres,DMY";
+
+#[tokio::test]
+async fn the_kept_clock_reads_back_whatever_the_session_settings() {
+    let (db, _, _) = setup(1).await;
+    let observer = admin(&db).await;
+    let mut config = db.config().clone();
+    config.options(SESSION_OPTIONS);
+    let pool = Pool::builder(Manager::new(config, NoTls))
+        .max_size(1)
+        .wait_timeout(Some(Duration::from_secs(30)))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid");
+    let session = pool
+        .get()
+        .await
+        .expect("the test database accepts connections")
+        .query_one(
+            "SELECT current_setting('TimeZone'), current_setting('DateStyle')",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    assert_eq!(session.get::<_, String>(0), "Asia/Kolkata");
+    assert_eq!(session.get::<_, String>(1), "Postgres, DMY");
+    let queue = PgJobQueue::new(pool);
+    let job = queue
+        .insert(vec![plane_job(1, JobKind::Implement)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let lease = Duration::from_micros(61_234_567);
+    let before = clock(&observer).await;
+    take(&queue, 1, lease).await;
+    let after = clock(&observer).await;
+    let row = observer
+        .query_one(
+            "SELECT lease_granted_at, lease_expires_at FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&job)],
+        )
+        .await
+        .unwrap();
+    let (granted, expires): (SystemTime, SystemTime) = (row.get(0), row.get(1));
+    assert_eq!(expires.duration_since(granted).unwrap(), lease);
+    assert!(
+        before <= granted && granted <= after,
+        "the grant is not the instant the take read: {granted:?} outside {before:?}..{after:?}"
+    );
+}
+
 #[tokio::test]
 async fn expire_keeps_a_lease_renewed_while_it_waits_for_the_row() {
     let (db, queue, admin) = setup(4).await;
