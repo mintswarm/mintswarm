@@ -1,5 +1,7 @@
-//! The plane's blobs in Postgres: the migration creating `blobs`, and bytes round-tripping by
-//! digest, refused when they do not hash to it, and stored once however often they are put.
+//! The blob store specification, `mintswarm_core::testing::blob`, run against `PgBlobs`, and
+//! the Postgres store's own guarantees: the migration creating `blobs`, a second instance reading
+//! the same bytes, no row left by a refused put, and one row however often, and by however many
+//! instances, the same bytes are put.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -10,13 +12,14 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::blob::{BlobStore, PgBlobs, PutError, Refusal};
 use mintswarm_core::migrations;
+use mintswarm_core::testing::blob as spec;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_rules::binding::digest;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, NoTls};
 
-const BYTES: &[u8] = b"an approved plan";
-const OTHER: &[u8] = b"another artefact";
+const BYTES: &[u8] = spec::BYTES;
+const OTHER: &[u8] = spec::OTHER;
 
 /// A pool on `db`. A checkout waits at most 5 seconds, so a lost permit fails instead of
 /// hanging.
@@ -29,6 +32,19 @@ fn pool_on(db: &TestDatabase) -> Pool {
         .expect("the pool settings are valid")
 }
 
+/// A fresh database with the embedded tree applied.
+async fn database() -> TestDatabase {
+    pg::migrated_database(migrations::embedded())
+        .await
+        .expect("the embedded tree applies")
+        .0
+}
+
+/// An empty store with size limit `limit` on a fresh database.
+async fn store(limit: u64) -> PgBlobs {
+    PgBlobs::with_limit(pool_on(&database().await), limit)
+}
+
 /// A plain connection to `db`, for checks.
 async fn admin(db: &TestDatabase) -> Client {
     let (client, connection) = db
@@ -38,6 +54,15 @@ async fn admin(db: &TestDatabase) -> Client {
         .expect("the test database accepts connections");
     tokio::spawn(connection);
     client
+}
+
+/// The number of rows in the `blobs` table.
+async fn total(admin: &Client) -> i64 {
+    admin
+        .query_one("SELECT count(*) FROM mintswarm.blobs", &[])
+        .await
+        .expect("the blobs table counts its rows")
+        .get(0)
 }
 
 /// The number of rows stored under `sha256`.
@@ -125,56 +150,85 @@ async fn the_embedded_tree_creates_the_blob_table() {
 
 #[tokio::test]
 async fn a_put_round_trips_by_digest() {
-    let (db, _) = pg::migrated_database(migrations::embedded()).await.unwrap();
+    spec::a_put_round_trips_by_digest(store).await;
+}
+
+#[tokio::test]
+async fn a_mismatched_put_is_refused_and_stores_nothing() {
+    spec::a_mismatched_put_is_refused_and_stores_nothing(store).await;
+}
+
+#[tokio::test]
+async fn a_refused_put_leaves_the_stored_bytes() {
+    spec::a_refused_put_leaves_the_stored_bytes(store).await;
+}
+
+#[tokio::test]
+async fn a_malformed_claim_is_refused() {
+    spec::a_malformed_claim_is_refused(store).await;
+}
+
+#[tokio::test]
+async fn a_second_put_of_the_same_bytes_stores_it_once() {
+    spec::a_second_put_of_the_same_bytes_stores_it_once(store).await;
+}
+
+#[tokio::test]
+async fn an_absent_digest_reads_as_none() {
+    spec::an_absent_digest_reads_as_none(store).await;
+}
+
+#[tokio::test]
+async fn a_put_over_the_limit_is_refused_naming_the_limit() {
+    spec::a_put_over_the_limit_is_refused_naming_the_limit(store).await;
+}
+
+#[tokio::test]
+async fn a_put_of_exactly_the_limit_is_accepted() {
+    spec::a_put_of_exactly_the_limit_is_accepted(store).await;
+}
+
+#[tokio::test]
+async fn a_second_instance_reads_the_same_bytes() {
+    let db = database().await;
     let store = PgBlobs::new(pool_on(&db));
     let sha256 = digest(BYTES);
-
     store.put(&sha256, BYTES).await.unwrap();
-    assert_eq!(store.get(&sha256).await.unwrap().as_deref(), Some(BYTES));
-    assert!(store.contains(&sha256).await.unwrap());
 
-    // A second instance reads the same bytes.
     let other = PgBlobs::new(pool_on(&db));
     assert_eq!(other.get(&sha256).await.unwrap().as_deref(), Some(BYTES));
     assert!(other.contains(&sha256).await.unwrap());
 }
 
 #[tokio::test]
-async fn a_mismatched_put_is_refused_and_stores_nothing() {
-    let (db, _) = pg::migrated_database(migrations::embedded()).await.unwrap();
-    let store = PgBlobs::new(pool_on(&db));
+async fn a_refused_put_stores_no_row() {
+    let db = database().await;
+    let store = PgBlobs::with_limit(pool_on(&db), 16);
     let admin = admin(&db).await;
-    let claimed = digest(OTHER);
 
+    let claimed = digest(OTHER);
     assert!(matches!(
         store.put(&claimed, BYTES).await,
         Err(PutError::Refused(Refusal::Mismatch { .. }))
     ));
-    assert_eq!(store.get(&claimed).await.unwrap(), None);
-    assert!(!store.contains(&claimed).await.unwrap());
-    let total: i64 = admin
-        .query_one("SELECT count(*) FROM mintswarm.blobs", &[])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(total, 0);
+    assert_eq!(total(&admin).await, 0);
 
-    // A refused put over stored bytes leaves them.
+    let oversized = b"an approved plan!";
+    assert!(matches!(
+        store.put(&digest(oversized), oversized).await,
+        Err(PutError::Refused(Refusal::TooLarge { .. }))
+    ));
+    assert_eq!(total(&admin).await, 0);
+
+    // A refused put over stored bytes leaves their one row.
     let sha256 = digest(BYTES);
     store.put(&sha256, BYTES).await.unwrap();
     assert!(matches!(
         store.put(&sha256, OTHER).await,
         Err(PutError::Refused(Refusal::Mismatch { .. }))
     ));
-    assert_eq!(store.get(&sha256).await.unwrap().as_deref(), Some(BYTES));
     assert_eq!(rows(&admin, &sha256).await, 1);
-
-    // A claim that is not a digest is refused as malformed.
-    let upper = sha256.to_ascii_uppercase();
-    assert!(matches!(
-        store.put(&upper, BYTES).await,
-        Err(PutError::Refused(Refusal::Malformed { .. }))
-    ));
+    assert_eq!(total(&admin).await, 1);
 }
 
 #[tokio::test]
@@ -203,14 +257,4 @@ async fn a_second_put_of_the_same_bytes_leaves_one_row() {
         store.get(&other_sha256).await.unwrap().as_deref(),
         Some(OTHER)
     );
-}
-
-#[tokio::test]
-async fn an_absent_digest_reads_as_none() {
-    let (db, _) = pg::migrated_database(migrations::embedded()).await.unwrap();
-    let store = PgBlobs::new(pool_on(&db));
-    let sha256 = digest(BYTES);
-
-    assert_eq!(store.get(&sha256).await.unwrap(), None);
-    assert!(!store.contains(&sha256).await.unwrap());
 }

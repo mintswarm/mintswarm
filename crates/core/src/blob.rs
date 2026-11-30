@@ -1,9 +1,10 @@
 //! The plane's blobs: bytes kept by the lowercase hex sha256 of their content.
 //!
-//! A put names the digest it claims for its bytes. The store hashes the bytes first and refuses
-//! a claim that is not 64 lowercase hex characters ([`Refusal::Malformed`]) or that the bytes do
-//! not hash to ([`Refusal::Mismatch`]), so nothing is ever stored under a digest it does not
-//! match. A put of bytes already stored succeeds and leaves the stored row as it was, so puts are
+//! A put names the digest it claims for its bytes. The store checks the put first and refuses
+//! a claim that is not 64 lowercase hex characters ([`Refusal::Malformed`]), bytes longer than
+//! the store's size limit ([`Refusal::TooLarge`]), and bytes that do not hash to the claim
+//! ([`Refusal::Mismatch`]), so nothing is ever stored under a digest it does not match. Each
+//! store takes its limit when it is made, [`DEFAULT_MAX_BLOB_BYTES`] unless set otherwise. A put of bytes already stored succeeds and leaves the stored row as it was, so puts are
 //! idempotent across callers and plane instances. Blobs are never changed once stored.
 //!
 //! [`MemoryBlobs`] keeps them in memory, for tests; [`PgBlobs`] keeps them in the `blobs` table.
@@ -16,7 +17,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_rules::binding::digest;
 
-/// Why a put's claimed digest was refused before anything was stored.
+/// The size limit of a store made with `new`: 64 MiB.
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Why a put was refused before anything was stored.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     /// The claim is not 64 lowercase hex characters.
@@ -33,12 +37,20 @@ pub enum Refusal {
         /// The sha256 of the bytes put.
         actual: String,
     },
+    /// The bytes are longer than the store's size limit.
+    #[error("the blob is {size} bytes, over the limit of {limit} bytes")]
+    TooLarge {
+        /// The length of the bytes put.
+        size: u64,
+        /// The store's size limit in bytes.
+        limit: u64,
+    },
 }
 
 /// Why a [`BlobStore::put`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum PutError<E: std::error::Error + 'static> {
-    /// The claimed digest was refused; nothing was stored.
+    /// The put was refused; nothing was stored.
     #[error("the blob was refused")]
     Refused(#[source] Refusal),
     /// The store failed.
@@ -54,13 +66,18 @@ fn well_formed(sha256: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// Checks that `bytes` may be stored under `sha256`: the claim is well formed and the bytes
-/// hash to it.
-pub fn check(sha256: &str, bytes: &[u8]) -> Result<(), Refusal> {
+/// Checks that `bytes` may be stored under `sha256` by a store whose size limit is `limit`: the
+/// claim is well formed, the bytes are no longer than `limit`, and they hash to the claim. Bytes
+/// over the limit are refused before they are hashed.
+pub fn check(sha256: &str, bytes: &[u8], limit: u64) -> Result<(), Refusal> {
     if !well_formed(sha256) {
         return Err(Refusal::Malformed {
             claimed: sha256.to_owned(),
         });
+    }
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if size > limit {
+        return Err(Refusal::TooLarge { size, limit });
     }
     let actual = digest(bytes);
     if actual != sha256 {
@@ -77,7 +94,7 @@ pub trait BlobStore: Send + Sync {
     /// Why a call failed.
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Stores `bytes` under `sha256` once [`check`] accepts them; a put of bytes already stored
+    /// Stores `bytes` under `sha256` once [`check`] accepts them under the store's size limit; a put of bytes already stored
     /// succeeds and changes nothing.
     fn put(
         &self,
@@ -96,15 +113,35 @@ pub trait BlobStore: Send + Sync {
 }
 
 /// Blobs in memory, for tests.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MemoryBlobs {
     blobs: Mutex<HashMap<String, Vec<u8>>>,
+    limit: u64,
+}
+
+impl Default for MemoryBlobs {
+    fn default() -> Self {
+        Self::with_limit(DEFAULT_MAX_BLOB_BYTES)
+    }
 }
 
 impl MemoryBlobs {
-    /// An empty store.
+    /// An empty store whose size limit is [`DEFAULT_MAX_BLOB_BYTES`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty store that refuses bytes longer than `limit`.
+    pub fn with_limit(limit: u64) -> Self {
+        Self {
+            blobs: Mutex::default(),
+            limit,
+        }
+    }
+
+    /// The store's size limit in bytes.
+    pub fn max_bytes(&self) -> u64 {
+        self.limit
     }
 
     fn blobs(&self) -> MutexGuard<'_, HashMap<String, Vec<u8>>> {
@@ -117,7 +154,7 @@ impl BlobStore for MemoryBlobs {
     type Error = Infallible;
 
     async fn put(&self, sha256: &str, bytes: &[u8]) -> Result<(), PutError<Self::Error>> {
-        check(sha256, bytes).map_err(PutError::Refused)?;
+        check(sha256, bytes, self.limit).map_err(PutError::Refused)?;
         self.blobs()
             .entry(sha256.to_owned())
             .or_insert_with(|| bytes.to_vec());
@@ -158,12 +195,23 @@ pub enum PgBlobError {
 #[derive(Clone, Debug)]
 pub struct PgBlobs {
     pool: Pool,
+    limit: u64,
 }
 
 impl PgBlobs {
-    /// The store over `pool`'s database.
+    /// The store over `pool`'s database, whose size limit is [`DEFAULT_MAX_BLOB_BYTES`].
     pub fn new(pool: Pool) -> Self {
-        Self { pool }
+        Self::with_limit(pool, DEFAULT_MAX_BLOB_BYTES)
+    }
+
+    /// The store over `pool`'s database that refuses bytes longer than `limit`.
+    pub fn with_limit(pool: Pool, limit: u64) -> Self {
+        Self { pool, limit }
+    }
+
+    /// The store's size limit in bytes.
+    pub fn max_bytes(&self) -> u64 {
+        self.limit
     }
 }
 
@@ -171,7 +219,7 @@ impl BlobStore for PgBlobs {
     type Error = PgBlobError;
 
     async fn put(&self, sha256: &str, bytes: &[u8]) -> Result<(), PutError<Self::Error>> {
-        check(sha256, bytes).map_err(PutError::Refused)?;
+        check(sha256, bytes, self.limit).map_err(PutError::Refused)?;
         let client = self
             .pool
             .get()
@@ -211,30 +259,36 @@ impl BlobStore for PgBlobs {
 
 #[cfg(test)]
 mod tests {
+    use deadpool_postgres::{Manager, Runtime};
+    use tokio_postgres::NoTls;
+
     use super::*;
 
     const BYTES: &[u8] = b"an approved plan";
 
+    /// The length of `BYTES`, as a limit.
+    const BYTES_LEN: u64 = 16;
+
     #[test]
     fn check_accepts_bytes_under_their_digest() {
-        assert_eq!(check(&digest(BYTES), BYTES), Ok(()));
+        assert_eq!(check(&digest(BYTES), BYTES, DEFAULT_MAX_BLOB_BYTES), Ok(()));
     }
 
     #[test]
     fn check_refuses_a_malformed_claim() {
         let upper = digest(BYTES).to_ascii_uppercase();
         assert!(matches!(
-            check(&upper, BYTES),
+            check(&upper, BYTES, DEFAULT_MAX_BLOB_BYTES),
             Err(Refusal::Malformed { .. })
         ));
         let short = &digest(BYTES)[..63];
         assert!(matches!(
-            check(short, BYTES),
+            check(short, BYTES, DEFAULT_MAX_BLOB_BYTES),
             Err(Refusal::Malformed { .. })
         ));
         let long = format!("{}0", digest(BYTES));
         assert!(matches!(
-            check(&long, BYTES),
+            check(&long, BYTES, DEFAULT_MAX_BLOB_BYTES),
             Err(Refusal::Malformed { .. })
         ));
     }
@@ -243,7 +297,7 @@ mod tests {
     fn check_refuses_bytes_that_do_not_hash_to_the_claim() {
         let claimed = digest(b"other bytes");
         assert_eq!(
-            check(&claimed, BYTES),
+            check(&claimed, BYTES, DEFAULT_MAX_BLOB_BYTES),
             Err(Refusal::Mismatch {
                 claimed: claimed.clone(),
                 actual: digest(BYTES),
@@ -251,53 +305,67 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn memory_blobs_round_trip_by_digest() {
-        let store = MemoryBlobs::new();
+    #[test]
+    fn check_refuses_bytes_over_the_limit() {
+        assert_eq!(BYTES.len(), 16);
         let sha256 = digest(BYTES);
-        store.put(&sha256, BYTES).await.unwrap();
-        assert_eq!(store.get(&sha256).await.unwrap().as_deref(), Some(BYTES));
-        assert!(store.contains(&sha256).await.unwrap());
-    }
+        assert_eq!(
+            check(&sha256, BYTES, BYTES_LEN - 1),
+            Err(Refusal::TooLarge {
+                size: BYTES_LEN,
+                limit: BYTES_LEN - 1,
+            })
+        );
+        assert_eq!(check(&sha256, BYTES, BYTES_LEN), Ok(()));
 
-    #[tokio::test]
-    async fn memory_blobs_store_nothing_on_a_refusal() {
-        let store = MemoryBlobs::new();
+        // Bytes over the limit are refused for their size, whatever digest they claim.
         let claimed = digest(b"other bytes");
-        assert!(matches!(
-            store.put(&claimed, BYTES).await,
-            Err(PutError::Refused(Refusal::Mismatch { .. }))
-        ));
-        assert_eq!(store.get(&claimed).await.unwrap(), None);
-        assert!(!store.contains(&claimed).await.unwrap());
+        assert_eq!(
+            check(&claimed, BYTES, BYTES_LEN - 1),
+            Err(Refusal::TooLarge {
+                size: BYTES_LEN,
+                limit: BYTES_LEN - 1,
+            })
+        );
 
-        // A refused put over stored bytes leaves them.
-        let sha256 = digest(BYTES);
-        store.put(&sha256, BYTES).await.unwrap();
+        // A malformed claim is refused as malformed first.
+        let upper = sha256.to_ascii_uppercase();
         assert!(matches!(
-            store.put(&sha256, b"other bytes").await,
-            Err(PutError::Refused(Refusal::Mismatch { .. }))
+            check(&upper, BYTES, BYTES_LEN - 1),
+            Err(Refusal::Malformed { .. })
         ));
-        assert_eq!(store.get(&sha256).await.unwrap().as_deref(), Some(BYTES));
+    }
+
+    #[test]
+    fn the_default_limit_is_64_mib() {
+        assert_eq!(DEFAULT_MAX_BLOB_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MemoryBlobs::new().max_bytes(), DEFAULT_MAX_BLOB_BYTES);
+        assert_eq!(MemoryBlobs::default().max_bytes(), DEFAULT_MAX_BLOB_BYTES);
+        // Building a pool does not connect.
+        let pool = Pool::builder(Manager::new(tokio_postgres::Config::new(), NoTls))
+            .runtime(Runtime::Tokio1)
+            .build()
+            .expect("the pool settings are valid");
+        assert_eq!(PgBlobs::new(pool).max_bytes(), DEFAULT_MAX_BLOB_BYTES);
+    }
+
+    #[test]
+    fn with_limit_sets_the_limit() {
+        assert_eq!(MemoryBlobs::with_limit(16).max_bytes(), 16);
+        let pool = Pool::builder(Manager::new(tokio_postgres::Config::new(), NoTls))
+            .runtime(Runtime::Tokio1)
+            .build()
+            .expect("the pool settings are valid");
+        assert_eq!(PgBlobs::with_limit(pool, 16).max_bytes(), 16);
     }
 
     #[tokio::test]
-    async fn memory_blobs_accept_a_second_put_of_the_same_bytes() {
+    async fn memory_blobs_keep_one_entry_for_a_second_put() {
         let store = MemoryBlobs::new();
         let sha256 = digest(BYTES);
         store.put(&sha256, BYTES).await.unwrap();
         store.put(&sha256, BYTES).await.unwrap();
         assert_eq!(store.blobs().len(), 1);
         assert_eq!(store.get(&sha256).await.unwrap().as_deref(), Some(BYTES));
-    }
-
-    #[tokio::test]
-    async fn memory_blobs_read_an_absent_digest_as_none() {
-        let store = MemoryBlobs::new();
-        let sha256 = digest(BYTES);
-        assert_eq!(store.get(&sha256).await.unwrap(), None);
-        assert!(!store.contains(&sha256).await.unwrap());
-        assert_eq!(store.get("not a digest").await.unwrap(), None);
-        assert!(!store.contains("not a digest").await.unwrap());
     }
 }
