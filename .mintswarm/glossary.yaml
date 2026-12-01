@@ -426,7 +426,7 @@ terms:
       parent-and-child and blocked-by edges, with each edge's far end kept as a stub, stored in
       Postgres and reconciled from webhooks and the sweep.
     kind: "project"
-    see: ["work item", "job DAG", "sweep", "blocker", "sub-issue", "replan"]
+    see: ["work item", "job DAG", "sweep", "blocker", "sub-issue", "replan", "item graph"]
 
   - term: "item provenance"
     definition: >-
@@ -742,3 +742,14 @@ terms:
     kind: "project"
     see: ["memory", "location"]
     symbols: ["MemoryStore"]
+
+  - term: "item graph"
+    definition: >-
+      An in-memory graph of tracker issues: each node holds an issue's open, closed, gone or
+      unknown state and its outgoing parent and blocked-by edges, a target not yet observed is
+      kept as a stub until no edge points at it, and an unknown blocker counts as open. It holds
+      no storage shape, so the work-item DAG and the board build on the same model.
+    kind: "project"
+    see: ["work-item DAG", "blocker", "sub-issue"]
+    refs: ["crates/domain/src/item_dag.rs"]
+    symbols: ["ItemGraph", "ItemRef", "EdgeDelta"]
