@@ -1,11 +1,9 @@
 //! `mintswarm-runner tool report-gates`: writes a gates round's results in the further report
 //! formats the repository asks for, each converted from the round's CTRF report. It runs no gate.
 //!
-//! ```text
 //! report-gates --config PATH          convert gates.ctrf.json into every configured format
 //! report-gates --check --config PATH  print the configured formats; converts nothing
 //! report-gates --clean                delete the reports of an earlier round; reads no config
-//! ```
 //!
 //! Paths are relative to the working directory, the worktree root, and `--config` is resolved
 //! against it. Outputs are under `.mintswarm/job/outputs/` ([`OUTPUTS`]).
@@ -15,12 +13,12 @@
 //! the session passes its work-branch checkout's `.mintswarm/config.yaml`, never the job
 //! worktree's own, which the job branch could change.
 //!
-//! **Formats.** The config is loaded and validated whole with [`load_repo_config`]; a config
-//! that does not read or validate exits 2. `pipeline.gates.report.formats` lists the formats, `[ctrf]` when absent;
-//! `ctrf` is always the gate runner's own report. Every other format names a converter:
-//! `pipeline.gates.report.converters.<format>` first, each with `command` (argv, no shell),
-//! `extension` and `timeout` in seconds ([`DEFAULT_TIMEOUT_S`] when absent), then the built-in
-//! `junit`, extension `xml`, which [`junit::render`] writes in-process.
+//! **Formats.** The config is loaded and validated whole with [`load_repo_config`]; a config that
+//! does not read or validate exits 2. `pipeline.gates.report.formats` lists the formats, `[ctrf]`
+//! when absent; `ctrf` is always the gate runner's own report. Every other format names a
+//! converter: `pipeline.gates.report.converters.<format>` first, each with `command` (argv, no
+//! shell), `extension` and `timeout` in seconds ([`DEFAULT_TIMEOUT_S`] when absent), then the
+//! built-in `junit`, extension `xml`, which [`junit::render`] writes in-process.
 //!
 //! **A plain run.** Without `gates.ctrf.json` it exits 2. Otherwise it converts each format in
 //! order into `.mintswarm/job/outputs/gates.<format>.<extension>`, first deleting that file and
@@ -33,17 +31,17 @@
 //! absolute paths, `CTRF_IN OUT_PATH`: a read-only copy of `gates.ctrf.json` in a temporary
 //! directory outside the repository, and the final file's `.tmp`. Its stdin is null, its
 //! environment inherited, and its stdout and stderr go to the caller's output sink (the binary's
-//! stderr). It runs in its own process group, which is killed when it exits or reaches its
-//! timeout, whichever comes first, and only then is it reaped, so no process left in the group can
-//! write the `.tmp` afterwards. The `.tmp` is renamed onto the final file only after exit 0 within
-//! the timeout, and only when it is a non-empty regular file (a symlink is not); otherwise it is
+//! stderr). It runs in its own process group, which is killed when it exits or reaches its timeout,
+//! whichever comes first, and only then is it reaped, so no process left in the group can write the
+//! `.tmp` afterwards. The `.tmp` is renamed onto the final file only after exit 0 within the
+//! timeout, and only when it is a non-empty regular file (a symlink is not); otherwise it is
 //! deleted. The reasons a warning gives: `cannot delete <path>: <error>`, `cannot copy the CTRF
-//! report: <error>`, `could not start <argv0>: <error>`, `cannot wait for <argv0>: <error>`,
-//! `timed out after N s`, `killed by signal N`, `exit code N`, `exit code unknown` (a status with
-//! neither a code nor a signal), `no output written`, `the output is not a regular file`, `empty
-//! output` and `cannot rename the output: <error>`; for `junit`, also `cannot read the CTRF
-//! report: <error>` and `cannot write <path>: <error>`. A timeout too large for the clock waits
-//! until the latest deadline the clock can hold.
+//! report: <error>`, `could not start <argv0>: <error>`, `cannot wait for <argv0>: <error>`, `timed
+//! out after N s`, `killed by signal N`, `exit code N`, `exit code unknown` (a status with neither
+//! a code nor a signal), `no output written`, `the output is not a regular file`, `empty output`
+//! and `cannot rename the output: <error>`; for `junit`, also `cannot read the CTRF report:
+//! <error>` and `cannot write <path>: <error>`. A timeout too large for the clock is shortened
+//! until it fits, which leaves no practical limit.
 //!
 //! **`--clean`** deletes every entry of `.mintswarm/job/outputs/` named `gates.` + a format name
 //! (`[a-z0-9][a-z0-9-]*`) + `.` + an extension (`[a-z0-9]+`), optionally followed by `.tmp`, a
@@ -52,8 +50,9 @@
 //!
 //! **Exits.** 0 when every format was written, or none was asked for, or with `--clean` when the
 //! old reports are gone (also when there is no outputs directory); 1 when any format failed, or
-//! with `--clean` when the outputs directory cannot be read or an entry could not be deleted; 2 on bad arguments, a config that does not load, or a missing CTRF
-//! report, with one `report-gates: ` line on stderr.
+//! with `--clean` when the outputs directory cannot be read or an entry could not be deleted; 2 on
+//! bad arguments, a config that does not load, or a missing CTRF report, with one `report-gates: `
+//! line on stderr.
 
 pub mod junit;
 
@@ -415,7 +414,8 @@ fn run_converter(
     }
 }
 
-/// `timeout` seconds after `now`, or the latest instant the clock can hold when that is beyond it.
+/// `timeout` seconds after `now`; a timeout too large for the clock is halved until it fits, which
+/// leaves no practical limit.
 fn deadline(now: Instant, timeout: u64) -> Instant {
     let mut wait = Duration::from_secs(timeout);
     loop {
