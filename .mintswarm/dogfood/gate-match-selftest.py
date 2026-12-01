@@ -54,6 +54,7 @@ RUST_GATES = [
     "rust-test-postgres",
     "schemas-drift",
     "tenet-imports",
+    "tenets-check",
     "save-output-selftest-rust",
     "msw-vcs-selftest-rust",
     "plan-approval-selftest-rust",

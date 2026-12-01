@@ -273,8 +273,11 @@ pipeline:
       - name: tenet-imports
         command: "cargo xtask tenet-imports"
         paths: *rust
+      - name: tenets-check
+        command: "cargo build --locked -p mintswarm-tenets && build/target/debug/mintswarm-tenets check --config .mintswarm/config.yaml --manifest .mintswarm/tenets.yaml --packs .mintswarm/tenets"
+        paths: *rust
       - name: glossary-check
-        command: "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check"
+        command: "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check --glossary .mintswarm/glossary.yaml --glossary .mintswarm/glossary --root ."
         paths: [".mintswarm/glossary.yaml", ".mintswarm/glossary/**", "crates/glossary/**", "crates/domain/**", "crates/config/**", "crates/*/Cargo.toml", "xtask/Cargo.toml", "api/proto/mintswarm/runner/v1/**", ".mintswarm/config.yaml", ".mintswarm/stages.md", ".mintswarm/stages/README.md", ".mintswarm/stages/assess.md", ".mintswarm/dogfood/README.md", ".mintswarm/dogfood/github/README.md", ".mintswarm/dogfood/landing/README.md", ".mintswarm/dogfood/plan-approval/README.md", "AGENTS.md", "LICENSE.md", "crates/core/src/state_sync/sweep.rs", "crates/rules/src/command.rs", "docs/architecture/job-queue.md", "docs/architecture/runner-protocol.md", "docs/architecture/tenets.md"]
       - name: proto-lint
         command: "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto"

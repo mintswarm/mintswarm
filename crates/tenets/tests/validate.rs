@@ -1,5 +1,4 @@
-//! `validate`: every cross-document rule fails once in a scratch repository, and this repository's
-//! own tenets validate clean.
+//! `validate`: every cross-document rule fails once in a scratch repository.
 
 #![cfg(test)]
 
@@ -199,11 +198,4 @@ fn a_broken_imports_section_is_reported() {
 fn a_repository_without_tenets_has_no_problems() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     assert!(validate(dir.path()).is_empty());
-}
-
-#[test]
-fn this_repository_validates_clean() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let problems = validate(&root);
-    assert!(problems.is_empty(), "{problems:#?}");
 }

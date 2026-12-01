@@ -1,0 +1,4 @@
+namespace: "@acme/check"
+packs:
+  good: { path: "packs/good", intent: "public" }
+  bad: { path: "bad-packs/bad", intent: "internal" }

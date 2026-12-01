@@ -1,61 +1,74 @@
 //! The glossary checks: reading a repository's glossary and reporting its problems.
 //!
 //! The format is defined by the types in `mintswarm_domain::glossary`, which also check the
-//! rules that span entries. This crate reads the files: `.mintswarm/glossary.yaml`, or every
-//! `*.yaml` under `.mintswarm/glossary/`. A file that isn't a glossary is a problem, not an
-//! error, so every file's problems are reported in one run. It is a library linked by
+//! rules that span entries. This crate reads the files of the glossary forms it is given, each a
+//! single file (a repository's `.mintswarm/glossary.yaml`) or a directory of `*.yaml` files (its
+//! `.mintswarm/glossary/`), and reads nothing else. A file that isn't a glossary is a problem,
+//! not an error, so every file's problems are reported in one run. It is a library linked by
 //! `mintswarm-glossary`, by `mintswarm-runner` and by `mintswarm-rules`.
 //!
 //! - [`changes`]: the changes a stage artefact's `## Glossary` section proposes.
 
 pub mod changes;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mintswarm_config::parse_yaml;
-use mintswarm_domain::glossary::{self, DIR, FILE, Glossary, Problem};
+use mintswarm_domain::glossary::{self, Glossary, Problem};
 use serde_json::Value;
 
-/// The glossary files of the repository at `root`, each with its path relative to the root, in
-/// path order. Both a single file and a directory is a problem, as is a file that can't be read
-/// or decoded; the files that do decode are returned with the problems.
-pub fn load(root: &Path) -> (Vec<(String, Glossary)>, Vec<Problem>) {
-    let mut paths = Vec::new();
-    let mut problems = Vec::new();
-    let single = root.join(FILE).is_file();
-    let dir = root.join(DIR);
-    if dir.is_dir() {
-        let mut found: Vec<String> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter(|e| e.path().is_file())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| name.ends_with(".yaml"))
-            .map(|name| format!("{DIR}/{name}"))
-            .collect();
-        found.sort();
-        if single && !found.is_empty() {
-            problems.push(Problem {
-                file: FILE.to_owned(),
-                term: None,
-                message: format!("a glossary is one file or the files under {DIR}/, not both"),
-            });
-        }
-        paths.extend(found);
+/// The files of one glossary form: the path itself when it is a file, every `*.yaml` directly
+/// in it in path order when it is a directory, and nothing when it does not exist.
+fn form_files(form: &Path) -> Vec<PathBuf> {
+    if form.is_file() {
+        return vec![form.to_path_buf()];
     }
-    if single {
-        paths.insert(0, FILE.to_owned());
+    let mut found: Vec<PathBuf> = std::fs::read_dir(form)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "yaml"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The glossary files of the forms `glossaries` names, each with its path as given (joined with
+/// the file name for a directory), in the order of the forms. More than one form holding files
+/// is a problem, as is a file that can't be read or decoded; the files that do decode are
+/// returned with the problems.
+pub fn load(glossaries: &[PathBuf]) -> (Vec<(String, Glossary)>, Vec<Problem>) {
+    let mut problems = Vec::new();
+    let forms: Vec<(&PathBuf, Vec<PathBuf>)> = glossaries
+        .iter()
+        .map(|form| (form, form_files(form)))
+        .filter(|(_, files)| !files.is_empty())
+        .collect();
+    if let [(first, _), _, ..] = forms.as_slice() {
+        let names: Vec<String> = forms
+            .iter()
+            .map(|(form, _)| form.display().to_string())
+            .collect();
+        problems.push(Problem {
+            file: first.display().to_string(),
+            term: None,
+            message: format!(
+                "a glossary is one file or the files of one directory, not both: {}",
+                names.join(", ")
+            ),
+        });
     }
     let mut files = Vec::new();
-    for path in paths {
-        let decoded = std::fs::read_to_string(root.join(&path))
+    for path in forms.into_iter().flat_map(|(_, files)| files) {
+        let shown = path.display().to_string();
+        let decoded = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read: {e}"))
             .and_then(|text| parse(&text));
         match decoded {
-            Ok(glossary) => files.push((path, glossary)),
+            Ok(glossary) => files.push((shown, glossary)),
             Err(message) => problems.push(Problem {
-                file: path,
+                file: shown,
                 term: None,
                 message,
             }),
@@ -74,9 +87,10 @@ pub fn parse(text: &str) -> Result<Glossary, String> {
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
-/// Every problem of the glossary at `root`: the files' own, then the rules that span entries.
-pub fn problems(root: &Path) -> Vec<Problem> {
-    let (files, mut problems) = load(root);
+/// Every problem of the glossary forms `glossaries`: the files' own, then the rules that span
+/// entries, with each `refs` path resolved against `root`.
+pub fn check(glossaries: &[PathBuf], root: &Path) -> Vec<Problem> {
+    let (files, mut problems) = load(glossaries);
     problems.extend(glossary::check(&files, |path| root.join(path).exists()));
     problems
 }
@@ -84,6 +98,7 @@ pub fn problems(root: &Path) -> Vec<Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mintswarm_domain::glossary::{DIR, FILE};
 
     fn write(root: &Path, relative: &str, text: &str) {
         let path = root.join(relative);
@@ -91,8 +106,13 @@ mod tests {
         std::fs::write(path, text).expect("write");
     }
 
+    /// Both forms of the glossary under `root`, as the gate passes them.
+    fn forms(root: &Path) -> Vec<PathBuf> {
+        vec![root.join(FILE), root.join(DIR)]
+    }
+
     fn lines(root: &Path) -> String {
-        problems(root)
+        check(&forms(root), root)
             .iter()
             .map(|problem| format!("{problem}\n"))
             .collect()
@@ -101,8 +121,8 @@ mod tests {
     #[test]
     fn no_glossary_is_clean() {
         let dir = tempfile::tempdir().expect("a directory");
-        assert!(problems(dir.path()).is_empty());
-        assert!(load(dir.path()).0.is_empty());
+        assert!(check(&forms(dir.path()), dir.path()).is_empty());
+        assert!(load(&forms(dir.path())).0.is_empty());
     }
 
     #[test]
@@ -115,7 +135,7 @@ mod tests {
             "terms:\n  - term: \"keeper\"\n    definition: \"Merges.\"\n    kind: \"project\"\n    refs: [\"docs/k.md\"]\n    replaces: [\"steward\"]\n",
         );
         assert_eq!(lines(dir.path()), "");
-        assert_eq!(load(dir.path()).0.len(), 1);
+        assert_eq!(load(&forms(dir.path())).0.len(), 1);
     }
 
     #[test]
@@ -145,6 +165,15 @@ mod tests {
         write(dir.path(), &format!("{DIR}/a.yaml"), "terms: []\n");
         let out = lines(dir.path());
         assert!(out.contains("not both"), "{out}");
+    }
+
+    #[test]
+    fn a_missing_form_beside_an_existing_one_is_skipped() {
+        let dir = tempfile::tempdir().expect("a directory");
+        write(dir.path(), FILE, "terms: []\n");
+        let glossaries = [dir.path().join(FILE), dir.path().join("absent")];
+        assert!(check(&glossaries, dir.path()).is_empty());
+        assert_eq!(load(&glossaries).0.len(), 1);
     }
 
     #[test]

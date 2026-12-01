@@ -735,8 +735,28 @@
           ]
         },
         {
+          "name": "tenets-check",
+          "command": "cargo build --locked -p mintswarm-tenets && build/target/debug/mintswarm-tenets check --config .mintswarm/config.yaml --manifest .mintswarm/tenets.yaml --packs .mintswarm/tenets",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
+        },
+        {
           "name": "glossary-check",
-          "command": "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check",
+          "command": "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check --glossary .mintswarm/glossary.yaml --glossary .mintswarm/glossary --root .",
           "paths": [
             ".mintswarm/glossary.yaml",
             ".mintswarm/glossary/**",

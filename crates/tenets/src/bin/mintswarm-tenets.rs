@@ -3,6 +3,13 @@
 //! - `validate [ROOT]` checks the packs the repository at ROOT (the current directory by
 //!   default) exports and imports. It prints one problem per line and exits 0 when everything
 //!   holds, 1 when it finds problems, and 2 on a usage error or a ROOT that isn't a directory.
+//! - `check --config C --manifest M --packs D [--packs D]...` applies the same rules to the
+//!   config C and the export manifest M, reading the manifest's packs from the current
+//!   directory, and also requires every pack M lists to lie under a D and every `pack.yaml`
+//!   under a D to be a pack M lists. It reads nothing else. It prints one problem per line and
+//!   exits 0 when everything holds, 1 when it finds problems, and 2 on a usage error, when C or
+//!   M is not a file, or when a D is not a directory, is absolute or leaves the current
+//!   directory.
 //! - `schema NAME` prints the YAML schema of one document: `manifest` (`.mintswarm/tenets.yaml`),
 //!   `pack` (`pack.yaml`), `tenet` (a tenet's front matter) or `settings` (the `tenets` section
 //!   of `.mintswarm/config.yaml`) or `glossary` (a file of `.mintswarm/glossary`). It exits 2 on any
@@ -16,20 +23,21 @@
 //!   with one problem per line on stderr, and 2 on a usage error.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use mintswarm_domain::tenets::{Kind, Selection};
 use mintswarm_tenets::render::{GitTree, Tree, WorkTree, render};
 use mintswarm_tenets::schemas;
 
-const USAGE: &str = "usage: mintswarm-tenets validate [ROOT]\n       mintswarm-tenets schema manifest|pack|tenet|settings|glossary\n       mintswarm-tenets render --kind KIND... [--component NAME]... [--path PATH]... [--root DIR] [--at REV] [--clone URL=DIR]... [--record]";
+const USAGE: &str = "usage: mintswarm-tenets validate [ROOT]\n       mintswarm-tenets check --config C --manifest M --packs D [--packs D]...\n       mintswarm-tenets schema manifest|pack|tenet|settings|glossary\n       mintswarm-tenets render --kind KIND... [--component NAME]... [--path PATH]... [--root DIR] [--at REV] [--clone URL=DIR]... [--record]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [command] if command == "validate" => validate(PathBuf::from(".")),
         [command, root] if command == "validate" => validate(PathBuf::from(root)),
+        [command, rest @ ..] if command == "check" => check_command(rest),
         [command, name] if command == "schema" => schema(name),
         [command, rest @ ..] if command == "render" => render_command(rest),
         _ => usage(),
@@ -47,6 +55,73 @@ fn validate(root: PathBuf) -> ExitCode {
         return ExitCode::from(2);
     }
     let problems = mintswarm_tenets::validate(&root);
+    for problem in &problems {
+        println!("{problem}");
+    }
+    if problems.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// `check`'s flags: `--config` and `--manifest` exactly once, `--packs` at least once.
+fn check_args(args: &[String]) -> Option<(PathBuf, PathBuf, Vec<PathBuf>)> {
+    let mut config = None;
+    let mut manifest = None;
+    let mut packs = Vec::new();
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let value = PathBuf::from(args.next()?);
+        let slot = match flag.as_str() {
+            "--config" => &mut config,
+            "--manifest" => &mut manifest,
+            "--packs" => {
+                packs.push(value);
+                continue;
+            }
+            _ => return None,
+        };
+        if slot.replace(value).is_some() {
+            return None;
+        }
+    }
+    if packs.is_empty() {
+        return None;
+    }
+    Some((config?, manifest?, packs))
+}
+
+/// Whether a path is relative and stays inside the current directory.
+fn inside(path: &Path) -> bool {
+    path.components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+fn check_command(args: &[String]) -> ExitCode {
+    let Some((config, manifest, packs)) = check_args(args) else {
+        return usage();
+    };
+    for file in [&config, &manifest] {
+        if !file.is_file() {
+            eprintln!("mintswarm-tenets: {} is not a file", file.display());
+            return ExitCode::from(2);
+        }
+    }
+    for dir in &packs {
+        if !inside(dir) {
+            eprintln!(
+                "mintswarm-tenets: {} is not inside the current directory",
+                dir.display()
+            );
+            return ExitCode::from(2);
+        }
+        if !dir.is_dir() {
+            eprintln!("mintswarm-tenets: {} is not a directory", dir.display());
+            return ExitCode::from(2);
+        }
+    }
+    let problems = mintswarm_tenets::check(&config, &manifest, &packs);
     for problem in &problems {
         println!("{problem}");
     }

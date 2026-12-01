@@ -46,7 +46,7 @@ jobs:
           status=0
           while IFS= read -r path; do
             case "$path" in
-              .mintswarm/glossary.yaml | .mintswarm/glossary/*) ;;
+              .mintswarm/glossary.yaml) ;;
               *)
                 echo "::error::$path is not part of the glossary"
                 status=1
@@ -67,4 +67,4 @@ jobs:
         run: cargo build --locked -p mintswarm-glossary
       - name: Check the glossary
         if: steps.branch.outputs.run == 'true'
-        run: build/target/debug/mintswarm-glossary check
+        run: build/target/debug/mintswarm-glossary check --glossary .mintswarm/glossary.yaml --glossary .mintswarm/glossary --root .

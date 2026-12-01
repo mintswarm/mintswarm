@@ -8,6 +8,7 @@ A tenet is one rule a stage follows: a one-line statement, a strength (`must`, `
 - **`crates/config`**: the `tenets` section of `.mintswarm/config.yaml`, which lists the imports, and each component's `system` and `domain`, which form its profile.
 - **`crates/tenets`**: a library, and the `mintswarm-tenets` binary over it:
   - `validate [ROOT]`: the rules that span documents;
+  - `check --config C --manifest M --packs D…`: the same rules on the files and directories given, with every pack the manifest lists inside a `--packs` directory and every `pack.yaml` under one listed; the `tenets-check` gate runs it on this repository's config, manifest and `.mintswarm/tenets`;
   - `schema NAME`: prints one schema, the same text that is committed;
   - `render`: what a stage is given.
 

@@ -1,0 +1,3 @@
+tenets:
+  sources:
+    - { pack: "@acme/check:good", from: "self", strength: 3 }

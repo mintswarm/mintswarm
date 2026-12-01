@@ -355,13 +355,14 @@ fn load_reports_the_tree() {
 const COARSE: &str = include_str!("fixtures/gate_select/coarse-gates.yaml");
 
 /// The gates whose command builds Rust.
-const RUST_GATES: [&str; 14] = [
+const RUST_GATES: [&str; 15] = [
     "rust-format",
     "rust-lint",
     "rust-test",
     "rust-test-postgres",
     "schemas-drift",
     "tenet-imports",
+    "tenets-check",
     "save-output-selftest-rust",
     "msw-vcs-selftest-rust",
     "plan-approval-selftest-rust",

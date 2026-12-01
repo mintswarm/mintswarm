@@ -10,6 +10,10 @@
 //! `tenets` section of `.mintswarm/config.yaml`, the imports, when there is one. A document that
 //! fails to parse is reported, and its cross-checks are skipped, since they assume the shape its
 //! type guarantees.
+//!
+//! [`check`] applies the same rules to the config, manifest and pack directories it is given as
+//! arguments, the shape of a live check, and also requires every pack the manifest lists to lie
+//! under one of the given pack directories, and every `pack.yaml` under them to be listed.
 
 pub mod render;
 pub mod schemas;
@@ -179,10 +183,15 @@ fn type_name(kind: ParameterType) -> &'static str {
 
 /// The rules that span a pack's own description: tools, gates, parameters and context.
 /// Returns the pack's gate ids and parameter names, for its tenets' checks.
-fn check_pack(pack: &Pack, name: &Slug, at: &mut At<'_>) -> (BTreeSet<Slug>, BTreeSet<String>) {
+fn check_pack(
+    pack: &Pack,
+    name: &Slug,
+    manifest: &str,
+    at: &mut At<'_>,
+) -> (BTreeSet<Slug>, BTreeSet<String>) {
     if &pack.id != name {
         at.report(format!(
-            "id {} is not its key in {MANIFEST}, {name}",
+            "id {} is not its key in {manifest}, {name}",
             pack.id
         ));
     }
@@ -365,18 +374,19 @@ fn check_tenet(
     }
 }
 
-/// Checks one exported pack, `<namespace>:<name>` at `entry`, as read from `tree`. Problems are
-/// reported at `<prefix><path>`, where the prefix names the tree when it isn't the repository
-/// being validated.
+/// Checks one exported pack, `<namespace>:<name>` at `entry`, as read from `tree`, listed in
+/// the manifest shown as `manifest`. Problems are reported at `<prefix><path>`, where the prefix
+/// names the tree when it isn't the repository being validated.
 fn check_export(
     tree: &dyn Tree,
     namespace: &str,
     name: &Slug,
     entry: &ExportedPack,
     prefix: &str,
+    manifest: &str,
     problems: &mut Vec<Problem>,
 ) {
-    let shown_manifest = format!("{prefix}{MANIFEST}");
+    let shown_manifest = format!("{prefix}{manifest}");
     if !inside(&entry.path) {
         at(shown_manifest, problems).report(format!(
             "pack {name} path {} is outside the repository",
@@ -401,7 +411,7 @@ fn check_export(
     let Some(pack) = parse::<Pack>(&text, &shown_pack, problems) else {
         return;
     };
-    let (gates, parameters) = check_pack(&pack, name, &mut at(shown_pack, problems));
+    let (gates, parameters) = check_pack(&pack, name, manifest, &mut at(shown_pack, problems));
     let tenets_dir = format!("{dir}/tenets");
     let files = match tree.list(&tenets_dir) {
         Ok(files) => files,
@@ -430,53 +440,178 @@ fn check_export(
     }
 }
 
-/// Validates the repository at `root`: the packs it exports and the packs it imports from
-/// itself. Packs imported from other repositories are checked by [`validate_imports`].
-pub fn validate(root: &Path) -> Vec<Problem> {
-    let mut problems = Vec::new();
+/// The rules [`validate`] and [`check`] share: each pack `manifest` exports, read from `tree`,
+/// and then the `from: self` imports of the config text, when there is one. `shown_manifest` and
+/// `shown_config` are the paths problems are reported at.
+fn check_repository(
+    tree: &dyn Tree,
+    manifest: Option<&Manifest>,
+    shown_manifest: &str,
+    config: Option<&str>,
+    shown_config: &str,
+    problems: &mut Vec<Problem>,
+) {
     let mut exported = BTreeSet::new();
-    let tree = WorkTree(root.to_path_buf());
-    if root.join(MANIFEST).is_file()
-        && let Some(manifest) = read::<Manifest>(root, MANIFEST, &mut problems)
-    {
+    if let Some(manifest) = manifest {
         for (name, entry) in &manifest.packs {
             if inside(&entry.path) {
                 exported.insert(format!("{}:{name}", manifest.namespace));
             }
             check_export(
-                &tree,
+                tree,
                 manifest.namespace.as_str(),
                 name,
                 entry,
                 "",
-                &mut problems,
+                shown_manifest,
+                problems,
             );
         }
     }
-    if root.join(CONFIG).is_file()
-        && let Ok(text) = std::fs::read_to_string(root.join(CONFIG))
-    {
-        match parse_yaml(&text) {
-            Err(error) => at(CONFIG, &mut problems).report(format!("not YAML: {error}")),
-            Ok(config) => {
-                if let Some(section) = config.get("tenets").cloned()
-                    && let Some(settings) = decode::<Settings>(section, CONFIG, &mut problems)
-                {
-                    for (index, source) in settings.sources.iter().enumerate() {
-                        if source.origin == Origin::SelfRepo
-                            && !exported.contains(source.pack.as_str())
-                        {
-                            at(CONFIG, &mut problems).report(format!(
-                                "tenets.sources[{index}]: {} is imported from self, but {MANIFEST} does not export it",
-                                source.pack
-                            ));
-                        }
+    let Some(text) = config else {
+        return;
+    };
+    match parse_yaml(text) {
+        Err(error) => at(shown_config, problems).report(format!("not YAML: {error}")),
+        Ok(config) => {
+            if let Some(section) = config.get("tenets").cloned()
+                && let Some(settings) = decode::<Settings>(section, shown_config, problems)
+            {
+                for (index, source) in settings.sources.iter().enumerate() {
+                    if source.origin == Origin::SelfRepo && !exported.contains(source.pack.as_str())
+                    {
+                        at(shown_config, problems).report(format!(
+                            "tenets.sources[{index}]: {} is imported from self, but {shown_manifest} does not export it",
+                            source.pack
+                        ));
                     }
                 }
             }
         }
     }
+}
+
+/// Validates the repository at `root`: the packs it exports and the packs it imports from
+/// itself. Packs imported from other repositories are checked by [`validate_imports`].
+pub fn validate(root: &Path) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    let tree = WorkTree(root.to_path_buf());
+    let manifest = if root.join(MANIFEST).is_file() {
+        read::<Manifest>(root, MANIFEST, &mut problems)
+    } else {
+        None
+    };
+    let config = if root.join(CONFIG).is_file() {
+        std::fs::read_to_string(root.join(CONFIG)).ok()
+    } else {
+        None
+    };
+    check_repository(
+        &tree,
+        manifest.as_ref(),
+        MANIFEST,
+        config.as_deref(),
+        CONFIG,
+        &mut problems,
+    );
     problems
+}
+
+/// Checks the config at `config` and the export manifest at `manifest` with the rules of
+/// [`validate`], reading the manifest's packs from the current directory, and requires each
+/// pack the manifest lists to lie under one of the `packs` directories and each directory under
+/// them that holds a `pack.yaml` to be a pack the manifest lists. Problems are reported at the
+/// paths as given.
+pub fn check(config: &Path, manifest: &Path, packs: &[PathBuf]) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    let shown_manifest = manifest.display().to_string();
+    let shown_config = config.display().to_string();
+    let parsed = read::<Manifest>(Path::new(""), &shown_manifest, &mut problems);
+    if let Some(parsed) = &parsed {
+        check_containment(parsed, &shown_manifest, packs, &mut problems);
+    }
+    let text = match std::fs::read_to_string(config) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            at(shown_config.clone(), &mut problems).report(format!("cannot read: {error}"));
+            None
+        }
+    };
+    check_repository(
+        &WorkTree(PathBuf::from(".")),
+        parsed.as_ref(),
+        &shown_manifest,
+        text.as_deref(),
+        &shown_config,
+        &mut problems,
+    );
+    problems
+}
+
+/// A relative path's normal components, so that `a/./b/` and `a/b` compare equal.
+fn normal(path: &Path) -> Vec<&std::ffi::OsStr> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The containment rule of [`check`]: every listed pack under a `packs` root, and every
+/// `pack.yaml` under a root listed.
+fn check_containment(
+    manifest: &Manifest,
+    shown_manifest: &str,
+    packs: &[PathBuf],
+    problems: &mut Vec<Problem>,
+) {
+    let roots: Vec<Vec<&std::ffi::OsStr>> = packs.iter().map(|root| normal(root)).collect();
+    let mut listed = BTreeSet::new();
+    for (name, entry) in &manifest.packs {
+        if !inside(&entry.path) {
+            continue;
+        }
+        let path = normal(Path::new(&entry.path));
+        if !roots.iter().any(|root| path.starts_with(root)) {
+            at(shown_manifest, problems).report(format!(
+                "pack {name} path {} is outside every --packs directory",
+                entry.path
+            ));
+        }
+        listed.insert(path.iter().map(PathBuf::from).collect::<PathBuf>());
+    }
+    for root in packs {
+        let mut found = Vec::new();
+        if let Err(error) = pack_dirs(root, &mut found) {
+            at(root.display().to_string(), problems).report(format!("cannot read: {error}"));
+        }
+        for dir in found {
+            let key = normal(&dir).iter().map(PathBuf::from).collect::<PathBuf>();
+            if !listed.contains(&key) {
+                at(shown_manifest, problems).report(format!(
+                    "{} holds a pack.yaml, but no pack lists it",
+                    dir.display()
+                ));
+            }
+        }
+    }
+}
+
+/// Every directory at or under `dir` that holds a `pack.yaml`, in path order. Symbolic links to
+/// directories are not followed.
+fn pack_dirs(dir: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    if entries.iter().any(|e| e.file_name() == "pack.yaml") {
+        found.push(dir.to_path_buf());
+    }
+    for entry in entries {
+        if entry.file_type()?.is_dir() {
+            pack_dirs(&entry.path(), found)?;
+        }
+    }
+    Ok(())
 }
 
 /// Validates each pack the repository at `repo` imports from another repository, as that
@@ -565,7 +700,15 @@ pub fn validate_imports(repo: &dyn Tree, clones: &BTreeMap<String, PathBuf>) -> 
         }
         match manifest.packs.iter().find(|(key, _)| key.as_str() == name) {
             Some((key, entry)) => {
-                check_export(&tree, namespace, key, entry, &prefix, &mut problems);
+                check_export(
+                    &tree,
+                    namespace,
+                    key,
+                    entry,
+                    &prefix,
+                    MANIFEST,
+                    &mut problems,
+                );
             }
             None => at(shown_manifest, &mut problems).report(format!("does not export {name}")),
         }
