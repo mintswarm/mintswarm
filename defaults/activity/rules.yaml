@@ -50,6 +50,7 @@ rules:
   - { command: bash, activity: running }
   - { command: bash, args: [".mintswarm/dogfood/**selftest*.sh"], activity: testing }
   - { command: bash, args: [".mintswarm/dogfood/shell-lint.sh"], activity: testing }
+  - { command: bash, args: [".mintswarm/dogfood/runner-at-base.sh", "--head", "**", "run-gates"], activity: testing }
 
   # Fetching.
   - { command: gh, activity: fetching }

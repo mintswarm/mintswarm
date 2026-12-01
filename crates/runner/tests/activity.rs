@@ -63,4 +63,14 @@ fn the_common_calls_get_a_base_activity() {
         assert_classified(&rules, &bash("python3 .mintswarm/dogfood/run-gates.py")),
         "testing"
     );
+    for command in [
+        "bash .mintswarm/dogfood/runner-at-base.sh --head origin/master run-gates",
+        "bash .mintswarm/dogfood/runner-at-base.sh --head origin/master run-gates --failures",
+    ] {
+        assert_eq!(
+            assert_classified(&rules, &bash(command)),
+            "testing",
+            "{command}"
+        );
+    }
 }
