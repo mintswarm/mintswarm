@@ -7,6 +7,7 @@ use std::fs::{DirBuilder, Permissions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use mintswarm_domain::ids::{JobId, RepoKey, RevId};
 use mintswarm_domain::probe::{Check, ProbeResult, ProbeValue, VersionRequirement};
@@ -37,6 +38,35 @@ pub struct Checkout {
     pub top: PathBuf,
     /// The commit `HEAD` names, or `None` when it names none.
     pub head: Option<RevId>,
+}
+
+impl Checkout {
+    /// Run git `args` in the work tree: the store's neutral command with `GIT_WORK_TREE` set to
+    /// [`Checkout::top`], run in it, on the index file `index` when given, and with `input` on
+    /// its standard input. The output is returned whatever the exit status, which the caller
+    /// judges.
+    pub(crate) fn worktree_output<I, S>(
+        &self,
+        args: I,
+        index: Option<&Path>,
+        input: &[u8],
+    ) -> Result<Output, GitError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args: Vec<S> = args.into_iter().collect();
+        let name = args
+            .first()
+            .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut command = self.store.command(&args);
+        command.env("GIT_WORK_TREE", &self.top).current_dir(&self.top);
+        if let Some(index) = index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        self.store.output_with_input(command, &name, input)
+    }
 }
 
 /// The store of `repo` under the runner directory: `<runner>/repos/<repo>.git`.
@@ -175,6 +205,25 @@ impl GitStore {
         Ok(Checkout { store, top, head })
     }
 
+    /// The first setting that makes the repository whose working tree holds `dir` a partial
+    /// clone, read from its config before any command reads an object, so that no missing
+    /// object is fetched lazily. The repository is discovered as [`GitStore::open_checkout`]
+    /// discovers it; a directory outside any working tree is [`GitError::NotInRepository`].
+    pub(crate) fn checkout_promisor_key(dir: &Path) -> Result<Option<String>, GitError> {
+        let probe = GitStore::unchecked(PathBuf::new());
+        let discover = |args: &[&str], name: &str| {
+            let mut command = probe.command(args);
+            command.env_remove("GIT_DIR").current_dir(dir);
+            probe.output(command, name)
+        };
+        let top = discover(&["rev-parse", "--show-toplevel"], "rev-parse")?;
+        if !top.status.success() || top.stdout.trim_ascii_end().is_empty() {
+            return Err(GitError::NotInRepository(dir.to_owned()));
+        }
+        let out = success("config", discover(&["config", "--list", "-z"], "config")?)?;
+        Ok(first_promisor_key(&out))
+    }
+
     /// The repository's object format, `sha1` or `sha256`.
     pub fn object_format(&self) -> &'static str {
         if self.id_len == 64 { "sha256" } else { "sha1" }
@@ -238,24 +287,7 @@ impl GitStore {
 
     /// The first setting that makes the store a partial clone, as `landing/floor.py` reads them.
     pub(super) fn promisor_key(&self) -> Result<Option<String>, GitError> {
-        let out = self.git(["config", "--list", "-z"])?;
-        for entry in out.split(|&byte| byte == 0) {
-            let entry = String::from_utf8_lossy(entry);
-            let (key, value) = match entry.split_once('\n') {
-                Some((key, value)) => (key, Some(value)),
-                None => (entry.as_ref(), None),
-            };
-            let remote = |suffix: &str| key.starts_with("remote.") && key.ends_with(suffix);
-            let truthy =
-                value.is_none_or(|value| !FALSE_WORDS.contains(&value.to_lowercase().as_str()));
-            if key == "extensions.partialclone"
-                || (remote(".promisor") && truthy)
-                || remote(".partialclonefilter")
-            {
-                return Ok(Some(key.to_owned()));
-            }
-        }
-        Ok(None)
+        Ok(first_promisor_key(&self.git(["config", "--list", "-z"])?))
     }
 
     /// The first line of a git command's output, which must succeed.
@@ -287,6 +319,30 @@ impl GitStore {
     pub(super) fn set_program(&mut self, program: &Path) {
         self.program = program.to_owned();
     }
+}
+
+/// The first key of `git config --list -z` output that makes a repository a partial clone, as
+/// `landing/floor.py` reads them: `extensions.partialclone`, a true `remote.<name>.promisor` or
+/// any `remote.<name>.partialclonefilter`. Git gives section and key names in lower case, so
+/// every spelling matches.
+fn first_promisor_key(out: &[u8]) -> Option<String> {
+    for entry in out.split(|&byte| byte == 0) {
+        let entry = String::from_utf8_lossy(entry);
+        let (key, value) = match entry.split_once('\n') {
+            Some((key, value)) => (key, Some(value)),
+            None => (entry.as_ref(), None),
+        };
+        let remote = |suffix: &str| key.starts_with("remote.") && key.ends_with(suffix);
+        let truthy =
+            value.is_none_or(|value| !FALSE_WORDS.contains(&value.to_lowercase().as_str()));
+        if key == "extensions.partialclone"
+            || (remote(".promisor") && truthy)
+            || remote(".partialclonefilter")
+        {
+            return Some(key.to_owned());
+        }
+    }
+    None
 }
 
 /// Check a `tool.git` probe result against [`GIT_REQUIREMENT`]; the warnings to give.
