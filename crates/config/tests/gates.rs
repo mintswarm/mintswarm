@@ -1,7 +1,8 @@
 //! `pipeline.gates.run`, `pipeline.gates.run_all` and `pipeline.gates.crate_inputs`: the typed
 //! gate entries and the loader's own refusals, one case for each. The variants are built from yq's JSON for the repository config. Per-entry cases
-//! change entries 0 and 1 (`whitespace` and `agents-drift`), which no `pipeline.gates.format`
-//! entry names, so the snapshot's formatters keep loading.
+//! change entries 0 to 2 (`whitespace`, `agents-drift` and `packs-check`), which no
+//! `pipeline.gates.format` entry names, so the snapshot's formatters keep loading. Entry 0 is the
+//! only one without paths, so cases that give entries `crates` leave it alone.
 
 #![cfg(test)]
 
@@ -284,19 +285,20 @@ fn crates_load_as_workspace_or_a_list() {
             .get_mut("run")
             .and_then(Value::as_array_mut)
             .expect("the snapshot has pipeline.gates.run");
-        run[0]["crates"] = json!("workspace");
-        run[0]["command"] = json!("cargo nextest run {packages} && cargo doc {packages}");
-        run[1]["crates"] = json!(["a", "b"]);
+        run[1]["crates"] = json!("workspace");
+        run[1]["command"] = json!("cargo nextest run {packages} && cargo doc {packages}");
+        run[2]["crates"] = json!(["a", "b"]);
     });
     let loaded = load(config).expect("the config loads");
-    assert_eq!(loaded.gates()[0].crates, Some(Crates::Workspace));
+    assert_eq!(loaded.gates()[0].crates, None);
+    assert_eq!(loaded.gates()[1].crates, Some(Crates::Workspace));
     assert_eq!(
-        loaded.gates()[1].crates,
+        loaded.gates()[2].crates,
         Some(Crates::List(strings(&["a", "b"])))
     );
-    assert_eq!(loaded.gates()[2].crates, None);
+    assert_eq!(loaded.gates()[3].crates, None);
 
-    let lib = with_entry(0, |entry| {
+    let lib = with_entry(1, |entry| {
         entry.insert("crates".to_owned(), json!("workspace"));
         entry.insert(
             "command".to_owned(),
@@ -304,7 +306,7 @@ fn crates_load_as_workspace_or_a_list() {
         );
     });
     let loaded = load(lib).expect("the config loads");
-    assert_eq!(loaded.gates()[0].crates, Some(Crates::Workspace));
+    assert_eq!(loaded.gates()[1].crates, Some(Crates::Workspace));
 }
 
 #[test]
