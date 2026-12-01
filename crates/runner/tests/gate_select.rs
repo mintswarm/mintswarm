@@ -491,7 +491,8 @@ fn gate<'a>(document: &'a Value, name: &str) -> &'a Value {
         .expect("the gate is in the document")
 }
 
-/// A gate's units as crate and reason.
+/// A gate's units as crate and reason, asserting that none has a key or is cached, as in every
+/// run without `--cache`.
 fn units(gate: &Value) -> Vec<(Option<String>, String)> {
     gate["units"]
         .as_array()
@@ -686,31 +687,316 @@ fn crate_gates_fail_closed_without_a_usable_checkout() {
     );
 }
 
+// --- the gate result cache ---------------------------------------------------------------------
+
+/// A temporary cache directory and its path as text.
+fn cache_dir() -> (TempDir, String) {
+    let dir = TempDir::new().expect("a cache directory");
+    let path = dir.path().to_str().expect("a UTF-8 path").to_owned();
+    (dir, path)
+}
+
+/// Every unit's key in a document, by gate and crate.
+fn keys(document: &Value) -> Vec<(String, Option<String>, Value)> {
+    document["gates"]
+        .as_array()
+        .expect("gates is an array")
+        .iter()
+        .flat_map(|gate| {
+            let name = gate["name"].as_str().expect("a name").to_owned();
+            gate["units"]
+                .as_array()
+                .expect("units is an array")
+                .iter()
+                .map(move |unit| {
+                    (
+                        name.clone(),
+                        unit["crate"].as_str().map(str::to_owned),
+                        unit["key"].clone(),
+                    )
+                })
+        })
+        .collect()
+}
+
+/// The key of `gate`'s unit for `krate`, asserted to be `sha256:` and 64 hex digits.
+fn key_of(document: &Value, name: &str, krate: Option<&str>) -> String {
+    let unit = gate(document, name)["units"]
+        .as_array()
+        .expect("units is an array")
+        .iter()
+        .find(|unit| unit["crate"].as_str() == krate)
+        .unwrap_or_else(|| panic!("{name} has a unit for {krate:?}"));
+    let key = unit["key"].as_str().expect("a key").to_owned();
+    let hex = key.strip_prefix("sha256:").expect("a sha256: key");
+    assert_eq!(hex.len(), 64, "{key}");
+    key
+}
+
+/// Asserts that the document's cache is `expected` and that no unit has a key or is cached.
+fn assert_off(document: &Value, expected: &str) {
+    assert_eq!(document["selection"]["cache"], expected);
+    for (name, krate, key) in keys(document) {
+        assert_eq!(key, Value::Null, "{name} {krate:?}");
+    }
+    for entry in document["gates"].as_array().expect("gates") {
+        units(entry);
+    }
+}
+
 #[test]
-fn cache_flags_are_accepted_and_look_nothing_up() {
+fn cache_values_follow_the_flags() {
     let fixture = workspace(&crate_config("mid", "xtask"));
     let checkout = fixture.worktree(&fixture.root);
     let (base, head) = fixture.change(&["crates/base/src/lib.rs"]);
-    let cache = TempDir::new().expect("a cache directory");
-    let cache = cache.path().to_str().expect("a UTF-8 path").to_owned();
+    let (_cache, cache) = cache_dir();
     for (extra, expected) in [
         (vec![], "off: no --cache given"),
         (vec!["--no-cache"], "off: --no-cache"),
-        (
-            vec!["--cache", cache.as_str()],
-            "off: no lookup in this build",
-        ),
     ] {
         let document = document(&fixture.run_at(&base, &head, &checkout, &extra));
-        assert_eq!(document["selection"]["cache"], expected);
         assert_eq!(document["selection"]["protocol"], 2);
-        for entry in document["gates"].as_array().expect("gates") {
-            units(entry);
-        }
+        assert_off(&document, expected);
     }
+    let used = document(&fixture.run_at(&base, &head, &checkout, &["--cache", &cache]));
+    assert_eq!(used["selection"]["cache"], "used");
+    for krate in ["base", "mid", "quiet", "xtask"] {
+        key_of(&used, "rust-test", Some(krate));
+    }
+    // An empty store marks nothing, and the commands stay as without --cache.
+    let without = document(&fixture.run_at(&base, &head, &checkout, &[]));
+    for name in ["rust-test", "rust-doc", "xtask-check"] {
+        assert_eq!(
+            gate(&used, name)["command"],
+            gate(&without, name)["command"]
+        );
+    }
+    assert!(
+        used["gates"]
+            .as_array()
+            .expect("gates")
+            .iter()
+            .flat_map(|gate| gate["units"].as_array().expect("units"))
+            .all(|unit| unit["cached"] == false && unit.get("pass").is_none())
+    );
     assert_unusable(
         &fixture.run_at(&base, &head, &checkout, &["--cache", &cache, "--no-cache"]),
         "--cache and --no-cache exclude each other",
+    );
+}
+
+#[test]
+fn touching_every_file_keeps_every_key() {
+    let fixture = workspace(&crate_config("mid", "xtask"));
+    let checkout = fixture.worktree(&fixture.root);
+    let (base, head) = fixture.change(&["crates/base/src/lib.rs", "web/app.ts"]);
+    let (_cache, cache) = cache_dir();
+    let before = fixture.run_at(&base, &head, &checkout, &["--cache", &cache]);
+    let first = document(&before);
+    assert_eq!(first["selection"]["cache"], "used");
+    key_of(&first, "web", None);
+    key_of(&first, "rust-test", Some("base"));
+
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    for path in fixture.git(&["ls-files"]).lines() {
+        fs::File::options()
+            .write(true)
+            .open(fixture.dir().join(path))
+            .expect("a tracked file opens")
+            .set_modified(later)
+            .expect("the modification time is set");
+    }
+    let after = fixture.run_at(&base, &head, &checkout, &["--cache", &cache]);
+    document(&after);
+    assert_eq!(after.stdout, before.stdout);
+}
+
+/// The path-only config with the toolchain probe `printenv MSW_PROBE_FIXTURE`.
+fn probe_config() -> String {
+    config("").replace(
+        "gates:\n    run:\n",
+        "gates:\n    toolchain: [\"printenv MSW_PROBE_FIXTURE\"]\n    run:\n",
+    )
+}
+
+#[test]
+fn a_probe_output_change_changes_the_key() {
+    let text = probe_config();
+    assert!(text.contains("toolchain:"), "{text}");
+    let fixture = Fixture::with(&[
+        (".mintswarm/config.yaml", &text),
+        ("a/x", "a\n"),
+        ("b/y", "b\n"),
+    ]);
+    let (base, head) = fixture.change(&["a/x"]);
+    let (_cache, cache) = cache_dir();
+    let run = |value: &str| {
+        let output = Command::new(BIN)
+            .args(["tool", "gate-select", "--base", &base, "--head", &head])
+            .args(["--cache", &cache])
+            .current_dir(fixture.dir())
+            .env_remove("GIT_DIR")
+            .env("MSW_PROBE_FIXTURE", value)
+            .output()
+            .expect("mintswarm-runner runs");
+        key_of(&document(&output), "alpha", None)
+    };
+    let one = run("one");
+    assert_eq!(run("one"), one);
+    assert_ne!(run("two"), one);
+}
+
+#[test]
+fn a_dirty_worktree_turns_the_cache_off() {
+    let fixture = Fixture::new();
+    let (base, head) = fixture.change(&["a/x"]);
+    let (_cache, cache) = cache_dir();
+    fixture.write("untracked", "new\n");
+    let document = document(&fixture.run(&["--base", &base, "--head", &head, "--cache", &cache]));
+    assert_off(&document, "off: the working tree is not clean");
+}
+
+#[test]
+fn a_head_other_than_head_turns_the_cache_off() {
+    let fixture = Fixture::new();
+    let (base, head) = fixture.change(&["a/x"]);
+    let (_cache, cache) = cache_dir();
+    fixture.detach(&base);
+    let document = document(&fixture.run(&["--base", &base, "--head", &head, "--cache", &cache]));
+    assert_off(&document, "off: HEAD is not the head");
+}
+
+#[test]
+fn all_turns_the_cache_off() {
+    let fixture = Fixture::new();
+    let (base, head) = fixture.change(&["a/x"]);
+    let (_cache, cache) = cache_dir();
+    let document =
+        document(&fixture.run(&["--all", "--base", &base, "--head", &head, "--cache", &cache]));
+    assert_off(&document, "off: full run requested");
+}
+
+#[test]
+fn a_non_utf8_path_turns_the_cache_off() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut fixture = Fixture::new();
+    let blob = fixture.git(&["hash-object", "-w", "a/x"]);
+    let odd = OsStr::from_bytes(b"odd-\xff");
+    let raw = |args: &[&OsStr]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(fixture.dir())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    };
+    let cacheinfo = format!("100644,{blob},");
+    let mut spec = cacheinfo.into_bytes();
+    spec.extend_from_slice(odd.as_bytes());
+    raw(&[
+        OsStr::new("update-index"),
+        OsStr::new("--add"),
+        OsStr::new("--cacheinfo"),
+        OsStr::from_bytes(&spec),
+    ]);
+    raw(&[
+        OsStr::new("update-index"),
+        OsStr::new("--skip-worktree"),
+        odd,
+    ]);
+    fixture.root = fixture.commit("a path that is not UTF-8");
+    let (base, head) = fixture.change(&["a/x"]);
+    let (_cache, cache) = cache_dir();
+    let output = fixture.run(&["--base", &base, "--head", &head, "--cache", &cache]);
+    assert_eq!(output.status.code(), Some(0));
+    let document = document(&output);
+    assert_off(&document, "off: a path at the head is not UTF-8");
+}
+
+#[test]
+fn recorded_passes_mark_units_cached() {
+    use mintswarm_runner::gate_cache::{Entry, Recorded, record};
+
+    let fixture = workspace(&crate_config("mid", "xtask"));
+    let checkout = fixture.worktree(&fixture.root);
+    let (base, head) = fixture.change(&["crates/base/src/lib.rs"]);
+    let (_cache, cache) = cache_dir();
+    let first = document(&fixture.run_at(&base, &head, &checkout, &["--cache", &cache]));
+    for krate in ["base", "mid", "quiet"] {
+        let entry = Entry {
+            key: key_of(&first, "rust-test", Some(krate)),
+            gate: "rust-test".to_owned(),
+            unit: Some(krate.to_owned()),
+            head: head.clone(),
+            recorded_at: "2026-12-01T10:00:00Z".to_owned(),
+            duration_ms: 10,
+        };
+        assert_eq!(
+            record(Path::new(&cache), &entry).expect("the pass is recorded"),
+            Recorded::Written
+        );
+    }
+
+    let second = document(&fixture.run_at(&base, &head, &checkout, &["--cache", &cache]));
+    assert_eq!(second["selection"]["cache"], "used");
+    let test = gate(&second, "rust-test");
+    assert_eq!(test["run"], true);
+    assert_eq!(
+        test["command"],
+        "cargo nextest run --no-tests=pass -p xtask"
+    );
+    for unit in test["units"].as_array().expect("units") {
+        if unit["crate"] == "xtask" {
+            assert_eq!(unit["cached"], false);
+            assert!(unit.get("pass").is_none());
+        } else {
+            assert_eq!(unit["cached"], true, "{unit}");
+            assert_eq!(
+                unit["pass"],
+                serde_json::json!({"head": head, "recorded_at": "2026-12-01T10:00:00Z"})
+            );
+        }
+    }
+    assert_eq!(keys(&second), keys(&first));
+    assert_eq!(
+        gate(&second, "rust-doc")["command"],
+        gate(&first, "rust-doc")["command"]
+    );
+}
+
+#[test]
+fn no_cache_looks_nothing_up() {
+    use mintswarm_runner::gate_cache::{Entry, record};
+
+    let fixture = workspace(&crate_config("mid", "xtask"));
+    let checkout = fixture.worktree(&fixture.root);
+    let (base, head) = fixture.change(&["crates/base/src/lib.rs"]);
+    let (_cache, cache) = cache_dir();
+    let first = document(&fixture.run_at(&base, &head, &checkout, &["--cache", &cache]));
+    for (name, krate, key) in keys(&first) {
+        let Some(key) = key.as_str() else { continue };
+        let entry = Entry {
+            key: key.to_owned(),
+            gate: name,
+            unit: krate,
+            head: head.clone(),
+            recorded_at: "2026-12-01T10:00:00Z".to_owned(),
+            duration_ms: 10,
+        };
+        record(Path::new(&cache), &entry).expect("the pass is recorded");
+    }
+    let cached = document(&fixture.run_at(&base, &head, &checkout, &["--cache", &cache]));
+    assert_eq!(gate(&cached, "rust-test")["command"], Value::Null);
+
+    let off = document(&fixture.run_at(&base, &head, &checkout, &["--no-cache"]));
+    assert_off(&off, "off: --no-cache");
+    assert_eq!(
+        gate(&off, "rust-test")["command"],
+        "cargo nextest run --no-tests=pass -p base -p mid -p quiet -p xtask"
     );
 }
 

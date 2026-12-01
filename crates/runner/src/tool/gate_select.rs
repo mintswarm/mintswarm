@@ -17,21 +17,37 @@
 //! crates in diff mode, the tool runs `cargo metadata` there for the member graph; without
 //! `--checkout` it then refuses, so the crate gates fail closed.
 //!
-//! `--cache DIR` and `--no-cache`, which exclude each other, are accepted for protocol 2's
-//! interface; until the gate result cache lands nothing is looked up, every unit has no key and
-//! is not cached, and the `selection` block's `cache` is `off: <reason>`.
+//! `--cache DIR` and `--no-cache` exclude each other. Without `--cache`, no key is computed and
+//! nothing is looked up: every unit has no key and is not cached, and the `selection` block's
+//! `cache` is `off: no --cache given`, or `off: --no-cache`. With `--cache DIR`, resolved against
+//! the working directory, the first of these run-wide conditions that holds sets `cache` to its
+//! reason and leaves every key null:
+//!
+//! - `--all`: `off: full run requested`;
+//! - the working tree is not clean, as [`checkout::is_clean`] reads it: `off: the working tree is
+//!   not clean`;
+//! - `HEAD` is not the selection's head: `off: HEAD is not the head`;
+//! - a path at the head is not UTF-8: `off: a path at the head is not UTF-8`.
+//!
+//! Otherwise the tool lists the head's tree, runs the merge base's toolchain probes ([`probe`]),
+//! gives each unit its key with [`gate_select::select_keyed`], looks every key up in the
+//! [`gate_cache`](crate::gate_cache) under `DIR`, marks the units a recorded pass covers with
+//! [`gate_select::mark`], and sets `cache` to `used`.
 //!
 //! On success it prints the document as JSON on stdout and exits 0; any unusable input is one
-//! `gate-select: ` line on stderr, exit 2 and nothing on stdout. It makes no network call.
+//! `gate-select: ` line on stderr, exit 2 and nothing on stdout. It makes no network call of its
+//! own; the toolchain probes are the merge base's commands, run with `RUSTUP_AUTO_INSTALL=0` so
+//! that a missing rustup toolchain hashes as a failure instead of being installed.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use mintswarm_domain::vcs::{RepoPath, Vcs};
+use mintswarm_domain::vcs::{RepoPath, TreeEntry, Vcs};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::gate_select::{
-    self, Base, CONFIG, Document, Gates, Graph, Header, Mode, PROTOCOL,
+    self, Base, CONFIG, Document, Gates, Graph, Header, Input, Keying, Mode, PROTOCOL, Pass,
 };
 
 use super::changed::{self, failure, setup_error};
@@ -40,6 +56,7 @@ use super::plan_args::{self, Spec};
 use crate::exec::git::{GitError, GitStore};
 
 mod checkout;
+mod probe;
 
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool gate-select --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]";
@@ -112,15 +129,14 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
     let (argv, [all, no_cache]) = switch(argv, USAGE)?;
     let args = plan_args::parse(&argv, &SPEC)?;
     let mode = if all { Mode::All } else { Mode::Diff };
-    let cache = match (args.get("--cache"), no_cache) {
+    let cache_dir: Option<PathBuf> = match (args.get("--cache"), no_cache) {
         (Some(_), true) => {
             return Err(Unusable::new(format!(
                 "--cache and {NO_CACHE} exclude each other; {USAGE}"
             )));
         }
-        (None, true) => "off: --no-cache",
-        (None, false) => "off: no --cache given",
-        (Some(_), false) => "off: no lookup in this build",
+        (None, _) => None,
+        (Some(dir), false) => Some(cwd.join(dir)),
     };
 
     let checkout = match GitStore::open_checkout(cwd) {
@@ -129,6 +145,8 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         Err(error) => return Err(failure(&error)),
     };
     let store = &checkout.store;
+    let top = checkout.top.clone();
+    let checked_out = checkout.head.clone();
     let base = checked_base(store, args.required("--base"))
         .map_err(|setup| setup_error(&setup, "--base"))?;
     let head = match args.get("--head") {
@@ -165,15 +183,53 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         }
         _ => None,
     };
-    let selection = gate_select::select_from(
-        Gates::from(&config),
-        Base {
-            declarations: &declarations,
-            graph: graph.as_ref(),
-        },
-        &paths,
-        mode,
-    )?;
+    let gates = Gates::from(&config);
+    let base = Base {
+        declarations: &declarations,
+        graph: graph.as_ref(),
+    };
+    let off = |reason: &str| -> Result<_, Unusable> {
+        Ok((
+            gate_select::select_from(gates, base, &paths, mode)?,
+            format!("off: {reason}"),
+        ))
+    };
+    let (selection, cache) = match &cache_dir {
+        None if no_cache => off("--no-cache")?,
+        None => off("no --cache given")?,
+        Some(_) if all => off("full run requested")?,
+        Some(_) if !checkout::is_clean(&top)? => off("the working tree is not clean")?,
+        Some(_) if checked_out.as_ref() != Some(&scope.head) => off("HEAD is not the head")?,
+        Some(dir) => {
+            let entries = store
+                .list_tree(&scope.head)
+                .map_err(|error| failure(&error))?;
+            match inputs(entries) {
+                None => off("a path at the head is not UTF-8")?,
+                Some(inputs) => {
+                    let toolchain = probe::run_all(&declarations.toolchain, cwd);
+                    let keying = Keying {
+                        inputs: &inputs,
+                        object_format: store.object_format(),
+                        toolchain: &toolchain,
+                        tree_crate_inputs: config.crate_inputs(),
+                        tree_toolchain: config.toolchain(),
+                    };
+                    let mut selection =
+                        gate_select::select_keyed(gates, base, &paths, mode, &keying)?;
+                    let passes: BTreeMap<String, Pass> = selection
+                        .gates
+                        .iter()
+                        .flat_map(|gate| &gate.units)
+                        .filter_map(|unit| unit.key.as_ref())
+                        .filter_map(|key| Some((key.clone(), crate::gate_cache::lookup(dir, key)?)))
+                        .collect();
+                    gate_select::mark(&mut selection, gates, &passes);
+                    (selection, "used".to_owned())
+                }
+            }
+        }
+    };
     let document = Document {
         gates: selection.gates,
         selection: Header {
@@ -184,13 +240,27 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
             tree: tree.0,
             mode,
             changed: paths.len() as u64,
-            cache: cache.to_owned(),
+            cache,
         },
     };
     let mut text = serde_json::to_string(&document)
         .map_err(|_| Unusable::new("cannot serialise the selection"))?;
     text.push('\n');
     Ok(text)
+}
+
+/// The head's tree `entries` as key inputs, or `None` when a path is not UTF-8.
+fn inputs(entries: Vec<TreeEntry>) -> Option<Vec<Input>> {
+    entries
+        .into_iter()
+        .map(|entry| {
+            Some(Input {
+                path: String::from_utf8(entry.path.0).ok()?,
+                mode: entry.mode,
+                blob: entry.blob.0,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
