@@ -1,9 +1,10 @@
 //! The runner config: how many jobs a runner runs at once, how often it polls, the wall-clock
-//! limit of each stage, and how GitHub calls are retried.
+//! limit of each stage, how GitHub calls are retried, and the machine's gate slots.
 //!
 //! The caller finds and reads the file; this module parses its text.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use mintswarm_domain::retry::RetryPolicy;
@@ -88,6 +89,8 @@ pub struct RunnerConfig {
     poll_interval: Duration,
     wall_clock: BTreeMap<Stage, Duration>,
     github_retry: RetryPolicy,
+    gate_slots: Option<NonZeroU32>,
+    gate_wait: Option<Duration>,
 }
 
 impl RunnerConfig {
@@ -114,6 +117,18 @@ impl RunnerConfig {
     pub fn github_retry(&self) -> RetryPolicy {
         self.github_retry
     }
+
+    /// `gate_slots`: how many gate runs may hold a slot at once on this machine, `None` when
+    /// absent; the runner then takes a default from the CPU count.
+    pub fn gate_slots(&self) -> Option<NonZeroU32> {
+        self.gate_slots
+    }
+
+    /// `gate_wait`: how long a gate run waits for a slot before it gives up, `None` when absent;
+    /// the runner then takes its default.
+    pub fn gate_wait(&self) -> Option<Duration> {
+        self.gate_wait
+    }
 }
 
 /// Parse and validate a runner config.
@@ -126,7 +141,9 @@ impl RunnerConfig {
 /// [`DEFAULT_BASE_DELAY`](mintswarm_domain::retry::DEFAULT_BASE_DELAY), 1 s), `max_delay` (not
 /// below `base_delay`, default [`DEFAULT_MAX_DELAY`](mintswarm_domain::retry::DEFAULT_MAX_DELAY),
 /// 20 s) and `total` (default [`DEFAULT_TOTAL`](mintswarm_domain::retry::DEFAULT_TOTAL), 127 s),
-/// the last three in positive seconds. Any other key is rejected, under `github_retry` too.
+/// the last three in positive seconds. `gate_slots` (an integer of 1 or more) and `gate_wait`
+/// (whole seconds, 1 or more) have no default here: the runner resolves them when absent. Any
+/// other key is rejected, under `github_retry` too.
 pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
     let value = parse_yaml(text)?;
     let root = Path::root();
@@ -134,7 +151,15 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         .as_object()
         .ok_or_else(|| Error::schema(&root, "the runner config must be a mapping"))?;
     if let Some(key) = map.keys().find(|key| {
-        !["workers", "poll_interval", "wall_clock", "github_retry"].contains(&key.as_str())
+        ![
+            "workers",
+            "poll_interval",
+            "wall_clock",
+            "github_retry",
+            "gate_slots",
+            "gate_wait",
+        ]
+        .contains(&key.as_str())
     }) {
         return Err(Error::schema(&root.key(key), "unknown key"));
     }
@@ -181,11 +206,39 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         Some(value) => retry_policy(value, &root.key("github_retry"))?,
     };
 
+    let gate_slots = match map.get("gate_slots") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .and_then(NonZeroU32::new)
+                .ok_or_else(|| {
+                    Error::schema(&root.key("gate_slots"), "must be an integer of 1 or more")
+                })?,
+        ),
+    };
+
+    let gate_wait = match map.get("gate_wait") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|&n| n >= 1)
+                .map(Duration::from_secs)
+                .ok_or_else(|| {
+                    Error::schema(&root.key("gate_wait"), "must be whole seconds, 1 or more")
+                })?,
+        ),
+    };
+
     Ok(RunnerConfig {
         workers,
         poll_interval: Duration::from_secs(poll_interval),
         wall_clock,
         github_retry,
+        gate_slots,
+        gate_wait,
     })
 }
 
