@@ -240,9 +240,16 @@ fn activity(value: &Value, rules: &Rules, findings: &mut Vec<String>) {
 }
 
 /// The name of `people` in `tracker.actions`.
+///
+/// The match names every variant, so a new one fails to compile here until `People::NAMES`
+/// is checked to list it: the trust output never prints a name the file does not hold.
 fn people_name(people: People) -> &'static str {
+    match people {
+        People::IssueOwner | People::Codeowners | People::None => {}
+    }
     People::NAMES
         .iter()
         .find(|(_, known)| *known == people)
-        .map_or("none", |(name, _)| *name)
+        .map(|(name, _)| *name)
+        .expect("People::NAMES lists every variant")
 }
