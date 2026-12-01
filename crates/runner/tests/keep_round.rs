@@ -1089,7 +1089,7 @@ fn job_dir_and_head_ignored_files_pass() {
     fixture.gates_job();
     fixture.write(".mintswarm/job/inputs/issue.md", "# Issue\n");
     fixture.write(".mintswarm/job/.gitignore", "*\n");
-    fixture.write("build/target/out.o", "object\n");
+    fixture.write("build/output/out.o", "object\n");
     // an untracked .gitignore that the tracked one ignores may hide paths
     fixture.write("build/.gitignore", "*\n");
     let ran = fixture.keep("gates", "1", &[]);
