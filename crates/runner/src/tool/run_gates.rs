@@ -37,18 +37,20 @@
 //!
 //! **The round.** It deletes the stale report, reads the input and selects. It then takes the
 //! round's start and prepares the build prune (`prune`), and only then, when at least one gate
-//! runs, waits for one gate slot ([`GateSlots`]), which it holds while the gates run and no longer. Each gate runs with
-//! `bash -c` in its own process group, with stdin closed and `CARGO_INCREMENTAL=0`, its stdout
-//! and stderr on one pipe of which the last [`TAIL_LINES`] lines are kept. Its timeout counts from
-//! its own spawn: at that deadline its group is killed and it timed out. When its leader exits
-//! first, the rest of its group is killed at once, so a background child cannot hold the pipe; the
-//! leader is reaped only after the kill, so the kill never reaches a reused group id. Output still
-//! unread at the deadline (from a process that left the group) is given up after [`GRACE`].
+//! runs, waits for one gate slot ([`GateSlots`]), which it holds while the gates run and no longer.
+//! Each gate runs with `bash -c` in its own process group, with stdin closed and
+//! `CARGO_INCREMENTAL=0`, its stdout and stderr on one pipe of which the last [`TAIL_LINES`] lines
+//! are kept. Its timeout counts from its own spawn: at that deadline its group is killed and it
+//! timed out. When its leader exits first, the rest of its group is killed at once, so a background
+//! child cannot hold the pipe; the leader is reaped only after the kill, so the kill never reaches
+//! a reused group id. Output still unread at the deadline (from a process that left the group) is
+//! given up after [`GRACE`].
 //!
 //! After the gates, the round writes [`REPORT_PATH`], one [`Test`] per input gate in order, prints
 //! one line per gate (`pass`, `cached`, `FAIL`, `timeout` or `skip`), prunes outside the slot and
-//! prints the prune's line, then the `gate cache: ` line when `--cache` is given, then prints the tracked files that differ from `HEAD` after a
-//! `modified tracked files:` line, or `modified tracked files: unknown (<reason>)`.
+//! prints the prune's line, then the `gate cache: ` line when `--cache` is given, then prints the
+//! tracked files that differ from `HEAD` after a `modified tracked files:` line, or `modified
+//! tracked files: unknown (<reason>)`.
 //!
 //! **Exits.** 0 when every gate that ran passed and at least one ran, 1 otherwise, 2 when the
 //! arguments, the input or the slot settings are unusable or the slot wait reached its deadline:
@@ -115,10 +117,10 @@ const BACKOFF: (Duration, Duration) = (Duration::from_millis(5), Duration::from_
 /// The environment lookup the slot settings are read through.
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
-/// Runs the tool on `argv`, the arguments after `tool run-gates`, in the worktree root `cwd`,
-/// with a `--cache DIR` resolved against `cwd`: slot settings come from `env` and `cwd`'s `runner.yaml`, the slot directory under `slot_root`,
-/// and the build prune runs only when `prune` holds. Lines go to `stdout` and `stderr`, failures
-/// to write them ignored. Returns the exit code.
+/// Runs the tool on `argv`, the arguments after `tool run-gates`, in the worktree root `cwd`, with
+/// a `--cache DIR` resolved against `cwd`: slot settings come from `env` and `cwd`'s `runner.yaml`,
+/// the slot directory under `slot_root`, and the build prune runs only when `prune` holds. Lines go
+/// to `stdout` and `stderr`, failures to write them ignored. Returns the exit code.
 pub fn run(
     argv: &[OsString],
     cwd: &Path,
