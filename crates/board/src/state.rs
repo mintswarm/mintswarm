@@ -112,7 +112,8 @@ impl Projection {
     }
 
     /// Applies one refresh of `scope` at `now`: updates the graph, renders the items, appends
-    /// their events, and sets `generated_at` to `now` on a full refresh or a change.
+    /// their events, and sets `generated_at` to `now` on a change, and on every poll and full
+    /// re-read, which confirm the whole view even when nothing changed.
     ///
     /// The first refresh and items seen for the first time give no events.
     pub fn apply(&mut self, snapshot: Snapshot, scope: &Scope, now: u64) {
@@ -263,7 +264,7 @@ impl Projection {
             self.ring.push(event);
         }
         self.items = items;
-        if first || changed || *scope == Scope::All {
+        if first || changed || scope.reads_changed() {
             self.generated_at = Some(at);
         }
     }
@@ -389,6 +390,24 @@ mod tests {
         assert_eq!(named.issues.keys().copied().collect::<Vec<_>>(), [1, 3]);
         let full = projection.plan(&listings, &Scope::All);
         assert_eq!(full.issues.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_quiet_poll_confirms_the_view() {
+        let mut projection = Projection::new(REPO, 60, NOW);
+        projection.apply(snapshot(&[(1, "queued")]), &Scope::All, NOW);
+        let mut quiet = snapshot(&[(1, "queued")]);
+        quiet.reads = Reads::default();
+        projection.apply(quiet.clone(), &Scope::changed(), NOW + 60);
+        assert_eq!(
+            body(&projection)["generated_at"],
+            format_utc_seconds(NOW + 60)
+        );
+        projection.apply(quiet, &Scope::Named([2].into()), NOW + 90);
+        assert_eq!(
+            body(&projection)["generated_at"],
+            format_utc_seconds(NOW + 60)
+        );
     }
 
     #[test]
