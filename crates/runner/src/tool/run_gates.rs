@@ -12,7 +12,7 @@
 //! positive `timeout` in seconds, [`DEFAULT_TIMEOUT_S`] when absent. Anything else is unusable.
 //!
 //! **Selection.** The round reads `base` from `.mintswarm/job/inputs/vcs.json` and selects with
-//! [`gate_select`](super::gate_select)'s local selection on that base and `HEAD`, in-process: no
+//! [`gate_select`]'s local selection on that base and `HEAD`, in-process: no
 //! script runs and nothing is built. A selected gate runs the selection's command, its
 //! placeholders expanded; a gate the selection leaves out is skipped with the selection's reason.
 //! When there is no usable `vcs.json` or the selection fails, every gate runs, and so does a gate
@@ -21,7 +21,7 @@
 //! says how many gates run, or why every gate does.
 //!
 //! **The round.** It deletes the stale report, reads the input and selects. It then takes the
-//! round's start and prepares the build prune ([`prune`]), and only then waits for one gate slot
+//! round's start and prepares the build prune (`prune`), and only then waits for one gate slot
 //! ([`GateSlots`]), which it holds while the gates run and no longer. Each gate runs with
 //! `bash -c` in its own process group, with stdin closed and `CARGO_INCREMENTAL=0`, its stdout
 //! and stderr on one pipe of which the last [`TAIL_LINES`] lines are kept. Its timeout counts from
@@ -169,7 +169,7 @@ pub(crate) fn parse_input(bytes: &[u8]) -> Result<Vec<InputGate>, Unusable> {
         if gate.name.is_empty() || gate.command.is_empty() {
             return Err(unusable("a gate without name or command"));
         }
-        let positive = gate.timeout.as_ref().map_or(true, |timeout| {
+        let positive = gate.timeout.as_ref().is_none_or(|timeout| {
             timeout
                 .as_f64()
                 .is_some_and(|secs| secs > 0.0 && Duration::try_from_secs_f64(secs).is_ok())
