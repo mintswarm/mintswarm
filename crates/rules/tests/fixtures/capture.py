@@ -7,7 +7,7 @@ Loads `.mintswarm/dogfood/plan-approval/floor.py`, `.mintswarm/dogfood/landing/c
 `.mintswarm/dogfood/landing/facts-selftest.py` from their paths, without running their `main`, and
 writes one JSON object per line to OUT:
 
-- `dumps`: each line of `crates/domain/tests/fixtures/records.jsonl` re-dumped by `json.dumps` in
+- `dumps`: each line of `crates/rules/tests/fixtures/records.jsonl` re-dumped by `json.dumps` in
   three modes: `disk` (`indent=2` and a final newline, with `ensure_ascii` at the tool's own
   setting), `ascii` (`indent=2`, `ensure_ascii=True` and a final newline) and `canonical`
   (`sort_keys=True, ensure_ascii=False`, as `floor.py`'s `canonical`);
@@ -36,7 +36,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
 DOGFOOD = ROOT / ".mintswarm" / "dogfood"
-RECORDS = ROOT / "crates" / "domain" / "tests" / "fixtures" / "records.jsonl"
+RECORDS = ROOT / "crates" / "rules" / "tests" / "fixtures" / "records.jsonl"
 PLANS = DOGFOOD / "plan-approval" / "fixtures"
 # the tools that write their record with json.dumps's default ensure_ascii=True
 ASCII_TOOLS = {"mintswarm-keep-round"}

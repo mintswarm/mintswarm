@@ -197,21 +197,31 @@ fn needs_input_without_a_blocking_question_is_rejected() {
     );
 }
 
+/// The result-block fixtures: each case's name, its `block.yaml` and its `result.json`.
+const RESULT_BLOCKS: [(&str, &str, &str); 3] = [
+    (
+        "complete-assumptions",
+        include_str!("fixtures/result-blocks/complete-assumptions/block.yaml"),
+        include_str!("fixtures/result-blocks/complete-assumptions/result.json"),
+    ),
+    (
+        "complete-empty",
+        include_str!("fixtures/result-blocks/complete-empty/block.yaml"),
+        include_str!("fixtures/result-blocks/complete-empty/result.json"),
+    ),
+    (
+        "needs-input",
+        include_str!("fixtures/result-blocks/needs-input/block.yaml"),
+        include_str!("fixtures/result-blocks/needs-input/result.json"),
+    ),
+];
+
 #[test]
 fn each_result_block_fixture_gives_its_record() {
-    let fixtures = root().join("crates/domain/tests/fixtures/result-blocks");
-    let mut cases: Vec<PathBuf> = fs::read_dir(&fixtures)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.is_dir())
-        .collect();
-    cases.sort();
-    assert!(cases.len() >= 3, "too few result-block fixtures");
-    for case in cases {
-        let block = fs::read_to_string(case.join("block.yaml")).unwrap();
+    for (case, block, result) in RESULT_BLOCKS {
         let lines: Vec<&str> = block.trim_end_matches('\n').split('\n').collect();
-        let block: ResultBlock =
-            serde_json::from_str(&fs::read_to_string(case.join("result.json")).unwrap()).unwrap();
+        let block: ResultBlock = serde_json::from_str(result)
+            .unwrap_or_else(|error| panic!("{case}: result.json: {error}"));
         let expected = StageOutcome {
             status: block.status,
             artefact: block.artefact,
@@ -226,11 +236,11 @@ fn each_result_block_fixture_gives_its_record() {
             commit: block.commit,
             pr_title: block.pr_title,
         };
-        let captured = capture(&result_reply(&lines), 1)
-            .unwrap_or_else(|fault| panic!("{}: {fault}", case.display()));
-        assert_eq!(captured.outcome, expected, "{}", case.display());
+        let captured =
+            capture(&result_reply(&lines), 1).unwrap_or_else(|fault| panic!("{case}: {fault}"));
+        assert_eq!(captured.outcome, expected, "{case}");
         let record: StageOutcome = serde_json::from_str(&captured.record).unwrap();
-        assert_eq!(record, expected, "{}", case.display());
+        assert_eq!(record, expected, "{case}");
         assert_eq!(captured.document, DOCUMENT);
         assert_eq!(captured.characters, DOCUMENT.chars().count());
     }

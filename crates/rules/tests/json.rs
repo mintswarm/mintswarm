@@ -339,9 +339,7 @@ fn through<T: DeserializeOwned + Serialize>(line: &str) -> Json {
 
 #[test]
 fn every_record_type_is_written_as_the_python_tools_write_it() {
-    let path = manifest().join("../domain/tests/fixtures/records.jsonl");
-    let text = std::fs::read_to_string(&path).expect("the record fixtures are readable");
-    let records: Vec<&str> = text.lines().collect();
+    let records: Vec<&str> = include_str!("fixtures/records.jsonl").lines().collect();
     let lines = python("dumps");
     assert_eq!(lines.len(), records.len(), "one dumps line per record");
     let mut seen = Vec::new();
