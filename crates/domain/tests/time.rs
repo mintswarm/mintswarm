@@ -1,6 +1,8 @@
 //! The UTC calendar routine against known instants.
 
-use mintswarm_domain::time::{civil_from_days, format_utc_seconds};
+use mintswarm_domain::time::{
+    civil_from_days, days_from_civil, format_utc_seconds, parse_utc_seconds,
+};
 
 /// Seconds in a day.
 const DAY: u64 = 86_400;
@@ -31,4 +33,60 @@ fn format_utc_seconds_gives_known_instants() {
         format_utc_seconds(13_574_563_200 + DAY),
         "2400-03-01T00:00:00Z"
     );
+}
+
+#[test]
+fn days_from_civil_inverts_civil_from_days() {
+    for days in [0, 59, 19_782, 19_783, 47_541, 157_113, 2_932_896] {
+        let (year, month, day) = civil_from_days(days);
+        assert_eq!(days_from_civil(year, month, day), Some(days), "day {days}");
+    }
+    assert_eq!(days_from_civil(1969, 12, 31), None);
+    assert_eq!(days_from_civil(2023, 2, 29), None);
+    assert_eq!(days_from_civil(2024, 0, 1), None);
+    assert_eq!(days_from_civil(2024, 1, 0), None);
+}
+
+#[test]
+fn parse_utc_seconds_inverts_format_utc_seconds() {
+    for secs in [
+        0,
+        1_700_000_000,
+        1_709_210_096,
+        4_107_542_399,
+        13_574_563_200,
+    ] {
+        let text = format_utc_seconds(secs);
+        assert_eq!(parse_utc_seconds(&text), Some(secs), "{text}");
+    }
+    assert_eq!(parse_utc_seconds("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(
+        parse_utc_seconds("2024-02-29T12:34:56Z"),
+        Some(1_709_210_096)
+    );
+    assert_eq!(
+        parse_utc_seconds("2023-11-14T22:13:20Z"),
+        Some(1_700_000_000)
+    );
+}
+
+#[test]
+fn parse_utc_seconds_refuses_every_other_form() {
+    for text in [
+        "2023-11-14T22:13:20",
+        "2023-11-14T22:13:20+00:00",
+        "2023-11-14T22:13:20.5Z",
+        "2023-13-14T22:13:20Z",
+        "2023-02-30T22:13:20Z",
+        "2023-11-14T24:00:00Z",
+        "1969-12-31T23:59:59Z",
+        "2023-11-14T22:13:20Zx",
+        "2023-11-14 22:13:20Z",
+        "2023-11-14T22:60:20Z",
+        "2023-11-14T22:13:60Z",
+        "+023-11-14T22:13:20Z",
+        "",
+    ] {
+        assert_eq!(parse_utc_seconds(text), None, "{text}");
+    }
 }
