@@ -232,24 +232,29 @@ terms:
 
   - term: "component"
     definition: >-
-      A defined set of artefacts with its paths, owners and reviewers, from components in
-      config.yaml. An issue lists every component it touches.
+      A defined set of artefacts with its paths, owners and reviewers, declared in its
+      repository's file at the project's definitions location, with a name unique across the
+      project's repositories. An issue lists every component it touches.
     kind: "project"
-    see: ["profile"]
+    see: ["profile", "factory definitions"]
     refs: [".mintswarm/config.yaml"]
 
   - term: "work branch"
     definition: >-
-      The branch the factory integrates into, chosen at setup: the default branch unless set
-      otherwise.
+      The branch of a code repository that the factory integrates into, chosen per repository at
+      setup: the default branch unless set otherwise.
     kind: "project"
+    see: ["project"]
+    refs: ["crates/domain/src/setup.rs"]
 
   - term: "memory"
     aliases: ["memories"]
     definition: >-
       Something an agent learned during a job and kept for later jobs. Memories are written
-      through PRs to the mintswarm-memories branch and judged before they are served.
+      through PRs to the project's memory store, by default the mintswarm-memories branch of the
+      repository that holds its factory settings, and judged before they are served.
     kind: "project"
+    see: ["project"]
 
   - term: "dogfooding"
     aliases: ["dogfood"]
@@ -324,10 +329,11 @@ terms:
 
   - term: "glossary"
     definition: >-
-      The project's vocabulary, in .mintswarm/glossary.yaml, maintained by mintswarm: it defines
-      terms and points to where they are explained.
+      The project's vocabulary, a factory definition kept as glossary.yaml at the project's
+      definitions location (.mintswarm/glossary.yaml when the definitions are in the tree) and
+      maintained by mintswarm: it defines terms and points to where they are explained.
     kind: "project"
-    see: ["domain knowledge"]
+    see: ["domain knowledge", "factory definitions"]
     refs: [".mintswarm/glossary.yaml"]
 
   - term: "architecture"
@@ -589,3 +595,56 @@ terms:
     kind: "project"
     see: ["stage", "review round", "result record"]
     refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "project"
+    definition: >-
+      What the factory works for: one owner's code repositories, each with its repo key and work
+      branch, its trackers, the locations of its factory definitions, factory settings and
+      memory store, its decision tracker, and the runners that serve all of its repositories.
+    kind: "project"
+    see: ["factory definitions", "factory settings", "work branch", "decision tracker", "repo key", "runner"]
+    refs: ["crates/config/src/plane.rs"]
+
+  - term: "factory definitions"
+    definition: >-
+      The content that shapes the code the factory produces and is developed with it: stage
+      definitions and fragments, tenets, the glossary, components and shared paths, gate
+      commands, formatters, language packs and the ceiling. It is read at the project's
+      definitions location, which is in the tree of a repository that adopts mintswarm.
+    kind: "project"
+    see: ["project", "settings branch"]
+    not: ["factory settings"]
+
+  - term: "factory settings"
+    definition: >-
+      The content that controls how the factory behaves: approval modes and thresholds, review
+      round caps, stage agent and model choices, the tracker field mapping, trust and permission
+      grants. It is read at the project's settings location, the settings branch by default.
+    kind: "project"
+    see: ["project", "settings branch"]
+    not: ["factory definitions"]
+
+  - term: "settings branch"
+    definition: >-
+      The orphan branch mintswarm-settings, outside the source tree and outside mintswarm/*,
+      that holds a project's factory settings at its root, and by default its factory
+      definitions.
+    kind: "project"
+    see: ["factory settings", "factory definitions"]
+
+  - term: "decision tracker"
+    definition: >-
+      The one tracker of a project where every Decision issue is filed and read, whichever
+      repository or tracker the work item came from.
+    kind: "project"
+    see: ["decision", "project"]
+
+  - term: "repo key"
+    definition: >-
+      A repository's key within its project, one path component such as mintswarm--mintswarm. It
+      names the runner's store, snapshots and job refs for the repository, its directory in a
+      work root, and its file at the definitions location.
+    kind: "project"
+    see: ["project", "runner"]
+    refs: ["crates/domain/src/ids.rs"]
+    symbols: ["RepoKey"]
