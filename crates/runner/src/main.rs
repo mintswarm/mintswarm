@@ -126,7 +126,8 @@ enum Tool {
     },
     /// Check the gate paths rule and exit 1 on any finding: loads a gate's paths do not cover,
     /// unknown package names and crate reads that leave their crate, from the config given, the
-    /// tree at HEAD and the workspace members
+    /// tree at HEAD and the workspace members. A command word naming the repository root, such as
+    /// `.`, is not a load: only `**` could cover it, which would select the gate on every change
     #[command(
         name = "gate-paths",
         disable_help_flag = true,

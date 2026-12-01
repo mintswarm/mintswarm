@@ -9,7 +9,10 @@
 //! follows the load sites of every script it reaches:
 //!
 //! - a command word that is a tracked file, or a directory holding tracked files, is a load at
-//!   the site `command`; a word under `build/` is a build output and is not;
+//!   the site `command`; a word under `build/` is a build output and is not, and neither is the
+//!   root, a word such as `.` that names the repository itself: only `**` could cover it, and a
+//!   gate whose `paths` hold `**` is selected by every change, so a gate that reads the whole
+//!   tree is left undeclared instead;
 //! - a loaded Python script (`.py`, or a `#!` line naming `python`) is read for anchored `Path`
 //!   chains that end in a literal join, `spec_from_file_location` and subprocess argv entries;
 //! - a loaded shell script (`.sh`, or a `#!` line naming `sh` or `bash`) is read for `source`,

@@ -683,6 +683,30 @@ fn build_paths_are_exempt() {
 }
 
 #[test]
+fn the_root_word_is_not_a_load() {
+    // Only `**` could cover the root, and `**` would select the gate on every change, so `.` and
+    // the forms that resolve to it are exempt; a directory below the root is still held to `/**`.
+    let files = [("tools/a.py", "\n"), ("web/a.ts", "\n")];
+    for command in [
+        "black --check .",
+        "black ./",
+        "black tools/..",
+        "cd ./web && eslint .",
+    ] {
+        let expected: Vec<String> = if command.starts_with("cd") {
+            vec![line("g", "web/", "command")]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            report(&[("g", command, Some(&["tools/a.py"]))], &[], &files),
+            expected,
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn an_undeclared_gate_gives_no_finding() {
     let files = [
         (

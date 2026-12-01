@@ -475,3 +475,65 @@ fn unknown_package_names_are_findings_that_name_them() {
         ]
     );
 }
+
+#[test]
+fn a_climb_by_parent_steps_after_a_resolving_helper_is_a_finding() {
+    let source = r#"fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+fn up() -> PathBuf {
+    fixtures().parent().unwrap().parent().unwrap().parent().unwrap().parent().unwrap().join("docs/a.md")
+}
+fn inside() -> PathBuf {
+    fixtures().parent().unwrap().join("data.txt")
+}
+"#;
+    let files = [("crates/a/tests/t.rs", source), DOCS[0]];
+    assert_eq!(plain(&files), [reads("crates/a/tests/t.rs:5", "docs/a.md")]);
+}
+
+#[test]
+fn an_include_in_an_inline_test_module_is_a_test_read() {
+    let lib = r#"pub fn f() {}
+
+#[cfg(test)]
+mod tests {
+    const A: &str = include_str!("../../../docs/a.md");
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn helper() -> &'static str {
+    include_str!("../../../docs/b.md")
+}
+"#;
+    let mut files = vec![("crates/a/src/lib.rs", lib)];
+    files.extend(DOCS);
+    let globs: &[&str] = &["docs/**"];
+    assert_eq!(
+        report(&files, &[("a", globs)], &[]),
+        [
+            reads("crates/a/src/lib.rs:5", "docs/a.md"),
+            "a: crate_inputs entry docs/** is read only by tests, first at crates/a/src/lib.rs:5"
+                .to_owned(),
+            reads("crates/a/src/lib.rs:11", "docs/b.md"),
+        ]
+    );
+}
+
+#[test]
+fn a_concat_include_and_its_line_marker_in_src_are_build_reads() {
+    let lib = r#"pub const X: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/a.md"));
+pub const Y: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.bin")); // gate-inputs: docs/b.md
+"#;
+    let mut files = vec![("crates/a/src/lib.rs", lib), ("crates/a/data.bin", "\n")];
+    files.extend(DOCS);
+    let site = |line: usize, target: &str| {
+        format!(
+            "a: crates/a/src/lib.rs:{line} is a build read of {target}, not covered by its crate_inputs"
+        )
+    };
+    assert_eq!(plain(&files), [site(1, "docs/a.md"), site(2, "docs/b.md")]);
+    let globs: &[&str] = &["docs/**"];
+    assert_eq!(report(&files, &[("a", globs)], &[]), Vec::<String>::new());
+}

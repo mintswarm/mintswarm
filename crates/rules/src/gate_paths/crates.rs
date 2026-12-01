@@ -282,10 +282,25 @@ fn chain_reads(krate: &Crate<'_>, index: usize) -> (Vec<Read>, Vec<usize>) {
         } else {
             format!("{dir}/build.rs")
         };
+    let in_test = |line: &usize| {
+        scan.tests
+            .iter()
+            .any(|(first, last)| first <= line && line <= last)
+    };
+    let embeds: Vec<usize> = scan
+        .chains
+        .iter()
+        .filter(|chain| chain.include && !chain.test && source(file, dir))
+        .map(|chain| chain.line)
+        .collect();
     let mut reads = Vec::new();
     let mut unmarked = Vec::new();
     for chain in &scan.chains {
-        let build = build_script || (chain.include && source(file, dir));
+        let build = build_script || (chain.include && !chain.test && source(file, dir));
+        let helper = match &chain.start {
+            Start::Call(name) => returned(krate, index, name, 0).is_some(),
+            _ => false,
+        };
         let mut path = base(krate, index, &chain.start, 0);
         let mut joined_inside = false;
         for step in &chain.steps {
@@ -317,6 +332,24 @@ fn chain_reads(krate: &Crate<'_>, index: usize) -> (Vec<Read>, Vec<usize>) {
             joined_inside = !leaves;
             path = next;
         }
+        if helper {
+            // A marker on the chain's own lines silences it, as it silences a climbing literal.
+            let silenced = std::iter::once(chain.line)
+                .chain(chain.steps.iter().filter_map(|step| match step {
+                    Step::Join { line, .. } => Some(*line),
+                    Step::Parent => None,
+                }))
+                .any(|line| scan.markers.contains_key(&line));
+            if let Some(path) = path.filter(|path| !silenced && !inside(path, &crate_dir)) {
+                reads.push(Read {
+                    file: file.clone(),
+                    line: chain.line,
+                    target: Target::Path(path.join("/")),
+                    build,
+                });
+            }
+            continue;
+        }
         if chain.start != Start::Manifest || chain.marked {
             continue;
         }
@@ -341,7 +374,7 @@ fn chain_reads(krate: &Crate<'_>, index: usize) -> (Vec<Read>, Vec<usize>) {
                 file: file.clone(),
                 line: *line,
                 target: Target::Glob(glob.clone()),
-                build: build_script,
+                build: build_script || (embeds.contains(line) && !in_test(line)),
             });
         }
     }

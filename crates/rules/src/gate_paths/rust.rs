@@ -68,10 +68,13 @@ pub(super) struct Chain {
     pub(super) steps: Vec<Step>,
     /// Whether nothing but a closing bracket, `,` or `;` follows it.
     pub(super) whole: bool,
-    /// Whether it is a literal `include_str!` or `include_bytes!`.
+    /// Whether it is a literal `include_str!` or `include_bytes!`, or a `concat!` that is the
+    /// argument of one.
     pub(super) include: bool,
     /// For a [`Start::Manifest`] chain, whether a marker stands for the use.
     pub(super) marked: bool,
+    /// Whether it starts inside a `#[cfg(test)]` module or function.
+    pub(super) test: bool,
     /// The index of the token after it.
     end: usize,
 }
@@ -95,6 +98,8 @@ pub(super) struct Scan {
     pub(super) targets: Vec<(usize, String)>,
     /// Whether the file holds `Command::new` of an interpreter.
     pub(super) runs: bool,
+    /// The first and last lines of each `#[cfg(test)]` module or function body.
+    pub(super) tests: Vec<(usize, usize)>,
 }
 
 /// The tokens of a file and where its comments are.
@@ -115,6 +120,7 @@ pub(super) fn scan(text: &str) -> Scan {
         code: lexed.tokens.iter().map(|(_, line)| *line).collect(),
     };
     let bodies = scanner.functions();
+    let tests = scanner.tests();
     let mut claimed = HashSet::new();
     let mut chains: Vec<Chain> = Vec::new();
     for index in 0..lexed.tokens.len() {
@@ -127,6 +133,9 @@ pub(super) fn scan(text: &str) -> Scan {
         if chain.start == Start::Manifest {
             chain.marked = scanner.marked(index, &bodies);
         }
+        chain.test = tests
+            .iter()
+            .any(|(open, close)| *open < index && index < *close);
         chains.push(chain);
     }
     let functions = bodies
@@ -157,6 +166,10 @@ pub(super) fn scan(text: &str) -> Scan {
         markers: lexed.markers.clone(),
         targets,
         runs,
+        tests: tests
+            .iter()
+            .map(|(open, close)| (scanner.line(*open), scanner.line(*close)))
+            .collect(),
     }
 }
 
@@ -399,13 +412,18 @@ impl Scanner<'_> {
                     line: literal_line,
                 }]
             };
+            let embedded = index >= 3
+                && self.punct(index - 1, '(')
+                && self.punct(index - 2, '!')
+                && self.ident(index - 3, &["include_str", "include_bytes"]);
             return Some(Chain {
                 line,
                 start: Start::Manifest,
                 steps,
                 whole: !open && self.ends(close + 1),
-                include: false,
+                include: embedded,
                 marked: false,
+                test: false,
                 end: close + 1,
             });
         } else if let Some(after) = self.manifest(index) {
@@ -432,6 +450,7 @@ impl Scanner<'_> {
                 steps,
                 include: false,
                 marked: false,
+                test: false,
                 end,
             });
         } else {
@@ -450,6 +469,7 @@ impl Scanner<'_> {
             whole: self.ends(end),
             include,
             marked: false,
+            test: false,
             end,
         })
     }
@@ -506,6 +526,56 @@ impl Scanner<'_> {
                 close,
                 marked: self.marker_above(self.line(start), self.line(index)),
             });
+        }
+        out
+    }
+
+    /// The braces of each `#[cfg(test)]` item's body: a `mod NAME {…}` or a function, after any
+    /// further attributes and qualifiers.
+    fn tests(&self) -> Vec<(usize, usize)> {
+        const QUALIFIERS: [&str; 6] = ["pub", "const", "async", "unsafe", "extern", "crate"];
+        let mut out = Vec::new();
+        for index in 0..self.tokens.len() {
+            let cfg_test = self.punct(index, '#')
+                && self.punct(index + 1, '[')
+                && self.ident(index + 2, &["cfg"])
+                && self.punct(index + 3, '(')
+                && self.ident(index + 4, &["test"])
+                && self.punct(index + 5, ')')
+                && self.punct(index + 6, ']');
+            if !cfg_test {
+                continue;
+            }
+            let mut at = index + 7;
+            loop {
+                let skip = if self.punct(at, '#') && self.punct(at + 1, '[') {
+                    self.close(at + 1)
+                } else if self.punct(at, '(') && at > 0 && self.ident(at - 1, &["pub"]) {
+                    self.close(at)
+                } else if self.ident(at, &QUALIFIERS) {
+                    Some(at)
+                } else {
+                    None
+                };
+                match skip {
+                    Some(last) => at = last + 1,
+                    None => break,
+                }
+            }
+            let open = if self.ident(at, &["mod"]) && self.punct(at + 2, '{') {
+                Some(at + 2)
+            } else if self.ident(at, &["fn"]) {
+                (at + 1..self.tokens.len())
+                    .find(|at| self.punct(*at, '{') || self.punct(*at, ';'))
+                    .filter(|at| self.punct(*at, '{'))
+            } else {
+                None
+            };
+            if let Some(open) = open
+                && let Some(close) = self.close(open)
+            {
+                out.push((open, close));
+            }
         }
         out
     }
