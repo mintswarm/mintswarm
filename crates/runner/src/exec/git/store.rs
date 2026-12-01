@@ -7,7 +7,7 @@ use std::fs::{DirBuilder, Permissions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output, Stdio};
 
 use mintswarm_domain::ids::{JobId, RepoKey, RevId};
 use mintswarm_domain::probe::{Check, ProbeResult, ProbeValue, VersionRequirement};
@@ -68,6 +68,37 @@ impl Checkout {
             command.env("GIT_INDEX_FILE", index);
         }
         self.store.output_with_input(command, &name, input)
+    }
+
+    /// Run `git check-ignore -v -z --no-index --stdin` in the work tree, with the NUL-terminated
+    /// paths `input`, as [`Checkout::worktree_output`] runs a command but without literal
+    /// pathspecs, which `check-ignore` refuses for every path: the neutral command is rebuilt
+    /// without `--literal-pathspecs` and with `GIT_LITERAL_PATHSPECS` removed. `check-ignore`
+    /// accepts no pathspec magic, so a path it would read as magic fails the command. The output
+    /// is returned whatever the exit status.
+    pub(crate) fn check_ignore(&self, input: &[u8]) -> Result<Output, GitError> {
+        let neutral = self
+            .store
+            .command(["check-ignore", "-v", "-z", "--no-index", "--stdin"]);
+        let mut command = Command::new(neutral.get_program());
+        command.args(
+            neutral
+                .get_args()
+                .filter(|arg| *arg != OsStr::new("--literal-pathspecs")),
+        );
+        for (name, value) in neutral.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command
+            .env_remove("GIT_LITERAL_PATHSPECS")
+            .env("GIT_WORK_TREE", &self.top)
+            .current_dir(&self.top)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.store.output_with_input(command, "check-ignore", input)
     }
 }
 

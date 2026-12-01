@@ -604,11 +604,7 @@ fn worktree_problems(
             .flat_map(|path| path.iter().copied().chain([0]))
             .collect();
         let output = checkout
-            .worktree_output(
-                ["check-ignore", "-v", "-z", "--no-index", "--stdin"],
-                None,
-                &input,
-            )
+            .check_ignore(&input)
             .map_err(|error| git_failure(&error))?;
         let fields = split_records(&output.stdout);
         if !matches!(output.status.code(), Some(0 | 1)) || fields.len() % 4 != 0 {
