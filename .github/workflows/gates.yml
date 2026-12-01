@@ -1,11 +1,20 @@
-# Runs every entry of pipeline.gates.run in .mintswarm/config.yaml as its own check, named after the gate.
-# It runs on every PR, but a PR from a mintswarm-glossary/* branch runs none of the gates: its
-# matrix is one entry, no gates: glossary PR, whose job skips every step and succeeds, since an
-# empty matrix would fail the workflow. glossary.yml checks such a PR instead.
+# Runs entries of pipeline.gates.run in .mintswarm/config.yaml, each as its own check named after
+# the gate. A push to master runs every gate. A PR runs only the gates its change can affect:
+# gate-match.py, taken from the PR's base commit so that the change never decides its own selection,
+# matches the paths changed since the merge base against each gate's paths and pipeline.gates.run_all,
+# by the rule of mintswarm-runner tool gate-select, with no Rust build. Unselected gates are dropped
+# from the matrix and listed with their reasons in the job summary; when the base has no
+# gate-match.py or the selection fails, every gate runs. A PR from a mintswarm-glossary/* branch
+# runs none of the gates: its matrix is one entry, no gates: glossary PR, whose job skips every step
+# and succeeds, since an empty matrix would fail the workflow. glossary.yml checks such a PR instead.
+# The gates job succeeds only when the matrix job and every gate job succeeded: it is the one check
+# that stands for the whole run.
 name: gates
 
 on:
   pull_request:
+  push:
+    branches: [master]
 
 permissions:
   contents: read
@@ -24,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: yq ${{ env.YQ_VERSION }}
         uses: ./.github/actions/yq
@@ -32,7 +42,10 @@ jobs:
       - name: Read pipeline.gates.run
         id: read
         env:
+          EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -41,12 +54,41 @@ jobs:
           if [[ "$HEAD_REF" == mintswarm-glossary/* ]]; then
             glossary=true
           fi
+          # On a PR, keep only the gates the base's gate-match.py selects; anything else runs every gate.
+          everything() {
+            printf '%s\n' "Every gate runs: $1." >>"$GITHUB_STEP_SUMMARY"
+          }
+          if [ "$EVENT" != pull_request ]; then
+            everything "a $EVENT event runs every gate"
+          elif [ "$glossary" = true ]; then
+            :
+          elif ! git show "$BASE_SHA:.mintswarm/dogfood/gate-match.py" >"$RUNNER_TEMP/gate-match.py" 2>/dev/null; then
+            everything "the base commit has no .mintswarm/dogfood/gate-match.py"
+          else
+            merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+            git diff -z --name-only --no-renames "$merge_base" "$HEAD_SHA" >"$RUNNER_TEMP/changed"
+            yq -o=json -I=0 '.pipeline.gates // {}' .mintswarm/config.yaml >"$RUNNER_TEMP/gates-block.json"
+            if selection=$(python3 -I "$RUNNER_TEMP/gate-match.py" --gates "$RUNNER_TEMP/gates-block.json" --changed "$RUNNER_TEMP/changed"); then
+              skipped=$(jq -r '.gates[] | select(.run | not) | "- `\(.name)`: \(.reason)"' <<<"$selection")
+              {
+                printf 'Selected %s of %s gates for the paths changed since %s.\n' \
+                  "$(jq '[.gates[] | select(.run)] | length' <<<"$selection")" "$(jq '.gates | length' <<<"$selection")" "$merge_base"
+                if [ -n "$skipped" ]; then
+                  printf '\nSkipped:\n\n%s\n' "$skipped"
+                fi
+              } >>"$GITHUB_STEP_SUMMARY"
+              gates=$(jq -c '[.gates[] | select(.run) | {name, command, timeout}]' <<<"$selection")
+            else
+              everything "the gate selection failed"
+            fi
+          fi
           gates=$(jq -c --argjson glossary "$glossary" '
             if type != "array" or length == 0 then error("pipeline.gates.run is missing or empty") else . end
             | if $glossary then [{name: "no gates: glossary PR", command: "true", skip: true}] else map(. + {skip: false}) end
             | map(
                 if (.name | type) != "string" or .name == "" then error("a pipeline.gates.run entry has no name") else . end
                 | if .name == "gates-matrix" then error("gate name gates-matrix is reserved for this job") else . end
+                | if .name == "gates" then error("gate name gates is reserved for the aggregate job") else . end
                 | if .name == "no gates: glossary PR" and (.skip | not) then error("gate name no gates: glossary PR is reserved for a glossary PR") else . end
                 | if (.command | type) != "string" or .command == "" then error("gate \(.name) has no command") else . end
                 | (.timeout // 1800) as $t
@@ -137,3 +179,19 @@ jobs:
             echo "::error::the gate exceeded its timeout of ${GATE_TIMEOUT} s"
           fi
           exit "$status"
+
+  gates:
+    name: gates
+    needs: [matrix, gate]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every selected gate passed
+        env:
+          MATRIX: ${{ needs.matrix.result }}
+          GATE: ${{ needs.gate.result }}
+        run: |
+          set -euo pipefail
+          printf 'gates-matrix: %s, gates: %s\n' "$MATRIX" "$GATE"
+          [ "$MATRIX" = success ] && [ "$GATE" = success ]

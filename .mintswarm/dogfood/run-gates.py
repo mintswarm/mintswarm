@@ -10,25 +10,36 @@ runner prepared in .mintswarm/job/inputs/gates.json:
 
 `timeout` is in seconds and optional (default 1800).
 
-    run-gates.py              run every gate with `bash -c` and write the report
+    run-gates.py              run the selected gates with `bash -c` and write the report
     run-gates.py --verdict    the runner's verdict, read from the report; runs nothing
     run-gates.py --failures   the failed gates as plain text, for the gates agent
 
-Running the gates first deletes any stale report, then writes
-.mintswarm/job/outputs/gates.ctrf.json, a CTRF 0.3.0 report
-(https://ctrf.io): `results.tool.name` is `mintswarm-gates` and each gate is
-one test, `passed` or `failed`. Every test has `stdout`, the last 200 lines
+Running the gates first deletes any stale report, then selects the gates the
+job's change can affect: it reads `base` from .mintswarm/job/inputs/vcs.json
+and runs `bash .mintswarm/dogfood/gate-select.sh --protocol 1 --base BASE
+--head HEAD`, which prints each gate with `run` and `reason` (see
+crates/rules/src/gate_select.rs). A gate of the input that the document does
+not name runs. A missing or unusable vcs.json, or a selection that fails, does
+not parse or times out (SELECT_TIMEOUT_S, 3600 s), runs every gate; one
+`gate selection: ` line says which gates run, or why every gate does.
+
+It then writes .mintswarm/job/outputs/gates.ctrf.json, a CTRF 0.3.0 report
+(https://ctrf.io): `results.tool.name` is `mintswarm-gates` and each gate of
+the input is one test, in the input's order, `passed` or `failed`, or
+`skipped` when it was not selected: a skipped gate has duration 0, `message`
+set to the selection's reason, no `stdout`, and exit code null and timeout
+flag false in `extra["mintswarm.gate"]`. Every gate that ran has `stdout`, the last 200 lines
 of the gate's combined stdout and stderr (left out when empty), and the
 command, exit code (null on timeout), timeout flag and timeout in
 `extra["mintswarm.gate"]`. A failed gate also carries `message` (`exit code N`
 or `timed out after N s`) and `trace` (the same tail as one string); a
 timeout also has `rawStatus` `timeout`. Each gate runs in its own session,
 and on timeout its whole process group is killed. One line per gate is
-printed. Then, as the runner's own check of the tree, the tracked files that
+printed (`skip` for a skipped one). Then, as the runner's own check of the tree, the tracked files that
 differ from HEAD (`git status --porcelain --untracked-files=no`) are printed
 after a `modified tracked files:` line, one path per line (a rename or copy
 as its new path, then its original), when there are any; a failure to list
-them is printed as `modified tracked files: unknown (<reason>)`. Exits 0 when every gate passed, 1 when any failed or timed out,
+them is printed as `modified tracked files: unknown (<reason>)`. Exits 0 when every gate that ran passed and at least one ran, 1 when any failed or timed out or none ran,
 2 when the input is unusable, whatever the tree holds.
 
 The workspace's `[profile.dev]` sets `incremental = false`; every gate also
@@ -83,8 +94,10 @@ times.
 --verdict exits 0 only when the report exists and parses, is CTRF, has no
 `results.errors`, is no older than inputs/gates.json, counts as many tests as
 the input has gates (at least one) and as `results.tests` holds, names the
-input's gates in order, and every test passed with none failed or other, in
-the summary and in each test. Otherwise it prints the first unmet condition
+input's gates in order, and every test passed or was skipped, with none
+failed or other and at least one passed: in the summary, where `skipped` must
+be an integer too and `passed` and `skipped` add up to `tests`, and in each
+test, where as many have status `skipped` as the summary counts. Otherwise it prints the first unmet condition
 and exits 1. It exits 2 when the report exists but the input is unusable.
 The verdict is this, never a summary written by an agent. The runner deletes
 the report before each gates stage (see report-gates.py --clean), so a stage
@@ -114,6 +127,9 @@ from pathlib import Path
 
 JOB = Path(".mintswarm/job")
 INPUT = JOB / "inputs" / "gates.json"
+VCS = JOB / "inputs" / "vcs.json"
+GATE_SELECT = Path(".mintswarm/dogfood/gate-select.sh")
+SELECT_TIMEOUT_S = 3600
 REPORT = JOB / "outputs" / "gates.ctrf.json"
 DEFAULT_TIMEOUT_S = 1800
 TAIL_LINES = 200
@@ -233,6 +249,60 @@ def run_gate(gate: dict) -> dict:
     return test
 
 
+def select(gates: list) -> tuple:
+    """The selection for the job's change: ({name: (run, reason)}, None), or (None, why every gate runs)."""
+    try:
+        base = json.loads(VCS.read_text(encoding="utf-8"))["base"]
+        if not isinstance(base, str) or not base:
+            raise TypeError("base is not a commit")
+    except FileNotFoundError:
+        return None, f"no {VCS}"
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, f"unusable {VCS}"
+    argv = ["bash", str(GATE_SELECT), "--protocol", "1", "--base", base, "--head", "HEAD"]
+    try:
+        code, out, timed_out = run_in_session(
+            argv, SELECT_TIMEOUT_S, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+    except OSError:
+        return None, "gate-select.sh did not run"
+    if timed_out:
+        return None, f"gate-select.sh timed out after {seconds(SELECT_TIMEOUT_S)} s"
+    if code != 0:
+        return None, f"gate-select.sh exited {code}"
+    try:
+        document = json.loads(out)
+        decided = {}
+        for gate in document["gates"]:
+            name, runs, reason = gate["name"], gate["run"], gate["reason"]
+            if not isinstance(name, str) or not isinstance(runs, bool) or not isinstance(reason, str):
+                raise TypeError("a gate without name, run or reason")
+            decided[name] = (runs, reason)
+    except (ValueError, KeyError, TypeError):
+        return None, "gate-select.sh printed no selection"
+    return decided, None
+
+
+def skip_gate(gate: dict, reason: str) -> dict:
+    now = now_ms()
+    return {
+        "name": gate["name"],
+        "status": "skipped",
+        "duration": 0,
+        "start": now,
+        "stop": now,
+        "message": reason,
+        "extra": {
+            EXTRA_KEY: {
+                "command": gate["command"],
+                "exitCode": None,
+                "timedOut": False,
+                "timeoutSeconds": gate.get("timeout", DEFAULT_TIMEOUT_S),
+            }
+        },
+    }
+
+
 def run() -> int:
     REPORT.unlink(missing_ok=True)
     try:
@@ -240,16 +310,24 @@ def run() -> int:
     except InputError as exc:
         print(f"run-gates: {exc}", file=sys.stderr)
         return 2
+    decided, why = select(gates)
+    if decided is None:
+        print(f"gate selection: every gate runs ({why})")
+        decided = {}
+    chosen = [decided.get(g["name"], (True, "")) for g in gates]
+    if decided:
+        print(f"gate selection: {sum(1 for runs, _ in chosen if runs)} of {len(gates)} gates selected")
 
     start_ns = time.time_ns()
     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     start = start_ns // 1_000_000
     started = time.monotonic()
     target, reset, skipped = prepare_prune()
-    tests = [run_gate(gate) for gate in gates]
+    tests = [run_gate(gate) if runs else skip_gate(gate, reason) for gate, (runs, reason) in zip(gates, chosen)]
     duration = int((time.monotonic() - started) * 1000)
     stop = now_ms()
     passed = sum(1 for t in tests if t["status"] == "passed")
+    skipped_gates = sum(1 for t in tests if t["status"] == "skipped")
     report = {
         "reportFormat": "CTRF",
         "specVersion": "0.3.0",
@@ -261,8 +339,8 @@ def run() -> int:
             "summary": {
                 "tests": len(tests),
                 "passed": passed,
-                "failed": len(tests) - passed,
-                "skipped": 0,
+                "failed": len(tests) - passed - skipped_gates,
+                "skipped": skipped_gates,
                 "pending": 0,
                 "other": 0,
                 "start": start,
@@ -278,6 +356,8 @@ def run() -> int:
     for t in tests:
         if t["status"] == "passed":
             state = "pass"
+        elif t["status"] == "skipped":
+            state = "skip"
         elif t.get("rawStatus") == "timeout":
             state = "timeout"
         else:
@@ -285,7 +365,7 @@ def run() -> int:
         print(f"{state:7} {t['name']} ({t['duration'] / 1000:.1f}s)")
     print(prune(target, start_ns, reset) if target else f"build prune: skipped ({skipped})")
     report_modified_tracked_files()
-    return 0 if passed == len(tests) else 1
+    return 0 if passed >= 1 and passed + skipped_gates == len(tests) else 1
 
 
 def target_directory() -> tuple:
@@ -636,7 +716,7 @@ def unmet_condition():
     if not isinstance(summary, dict) or not isinstance(tests, list):
         return "the report has no results.summary or results.tests"
     counts = {}
-    for key in ("tests", "passed", "failed", "other"):
+    for key in ("tests", "passed", "failed", "skipped", "other"):
         value = summary.get(key)
         if not isinstance(value, int) or isinstance(value, bool):
             return f"summary.{key} is not an integer"
@@ -656,13 +736,20 @@ def unmet_condition():
     expected = [g["name"] for g in gates]
     if names != expected:
         return f"results.tests names {names}, the input has {expected}"
-    if counts["passed"] != counts["tests"]:
-        return f"summary.passed is {counts['passed']} of {counts['tests']}"
+    if counts["passed"] + counts["skipped"] != counts["tests"]:
+        if counts["skipped"] == 0:
+            return f"summary.passed is {counts['passed']} of {counts['tests']}"
+        return f"summary.passed is {counts['passed']} and summary.skipped is {counts['skipped']} of {counts['tests']}"
     if counts["failed"] != 0 or counts["other"] != 0:
         return f"summary.failed is {counts['failed']}, summary.other is {counts['other']}"
+    if counts["passed"] < 1:
+        return "summary.passed is 0: no gate ran"
     for test in tests:
-        if test.get("status") != "passed":
+        if test.get("status") not in ("passed", "skipped"):
             return f"test {test['name']} has status {test.get('status')!r}"
+    marked = sum(1 for test in tests if test.get("status") == "skipped")
+    if marked != counts["skipped"]:
+        return f"results.tests holds {marked} skipped tests, summary.skipped is {counts['skipped']}"
     return None
 
 

@@ -4,8 +4,9 @@
 //! [`Report`] is the one definition of the report's shape: its fields are declared in the order
 //! `run-gates.py` writes its keys, so a report serialised with `serde_json::to_string_pretty`
 //! and a trailing newline has the bytes `run-gates.py` writes, as long as every string is ASCII.
-//! Unknown keys are rejected. Each gate is one [`Test`], `passed` or `failed`, with the gate's
-//! command, exit code and timeout under [`EXTRA_KEY`] in its `extra`.
+//! Unknown keys are rejected. Each gate is one [`Test`], `passed` or `failed`, or `skipped` when
+//! the gate selection left it out, with the gate's command, exit code and timeout under
+//! [`EXTRA_KEY`] in its `extra`.
 //!
 //! The verdict and [`failures`] do not decode into these types: they walk the parsed JSON
 //! condition by condition, as `run-gates.py --verdict` and `--failures` do, so a report the strict
@@ -75,13 +76,13 @@ pub struct Tool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Summary {
-    /// How many gates ran.
+    /// How many gates the round has, run or skipped.
     pub tests: u64,
     /// How many passed.
     pub passed: u64,
     /// How many failed or timed out.
     pub failed: u64,
-    /// How many were skipped; the gate runner writes 0.
+    /// How many the gate selection left out.
     pub skipped: u64,
     /// How many are pending; the gate runner writes 0.
     pub pending: u64,
@@ -101,7 +102,7 @@ pub struct Summary {
 pub struct Test {
     /// The gate's name.
     pub name: String,
-    /// `passed` or `failed`.
+    /// `passed`, `failed`, or `skipped` for a gate the selection left out.
     pub status: Status,
     /// How long the gate ran, in milliseconds.
     pub duration: u64,
@@ -112,7 +113,8 @@ pub struct Test {
     /// The last lines of the gate's combined output; absent when it printed nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdout: Option<Vec<String>>,
-    /// Why a failed gate failed: `exit code N` or `timed out after N s`.
+    /// Why a failed gate failed, `exit code N` or `timed out after N s`, or why a skipped gate
+    /// was left out, the selection's reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// A failed gate's output lines as one string; absent when it printed nothing.
@@ -140,7 +142,7 @@ pub struct Extra {
 pub struct GateExtra {
     /// The command the gate ran with `bash -c`.
     pub command: String,
-    /// The command's exit code; `null` when it timed out.
+    /// The command's exit code; `null` when it timed out or was skipped.
     pub exit_code: Option<i64>,
     /// Whether the gate timed out.
     pub timed_out: bool,

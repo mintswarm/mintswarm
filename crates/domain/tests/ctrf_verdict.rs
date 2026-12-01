@@ -27,6 +27,7 @@ fn ctrf(statuses: &[(&str, &str)]) -> Value {
         })
         .collect();
     let passed = statuses.iter().filter(|(_, s)| *s == "passed").count();
+    let skipped = statuses.iter().filter(|(_, s)| *s == "skipped").count();
     json!({
         "reportFormat": "CTRF",
         "specVersion": "0.3.0",
@@ -38,8 +39,8 @@ fn ctrf(statuses: &[(&str, &str)]) -> Value {
             "summary": {
                 "tests": tests.len(),
                 "passed": passed,
-                "failed": tests.len() - passed,
-                "skipped": 0,
+                "failed": tests.len() - passed - skipped,
+                "skipped": skipped,
                 "pending": 0,
                 "other": 0,
                 "start": 1,
@@ -200,7 +201,7 @@ fn report_without_summary_or_tests_fails() {
 
 #[test]
 fn count_not_an_integer_fails() {
-    for key in ["tests", "passed", "failed", "other"] {
+    for key in ["tests", "passed", "failed", "skipped", "other"] {
         for value in [json!(true), json!(2.0), json!("2"), json!(null)] {
             let mut report = passing();
             report["results"]["summary"][key] = value.clone();
@@ -375,7 +376,7 @@ fn summary_failed_or_other_fails() {
 
 #[test]
 fn test_status_not_passed_fails() {
-    for status in [json!("failed"), json!("skipped"), json!(null), json!(true)] {
+    for status in [json!("failed"), json!("pending"), json!(null), json!(true)] {
         let mut report = passing();
         report["results"]["tests"][1]["status"] = status;
         assert_failed(&judge(&report, &gates_input(&TWO)), Condition::TestStatus);
@@ -388,6 +389,65 @@ fn test_status_not_passed_fails() {
     assert_failed(
         &judge(&no_status, &gates_input(&TWO)),
         Condition::TestStatus,
+    );
+}
+
+// --- skipped gates ------------------------------------------------------------------------------
+
+const THREE: [&str; 3] = ["whitespace", "agents-drift", "rust-test"];
+
+#[test]
+fn skipped_gates_pass_when_the_rest_passed() {
+    let report = ctrf(&[
+        ("whitespace", "passed"),
+        ("agents-drift", "skipped"),
+        ("rust-test", "passed"),
+    ]);
+    assert_passed(&judge(&report, &gates_input(&THREE)));
+}
+
+#[test]
+fn a_failed_gate_beside_a_skipped_one_fails() {
+    let got = judge(
+        &ctrf(&[
+            ("whitespace", "passed"),
+            ("agents-drift", "skipped"),
+            ("rust-test", "failed"),
+        ]),
+        &gates_input(&THREE),
+    );
+    assert_failed(&got, Condition::PassedCount);
+    let Verdict::Failed { reason, .. } = got else {
+        unreachable!()
+    };
+    assert_eq!(reason, "summary.passed is 1 and summary.skipped is 1 of 3");
+}
+
+#[test]
+fn every_gate_skipped_fails() {
+    let got = judge(
+        &ctrf(&[("whitespace", "skipped"), ("agents-drift", "skipped")]),
+        &gates_input(&TWO),
+    );
+    assert_failed(&got, Condition::NonePassed);
+    let Verdict::Failed { reason, .. } = got else {
+        unreachable!()
+    };
+    assert_eq!(reason, "summary.passed is 0: no gate ran");
+}
+
+#[test]
+fn a_skipped_test_the_summary_counts_as_passed_fails() {
+    let mut report = passing();
+    report["results"]["tests"][1]["status"] = json!("skipped");
+    let got = judge(&report, &gates_input(&TWO));
+    assert_failed(&got, Condition::SkippedCount);
+    let Verdict::Failed { reason, .. } = got else {
+        unreachable!()
+    };
+    assert_eq!(
+        reason,
+        "results.tests holds 1 skipped tests, summary.skipped is 0"
     );
 }
 

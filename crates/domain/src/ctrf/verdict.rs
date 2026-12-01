@@ -140,7 +140,7 @@ pub enum Condition {
     ResultsErrors,
     /// `results.summary` is not an object or `results.tests` not a list.
     NoSummaryOrTests,
-    /// One of the summary's `tests`, `passed`, `failed` and `other` is not an integer.
+    /// One of the summary's `tests`, `passed`, `failed`, `skipped` and `other` is not an integer.
     CountNotInteger,
     /// The report is older than its input.
     Stale,
@@ -150,12 +150,16 @@ pub enum Condition {
     TestCount,
     /// `results.tests` does not name the input's gates in order.
     Names,
-    /// `summary.passed` is short of `summary.tests`.
+    /// `summary.passed` and `summary.skipped` add up to less or more than `summary.tests`.
     PassedCount,
     /// `summary.failed` or `summary.other` is not 0.
     FailedOrOther,
-    /// A test's status is not `passed`.
+    /// `summary.passed` is 0: every gate was skipped.
+    NonePassed,
+    /// A test's status is neither `passed` nor `skipped`.
     TestStatus,
+    /// The tests with status `skipped` are not as many as `summary.skipped`.
+    SkippedCount,
 }
 
 /// A gates round's verdict.
@@ -203,14 +207,17 @@ impl Verdict {
 /// 1. the report exists, reads as UTF-8 and parses;
 /// 2. it is an object with `reportFormat` `CTRF`, `results` is an object without `errors`, with
 ///    an object `summary` and a list `tests`;
-/// 3. the summary's `tests`, `passed`, `failed` and `other` are integers (not booleans or floats);
+/// 3. the summary's `tests`, `passed`, `failed`, `skipped` and `other` are integers (not booleans
+///    or floats);
 /// 4. only then is the input read: an unusable input gives [`Verdict::Unusable`];
 /// 5. the report is no older than its input; a failed stat gives [`Verdict::Unusable`];
 /// 6. `summary.tests` is the input's gate count and the length of `results.tests`;
 /// 7. `results.tests` names the input's gates in order (a missing name, or a test that is not an
 ///    object, reads as `null`; names compare as Python compares them);
-/// 8. every test passed, in the summary (`passed` is `tests`, `failed` and `other` are 0) and in
-///    each test's `status`.
+/// 8. every test passed or was skipped and at least one passed, in the summary (`passed` and
+///    `skipped` add up to `tests`, `failed` and `other` are 0, `passed` is at least 1) and in each
+///    test's `status`, `passed` or `skipped`;
+/// 9. as many tests have status `skipped` as `summary.skipped` counts.
 #[must_use]
 pub fn verdict(report: ReportFile<'_>, input: InputFile<'_>, freshness: Freshness<'_>) -> Verdict {
     match unmet(report, input, freshness) {
@@ -281,10 +288,10 @@ fn unmet(report: ReportFile<'_>, input: InputFile<'_>, freshness: Freshness<'_>)
             "the report has no results.summary or results.tests",
         );
     };
-    let mut counts = [0_i128; 4];
+    let mut counts = [0_i128; 5];
     for (count, key) in counts
         .iter_mut()
-        .zip(["tests", "passed", "failed", "other"])
+        .zip(["tests", "passed", "failed", "skipped", "other"])
     {
         match summary.get(key).and_then(integer) {
             Some(value) => *count = value,
@@ -296,7 +303,7 @@ fn unmet(report: ReportFile<'_>, input: InputFile<'_>, freshness: Freshness<'_>)
             }
         }
     }
-    let [count, passed, failed, other] = counts;
+    let [count, passed, failed, skipped, other] = counts;
 
     let gates = match input {
         InputFile::Unreadable(reason) => return Err(InputError::new(reason).to_string()),
@@ -351,11 +358,13 @@ fn unmet(report: ReportFile<'_>, input: InputFile<'_>, freshness: Freshness<'_>)
             ),
         );
     }
-    if passed != count {
-        return fail(
-            Condition::PassedCount,
-            format!("summary.passed is {passed} of {count}"),
-        );
+    if passed + skipped != count {
+        let reason = if skipped == 0 {
+            format!("summary.passed is {passed} of {count}")
+        } else {
+            format!("summary.passed is {passed} and summary.skipped is {skipped} of {count}")
+        };
+        return fail(Condition::PassedCount, reason);
     }
     if failed != 0 || other != 0 {
         return fail(
@@ -363,9 +372,12 @@ fn unmet(report: ReportFile<'_>, input: InputFile<'_>, freshness: Freshness<'_>)
             format!("summary.failed is {failed}, summary.other is {other}"),
         );
     }
+    if passed < 1 {
+        return fail(Condition::NonePassed, "summary.passed is 0: no gate ran");
+    }
     for test in tests {
         let status = test.get("status");
-        if status.and_then(Value::as_str) != Some("passed") {
+        if !matches!(status.and_then(Value::as_str), Some("passed" | "skipped")) {
             let name = test.get("name").map_or_else(|| repr(&Value::Null), py_str);
             let status = repr(status.unwrap_or(&Value::Null));
             return fail(
@@ -373,6 +385,16 @@ fn unmet(report: ReportFile<'_>, input: InputFile<'_>, freshness: Freshness<'_>)
                 format!("test {name} has status {status}"),
             );
         }
+    }
+    let marked = tests
+        .iter()
+        .filter(|test| test.get("status").and_then(Value::as_str) == Some("skipped"))
+        .count() as i128;
+    if marked != skipped {
+        return fail(
+            Condition::SkippedCount,
+            format!("results.tests holds {marked} skipped tests, summary.skipped is {skipped}"),
+        );
     }
     Ok(None)
 }

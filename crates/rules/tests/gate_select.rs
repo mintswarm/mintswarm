@@ -287,3 +287,140 @@ fn load_reports_the_tree() {
     );
     assert!(message(format!("{PIPELINE}bogus: 1\n").as_bytes()).starts_with("config: "));
 }
+
+// --- the coarse gate paths of the repository's config -------------------------------------------
+
+/// A copy of `.mintswarm/config.yaml`'s `pipeline.gates` block, so that the selection cases read
+/// no live repository file.
+const COARSE: &str = include_str!("fixtures/gate_select/coarse-gates.yaml");
+
+/// The cargo gates on Rust code.
+const RUST_GATES: [&str; 9] = [
+    "rust-format",
+    "rust-lint",
+    "rust-test",
+    "rust-test-postgres",
+    "schemas-drift",
+    "tenet-imports",
+    "save-output-selftest-rust",
+    "msw-vcs-selftest-rust",
+    "plan-approval-selftest-rust",
+];
+
+/// The TypeScript gates.
+const TYPESCRIPT_GATES: [&str; 4] = [
+    "typescript-typecheck",
+    "typescript-lint",
+    "typescript-format",
+    "typescript-test",
+];
+
+/// The selection the coarse fixture gives for `changed`.
+fn coarse(changed: &[&str]) -> Selection {
+    let config = load(COARSE.as_bytes()).expect("the coarse fixture loads");
+    select(Gates::from(&config), &strings(changed), Mode::Diff).expect("a selection")
+}
+
+/// The names of the gates that run.
+fn running(selection: &Selection) -> Vec<&str> {
+    selection
+        .gates
+        .iter()
+        .filter(|gate| gate.run)
+        .map(|gate| gate.name.as_str())
+        .collect()
+}
+
+#[test]
+fn every_coarse_gate_but_glossary_check_declares_paths() {
+    let config = load(COARSE.as_bytes()).expect("the coarse fixture loads");
+    let view = Gates::from(&config);
+    for name in RUST_GATES.iter().chain(&TYPESCRIPT_GATES) {
+        assert!(
+            view.run.iter().any(|gate| gate.name == *name),
+            "{name} is a gate"
+        );
+    }
+    let undeclared: Vec<&str> = view
+        .run
+        .iter()
+        .filter(|gate| gate.paths.is_none())
+        .map(|gate| gate.name.as_str())
+        .collect();
+    assert_eq!(undeclared, ["glossary-check"]);
+}
+
+#[test]
+fn a_web_only_change_selects_no_rust_gate() {
+    let selection = coarse(&["web/apps/ui/src/a.tsx"]);
+    let running = running(&selection);
+    for name in RUST_GATES {
+        assert!(!running.contains(&name), "{name} runs for a web/ change");
+    }
+    for name in TYPESCRIPT_GATES {
+        assert!(
+            running.contains(&name),
+            "{name} does not run for a web/ change"
+        );
+    }
+}
+
+#[test]
+fn a_docs_only_change_selects_no_rust_or_typescript_gate() {
+    let selection = coarse(&["docs/guide.md"]);
+    let running = running(&selection);
+    for name in RUST_GATES.iter().chain(&TYPESCRIPT_GATES) {
+        assert!(!running.contains(name), "{name} runs for a docs/ change");
+    }
+    assert!(running.contains(&"glossary-check"));
+    assert!(running.contains(&"whitespace"));
+}
+
+#[test]
+fn every_run_all_entry_selects_every_gate() {
+    let config = load(COARSE.as_bytes()).expect("the coarse fixture loads");
+    let mut shared = config.run_all().to_vec();
+    assert!(shared.iter().any(|path| path == ".mintswarm/config.yaml"));
+    shared.push(".mintswarm/config.yaml".to_owned());
+    for path in &shared {
+        let selection = coarse(&[path.as_str()]);
+        for gate in &selection.gates {
+            assert!(gate.run, "{} does not run for {path}", gate.name);
+            assert_eq!(gate.reason, format!("shared input changed: {path}"));
+        }
+    }
+}
+
+#[test]
+fn every_file_a_rust_test_reads_outside_crates_selects_the_rust_gates() {
+    for path in [
+        "api/proto/mintswarm/watch/v1/watch.proto",
+        "packaging/systemd/mintswarm-runner.service",
+        "packaging/launchd/mintswarm-runner.plist",
+        "defaults/activity/rules.yaml",
+        "docs/architecture/metrics.md",
+        "docs/architecture/authentication.md",
+        ".mintswarm/stages.md",
+        ".mintswarm/tenets.yaml",
+        ".mintswarm/tenets/rust.yaml",
+        ".claude/agents/msw-gates.md",
+        ".mintswarm/dogfood/plan-approval/floor.py",
+        ".dockerignore",
+        "rustfmt.toml",
+    ] {
+        let selection = coarse(&[path]);
+        let running = running(&selection);
+        for name in ["rust-test", "rust-lint", "rust-test-postgres"] {
+            assert!(running.contains(&name), "{name} does not run for {path}");
+        }
+    }
+}
+
+/// The fixture carries the live config's gates: a `paths` change updates both.
+#[test]
+fn the_coarse_gates_fixture_matches_the_live_config() {
+    let fixture = load(COARSE.as_bytes()).expect("the coarse fixture loads");
+    let live = load(include_bytes!("../../../.mintswarm/config.yaml")).expect("the config loads");
+    assert_eq!(fixture.gates(), live.gates());
+    assert_eq!(fixture.run_all(), live.run_all());
+}

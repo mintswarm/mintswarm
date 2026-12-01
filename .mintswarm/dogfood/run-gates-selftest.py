@@ -40,6 +40,16 @@ otherwise no case runs and the self-test fails. The cases:
        nothing is removed
     6  a round outside any Cargo workspace, in a system temporary directory,
        prints `build prune: skipped (no Cargo workspace`
+    7  in-process, with select patched to leave one of three gates out, the
+       report has 2 passed and 1 skipped test, the skipped one with the
+       selection's reason, status `skipped` and exit code null, and the
+       verdict passes
+    8  in-process, with a vcs.json naming a base and no gate-select.sh in the
+       fixture, the selection fails and every gate runs
+    9  in-process, with select patched to leave every gate out, the round
+       exits 1 and the verdict fails: no gate ran
+
+Every case but 7 to 9 runs without a vcs.json, so the round runs every gate.
 
 When the fixture's filesystem records no access times (a `noatime` mount),
 cases 2 and 3 run in skip mode instead: each round must print
@@ -199,12 +209,14 @@ def load_module():
     return module
 
 
-def run_in_process(fixture: Fixture, commands: list, **patches) -> tuple:
-    """Run run-gates.py's round in this process with module attributes patched; return (code, stdout)."""
+def run_in_process(fixture: Fixture, commands: list, entry: str = "run", **patches) -> tuple:
+    """Run run-gates.py's round, or another entry such as `verdict`, in this process with module
+    attributes patched; return (code, stdout). The entry `verdict` writes no gates.json."""
     module = load_module()
     for name, value in patches.items():
         setattr(module, name, value)
-    fixture.gates(commands)
+    if entry == "run":
+        fixture.gates(commands)
     saved_cwd, saved_env, env = os.getcwd(), dict(os.environ), child_env()
     out = io.StringIO()
     try:
@@ -212,12 +224,16 @@ def run_in_process(fixture: Fixture, commands: list, **patches) -> tuple:
         os.environ.clear()
         os.environ.update(env)
         with contextlib.redirect_stdout(out):
-            code = module.run()
+            code = getattr(module, entry)()
     finally:
         os.chdir(saved_cwd)
         os.environ.clear()
         os.environ.update(saved_env)
     return code, out.getvalue()
+
+
+def report_of(fixture: Fixture) -> dict:
+    return json.loads((fixture.root / ".mintswarm" / "job" / "outputs" / "gates.ctrf.json").read_text(encoding="utf-8"))
 
 
 def case_empty_target(fixture: Fixture) -> None:
@@ -401,6 +417,52 @@ def case_no_workspace(_: Fixture) -> None:
         shutil.rmtree(outside, ignore_errors=True)
 
 
+def case_selected(fixture: Fixture) -> None:
+    reason = "not affected: no changed path matches its paths"
+    chosen = {
+        "gate-0": (True, "no paths declared"),
+        "gate-1": (False, reason),
+        "gate-2": (True, "affected: a matches **"),
+    }
+    code, output = run_in_process(fixture, ["true", "false", "true"], select=lambda gates: (chosen, None))
+    expect(code == 0, f"the round exited {code}:\n{output}")
+    expect("gate selection: 2 of 3 gates selected" in output, output)
+    expect(re.search(r"^skip\s+gate-1 ", output, re.MULTILINE), output)
+    report = report_of(fixture)
+    summary = report["results"]["summary"]
+    expect((summary["tests"], summary["passed"], summary["failed"], summary["skipped"]) == (3, 2, 0, 1), summary)
+    skipped = report["results"]["tests"][1]
+    expect(skipped["name"] == "gate-1" and skipped["status"] == "skipped", skipped)
+    expect(skipped["message"] == reason and skipped["duration"] == 0 and "stdout" not in skipped, skipped)
+    gate = skipped["extra"]["mintswarm.gate"]
+    expect(gate["exitCode"] is None and gate["timedOut"] is False and gate["command"] == "false", gate)
+    code, output = run_in_process(fixture, [], entry="verdict")
+    expect(code == 0 and output.strip() == "gates passed", f"the verdict exited {code}: {output}")
+
+
+def case_selection_fails(fixture: Fixture) -> None:
+    vcs = fixture.root / ".mintswarm" / "job" / "inputs" / "vcs.json"
+    vcs.write_text(json.dumps({"base": "0" * 40}) + "\n", encoding="utf-8")
+    try:
+        code, output = run_in_process(fixture, ["true", "true"])
+    finally:
+        vcs.unlink()
+    expect(code == 0, f"the round exited {code}:\n{output}")
+    expect("gate selection: every gate runs (gate-select.sh exited" in output, output)
+    summary = report_of(fixture)["results"]["summary"]
+    expect((summary["passed"], summary["skipped"]) == (2, 0), summary)
+
+
+def case_nothing_selected(fixture: Fixture) -> None:
+    reason = "not affected: no changed path matches its paths"
+    code, output = run_in_process(
+        fixture, ["true", "true"], select=lambda gates: ({g["name"]: (False, reason) for g in gates}, None)
+    )
+    expect(code == 1, f"the round exited {code}, expected 1:\n{output}")
+    code, output = run_in_process(fixture, [], entry="verdict")
+    expect(code == 1 and "no gate ran" in output, f"the verdict exited {code}: {output}")
+
+
 CASES = [
     ("a round on an empty target writes no incremental cache", case_empty_target),
     ("a round prunes the units it did not use", case_prune),
@@ -408,6 +470,9 @@ CASES = [
     ("without access times the prune is skipped", case_no_atime),
     ("a held .cargo-lock skips the profile", case_lock_held),
     ("outside a Cargo workspace the prune is skipped", case_no_workspace),
+    ("unselected gates are reported as skipped and the verdict passes", case_selected),
+    ("a failing selection runs every gate", case_selection_fails),
+    ("a round that skips every gate fails", case_nothing_selected),
 ]
 
 
