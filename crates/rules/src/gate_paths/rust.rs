@@ -75,6 +75,9 @@ pub(super) struct Chain {
     pub(super) marked: bool,
     /// Whether it starts inside a `#[cfg(test)]` module or function.
     pub(super) test: bool,
+    /// The line of the marker on its start's line, or else on the run of comment-only lines
+    /// directly above its statement, if one sits there.
+    pub(super) marker: Option<usize>,
     /// The index of the token after it.
     end: usize,
 }
@@ -133,6 +136,7 @@ pub(super) fn scan(text: &str) -> Scan {
         if chain.start == Start::Manifest {
             chain.marked = scanner.marked(index, &bodies);
         }
+        chain.marker = scanner.statement_marker(index);
         chain.test = tests
             .iter()
             .any(|(open, close)| *open < index && index < *close);
@@ -424,6 +428,7 @@ impl Scanner<'_> {
                 include: embedded,
                 marked: false,
                 test: false,
+                marker: None,
                 end: close + 1,
             });
         } else if let Some(after) = self.manifest(index) {
@@ -451,6 +456,7 @@ impl Scanner<'_> {
                 include: false,
                 marked: false,
                 test: false,
+                marker: None,
                 end,
             });
         } else {
@@ -470,6 +476,7 @@ impl Scanner<'_> {
             include,
             marked: false,
             test: false,
+            marker: None,
             end,
         })
     }
@@ -486,20 +493,39 @@ impl Scanner<'_> {
     /// Whether a marker sits on a comment-only line in `from..to`, or on the run of comment-only
     /// lines directly above `from`.
     fn marker_above(&self, from: usize, to: usize) -> bool {
+        self.marker_line_above(from, to).is_some()
+    }
+
+    /// The line of the marker [`Self::marker_above`] finds, if any.
+    fn marker_line_above(&self, from: usize, to: usize) -> Option<usize> {
         let comment_only =
             |line: usize| self.lexed.comments.contains(&line) && !self.code.contains(&line);
-        let marker = |line: usize| self.lexed.markers.contains_key(&line) && comment_only(line);
-        if (from..to).any(marker) {
-            return true;
+        let marker = |line: &usize| self.lexed.markers.contains_key(line) && comment_only(*line);
+        if let Some(line) = (from..to).find(marker) {
+            return Some(line);
         }
         let mut line = from;
         while line > 1 && comment_only(line - 1) {
             line -= 1;
-            if marker(line) {
-                return true;
+            if marker(&line) {
+                return Some(line);
             }
         }
-        false
+        None
+    }
+
+    /// The line of the marker on the line of the token at `index`, or else on the run of
+    /// comment-only lines directly above its statement.
+    fn statement_marker(&self, index: usize) -> Option<usize> {
+        let line = self.line(index);
+        if self.lexed.markers.contains_key(&line) {
+            return Some(line);
+        }
+        let start = (0..index)
+            .rev()
+            .find(|at| self.punct(*at, ';') || self.punct(*at, '{') || self.punct(*at, '}'))
+            .map_or(0, |at| at + 1);
+        self.marker_line_above(self.line(start), self.line(start))
     }
 
     /// The functions with a body, each with whether a marker stands above it.
@@ -609,15 +635,7 @@ impl Scanner<'_> {
     /// Whether a marker stands for the use at `index`: on its line, above its statement, or
     /// above a function whose body holds it.
     fn marked(&self, index: usize, bodies: &[Body]) -> bool {
-        let line = self.line(index);
-        if self.lexed.markers.contains_key(&line) {
-            return true;
-        }
-        let start = (0..index)
-            .rev()
-            .find(|at| self.punct(*at, ';') || self.punct(*at, '{') || self.punct(*at, '}'))
-            .map_or(0, |at| at + 1);
-        self.marker_above(self.line(start), self.line(start))
+        self.statement_marker(index).is_some()
             || bodies
                 .iter()
                 .any(|body| body.marked && body.open < index && index < body.close)

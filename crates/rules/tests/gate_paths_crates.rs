@@ -522,9 +522,13 @@ fn helper() -> &'static str {
 }
 
 #[test]
-fn a_concat_include_and_its_line_marker_in_src_are_build_reads() {
+fn a_concat_include_and_its_markers_in_src_are_build_reads() {
     let lib = r#"pub const X: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/a.md"));
 pub const Y: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.bin")); // gate-inputs: docs/b.md
+/// An embed whose marker sits above its statement.
+// gate-inputs: docs/c.md
+pub const Z: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.bin"));
 "#;
     let mut files = vec![("crates/a/src/lib.rs", lib), ("crates/a/data.bin", "\n")];
     files.extend(DOCS);
@@ -533,7 +537,14 @@ pub const Y: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.b
             "a: crates/a/src/lib.rs:{line} is a build read of {target}, not covered by its crate_inputs"
         )
     };
-    assert_eq!(plain(&files), [site(1, "docs/a.md"), site(2, "docs/b.md")]);
+    assert_eq!(
+        plain(&files),
+        [
+            site(1, "docs/a.md"),
+            site(2, "docs/b.md"),
+            site(4, "docs/c.md")
+        ]
+    );
     let globs: &[&str] = &["docs/**"];
     assert_eq!(report(&files, &[("a", globs)], &[]), Vec::<String>::new());
 }

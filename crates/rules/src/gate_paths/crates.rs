@@ -291,7 +291,7 @@ fn chain_reads(krate: &Crate<'_>, index: usize) -> (Vec<Read>, Vec<usize>) {
         .chains
         .iter()
         .filter(|chain| chain.include && !chain.test && source(file, dir))
-        .map(|chain| chain.line)
+        .filter_map(|chain| chain.marker)
         .collect();
     let mut reads = Vec::new();
     let mut unmarked = Vec::new();
