@@ -48,9 +48,9 @@
 //! file or directory it cannot read, is one `check sync: ` line on stderr, exit 2 and nothing on
 //! stdout.
 //!
-//! The agent format is the dogfood renderer's Claude format: frontmatter with the header line, `name`,
-//! the quoted `description`, the `tools` the capabilities give in a fixed order and the tier's
-//! Claude `model`, then the body with its fragments spliced in.
+//! The agent format is the dogfood renderer's Claude format: frontmatter with the header line,
+//! `name`, the quoted `description`, the `tools` the capabilities give in a fixed order and the
+//! tier's Claude `model`, then the body with its fragments spliced in.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -311,13 +311,15 @@ fn rendering(
         let committed = String::from_utf8_lossy(&read(&path)?).into_owned();
         let sources = sources(given, frontmatter);
         let header = committed.split('\n').nth(1).unwrap_or("");
+        let lead = format!("{HEADER_START}{sources}{HEADER_BY}");
         let Some(generator) = header
-            .strip_prefix(&format!("{HEADER_START}{sources}{HEADER_BY}"))
+            .strip_prefix(&lead)
             .and_then(|rest| rest.strip_suffix(HEADER_END))
             .filter(|generator| !generator.is_empty())
         else {
+            let expected = format!("{lead}<generator>{HEADER_END}");
             report.agents.push(format!(
-                "agents: {}: line 2 is not `{HEADER_START}{sources}{HEADER_BY}<generator>{HEADER_END}`",
+                "agents: {}: line 2 is not `{expected}`",
                 path.display()
             ));
             continue;
