@@ -490,3 +490,48 @@ fn every_file_a_rust_test_reads_outside_crates_selects_the_rust_gates() {
         }
     }
 }
+
+/// The Python gates whose paths come from the audit of their scripts' load closures; none of them
+/// lists a path under `crates/github/`.
+const AUDITED_PYTHON_GATES: [&str; 19] = [
+    "agents-drift",
+    "packs-check",
+    "packs-selftest",
+    "save-output-selftest",
+    "msw-vcs-selftest",
+    "plan-approval-selftest",
+    "decomposition-approval-selftest",
+    "landing-floor-selftest",
+    "landing-facts-selftest",
+    "landing-judgement-selftest",
+    "landing-decision-selftest",
+    "github-selftest",
+    "ancestor-decisions-selftest",
+    "readiness-selftest",
+    "dependencies-selftest",
+    "dependencies-prefetch-selftest",
+    "commit-selftest",
+    "gate-select-selftest",
+    "run-gates-selftest",
+];
+
+#[test]
+fn a_github_crate_change_selects_no_audited_python_gate() {
+    let config = load(COARSE.as_bytes()).expect("the coarse fixture loads");
+    let view = Gates::from(&config);
+    for name in AUDITED_PYTHON_GATES {
+        assert!(
+            view.run.iter().any(|gate| gate.name == name),
+            "{name} is a gate"
+        );
+    }
+    let selection = coarse(&["crates/github/src/lib.rs"]);
+    let running = running(&selection);
+    for name in AUDITED_PYTHON_GATES {
+        assert!(
+            !running.contains(&name),
+            "{name} runs for a crates/github/ change"
+        );
+    }
+    assert!(running.contains(&"rust-test"));
+}

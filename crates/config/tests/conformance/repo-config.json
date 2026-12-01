@@ -417,54 +417,27 @@
           "name": "agents-drift",
           "command": "python3 .mintswarm/dogfood/render-agents.py --check",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/render-agents.py",
+            ".mintswarm/stages/**",
+            ".claude/agents/**"
           ]
         },
         {
           "name": "packs-check",
           "command": "python3 -I .mintswarm/dogfood/project-setup.py packs-check",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/project-setup.py",
+            ".mintswarm/dogfood/project-setup.yaml",
+            ".mintswarm/dogfood/packs/**",
+            "defaults/packs/**"
           ]
         },
         {
           "name": "packs-selftest",
           "command": "python3 .mintswarm/dogfood/packs/selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/packs/**",
+            "defaults/packs/README.md"
           ]
         },
         {
@@ -491,18 +464,13 @@
           "name": "save-output-selftest",
           "command": "python3 .mintswarm/dogfood/save-output-selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/save-output-selftest.py",
+            ".mintswarm/dogfood/save-output.py",
+            ".mintswarm/dogfood/errors.py",
+            ".mintswarm/stages.md",
+            ".mintswarm/stages/**",
+            "crates/domain/tests/fixtures/result-blocks/**",
+            "api/proto/mintswarm/runner/v1/artefact.proto"
           ]
         },
         {
@@ -529,18 +497,11 @@
           "name": "msw-vcs-selftest",
           "command": "python3 .mintswarm/dogfood/msw-vcs-selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/msw-vcs-selftest.py",
+            ".mintswarm/dogfood/msw-vcs",
+            ".mintswarm/dogfood/landing/floor.py",
+            ".mintswarm/dogfood/plan-approval/floor.py",
+            ".mintswarm/dogfood/errors.py"
           ]
         },
         {
@@ -567,18 +528,10 @@
           "name": "plan-approval-selftest",
           "command": "python3 .mintswarm/dogfood/plan-approval/selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/plan-approval/**",
+            ".mintswarm/dogfood/errors.py",
+            ".mintswarm/config.yaml",
+            "crates/domain/tests/fixtures/result-blocks/needs-input/result.json"
           ]
         },
         {
@@ -605,144 +558,71 @@
           "name": "decomposition-approval-selftest",
           "command": "python3 .mintswarm/dogfood/decomposition-approval/selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/decomposition-approval/**",
+            ".mintswarm/dogfood/plan-approval/**",
+            ".mintswarm/dogfood/errors.py"
           ]
         },
         {
           "name": "landing-floor-selftest",
           "command": "python3 .mintswarm/dogfood/landing/floor-selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/**",
+            ".mintswarm/config.yaml"
           ]
         },
         {
           "name": "landing-facts-selftest",
           "command": "python3 .mintswarm/dogfood/landing/facts-selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/**"
           ]
         },
         {
           "name": "landing-judgement-selftest",
           "command": "python3 .mintswarm/dogfood/landing/judgement-selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/**",
+            ".mintswarm/stages/landing.md",
+            ".mintswarm/stages/assess.md",
+            ".mintswarm/stages/assess-decomposition.md"
           ]
         },
         {
           "name": "landing-decision-selftest",
           "command": "python3 .mintswarm/dogfood/landing/decision-selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/**",
+            ".mintswarm/config.yaml"
           ]
         },
         {
           "name": "github-selftest",
           "command": "bash .mintswarm/dogfood/github/selftest.sh",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/**",
+            ".mintswarm/config.yaml",
+            ".shellcheckrc",
+            ".github/CODEOWNERS",
+            "crates/config/tests/conformance/project-setup.json",
+            "crates/config/tests/conformance/tracker-state.json"
           ]
         },
         {
           "name": "ancestor-decisions-selftest",
           "command": "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/**",
+            ".mintswarm/stages/**"
           ]
         },
         {
           "name": "readiness-selftest",
           "command": "python3 .mintswarm/dogfood/readiness/selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/**",
+            ".mintswarm/stages/**",
+            ".claude/agents/**"
           ]
         },
         {
@@ -896,36 +776,15 @@
           "name": "dependencies-selftest",
           "command": "python3 .mintswarm/dogfood/dependencies/selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/dependencies/**",
+            ".mintswarm/config.yaml"
           ]
         },
         {
           "name": "dependencies-prefetch-selftest",
           "command": "python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/dependencies/**"
           ]
         },
         {
@@ -968,36 +827,25 @@
           "name": "commit-selftest",
           "command": "python3 .mintswarm/dogfood/commit-selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/commit-selftest.py",
+            ".mintswarm/dogfood/commit.py",
+            ".mintswarm/dogfood/hooks/**",
+            ".mintswarm/dogfood/plan-approval/floor.py",
+            ".mintswarm/dogfood/errors.py",
+            ".mintswarm/config.yaml"
           ]
         },
         {
           "name": "gate-select-selftest",
           "command": "python3 .mintswarm/dogfood/gate-select-selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/gate-select-selftest.py",
+            ".mintswarm/dogfood/gate-select.sh",
+            ".mintswarm/dogfood/runner-at-base.sh",
+            ".mintswarm/dogfood/project-setup.py",
+            ".mintswarm/dogfood/project-setup.yaml",
+            ".mintswarm/dogfood/packs/pack.py",
+            ".mintswarm/dogfood/errors.py"
           ]
         },
         {
@@ -1024,18 +872,8 @@
           "name": "run-gates-selftest",
           "command": "python3 .mintswarm/dogfood/run-gates-selftest.py",
           "paths": [
-            ".mintswarm/**",
-            ".claude/**",
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "tests/**",
-            "docs/**",
-            "packaging/**",
-            "docker/**",
-            ".github/**",
-            "*"
+            ".mintswarm/dogfood/run-gates-selftest.py",
+            ".mintswarm/dogfood/run-gates.py"
           ]
         }
       ],
