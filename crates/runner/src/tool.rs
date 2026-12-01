@@ -10,8 +10,10 @@
 //! `gate-select.sh`, or selects every gate when the merge base has none it can run. [`check`]
 //! holds the live checks, each run as a gate on the files given as its arguments:
 //! [`check::config`] checks a repository config and a project setup file and prints what it
-//! resolved from them, and [`check::otlp_boundary`] checks that no manifest adds an OTLP crate
-//! and no source outside the given exceptions names the generated OTLP types.
+//! resolved from them, [`check::otlp_boundary`] checks that no manifest adds an OTLP crate and no
+//! source outside the given exceptions names the generated OTLP types, and [`check::sync`] checks
+//! the quoted stage rules, the rendered agents, the runner's sources and the Cargo and Docker
+//! manifests, and prints the agents' generator and the Docker inclusions.
 //!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output` and
 //! [`step_record`] write through. [`step_record`] is the composites' driver over an ordered list

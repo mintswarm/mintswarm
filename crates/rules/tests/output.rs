@@ -1,24 +1,17 @@
-//! Stage output capture: the quoted rules, the stage-aware checks, the result-block fixtures and
-//! transcript edge cases beyond `save-output-selftest.py`.
+//! Stage output capture: the stage-aware checks, the result-block fixtures and transcript edge
+//! cases beyond `save-output-selftest.py`.
 
 #![cfg(test)]
-
-use std::fs;
-use std::path::{Path, PathBuf};
 
 use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::question::QuestionViolation;
 use mintswarm_domain::work::{OutcomeStatus, ResultBlock, StageOutcome, StageOutput};
 use mintswarm_rules::binding::digest;
 use mintswarm_rules::output::{
-    CONTENT_RULE, EXPECTED_RULE, RULES, canonical, capture, capture_transcript, check_expected,
+    CONTENT_RULE, EXPECTED_RULE, canonical, capture, capture_transcript, check_expected,
 };
 
 const DOCUMENT: &str = "# Review round 1: An issue\n\nPass, no findings.\n\n## Findings\n\n```yaml\nfindings: []\n```\n";
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
 
 /// A reply holding DOCUMENT and a result block made of `lines`, as the self-test's `result_reply`.
 fn result_reply(lines: &[&str]) -> String {
@@ -73,16 +66,6 @@ fn listed(fault: &str) -> Vec<&str> {
         .lines()
         .filter_map(|line| line.strip_prefix("- "))
         .collect()
-}
-
-#[test]
-fn every_quoted_rule_is_verbatim_in_stages_md() {
-    let stages = fs::read_to_string(root().join(".mintswarm/stages.md")).unwrap();
-    for (name, text) in RULES {
-        assert!(stages.contains(text), "{name} is not verbatim in stages.md");
-    }
-    assert!(stages.contains(CONTENT_RULE));
-    assert!(stages.contains(EXPECTED_RULE));
 }
 
 #[test]

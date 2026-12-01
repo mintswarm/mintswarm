@@ -909,6 +909,26 @@
           ]
         },
         {
+          "name": "sync-check",
+          "command": "cargo build --locked -p mintswarm-runner && printf '%s\\n' 'agents generator .mintswarm/dogfood/render-agents.py' 'dockerignore includes Cargo.toml' 'dockerignore includes Cargo.lock' 'dockerignore includes rust-toolchain.toml' 'dockerignore includes .cargo/config.toml' 'dockerignore includes crates' 'dockerignore includes xtask' 'dockerignore includes api/proto' > build/sync-check.expected && set -o pipefail && build/target/debug/mintswarm-runner tool check sync --stages .mintswarm/stages.md --stage-dir .mintswarm/stages --agents .claude/agents --runner-sources crates/runner --cargo-toml Cargo.toml --toolchain rust-toolchain.toml --dockerignore .dockerignore | diff -u build/sync-check.expected -",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
+        },
+        {
           "name": "run-gates-selftest",
           "command": "python3 .mintswarm/dogfood/run-gates-selftest.py",
           "paths": [

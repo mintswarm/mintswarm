@@ -1305,6 +1305,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
  "tracing",
 ]
 
@@ -1356,7 +1357,6 @@ dependencies = [
  "schemars",
  "serde_json",
  "tempfile",
- "toml",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 # Docker build context filter: an allowlist. Every image builds from the
 # repository root, and only what the Rust workspace build needs enters the
-# context, so build/, .mintswarm/, web/ and .git never do. An xtask test fails
-# when a workspace member in Cargo.toml is missing from the allowlist.
+# context, so build/, .mintswarm/, web/ and .git never do. The sync-check gate
+# fails when a workspace member in Cargo.toml is missing from the allowlist.
 *
 !Cargo.toml
 !Cargo.lock

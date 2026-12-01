@@ -1,6 +1,5 @@
-//! Tests of stage rendering: parity with `render-agents.py` on this repository's stages, one
-//! case per rule, fragments as `render-agents-selftest.py` checks them, the agent precedence,
-//! and reads from the trusted store only.
+//! Tests of stage rendering: one case per rule, fragments as `render-agents-selftest.py` checks
+//! them, the agent precedence, and reads from the trusted store only.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -13,9 +12,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::render::{
-    Agent, CONVENTIONS, Capability, FRAGMENTS_DIR, Frontmatter, RenderError, STAGES_DIR, Tier,
-    body_line, check_fragments, choose_agent, fragment_path, fragment_text, parse, render, splice,
-    tier_model,
+    Agent, CONVENTIONS, Capability, Frontmatter, RenderError, Tier, body_line, check_fragments,
+    choose_agent, fragment_path, fragment_text, parse, render, splice,
 };
 use crate::exec::git::tests::{fixture_command, git_probe, run_fixture, text};
 use crate::exec::git::{GitStore, store_path};
@@ -23,121 +21,6 @@ use crate::exec::git::{GitStore, store_path};
 /// The repository this crate is in.
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-/// `render-agents.py`'s Claude tools for a capability.
-fn tools(capability: Capability) -> &'static [&'static str] {
-    match capability {
-        Capability::Read => &["Read"],
-        Capability::Search => &["Grep", "Glob"],
-        Capability::Shell => &["Bash"],
-        Capability::Edit => &["Edit", "Write"],
-    }
-}
-
-/// `render-agents.py`'s `TOOL_ORDER`.
-const TOOL_ORDER: [&str; 6] = ["Read", "Grep", "Glob", "Bash", "Edit", "Write"];
-
-/// `render-agents.py`'s `quote()`.
-fn quote(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// What `render-agents.py`'s `render()` writes for a parsed stage.
-fn claude_agent(frontmatter: &Frontmatter, body: &str) -> String {
-    let wanted: Vec<&str> = frontmatter
-        .capabilities
-        .iter()
-        .flat_map(|capability| tools(*capability).iter().copied())
-        .collect();
-    let ordered: Vec<&str> = TOOL_ORDER
-        .into_iter()
-        .filter(|tool| wanted.contains(tool))
-        .collect();
-    let name = &frontmatter.name;
-    let sources: Vec<String> = std::iter::once(format!(".mintswarm/stages/{name}.md"))
-        .chain(frontmatter.includes.iter().map(|f| fragment_path(f)))
-        .collect();
-    format!(
-        "---\n\
-         # Generated from {} by .mintswarm/dogfood/render-agents.py; do not edit.\n\
-         name: msw-{name}\n\
-         description: {}\n\
-         tools: {}\n\
-         model: {}\n\
-         ---\n\
-         {body}",
-        sources.join(" and "),
-        quote(&frontmatter.description),
-        ordered.join(", "),
-        tier_model("claude", frontmatter.tier).unwrap(),
-    )
-}
-
-#[test]
-fn every_stage_matches_the_python_rendering() {
-    let root = root();
-    let mut stages = Vec::new();
-    let mut included: Vec<String> = Vec::new();
-    for entry in std::fs::read_dir(root.join(STAGES_DIR)).unwrap() {
-        let path = entry.unwrap().path();
-        let file = path.file_name().unwrap().to_str().unwrap().to_owned();
-        if file == "README.md" || !file.ends_with(".md") {
-            continue;
-        }
-        let stage = file.strip_suffix(".md").unwrap().to_owned();
-        let bytes = std::fs::read(&path).unwrap();
-        let (frontmatter, body) = parse(&stage, &bytes).unwrap();
-        assert_eq!(frontmatter.name, stage);
-        // The body is the source's bytes after the closing `---` line.
-        assert!(bytes.ends_with(body.as_bytes()));
-        let texts: Vec<String> = frontmatter
-            .includes
-            .iter()
-            .map(|name| {
-                let path = fragment_path(name);
-                fragment_text(&path, &std::fs::read(root.join(&path)).unwrap()).unwrap()
-            })
-            .collect();
-        let source = std::str::from_utf8(&bytes).unwrap();
-        let body = splice(
-            &body,
-            body_line(source, &body),
-            &frontmatter.includes,
-            &texts,
-        )
-        .unwrap();
-        let agent = std::fs::read(root.join(format!(".claude/agents/msw-{stage}.md"))).unwrap();
-        assert_eq!(
-            String::from_utf8(agent).unwrap(),
-            claude_agent(&frontmatter, &body),
-            "msw-{stage}.md differs from the parsed stage"
-        );
-        included.extend(frontmatter.includes);
-        stages.push(stage);
-    }
-    // Every fragment is included by a stage, as `render-agents.py` requires.
-    for entry in std::fs::read_dir(root.join(FRAGMENTS_DIR)).unwrap() {
-        let file = entry.unwrap().file_name().into_string().unwrap();
-        let name = file.strip_suffix(".md").unwrap();
-        assert!(
-            included.iter().any(|n| n == name),
-            "{file} is included by no stage"
-        );
-    }
-    stages.sort();
-    let mut agents: Vec<String> = std::fs::read_dir(root.join(".claude/agents"))
-        .unwrap()
-        .filter_map(|entry| {
-            let file = entry.unwrap().file_name().into_string().unwrap();
-            file.strip_prefix("msw-")
-                .and_then(|rest| rest.strip_suffix(".md"))
-                .map(str::to_owned)
-        })
-        .collect();
-    agents.sort();
-    assert!(!stages.is_empty());
-    assert_eq!(stages, agents);
 }
 
 /// A definition of `plan` with `frontmatter` lines and a body.

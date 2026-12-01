@@ -154,6 +154,23 @@ pipeline:
       - name: otlp-boundary
         command: "cargo build --locked -p mintswarm-runner && build/target/debug/mintswarm-runner tool check otlp-boundary --manifests Cargo.toml --manifests crates --manifests xtask --sources crates --sources xtask --sources tests --except crates/proto --except crates/runner/src/tool/check/otlp_boundary.rs --except crates/runner/tests/fixtures/otlp-boundary"
         paths: *rust
+      - name: sync-check
+        command: >-
+          cargo build --locked -p mintswarm-runner &&
+          printf '%s\n'
+          'agents generator .mintswarm/dogfood/render-agents.py'
+          'dockerignore includes Cargo.toml'
+          'dockerignore includes Cargo.lock'
+          'dockerignore includes rust-toolchain.toml'
+          'dockerignore includes .cargo/config.toml'
+          'dockerignore includes crates'
+          'dockerignore includes xtask'
+          'dockerignore includes api/proto'
+          > build/sync-check.expected &&
+          set -o pipefail &&
+          build/target/debug/mintswarm-runner tool check sync --stages .mintswarm/stages.md --stage-dir .mintswarm/stages --agents .claude/agents --runner-sources crates/runner --cargo-toml Cargo.toml --toolchain rust-toolchain.toml --dockerignore .dockerignore
+          | diff -u build/sync-check.expected -
+        paths: *rust
       - name: run-gates-selftest
         command: "python3 .mintswarm/dogfood/run-gates-selftest.py"
         paths: [".mintswarm/dogfood/run-gates-selftest.py", ".mintswarm/dogfood/run-gates.py"]

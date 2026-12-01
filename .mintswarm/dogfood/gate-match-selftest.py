@@ -61,6 +61,7 @@ RUST_GATES = [
     "glossary-check",
     "config-check",
     "otlp-boundary",
+    "sync-check",
 ]
 TYPESCRIPT_GATES = ["typescript-typecheck", "typescript-lint", "typescript-format", "typescript-test"]
 NOT_AFFECTED = "not affected: no changed path or crate selects it"

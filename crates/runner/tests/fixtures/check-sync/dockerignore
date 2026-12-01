@@ -1,0 +1,6 @@
+# Allowlist: deny everything, then let in what the build needs.
+*
+!Cargo.toml
+!crates/
+!tools/
+**/target
