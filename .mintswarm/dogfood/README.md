@@ -41,6 +41,8 @@ Ported tools:
 | `plan-decision` | `plan-approval/decision.py` | `mintswarm-runner tool plan-decision` | `plan-approval-selftest-rust` |
 | `run-gates` | `run-gates.py` | `mintswarm-runner tool run-gates` | `rust-test` |
 | `commit` | `commit.py` | `mintswarm-runner tool commit` | `rust-test` |
+| `report-gates` | `report-gates.py` | `mintswarm-runner tool report-gates` | `rust-test` |
+| `ctrf-to-junit` | `reporters/ctrf-to-junit.py` | `mintswarm-runner tool report-gates` (the built-in `junit`) | `rust-test` |
 
 ## Running a ported tool
 

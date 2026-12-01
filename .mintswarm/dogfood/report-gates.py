@@ -54,17 +54,22 @@ Converter contract:
 every gates.<format>.<extension> file (and its .tmp) under the outputs
 directory, whatever the config says. It reads no config.
 
-Runner sequence, in every gates round (the dogfooding session follows it):
+Runner sequence, in every gates round (the dogfooding session follows it).
+The session runs `mintswarm-runner tool report-gates` through runner-at-base.sh;
+this script is kept, but it is not in the sequence.
 
-1. report-gates.py --check; stop the job on exit 2.
-2. report-gates.py --clean, so that no report from an earlier round is left.
+1. runner-at-base.sh report-gates --check --config <work-branch
+   checkout>/.mintswarm/config.yaml; stop the job on exit 2.
+2. runner-at-base.sh report-gates --clean, so that no report from an earlier
+   round is left.
 3. Write inputs/gates.json from pipeline.gates.run.
 4. Dispatch the gates stage and save gates.md. The stage runs
    `tool run-gates --cache <cache dir>`, which selects in-process and looks
    up cached passes, so nothing in the round calls `gate-launch`.
 5. `tool run-gates --verdict` for the verdict. It fails when the report is
    missing or older than inputs/gates.json.
-6. report-gates.py, noting any warnings.
+6. runner-at-base.sh report-gates --config <work-branch
+   checkout>/.mintswarm/config.yaml, noting any warnings.
 
 Exits 0 when every requested format was written or none was requested (with
 --clean, when the old reports are gone), 1 when any converter failed or a
