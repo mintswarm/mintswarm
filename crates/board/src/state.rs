@@ -47,6 +47,8 @@ pub struct Projection {
     pulls_read: BTreeMap<u64, String>,
     /// How many pull requests have been merged, all time, as last counted.
     merged_prs: Option<u64>,
+    /// How many pull requests are open, from the last listing.
+    open_prs: Option<u64>,
     ring: Ring,
     ids: Ids,
     generated_at: Option<String>,
@@ -64,6 +66,7 @@ impl Projection {
             reviews: BTreeMap::new(),
             pulls_read: BTreeMap::new(),
             merged_prs: None,
+            open_prs: None,
             ring: Ring::default(),
             ids: Ids::new(start),
             generated_at: None,
@@ -119,6 +122,7 @@ impl Projection {
         self.reviews = shadow.reviews;
         self.pulls_read = shadow.pulls_read;
         self.merged_prs = shadow.merged_prs.or(self.merged_prs);
+        self.open_prs = shadow.open_prs.or(self.open_prs);
         self.stamp(now);
     }
 
@@ -192,6 +196,15 @@ impl Projection {
         if listings.merged_prs.is_some() {
             self.merged_prs = listings.merged_prs;
         }
+        let open_prs = Some(
+            listings
+                .pulls
+                .iter()
+                .filter(|pull| pull.state == PullState::Open)
+                .count() as u64,
+        );
+        let counted = counted || self.open_prs != open_prs;
+        self.open_prs = open_prs;
         let at = format_utc_seconds(now);
         let first = self.generated_at.is_none();
 
@@ -356,6 +369,7 @@ impl Projection {
             generated_at: self.generated_at.clone().unwrap_or_default(),
             poll_secs: self.poll_secs,
             merged_prs: self.merged_prs,
+            open_prs: self.open_prs,
             items: self.items.values().map(|item| item.view.clone()).collect(),
             events: self.ring.to_vec(),
         };
@@ -532,6 +546,7 @@ mod tests {
         let mut projection = Projection::new(REPO, 60, NOW);
         projection.apply(snapshot(&[(1, "queued")]), &Scope::All, NOW);
         assert_eq!(body(&projection)["merged_prs"], 7);
+        assert_eq!(body(&projection)["open_prs"], 0);
         let mut failed = snapshot(&[(1, "queued")]);
         failed.listings.merged_prs = None;
         projection.apply(failed, &Scope::changed(), NOW + 60);

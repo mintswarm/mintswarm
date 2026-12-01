@@ -31,6 +31,8 @@ pub struct BoardView {
     pub poll_secs: u64,
     /// How many pull requests have been merged, all time; `null` until first counted.
     pub merged_prs: Option<u64>,
+    /// How many pull requests are open now, drafts included; `null` before the first read.
+    pub open_prs: Option<u64>,
     /// The items, by number.
     pub items: Vec<ItemView>,
     /// The latest events, oldest first.

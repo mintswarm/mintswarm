@@ -109,11 +109,13 @@ async fn item_fields_and_key_sets() {
             "generated_at",
             "poll_secs",
             "merged_prs",
+            "open_prs",
             "items",
             "events"
         ])
     );
     assert_eq!(view["merged_prs"], 1);
+    assert_eq!(view["open_prs"], 1);
     assert_eq!(view["generated_at"], time(NOW));
     for number in [1, 2, 3] {
         assert_eq!(keys(&item(&view, number)), sorted(&ITEM_KEYS));
