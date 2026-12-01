@@ -295,7 +295,7 @@ fn load_reports_the_tree() {
 const COARSE: &str = include_str!("fixtures/gate_select/coarse-gates.yaml");
 
 /// The cargo gates on Rust code.
-const RUST_GATES: [&str; 9] = [
+const RUST_GATES: [&str; 10] = [
     "rust-format",
     "rust-lint",
     "rust-test",
@@ -305,6 +305,7 @@ const RUST_GATES: [&str; 9] = [
     "save-output-selftest-rust",
     "msw-vcs-selftest-rust",
     "plan-approval-selftest-rust",
+    "gate-match-selftest",
 ];
 
 /// The TypeScript gates.
@@ -414,13 +415,4 @@ fn every_file_a_rust_test_reads_outside_crates_selects_the_rust_gates() {
             assert!(running.contains(&name), "{name} does not run for {path}");
         }
     }
-}
-
-/// The fixture carries the live config's gates: a `paths` change updates both.
-#[test]
-fn the_coarse_gates_fixture_matches_the_live_config() {
-    let fixture = load(COARSE.as_bytes()).expect("the coarse fixture loads");
-    let live = load(include_bytes!("../../../.mintswarm/config.yaml")).expect("the config loads");
-    assert_eq!(fixture.gates(), live.gates());
-    assert_eq!(fixture.run_all(), live.run_all());
 }

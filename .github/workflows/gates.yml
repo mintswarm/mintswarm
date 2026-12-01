@@ -65,10 +65,9 @@ jobs:
           elif ! git show "$BASE_SHA:.mintswarm/dogfood/gate-match.py" >"$RUNNER_TEMP/gate-match.py" 2>/dev/null; then
             everything "the base commit has no .mintswarm/dogfood/gate-match.py"
           else
-            merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
-            git diff -z --name-only --no-renames "$merge_base" "$HEAD_SHA" >"$RUNNER_TEMP/changed"
+            merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA" || true)
             yq -o=json -I=0 '.pipeline.gates // {}' .mintswarm/config.yaml >"$RUNNER_TEMP/gates-block.json"
-            if selection=$(python3 -I "$RUNNER_TEMP/gate-match.py" --gates "$RUNNER_TEMP/gates-block.json" --changed "$RUNNER_TEMP/changed"); then
+            if selection=$(python3 -I "$RUNNER_TEMP/gate-match.py" --gates "$RUNNER_TEMP/gates-block.json" --base "$BASE_SHA" --head "$HEAD_SHA"); then
               skipped=$(jq -r '.gates[] | select(.run | not) | "- `\(.name)`: \(.reason)"' <<<"$selection")
               {
                 printf 'Selected %s of %s gates for the paths changed since %s.\n' \

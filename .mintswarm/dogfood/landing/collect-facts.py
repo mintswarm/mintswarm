@@ -124,8 +124,11 @@ ensure_ascii off):
                  (a non-empty `gates` list, each with a name and command);
                  summary.tests equals the input's gate count (at least one)
                  and the tests held; the tests name the input's gates in
-                 order; all passed with none failed or other; every test
-                 passed. Staleness, run-gates.py's remaining condition, is
+                 order; passed and skipped add up to the tests, with none
+                 failed or other; at least one passed; every test passed
+                 or skipped; the tests marked skipped number
+                 summary.skipped. Staleness, run-gates.py's remaining
+                 condition, is
                  checked by keep-round.py when the round is kept.
                  failed_tests are the names of tests with status failed or
                  other; files the {name, sha256} list of round.json
@@ -808,7 +811,7 @@ def ctrf_unmet(data, input_data: bytes):
     if not isinstance(summary, dict) or not isinstance(tests, list):
         return report, "the report has no results.summary or results.tests"
     counts = {}
-    for key in ("tests", "passed", "failed", "other"):
+    for key in ("tests", "passed", "failed", "skipped", "other"):
         value = summary.get(key)
         if not isinstance(value, int) or isinstance(value, bool):
             return report, f"summary.{key} is not an integer"
@@ -825,13 +828,23 @@ def ctrf_unmet(data, input_data: bytes):
     expected = [g["name"] for g in gates]
     if names != expected:
         return report, f"results.tests names {names}, the input has {expected}"
-    if counts["passed"] != counts["tests"]:
-        return report, f"summary.passed is {counts['passed']} of {counts['tests']}"
+    if counts["passed"] + counts["skipped"] != counts["tests"]:
+        if counts["skipped"] == 0:
+            return report, f"summary.passed is {counts['passed']} of {counts['tests']}"
+        return (
+            report,
+            f"summary.passed is {counts['passed']} and summary.skipped is {counts['skipped']} of {counts['tests']}",
+        )
     if counts["failed"] != 0 or counts["other"] != 0:
         return report, f"summary.failed is {counts['failed']}, summary.other is {counts['other']}"
+    if counts["passed"] < 1:
+        return report, "summary.passed is 0: no gate ran"
     for test in tests:
-        if test.get("status") != "passed":
+        if test.get("status") not in ("passed", "skipped"):
             return report, f"test {test['name']} has status {test.get('status')!r}"
+    marked = sum(1 for test in tests if test.get("status") == "skipped")
+    if marked != counts["skipped"]:
+        return report, f"results.tests holds {marked} skipped tests, summary.skipped is {counts['skipped']}"
     return report, None
 
 

@@ -61,7 +61,8 @@ Checks:
   false for the base's rounds, with their raw verdicts;
 - run-gates.py agreement: in a job of its own, a report short of the
   input's gates, tests named out of the input's order, an input with no
-  gates and a report that meets every condition are each checked with the
+  gates, a report that meets every condition, a report with a skipped gate
+  and a report whose every gate was skipped are each checked with the
   real run-gates.py --verdict and then kept; assemble gives every gate
   round, there and in the main job, the verdict and reason run-gates.py
   gave;
@@ -305,6 +306,7 @@ def ctrf(statuses: dict) -> str:
             test["trace"] = "failure"
         tests.append(test)
     passed = sum(1 for s in statuses.values() if s == "passed")
+    skipped = sum(1 for s in statuses.values() if s == "skipped")
     report = {
         "reportFormat": "CTRF",
         "specVersion": "0.3.0",
@@ -316,8 +318,8 @@ def ctrf(statuses: dict) -> str:
             "summary": {
                 "tests": len(tests),
                 "passed": passed,
-                "failed": len(tests) - passed,
-                "skipped": 0,
+                "failed": len(tests) - passed - skipped,
+                "skipped": skipped,
                 "pending": 0,
                 "other": 0,
                 "start": 1,
@@ -1093,6 +1095,18 @@ SHORT_ROUNDS = [
         ["whitespace", "agents-drift"],
         {"whitespace": "passed", "agents-drift": "passed"},
         0,
+    ),
+    (
+        "a report with a skipped gate",
+        ["whitespace", "agents-drift"],
+        {"whitespace": "passed", "agents-drift": "skipped"},
+        0,
+    ),
+    (
+        "a report whose every gate was skipped",
+        ["whitespace", "agents-drift"],
+        {"whitespace": "skipped", "agents-drift": "skipped"},
+        1,
     ),
 ]
 

@@ -1,0 +1,578 @@
+{
+  "configs": {
+    "basic": {
+      "run_all": [
+        "Cargo.lock",
+        "shared/**"
+      ],
+      "run": [
+        {
+          "name": "always",
+          "command": "true"
+        },
+        {
+          "name": "alpha",
+          "command": "run alpha",
+          "paths": [
+            "a/**"
+          ]
+        },
+        {
+          "name": "beta",
+          "command": "run beta",
+          "timeout": 60,
+          "paths": [
+            "b/**",
+            "docs/*.md"
+          ]
+        },
+        {
+          "name": "deep",
+          "command": "run deep",
+          "paths": [
+            "**/deep.txt"
+          ]
+        },
+        {
+          "name": "one",
+          "command": "run one",
+          "paths": [
+            "q/?.txt"
+          ]
+        },
+        {
+          "name": "literal",
+          "command": "run literal",
+          "paths": [
+            "lit/[ab].md",
+            "dot/a.b"
+          ]
+        },
+        {
+          "name": "star",
+          "command": "run star",
+          "paths": [
+            "top/*.rs"
+          ]
+        },
+        {
+          "name": "umlaut",
+          "command": "run umlaut",
+          "paths": [
+            "ä/**"
+          ]
+        },
+        {
+          "name": "long-s",
+          "command": "run long-s",
+          "paths": [
+            "s/**"
+          ]
+        },
+        {
+          "name": "dotless",
+          "command": "run dotless",
+          "paths": [
+            "I/**"
+          ]
+        },
+        {
+          "name": "dotted",
+          "command": "run dotted",
+          "paths": [
+            "i/**"
+          ]
+        }
+      ]
+    },
+    "declared": {
+      "run": [
+        {
+          "name": "alpha",
+          "command": "run alpha",
+          "paths": [
+            "a/**"
+          ]
+        },
+        {
+          "name": "beta",
+          "command": "run beta",
+          "paths": [
+            "b/**"
+          ]
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "a path under a gate's glob selects it",
+      "config": "basic",
+      "head": {
+        "write": {
+          "a/x": "a/x\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "alpha"
+        ]
+      }
+    },
+    {
+      "name": "the first sorted path and the first glob in config order are named",
+      "config": "basic",
+      "head": {
+        "write": {
+          "b/z": "b/z\n",
+          "docs/a.md": "docs/a.md\n",
+          "b/a": "b/a\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "beta"
+        ]
+      }
+    },
+    {
+      "name": "a path under no glob selects only the gate without paths",
+      "config": "basic",
+      "head": {
+        "write": {
+          "c/x": "c/x\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always"
+        ]
+      }
+    },
+    {
+      "name": "a run_all path selects every gate",
+      "config": "basic",
+      "head": {
+        "write": {
+          "c/x": "c/x\n",
+          "Cargo.lock": "Cargo.lock\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "alpha",
+          "beta",
+          "deep",
+          "one",
+          "literal",
+          "star",
+          "umlaut",
+          "long-s",
+          "dotless",
+          "dotted"
+        ]
+      }
+    },
+    {
+      "name": "a path under a run_all glob selects every gate",
+      "config": "basic",
+      "head": {
+        "write": {
+          "shared/x/y": "shared/x/y\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "alpha",
+          "beta",
+          "deep",
+          "one",
+          "literal",
+          "star",
+          "umlaut",
+          "long-s",
+          "dotless",
+          "dotted"
+        ]
+      }
+    },
+    {
+      "name": ".mintswarm/config.yaml selects every gate",
+      "config": "basic",
+      "head": {
+        "touch_config": true
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "alpha",
+          "beta",
+          "deep",
+          "one",
+          "literal",
+          "star",
+          "umlaut",
+          "long-s",
+          "dotless",
+          "dotted"
+        ]
+      }
+    },
+    {
+      "name": "--all selects every gate",
+      "config": "basic",
+      "head": {
+        "write": {
+          "c/x": "c/x\n"
+        }
+      },
+      "all": true,
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "alpha",
+          "beta",
+          "deep",
+          "one",
+          "literal",
+          "star",
+          "umlaut",
+          "long-s",
+          "dotless",
+          "dotted"
+        ]
+      }
+    },
+    {
+      "name": "**/ matches at the top",
+      "config": "basic",
+      "head": {
+        "write": {
+          "deep.txt": "deep.txt\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "deep"
+        ]
+      }
+    },
+    {
+      "name": "**/ matches in a subdirectory",
+      "config": "basic",
+      "head": {
+        "write": {
+          "x/y/deep.txt": "x/y/deep.txt\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "deep"
+        ]
+      }
+    },
+    {
+      "name": "**/ needs a whole name",
+      "config": "basic",
+      "head": {
+        "write": {
+          "xdeep.txt": "xdeep.txt\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always"
+        ]
+      }
+    },
+    {
+      "name": "? matches one character",
+      "config": "basic",
+      "head": {
+        "write": {
+          "q/a.txt": "q/a.txt\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "one"
+        ]
+      }
+    },
+    {
+      "name": "? matches no more than one character",
+      "config": "basic",
+      "head": {
+        "write": {
+          "q/ab.txt": "q/ab.txt\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always"
+        ]
+      }
+    },
+    {
+      "name": "[ab] is literal",
+      "config": "basic",
+      "head": {
+        "write": {
+          "lit/[ab].md": "lit/[ab].md\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "literal"
+        ]
+      }
+    },
+    {
+      "name": "[ab] is not a class",
+      "config": "basic",
+      "head": {
+        "write": {
+          "lit/a.md": "lit/a.md\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always"
+        ]
+      }
+    },
+    {
+      "name": ". is literal",
+      "config": "basic",
+      "head": {
+        "write": {
+          "dot/a.b": "dot/a.b\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "literal"
+        ]
+      }
+    },
+    {
+      "name": ". matches no other character",
+      "config": "basic",
+      "head": {
+        "write": {
+          "dot/axb": "dot/axb\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always"
+        ]
+      }
+    },
+    {
+      "name": "* matches within a directory",
+      "config": "basic",
+      "head": {
+        "write": {
+          "top/x.rs": "top/x.rs\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "star"
+        ]
+      }
+    },
+    {
+      "name": "* stops at /",
+      "config": "basic",
+      "head": {
+        "write": {
+          "top/sub/x.rs": "top/sub/x.rs\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always"
+        ]
+      }
+    },
+    {
+      "name": "a glob matches the whole path only",
+      "config": "basic",
+      "head": {
+        "write": {
+          "ab/x": "ab/x\n",
+          "xa/y": "xa/y\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always"
+        ]
+      }
+    },
+    {
+      "name": "ASCII case differences match",
+      "config": "basic",
+      "head": {
+        "write": {
+          "A/X": "A/X\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "alpha"
+        ]
+      }
+    },
+    {
+      "name": "Ä matches ä",
+      "config": "basic",
+      "head": {
+        "write": {
+          "Ä/x": "Ä/x\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "umlaut"
+        ]
+      }
+    },
+    {
+      "name": "U+017F does not match s",
+      "config": "basic",
+      "head": {
+        "write": {
+          "ſ/x": "ſ/x\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always"
+        ]
+      }
+    },
+    {
+      "name": "U+0131 does not match I or i",
+      "config": "basic",
+      "head": {
+        "write": {
+          "ı/x": "ı/x\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always"
+        ]
+      }
+    },
+    {
+      "name": "U+0130 matches I and i",
+      "config": "basic",
+      "head": {
+        "write": {
+          "İ/x": "İ/x\n"
+        }
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "dotless",
+          "dotted"
+        ]
+      }
+    },
+    {
+      "name": "both paths of a rename count",
+      "config": "basic",
+      "base": {
+        "a/old": "a/old\n"
+      },
+      "head": {
+        "rename": [
+          [
+            "a/old",
+            "b/new"
+          ]
+        ]
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "alpha",
+          "beta"
+        ]
+      }
+    },
+    {
+      "name": "a deleted path counts",
+      "config": "basic",
+      "base": {
+        "b/gone": "b/gone\n"
+      },
+      "head": {
+        "delete": [
+          "b/gone"
+        ]
+      },
+      "expect": {
+        "exit": 0,
+        "run": [
+          "always",
+          "beta"
+        ]
+      }
+    },
+    {
+      "name": "a selection with no gate exits 2",
+      "config": "declared",
+      "head": {
+        "write": {
+          "c/x": "c/x\n"
+        }
+      },
+      "expect": {
+        "exit": 2
+      }
+    }
+  ]
+}

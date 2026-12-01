@@ -187,7 +187,7 @@ pipeline:
     agent: { model: sonnet, effort: low }
     tests: selftests                 # only none forces plan approval
     # A change to any of these runs every gate.
-    run_all: ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/gates.yml", ".gitignore", ".editorconfig", ".mintswarm/config.yaml"]
+    run_all: ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/gates.yml", ".gitignore", ".editorconfig", ".mintswarm/dogfood/gate-match.py", ".mintswarm/config.yaml"]
     # Each gate's paths: the globs whose change selects it, covering every file its command or its
     # tests read; glossary-check declares none and runs on every change. Anchored groups: dogfood
     # (the Python and shell self-tests: everything but web/), rust (the cargo gates on Rust code)
@@ -301,8 +301,8 @@ pipeline:
         command: "python3 .mintswarm/dogfood/gate-select-selftest.py"
         paths: *dogfood
       - name: gate-match-selftest
-        command: "python3 .mintswarm/dogfood/gate-match-selftest.py"
-        paths: *dogfood
+        command: "cargo build --locked -p mintswarm-runner && python3 .mintswarm/dogfood/gate-match-selftest.py --runner build/target/debug/mintswarm-runner --cases .mintswarm/dogfood/gate-match/fixtures/cases.json --coarse crates/rules/tests/fixtures/gate_select/coarse-gates.yaml --config .mintswarm/config.yaml"
+        paths: *rust
       - name: run-gates-selftest
         command: "python3 .mintswarm/dogfood/run-gates-selftest.py"
         paths: *dogfood
