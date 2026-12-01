@@ -10,7 +10,8 @@ use clap::{Parser, Subcommand};
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::{
-    gate_paths, gate_select, glossary, msw_vcs, plan_decision, plan_floor, pr_labels, save_output,
+    gate_launch, gate_paths, gate_select, glossary, msw_vcs, plan_decision, plan_floor, pr_labels,
+    save_output,
 };
 
 /// The mintswarm runner
@@ -97,6 +98,17 @@ enum Tool {
         override_usage = "mintswarm-runner tool gate-select --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]"
     )]
     GateSelect {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print the gates a change selects through the merge base's own gate-select.sh, or every gate
+    #[command(
+        name = "gate-launch",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool gate-launch --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]"
+    )]
+    GateLaunch {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -258,6 +270,17 @@ fn main() -> ExitCode {
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
+        }
+        Command::Tool(Tool::GateLaunch { .. }) => {
+            // the helper's exit code passes through, so the tool returns its own
+            let (argv, cwd) = operands_and_cwd();
+            let code = gate_launch::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            );
+            return ExitCode::from(code);
         }
         Command::Tool(Tool::Glossary { .. }) => {
             let (argv, cwd) = operands_and_cwd();

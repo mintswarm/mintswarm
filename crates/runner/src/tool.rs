@@ -5,7 +5,9 @@
 //! [`pr_labels`] and [`gate_select`] have no Python counterpart: they apply the PR labelling rule
 //! and the gate selection rule to git's history, and share [`changed`], the paths a change
 //! touches. [`gate_paths`] has none either: it reports the files a gate's command loads at `HEAD`
-//! that the gate's `paths` do not cover.
+//! that the gate's `paths` do not cover. [`gate_launch`] is the trusted local entry to gate
+//! selection: it runs the merge base's own `gate-select.sh`, or selects every gate when the merge
+//! base has none it can run.
 //!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output` and
 //! [`step_record`] write through. [`step_record`] is the composites' driver over an ordered list
@@ -13,6 +15,7 @@
 
 pub mod atomic_write;
 pub mod changed;
+pub mod gate_launch;
 pub mod gate_paths;
 pub mod gate_select;
 pub mod glossary;
