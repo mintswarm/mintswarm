@@ -1349,7 +1349,8 @@ fn summary_issue(number: u64) -> serde_json::Value {
     serde_json::json!({
         "id": 4_000_000 + number,
         "number": number,
-        "title": "TITLE-MARKER",
+        // The cut keeps the first 24 characters after the prefix, so the marker never survives.
+        "title": "feat(x): A name long enough to cut TITLE-MARKER",
         "body": "BODY-MARKER",
         "state": "open",
         "html_url": format!("https://github.com/acme/widgets/issues/{number}"),
@@ -1361,6 +1362,10 @@ fn summary_issue(number: u64) -> serde_json::Value {
         "closed_at": null,
     })
 }
+
+/// The cut of `a_summary_carries_exactly_its_fields`'s title: prefix dropped, width reached
+/// before the marker.
+const TITLE_CUT: &str = "a title longer than the";
 
 /// The summaries of a one-page listing answering with `issues`.
 async fn summaries(issues: &[serde_json::Value]) -> Result<Vec<IssueSummary>, ReadError> {
@@ -1390,6 +1395,7 @@ fn open_query() -> IssueQuery {
 #[tokio::test]
 async fn a_summary_carries_exactly_its_fields() {
     let mut issue = summary_issue(204);
+    issue["title"] = "feat(core): a title longer than the width, MARKER after the cut".into();
     issue["state"] = "closed".into();
     issue["labels"] = serde_json::json!([{ "id": 11, "name": "mintswarm" }, "component:core"]);
     issue["assignees"] = serde_json::json!([{ "login": "zmij", "id": 2, "type": "User" }]);
@@ -1403,6 +1409,7 @@ async fn a_summary_carries_exactly_its_fields() {
             open: false,
             labels: vec!["mintswarm".to_owned(), "component:core".to_owned()],
             person_assigned: true,
+            cut_title: TITLE_CUT.to_owned(),
             updated_at: "2026-11-26T09:50:00Z".to_owned(),
             closed_at: Some("2026-11-27T11:00:00Z".to_owned()),
             blocked_by: 3,

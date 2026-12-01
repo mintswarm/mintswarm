@@ -27,6 +27,7 @@ pub mod retry;
 pub mod role;
 pub mod scale;
 pub mod setup;
+pub mod short_title;
 pub mod tenets;
 pub mod time;
 pub mod tracker;

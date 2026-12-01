@@ -238,6 +238,9 @@ pub struct IssueSummary {
     pub labels: Vec<String>,
     /// Whether any of its assignees is a person rather than a bot.
     pub person_assigned: bool,
+    /// Its title, cut for display ([`mintswarm_domain::short_title::cut_title`]); the full
+    /// title is never kept.
+    pub cut_title: String,
     /// When it was last updated, as `YYYY-MM-DDTHH:MM:SSZ`.
     pub updated_at: String,
     /// When it was closed, as `YYYY-MM-DDTHH:MM:SSZ`; `None` while it is open or was reopened.
@@ -831,6 +834,7 @@ fn map_issue_summary(body: &Value, endpoint: &str) -> Result<IssueSummary, ReadE
         open: str_at(body, "state", endpoint)? == "open",
         labels: labels_at(body, endpoint)?,
         person_assigned,
+        cut_title: mintswarm_domain::short_title::cut_title(&str_at(body, "title", endpoint)?),
         updated_at: utc_at(body, "updated_at", endpoint)?,
         closed_at: opt_utc_at(body, "closed_at", endpoint)?,
         blocked_by: summary_total_at(

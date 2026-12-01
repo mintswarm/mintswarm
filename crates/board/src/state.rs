@@ -184,7 +184,7 @@ impl Projection {
             let node = self.node(number);
             let view = ItemView {
                 number,
-                short_title: raw_title.as_deref().and_then(short_title),
+                short_title: short_title(raw_title.as_deref(), &issue.cut_title),
                 state: state.clone(),
                 components: component_names(&issue.labels),
                 waiting_on_human: issue.person_assigned,
@@ -309,6 +309,7 @@ mod tests {
             open,
             labels: vec!["mintswarm".into()],
             person_assigned: false,
+            cut_title: format!("item {number}"),
             updated_at: format_utc_seconds(NOW),
             closed_at: None,
             blocked_by,

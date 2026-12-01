@@ -38,6 +38,13 @@ pub const MARKER: &str = "MARKER-7f3a-untrusted";
 /// A login holding [`MARKER`].
 pub const MARKER_LOGIN: &str = "MARKER-7f3a-login";
 
+/// Every listed issue's title: a Conventional Commits prefix, a name, then [`MARKER`] past the
+/// cut, so the cut title shows and the marker never does.
+pub const TITLE: &str = "feat(core): Read-only board service and then MARKER-7f3a-untrusted";
+
+/// [`TITLE`] as the board shows it.
+pub const TITLE_CUT: &str = "Read-only board service";
+
 /// The board's repository.
 pub const REPO: &str = "octo/board";
 
@@ -346,7 +353,7 @@ impl World {
         json!({
             "number": issue.number,
             "state": if issue.open { "open" } else { "closed" },
-            "title": MARKER,
+            "title": TITLE,
             "body": MARKER,
             "labels": labels,
             "assignees": assignees,

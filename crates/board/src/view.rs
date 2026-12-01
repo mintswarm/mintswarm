@@ -6,15 +6,13 @@
 
 use serde::Serialize;
 
+use mintswarm_domain::short_title::sanitise;
 use mintswarm_github::{PullState, PullSummary};
 
 use crate::events::Event;
 
 /// The version of the response's shape.
 pub const VERSION: u32 = 1;
-
-/// The longest short title passed through, in characters.
-pub const SHORT_TITLE_MAX: usize = 24;
 
 /// The longest component name passed through, in characters.
 pub const COMPONENT_MAX: usize = 40;
@@ -42,7 +40,7 @@ pub struct BoardView {
 pub struct ItemView {
     /// The issue number.
     pub number: u64,
-    /// The `msw-short-title` value, when it passes [`short_title`].
+    /// The display name: the `msw-short-title` value sanitised, or the cut title ([`short_title`]).
     pub short_title: Option<String>,
     /// The `msw-state` value as stored.
     pub state: Option<String>,
@@ -99,15 +97,12 @@ pub fn pr_state(pull: &PullSummary) -> PrState {
     }
 }
 
-/// `value` when it is 2 or 3 words of ASCII letters and digits, separated by single spaces, of
-/// at most [`SHORT_TITLE_MAX`] characters; otherwise `None`.
-pub fn short_title(value: &str) -> Option<String> {
-    let words = value.split(' ').collect::<Vec<_>>();
-    let plain = words
-        .iter()
-        .all(|word| !word.is_empty() && word.bytes().all(|c| c.is_ascii_alphanumeric()));
-    (plain && (2..=3).contains(&words.len()) && value.len() <= SHORT_TITLE_MAX)
-        .then(|| value.to_owned())
+/// The name the board shows: `field` (the `msw-short-title` value) sanitised, or, when it is
+/// absent or sanitises to nothing, `cut_title`, the issue's title as the adapter cut it (#984).
+/// `None` only when both are empty.
+pub fn short_title(field: Option<&str>, cut_title: &str) -> Option<String> {
+    let name = field.map(sanitise).filter(|name| !name.is_empty());
+    name.or_else(|| (!cut_title.is_empty()).then(|| cut_title.to_owned()))
 }
 
 /// The names of the `component:` labels among `labels` that are 1 to [`COMPONENT_MAX`] of
@@ -137,34 +132,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn short_title_passes_two_or_three_plain_words() {
-        assert_eq!(short_title("Board service"), Some("Board service".into()));
+    fn short_title_prefers_the_sanitised_field() {
         assert_eq!(
-            short_title("Board service v2"),
-            Some("Board service v2".into())
+            short_title(Some("Board service"), "cut"),
+            Some("Board service".into())
         );
         assert_eq!(
-            short_title("Abcdefghijk Abcdefghijkl"),
-            Some("Abcdefghijk Abcdefghijkl".into())
+            short_title(Some("  Börd: service "), "cut"),
+            Some("B rd service".into())
+        );
+        assert_eq!(
+            short_title(Some("A much longer name than fits"), "cut"),
+            Some("A much longer name than".into())
         );
     }
 
     #[test]
-    fn short_title_rejects_anything_else() {
-        for value in [
-            "Board",
-            "Board  service",
-            " Board service",
-            "Board service ",
-            "One two three four",
-            "Abcdefghijkl Abcdefghijkl",
-            "Board-service now",
-            "Board\tservice",
-            "Börd service",
-            "",
-        ] {
-            assert_eq!(short_title(value), None, "{value:?}");
-        }
+    fn short_title_falls_back_to_the_cut_title() {
+        assert_eq!(
+            short_title(None, "blob store in the plane"),
+            Some("blob store in the plane".into())
+        );
+        assert_eq!(short_title(Some(""), "cut title"), Some("cut title".into()));
+        assert_eq!(
+            short_title(Some("¿¡ ?"), "cut title"),
+            Some("cut title".into())
+        );
+        assert_eq!(short_title(None, ""), None);
     }
 
     #[test]

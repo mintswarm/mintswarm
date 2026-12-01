@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use support::{
-    Board, Issue, MARKER, MARKER_LOGIN, MINT, NOW, OPEN_LISTING, POLL_SECS, Pull, World,
+    Board, Issue, MARKER, MARKER_LOGIN, MINT, NOW, OPEN_LISTING, POLL_SECS, Pull, TITLE_CUT, World,
     comment_delivery, item, keys, kinds_of, numbers, sorted, time,
 };
 
@@ -134,7 +134,7 @@ async fn item_fields_and_key_sets() {
         two,
         json!({
             "number": 2,
-            "short_title": null,
+            "short_title": TITLE_CUT,
             "state": null,
             "components": [],
             "waiting_on_human": false,
@@ -229,7 +229,6 @@ async fn every_event_kind_from_fixtures() {
 #[tokio::test]
 async fn marker_never_reaches_a_response() {
     let mut one = Issue::new(1).state("queued");
-    one.short_title = Some(format!("{MARKER} title"));
     one.person_assigned = true;
     one.parent = Some(2);
     one.blockers = vec![3];
@@ -249,7 +248,7 @@ async fn marker_never_reaches_a_response() {
         bodies.push(body);
     }
     let view = board.view().await;
-    assert_eq!(item(&view, 1)["short_title"], Value::Null);
+    assert_eq!(item(&view, 1)["short_title"], TITLE_CUT);
     assert_eq!(item(&view, 1)["pr"]["review_rounds"], 2);
     for body in bodies {
         let text = String::from_utf8(body).unwrap();
@@ -498,9 +497,10 @@ async fn response_keys_nulls_and_times() {
         assert!(is_utc(text), "{text}");
     }
     let two = item(&view, 2);
-    for key in ["short_title", "state", "parent", "pr"] {
+    for key in ["state", "parent", "pr"] {
         assert_eq!(two.get(key), Some(&Value::Null), "{key}");
     }
+    assert_eq!(two["short_title"], TITLE_CUT);
     let changed = view["events"]
         .as_array()
         .unwrap()
@@ -515,15 +515,24 @@ async fn short_title_and_components_allowlist() {
     let mut good = Issue::new(1);
     good.short_title = Some("Board service".into());
     good.labels = vec!["component:core".into()];
-    let mut bad = Issue::new(2);
-    bad.short_title = Some("Board  service".into());
-    bad.labels = vec!["component:bad name!".into()];
-    let board = Board::ready(&World::with(vec![good, bad], Vec::new()), None).await;
+    let mut messy = Issue::new(2);
+    messy.short_title = Some("  Börd:  service <b>and a long tail</b>".into());
+    messy.labels = vec!["component:bad name!".into()];
+    let mut blank = Issue::new(3);
+    blank.short_title = Some(" ¿¡ ".into());
+    let unnamed = Issue::new(4);
+    let board = Board::ready(
+        &World::with(vec![good, messy, blank, unnamed], Vec::new()),
+        None,
+    )
+    .await;
     let view = board.view().await;
     assert_eq!(item(&view, 1)["short_title"], "Board service");
     assert_eq!(item(&view, 1)["components"], json!(["core"]));
-    assert_eq!(item(&view, 2)["short_title"], Value::Null);
+    assert_eq!(item(&view, 2)["short_title"], "B rd service b and a lon");
     assert_eq!(item(&view, 2)["components"], json!([]));
+    assert_eq!(item(&view, 3)["short_title"], TITLE_CUT);
+    assert_eq!(item(&view, 4)["short_title"], TITLE_CUT);
 }
 
 #[tokio::test]
