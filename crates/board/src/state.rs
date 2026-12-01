@@ -471,7 +471,7 @@ mod tests {
             pull(11, "mintswarm/1-b", true, NOW),
             pull(12, "fix/2-a", false, NOW),
             pull(13, "fix/2-b", false, NOW + 1),
-            pull(14, "master", true, NOW),
+            pull(14, "trunk", true, NOW),
         ];
         let links = links(&pulls);
         assert_eq!(links[&1].number.0, 11);

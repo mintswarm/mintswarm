@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(item_of_branch("feat/12-runner-stream-client"), Some(12));
         assert_eq!(item_of_branch("fix/3-"), Some(3));
         for branch in [
-            "master",
+            "trunk",
             "feat/x-12",
             "feat/12",
             "Feat/12-x",

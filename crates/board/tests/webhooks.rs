@@ -209,7 +209,7 @@ async fn webhook_route_404_without_secret_and_202_with() {
     assert_eq!(status, StatusCode::ACCEPTED);
     let sent = with.github.requests().len();
     let (status, reply) = with
-        .deliver("push", &json!({"ref": "refs/heads/master"}))
+        .deliver("push", &json!({"ref": "refs/heads/trunk"}))
         .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert!(reply.is_empty());
