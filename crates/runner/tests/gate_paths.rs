@@ -1,8 +1,9 @@
 //! `mintswarm-runner tool gate-paths --config FILE` in temporary git repositories, with the
 //! config in a file beside the repository: findings from the config in `FILE` and the tree at
-//! `HEAD` with exit 0 whatever they are, uncommitted edits to the tree unseen, and unusable input
-//! checked by exit code, an empty stdout and one `gate-paths: ` line on stderr starting with the
-//! tool's own words, never by foreign wording.
+//! `HEAD` on stdout with exit 1, exit 0 with an empty stdout when there are none, uncommitted
+//! edits to the tree unseen, the members of a real Cargo workspace, and unusable input checked by
+//! exit code, an empty stdout and one `gate-paths: ` line on stderr starting with the tool's own
+//! words, never by foreign wording.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -138,16 +139,30 @@ fn run_in(dir: &Path, args: &[&str]) -> Output {
         .expect("mintswarm-runner runs")
 }
 
-/// The stdout of a run that exited 0.
-fn stdout(output: &Output) -> String {
+/// The stdout of a run that exited with `code`.
+fn exited(output: &Output, code: i32) -> String {
     assert_eq!(
         output.status.code(),
-        Some(0),
+        Some(code),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
 }
+
+/// The stdout of a run that exited 0.
+fn stdout(output: &Output) -> String {
+    exited(output, 0)
+}
+
+/// The stdout of a run that exited 1, with findings.
+fn findings(output: &Output) -> String {
+    exited(output, 1)
+}
+
+/// The findings of the fixture with only its scripts in `paths`.
+const UNCOVERED: &str = "py: lib/b.py is not covered by its paths, loaded at tools/a.py:2\n\
+                         sh: lib/common.sh is not covered by its paths, loaded at tools/a.sh:2\n";
 
 /// Exit 2, nothing on stdout and one `gate-paths: ` line on stderr, followed by `ours`, the
 /// start of the tool's own message.
@@ -163,17 +178,13 @@ fn assert_unusable(output: &Output, ours: &str) {
 }
 
 #[test]
-fn uncovered_loads_are_printed_with_exit_0() {
+fn findings_exit_1_on_stdout() {
     let fixture = Fixture::new(&config(""));
-    assert_eq!(
-        stdout(&fixture.run_config()),
-        "py: lib/b.py is not covered by its paths, loaded at tools/a.py:2\n\
-         sh: lib/common.sh is not covered by its paths, loaded at tools/a.sh:2\n"
-    );
+    assert_eq!(findings(&fixture.run_config()), UNCOVERED);
 }
 
 #[test]
-fn covered_loads_print_nothing_with_exit_0() {
+fn no_findings_exit_0_with_an_empty_stdout() {
     let fixture = Fixture::new(&config(", \"lib/**\""));
     assert_eq!(stdout(&fixture.run_config()), "");
 }
@@ -182,15 +193,43 @@ fn covered_loads_print_nothing_with_exit_0() {
 fn the_config_given_decides_over_the_one_at_head() {
     let fixture = Fixture::new(&config(", \"lib/**\""));
     fixture.set_config(&config(""));
-    assert_eq!(
-        stdout(&fixture.run_config()),
-        "py: lib/b.py is not covered by its paths, loaded at tools/a.py:2\n\
-         sh: lib/common.sh is not covered by its paths, loaded at tools/a.sh:2\n"
-    );
+    assert_eq!(findings(&fixture.run_config()), UNCOVERED);
     fixture.set_config(&config(", \"lib/**\""));
     fixture.write(".mintswarm/config.yaml", &config(""));
     fixture.commit_all();
     assert_eq!(stdout(&fixture.run_config()), "");
+}
+
+#[test]
+fn an_unknown_crate_in_a_real_workspace_exits_1() {
+    let gate = "      - name: rust-x\n        command: \"cargo test -p x\"\n        \
+                crates: [x, nope]\n        paths: [\"tools/**\", \"lib/**\"]\n";
+    let fixture = Fixture::new(&format!("{}{gate}", config(", \"lib/**\"")));
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/x\"]\nresolver = \"2\"\n",
+    );
+    fixture.write(
+        "crates/x/Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    fixture.write("crates/x/src/lib.rs", "\n");
+    fixture.commit_all();
+    assert_eq!(
+        findings(&fixture.run_config()),
+        "rust-x: nope is not a workspace member\n"
+    );
+}
+
+#[test]
+fn a_broken_manifest_exits_2() {
+    let fixture = Fixture::new(&config(", \"lib/**\""));
+    fixture.write("Cargo.toml", "[workspace\n");
+    fixture.commit_all();
+    let output = fixture.run_config();
+    assert_unusable(&output, "cargo metadata");
+    let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+    assert!(!stderr.contains("--checkout"), "{stderr}");
 }
 
 #[test]

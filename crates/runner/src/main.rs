@@ -124,8 +124,9 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Report the files each gate's command loads that its paths do not cover, from the config
-    /// given and the tree at HEAD
+    /// Check the gate paths rule and exit 1 on any finding: loads a gate's paths do not cover,
+    /// unknown package names and crate reads that leave their crate, from the config given, the
+    /// tree at HEAD and the workspace members
     #[command(
         name = "gate-paths",
         disable_help_flag = true,

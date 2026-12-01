@@ -55,7 +55,7 @@ use super::msw_vcs::{JobScope, checked_base};
 use super::plan_args::{self, Spec};
 use crate::exec::git::{GitError, GitStore};
 
-mod checkout;
+pub(super) mod checkout;
 mod probe;
 
 /// The usage line, appended to the argument refusals.
@@ -178,9 +178,9 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         .map(|dir| checkout::check(Path::new(dir), &scope.merge_base))
         .transpose()?;
     let graph = match &checkout {
-        Some(dir) if gate_select::needs_graph(&declarations, mode) => {
-            Some(Graph::from_metadata(&checkout::metadata(dir)?)?)
-        }
+        Some(dir) if gate_select::needs_graph(&declarations, mode) => Some(Graph::from_metadata(
+            &checkout::metadata(dir, " in --checkout")?,
+        )?),
         _ => None,
     };
     let gates = Gates::from(&config);

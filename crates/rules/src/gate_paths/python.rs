@@ -1,6 +1,7 @@
 //! The Python load sites: a small lexer that skips comments and reads strings as tokens, and the
 //! anchored `Path` chains, module constants, `spec_from_file_location` calls and subprocess argv
-//! entries read from its tokens.
+//! entries read from its tokens; and the lines of a script that climb, for a script a crate test
+//! runs.
 
 use std::collections::HashMap;
 
@@ -51,6 +52,50 @@ pub(super) fn scan(script: &str, text: &str, dirs: &[String]) -> Vec<Found> {
     };
     scanner.constants();
     scanner.loads(dirs)
+}
+
+/// The lines of the Python script `text` that climb: `parents` followed by `[`, or a literal with
+/// a `..` part that is an operand of `/` or an argument of `Path(`, `open(` or `os.path.join(`.
+pub(super) fn escapes(text: &str) -> Vec<usize> {
+    let tokens = lex(text);
+    let op = |index: Option<usize>, op: &str| matches!(index.and_then(|index| tokens.get(index)), Some(Token { tok: Tok::Op(o), .. }) if o == op);
+    let name = |index: usize, name: &str| matches!(tokens.get(index), Some(Token { tok: Tok::Name(n), .. }) if n == name);
+    // The callee of the call whose argument list holds `index`.
+    let callee = |index: usize| {
+        let mut depth = 0usize;
+        for at in (0..index).rev() {
+            match &tokens[at].tok {
+                Tok::Op(o) if matches!(o.as_str(), ")" | "]" | "}") => depth += 1,
+                Tok::Op(o) if matches!(o.as_str(), "[" | "{") => depth = depth.checked_sub(1)?,
+                Tok::Op(o) if o == "(" => match depth.checked_sub(1) {
+                    Some(up) => depth = up,
+                    None => return at.checked_sub(1),
+                },
+                Tok::Newline => return None,
+                _ => {}
+            }
+        }
+        None
+    };
+    let mut lines = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let parents = name(index, "parents") && op(Some(index + 1), "[");
+        let climbs = matches!(&token.tok, Tok::Str(Some(value)) if value.split('/').any(|part| part == ".."))
+            && (op(index.checked_sub(1), "/")
+                || op(Some(index + 1), "/")
+                || callee(index).is_some_and(|at| {
+                    name(at, "Path")
+                        || name(at, "open")
+                        || (name(at, "join")
+                            && op(at.checked_sub(1), ".")
+                            && at >= 2
+                            && name(at - 2, "path"))
+                }));
+        if (parents || climbs) && lines.last() != Some(&token.line) {
+            lines.push(token.line);
+        }
+    }
+    lines
 }
 
 /// The tokens of `text`.

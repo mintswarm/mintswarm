@@ -1,25 +1,63 @@
-//! The gate paths rule: the tracked files a gate's command loads that the gate's `paths` do not
-//! cover.
+//! The gate paths rule: what a gate's command loads that its `paths` do not cover, and the reads
+//! of each workspace crate's Rust sources that leave the crate.
 //!
-//! For each `gates.run` entry with `paths`, [`findings`] starts from the command's words, as the
-//! plan floor derives them, and follows the load sites of every script it reaches:
+//! [`findings`] gives three groups, in this order.
+//!
+//! **Argument coverage.** For each `gates.run` entry that declares `paths` or `crates` (a gate
+//! with `paths: []`, or with neither, always runs and is exempt), it starts from the command's
+//! words, as the plan floor derives them, with each `NAME=path` word read as its value, and
+//! follows the load sites of every script it reaches:
 //!
 //! - a command word that is a tracked file, or a directory holding tracked files, is a load at
-//!   the site `command`;
+//!   the site `command`; a word under `build/` is a build output and is not;
 //! - a loaded Python script (`.py`, or a `#!` line naming `python`) is read for anchored `Path`
 //!   chains that end in a literal join, `spec_from_file_location` and subprocess argv entries;
 //! - a loaded shell script (`.sh`, or a `#!` line naming `sh` or `bash`) is read for `source`,
-//!   `.`, `bash` and `python3` with a literal path;
-//! - every `crates/**/*.rs` file is read for literal `include_str!` and `include_bytes!` targets
-//!   outside `crates/`, which are loads of each of [`RUST_GATES`] the config has.
+//!   `.`, `bash` and `python3` with a literal path.
 //!
-//! A file reached by expanding a directory is a load but is not read. Strings in no load-site
-//! position, comments and docstrings are data and give nothing. A load is covered by the gate's
-//! `paths`, by `gates.run_all` or by being [`CONFIG`]; a gate without `paths` covers everything.
-//! Each uncovered path gives one [`Finding`] per gate, at its first site in sorted order.
+//! A directory a script names is expanded to its files, which are loads but are not read.
+//! Strings in no load-site position, comments and docstrings are data and give nothing. A file
+//! is covered by a glob of the gate's `paths`, or of `gates.run_all` other than [`CONFIG`]
+//! itself, that matches it; a command-word directory only by `**` or a glob ending in `/**`
+//! whose part before it matches the directory or one of its ancestors. So [`CONFIG`] is never
+//! covered implicitly. Each uncovered path gives one [`Finding::Uncovered`] per gate, at its
+//! first site in sorted order.
 //!
-//! The rule does no I/O: the caller lists the tracked files and reads them through a closure.
+//! **Package names.** A `crates` list entry or a `gates.crate_inputs` key that names no
+//! workspace member is a [`Finding::UnknownCrate`].
+//!
+//! **Crate reads.** Each tracked `.rs` file belongs to the member whose directory is the longest
+//! that holds it. Its `CARGO_MANIFEST_DIR` uses, path-forming literals and `// gate-inputs:`
+//! markers give reads; a read is a build read when its site is the crate's `build.rs`, or a
+//! literal `include_str!` or `include_bytes!` in a `src/` file outside any `tests` directory and
+//! not named `tests.rs`, and a test read otherwise:
+//!
+//! - a use resolves when it is joined to literals inside `Path::new(…)`, `PathBuf::from(…)` or
+//!   `concat!(…)`, followed by `.join("<lit>")` and `.parent()` steps, and also when a
+//!   non-literal follows a literal step into the crate; any other use, the bare crate root bound,
+//!   returned or passed on among them, needs a marker, `// gate-inputs: <glob>[, …]` or
+//!   `// gate-inputs: none`, on its line, on the comment lines directly above its statement, or
+//!   above its function, and is otherwise a [`Finding::Unmarked`]. A marker's globs outside the
+//!   crate are reads at its line;
+//! - a literal with a `..` part in the argument of `include_*!`, `.join`, `Path::new`,
+//!   `PathBuf::from` or a `concat!` holding the crate directory, resolved from the crate
+//!   directory when its chain starts there (or at a call of a function returning such a chain)
+//!   and from the site's directory otherwise, is a read of its target when that leaves the crate,
+//!   unless a marker sits on its own line;
+//! - a resolved use whose path leaves the crate is a read of it;
+//! - a build read not covered by the crate's `crate_inputs` is a [`Finding::BuildRead`], every
+//!   test read is a [`Finding::TestRead`], and a `crate_inputs` entry that test reads touch and
+//!   no build read does is a [`Finding::TestOnlyInput`];
+//! - a string literal without whitespace whose path parts hold `build` then `target` is a
+//!   [`Finding::BuildTarget`];
+//! - a test file that runs `python3`, `python`, `bash` or `sh` runs the tracked in-crate `.py`
+//!   and `.sh` files it names by a resolved chain or a `.join` literal; such a script whose code
+//!   leaves the crate is a [`Finding::Script`].
+//!
+//! The crate findings come by crate, then file, then line. The rule does no I/O: the caller lists
+//! the tracked files, reads them through a closure and gives the workspace members.
 
+mod crates;
 mod python;
 mod rust;
 mod shell;
@@ -28,21 +66,36 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::ops::Bound;
 
-use mintswarm_config::{RunGate, shlex_split};
+use mintswarm_config::{RepoConfig, RunGate, shlex_split};
 
 use crate::exit::Unusable;
-use crate::gate_select::{CONFIG, Gates};
+use crate::gate_select::{CONFIG, Member};
 use crate::glob::Glob;
 use crate::plan_floor::config::command_words;
 
-/// The gates whose `paths` must cover the files the Rust sources include.
-pub const RUST_GATES: [&str; 3] = ["rust-lint", "rust-test", "rust-test-postgres"];
-
-/// The Rust sources read for includes.
-const RUST_SOURCES: &str = "crates/**/*.rs";
-
 /// The closure that gives a tracked file's bytes, or `None` when it has none.
 pub type ReadFile<'r> = dyn FnMut(&str) -> Result<Option<Vec<u8>>, Unusable> + 'r;
+
+/// The parts of the config the rule reads.
+#[derive(Clone, Copy, Debug)]
+pub struct Inputs<'a> {
+    /// `pipeline.gates.run`, in config order.
+    pub run: &'a [RunGate],
+    /// `pipeline.gates.run_all`.
+    pub run_all: &'a [String],
+    /// `pipeline.gates.crate_inputs`, by crate name.
+    pub crate_inputs: &'a BTreeMap<String, Vec<String>>,
+}
+
+impl<'a> From<&'a RepoConfig> for Inputs<'a> {
+    fn from(config: &'a RepoConfig) -> Self {
+        Inputs {
+            run: config.gates(),
+            run_all: config.run_all(),
+            crate_inputs: config.crate_inputs(),
+        }
+    }
+}
 
 /// Where a load was found.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,46 +120,203 @@ impl fmt::Display for Site {
     }
 }
 
-/// A loaded file a gate's `paths` do not cover.
+/// One finding. A path shown for a directory ends in `/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Finding {
-    /// The gate.
-    pub gate: String,
-    /// The loaded file.
-    pub path: String,
-    /// The first site, in sorted order, that loads it.
-    pub site: Site,
+pub enum Finding {
+    /// A loaded path the gate's `paths` do not cover.
+    Uncovered {
+        /// The gate.
+        gate: String,
+        /// The loaded path.
+        path: String,
+        /// The first site, in sorted order, that loads it.
+        site: Site,
+    },
+    /// A `crates` entry of the gate `owner`, or a `crate_inputs` key when `owner` is
+    /// `crate_inputs`, that names no workspace member.
+    UnknownCrate {
+        /// The gate's name or `crate_inputs`.
+        owner: String,
+        /// The name.
+        name: String,
+    },
+    /// A build read outside the crate that its `crate_inputs` do not cover.
+    BuildRead {
+        /// The crate.
+        krate: String,
+        /// The read's site.
+        site: Site,
+        /// What it reads: a path or a marker's glob.
+        target: String,
+    },
+    /// A test or run-time read outside the crate.
+    TestRead {
+        /// The crate.
+        krate: String,
+        /// The read's site.
+        site: Site,
+        /// What it reads: a path or a marker's glob.
+        target: String,
+    },
+    /// A `CARGO_MANIFEST_DIR` use that does not resolve, without a marker.
+    Unmarked {
+        /// The crate.
+        krate: String,
+        /// The use.
+        site: Site,
+    },
+    /// A string literal naming a `build/target` path.
+    BuildTarget {
+        /// The crate.
+        krate: String,
+        /// The literal's site.
+        site: Site,
+        /// The literal.
+        literal: String,
+    },
+    /// A test running an in-crate script whose code leaves the crate.
+    Script {
+        /// The crate.
+        krate: String,
+        /// Where the test names the script.
+        site: Site,
+        /// The script.
+        script: String,
+        /// The script's first line that leaves the crate, from 1.
+        line: usize,
+    },
+    /// A `crate_inputs` entry that test reads touch and no build read does.
+    TestOnlyInput {
+        /// The crate.
+        krate: String,
+        /// The entry.
+        glob: String,
+        /// The first test read it touches.
+        site: Site,
+    },
+}
+
+impl Finding {
+    /// The crate, the site's file and line of a crate finding; `None` for the others.
+    fn crate_key(&self) -> Option<(&str, &Site)> {
+        match self {
+            Finding::Uncovered { .. } | Finding::UnknownCrate { .. } => None,
+            Finding::BuildRead { krate, site, .. }
+            | Finding::TestRead { krate, site, .. }
+            | Finding::Unmarked { krate, site }
+            | Finding::BuildTarget { krate, site, .. }
+            | Finding::Script { krate, site, .. }
+            | Finding::TestOnlyInput { krate, site, .. } => Some((krate, site)),
+        }
+    }
 }
 
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}: {} is not covered by its paths, loaded at {}",
-            self.gate, self.path, self.site
-        )
+        match self {
+            Finding::Uncovered { gate, path, site } => {
+                write!(
+                    f,
+                    "{gate}: {path} is not covered by its paths, loaded at {site}"
+                )
+            }
+            Finding::UnknownCrate { owner, name } => {
+                write!(f, "{owner}: {name} is not a workspace member")
+            }
+            Finding::BuildRead {
+                krate,
+                site,
+                target,
+            } => write!(
+                f,
+                "{krate}: {site} is a build read of {target}, not covered by its crate_inputs"
+            ),
+            Finding::TestRead {
+                krate,
+                site,
+                target,
+            } => write!(f, "{krate}: {site} reads {target}, outside the crate"),
+            Finding::Unmarked { krate, site } => write!(
+                f,
+                "{krate}: {site} uses CARGO_MANIFEST_DIR in a form that does not resolve, without a gate-inputs marker"
+            ),
+            Finding::BuildTarget {
+                krate,
+                site,
+                literal,
+            } => write!(f, "{krate}: {site} names the build/target path {literal}"),
+            Finding::Script {
+                krate,
+                site,
+                script,
+                line,
+            } => write!(
+                f,
+                "{krate}: {site} runs {script}, which leaves the crate at line {line}"
+            ),
+            Finding::TestOnlyInput { krate, glob, site } => write!(
+                f,
+                "{krate}: crate_inputs entry {glob} is read only by tests, first at {site}"
+            ),
+        }
     }
 }
 
-/// Whether `path` is covered for `gate`: the gate has no `paths` or an empty list, the path
-/// matches `run_all` or one of the gate's `paths`, or it is [`CONFIG`]. Globs match
-/// case-insensitively, as selection matches them.
-pub fn covered(gate: &RunGate, run_all: &[String], path: &str) -> bool {
-    let globs = match gate.paths.as_deref() {
-        None | Some([]) => return true,
-        Some(globs) => globs,
-    };
-    path == CONFIG
-        || run_all
-            .iter()
-            .chain(globs)
-            .any(|glob| Glob::new(glob).matches_ci(path))
+/// Whether `gate` is held to argument coverage: it declares `paths` or `crates`, and its `paths`
+/// are not an empty list.
+fn checked(gate: &RunGate) -> bool {
+    match gate.paths.as_deref() {
+        Some([]) => false,
+        Some(_) => true,
+        None => gate.crates.is_some(),
+    }
 }
 
-/// The findings for `gates`, given the tracked `files` and `read`, which gives a tracked file's
-/// bytes or `None`. Findings come in config order of the gates, then by path.
+/// Whether the glob `glob` covers the whole directory `dir`: it is `**`, or it ends in `/**` and
+/// its part before that matches `dir` or one of its ancestors, case-insensitively.
+fn covers_dir(glob: &str, dir: &str) -> bool {
+    if glob == "**" {
+        return true;
+    }
+    let Some(prefix) = glob.strip_suffix("/**") else {
+        return false;
+    };
+    let prefix = Glob::new(prefix);
+    let mut at = dir;
+    loop {
+        if prefix.matches_ci(at) {
+            return true;
+        }
+        match at.rsplit_once('/') {
+            Some((up, _)) => at = up,
+            None => return false,
+        }
+    }
+}
+
+/// Whether `path`, a directory when `dir` is set, is covered for `gate`: by a glob of its `paths`
+/// or of `run_all` other than [`CONFIG`] itself, a file when the glob matches it and a directory
+/// when the glob is `**` or ends in `/**` with its part before matching the directory or an
+/// ancestor. Globs match case-insensitively, as selection matches them.
+pub fn covered(gate: &RunGate, run_all: &[String], path: &str, dir: bool) -> bool {
+    let own = gate.paths.as_deref().unwrap_or_default();
+    own.iter()
+        .chain(run_all.iter().filter(|glob| glob.as_str() != CONFIG))
+        .any(|glob| {
+            if dir {
+                covers_dir(glob, path)
+            } else {
+                Glob::new(glob).matches_ci(path)
+            }
+        })
+}
+
+/// The findings for `inputs`, given the workspace `members`, the tracked `files` and `read`,
+/// which gives a tracked file's bytes or `None`: the uncovered loads in config order of the gates,
+/// then by path; then the unknown package names; then the crate findings by crate, file and line.
 pub fn findings(
-    gates: Gates<'_>,
+    inputs: Inputs<'_>,
+    members: &[Member],
     files: &[String],
     read: &mut ReadFile<'_>,
 ) -> Result<Vec<Finding>, Unusable> {
@@ -115,39 +325,43 @@ pub fn findings(
         read,
         cache: HashMap::new(),
     };
-    let checked = |gate: &&RunGate| matches!(gate.paths.as_deref(), Some([_, ..]));
-
-    let includes = if gates
-        .run
-        .iter()
-        .filter(checked)
-        .any(|gate| RUST_GATES.contains(&gate.name.as_str()))
-    {
-        includes(&tree, &mut reader)?
-    } else {
-        Vec::new()
-    };
-
     let mut out = Vec::new();
-    for gate in gates.run.iter().filter(checked) {
-        let mut loads = walk(gate, &tree, &mut reader)?;
-        if RUST_GATES.contains(&gate.name.as_str()) {
-            for (path, site) in &includes {
-                add(&mut loads, path, site.clone());
-            }
-        }
+    for gate in inputs.run.iter().filter(|gate| checked(gate)) {
+        let loads = walk(gate, &tree, &mut reader)?;
         out.extend(
             loads
                 .into_iter()
-                .filter(|(path, _)| !covered(gate, gates.run_all, path))
-                .map(|(path, site)| Finding {
+                .filter(|(load, _)| !covered(gate, inputs.run_all, &load.path, load.dir))
+                .map(|(load, site)| Finding::Uncovered {
                     gate: gate.name.clone(),
-                    path,
+                    path: load.shown(),
                     site,
                 }),
         );
     }
+    out.extend(crates::names(&inputs, members));
+    let mut found = crates::findings(&inputs, members, &tree, &mut reader)?;
+    found.sort_by(|a, b| a.crate_key().cmp(&b.crate_key()));
+    out.extend(found);
     Ok(out)
+}
+
+/// A loaded path, a directory when `dir` is set.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Load {
+    path: String,
+    dir: bool,
+}
+
+impl Load {
+    /// The path as a finding shows it: a directory ends in `/`.
+    fn shown(&self) -> String {
+        if self.dir {
+            format!("{}/", self.path)
+        } else {
+            self.path.clone()
+        }
+    }
 }
 
 /// A path a scanner found at a load site: the first of `candidates` that is a tracked file is
@@ -239,36 +453,66 @@ fn script(path: &str, text: &str) -> Option<Script> {
     }
 }
 
-/// Records `site` for `path`, keeping the first in sorted order.
-fn add(loads: &mut BTreeMap<String, Site>, path: &str, site: Site) {
-    match loads.get_mut(path) {
+/// Records `site` for `load`, keeping the first in sorted order.
+fn add(loads: &mut BTreeMap<Load, Site>, load: Load, site: Site) {
+    match loads.get_mut(&load) {
         Some(first) if *first <= site => {}
         Some(first) => *first = site,
         None => {
-            loads.insert(path.to_owned(), site);
+            loads.insert(load, site);
         }
     }
 }
 
-/// Every file `gate`'s command loads, transitively, with its first site.
+/// A file load.
+fn file(path: &str) -> Load {
+    Load {
+        path: path.to_owned(),
+        dir: false,
+    }
+}
+
+/// `word` with a leading `NAME=` taken away, `NAME` a shell variable name.
+fn assigned(word: &str) -> &str {
+    match word.split_once('=') {
+        Some((name, value))
+            if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            value
+        }
+        _ => word,
+    }
+}
+
+/// Every path `gate`'s command loads, transitively, with its first site.
 fn walk(
     gate: &RunGate,
     tree: &Tree<'_>,
     reader: &mut Reader<'_>,
-) -> Result<BTreeMap<String, Site>, Unusable> {
-    let words = shlex_split(&gate.command).unwrap_or_default();
+) -> Result<BTreeMap<Load, Site>, Unusable> {
+    let words: Vec<String> = shlex_split(&gate.command)
+        .unwrap_or_default()
+        .iter()
+        .map(|word| assigned(word).to_owned())
+        .collect();
     let dirs = working_dirs(&words);
     let mut loads = BTreeMap::new();
     let mut queue: Vec<String> = Vec::new();
 
     for word in command_words(&words) {
-        let word = word.trim_end_matches('/');
-        let found = Found {
-            line: 0,
-            candidates: vec![word.to_owned()],
-            dirs: true,
+        let Some(path) = resolve("", &word).filter(|path| !path.is_empty()) else {
+            continue;
         };
-        load(&found, Site::Command, tree, &mut loads, &mut queue);
+        if path == "build" || path.starts_with("build/") {
+            continue;
+        }
+        if tree.is_file(&path) {
+            add(&mut loads, file(&path), Site::Command);
+            queue.push(path);
+        } else if !tree.under(&path).is_empty() {
+            add(&mut loads, Load { path, dir: true }, Site::Command);
+        }
     }
 
     let mut visited = HashSet::new();
@@ -295,18 +539,19 @@ fn walk(
     Ok(loads)
 }
 
-/// Records what `found` names at `site`, queueing a loaded file to be read.
+/// Records what `found` names at `site`, queueing a loaded file to be read; a directory gives
+/// each of its files.
 fn load(
     found: &Found,
     site: Site,
     tree: &Tree<'_>,
-    loads: &mut BTreeMap<String, Site>,
+    loads: &mut BTreeMap<Load, Site>,
     queue: &mut Vec<String>,
 ) {
     let candidates = || found.candidates.iter().filter(|path| !path.is_empty());
-    if let Some(file) = candidates().find(|path| tree.is_file(path)) {
-        add(loads, file, site);
-        queue.push(file.clone());
+    if let Some(path) = candidates().find(|path| tree.is_file(path)) {
+        add(loads, file(path), site);
+        queue.push(path.clone());
         return;
     }
     if !found.dirs {
@@ -316,8 +561,8 @@ fn load(
         .map(|dir| tree.under(dir))
         .find(|files| !files.is_empty())
     {
-        for file in files {
-            add(loads, file, site.clone());
+        for path in files {
+            add(loads, file(path), site.clone());
         }
     }
 }
@@ -341,31 +586,6 @@ fn working_dirs(words: &[String]) -> Vec<String> {
         }
     }
     dirs
-}
-
-/// Every literal include target outside `crates/` that a tracked Rust source names, with its
-/// site.
-fn includes(tree: &Tree<'_>, reader: &mut Reader<'_>) -> Result<Vec<(String, Site)>, Unusable> {
-    let sources = Glob::new(RUST_SOURCES);
-    let mut out = Vec::new();
-    for file in tree.files.iter().filter(|file| sources.matches(file)) {
-        let Some(text) = reader.text(file)? else {
-            continue;
-        };
-        for (line, literal) in rust::scan(text) {
-            let Some(target) = resolve(parent(file), &literal) else {
-                continue;
-            };
-            if !target.starts_with("crates/") && tree.is_file(&target) {
-                let site = Site::Line {
-                    file: (*file).to_owned(),
-                    line,
-                };
-                out.push((target, site));
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// The directory of the repository path `path`, empty at the root.

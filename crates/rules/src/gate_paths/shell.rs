@@ -1,7 +1,8 @@
 //! The shell load sites: `source P` and `. P`, and `bash P` and `python3 P` after any options and
 //! their arguments (none at `-c`, or `-m` for `python3`), at a command position, with `P` a
 //! literal path. A command position is a line's first word or the word after a separator word, or
-//! after a word ending in `;`.
+//! after a word ending in `;`. And the lines of a script that climb, for a script a crate test
+//! runs.
 
 use mintswarm_config::shlex_split;
 
@@ -56,6 +57,21 @@ pub(super) fn scan(script: &str, text: &str, dirs: &[String]) -> Vec<Found> {
         }
     }
     out
+}
+
+/// The lines of the shell script `text` with a word outside comments that has a `..` part.
+pub(super) fn escapes(text: &str) -> Vec<usize> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            shlex_split(uncommented(line)).is_ok_and(|words| {
+                words
+                    .iter()
+                    .any(|word| word.split('/').any(|part| part == ".."))
+            })
+        })
+        .map(|(index, _)| index + 1)
+        .collect()
 }
 
 /// The script `bash` or `python3` (`interpreter`) runs, given the words after it: the first word

@@ -1,15 +1,19 @@
-//! `mintswarm-runner tool gate-paths --config FILE`: the files each gate's command loads that
-//! its `paths` do not cover, by [`mintswarm_rules::gate_paths`], from the config in `FILE` and
-//! the tree at `HEAD`.
+//! `mintswarm-runner tool gate-paths --config FILE`: the findings of
+//! [`mintswarm_rules::gate_paths`], the paths each gate's command loads that its `paths` do not
+//! cover, the unknown package names and the crate reads that leave their crate, from the config
+//! in `FILE`, the tree at `HEAD` and the workspace members.
 //!
 //! It reads the config from `FILE` on the filesystem, a path relative to the working directory
 //! or absolute, given once. It then opens the working directory's repository as
 //! [`super::gate_select`] does, lists the files of the commit at `HEAD` and reads those the rule
-//! follows from the same commit, so uncommitted edits to them are not seen. It takes no other
-//! argument.
+//! follows from the same commit, so uncommitted edits to them are not seen. When `Cargo.toml` is
+//! tracked at `HEAD`, it takes the members from `cargo metadata --no-deps --offline` at the top
+//! of the worktree, which reads the working tree's manifests; otherwise there are none. It takes
+//! no other argument.
 //!
-//! It prints one line per finding on stdout and exits 0 whatever it finds: it reports and does
-//! not enforce. Any unusable input is one `gate-paths: ` line on stderr, exit 2 and nothing on
+//! It enforces: it prints one line per finding on stdout and exits 1 when there is any, and
+//! exits 0 with nothing on stdout when there is none. Any unusable input, a failed
+//! `cargo metadata` among them, is one `gate-paths: ` line on stderr, exit 2 and nothing on
 //! stdout. It makes no network call.
 
 use std::ffi::OsString;
@@ -19,11 +23,12 @@ use std::path::Path;
 use mintswarm_config::{Error as ConfigError, RepoConfig, load_repo_config};
 use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
-use mintswarm_rules::gate_paths;
-use mintswarm_rules::gate_select::Gates;
+use mintswarm_rules::gate_paths::{self, Inputs};
+use mintswarm_rules::gate_select::Graph;
 
 use super::changed::failure;
 use super::check::{file_flags, read};
+use super::gate_select::checkout;
 use crate::exec::git::{GitError, GitStore};
 
 /// The usage line, appended to the argument refusals.
@@ -45,7 +50,11 @@ pub fn run(
         Ok(text) => {
             let _ = stdout.write_all(text.as_bytes());
             let _ = stdout.flush();
-            Ok(Verdict::Clean)
+            Ok(if text.is_empty() {
+                Verdict::Clean
+            } else {
+                Verdict::Hit
+            })
         }
         Err(unusable) => {
             let _ = writeln!(stderr, "gate-paths: {unusable}");
@@ -81,7 +90,16 @@ fn report(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
             .read_blob(&head, &RepoPath(path.as_bytes().to_vec()))
             .map_err(|error| failure(&error))
     };
-    let findings = gate_paths::findings(Gates::from(&config), &files, &mut read)?;
+    let graph = if files.iter().any(|file| file == "Cargo.toml") {
+        Some(Graph::from_metadata(&checkout::metadata(
+            &checkout.top,
+            "",
+        )?)?)
+    } else {
+        None
+    };
+    let members = graph.as_ref().map_or(&[][..], Graph::members);
+    let findings = gate_paths::findings(Inputs::from(&config), members, &files, &mut read)?;
 
     Ok(findings
         .iter()

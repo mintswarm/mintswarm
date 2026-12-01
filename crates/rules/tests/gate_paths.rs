@@ -1,15 +1,16 @@
-//! The gate paths rule: each Python, shell and command-word load site reported when the gate's
-//! `paths` miss it and silent when they cover it, transitive loads, data that is not a load, the
-//! coverage cases, Rust includes, case-insensitive matching, and sorted, deduplicated findings.
-//! The lexers are checked on the shapes the dogfood scripts use: docstrings that hold paths,
-//! comments that hold `HERE / "x"`, line continuations and Rust raw strings.
+//! The gate paths rule's argument coverage: each Python, shell and command-word load site
+//! reported when the gate's `paths` miss it and silent when they cover it, transitive loads, data
+//! that is not a load, `NAME=path` values, the directory rule, the `build/` exemption, undeclared
+//! gates, the config never covered implicitly, case-insensitive matching, and sorted,
+//! deduplicated findings. The lexers are checked on the shapes the dogfood scripts use:
+//! docstrings that hold paths, comments that hold `HERE / "x"` and line continuations.
 
 use std::collections::BTreeMap;
 
-use mintswarm_config::RunGate;
+use mintswarm_config::{Crates, RunGate};
 use mintswarm_rules::exit::Unusable;
-use mintswarm_rules::gate_paths::{Finding, Site, findings};
-use mintswarm_rules::gate_select::{Gates, load};
+use mintswarm_rules::gate_paths::{Finding, Inputs, Site, findings};
+use mintswarm_rules::gate_select::load;
 
 /// The sections every config needs besides `pipeline.gates`.
 const PIPELINE: &str = "components: {}
@@ -54,20 +55,50 @@ fn report(gates: &[GateSpec<'_>], run_all: &[&str], files: &[(&str, &str)]) -> V
     // The schema needs a gate without paths; it covers everything, so it reports nothing.
     yaml.push_str("      - name: whitespace\n        command: \"true\"\n");
     let config = load(yaml.as_bytes()).expect("the config loads");
-    run(Gates::from(&config), files)
+    run(Inputs::from(&config), files)
         .iter()
         .map(Finding::to_string)
         .collect()
 }
 
-/// The findings of `gates` over the tracked `files`, read from memory.
-fn run(gates: Gates<'_>, files: &[(&str, &str)]) -> Vec<Finding> {
+/// The findings of `inputs` over the tracked `files`, read from memory, with no workspace
+/// members.
+fn run(inputs: Inputs<'_>, files: &[(&str, &str)]) -> Vec<Finding> {
     let contents: BTreeMap<&str, &str> = files.iter().copied().collect();
     let names: Vec<String> = contents.keys().map(|name| (*name).to_owned()).collect();
     let mut read = |path: &str| -> Result<Option<Vec<u8>>, Unusable> {
         Ok(contents.get(path).map(|text| text.as_bytes().to_vec()))
     };
-    findings(gates, &names, &mut read).expect("findings")
+    findings(inputs, &[], &names, &mut read).expect("findings")
+}
+
+/// The coverage findings, as printed, of the gates `gates` with `run_all` over the tracked
+/// `files`; with no members, the package names of `crates` are not checked here.
+fn report_gates(gates: &[RunGate], run_all: &[String], files: &[(&str, &str)]) -> Vec<String> {
+    let crate_inputs = BTreeMap::new();
+    let inputs = Inputs {
+        run: gates,
+        run_all,
+        crate_inputs: &crate_inputs,
+    };
+    run(inputs, files)
+        .iter()
+        .filter(|finding| matches!(finding, Finding::Uncovered { .. }))
+        .map(Finding::to_string)
+        .collect()
+}
+
+/// A gate `g` running `command`, with `paths` and `crates`.
+fn gate(command: &str, paths: Option<&[&str]>, crates: Option<&[&str]>) -> RunGate {
+    let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
+    RunGate {
+        name: "g".to_owned(),
+        command: command.to_owned(),
+        timeout: 1800,
+        paths: paths.map(owned),
+        crates: crates.map(|names| Crates::List(owned(names))),
+        cache: true,
+    }
 }
 
 /// The finding line for `path` in gate `gate`, loaded at `site`.
@@ -352,9 +383,9 @@ fn command_words() {
     assert_eq!(
         report(&[("g", command, Some(&["tools/**"]))], &[], &files),
         [
-            line("g", "api/proto/a.proto", "command"),
-            line("g", "api/proto/b.proto", "command"),
+            line("g", "api/proto/", "command"),
             line("g", "lib/data.txt", "command"),
+            line("g", "web/", "command"),
             line("g", "web/run.sh", "command"),
         ]
     );
@@ -552,7 +583,7 @@ fn chains_that_navigate_only_or_climb_out_are_not_loads() {
 }
 
 #[test]
-fn run_all_and_the_config_are_covered() {
+fn run_all_covers_but_its_config_entry_does_not() {
     let files = [
         (
             "tools/a.py",
@@ -569,13 +600,163 @@ fn run_all_and_the_config_are_covered() {
         )
         .is_empty()
     );
-    assert!(
+    assert_eq!(
         report(
             &[(
                 "g",
                 "python3 tools/a.py .mintswarm/config.yaml",
                 Some(&["tools/**", "lib/**"])
             )],
+            &[".mintswarm/config.yaml"],
+            &files
+        ),
+        [line("g", ".mintswarm/config.yaml", "command")]
+    );
+}
+
+#[test]
+fn uncovered_command_words_and_assignments_are_findings() {
+    let files = [
+        ("tools/x.py", "\n"),
+        ("lib/data.txt", "\n"),
+        ("fixtures/one.txt", "\n"),
+        ("fixtures/sub/two.txt", "\n"),
+    ];
+    let command = "MSW_BIN=tools/x.py python3 -I lib/data.txt --dir ./fixtures/ OTHER=no/such";
+    assert_eq!(
+        report(&[("g", command, Some(&["web/**"]))], &[], &files),
+        [
+            line("g", "fixtures/", "command"),
+            line("g", "lib/data.txt", "command"),
+            line("g", "tools/x.py", "command"),
+        ]
+    );
+    assert!(
+        report(
+            &[(
+                "g",
+                command,
+                Some(&["tools/x.py", "lib/*.txt", "fixtures/**"])
+            )],
+            &[],
+            &files
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_directory_needs_a_double_star_glob() {
+    let files = [("web/src/a.ts", "\n"), ("web/b.ts", "\n")];
+    let command = "pnpm --dir web lint";
+    let uncovered = [line("g", "web/", "command")];
+    for paths in [
+        &["web/*"][..],
+        &["web/src/**"],
+        &["web"],
+        &["web/b.ts", "web/src/a.ts"],
+    ] {
+        assert_eq!(
+            report(&[("g", command, Some(paths))], &[], &files),
+            uncovered,
+            "{paths:?}"
+        );
+    }
+    for paths in [&["web/**"][..], &["**"], &["w*/**"]] {
+        assert!(
+            report(&[("g", command, Some(paths))], &[], &files).is_empty(),
+            "{paths:?}"
+        );
+    }
+    // An ancestor's `/**` covers a nested directory word too, and so does `run_all`.
+    let files = [("web/src/a.ts", "\n")];
+    let nested = "pnpm lint web/src";
+    assert!(report(&[("g", nested, Some(&["web/**"]))], &[], &files).is_empty());
+    assert!(report(&[("g", nested, Some(&["x"]))], &["web/**"], &files).is_empty());
+}
+
+#[test]
+fn build_paths_are_exempt() {
+    let files = [("build/out/tool", "\n"), ("build/out/data/a.txt", "\n")];
+    let command = "build/out/tool --data build/out/data X=build/out/tool";
+    assert!(report(&[("g", command, Some(&["src/**"]))], &[], &files).is_empty());
+}
+
+#[test]
+fn an_undeclared_gate_gives_no_finding() {
+    let files = [
+        (
+            "tools/a.py",
+            "spec_from_file_location(\"b\", \"lib/b.py\")\n",
+        ),
+        ("lib/b.py", "\n"),
+        (".mintswarm/glossary.yaml", "\n"),
+        ("web/a.ts", "\n"),
+    ];
+    let command = "python3 tools/a.py --glossary .mintswarm/glossary.yaml --root web";
+    assert!(report(&[("g", command, None)], &[], &files).is_empty());
+    for gate in [gate(command, None, None), gate(command, Some(&[]), None)] {
+        assert!(report_gates(&[gate], &[], &files).is_empty());
+    }
+    // `paths: []` is exempt even with `crates`.
+    let declared = gate(command, Some(&[]), Some(&["mintswarm-runner"]));
+    assert!(report_gates(&[declared], &[], &files).is_empty());
+}
+
+#[test]
+fn a_gate_with_crates_alone_is_checked_against_run_all() {
+    let files = [("tools/a.py", "\n"), ("lib/b.txt", "\n")];
+    let command = "python3 tools/a.py lib/b.txt";
+    let crates = gate(command, None, Some(&["mintswarm-runner"]));
+    assert_eq!(
+        report_gates(
+            std::slice::from_ref(&crates),
+            &["tools/**".to_owned()],
+            &files
+        ),
+        [line("g", "lib/b.txt", "command")]
+    );
+    let all = ["tools/**".to_owned(), "lib/**".to_owned()];
+    assert!(report_gates(&[crates], &all, &files).is_empty());
+}
+
+#[test]
+fn the_config_is_never_covered_implicitly() {
+    let config = ".mintswarm/config.yaml";
+    let files = [
+        (
+            "tools/a.py",
+            "spec_from_file_location(\"c\", \".mintswarm/config.yaml\")\n",
+        ),
+        (config, "\n"),
+    ];
+    let word = format!("python3 tools/b.py {config}");
+    let files_word = [("tools/b.py", "\n"), (config, "\n")];
+    // Only in `run_all`, and missing from the gate's `paths`: a word and a script load.
+    assert_eq!(
+        report(&[("g", &word, Some(&["tools/**"]))], &[config], &files_word),
+        [line("g", config, "command")]
+    );
+    assert_eq!(
+        report(
+            &[("g", "python3 tools/a.py", Some(&["tools/**"]))],
+            &[config],
+            &files
+        ),
+        [line("g", config, "tools/a.py:1")]
+    );
+    // Listed in the gate's own `paths`: covered.
+    assert!(
+        report(
+            &[("g", &word, Some(&["tools/**", config]))],
+            &[],
+            &files_word
+        )
+        .is_empty()
+    );
+    assert!(
+        report(
+            &[("g", "python3 tools/a.py", Some(&["tools/**", config]))],
             &[],
             &files
         )
@@ -601,72 +782,7 @@ fn a_gate_without_paths_covers_everything() {
         crates: None,
         cache: true,
     };
-    let gates = [gate];
-    assert!(
-        run(
-            Gates {
-                run: &gates,
-                run_all: &[],
-            },
-            &files
-        )
-        .is_empty()
-    );
-}
-
-/// A Rust source in `crates/a/src/` with every include shape.
-const LIB_RS: &str = r##"//! Includes.
-const A: &str = include_str!("../../../docs/a.md");
-const INSIDE: &str = include_str!("../data/inside.txt");
-// const B: &str = include_str!("../../../docs/b.md");
-/* outer /* nested */ include_str!("../../../docs/b.md") */
-const C: &str = include_str!(concat!("../../../docs/", "b.md"));
-const RAW: &[u8] = include_bytes!(r"../../../docs/raw.bin");
-const HASHED: &str = include_str!(r#"../../../docs/hashed.md"#,);
-const TEXT: &str = r#"include_str!("../../../docs/b.md") and a " quote"#;
-fn f<'a>(x: &'a str) -> char { let _u = "http://example.invalid/*"; '"' }
-"##;
-
-#[test]
-fn rust_includes_are_reported_for_each_uncovered_rust_gate() {
-    let files = [
-        ("crates/a/src/lib.rs", LIB_RS),
-        ("crates/a/data/inside.txt", "\n"),
-        ("docs/a.md", "\n"),
-        ("docs/b.md", "\n"),
-        ("docs/raw.bin", "\n"),
-        ("docs/hashed.md", "\n"),
-    ];
-    let crates: &[&str] = &["crates/**"];
-    let all: &[&str] = &["crates/**", "docs/**"];
-    assert_eq!(
-        report(
-            &[
-                ("rust-lint", "cargo clippy", Some(all)),
-                ("rust-test", "cargo nextest run", Some(crates)),
-                ("rust-test-postgres", "cargo nextest run", Some(crates)),
-                ("other", "cargo run", Some(crates)),
-            ],
-            &[],
-            &files
-        ),
-        [
-            line("rust-test", "docs/a.md", "crates/a/src/lib.rs:2"),
-            line("rust-test", "docs/hashed.md", "crates/a/src/lib.rs:8"),
-            line("rust-test", "docs/raw.bin", "crates/a/src/lib.rs:7"),
-            line("rust-test-postgres", "docs/a.md", "crates/a/src/lib.rs:2"),
-            line(
-                "rust-test-postgres",
-                "docs/hashed.md",
-                "crates/a/src/lib.rs:8"
-            ),
-            line(
-                "rust-test-postgres",
-                "docs/raw.bin",
-                "crates/a/src/lib.rs:7"
-            ),
-        ]
-    );
+    assert!(report_gates(&[gate], &[], &files).is_empty());
 }
 
 #[test]

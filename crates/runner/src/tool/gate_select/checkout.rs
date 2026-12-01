@@ -74,8 +74,8 @@ pub fn is_clean(dir: &Path) -> Result<bool, Unusable> {
 }
 
 /// What `cargo metadata --format-version 1 --no-deps --offline` prints for the workspace whose
-/// root manifest is `dir/Cargo.toml`.
-pub fn metadata(dir: &Path) -> Result<Vec<u8>, Unusable> {
+/// root manifest is `dir/Cargo.toml`. Its errors end in `context`, such as ` in --checkout`.
+pub fn metadata(dir: &Path, context: &str) -> Result<Vec<u8>, Unusable> {
     let output = Command::new("cargo")
         .args([
             "metadata",
@@ -92,11 +92,11 @@ pub fn metadata(dir: &Path) -> Result<Vec<u8>, Unusable> {
         .output()
         .map_err(|error| {
             tracing::warn!(error = %error, "cannot run cargo metadata");
-            Unusable::new("cannot run cargo metadata in --checkout")
+            Unusable::new(format!("cannot run cargo metadata{context}"))
         })?;
     if !output.status.success() {
         tracing::warn!(stderr = %String::from_utf8_lossy(&output.stderr), "cargo metadata failed");
-        return Err(Unusable::new("cargo metadata failed in --checkout"));
+        return Err(Unusable::new(format!("cargo metadata failed{context}")));
     }
     Ok(output.stdout)
 }
