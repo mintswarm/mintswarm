@@ -139,8 +139,8 @@ pub struct Extra {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GateExtra {
-    /// The command the gate ran with `bash -c`, or the selection's command for a skipped gate;
-    /// `null` only for a cached pass, which runs nothing.
+    /// The command the gate ran with `bash -c`, or the input's command, placeholders unexpanded,
+    /// for a skipped gate; `null` only for a cached pass, which runs nothing.
     pub command: Option<String>,
     /// The command's exit code; `null` when it timed out or was skipped.
     pub exit_code: Option<i64>,
