@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn other_deliveries_are_ignored() {
-        assert_eq!(scope("push", json!({"ref": "refs/heads/trunk"})), None);
+        assert_eq!(scope("push", json!({"ref": "refs/heads/master"})), None);
         assert_eq!(scope_of("issues", "d-1", b"not json".to_vec(), REPO), None);
         assert_eq!(scope_of("issues", "", b"{}".to_vec(), REPO), None);
         assert_eq!(
