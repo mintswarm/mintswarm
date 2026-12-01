@@ -34,8 +34,11 @@
 //!    its stdout on stderr, then puts back every recorded file or link a formatter changed or
 //!    deleted (a file's recorded bytes and mode, a link's recorded target, or `git checkout` for a
 //!    path that matched the index) and removes every file or link a formatter created, with one
-//!    `restored <path>: …` line each, and re-stages the
-//!    staged set. Files are put back also after a failing formatter, which stops the run.
+//!    `restored <path>: …` line each, and re-stages the staged set. Files are put back also after
+//!    a failing formatter, which stops the run. A path that cannot be put back, such as one a
+//!    formatter made a directory, does not stop the others: after them, and after the failing
+//!    formatter's line if there is one, one line names every path not put back, and the tool
+//!    exits 2.
 //! 7. In `--hook` mode the tool stops here: git makes the commit. Otherwise it runs
 //!    `git commit --no-verify` with the `-m` messages, or with `--no-edit` during a merge, the
 //!    bot identity's login and e-mail as author and committer.
@@ -190,13 +193,31 @@ fn commit(args: &Args, cwd: &Path, env: Env<'_>, stderr: &mut impl Write) -> Out
     if !chosen.is_empty() {
         let shot = snapshot(&top, &staged)?;
         let ran = run_formatters(&top, &chosen, stderr);
-        let restored = restore(&top, &staged, &shot)?;
-        for name in restored {
-            let _ = writeln!(
-                stderr,
-                "commit: restored {}: a formatter changed, created or deleted it, but it is not staged",
-                String::from_utf8_lossy(&name)
-            );
+        let restored = restore(&top, &staged, &shot);
+        if let Ok(restored) = &restored {
+            for name in &restored.put_back {
+                let _ = writeln!(
+                    stderr,
+                    "commit: restored {}: a formatter changed, created or deleted it, but it is \
+                     not staged",
+                    String::from_utf8_lossy(name)
+                );
+            }
+        }
+        let unrestored = match restored {
+            Ok(restored) if restored.failed.is_empty() => None,
+            Ok(restored) => Some(Failure::Unusable(format!(
+                "cannot put back these paths a formatter changed, created or deleted: {}",
+                listing(&restored.failed)
+            ))),
+            Err(failure) => Some(failure),
+        };
+        if let Some(unrestored) = unrestored {
+            // the formatter's own failure first, then the paths not put back, which decide
+            if let Err(Failure::Refused(message) | Failure::Unusable(message)) = ran {
+                let _ = writeln!(stderr, "commit: {message}");
+            }
+            return Err(unrestored);
         }
         ran?;
         let mut add = Command::new("git");
@@ -473,56 +494,41 @@ fn snapshot(top: &Path, staged: &BTreeSet<Vec<u8>>) -> Outcome<Shot> {
     Ok(shot)
 }
 
-/// Puts back what the formatters changed outside `staged`; the paths it put back, sorted.
-fn restore(top: &Path, staged: &BTreeSet<Vec<u8>>, shot: &Shot) -> Outcome<BTreeSet<Vec<u8>>> {
-    let mut touched = BTreeSet::new();
+/// What [`restore`] did: the paths it put back, and those it could not put back.
+#[derive(Debug, Default)]
+struct Restored {
+    put_back: BTreeSet<Vec<u8>>,
+    failed: BTreeSet<Vec<u8>>,
+}
+
+/// Puts back what the formatters changed outside `staged`, going on past a path it cannot put
+/// back; fails only when git cannot list the work tree.
+fn restore(top: &Path, staged: &BTreeSet<Vec<u8>>, shot: &Shot) -> Outcome<Restored> {
+    let mut done = Restored::default();
     let mut checkout = BTreeSet::new();
     for (name, (before, keep)) in shot {
         if matches!(before, Some(State::Other)) {
             continue;
         }
         let path = work_path(top, name);
-        if state(&path)? == *before {
-            continue;
+        match state(&path) {
+            Ok(now) if now == *before => continue,
+            Ok(_) => {}
+            Err(_) => {
+                done.failed.insert(name.clone());
+                continue;
+            }
         }
-        touched.insert(name.clone());
-        let failed =
-            |err: io::Error| Failure::Unusable(format!("cannot restore {}: {err}", path.display()));
-        match (before, keep) {
-            (None, _) => fs::remove_file(&path).map_err(failed)?,
-            (Some(_), Some(Keep::Link(target))) => {
-                let now = fs::symlink_metadata(&path);
-                if now.as_ref().is_ok_and(|meta| meta.is_dir()) {
-                    return unusable(format!(
-                        "cannot restore {}: a formatter made it a directory",
-                        String::from_utf8_lossy(name)
-                    ));
-                }
-                if now.is_ok() {
-                    fs::remove_file(&path).map_err(failed)?;
-                }
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).map_err(failed)?;
-                }
-                std::os::unix::fs::symlink(target, &path).map_err(failed)?;
-            }
-            (Some(_), Some(Keep::File(bytes, mode))) => {
-                let now = fs::symlink_metadata(&path);
-                if now.is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_dir()) {
-                    return unusable(format!(
-                        "cannot restore {}: a formatter made it a link or a directory",
-                        String::from_utf8_lossy(name)
-                    ));
-                }
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).map_err(failed)?;
-                }
-                fs::write(&path, bytes).map_err(failed)?;
-                fs::set_permissions(&path, fs::Permissions::from_mode(*mode & 0o7777))
-                    .map_err(failed)?;
-            }
-            (Some(_), None) => {
+        match keep {
+            None if before.is_some() => {
                 checkout.insert(name.clone());
+            }
+            _ => {
+                if put_back(&path, keep.as_ref()).is_ok() {
+                    done.put_back.insert(name.clone());
+                } else {
+                    done.failed.insert(name.clone());
+                }
             }
         }
     }
@@ -532,7 +538,10 @@ fn restore(top: &Path, staged: &BTreeSet<Vec<u8>>, shot: &Shot) -> Outcome<BTree
             .current_dir(top)
             .env("GIT_LITERAL_PATHSPECS", "1")
             .args(["checkout", "--pathspec-from-file=-", "--pathspec-file-nul"]);
-        output(&mut command, Some(&nul_join(&checkout)), "git checkout")?;
+        match output(&mut command, Some(&nul_join(&checkout)), "git checkout") {
+            Ok(_) => done.put_back.extend(checkout),
+            Err(_) => done.failed.extend(checkout),
+        }
     }
     for name in listed_paths(top)? {
         if staged.contains(&name) || shot.contains_key(&name) {
@@ -541,14 +550,41 @@ fn restore(top: &Path, staged: &BTreeSet<Vec<u8>>, shot: &Shot) -> Outcome<BTree
         let path = work_path(top, &name);
         let created = fs::symlink_metadata(&path)
             .is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_file());
-        if created {
-            fs::remove_file(&path).map_err(|err| {
-                Failure::Unusable(format!("cannot remove {}: {err}", path.display()))
-            })?;
-            touched.insert(name);
+        if !created {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            done.put_back.insert(name);
+        } else {
+            done.failed.insert(name);
         }
     }
-    Ok(touched)
+    Ok(done)
+}
+
+/// Writes `keep` back at `path`, removing a file or link a formatter left there, or removes
+/// `path` when `keep` is `None`, for a path that did not exist. A directory in the way fails.
+fn put_back(path: &Path, keep: Option<&Keep>) -> io::Result<()> {
+    let now = fs::symlink_metadata(path);
+    if now.as_ref().is_ok_and(|meta| meta.is_dir()) {
+        return Err(io::Error::other("a formatter made it a directory"));
+    }
+    let Some(keep) = keep else {
+        return fs::remove_file(path);
+    };
+    if now.is_ok() {
+        fs::remove_file(path)?;
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match keep {
+        Keep::Link(target) => std::os::unix::fs::symlink(target, path),
+        Keep::File(bytes, mode) => {
+            fs::write(path, bytes)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(*mode & 0o7777))
+        }
+    }
 }
 
 /// Runs each formatter with `sh -c` at `top`, its stdout on the process's stderr, stopping at the

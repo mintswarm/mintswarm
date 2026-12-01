@@ -47,9 +47,9 @@
 # GIT_WORK_TREE, GIT_INDEX_FILE, GIT_PREFIX, GIT_CONFIG_PARAMETERS and the rest), are kept away
 # from the helper's own commands: before project-setup.py and its first git command, the helper
 # saves each one that is set, even if empty, and unsets it. The tool alone gets them back,
-# unchanged, exported in the subshell that runs it, so under a pre-commit hook, which git gives GIT_INDEX_FILE
-# and, in a linked worktree, GIT_DIR, the tool works on the commit's index while the helper reads
-# and builds its own worktrees.
+# unchanged, exported in the subshell that runs it, so under a pre-commit hook, which git gives
+# GIT_INDEX_FILE and, in a linked worktree, GIT_DIR, the tool works on the commit's index while
+# the helper reads and builds its own worktrees.
 #
 # stdout belongs to the tool alone: the output of git, rustup and cargo goes to stderr. Exits with
 # the tool's code, and 2 for any failure of the helper itself, with one `runner-at-base.sh: ` line

@@ -3,10 +3,11 @@
 //! fixture author and committer variables and, outside the hook cases, a temporary bee config),
 //! since the tool's git commands inherit its environment. The formatters are stubs: `exit 3`, an
 //! upper-casing rewrite of `*.fmt` files, a marker `touch` outside the repository, a creator of
-//! new files, a wrecker that deletes and rewrites files and then fails, and a linker that
-//! retargets links. The hook cases install a `pre-commit` hook that runs `tool commit --hook` and run a
-//! real `git commit`, also from a linked worktree. Failures are checked by exit code and the
-//! tool's own wording, never by text git writes.
+//! new files, a wrecker that deletes and rewrites files and then fails, a linker that retargets
+//! links, a blocker that puts a link where an untracked file was, and a waller that puts a
+//! directory there and fails. The hook cases install a `pre-commit` hook that runs
+//! `tool commit --hook` and run a real `git commit`, also from a linked worktree. Failures are
+//! checked by exit code and the tool's own wording, never by text git writes.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -43,6 +44,12 @@ const WRECK: &str = "rm -f c.fmt u.txt\necho wrecked > t.fmt\nexit 4\n";
 /// Retargets the links `ul` and `tl`.
 const LINK: &str = "ln -sfn elsewhere ul\nln -sfn elsewhere tl\n";
 
+/// Puts a link where `ua.txt` was, rewrites `ub.txt` and deletes `c.fmt`.
+const BLOCK: &str = "rm -f ua.txt\nln -s elsewhere ua.txt\necho wrecked > ub.txt\nrm -f c.fmt\n";
+
+/// Puts a directory where `ud.txt` was, rewrites `ub.txt`, deletes `c.fmt` and fails.
+const WALL: &str = "rm -f ud.txt\nmkdir ud.txt\necho wrecked > ub.txt\nrm -f c.fmt\nexit 6\n";
+
 /// A temporary directory holding the repository `repo`, the formatter scripts, the bee config and
 /// the marker's place.
 struct Fixture {
@@ -72,6 +79,8 @@ impl Fixture {
         fs::write(tmp.path().join("create.sh"), CREATE).expect("create.sh");
         fs::write(tmp.path().join("wreck.sh"), WRECK).expect("wreck.sh");
         fs::write(tmp.path().join("link.sh"), LINK).expect("link.sh");
+        fs::write(tmp.path().join("block.sh"), BLOCK).expect("block.sh");
+        fs::write(tmp.path().join("wall.sh"), WALL).expect("wall.sh");
         fs::write(
             tmp.path().join("bee-app.json"),
             r#"{"app_id": 1, "slug": "test-bee", "client_id": "Iv1test",
@@ -88,7 +97,8 @@ impl Fixture {
     }
 
     /// The stub config: `broken` on `fail/**`, `upper` on `**/*.fmt`, `marker` on `web/**` and
-    /// `creator` on `new/**`, `wrecker` on `wreck/**` and `linker` on `link/**`.
+    /// `creator` on `new/**`, `wrecker` on `wreck/**`, `linker` on `link/**`,
+    /// `blocker` on `block/**` and `waller` on `wall/**`.
     fn config(&self) -> String {
         let dir = self.dir().display();
         format!(
@@ -99,7 +109,9 @@ impl Fixture {
              - name: marker\n        command: \"touch {dir}/marker\"\n        paths: [\"web/**\"]\n        gate: check\n      \
              - name: creator\n        command: \"sh {dir}/create.sh\"\n        paths: [\"new/**\"]\n        gate: check\n      \
              - name: wrecker\n        command: \"sh {dir}/wreck.sh\"\n        paths: [\"wreck/**\"]\n        gate: check\n      \
-             - name: linker\n        command: \"sh {dir}/link.sh\"\n        paths: [\"link/**\"]\n        gate: check\n"
+             - name: linker\n        command: \"sh {dir}/link.sh\"\n        paths: [\"link/**\"]\n        gate: check\n      \
+             - name: blocker\n        command: \"sh {dir}/block.sh\"\n        paths: [\"block/**\"]\n        gate: check\n      \
+             - name: waller\n        command: \"sh {dir}/wall.sh\"\n        paths: [\"wall/**\"]\n        gate: check\n"
         )
     }
 
@@ -668,4 +680,53 @@ fn the_hook_refuses_a_commit_with_paths_in_a_linked_worktree() {
     let dir = linked(&f);
     hook_refuses_paths(&f, &dir);
     assert_eq!(f.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn puts_back_a_file_a_formatter_replaced_with_a_link() {
+    let f = Fixture::new();
+    f.write("ua.txt", "a\n");
+    f.write("ub.txt", "b\n");
+    f.write("block/a.txt", "a\n");
+    let output = f.tool(&["-m", "x", "--", "block/a.txt"]);
+    exits(&output, 0);
+    let meta = fs::symlink_metadata(f.repo.join("ua.txt")).expect("ua.txt");
+    assert!(meta.is_file(), "ua.txt is still a link");
+    assert_eq!(f.read("ua.txt"), "a\n");
+    assert_eq!(f.read("ub.txt"), "b\n");
+    assert_eq!(f.read("c.fmt"), "clean\n");
+    let text = stderr(&output);
+    for name in ["c.fmt", "ua.txt", "ub.txt"] {
+        assert!(
+            text.contains(&format!("commit: restored {name}: ")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_path_that_cannot_be_put_back_does_not_stop_the_others() {
+    let f = Fixture::new();
+    let head = f.head();
+    f.write("ud.txt", "d\n");
+    f.write("ub.txt", "b\n");
+    f.write("wall/a.txt", "a\n");
+    let output = f.tool(&["-m", "x", "--", "wall/a.txt"]);
+    refused(&output, 2, "cannot put back these paths");
+    let text = stderr(&output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[lines.len() - 1].ends_with(": ud.txt"), "{text}");
+    assert!(
+        lines[lines.len() - 2].starts_with("commit: formatter waller failed"),
+        "{text}"
+    );
+    assert_eq!(f.read("ub.txt"), "b\n");
+    assert_eq!(f.read("c.fmt"), "clean\n");
+    for name in ["c.fmt", "ub.txt"] {
+        assert!(
+            text.contains(&format!("commit: restored {name}: ")),
+            "{text}"
+        );
+    }
+    assert_eq!(f.head(), head);
 }
