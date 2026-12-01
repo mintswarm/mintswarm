@@ -29,6 +29,7 @@ While a tool exists both as a Python script here and as a Rust command, the two 
 - The gate is the self-test's gate name followed by `-rust` in `pipeline.gates.run`, so one gate can serve two tools. It builds `mintswarm-runner` into `build/target` and runs the self-test with the switch on. Only tools whose gate is named in the table below have one.
 - Under the switch, a case or wording that only the Python has is skipped, and the self-test prints the Rust test that mirrors it: `skip <check>: under Rust, <test> in <path> covers it`, or `skip <check>: under Rust, <test> and <test> in <path> cover it` when two tests in one file mirror it. The self-test fails unless each named `#[test]` fn exists in that file.
 - Once that gate passes, the session moves from the Python script to `mintswarm-runner tool <name>` (#410).
+- A tool whose gate is `rust-test` has no Python lockstep: its own Rust tests are the reference, and its Python script, while it is kept, no longer changes with it.
 
 Ported tools:
 
@@ -38,6 +39,7 @@ Ported tools:
 | `msw-vcs` | `msw-vcs` | `mintswarm-runner tool msw-vcs` | `msw-vcs-selftest-rust` |
 | `plan-floor` | `plan-approval/floor.py` | `mintswarm-runner tool plan-floor` | `plan-approval-selftest-rust` |
 | `plan-decision` | `plan-approval/decision.py` | `mintswarm-runner tool plan-decision` | `plan-approval-selftest-rust` |
+| `run-gates` | `run-gates.py` | `mintswarm-runner tool run-gates` | `rust-test` |
 
 ## Running a ported tool
 
@@ -48,9 +50,10 @@ bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh [--base REF] [-
 ```
 
 - It runs from the job worktree as its working directory, using the work-branch checkout's copy of `runner-at-base.sh`, never the job worktree's own copy.
+- The gates stage is the exception: it runs the job worktree's own copy with `--head origin/<work branch>`, so the merge base is the work branch's tip and the binary is still built at the work branch, never at the job's own branch.
 - `--base` defaults to `origin/<work branch>`, read by `project-setup.py`, and `--head` to `HEAD`. The helper never fetches, so callers fetch `origin/<work branch>` first; a stale ref gives an older merge base, and a missing one a refusal, never a build from `HEAD`.
 - The binary is built at the one merge base of `--base` and `--head`, under `build/runner-at-base/<merge-base>/` of the working directory's repository, with a shared cargo target and `flock` locks under `build/runner-at-base/`; the three most recently used merge bases are kept. `MSW_RUNNER_AT_BASE_BACKSTOP`, `MSW_RUNNER_AT_BASE_RUSTUP_CAP` and `MSW_RUNNER_AT_BASE_BUILD_CAP` bound the lock waits, `rustup` and `cargo`.
 - Everything after the tool name goes to `mintswarm-runner tool <tool>` unchanged, and stdout belongs to the tool alone. The helper exits with the tool's own code, and with 2 and one `runner-at-base.sh: ` line on stderr for any failure of its own: usage, setup, merge base, lock, build or cap.
 - With `--checkout`, the helper also makes sure `build/runner-at-base/<merge-base>/src` is a clean worktree of the merge base, with no modified tracked file and no untracked file that is not ignored, adding it again under the merge base's lock without rebuilding, and passes `--checkout <src>` to the tool after ARGS.
 - `gate-select.sh` is a caller of the helper: it keeps its `--protocol` handshake, which speaks `1 2`. Protocol 1 runs `runner-at-base.sh --base B --head H gate-select ARGS`, and protocol 2 the same with `--checkout`, so the tool reads the merge base's crate graph there; `--cache DIR` and `--no-cache` reach the tool unchanged. `gate-select-selftest` covers both.
-- `tool gate-launch` is the local entry to gate selection: it copies the merge base's `gate-select.sh` with its siblings `runner-at-base.sh`, `project-setup.py` and `project-setup.yaml` into `build/runner-at-base/launch/<merge-base>/` and calls it there, at the highest protocol both speak, or selects every gate when the merge base has no compatible `gate-select.sh`. `run-gates.py`, whose local round carries no trust, calls the job worktree's own copy of `runner-at-base.sh` with `--checkout` to run it: `runner-at-base.sh --base B --head HEAD --checkout gate-launch --base B --head HEAD`, so `src` is clean before a protocol-2 `gate-select.sh` nested under it needs it. The copies under `launch/` are never pruned.
+- `tool gate-launch` is the local entry to gate selection: it copies the merge base's `gate-select.sh` with its siblings `runner-at-base.sh`, `project-setup.py` and `project-setup.yaml` into `build/runner-at-base/launch/<merge-base>/` and calls it there, at the highest protocol both speak, or selects every gate when the merge base has no compatible `gate-select.sh`. `run-gates.py`, whose local round carries no trust, calls the job worktree's own copy of `runner-at-base.sh` with `--checkout` to run it: `runner-at-base.sh --base B --head HEAD --checkout gate-launch --base B --head HEAD`, so `src` is clean before a protocol-2 `gate-select.sh` nested under it needs it. The copies under `launch/` are never pruned. The gates stage runs `tool run-gates`, which selects in-process with the gate selection rule on the job's base and `HEAD` and runs no script; `run-gates.py` keeps its own `gate-launch` call.
