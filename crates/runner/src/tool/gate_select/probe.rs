@@ -18,10 +18,11 @@
 //!
 //! The readers are left detached, and the probe hashes as timed out, a child that exited while a
 //! grandchild holds a pipe included. A probe that does not split or start hashes as not started,
-//! one a signal ended as signalled, and one that prints more than [`CAP`] on either stream as
-//! over the limit.
+//! one a signal ended as signalled, one whose stdout or stderr cannot be read to its end as read
+//! failed, and one that prints more than [`CAP`] on either stream as over the limit. A read that
+//! a signal interrupts is retried, not counted as a failure.
 
-use std::io::Read;
+use std::io::{self, ErrorKind, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -156,17 +157,21 @@ struct Pending {
     reader: bool,
 }
 
-/// What a reader gives: the bytes kept, and whether the stream went past the cap.
-type Drained = (Vec<u8>, bool);
+/// What a reader gives: the bytes kept, and whether the stream went past the cap; or the error
+/// that stopped the read before the end of the stream.
+type Drained = io::Result<(Vec<u8>, bool)>;
 
-/// Reads `pipe` to its end, keeping at most `cap` bytes.
+/// Reads `pipe` to its end, keeping at most `cap` bytes; an interrupted read is retried, and any
+/// other read error is returned.
 fn drain(mut pipe: Box<dyn Read + Send>, cap: usize) -> Drained {
     let mut kept = Vec::new();
     let mut over = false;
     let mut buffer = [0u8; 8192];
     loop {
         match pipe.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
             Ok(read) => {
                 let room = cap.saturating_sub(kept.len());
                 if read > room {
@@ -176,7 +181,7 @@ fn drain(mut pipe: Box<dyn Read + Send>, cap: usize) -> Drained {
             }
         }
     }
-    (kept, over)
+    Ok((kept, over))
 }
 
 /// The child's exit and both streams, or what was still pending when the deadline came first.
@@ -227,7 +232,11 @@ fn wait(
 }
 
 /// The probe of a child that ended with `status` and printed `stdout` and `stderr`.
-fn finished(status: ExitStatus, (stdout, over_out): Drained, (stderr, over_err): Drained) -> Probe {
+/// A stream that could not be read to its end makes the probe a read failure, whatever its exit.
+fn finished(status: ExitStatus, stdout: Drained, stderr: Drained) -> Probe {
+    let (Ok((stdout, over_out)), Ok((stderr, over_err))) = (stdout, stderr) else {
+        return Probe::failed(ProbeStatus::ReadFailed);
+    };
     if over_out || over_err {
         return Probe::failed(ProbeStatus::OutputOverLimit);
     }
@@ -332,6 +341,66 @@ mod tests {
                 stdout: b"hello\n".to_vec(),
                 stderr: Vec::new(),
             }
+        );
+    }
+
+    /// A reader that gives `steps` in turn, then the end of the stream.
+    struct Steps(std::collections::VecDeque<io::Result<&'static [u8]>>);
+
+    impl Read for Steps {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(Err(error)) => Err(error),
+                Some(Ok(bytes)) => {
+                    buffer[..bytes.len()].copy_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+            }
+        }
+    }
+
+    fn steps(items: Vec<io::Result<&'static [u8]>>) -> Box<dyn Read + Send> {
+        Box::new(Steps(items.into()))
+    }
+
+    #[test]
+    fn drain_retries_interrupted_reads_and_returns_other_errors() {
+        let interrupted = steps(vec![
+            Ok(b"he"),
+            Err(io::Error::from(ErrorKind::Interrupted)),
+            Ok(b"llo"),
+        ]);
+        assert_eq!(
+            drain(interrupted, CAP).expect("an interrupted read is retried"),
+            (b"hello".to_vec(), false)
+        );
+        let failed = steps(vec![Ok(b"he"), Err(io::Error::other("the pipe broke"))]);
+        assert!(drain(failed, CAP).is_err());
+    }
+
+    #[test]
+    fn a_failed_read_hashes_as_a_read_failure() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let exited = ExitStatus::from_raw(0);
+        let read = || -> Drained { Ok((b"hello\n".to_vec(), false)) };
+        let failed = || -> Drained { Err(io::Error::other("the pipe broke")) };
+        assert_eq!(
+            finished(exited, failed(), read()),
+            Probe::failed(ProbeStatus::ReadFailed)
+        );
+        assert_eq!(
+            finished(exited, read(), failed()),
+            Probe::failed(ProbeStatus::ReadFailed)
+        );
+        assert_eq!(
+            finished(exited, failed(), Ok((Vec::new(), true))),
+            Probe::failed(ProbeStatus::ReadFailed)
+        );
+        assert_eq!(
+            finished(exited, read(), Ok((Vec::new(), false))).status,
+            ProbeStatus::Exited(0)
         );
     }
 

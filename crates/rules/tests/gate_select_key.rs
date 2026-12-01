@@ -375,6 +375,7 @@ fn the_probe_hash_encoding_is_pinned() {
         (ProbeStatus::NotStarted, "not started"),
         (ProbeStatus::TimedOut, "timed out"),
         (ProbeStatus::OutputOverLimit, "output over limit"),
+        (ProbeStatus::ReadFailed, "read failed"),
     ] {
         assert_eq!(
             probe_hash(status, b"ignored", b"ignored"),

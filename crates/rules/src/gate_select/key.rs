@@ -74,6 +74,8 @@ pub enum ProbeStatus {
     TimedOut,
     /// It printed more than its limit on stdout or stderr.
     OutputOverLimit,
+    /// Reading its stdout or stderr failed.
+    ReadFailed,
 }
 
 /// The toolchain part of every key: the host and each probe with its hash.
@@ -114,8 +116,8 @@ fn sha256(bytes: &[u8]) -> String {
 
 /// A probe's hash: `sha256:` and the hex SHA-256 of `status <s>\n`, `stdout <len>\n`, the stdout
 /// bytes, `stderr <len>\n` and the stderr bytes, where `<s>` is `exit N`, `signal`,
-/// `not started`, `timed out` or `output over limit`. Both outputs are taken as empty for the
-/// last three.
+/// `not started`, `timed out`, `output over limit` or `read failed`. Both outputs are taken as
+/// empty for the last four.
 pub fn probe_hash(status: ProbeStatus, stdout: &[u8], stderr: &[u8]) -> String {
     let (status, stdout, stderr) = match status {
         ProbeStatus::Exited(code) => (format!("exit {code}"), stdout, stderr),
@@ -123,6 +125,7 @@ pub fn probe_hash(status: ProbeStatus, stdout: &[u8], stderr: &[u8]) -> String {
         ProbeStatus::NotStarted => ("not started".to_owned(), &[][..], &[][..]),
         ProbeStatus::TimedOut => ("timed out".to_owned(), &[][..], &[][..]),
         ProbeStatus::OutputOverLimit => ("output over limit".to_owned(), &[][..], &[][..]),
+        ProbeStatus::ReadFailed => ("read failed".to_owned(), &[][..], &[][..]),
     };
     let mut bytes = format!("status {status}\nstdout {}\n", stdout.len()).into_bytes();
     bytes.extend_from_slice(stdout);
