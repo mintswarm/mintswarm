@@ -364,7 +364,7 @@ const COARSE: &str = include_str!("fixtures/gate_select/coarse-gates.yaml");
 const COARSE_METADATA: &[u8] = include_bytes!("fixtures/gate_select/coarse-metadata.json");
 
 /// The gates whose command builds Rust.
-const RUST_GATES: [&str; 16] = [
+const RUST_GATES: [&str; 17] = [
     "rust-format",
     "rust-lint",
     "rust-test",
