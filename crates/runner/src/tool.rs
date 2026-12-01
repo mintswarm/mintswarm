@@ -9,7 +9,10 @@
 //! and the crate reads that leave their crate, from the config given as `--config`, the tree at
 //! `HEAD` and the workspace members.
 //! [`gate_launch`] is the trusted local entry to gate selection: it runs the merge base's own
-//! `gate-select.sh`, or selects every gate when the merge base has none it can run. [`check`]
+//! `gate-select.sh`, or selects every gate when the merge base has none it can run.
+//! [`run_gates`] is the gate runner, the port of `run-gates.py`: it runs a job's gates round,
+//! selecting in-process with [`gate_select`]'s local selection, while holding one gate slot, and
+//! gives the round's verdict and failures. [`check`]
 //! holds the live checks, each run as a gate on the files given as its arguments:
 //! [`check::config`] checks a repository config and a project setup file and prints what it
 //! resolved from them, [`check::otlp_boundary`] checks that no manifest adds an OTLP crate and no
@@ -33,5 +36,6 @@ pub mod plan_args;
 pub mod plan_decision;
 pub mod plan_floor;
 pub mod pr_labels;
+pub mod run_gates;
 pub mod save_output;
 pub mod step_record;

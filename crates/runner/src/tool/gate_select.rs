@@ -44,16 +44,19 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use mintswarm_config::RepoConfig;
+use mintswarm_domain::ids::RevId;
 use mintswarm_domain::vcs::{RepoPath, TreeEntry, Vcs};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::gate_select::{
-    self, Base, CONFIG, Document, Gates, Graph, Header, Input, Keying, Mode, PROTOCOL, Pass,
+    self, Base, CONFIG, Declarations, Document, Gates, Graph, Header, Input, Keying, Mode,
+    PROTOCOL, Pass, Selection,
 };
 
 use super::changed::{self, failure, setup_error};
 use super::msw_vcs::{JobScope, checked_base};
 use super::plan_args::{self, Spec};
-use crate::exec::git::{GitError, GitStore};
+use crate::exec::git::{Checkout, GitError, GitStore};
 
 pub(super) mod checkout;
 mod probe;
@@ -139,11 +142,7 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         (Some(dir), false) => Some(cwd.join(dir)),
     };
 
-    let checkout = match GitStore::open_checkout(cwd) {
-        Ok(checkout) => checkout,
-        Err(GitError::NotInRepository(_)) => return Err(Unusable::new("not in a repository")),
-        Err(error) => return Err(failure(&error)),
-    };
+    let checkout = open(cwd)?;
     let store = &checkout.store;
     let top = checkout.top.clone();
     let checked_out = checkout.head.clone();
@@ -161,17 +160,7 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         Some(tree) => checked_base(store, tree).map_err(|setup| setup_error(&setup, "--tree"))?,
     };
     let scope = JobScope::new(store, base, head).map_err(|setup| setup_error(&setup, ""))?;
-
-    let config = store
-        .read_blob(&tree, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(|error| failure(&error))?
-        .ok_or_else(|| Unusable::new(format!("no {CONFIG} at the tree")))?;
-    let config = gate_select::load(&config)?;
-    let at_merge_base = store
-        .read_blob(&scope.merge_base, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(|error| failure(&error))?;
-    let declarations = gate_select::load_at_merge_base(at_merge_base.as_deref())?;
-    let paths = changed::paths(store, &scope)?;
+    let (config, declarations, paths) = read_inputs(store, &scope, &tree)?;
 
     let checkout = args
         .get("--checkout")
@@ -247,6 +236,70 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         .map_err(|_| Unusable::new("cannot serialise the selection"))?;
     text.push('\n');
     Ok(text)
+}
+
+/// The selection for the change from `base`, a full commit id, to `HEAD` in the worktree of
+/// `cwd`, in diff mode, without the cache: the config read at `HEAD`, the declarations at the
+/// merge base, and, when they need it, the member graph `cargo metadata` gives at the top of the
+/// worktree, as it stands. This is [`super::run_gates`]' local selection.
+pub(super) fn local(cwd: &Path, base: &str) -> Result<Selection, Unusable> {
+    let checkout = open(cwd)?;
+    let store = &checkout.store;
+    let base = checked_base(store, base).map_err(|setup| setup_error(&setup, "the base"))?;
+    let head = checkout
+        .head
+        .clone()
+        .ok_or_else(|| Unusable::new("HEAD is not a commit"))?;
+    let scope =
+        JobScope::new(store, base, head.clone()).map_err(|setup| setup_error(&setup, ""))?;
+    let (config, declarations, paths) = read_inputs(store, &scope, &head)?;
+    let graph = if gate_select::needs_graph(&declarations, Mode::Diff) {
+        Some(Graph::from_metadata(&checkout::metadata(
+            &checkout.top,
+            " at the head",
+        )?)?)
+    } else {
+        None
+    };
+    let base = Base {
+        declarations: &declarations,
+        graph: graph.as_ref(),
+    };
+    Ok(gate_select::select_from(
+        Gates::from(&config),
+        base,
+        &paths,
+        Mode::Diff,
+    )?)
+}
+
+/// The checkout of the worktree `cwd` is in.
+fn open(cwd: &Path) -> Result<Checkout, Unusable> {
+    match GitStore::open_checkout(cwd) {
+        Ok(checkout) => Ok(checkout),
+        Err(GitError::NotInRepository(_)) => Err(Unusable::new("not in a repository")),
+        Err(error) => Err(failure(&error)),
+    }
+}
+
+/// The config at `tree`, the declarations at the merge base of `scope`, and the paths its change
+/// touches.
+fn read_inputs(
+    store: &GitStore,
+    scope: &JobScope,
+    tree: &RevId,
+) -> Result<(RepoConfig, Declarations, Vec<String>), Unusable> {
+    let config = store
+        .read_blob(tree, &RepoPath(CONFIG.as_bytes().to_vec()))
+        .map_err(|error| failure(&error))?
+        .ok_or_else(|| Unusable::new(format!("no {CONFIG} at the tree")))?;
+    let config = gate_select::load(&config)?;
+    let at_merge_base = store
+        .read_blob(&scope.merge_base, &RepoPath(CONFIG.as_bytes().to_vec()))
+        .map_err(|error| failure(&error))?;
+    let declarations = gate_select::load_at_merge_base(at_merge_base.as_deref())?;
+    let paths = changed::paths(store, scope)?;
+    Ok((config, declarations, paths))
 }
 
 /// The head's tree `entries` as key inputs, or `None` when a path is not UTF-8.

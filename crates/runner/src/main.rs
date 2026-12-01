@@ -8,10 +8,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
+use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::{
     check, gate_launch, gate_paths, gate_select, glossary, msw_vcs, plan_decision, plan_floor,
-    pr_labels, save_output,
+    pr_labels, run_gates, save_output,
 };
 
 /// The mintswarm runner
@@ -135,6 +136,17 @@ enum Tool {
     )]
     GatePaths {
         /// `--config FILE`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Run the job's gates round in the worktree root, or read its verdict or failures
+    #[command(
+        name = "run-gates",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool run-gates [--verdict | --failures]"
+    )]
+    RunGates {
+        /// `[--verdict | --failures]`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -318,6 +330,20 @@ fn main() -> ExitCode {
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
+        }
+        Command::Tool(Tool::RunGates { .. }) => {
+            // the tool's own exit code: 0 passed, 1 failed, 2 could not run
+            let (argv, cwd) = operands_and_cwd();
+            let code = run_gates::run(
+                &argv,
+                &cwd,
+                &|name| std::env::var_os(name),
+                std::path::Path::new(SLOT_ROOT),
+                true,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            );
+            return ExitCode::from(u8::try_from(code).unwrap_or(2));
         }
         Command::Tool(Tool::Check { .. }) => {
             let (argv, cwd) = operands_and_cwd();
