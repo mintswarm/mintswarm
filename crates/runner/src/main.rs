@@ -12,6 +12,7 @@ use mintswarm_github::GITHUB_API;
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
+use mintswarm_runner::tool::field;
 use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
@@ -225,6 +226,18 @@ enum Tool {
         override_usage = "mintswarm-runner tool push BRANCH --repo OWNER/NAME --work-branch BRANCH [--force-with-lease=SHA] [--workflows-write]"
     )]
     Push {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Write one tracker role of an issue, state or short-title, in field or labels mode as the
+    /// config at the base says
+    #[command(
+        name = "field",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool field <name> set <value> --issue N --base COMMIT --repo OWNER/NAME"
+    )]
+    Field {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -482,6 +495,17 @@ fn main() -> ExitCode {
                 &argv,
                 &cwd,
                 &|name| std::env::var_os(name),
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Field { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            field::run(
+                &argv,
+                &cwd,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
