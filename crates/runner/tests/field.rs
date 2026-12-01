@@ -194,8 +194,12 @@ impl Fixture {
     }
 
     async fn run_at(&self, api: &str, args: &[&str], base: &str, token: bool) -> Ran {
+        self.run_full(api, args, base, "acme/widgets", token).await
+    }
+
+    async fn run_full(&self, api: &str, args: &[&str], base: &str, repo: &str, token: bool) -> Ran {
         let mut argv: Vec<OsString> = args.iter().map(OsString::from).collect();
-        for arg in ["--issue", "7", "--base", base, "--repo", "acme/widgets"] {
+        for arg in ["--issue", "7", "--base", base, "--repo", repo] {
             argv.push(OsString::from(arg));
         }
         let cache = self.cache();
@@ -508,11 +512,11 @@ async fn a_current_value_sends_no_field_write() {
     );
     assert_eq!(body(&requests[3])["variables"]["status"], "IS_progress");
 
-    // Labels mode, matched in any case.
+    // Labels mode, matched in any case, with the mapped status already set: nothing is written.
     let fixture = Fixture::new(LABELS);
     let responder = Responder::start().await;
     responder.reply(200, issue(&["bug", "MSW-State:Implementing"], None));
-    script_status(&responder, Some("In progress"), "In progress");
+    responder.reply(200, issue(&[], Some("In progress")));
     let ran = fixture
         .run(&responder.base, &["state", "set", "implementing"], true)
         .await;
@@ -524,7 +528,7 @@ async fn a_current_value_sends_no_field_write() {
     );
     assert_eq!(
         methods_and_paths(&responder.requests()),
-        with_status(&[("GET", ISSUE_PATH)])
+        expect(&[("GET", ISSUE_PATH), ("GET", ISSUE_PATH)])
     );
 }
 
@@ -722,6 +726,25 @@ async fn bad_arguments_and_a_missing_block_exit_2_and_send_nothing() {
         .run_at(&responder.base, &["state", "set", "queued"], short, true)
         .await;
     assert_eq!(ran.code, 2, "{ran:?}");
+    assert!(responder.requests().is_empty());
+    // A repository name GitHub refuses, refused before the token is read.
+    for repo in ["ac me/widgets", "-x/widgets", "acme/wid gets"] {
+        let ran = fixture
+            .run_full(
+                &responder.base,
+                &["state", "set", "queued"],
+                &fixture.base,
+                repo,
+                false,
+            )
+            .await;
+        assert_eq!(ran.code, 2, "{repo}: {ran:?}");
+        assert!(
+            ran.stderr.starts_with("field: --repo"),
+            "{repo}: {}",
+            ran.stderr
+        );
+    }
     assert!(responder.requests().is_empty());
 
     let without = config(FIELDS).replace(

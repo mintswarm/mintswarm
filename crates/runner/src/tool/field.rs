@@ -16,8 +16,8 @@
 //! - **`state`** reads the current value first. When the issue already holds it, the field or
 //!   label write is skipped and the tool prints `state: unchanged`; otherwise it writes the value
 //!   and prints `state: <value>`. Either way, with `tracker.state.status: issue_status` and an
-//!   option that names a `status`, it then sets that issue status, so a rerun repairs a status
-//!   GitHub moved, and reads it back in a fresh pass.
+//!   option that names a `status`, it then reads the issue status and, when it is another, sets
+//!   it and reads it back in a fresh pass, so a rerun repairs a status GitHub moved.
 //! - **`short-title`** writes only when the issue holds none: a non-blank text in field mode
 //!   (the literal `none` included) or a label matching the pattern in labels mode means it is
 //!   set, and the tool prints `short-title: already set`; otherwise it writes the value and
@@ -165,6 +165,8 @@ struct Request<'a> {
     token: Token,
     api_base: &'a str,
     cache: Option<PathBuf>,
+    fields: FieldClient,
+    statuses: StatusClient,
 }
 
 async fn command(
@@ -197,6 +199,12 @@ async fn command(
     let config = load_repo_config(&base_config(&store, &base)?)
         .map_err(|e| Stop::Unusable(format!("{CONFIG} at the base: {e}")))?;
     let role = Role::of(field, &config, value)?;
+    // The clients check the repository's owner and name as GitHub names them, so a name GitHub
+    // refuses is an argument refused before the token is read.
+    let fields = FieldClient::new(api_base, owner, repo)
+        .map_err(|e| Stop::Unusable(format!("--repo: {e}")))?;
+    let statuses = StatusClient::new(api_base, owner, repo)
+        .map_err(|e| Stop::Unusable(format!("--repo: {e}")))?;
     let token = read_token(env).map_err(Stop::Unusable)?;
     let request = Request {
         owner,
@@ -205,6 +213,8 @@ async fn command(
         token,
         api_base,
         cache: cache_path(env),
+        fields,
+        statuses,
     };
     let done = role.write(&request, value).await?;
     Ok((field, (*value).to_owned(), done))
@@ -291,15 +301,14 @@ impl<'a> Role<'a> {
 
     /// Writes `value` to the role on the request's issue, and syncs the status for `state`.
     async fn write(&self, request: &Request<'_>, value: &str) -> Result<Done, Stop> {
-        let client = FieldClient::new(request.api_base, request.owner, request.repo)
-            .map_err(|e| Stop::Failed(e.to_string()))?;
+        let client = &request.fields;
         let write = Writer {
             role: self,
             value,
             issue: request.issue,
         };
         let done = match self.source() {
-            FieldSource::Field { name } => write.field_mode(&client, request, name).await?,
+            FieldSource::Field { name } => write.field_mode(client, request, name).await?,
             FieldSource::Labels { .. } => {
                 let pass = client.pass(&request.token);
                 write.attempt(&pass, None).await.map_err(failed)?
@@ -493,13 +502,19 @@ fn cached(path: &Path, owner: &str, name: &str) -> Result<Option<u64>, Stop> {
         .and_then(Value::as_u64))
 }
 
-/// Sets the request's issue status to `status` and reads it back in a fresh pass.
+/// Sets the request's issue status to `status` when it is another, and reads it back in a fresh
+/// pass after setting it.
 async fn sync_status(request: &Request<'_>, status: &str) -> Result<(), Stop> {
-    let client = StatusClient::new(request.api_base, request.owner, request.repo)
-        .map_err(|e| Stop::Failed(e.to_string()))?;
-    client
-        .pass(&request.token)
-        .set_status(IssueNumber(request.issue), status)
+    let client = &request.statuses;
+    let pass = client.pass(&request.token);
+    let current = pass
+        .read_status(IssueNumber(request.issue))
+        .await
+        .map_err(|e| Stop::Failed(format!("cannot read the issue status: {e}")))?;
+    if current.as_deref() == Some(status) {
+        return Ok(());
+    }
+    pass.set_status(IssueNumber(request.issue), status)
         .await
         .map_err(|e| Stop::Failed(format!("cannot set the issue status: {e}")))?;
     let got = client
