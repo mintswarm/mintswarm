@@ -1,4 +1,5 @@
-//! `pipeline.gates.run`, `pipeline.gates.run_all` and `pipeline.gates.crate_inputs`: the typed
+//! `pipeline.gates.run`, `pipeline.gates.run_all`, `pipeline.gates.crate_inputs` and
+//! `pipeline.gates.toolchain`: the typed
 //! gate entries and the loader's own refusals, one case for each. The variants are built from yq's JSON for the repository config. Per-entry cases
 //! change entries 0 to 2 (`whitespace`, `agents-drift` and `packs-check`), which no
 //! `pipeline.gates.format` entry names, so the snapshot's formatters keep loading. Entry 0 is the
@@ -73,6 +74,7 @@ fn snapshot_gates() -> Vec<RunGate> {
                     .collect()
             }),
             crates: None,
+            cache: true,
         })
         .collect()
 }
@@ -483,6 +485,84 @@ fn run_all_must_be_a_list_of_non_empty_strings() {
                 gates.insert("run_all".to_owned(), value.clone());
             }),
             "pipeline.gates.run_all",
+            "must be a list of non-empty strings",
+        );
+    }
+}
+
+#[test]
+fn cache_loads_as_a_boolean_true_by_default() {
+    let loaded = load(real()).expect("the snapshot loads");
+    assert!(loaded.gates().iter().all(|gate| gate.cache));
+    for value in [true, false] {
+        let config = with_entry(1, |entry| {
+            entry.insert("cache".to_owned(), json!(value));
+        });
+        let loaded = load(config).expect("the config loads");
+        let mut expected = snapshot_gates();
+        expected[1].cache = value;
+        assert_eq!(loaded.gates(), expected, "cache: {value}");
+    }
+}
+
+#[test]
+fn cache_must_be_true_or_false() {
+    for value in [json!("true"), json!(1), Value::Null] {
+        refused(
+            with_entry(0, |entry| {
+                entry.insert("cache".to_owned(), value.clone());
+            }),
+            "pipeline.gates.run[0].cache",
+            "must be true or false",
+        );
+    }
+}
+
+#[test]
+fn toolchain_loads_as_a_list_of_strings() {
+    let absent = with_gates(|gates| {
+        gates.remove("toolchain");
+    });
+    assert!(
+        load(absent)
+            .expect("the config loads")
+            .toolchain()
+            .is_empty()
+    );
+    for value in [Value::Null, json!([])] {
+        let config = with_gates(|gates| {
+            gates.insert("toolchain".to_owned(), value.clone());
+        });
+        let loaded = load(config).expect("the config loads");
+        assert!(loaded.toolchain().is_empty(), "toolchain: {value}");
+    }
+    let config = with_gates(|gates| {
+        gates.insert(
+            "toolchain".to_owned(),
+            json!(["rustc -vV", "cargo --version"]),
+        );
+    });
+    let loaded = load(config).expect("the config loads");
+    assert_eq!(
+        loaded.toolchain(),
+        strings(&["rustc -vV", "cargo --version"])
+    );
+    assert_eq!(loaded.gates(), snapshot_gates());
+}
+
+#[test]
+fn toolchain_must_be_a_list_of_non_empty_strings() {
+    for value in [
+        json!({"rustc": "-vV"}),
+        json!("rustc -vV"),
+        json!(["rustc -vV", ""]),
+        json!(["rustc -vV", 1]),
+    ] {
+        refused(
+            with_gates(|gates| {
+                gates.insert("toolchain".to_owned(), value.clone());
+            }),
+            "pipeline.gates.toolchain",
             "must be a list of non-empty strings",
         );
     }

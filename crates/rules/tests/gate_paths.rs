@@ -599,6 +599,7 @@ fn a_gate_without_paths_covers_everything() {
         timeout: 1800,
         paths: Some(Vec::new()),
         crates: None,
+        cache: true,
     };
     let gates = [gate];
     assert!(

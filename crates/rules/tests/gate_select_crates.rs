@@ -222,6 +222,7 @@ fn gate(name: &str, command: &str, paths: Option<&[&str]>, crates: Option<Crates
         timeout: 1800,
         paths: paths.map(strings),
         crates,
+        cache: true,
     }
 }
 

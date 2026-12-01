@@ -57,12 +57,14 @@
 //! - a `pipeline.gates.run[].paths` that is not a non-empty list of non-empty strings;
 //! - a `pipeline.gates.run[].crates` that is neither `workspace` nor a non-empty list of
 //!   distinct non-empty crate names;
+//! - a `pipeline.gates.run[].cache` that is not `true` or `false`;
 //! - a `crates: workspace` command that holds neither `{packages}` nor `{lib_packages}`, or
 //!   both;
 //! - `{packages}` or `{lib_packages}` in any other command;
 //! - a `pipeline.gates.crate_inputs` that is not a mapping from crate names to non-empty lists
 //!   of non-empty globs;
 //! - a `pipeline.gates.run_all` that is not a list of non-empty strings;
+//! - a `pipeline.gates.toolchain` that is not a list of non-empty strings;
 //! - `pipeline.gates.run: []`;
 //! - a `pipeline.gates.run` in which every entry has `paths` or `crates`, since a change must
 //!   always select a gate.
@@ -253,6 +255,8 @@ pub struct RunGate {
     pub paths: Option<Vec<String>>,
     /// `crates`: the crates whose change selects the gate; `None` when absent.
     pub crates: Option<Crates>,
+    /// `cache`: whether a recorded pass may stand for the gate's units; `true` when absent.
+    pub cache: bool,
 }
 
 /// A validated repository config.
@@ -271,6 +275,7 @@ pub struct RepoConfig {
     gates: Vec<RunGate>,
     run_all: Vec<String>,
     crate_inputs: BTreeMap<String, Vec<String>>,
+    toolchain: Vec<String>,
     trust: Trust,
     state: Option<StateSettings>,
     actions: ActionTable,
@@ -331,6 +336,7 @@ fn block_keys(stage: Stage) -> &'static [&'static str] {
             "run",
             "run_all",
             "crate_inputs",
+            "toolchain",
             "summary",
             "report",
             "format",
@@ -435,6 +441,7 @@ impl RepoConfig {
             run: gates,
             run_all,
             crate_inputs,
+            toolchain,
         } = check_gates(block(Stage::Gates), &block_path(Stage::Gates))?;
         let activity_rules = check_metrics(top.get("metrics"), &root.key("metrics"))?;
         let tenets = check_tenets(top.get("tenets"), &root.key("tenets"))?;
@@ -453,6 +460,7 @@ impl RepoConfig {
             gates,
             run_all,
             crate_inputs,
+            toolchain,
             trust,
             state,
             actions,
@@ -557,6 +565,12 @@ impl RepoConfig {
     /// `pipeline.gates.crate_inputs`, by crate name; empty when absent or null.
     pub fn crate_inputs(&self) -> &BTreeMap<String, Vec<String>> {
         &self.crate_inputs
+    }
+
+    /// `pipeline.gates.toolchain`, the toolchain probe commands in config order; empty when
+    /// absent, null or empty.
+    pub fn toolchain(&self) -> &[String] {
+        &self.toolchain
     }
 
     /// `tracker.ingest`, trusting nothing when absent.
@@ -1532,6 +1546,7 @@ struct Gates {
     run: Vec<RunGate>,
     run_all: Vec<String>,
     crate_inputs: BTreeMap<String, Vec<String>>,
+    toolchain: Vec<String>,
 }
 
 /// `pipeline.gates`, at `path`, whose keys [`check_pipeline_keys`] has checked; absent reads
@@ -1544,6 +1559,7 @@ fn check_gates(gates: Option<&Map<String, Value>>, path: &Path) -> Result<Gates,
             run: Vec::new(),
             run_all: Vec::new(),
             crate_inputs: BTreeMap::new(),
+            toolchain: Vec::new(),
         });
     };
     match gates.get("tests") {
@@ -1586,6 +1602,7 @@ fn check_gates(gates: Option<&Map<String, Value>>, path: &Path) -> Result<Gates,
         Some(value) => glob_list(value, &path.key("run_all"), true)?,
     };
     let crate_inputs = check_crate_inputs(gates.get("crate_inputs"), &path.key("crate_inputs"))?;
+    let toolchain = check_toolchain(gates.get("toolchain"), &path.key("toolchain"))?;
     if let Some(report) = gates.get("report") {
         check_report(report, &path.key("report"))?;
     }
@@ -1607,7 +1624,25 @@ fn check_gates(gates: Option<&Map<String, Value>>, path: &Path) -> Result<Gates,
         run: checked,
         run_all,
         crate_inputs,
+        toolchain,
     })
+}
+
+/// `pipeline.gates.toolchain`, absent or null reading as empty: the list of non-empty probe
+/// commands whose output enters every gate key.
+fn check_toolchain(value: Option<&Value>, path: &Path) -> Result<Vec<String>, Error> {
+    let error = || Error::schema(path, "must be a list of non-empty strings");
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(commands)) => commands
+            .iter()
+            .map(|command| match command {
+                Value::String(command) if !command.is_empty() => Ok(command.clone()),
+                _ => Err(error()),
+            })
+            .collect(),
+        Some(_) => Err(error()),
+    }
 }
 
 /// `pipeline.gates.crate_inputs`, absent or null reading as empty: a mapping from a crate name
@@ -1759,7 +1794,7 @@ fn check_gate(
     known(
         map,
         path,
-        &["name", "command", "timeout", "paths", "crates"],
+        &["name", "command", "timeout", "paths", "crates", "cache"],
     )?;
     let required = |key: &str| {
         map.get(key)
@@ -1812,6 +1847,11 @@ fn check_gate(
         Some(value) => Some(check_crates(value, &path.key("crates"))?),
     };
     check_placeholders(&command, crates.as_ref(), &command_path)?;
+    let cache = match map.get("cache") {
+        None => true,
+        Some(Value::Bool(cache)) => *cache,
+        Some(_) => return Err(Error::schema(&path.key("cache"), "must be true or false")),
+    };
 
     Ok(RunGate {
         name,
@@ -1819,6 +1859,7 @@ fn check_gate(
         timeout,
         paths,
         crates,
+        cache,
     })
 }
 
