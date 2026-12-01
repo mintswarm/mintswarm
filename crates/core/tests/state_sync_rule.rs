@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use mintswarm_config::test_fixtures::REPO_CONFIG;
 use mintswarm_config::{AWAITING_APPROVAL, BLOCKED, DONE, NONE, QUEUED, load_repo_config};
 use mintswarm_core::state_sync::rule::{
     BlockerChange, BlockerChangeKind, Cause, Decision, Facts, decide, open_blockers,
@@ -23,14 +24,12 @@ fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Every `tracker.state.options` name of the checked-in config.
+/// Every `tracker.state.options` name of the config snapshot.
 fn configured_names() -> Vec<String> {
-    let path = manifest_dir().join("../../.mintswarm/config.yaml");
-    let text = std::fs::read_to_string(&path).expect("the repository config reads");
-    let config = load_repo_config(&text).expect("the repository config loads");
+    let config = load_repo_config(REPO_CONFIG).expect("the config snapshot loads");
     let state = config
         .state()
-        .expect("the repository config has tracker.state");
+        .expect("the config snapshot has tracker.state");
     state.options.iter().map(|o| o.name.clone()).collect()
 }
 

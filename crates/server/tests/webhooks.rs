@@ -11,10 +11,10 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_server::webhooks::{
-    APP_LEVEL, App, BODY_LIMIT, DEFAULT_READ_TIMEOUT, DeliveryLog, KEEPER_SUBSCRIBED, Limits, PATH,
-    Receiver, Secret, SecretError, SecretSource, ServeError, Stopped, Verdict, Writer, bind,
-    delivery_line, format_rfc3339_utc, load_secret, log_line, parse_signature, router, serve,
-    unexpected_line, verify,
+    APP_LEVEL, App, BODY_LIMIT, DEFAULT_READ_TIMEOUT, DeliveryLog, Limits, PATH, Receiver, Secret,
+    SecretError, SecretSource, ServeError, Stopped, Verdict, Writer, bind, delivery_line,
+    format_rfc3339_utc, load_secret, log_line, parse_signature, router, serve, unexpected_line,
+    verify,
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -1114,19 +1114,4 @@ async fn an_unexpected_event_is_accepted_with_a_warning_line() {
             "event": "issues",
         })
     );
-}
-
-#[test]
-fn the_keeper_events_are_its_manifest_subscriptions() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json");
-    let text = std::fs::read_to_string(&manifest).expect("the keeper manifest is readable");
-    let manifest: Value = serde_json::from_str(&text).expect("the manifest is JSON");
-    let events: Vec<&str> = manifest["default_events"]
-        .as_array()
-        .expect("default_events is a list")
-        .iter()
-        .map(|event| event.as_str().expect("each event is a string"))
-        .collect();
-    assert_eq!(events, KEEPER_SUBSCRIBED);
 }

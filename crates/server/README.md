@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; and `webhooks` receives the same webhooks and appends each verified delivery to a log file.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; and `check` checks the plane's own files in the repository.
 
 ## Running the control plane
 
@@ -81,6 +81,29 @@ mintswarm-server migrate --config mintswarm.yaml
 ```
 
 It applies the migrations built into the binary to the database of the settings, prints how many it applied, and exits 0, or 1 with the error on stderr. It uses only `database`, but the whole file must load, `listen` included, with the same overrides as `serve`. Two runs at once, or a run beside `serve`, are safe: each takes the migration lock in turn. `migrate new <name>` creates an empty migration in the source tree instead.
+
+## Checking the plane's live files
+
+```sh
+mintswarm-server check --config .mintswarm/config.yaml \
+  --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json \
+  --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md \
+  --stage-result-schema api/schemas/runner/v1/stage_result.schema.json
+```
+
+Each flag names one file and runs its own check, which reads only that file; at least one is required.
+
+| Flag | The file must |
+| --- | --- |
+| `--config` | load as a repository config, list `escalated` in `tracker.state`, and give state names the state rule settles in one step |
+| `--keeper-manifest` | list in `default_events` exactly the events the keeper subscribes to, in order |
+| `--authentication` | map every `ActionKind` value to its design row, name every `AuthService` method and the contract's enums and messages, and name no edge route or behaviour that is not built |
+| `--metrics` | show in its "Journal lines" section one line that the OTLP codec decodes and writes back byte for byte, and link the codec without restating its rules |
+| `--stage-result-schema` | hold, byte for byte, the schema the descriptors generate |
+
+Each finding is one line on stdout, `<flag>: <message>`, and the run exits 1. With no finding it prints nothing and exits 0. A file that cannot be read, a text input that is not UTF-8, or a schema that does not generate exits 2 with the reason on stderr, as do usage errors.
+
+`--stage-result-schema PATH --write` writes the generated schema to `PATH` instead of checking it, creating any missing directories; it takes none of the other flags. The `plane-check` gate in `.mintswarm/config.yaml` runs the check on the repository's files.
 
 ## Receiving webhooks
 

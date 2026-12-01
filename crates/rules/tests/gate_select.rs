@@ -381,6 +381,7 @@ const RUST_GATES: [&str; 16] = [
     "config-check",
     "otlp-boundary",
     "sync-check",
+    "plane-check",
 ];
 
 /// The TypeScript gates.

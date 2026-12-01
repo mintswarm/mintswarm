@@ -1,16 +1,13 @@
-//! The generated `StageResult` schema: the committed file matches the
-//! descriptors, it uses only the keyword subset, a fully populated message
-//! and the result-block fixtures fit it exactly, and the walker refuses the
-//! field kinds the subset cannot describe.
-//!
-//! Run with `MINTSWARM_WRITE_SCHEMAS=1` to rewrite the committed file.
+//! The generated `StageResult` schema: it uses only the keyword subset, a
+//! fully populated message and the result-block fixtures fit it exactly, and
+//! the walker refuses the field kinds the subset cannot describe.
 
 #![cfg(test)]
 
 mod common;
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use common::full_stage_result;
 use mintswarm_proto::prost_types::field_descriptor_proto::{Label, Type};
@@ -21,7 +18,7 @@ use mintswarm_proto::prost_types::{
 use mintswarm_proto::runner::v1::{
     QuestionKind, QuestionReferenceKind, QuestionShape, StageStatus,
 };
-use mintswarm_proto::schema::{self, Error, STAGE_RESULT_SCHEMA};
+use mintswarm_proto::schema::{self, Error};
 use prost_reflect::DescriptorPool;
 use serde_json::Value;
 
@@ -35,13 +32,6 @@ const KEYWORDS: [&str; 7] = [
     "minimum",
     "maximum",
 ];
-
-/// The committed schema's path.
-fn committed_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(STAGE_RESULT_SCHEMA)
-}
 
 /// The generated schema's text.
 fn generated() -> String {
@@ -72,23 +62,6 @@ fn fixtures() -> Vec<(String, Value)> {
     fixtures.sort_by(|a, b| a.0.cmp(&b.0));
     assert!(fixtures.len() >= 3, "read {} fixtures", fixtures.len());
     fixtures
-}
-
-#[test]
-fn committed_schema_matches_the_descriptors() {
-    let path = committed_path();
-    let text = generated();
-    if std::env::var_os("MINTSWARM_WRITE_SCHEMAS").is_some_and(|value| value == "1") {
-        std::fs::create_dir_all(path.parent().expect("parent directory")).expect("creates");
-        std::fs::write(&path, &text).expect("writes the schema");
-        return;
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        committed == text,
-        "`{STAGE_RESULT_SCHEMA}` differs from the descriptors; rewrite it with \
-         `MINTSWARM_WRITE_SCHEMAS=1 cargo test -p mintswarm-proto --test schema`"
-    );
 }
 
 #[test]

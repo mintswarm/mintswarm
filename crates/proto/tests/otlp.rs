@@ -1,6 +1,5 @@
 //! `proto::otlp`: the golden journal lines, one per fact kind, the OTLP/JSON rules, the request
-//! shape, the per-kind encoding, exact decoding and the refusals; and the journal line section
-//! of `docs/architecture/metrics.md`.
+//! shape, the per-kind encoding, exact decoding and the refusals.
 //!
 //! The inputs are the example facts of `tests/fixtures/fact-ids.json`, a curated copy of the
 //! domain crate's id fixture. Line *i* of `tests/fixtures/otlp/journal.jsonl` is the line of the
@@ -609,61 +608,4 @@ fn an_integer_above_i64_max_is_refused_at_encode() {
         otlp::encode_line(&fact, &origin()),
         Err(Error::Value(_))
     ));
-}
-
-/// The "Journal lines" section of `metrics.md`, from its heading to the next `## `.
-fn journal_section() -> String {
-    let path = manifest_dir().join("../../docs/architecture/metrics.md");
-    let text = fs::read_to_string(path).expect("the test data is well formed");
-    let start = text
-        .find("\n## Journal lines\n")
-        .expect("metrics.md has a Journal lines section");
-    let rest = &text[start + 1..];
-    let end = rest[3..].find("\n## ").map_or(rest.len(), |i| i + 4);
-    rest[..end].to_owned()
-}
-
-/// The section's fenced blocks, and its text outside them.
-fn fences(section: &str) -> (Vec<String>, String) {
-    let mut blocks = Vec::new();
-    let mut outside = String::new();
-    let mut current: Option<Vec<&str>> = None;
-    for line in section.lines() {
-        if line.starts_with("```") {
-            match current.take() {
-                Some(block) => blocks.push(block.join("\n")),
-                None => current = Some(Vec::new()),
-            }
-        } else if let Some(block) = current.as_mut() {
-            block.push(line);
-        } else {
-            outside.push_str(line);
-            outside.push('\n');
-        }
-    }
-    (blocks, outside)
-}
-
-#[test]
-fn the_journal_section_shows_one_golden_line() {
-    let (blocks, _) = fences(&journal_section());
-    assert_eq!(blocks.len(), 1);
-    assert!(golden_lines().contains(&blocks[0]));
-}
-
-#[test]
-fn the_journal_section_links_the_codec_and_restates_no_rule() {
-    let (_, outside) = fences(&journal_section());
-    assert!(outside.contains("](../../crates/proto/src/otlp.rs)"));
-    let lower = outside.to_lowercase();
-    for term in [
-        "base64",
-        "lowercamelcase",
-        "stringif",
-        "intvalue",
-        "sorted",
-        "hex",
-    ] {
-        assert!(!lower.contains(term), "{term}");
-    }
 }

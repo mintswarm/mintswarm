@@ -1,16 +1,15 @@
 //! The `mintswarm.auth.v1` contract (design #634, §5 and §13): its value
 //! sets, field shapes and HTTP annotations, checked against the embedded
 //! descriptor set through `mintswarm_proto::descriptor_pool`; the redaction
-//! of every `Secret` it holds; the exported tonic client and server; and
-//! `docs/architecture/authentication.md` against the contract.
+//! of every `Secret` it holds; and the exported tonic client and server.
 
 #![cfg(test)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use mintswarm_proto::auth::v1::{
-    ActionKind, BeginLinkResponse, BeginLoginResponse, CompleteLinkRequest, CompleteLoginRequest,
+    BeginLinkResponse, BeginLoginResponse, CompleteLinkRequest, CompleteLoginRequest,
     CompleteLoginResponse, DeviceChallenge, GetSessionRequest, LoopbackRedirect,
     PollDeviceLinkRequest, PollDeviceLoginRequest, PollDeviceLoginResponse, SessionGrant,
     auth_service_client, auth_service_server, begin_link_response, begin_login_response,
@@ -73,9 +72,6 @@ const ANNOTATED: [&str; 6] = [
     "GetLink",
     "Unlink",
 ];
-
-/// The architecture document that describes the contract.
-const AUTHENTICATION_MD: &str = include_str!("../../../docs/architecture/authentication.md");
 
 /// The embedded descriptor set.
 fn pool() -> &'static DescriptorPool {
@@ -652,127 +648,5 @@ impl auth_service_server::AuthService for Never {
         _: tonic::Request<mintswarm_proto::auth::v1::GetLinkRequest>,
     ) -> Result<tonic::Response<mintswarm_proto::auth::v1::GetLinkResponse>, tonic::Status> {
         match *self {}
-    }
-}
-
-/// Each `ActionKind` value with its row label in design #634, §12.
-const SECTION_12: [(&str, &str); 18] = [
-    ("comment", "Comment on an issue or PR"),
-    ("edit_comment", "Edit own comment, react"),
-    ("react", "Edit own comment, react"),
-    ("update_artefact", "Update a design artefact"),
-    ("add_label", "Add or remove a label (incl. `mintswarm`)"),
-    ("remove_label", "Add or remove a label (incl. `mintswarm`)"),
-    ("set_field", "Set an issue field"),
-    ("review", "Review a PR"),
-    ("approve_design", "Approve a plan, design or decomposition"),
-    ("approve_plan", "Approve a plan, design or decomposition"),
-    (
-        "approve_decomposition",
-        "Approve a plan, design or decomposition",
-    ),
-    ("settings_write", "Settings-branch write (§10.1)"),
-    ("branch_protection", "Branch protection, rulesets"),
-    ("rulesets", "Branch protection, rulesets"),
-    ("repository_settings", "Repository settings"),
-    ("issue_types", "Issue types, issue fields (organisation)"),
-    ("issue_fields", "Issue types, issue fields (organisation)"),
-    ("merge", "Merge"),
-];
-
-/// The first two cells of each row of the doc's `ActionKind` table.
-fn action_kind_table() -> Vec<(String, String)> {
-    let mut lines = AUTHENTICATION_MD
-        .lines()
-        .skip_while(|line| !line.starts_with("| `ActionKind` value |"));
-    assert!(
-        lines.next().is_some(),
-        "authentication.md has no ActionKind table"
-    );
-    lines
-        .skip(1)
-        .take_while(|line| line.starts_with('|'))
-        .map(|line| {
-            let cells: Vec<&str> = line.trim_matches('|').split(" | ").map(str::trim).collect();
-            assert!(cells.len() >= 2, "a short row: {line}");
-            (cells[0].to_owned(), cells[1].to_owned())
-        })
-        .collect()
-}
-
-/// The doc maps every `ActionKind` value to its §12 row, and the fixed table
-/// here holds exactly the generated values, so neither drifts alone.
-#[test]
-fn action_kinds_are_mapped_in_authentication_md() {
-    let expected: Vec<(String, String)> = SECTION_12
-        .iter()
-        .map(|(value, label)| (format!("`{value}`"), (*label).to_owned()))
-        .collect();
-    assert_eq!(action_kind_table(), expected);
-
-    let generated: BTreeSet<String> = (1..=i32::from(u8::MAX))
-        .filter_map(|number| ActionKind::try_from(number).ok())
-        .map(|kind| {
-            kind.as_str_name()
-                .strip_prefix("ACTION_KIND_")
-                .expect("every value has the prefix")
-                .to_ascii_lowercase()
-        })
-        .collect();
-    let fixed: BTreeMap<&str, &str> = SECTION_12.into_iter().collect();
-    let fixed: BTreeSet<String> = fixed.keys().map(|&value| value.to_owned()).collect();
-    assert_eq!(generated, fixed);
-}
-
-/// Whether `text` uses the edge's `/auth/` route prefix as a route: an
-/// `/auth/` that starts the text or follows a space, a backtick or `(`.
-fn names_an_edge_route(text: &str) -> bool {
-    text.match_indices("/auth/").any(|(at, _)| {
-        text[..at]
-            .chars()
-            .next_back()
-            .is_none_or(|before| matches!(before, ' ' | '`' | '(' | '\n'))
-    })
-}
-
-/// The doc names every RPC, enum and the shared `Secret`, and none of the
-/// terms of behaviour that is not built.
-#[test]
-fn authentication_md_covers_the_contract() {
-    // The matcher's own check.
-    assert!(!names_an_edge_route(
-        "api/proto/mintswarm/auth/v1/auth.proto"
-    ));
-    assert!(!names_an_edge_route("GET /v1/auth/link"));
-    assert!(names_an_edge_route("`/auth/github/callback`"));
-    assert!(names_an_edge_route("GET /auth/start"));
-
-    let names = RPCS.iter().chain(&[
-        "ActionKind",
-        "AvailabilityState",
-        "AvailabilityReason",
-        "ClientKind",
-        "LinkState",
-        "ActionAvailability",
-        "Secret",
-        "mintswarm.common.v1",
-    ]);
-    for name in names {
-        assert!(
-            AUTHENTICATION_MD.contains(&format!("`{name}`")),
-            "authentication.md does not name {name}"
-        );
-    }
-
-    assert!(
-        !AUTHENTICATION_MD.lines().any(names_an_edge_route),
-        "authentication.md names an edge route"
-    );
-    let lowercase = AUTHENTICATION_MD.to_lowercase();
-    for term in ["callback", "cookie", "authprovider", "secretstore", "pkce"] {
-        assert!(
-            !lowercase.contains(term),
-            "authentication.md mentions {term}"
-        );
     }
 }

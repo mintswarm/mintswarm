@@ -1,0 +1,560 @@
+//! `mintswarm-server check`: the live checks of the plane's own files, each reading only the
+//! file it is given. [`run`] checks a repository config's state names against the state rule, a
+//! keeper App manifest's subscriptions against [`KEEPER_SUBSCRIBED`], the authentication doc
+//! against the `mintswarm.auth.v1` contract, the metrics doc's journal line against the OTLP
+//! codec, and a stage-result schema file against the descriptors, or writes that schema.
+//!
+//! A rule a file breaks is a [`Finding`]; a file that cannot be read or written, a text input
+//! that is not UTF-8 or a schema that does not generate is an [`Error`].
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use mintswarm_config::load_repo_config;
+use mintswarm_core::state_sync::rule::{
+    BlockerChange, BlockerChangeKind, Cause, Facts, decide, open_blockers,
+};
+use mintswarm_domain::ids::IssueNumber;
+use mintswarm_proto::{otlp, schema};
+
+use crate::webhooks::KEEPER_SUBSCRIBED;
+
+/// The flag of the config check.
+pub const CONFIG: &str = "config";
+/// The flag of the keeper manifest check.
+pub const KEEPER_MANIFEST: &str = "keeper-manifest";
+/// The flag of the authentication doc check.
+pub const AUTHENTICATION: &str = "authentication";
+/// The flag of the metrics doc check.
+pub const METRICS: &str = "metrics";
+/// The flag of the stage-result schema check.
+pub const STAGE_RESULT_SCHEMA: &str = "stage-result-schema";
+
+/// A configured state name the pipeline sets with no constant of its own.
+pub const ESCALATED: &str = "escalated";
+
+/// The service whose every method the authentication doc names.
+pub const AUTH_SERVICE: &str = "mintswarm.auth.v1.AuthService";
+
+/// Each `ActionKind` value with its row label in design #634, §12, in the doc's order.
+pub const SECTION_12: [(&str, &str); 18] = [
+    ("comment", "Comment on an issue or PR"),
+    ("edit_comment", "Edit own comment, react"),
+    ("react", "Edit own comment, react"),
+    ("update_artefact", "Update a design artefact"),
+    ("add_label", "Add or remove a label (incl. `mintswarm`)"),
+    ("remove_label", "Add or remove a label (incl. `mintswarm`)"),
+    ("set_field", "Set an issue field"),
+    ("review", "Review a PR"),
+    ("approve_design", "Approve a plan, design or decomposition"),
+    ("approve_plan", "Approve a plan, design or decomposition"),
+    (
+        "approve_decomposition",
+        "Approve a plan, design or decomposition",
+    ),
+    ("settings_write", "Settings-branch write (§10.1)"),
+    ("branch_protection", "Branch protection, rulesets"),
+    ("rulesets", "Branch protection, rulesets"),
+    ("repository_settings", "Repository settings"),
+    ("issue_types", "Issue types, issue fields (organisation)"),
+    ("issue_fields", "Issue types, issue fields (organisation)"),
+    ("merge", "Merge"),
+];
+
+/// The header that starts the authentication doc's `ActionKind` table.
+pub const ACTION_KIND_HEADER: &str = "| `ActionKind` value |";
+
+/// The enums, messages and package the authentication doc names in backticks, besides the
+/// service's methods.
+pub const CONTRACT_NAMES: [&str; 8] = [
+    "ActionKind",
+    "AvailabilityState",
+    "AvailabilityReason",
+    "ClientKind",
+    "LinkState",
+    "ActionAvailability",
+    "Secret",
+    "mintswarm.common.v1",
+];
+
+/// The terms of behaviour that is not built, which the authentication doc never mentions, in
+/// any case.
+pub const FORBIDDEN_TERMS: [&str; 5] =
+    ["callback", "cookie", "authprovider", "secretstore", "pkce"];
+
+/// The heading of the metrics doc's journal line section.
+pub const JOURNAL_HEADING: &str = "## Journal lines";
+
+/// The link to the codec the journal line section's prose carries.
+pub const CODEC_LINK: &str = "](../../crates/proto/src/otlp.rs)";
+
+/// The terms of the codec's rules, which the journal line section's prose never restates, in
+/// any case.
+pub const JOURNAL_TERMS: [&str; 6] = [
+    "base64",
+    "lowercamelcase",
+    "stringif",
+    "intvalue",
+    "sorted",
+    "hex",
+];
+
+/// The files to check, each optional.
+#[derive(Clone, Debug, Default)]
+pub struct Paths {
+    /// A repository config, `.mintswarm/config.yaml`.
+    pub config: Option<PathBuf>,
+    /// The keeper App's manifest.
+    pub keeper_manifest: Option<PathBuf>,
+    /// The authentication architecture doc.
+    pub authentication: Option<PathBuf>,
+    /// The metrics architecture doc.
+    pub metrics: Option<PathBuf>,
+    /// The committed stage-result schema.
+    pub stage_result_schema: Option<PathBuf>,
+}
+
+/// A rule a checked file breaks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    /// The flag of the check that found it.
+    pub flag: &'static str,
+    /// What is wrong.
+    pub message: String,
+}
+
+impl fmt::Display for Finding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.flag, self.message)
+    }
+}
+
+/// An input the checks cannot use.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// A file cannot be read.
+    #[error("cannot read {}: {source}", path.display())]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        source: std::io::Error,
+    },
+    /// A file or its directory cannot be written.
+    #[error("cannot write {}: {source}", path.display())]
+    Write {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        source: std::io::Error,
+    },
+    /// A text input is not UTF-8.
+    #[error("{} is not UTF-8", path.display())]
+    NotUtf8 {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The stage-result schema does not generate.
+    #[error("the stage-result schema does not generate: {0}")]
+    Schema(#[from] schema::Error),
+    /// The embedded descriptors do not decode, or lack the auth service.
+    #[error("the descriptors are unusable: {0}")]
+    Descriptors(String),
+}
+
+/// Runs the check of every path given, in the flags' order, and gives their findings. With
+/// `write`, the stage-result schema is written to its path instead of compared, creating any
+/// missing parent directories.
+///
+/// # Errors
+///
+/// Returns the first input that cannot be used; see [`Error`].
+pub fn run(paths: &Paths, write: bool) -> Result<Vec<Finding>, Error> {
+    let mut findings = Vec::new();
+    if let Some(path) = &paths.config {
+        findings.extend(check_config(&read_text(path)?));
+    }
+    if let Some(path) = &paths.keeper_manifest {
+        findings.extend(check_keeper_manifest(&read_text(path)?));
+    }
+    if let Some(path) = &paths.authentication {
+        findings.extend(check_authentication(&read_text(path)?)?);
+    }
+    if let Some(path) = &paths.metrics {
+        findings.extend(check_metrics(&read_text(path)?));
+    }
+    if let Some(path) = &paths.stage_result_schema {
+        let generated = schema::stage_result_schema()?;
+        if write {
+            write_schema(path, &generated)?;
+        } else {
+            findings.extend(check_schema(path, &read(path)?, &generated));
+        }
+    }
+    Ok(findings)
+}
+
+/// The methods of [`AUTH_SERVICE`], from the embedded descriptors, in their order.
+///
+/// # Errors
+///
+/// [`Error::Descriptors`] when the descriptors do not decode or lack the service.
+pub fn auth_methods() -> Result<Vec<String>, Error> {
+    let pool = mintswarm_proto::descriptor_pool().map_err(Error::Descriptors)?;
+    let service = pool
+        .get_service_by_name(AUTH_SERVICE)
+        .ok_or_else(|| Error::Descriptors(format!("no descriptor for {AUTH_SERVICE}")))?;
+    Ok(service
+        .methods()
+        .map(|method| method.name().to_owned())
+        .collect())
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, Error> {
+    std::fs::read(path).map_err(|source| Error::Read {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn read_text(path: &Path) -> Result<String, Error> {
+    String::from_utf8(read(path)?).map_err(|_| Error::NotUtf8 {
+        path: path.to_path_buf(),
+    })
+}
+
+fn finding(flag: &'static str, message: impl Into<String>) -> Finding {
+    Finding {
+        flag,
+        message: message.into(),
+    }
+}
+
+/// The config loads, has `tracker.state` listing [`ESCALATED`], and the state rule reaches a
+/// fixed point from every configured name.
+fn check_config(text: &str) -> Vec<Finding> {
+    let config = match load_repo_config(text) {
+        Ok(config) => config,
+        Err(error) => return vec![finding(CONFIG, format!("does not load: {error}"))],
+    };
+    let Some(state) = config.state() else {
+        return vec![finding(CONFIG, "has no tracker.state")];
+    };
+    let names: Vec<&str> = state.options.iter().map(|o| o.name.as_str()).collect();
+    let mut findings = Vec::new();
+    if !names.contains(&ESCALATED) {
+        findings.push(finding(
+            CONFIG,
+            format!("tracker.state does not list `{ESCALATED}`"),
+        ));
+    }
+    for name in names {
+        if let Some(message) = fixpoint_break(name) {
+            findings.push(finding(CONFIG, message));
+        }
+    }
+    findings
+}
+
+/// Why the state rule does not reach a fixed point in one step from `name`, if it does not.
+fn fixpoint_break(name: &str) -> Option<String> {
+    let changed = Cause::Triggered {
+        blocker_changes: vec![BlockerChange {
+            blocker: IssueNumber(9),
+            repository: "mintswarm/mintswarm".to_owned(),
+            change: BlockerChangeKind::Closed,
+        }],
+    };
+    let empty = Cause::Triggered {
+        blocker_changes: Vec::new(),
+    };
+    let causes = [Cause::Sweep, empty, changed];
+    let blocker_counts = [0, 1, 2, 3, open_blockers(&[], 1)];
+    let facts = |current, closed, open_blockers, has_sub_issues| Facts {
+        closed,
+        open_blockers,
+        has_sub_issues,
+        current,
+    };
+    for closed in [false, true] {
+        for blockers in blocker_counts {
+            for has_sub_issues in [false, true] {
+                for cause in &causes {
+                    let Some(next) =
+                        decide(facts(name, closed, blockers, has_sub_issues), cause).next
+                    else {
+                        continue;
+                    };
+                    let again = decide(facts(next, closed, blockers, has_sub_issues), cause);
+                    if let Some(after) = again.next {
+                        return Some(format!(
+                            "the state rule moves `{name}` to `{next}` and then to `{after}` \
+                             (closed {closed}, blockers {blockers}, sub-issues \
+                             {has_sub_issues}, {cause:?})"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The manifest's `default_events` are [`KEEPER_SUBSCRIBED`], in order.
+fn check_keeper_manifest(text: &str) -> Vec<Finding> {
+    let manifest: serde_json::Value = match serde_json::from_str(text) {
+        Ok(manifest) => manifest,
+        Err(error) => return vec![finding(KEEPER_MANIFEST, format!("is not JSON: {error}"))],
+    };
+    let events: Option<Vec<&str>> = manifest
+        .get("default_events")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|events| events.iter().map(serde_json::Value::as_str).collect());
+    match events {
+        None => vec![finding(
+            KEEPER_MANIFEST,
+            "default_events is not a list of strings",
+        )],
+        Some(events) if events == KEEPER_SUBSCRIBED => Vec::new(),
+        Some(events) => vec![finding(
+            KEEPER_MANIFEST,
+            format!(
+                "default_events are {events:?}, but the keeper subscribes to \
+                 {KEEPER_SUBSCRIBED:?}"
+            ),
+        )],
+    }
+}
+
+/// The first two cells of each row of the doc's `ActionKind` table, or why it cannot be read.
+fn action_kind_table(doc: &str) -> Result<Vec<(String, String)>, String> {
+    let mut lines = doc
+        .lines()
+        .skip_while(|line| !line.starts_with(ACTION_KIND_HEADER));
+    if lines.next().is_none() {
+        return Err("has no ActionKind table".to_owned());
+    }
+    lines
+        .skip(1)
+        .take_while(|line| line.starts_with('|'))
+        .map(|line| {
+            let cells: Vec<&str> = line.trim_matches('|').split(" | ").map(str::trim).collect();
+            match cells.as_slice() {
+                [value, label, ..] => Ok(((*value).to_owned(), (*label).to_owned())),
+                _ => Err(format!("has a short ActionKind row: {line}")),
+            }
+        })
+        .collect()
+}
+
+/// Whether `text` uses the edge's `/auth/` route prefix as a route: an `/auth/` that starts
+/// the text or follows a space, a backtick or `(`.
+fn names_an_edge_route(text: &str) -> bool {
+    text.match_indices("/auth/").any(|(at, _)| {
+        text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|before| matches!(before, ' ' | '`' | '(' | '\n'))
+    })
+}
+
+/// The doc maps every `ActionKind` value to its §12 row, names every method of the service and
+/// every [`CONTRACT_NAMES`] entry in backticks, and names no edge route and no
+/// [`FORBIDDEN_TERMS`] entry.
+fn check_authentication(doc: &str) -> Result<Vec<Finding>, Error> {
+    let mut findings = Vec::new();
+    match action_kind_table(doc) {
+        Err(message) => findings.push(finding(AUTHENTICATION, message)),
+        Ok(table) => {
+            let expected: Vec<(String, String)> = SECTION_12
+                .iter()
+                .map(|(value, label)| (format!("`{value}`"), (*label).to_owned()))
+                .collect();
+            if table != expected {
+                let missing: Vec<_> = expected.iter().filter(|row| !table.contains(row)).collect();
+                let unexpected: Vec<_> =
+                    table.iter().filter(|row| !expected.contains(row)).collect();
+                findings.push(finding(
+                    AUTHENTICATION,
+                    format!(
+                        "the ActionKind table is not design #634 §12's: missing {missing:?}, \
+                         unexpected {unexpected:?}"
+                    ),
+                ));
+            }
+        }
+    }
+    let methods = auth_methods()?;
+    let names = methods
+        .iter()
+        .map(String::as_str)
+        .chain(CONTRACT_NAMES.iter().copied());
+    for name in names {
+        if !doc.contains(&format!("`{name}`")) {
+            findings.push(finding(AUTHENTICATION, format!("does not name `{name}`")));
+        }
+    }
+    if let Some(line) = doc.lines().find(|line| names_an_edge_route(line)) {
+        findings.push(finding(
+            AUTHENTICATION,
+            format!("names an edge route: {line}"),
+        ));
+    }
+    let lowercase = doc.to_lowercase();
+    for term in FORBIDDEN_TERMS {
+        if lowercase.contains(term) {
+            findings.push(finding(AUTHENTICATION, format!("mentions {term}")));
+        }
+    }
+    Ok(findings)
+}
+
+/// The doc's journal line section, from its heading to the next `## `.
+fn journal_section(doc: &str) -> Option<&str> {
+    let start = doc.find(&format!("\n{JOURNAL_HEADING}\n"))? + 1;
+    let rest = &doc[start..];
+    let end = rest[3..].find("\n## ").map_or(rest.len(), |i| i + 4);
+    Some(&rest[..end])
+}
+
+/// The section's fenced blocks, and its text outside them.
+fn fences(section: &str) -> (Vec<String>, String) {
+    let mut blocks = Vec::new();
+    let mut outside = String::new();
+    let mut current: Option<Vec<&str>> = None;
+    for line in section.lines() {
+        if line.starts_with("```") {
+            match current.take() {
+                Some(block) => blocks.push(block.join("\n")),
+                None => current = Some(Vec::new()),
+            }
+        } else if let Some(block) = current.as_mut() {
+            block.push(line);
+        } else {
+            outside.push_str(line);
+            outside.push('\n');
+        }
+    }
+    (blocks, outside)
+}
+
+/// The journal line section shows exactly one line, which the codec decodes and writes back
+/// byte for byte, and its prose links the codec and restates none of [`JOURNAL_TERMS`].
+fn check_metrics(doc: &str) -> Vec<Finding> {
+    let Some(section) = journal_section(doc) else {
+        return vec![finding(
+            METRICS,
+            format!("has no `{JOURNAL_HEADING}` section"),
+        )];
+    };
+    let (blocks, outside) = fences(section);
+    let mut findings = Vec::new();
+    match blocks.as_slice() {
+        [line] => {
+            if let Err(error) = otlp::decode_line(line) {
+                findings.push(finding(
+                    METRICS,
+                    format!("the journal line does not decode: {error}"),
+                ));
+            } else {
+                match otlp::json::from_json(line) {
+                    Ok(export) if otlp::json::to_json(&export) == *line => {}
+                    _ => findings.push(finding(
+                        METRICS,
+                        "the journal line is not the codec's own output",
+                    )),
+                }
+            }
+        }
+        _ => findings.push(finding(
+            METRICS,
+            format!(
+                "the journal line section has {} fenced blocks, not one",
+                blocks.len()
+            ),
+        )),
+    }
+    if !outside.contains(CODEC_LINK) {
+        findings.push(finding(
+            METRICS,
+            "the journal line section does not link crates/proto/src/otlp.rs",
+        ));
+    }
+    let lower = outside.to_lowercase();
+    for term in JOURNAL_TERMS {
+        if lower.contains(term) {
+            findings.push(finding(
+                METRICS,
+                format!("the journal line section restates a rule: {term}"),
+            ));
+        }
+    }
+    findings
+}
+
+/// The schema file holds exactly the generated bytes.
+fn check_schema(path: &Path, bytes: &[u8], generated: &str) -> Option<Finding> {
+    (bytes != generated.as_bytes()).then(|| {
+        finding(
+            STAGE_RESULT_SCHEMA,
+            format!(
+                "{} differs from the descriptors; rewrite it with `mintswarm-server check \
+                 --stage-result-schema {} --write`",
+                path.display(),
+                path.display()
+            ),
+        )
+    })
+}
+
+fn write_schema(path: &Path, generated: &str) -> Result<(), Error> {
+    let failed = |source| Error::Write {
+        path: path.to_path_buf(),
+        source,
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(failed)?;
+    }
+    std::fs::write(path, generated).map_err(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use mintswarm_proto::auth::v1::ActionKind;
+
+    use super::{SECTION_12, names_an_edge_route};
+
+    #[test]
+    fn the_edge_route_matcher_tells_routes_from_paths() {
+        assert!(!names_an_edge_route(
+            "api/proto/mintswarm/auth/v1/auth.proto"
+        ));
+        assert!(!names_an_edge_route("GET /v1/auth/link"));
+        assert!(names_an_edge_route("`/auth/github/callback`"));
+        assert!(names_an_edge_route("GET /auth/start"));
+    }
+
+    /// The fixed table holds exactly the generated `ActionKind` values, so neither drifts alone.
+    #[test]
+    fn section_12_holds_the_generated_values() {
+        let generated: BTreeSet<String> = (1..=i32::from(u8::MAX))
+            .filter_map(|number| ActionKind::try_from(number).ok())
+            .map(|kind| {
+                kind.as_str_name()
+                    .strip_prefix("ACTION_KIND_")
+                    .expect("every value has the prefix")
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        let fixed: BTreeSet<String> = SECTION_12
+            .iter()
+            .map(|(value, _)| (*value).to_owned())
+            .collect();
+        assert_eq!(generated, fixed);
+    }
+}

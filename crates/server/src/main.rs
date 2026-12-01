@@ -6,12 +6,13 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::builder::RangedU64ValueParser;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use mintswarm_config::{PlaneConfig, load_plane_config};
 use mintswarm_core::watch::{Retention, WatchError};
 use mintswarm_core::{migrations, plane};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::KeyStore;
+use mintswarm_server::check;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
@@ -37,6 +38,9 @@ enum Command {
     Migrate(MigrateArgs),
     /// Receive the GitHub App's webhooks and append each verified delivery to a log
     Webhooks(WebhooksArgs),
+    /// Check the plane's live files given as arguments: findings on stdout and exit 1, none and
+    /// exit 0, unusable input exit 2
+    Check(CheckArgs),
 }
 
 /// The default path of the plane's settings, in the current directory.
@@ -119,6 +123,35 @@ struct WebhooksArgs {
     log: PathBuf,
     #[command(flatten)]
     receiver: ReceiverArgs,
+}
+
+/// The `check` options: at least one file, each checked by its own rule.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("files").required(true).multiple(true)))]
+struct CheckArgs {
+    /// A repository config, whose state names the state rule must settle
+    #[arg(long, value_name = "FILE", group = "files")]
+    config: Option<PathBuf>,
+    /// The keeper App's manifest, whose events must be the ones the keeper subscribes to
+    #[arg(long, value_name = "FILE", group = "files")]
+    keeper_manifest: Option<PathBuf>,
+    /// The authentication doc, which must describe the `mintswarm.auth.v1` contract
+    #[arg(long, value_name = "FILE", group = "files")]
+    authentication: Option<PathBuf>,
+    /// The metrics doc, whose journal line must be the OTLP codec's own
+    #[arg(long, value_name = "FILE", group = "files")]
+    metrics: Option<PathBuf>,
+    /// The stage-result schema, which must be the one the descriptors generate
+    #[arg(long, value_name = "FILE", group = "files")]
+    stage_result_schema: Option<PathBuf>,
+    /// Write the stage-result schema to its file, creating its directories, instead of checking
+    /// it; checks nothing else
+    #[arg(
+        long,
+        requires = "stage_result_schema",
+        conflicts_with_all = ["config", "keeper_manifest", "authentication", "metrics"]
+    )]
+    write: bool,
 }
 
 /// The receiver's secret and bounds, shared by `serve` and `webhooks`.
@@ -235,6 +268,35 @@ fn main() -> ExitCode {
         Command::Serve(args) => exit_code("serve", run_serve(&args)),
         Command::Migrate(args) => run_migrate(args),
         Command::Webhooks(args) => exit_code("webhooks", run_webhooks(&args)),
+        Command::Check(args) => run_check(args),
+    }
+}
+
+/// The exit code of a `check` run whose input is unusable.
+const UNUSABLE: u8 = 2;
+
+/// Runs `check`: prints each finding on stdout and exits 1 when there is any, 0 when there is
+/// none, and 2 with the reason on stderr when an input is unusable.
+fn run_check(args: CheckArgs) -> ExitCode {
+    let paths = check::Paths {
+        config: args.config,
+        keeper_manifest: args.keeper_manifest,
+        authentication: args.authentication,
+        metrics: args.metrics,
+        stage_result_schema: args.stage_result_schema,
+    };
+    match check::run(&paths, args.write) {
+        Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
+        Ok(findings) => {
+            for finding in &findings {
+                println!("{finding}");
+            }
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("mintswarm-server check: {error}");
+            ExitCode::from(UNUSABLE)
+        }
     }
 }
 
