@@ -139,14 +139,15 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Run the job's gates round in the worktree root, or read its verdict or failures
+    /// Run the job's gates round in the worktree root, with the gate result cache in --cache DIR, or
+    /// read its verdict or failures
     #[command(
         name = "run-gates",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool run-gates [--verdict | --failures]"
+        override_usage = "mintswarm-runner tool run-gates [--cache DIR | --verdict | --failures]"
     )]
     RunGates {
-        /// `[--verdict | --failures]`, checked by the tool itself
+        /// `[--cache DIR | --verdict | --failures]`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },

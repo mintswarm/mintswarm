@@ -10,7 +10,8 @@
 //! [`tool::plan_decision`], the ports of `plan-approval/floor.py` and `decision.py`. It also
 //! embeds the default activity rules, [`activity`]. The runner directory, the directory the
 //! runner is started in, is joined, opened and given a service file by [`runner_dir`]. The gate
-//! result cache's store, which `tool gate-select` reads, is [`gate_cache`].
+//! result cache's store, which `tool gate-select` reads and `tool run-gates`, the gate runner,
+//! reads, records to and evicts, is [`gate_cache`].
 
 /// What stays on the runner whoever owns the job loop.
 pub mod exec {

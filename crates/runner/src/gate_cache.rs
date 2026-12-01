@@ -14,7 +14,8 @@
 //!   the given time. An entry whose `recorded_at` is missing, does not parse or lies in the future
 //!   is kept, and so are the dot-prefixed temporaries a killed writer leaves behind.
 //!
-//! The selection tool looks passes up; recording and eviction after a run are the executor's.
+//! `tool gate-select` and `tool run-gates` look passes up; `tool run-gates`, the gate runner,
+//! records the passes of a round and then evicts.
 
 use std::fs;
 use std::io::{self, ErrorKind};

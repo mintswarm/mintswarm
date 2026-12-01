@@ -142,14 +142,12 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         (Some(dir), false) => Some(cwd.join(dir)),
     };
 
-    let checkout = open(cwd)?;
-    let store = &checkout.store;
-    let top = checkout.top.clone();
-    let checked_out = checkout.head.clone();
+    let repo = open(cwd)?;
+    let store = &repo.store;
     let base = checked_base(store, args.required("--base"))
         .map_err(|setup| setup_error(&setup, "--base"))?;
     let head = match args.get("--head") {
-        None | Some("HEAD") => checkout
+        None | Some("HEAD") => repo
             .head
             .clone()
             .ok_or_else(|| Unusable::new("--head is not a commit"))?,
@@ -172,53 +170,23 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         )?),
         _ => None,
     };
-    let gates = Gates::from(&config);
-    let base = Base {
+    let cache = match &cache_dir {
+        None if no_cache => Err("--no-cache"),
+        None => Err("no --cache given"),
+        Some(_) if all => Err("full run requested"),
+        Some(dir) => Ok(dir.as_path()),
+    };
+    let (selection, cache) = Sources {
+        repo: &repo,
+        head: &scope.head,
+        config: &config,
         declarations: &declarations,
         graph: graph.as_ref(),
-    };
-    let off = |reason: &str| -> Result<_, Unusable> {
-        Ok((
-            gate_select::select_from(gates, base, &paths, mode)?,
-            format!("off: {reason}"),
-        ))
-    };
-    let (selection, cache) = match &cache_dir {
-        None if no_cache => off("--no-cache")?,
-        None => off("no --cache given")?,
-        Some(_) if all => off("full run requested")?,
-        Some(_) if !checkout::is_clean(&top)? => off("the working tree is not clean")?,
-        Some(_) if checked_out.as_ref() != Some(&scope.head) => off("HEAD is not the head")?,
-        Some(dir) => {
-            let entries = store
-                .list_tree(&scope.head)
-                .map_err(|error| failure(&error))?;
-            match inputs(entries) {
-                None => off("a path at the head is not UTF-8")?,
-                Some(inputs) => {
-                    let toolchain = probe::run_all(&declarations.toolchain, cwd);
-                    let keying = Keying {
-                        inputs: &inputs,
-                        object_format: store.object_format(),
-                        toolchain: &toolchain,
-                        tree_crate_inputs: config.crate_inputs(),
-                        tree_toolchain: config.toolchain(),
-                    };
-                    let mut selection =
-                        gate_select::select_keyed(gates, base, &paths, mode, &keying)?;
-                    let passes: BTreeMap<String, Pass> = selection
-                        .gates
-                        .iter()
-                        .flat_map(|gate| &gate.units)
-                        .filter_map(|unit| unit.key.as_ref())
-                        .filter_map(|key| Some((key.clone(), crate::gate_cache::lookup(dir, key)?)))
-                        .collect();
-                    gate_select::mark(&mut selection, gates, &passes);
-                    (selection, "used".to_owned())
-                }
-            }
-        }
-    };
+        paths: &paths,
+        mode,
+        cwd,
+    }
+    .select(cache)?;
     let document = Document {
         gates: selection.gates,
         selection: Header {
@@ -238,15 +206,28 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
     Ok(text)
 }
 
+/// What [`local`] selected: the selection, the head it was made at, and the `cache` value the
+/// gates.json `selection` block would carry, `used` or `off: <reason>`.
+pub(super) struct Local {
+    /// The selection.
+    pub selection: Selection,
+    /// The head it was made at, `HEAD` when it was made.
+    pub head: RevId,
+    /// `used`, or `off: ` and why the cache was not used.
+    pub cache: String,
+}
+
 /// The selection for the change from `base`, a full commit id, to `HEAD` in the worktree of
-/// `cwd`, in diff mode, without the cache: the config read at `HEAD`, the declarations at the
-/// merge base, and, when they need it, the member graph `cargo metadata` gives at the top of the
-/// worktree, as it stands. This is [`super::run_gates`]' local selection.
-pub(super) fn local(cwd: &Path, base: &str) -> Result<Selection, Unusable> {
-    let checkout = open(cwd)?;
-    let store = &checkout.store;
+/// `cwd`, in diff mode: the config read at `HEAD`, the declarations at the merge base, and, when
+/// they need it, the member graph `cargo metadata` gives at the top of the worktree, as it stands.
+/// With `cache`, the gate result cache directory, the passes recorded there are looked up and
+/// marked as `tool gate-select --cache` does; without it, nothing is. This is
+/// [`super::run_gates`]' local selection.
+pub(super) fn local(cwd: &Path, base: &str, cache: Option<&Path>) -> Result<Local, Unusable> {
+    let repo = open(cwd)?;
+    let store = &repo.store;
     let base = checked_base(store, base).map_err(|setup| setup_error(&setup, "the base"))?;
-    let head = checkout
+    let head = repo
         .head
         .clone()
         .ok_or_else(|| Unusable::new("HEAD is not a commit"))?;
@@ -255,22 +236,98 @@ pub(super) fn local(cwd: &Path, base: &str) -> Result<Selection, Unusable> {
     let (config, declarations, paths) = read_inputs(store, &scope, &head)?;
     let graph = if gate_select::needs_graph(&declarations, Mode::Diff) {
         Some(Graph::from_metadata(&checkout::metadata(
-            &checkout.top,
+            &repo.top,
             " at the head",
         )?)?)
     } else {
         None
     };
-    let base = Base {
+    let (selection, cache) = Sources {
+        repo: &repo,
+        head: &head,
+        config: &config,
         declarations: &declarations,
         graph: graph.as_ref(),
-    };
-    Ok(gate_select::select_from(
-        Gates::from(&config),
-        base,
-        &paths,
-        Mode::Diff,
-    )?)
+        paths: &paths,
+        mode: Mode::Diff,
+        cwd,
+    }
+    .select(cache.ok_or("no --cache given"))?;
+    Ok(Local {
+        selection,
+        head,
+        cache,
+    })
+}
+
+/// What a selection is made from: the repository, the head, the config at the tree, the merge
+/// base's declarations and member graph, the changed paths and the mode, with `cwd` the directory
+/// the toolchain probes run in.
+struct Sources<'a> {
+    repo: &'a Checkout,
+    head: &'a RevId,
+    config: &'a RepoConfig,
+    declarations: &'a Declarations,
+    graph: Option<&'a Graph>,
+    paths: &'a [String],
+    mode: Mode,
+    cwd: &'a Path,
+}
+
+impl Sources<'_> {
+    /// The selection and the `selection` block's `cache`. `cache` is the gate result cache
+    /// directory, or why it is off; with a directory, the first of the module's run-wide
+    /// conditions that holds turns it off too, and otherwise every key is looked up there and the
+    /// units a recorded pass covers are marked.
+    fn select(&self, cache: Result<&Path, &str>) -> Result<(Selection, String), Unusable> {
+        let gates = Gates::from(self.config);
+        let base = Base {
+            declarations: self.declarations,
+            graph: self.graph,
+        };
+        let off = |reason: &str| -> Result<_, Unusable> {
+            Ok((
+                gate_select::select_from(gates, base, self.paths, self.mode)?,
+                format!("off: {reason}"),
+            ))
+        };
+        let dir = match cache {
+            Err(reason) => return off(reason),
+            Ok(dir) => dir,
+        };
+        if !checkout::is_clean(&self.repo.top)? {
+            return off("the working tree is not clean");
+        }
+        if self.repo.head.as_ref() != Some(self.head) {
+            return off("HEAD is not the head");
+        }
+        let entries = self
+            .repo
+            .store
+            .list_tree(self.head)
+            .map_err(|error| failure(&error))?;
+        let Some(inputs) = inputs(entries) else {
+            return off("a path at the head is not UTF-8");
+        };
+        let toolchain = probe::run_all(&self.declarations.toolchain, self.cwd);
+        let keying = Keying {
+            inputs: &inputs,
+            object_format: self.repo.store.object_format(),
+            toolchain: &toolchain,
+            tree_crate_inputs: self.config.crate_inputs(),
+            tree_toolchain: self.config.toolchain(),
+        };
+        let mut selection = gate_select::select_keyed(gates, base, self.paths, self.mode, &keying)?;
+        let passes: BTreeMap<String, Pass> = selection
+            .gates
+            .iter()
+            .flat_map(|gate| &gate.units)
+            .filter_map(|unit| unit.key.as_ref())
+            .filter_map(|key| Some((key.clone(), crate::gate_cache::lookup(dir, key)?)))
+            .collect();
+        gate_select::mark(&mut selection, gates, &passes);
+        Ok((selection, "used".to_owned()))
+    }
 }
 
 /// The checkout of the worktree `cwd` is in.

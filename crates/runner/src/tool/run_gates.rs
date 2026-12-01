@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! run-gates              run the selected gates and write the report
+//! run-gates --cache DIR  the same, skipping cached passes and recording new ones in DIR
 //! run-gates --verdict    the gates verdict, read from the report; runs nothing
 //! run-gates --failures   the failed gates as plain text, for the gates agent
 //! ```
@@ -18,11 +19,25 @@
 //! When there is no usable `vcs.json` or the selection fails, every gate runs, and so does a gate
 //! the selection names without a command or does not name: such a gate runs the input's command
 //! with `{packages}` and `{lib_packages}` replaced by `--workspace`. One `gate selection: ` line
-//! says how many gates run, or why every gate does.
+//! says how many gates are selected and, when any is a cached pass, how many come from the cache,
+//! or why every gate runs.
+//!
+//! **Cache.** With `--cache DIR`, `DIR` resolved against the working directory, the selection
+//! looks every unit's gate key up in the [`gate_cache`](crate::gate_cache) under `DIR`, as
+//! `tool gate-select --cache` does, and is told why when it cannot ([`gate_select`]'s run-wide
+//! conditions). A selected gate whose every unit has a recorded pass is a cached pass: it is not
+//! run, and it is `passed` with duration 0 and message `cached pass`. Every other selected gate
+//! runs its command over its uncached units. After the gates, when the working tree is clean
+//! (untracked files that are not ignored count) and `HEAD` is still the selection's head, the
+//! round records a pass for each uncached unit with a key of each gate that ran and passed; it
+//! then evicts the old entries ([`gate_cache::evict`](crate::gate_cache::evict)) whatever
+//! happened. One `gate cache: ` line says what was recorded and evicted, or why nothing was, or
+//! the failure: the exit code never depends on the cache. Without `--cache`, nothing is looked
+//! up, recorded or evicted.
 //!
 //! **The round.** It deletes the stale report, reads the input and selects. It then takes the
-//! round's start and prepares the build prune (`prune`), and only then waits for one gate slot
-//! ([`GateSlots`]), which it holds while the gates run and no longer. Each gate runs with
+//! round's start and prepares the build prune (`prune`), and only then, when at least one gate
+//! runs, waits for one gate slot ([`GateSlots`]), which it holds while the gates run and no longer. Each gate runs with
 //! `bash -c` in its own process group, with stdin closed and `CARGO_INCREMENTAL=0`, its stdout
 //! and stderr on one pipe of which the last [`TAIL_LINES`] lines are kept. Its timeout counts from
 //! its own spawn: at that deadline its group is killed and it timed out. When its leader exits
@@ -31,8 +46,8 @@
 //! unread at the deadline (from a process that left the group) is given up after [`GRACE`].
 //!
 //! After the gates, the round writes [`REPORT_PATH`], one [`Test`] per input gate in order, prints
-//! one line per gate (`pass`, `FAIL`, `timeout` or `skip`), prunes outside the slot and prints the
-//! prune's line, then prints the tracked files that differ from `HEAD` after a
+//! one line per gate (`pass`, `cached`, `FAIL`, `timeout` or `skip`), prunes outside the slot and
+//! prints the prune's line, then the `gate cache: ` line when `--cache` is given, then prints the tracked files that differ from `HEAD` after a
 //! `modified tracked files:` line, or `modified tracked files: unknown (<reason>)`.
 //!
 //! **Exits.** 0 when every gate that ran passed and at least one ran, 1 otherwise, 2 when the
@@ -60,6 +75,7 @@ use mintswarm_domain::ctrf::{
     self, Extra, Freshness, GateExtra, InputFile, REPORT_FORMAT, REPORT_PATH, ReportFile, Results,
     SPEC_VERSION, Status, Summary, TOOL_NAME, Test, Tool, Verdict,
 };
+use mintswarm_domain::ids::RevId;
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::gate_select::Gate;
@@ -71,10 +87,12 @@ use super::atomic_write;
 use super::gate_select;
 use super::msw_vcs::VCS_JSON;
 use crate::exec::gate_slots::{self, GateSlots};
-use crate::exec::git::remove_dropped_env;
+use crate::exec::git::{GitStore, remove_dropped_env};
+use crate::gate_cache::{self, Entry, Recorded};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool run-gates [--verdict | --failures]";
+pub const USAGE: &str =
+    "usage: mintswarm-runner tool run-gates [--cache DIR | --verdict | --failures]";
 
 /// The report's `generatedBy`.
 pub const GENERATED_BY: &str = "mintswarm-runner tool run-gates";
@@ -97,8 +115,8 @@ const BACKOFF: (Duration, Duration) = (Duration::from_millis(5), Duration::from_
 /// The environment lookup the slot settings are read through.
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
-/// Runs the tool on `argv`, the arguments after `tool run-gates`, in the worktree root `cwd`:
-/// slot settings come from `env` and `cwd`'s `runner.yaml`, the slot directory under `slot_root`,
+/// Runs the tool on `argv`, the arguments after `tool run-gates`, in the worktree root `cwd`,
+/// with a `--cache DIR` resolved against `cwd`: slot settings come from `env` and `cwd`'s `runner.yaml`, the slot directory under `slot_root`,
 /// and the build prune runs only when `prune` holds. Lines go to `stdout` and `stderr`, failures
 /// to write them ignored. Returns the exit code.
 pub fn run(
@@ -111,7 +129,11 @@ pub fn run(
     stderr: &mut impl Write,
 ) -> i32 {
     let code = match argv {
-        [] => round(cwd, env, slot_root, prune, stdout, stderr),
+        [] => round(cwd, None, env, slot_root, prune, stdout, stderr),
+        [flag, dir] if flag == "--cache" => {
+            let dir = cwd.join(dir);
+            round(cwd, Some(&dir), env, slot_root, prune, stdout, stderr)
+        }
         [flag] if flag == "--verdict" => Ok(verdict(cwd, stdout, stderr)),
         [flag] if flag == "--failures" => Ok(failures(cwd, stdout, stderr)),
         _ => Err(Unusable::new(USAGE)),
@@ -191,6 +213,15 @@ pub(crate) enum Choice {
     Run(String),
     /// Skip the gate, for this reason.
     Skip(String),
+    /// Report the gate as a cached pass, without running it.
+    Cached,
+}
+
+/// What the round does with one gate, and the selection's gate behind it; `None` when every
+/// gate runs or the selection does not name it.
+struct Chosen {
+    choice: Choice,
+    gate: Option<Gate>,
 }
 
 /// `command` with each placeholder replaced by `--workspace`.
@@ -202,44 +233,79 @@ pub(crate) fn every_gate_command(command: &str) -> String {
         })
 }
 
-/// What the round does with each of `gates`, and the `gate selection: ` line.
-fn choose(cwd: &Path, gates: &[InputGate]) -> (Vec<Choice>, String) {
-    let selection = base(cwd)
-        .and_then(|base| gate_select::local(cwd, &base).map_err(|unusable| unusable.to_string()));
-    let decided: HashMap<String, Gate> = match selection {
-        Ok(selection) => selection
-            .gates
-            .into_iter()
-            .map(|gate| (gate.name.clone(), gate))
-            .collect(),
+/// What the round does with each of `gates`, the `gate selection: ` line, and the head the
+/// selection was made at with its `cache` value (`used` or `off: <reason>`), or why every gate
+/// runs. `cache` is the gate result cache directory, when given.
+fn choose(
+    cwd: &Path,
+    gates: &[InputGate],
+    cache: Option<&Path>,
+) -> (Vec<Chosen>, String, Result<(RevId, String), String>) {
+    let local = base(cwd).and_then(|base| {
+        gate_select::local(cwd, &base, cache).map_err(|unusable| unusable.to_string())
+    });
+    let local = match local {
+        Ok(local) => local,
         Err(why) => {
-            let choices = gates
+            let chosen = gates
                 .iter()
-                .map(|gate| Choice::Run(every_gate_command(&gate.command)))
+                .map(|gate| Chosen {
+                    choice: Choice::Run(every_gate_command(&gate.command)),
+                    gate: None,
+                })
                 .collect();
-            return (choices, format!("gate selection: every gate runs ({why})"));
+            let line = format!("gate selection: every gate runs ({why})");
+            return (chosen, line, Err("every gate ran".to_owned()));
         }
     };
-    let choices: Vec<Choice> = gates
+    let decided: HashMap<&str, &Gate> = local
+        .selection
+        .gates
         .iter()
-        .map(|gate| match decided.get(&gate.name) {
-            Some(decided) if !decided.run => Choice::Skip(decided.reason.clone()),
-            Some(Gate {
-                command: Some(command),
-                ..
-            }) => Choice::Run(command.clone()),
-            _ => Choice::Run(every_gate_command(&gate.command)),
+        .map(|gate| (gate.name.as_str(), gate))
+        .collect();
+    let chosen: Vec<Chosen> = gates
+        .iter()
+        .map(|gate| {
+            let decided = decided.get(gate.name.as_str()).copied();
+            let choice = match decided {
+                Some(decided) if !decided.run => Choice::Skip(decided.reason.clone()),
+                Some(decided)
+                    if !decided.units.is_empty() && decided.units.iter().all(|u| u.cached) =>
+                {
+                    Choice::Cached
+                }
+                Some(Gate {
+                    command: Some(command),
+                    ..
+                }) => Choice::Run(command.clone()),
+                _ => Choice::Run(every_gate_command(&gate.command)),
+            };
+            Chosen {
+                choice,
+                gate: decided.cloned(),
+            }
         })
         .collect();
-    let running = choices
-        .iter()
-        .filter(|choice| matches!(choice, Choice::Run(_)))
-        .count();
-    let line = format!(
-        "gate selection: {running} of {} gates selected",
+    let count = |cached: bool| {
+        chosen
+            .iter()
+            .filter(|chosen| match chosen.choice {
+                Choice::Skip(_) => false,
+                Choice::Cached => true,
+                Choice::Run(_) => !cached,
+            })
+            .count()
+    };
+    let (selected, from_cache) = (count(false), count(true));
+    let mut line = format!(
+        "gate selection: {selected} of {} gates selected",
         gates.len()
     );
-    (choices, line)
+    if from_cache > 0 {
+        line.push_str(&format!(", {from_cache} from cache"));
+    }
+    (chosen, line, Ok((local.head, local.cache)))
 }
 
 /// The job's base from `vcs.json` in `cwd`, or why there is none.
@@ -266,6 +332,7 @@ fn now_ms() -> u64 {
 /// The round; its exit code.
 fn round(
     cwd: &Path,
+    cache: Option<&Path>,
     env: Env<'_>,
     slot_root: &Path,
     prune: bool,
@@ -282,7 +349,7 @@ fn round(
     let input = fs::read(cwd.join(INPUT_PATH))
         .map_err(|e| Unusable::new(format!("unusable {INPUT_PATH}: {e}")))?;
     let gates = parse_input(&input)?;
-    let (choices, line) = choose(cwd, &gates);
+    let (chosen, line, made) = choose(cwd, &gates, cache);
     let _ = writeln!(stdout, "{line}");
     let _ = stdout.flush();
 
@@ -296,13 +363,22 @@ fn round(
         Err("off".to_owned())
     };
 
-    let settings = gate_slots::resolve(env, cwd, std::thread::available_parallelism().ok())?;
-    let slot = GateSlots::open(slot_root, settings)?.acquire(stderr)?;
+    let slot = if chosen
+        .iter()
+        .any(|chosen| matches!(chosen.choice, Choice::Run(_)))
+    {
+        let settings = gate_slots::resolve(env, cwd, std::thread::available_parallelism().ok())?;
+        Some(GateSlots::open(slot_root, settings)?.acquire(stderr)?)
+    } else {
+        None
+    };
     let mut tests = Vec::with_capacity(gates.len());
-    for (gate, choice) in gates.iter().zip(&choices) {
-        tests.push(match choice {
-            Choice::Run(command) => run_gate(gate, command, cwd)?,
-            Choice::Skip(reason) => skip_gate(gate, reason),
+    for (gate, chosen) in gates.iter().zip(&chosen) {
+        let decided = chosen.gate.as_ref();
+        tests.push(match &chosen.choice {
+            Choice::Run(command) => run_gate(gate, command, cwd, decided)?,
+            Choice::Skip(reason) => skip_gate(gate, reason, decided),
+            Choice::Cached => cached_gate(gate, decided),
         });
     }
     drop(slot);
@@ -340,8 +416,9 @@ fn round(
     atomic_write::write(&report_path, text.as_bytes())
         .map_err(|e| Unusable::new(format!("cannot write {REPORT_PATH}: {e}")))?;
 
-    for test in &report.results.tests {
+    for (test, chosen) in report.results.tests.iter().zip(&chosen) {
         let state = match test.status {
+            Status::Passed if chosen.choice == Choice::Cached => "cached",
             Status::Passed => "pass",
             Status::Skipped => "skip",
             _ if test.raw_status.as_deref() == Some("timeout") => "timeout",
@@ -359,6 +436,25 @@ fn round(
         Err(reason) => prune::line(Err(reason)),
     };
     let _ = writeln!(stdout, "{line}");
+    if let Some(dir) = cache {
+        let now = now_ms() / 1000;
+        let recorded = match made {
+            Err(why) => Err(format!("nothing recorded ({why})")),
+            Ok((head, used)) if used == "used" => {
+                record(cwd, dir, &head, &chosen, &report.results.tests, now)
+            }
+            Ok((_, off)) => Err(format!(
+                "nothing recorded ({})",
+                off.strip_prefix("off: ").unwrap_or(&off)
+            )),
+        };
+        let recorded = recorded.map_or_else(|part| part, |count| format!("recorded {count}"));
+        let evicted = match gate_cache::evict(dir, now) {
+            Ok(count) => format!("evicted {count}"),
+            Err(e) => format!("cannot evict ({e})"),
+        };
+        let _ = writeln!(stdout, "gate cache: {recorded}, {evicted}");
+    }
     match modified_tracked_files(cwd) {
         Ok(paths) if paths.is_empty() => {}
         Ok(paths) => {
@@ -378,8 +474,58 @@ fn round(
     })
 }
 
-/// The test of a gate the selection left out, for `reason`.
-fn skip_gate(gate: &InputGate, reason: &str) -> Test {
+/// Records in `dir` a pass, at `now` seconds since the epoch, for each uncached unit with a key
+/// of each gate of `chosen` that ran and passed in `tests`, when the worktree at `cwd` is clean
+/// and `HEAD` is still `head`, the selection's head; how many entries were written, or the
+/// `gate cache: ` line's part that says why nothing, or not everything, was.
+fn record(
+    cwd: &Path,
+    dir: &Path,
+    head: &RevId,
+    chosen: &[Chosen],
+    tests: &[Test],
+    now: u64,
+) -> Result<u64, String> {
+    let nothing = |why: &str| format!("nothing recorded ({why})");
+    match gate_select::checkout::is_clean(cwd) {
+        Ok(true) => {}
+        Ok(false) => return Err(nothing("the working tree is not clean after the gates")),
+        Err(unusable) => return Err(nothing(&unusable.to_string())),
+    }
+    let at = GitStore::open_checkout(cwd).ok().and_then(|repo| repo.head);
+    if at.as_ref() != Some(head) {
+        return Err(nothing("HEAD is not the selection's head"));
+    }
+    let recorded_at = format_utc_seconds(now);
+    let mut written = 0;
+    for (chosen, test) in chosen.iter().zip(tests) {
+        let (Choice::Run(_), Some(gate), Status::Passed) =
+            (&chosen.choice, &chosen.gate, test.status)
+        else {
+            continue;
+        };
+        for unit in gate.units.iter().filter(|unit| !unit.cached) {
+            let Some(key) = &unit.key else { continue };
+            let entry = Entry {
+                key: key.clone(),
+                gate: gate.name.clone(),
+                unit: unit.krate.clone(),
+                head: head.0.clone(),
+                recorded_at: recorded_at.clone(),
+                duration_ms: test.duration,
+            };
+            match gate_cache::record(dir, &entry) {
+                Ok(Recorded::Written) => written += 1,
+                Ok(Recorded::AlreadyRecorded) => {}
+                Err(e) => return Err(format!("cannot record ({e})")),
+            }
+        }
+    }
+    Ok(written)
+}
+
+/// The test of a gate the selection left out, for `reason`; `decided` is the selection's gate.
+fn skip_gate(gate: &InputGate, reason: &str, decided: Option<&Gate>) -> Test {
     let now = now_ms();
     Test {
         name: gate.name.clone(),
@@ -391,24 +537,61 @@ fn skip_gate(gate: &InputGate, reason: &str) -> Test {
         message: Some(reason.to_owned()),
         trace: None,
         raw_status: None,
-        extra: extra(&gate.command, None, false, gate.timeout_seconds()),
+        extra: extra(Some(&gate.command), None, false, gate, decided),
     }
 }
 
-/// A test's `extra`.
-fn extra(command: &str, exit_code: Option<i64>, timed_out: bool, timeout: Number) -> Extra {
+/// The test of a cached pass; `decided` is the selection's gate.
+fn cached_gate(gate: &InputGate, decided: Option<&Gate>) -> Test {
+    let now = now_ms();
+    Test {
+        name: gate.name.clone(),
+        status: Status::Passed,
+        duration: 0,
+        start: now,
+        stop: now,
+        stdout: None,
+        message: Some("cached pass".to_owned()),
+        trace: None,
+        raw_status: None,
+        extra: extra(None, None, false, gate, decided),
+    }
+}
+
+/// A test's `extra` for `gate`, run as `command`, and `decided`, the selection's gate: selected
+/// with no units when there is none.
+fn extra(
+    command: Option<&str>,
+    exit_code: Option<i64>,
+    timed_out: bool,
+    gate: &InputGate,
+    decided: Option<&Gate>,
+) -> Extra {
     Extra {
         gate: GateExtra {
-            command: command.to_owned(),
+            command: command.map(str::to_owned),
             exit_code,
             timed_out,
-            timeout_seconds: timeout,
+            timeout_seconds: gate.timeout_seconds(),
+            selected: decided.is_none_or(|decided| decided.run),
+            units: decided.map_or_else(Vec::new, |decided| {
+                decided
+                    .units
+                    .iter()
+                    .filter_map(|unit| serde_json::to_value(unit).ok())
+                    .collect()
+            }),
         },
     }
 }
 
-/// Runs `gate` as `command` in `cwd`; its test.
-fn run_gate(gate: &InputGate, command: &str, cwd: &Path) -> Result<Test, Unusable> {
+/// Runs `gate` as `command` in `cwd`; its test. `decided` is the selection's gate.
+fn run_gate(
+    gate: &InputGate,
+    command: &str,
+    cwd: &Path,
+    decided: Option<&Gate>,
+) -> Result<Test, Unusable> {
     let start = now_ms();
     let started = Instant::now();
     let ran = execute(command, cwd, gate.timeout())
@@ -445,12 +628,7 @@ fn run_gate(gate: &InputGate, command: &str, cwd: &Path) -> Result<Test, Unusabl
         message,
         trace,
         raw_status,
-        extra: extra(
-            command,
-            ran.exit_code,
-            ran.timed_out,
-            gate.timeout_seconds(),
-        ),
+        extra: extra(Some(command), ran.exit_code, ran.timed_out, gate, decided),
     })
 }
 

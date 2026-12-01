@@ -3,8 +3,9 @@
 //! process environment or a Cargo target; the binary itself only for a mode that exits before the
 //! slot. Failures are checked by exit class and the tool's own wording only.
 //!
-//! The selection cases write small git repositories; the crate case writes a tiny Cargo
-//! workspace and runs the real `cargo metadata` from `PATH` there.
+//! The selection cases write small git repositories, which git-ignore `.mintswarm/job/` and
+//! `ignored/`; the crate cases write a tiny Cargo workspace and run the real `cargo metadata`
+//! from `PATH` there. The cache cases give `--cache` a temporary directory.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,9 @@ use std::process::Command;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_runner::exec::gate_slots::{GateSlotSettings, GateSlots};
+use mintswarm_runner::gate_cache;
 use mintswarm_runner::tool::run_gates;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -419,6 +422,8 @@ impl Repo {
             root: String::new(),
         };
         repo.git(&["-c", "init.defaultBranch=work", "init", "-q"]);
+        repo.job
+            .write(".git/info/exclude", ".mintswarm/job/\n/ignored/\n");
         for (path, text) in files {
             repo.job.write(path, text);
         }
@@ -647,5 +652,344 @@ fn a_declared_crate_missing_at_head_runs_every_gate() {
     assert_eq!(
         rust["extra"]["mintswarm.gate"]["command"],
         "echo --workspace"
+    );
+}
+
+// --- the gate result cache ----------------------------------------------------------------------
+
+/// A config whose `pipeline.gates.run` is `gates`, with no toolchain probes.
+fn gates_config(gates: &str) -> String {
+    format!(
+        "components: {{}}\n\
+         pipeline:\n  \
+           plan:\n    approval:\n      mode: human\n      \
+             limits: {{ files: 10, lines: 500, new_files: 3 }}\n  \
+           landing:\n    mode: human\n    footprint: {{ lines_factor: 1.5 }}\n  \
+           gates:\n    \
+             run:\n\
+         {gates}"
+    )
+}
+
+/// One `pipeline.gates.run` entry named `name`, running `command`, over `paths`, then `more`.
+fn gate(name: &str, command: &str, paths: &str, more: &str) -> String {
+    let command = serde_json::to_string(command).expect("a JSON string");
+    format!("      - name: {name}\n        command: {command}\n        paths: [{paths}]\n{more}")
+}
+
+/// A job whose `mark` gate, over `a/**`, creates a marker outside the repository, whose `beta`
+/// gate is over `b/**`, and whose `other` gate, over `a/**`, runs `other`; with `a/x` changed
+/// since the root, a temporary cache directory, and the marker's directory. The config's
+/// `always` gate, which every change selects and which has no key, is not in the input.
+struct Cached {
+    repo: Repo,
+    cache: TempDir,
+    markers: TempDir,
+}
+
+impl Cached {
+    fn new(other: &str, more: &str) -> Cached {
+        let markers = TempDir::new().expect("a marker directory");
+        let marker = markers.path().join("mark");
+        let config = gates_config(
+            &[
+                "      - name: always\n        command: \"true\"\n".to_owned(),
+                gate(
+                    "mark",
+                    &format!("touch '{}'", marker.display()),
+                    "\"a/**\"",
+                    "",
+                ),
+                gate("beta", "echo beta", "\"b/**\"", ""),
+                gate("other", other, "\"a/**\"", more),
+            ]
+            .concat(),
+        );
+        let repo = Repo::new(&[
+            (".mintswarm/config.yaml", &config),
+            ("a/x", "a\n"),
+            ("b/y", "b\n"),
+        ]);
+        let input = format!("touch '{}'", marker.display());
+        repo.job.gates(&[
+            ("mark", &input, 60),
+            ("beta", "echo beta", 60),
+            ("other", other, 60),
+        ]);
+        repo.change(&["a/x"]);
+        Cached {
+            repo,
+            cache: TempDir::new().expect("a cache directory"),
+            markers,
+        }
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.markers.path().join("mark")
+    }
+
+    /// A round with `--cache`.
+    fn run(&self) -> Ran {
+        self.run_with("60")
+    }
+
+    /// A round with `--cache` and a slot wait of `wait` seconds.
+    fn run_with(&self, wait: &str) -> Ran {
+        let dir = self.cache.path().to_str().expect("a UTF-8 path");
+        self.repo.job.run_with(&["--cache", dir], wait)
+    }
+
+    /// The test named `name`'s `extra["mintswarm.gate"]`.
+    fn extra(&self, name: &str) -> Value {
+        self.repo.job.test(name)["extra"]["mintswarm.gate"].clone()
+    }
+
+    /// The entries under the cache directory.
+    fn entries(&self) -> usize {
+        let layout = self.cache.path().join("v1");
+        let Ok(shards) = fs::read_dir(layout) else {
+            return 0;
+        };
+        shards
+            .map(|shard| {
+                fs::read_dir(shard.expect("a shard").path())
+                    .expect("a shard")
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Seeds an entry recorded 31 days ago; its path.
+    fn seed_old(&self, digit: char) -> PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_secs();
+        let key = format!("sha256:{}", digit.to_string().repeat(64));
+        let entry = gate_cache::Entry {
+            key: key.clone(),
+            gate: "old".to_owned(),
+            unit: None,
+            head: MISSING.to_owned(),
+            recorded_at: format_utc_seconds(now - 31 * 86_400),
+            duration_ms: 1,
+        };
+        gate_cache::record(self.cache.path(), &entry).expect("the seed");
+        gate_cache::entry_path(self.cache.path(), &key).expect("an entry path")
+    }
+}
+
+/// The line of `ran`'s stdout that starts with `prefix`.
+fn line<'a>(ran: &'a Ran, prefix: &str) -> &'a str {
+    ran.stdout
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no {prefix:?} line in {}", ran.stdout))
+}
+
+#[test]
+fn a_second_round_reports_a_recorded_pass_as_a_cached_pass_without_running_it() {
+    let job = Cached::new("true", "");
+    let first = job.run();
+    assert_eq!(first.code, 0, "{}\n{}", first.stdout, first.stderr);
+    assert_eq!(
+        line(&first, "gate selection: "),
+        "gate selection: 2 of 3 gates selected"
+    );
+    assert_eq!(
+        line(&first, "gate cache: "),
+        "gate cache: recorded 2, evicted 0"
+    );
+    assert!(job.marker().exists());
+    let ran = job.extra("mark");
+    assert_eq!(ran["selected"], true);
+    assert!(ran["command"].is_string());
+    let key = ran["units"][0]["key"].as_str().expect("a key").to_owned();
+    assert_eq!(ran["units"][0]["cached"], false);
+    let pass = gate_cache::lookup(job.cache.path(), &key).expect("a recorded pass");
+    assert_eq!(pass.head, job.repo.git(&["rev-parse", "HEAD"]));
+
+    fs::remove_file(job.marker()).expect("the marker");
+    let second = job.run();
+    assert_eq!(second.code, 0, "{}\n{}", second.stdout, second.stderr);
+    assert_eq!(
+        line(&second, "gate selection: "),
+        "gate selection: 2 of 3 gates selected, 2 from cache"
+    );
+    assert!(
+        second.stdout.contains("\ncached  mark (0.0s)\n"),
+        "{}",
+        second.stdout
+    );
+    assert!(!job.marker().exists(), "a cached pass runs nothing");
+    let mark = job.repo.job.test("mark");
+    assert_eq!(mark["status"], "passed");
+    assert_eq!(mark["duration"], 0);
+    assert_eq!(mark["message"], "cached pass");
+    let cached = &mark["extra"]["mintswarm.gate"];
+    assert_eq!(cached["command"], Value::Null);
+    assert_eq!(cached["selected"], true);
+    assert_eq!(cached["units"][0]["cached"], true);
+    assert_eq!(cached["units"][0]["pass"]["head"], pass.head.as_str());
+    let beta = job.extra("beta");
+    assert_eq!(beta["selected"], false);
+    assert_eq!(beta["units"], serde_json::json!([]));
+    assert_eq!(beta["command"], "echo beta");
+    assert_eq!(
+        line(&second, "gate cache: "),
+        "gate cache: recorded 0, evicted 0"
+    );
+
+    let verdict = job.repo.job.run(&["--verdict"]);
+    assert_eq!(
+        (verdict.code, verdict.stdout.as_str()),
+        (0, "gates passed\n")
+    );
+}
+
+#[test]
+fn a_round_of_cached_and_skipped_gates_takes_no_slot() {
+    let job = Cached::new("true", "");
+    assert_eq!(job.run().code, 0);
+    let _slot = job.repo.job.hold_slot();
+    let ran = job.run_with("1");
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.contains("\nbuild prune: "), "{}", ran.stdout);
+    assert!(job.repo.job.report_path().exists());
+}
+
+#[test]
+fn a_gate_without_a_key_runs_and_records_nothing() {
+    let job = Cached::new("true", "        cache: false\n");
+    assert_eq!(job.run().code, 0);
+    assert_eq!(job.extra("other")["units"][0]["key"], Value::Null);
+    assert_eq!(job.entries(), 1);
+    let ran = job.run();
+    assert!(ran.stdout.contains("\npass    other ("), "{}", ran.stdout);
+    assert!(ran.stdout.contains("\ncached  mark ("), "{}", ran.stdout);
+}
+
+#[test]
+fn a_gate_that_writes_an_ignored_file_still_records() {
+    let job = Cached::new("mkdir -p ignored && touch ignored/out", "");
+    let ran = job.run();
+    assert_eq!(ran.code, 0, "{}", ran.stdout);
+    assert_eq!(
+        line(&ran, "gate cache: "),
+        "gate cache: recorded 2, evicted 0"
+    );
+}
+
+#[test]
+fn a_failing_gate_records_nothing_and_old_entries_are_evicted() {
+    let job = Cached::new("exit 1", "");
+    let old = job.seed_old('a');
+    let ran = job.run();
+    assert_eq!(ran.code, 1);
+    assert_eq!(
+        line(&ran, "gate cache: "),
+        "gate cache: recorded 1, evicted 1"
+    );
+    assert!(!old.exists());
+    let other = job.extra("other");
+    let key = other["units"][0]["key"].as_str().expect("a key");
+    assert!(gate_cache::lookup(job.cache.path(), key).is_none());
+}
+
+#[test]
+fn an_untracked_file_left_behind_records_nothing_but_still_evicts() {
+    let job = Cached::new("touch left-behind", "");
+    let old = job.seed_old('b');
+    let ran = job.run();
+    assert_eq!(ran.code, 0);
+    assert_eq!(
+        line(&ran, "gate cache: "),
+        "gate cache: nothing recorded (the working tree is not clean after the gates), evicted 1"
+    );
+    assert_eq!(job.entries(), 0);
+    assert!(!old.exists());
+}
+
+#[test]
+fn a_gate_that_moves_head_records_nothing() {
+    let job = Cached::new(
+        "git -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m moved",
+        "",
+    );
+    let ran = job.run();
+    assert_eq!(ran.code, 0, "{}", ran.stdout);
+    assert_eq!(
+        line(&ran, "gate cache: "),
+        "gate cache: nothing recorded (HEAD is not the selection's head), evicted 0"
+    );
+    assert_eq!(job.entries(), 0);
+}
+
+#[test]
+fn a_dirty_tree_turns_the_cache_off_and_without_cache_nothing_is_written() {
+    let job = Cached::new("true", "");
+    let ran = job.repo.job.run(&[]);
+    assert_eq!(ran.code, 0);
+    assert!(!ran.stdout.contains("gate cache:"), "{}", ran.stdout);
+    assert_eq!(job.extra("mark")["units"][0]["key"], Value::Null);
+    assert_eq!(job.entries(), 0);
+
+    job.repo.job.write("untracked", "x\n");
+    let ran = job.run();
+    assert_eq!(
+        line(&ran, "gate cache: "),
+        "gate cache: nothing recorded (the working tree is not clean), evicted 0"
+    );
+    assert_eq!(job.entries(), 0);
+}
+
+#[test]
+fn without_a_selection_the_cache_only_evicts() {
+    let job = Cached::new("true", "");
+    fs::remove_file(job.repo.job.path().join(".mintswarm/job/inputs/vcs.json")).expect("vcs.json");
+    let old = job.seed_old('c');
+    let ran = job.run();
+    assert_eq!(ran.code, 0);
+    assert_eq!(
+        line(&ran, "gate cache: "),
+        "gate cache: nothing recorded (every gate ran), evicted 1"
+    );
+    assert!(!old.exists());
+    let mark = job.extra("mark");
+    assert_eq!(mark["selected"], true);
+    assert_eq!(mark["units"], serde_json::json!([]));
+}
+
+#[test]
+fn a_crate_gate_runs_only_its_uncached_crates() {
+    let repo = workspace("workspace");
+    repo.job.gates(&input(&[("rust", "echo {packages}", 60)]));
+    repo.change(&["crates/alpha/src/lib.rs"]);
+    let cache = TempDir::new().expect("a cache directory");
+    let dir = cache.path().to_str().expect("a UTF-8 path");
+    let first = repo.job.run(&["--cache", dir]);
+    assert_eq!(first.code, 0, "{}\n{}", first.stdout, first.stderr);
+    assert_eq!(
+        repo.job.test("rust")["extra"]["mintswarm.gate"]["command"],
+        "echo -p alpha"
+    );
+
+    repo.change(&["crates/beta/src/lib.rs"]);
+    let second = repo.job.run(&["--cache", dir]);
+    assert_eq!(second.code, 0, "{}\n{}", second.stdout, second.stderr);
+    let rust = repo.job.test("rust");
+    assert_eq!(rust["extra"]["mintswarm.gate"]["command"], "echo -p beta");
+    assert_eq!(rust["stdout"], serde_json::json!(["-p beta"]));
+    let units = rust["extra"]["mintswarm.gate"]["units"]
+        .as_array()
+        .expect("units")
+        .clone();
+    let cached: Vec<(&Value, &Value)> = units.iter().map(|u| (&u["crate"], &u["cached"])).collect();
+    assert_eq!(
+        cached,
+        [
+            (&Value::from("alpha"), &Value::from(true)),
+            (&Value::from("beta"), &Value::from(false))
+        ]
     );
 }

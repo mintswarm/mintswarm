@@ -12,7 +12,8 @@
 //! `gate-select.sh`, or selects every gate when the merge base has none it can run.
 //! [`run_gates`] is the gate runner, the port of `run-gates.py`: it runs a job's gates round,
 //! selecting in-process with [`gate_select`]'s local selection, while holding one gate slot, and
-//! gives the round's verdict and failures. [`check`]
+//! gives the round's verdict and failures; with `--cache DIR` it reports the cached passes, and
+//! records new passes in the gate result cache and evicts old ones. [`check`]
 //! holds the live checks, each run as a gate on the files given as its arguments:
 //! [`check::config`] checks a repository config and a project setup file and prints what it
 //! resolved from them, [`check::otlp_boundary`] checks that no manifest adds an OTLP crate and no
