@@ -4,10 +4,11 @@
 //! since the tool's git commands inherit its environment. The formatters are stubs: `exit 3`, an
 //! upper-casing rewrite of `*.fmt` files, a marker `touch` outside the repository, a creator of
 //! new files, a wrecker that deletes and rewrites files and then fails, a linker that retargets
-//! links, a blocker that puts a link where an untracked file was, and a waller that puts a
-//! directory there and fails. The hook cases install a `pre-commit` hook that runs
-//! `tool commit --hook` and run a real `git commit`, also from a linked worktree. Failures are
-//! checked by exit code and the tool's own wording, never by text git writes.
+//! links, a blocker that puts a link where an untracked file was, a waller that puts a directory
+//! there and fails, and a flattener that puts a file where a directory was. The hook cases install
+//! a `pre-commit` hook that runs `tool commit --hook` and run a real `git commit`, also from a
+//! linked worktree. Failures are checked by exit code and the tool's own wording, never by text
+//! git writes.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -50,6 +51,9 @@ const BLOCK: &str = "rm -f ua.txt\nln -s elsewhere ua.txt\necho wrecked > ub.txt
 /// Puts a directory where `ud.txt` was, rewrites `ub.txt`, deletes `c.fmt` and fails.
 const WALL: &str = "rm -f ud.txt\nmkdir ud.txt\necho wrecked > ub.txt\nrm -f c.fmt\nexit 6\n";
 
+/// Puts a file where the directory `ud` was.
+const FLAT: &str = "rm -rf ud\necho made > ud\n";
+
 /// A temporary directory holding the repository `repo`, the formatter scripts, the bee config and
 /// the marker's place.
 struct Fixture {
@@ -81,6 +85,7 @@ impl Fixture {
         fs::write(tmp.path().join("link.sh"), LINK).expect("link.sh");
         fs::write(tmp.path().join("block.sh"), BLOCK).expect("block.sh");
         fs::write(tmp.path().join("wall.sh"), WALL).expect("wall.sh");
+        fs::write(tmp.path().join("flat.sh"), FLAT).expect("flat.sh");
         fs::write(
             tmp.path().join("bee-app.json"),
             r#"{"app_id": 1, "slug": "test-bee", "client_id": "Iv1test",
@@ -98,7 +103,7 @@ impl Fixture {
 
     /// The stub config: `broken` on `fail/**`, `upper` on `**/*.fmt`, `marker` on `web/**` and
     /// `creator` on `new/**`, `wrecker` on `wreck/**`, `linker` on `link/**`,
-    /// `blocker` on `block/**` and `waller` on `wall/**`.
+    /// `blocker` on `block/**`, `waller` on `wall/**` and `flattener` on `flat/**`.
     fn config(&self) -> String {
         let dir = self.dir().display();
         format!(
@@ -111,7 +116,8 @@ impl Fixture {
              - name: wrecker\n        command: \"sh {dir}/wreck.sh\"\n        paths: [\"wreck/**\"]\n        gate: check\n      \
              - name: linker\n        command: \"sh {dir}/link.sh\"\n        paths: [\"link/**\"]\n        gate: check\n      \
              - name: blocker\n        command: \"sh {dir}/block.sh\"\n        paths: [\"block/**\"]\n        gate: check\n      \
-             - name: waller\n        command: \"sh {dir}/wall.sh\"\n        paths: [\"wall/**\"]\n        gate: check\n"
+             - name: waller\n        command: \"sh {dir}/wall.sh\"\n        paths: [\"wall/**\"]\n        gate: check\n      \
+             - name: flattener\n        command: \"sh {dir}/flat.sh\"\n        paths: [\"flat/**\"]\n        gate: check\n"
         )
     }
 
@@ -729,4 +735,23 @@ fn a_path_that_cannot_be_put_back_does_not_stop_the_others() {
         );
     }
     assert_eq!(f.head(), head);
+}
+
+#[test]
+fn puts_back_a_file_whose_directory_a_formatter_replaced_with_a_file() {
+    let f = Fixture::new();
+    f.write("ud/u.txt", "mine\n");
+    f.write("flat/a.txt", "a\n");
+    let output = f.tool(&["-m", "x", "--", "flat/a.txt"]);
+    exits(&output, 0);
+    assert!(f.repo.join("ud").is_dir(), "ud is not a directory again");
+    assert_eq!(f.read("ud/u.txt"), "mine\n");
+    let text = stderr(&output);
+    for name in ["ud", "ud/u.txt"] {
+        assert!(
+            text.contains(&format!("commit: restored {name}: ")),
+            "{text}"
+        );
+    }
+    assert_eq!(f.committed("flat/a.txt"), "a\n");
 }

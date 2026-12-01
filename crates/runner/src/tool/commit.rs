@@ -35,10 +35,11 @@
 //!    deleted (a file's recorded bytes and mode, a link's recorded target, or `git checkout` for a
 //!    path that matched the index) and removes every file or link a formatter created, with one
 //!    `restored <path>: …` line each, and re-stages the staged set. Files are put back also after
-//!    a failing formatter, which stops the run. A path that cannot be put back, such as one a
-//!    formatter made a directory, does not stop the others: after them, and after the failing
-//!    formatter's line if there is one, one line names every path not put back, and the tool
-//!    exits 2.
+//!    a failing formatter, which stops the run. The created files are removed first, so a file a
+//!    formatter put in place of a recorded file's directory does not block it. A directory a
+//!    formatter left where a recorded path was is never removed, so that path cannot be put back;
+//!    it does not stop the others: after them, and after the failing formatter's line if there is
+//!    one, one line names every path not put back, and the tool exits 2.
 //! 7. In `--hook` mode the tool stops here: git makes the commit. Otherwise it runs
 //!    `git commit --no-verify` with the `-m` messages, or with `--no-edit` during a merge, the
 //!    bot identity's login and e-mail as author and committer.
@@ -501,10 +502,29 @@ struct Restored {
     failed: BTreeSet<Vec<u8>>,
 }
 
-/// Puts back what the formatters changed outside `staged`, going on past a path it cannot put
-/// back; fails only when git cannot list the work tree.
+/// Puts back what the formatters changed outside `staged`: removes the files they created, then
+/// puts back the recorded paths, going on past a path it cannot put back; fails only when git
+/// cannot list the work tree.
 fn restore(top: &Path, staged: &BTreeSet<Vec<u8>>, shot: &Shot) -> Outcome<Restored> {
     let mut done = Restored::default();
+    // the files a formatter created go first, so none stands in the way of a recorded path, as a
+    // file in place of a recorded file's directory would
+    for name in listed_paths(top)? {
+        if staged.contains(&name) || shot.contains_key(&name) {
+            continue;
+        }
+        let path = work_path(top, &name);
+        let created = fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_file());
+        if !created {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            done.put_back.insert(name);
+        } else {
+            done.failed.insert(name);
+        }
+    }
     let mut checkout = BTreeSet::new();
     for (name, (before, keep)) in shot {
         if matches!(before, Some(State::Other)) {
@@ -541,22 +561,6 @@ fn restore(top: &Path, staged: &BTreeSet<Vec<u8>>, shot: &Shot) -> Outcome<Resto
         match output(&mut command, Some(&nul_join(&checkout)), "git checkout") {
             Ok(_) => done.put_back.extend(checkout),
             Err(_) => done.failed.extend(checkout),
-        }
-    }
-    for name in listed_paths(top)? {
-        if staged.contains(&name) || shot.contains_key(&name) {
-            continue;
-        }
-        let path = work_path(top, &name);
-        let created = fs::symlink_metadata(&path)
-            .is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_file());
-        if !created {
-            continue;
-        }
-        if fs::remove_file(&path).is_ok() {
-            done.put_back.insert(name);
-        } else {
-            done.failed.insert(name);
         }
     }
     Ok(done)
