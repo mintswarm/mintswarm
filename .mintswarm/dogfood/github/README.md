@@ -29,11 +29,11 @@ A role's config holds no secret:
 | `key_store`, `key_fingerprint`, `key_confirm` | where the key is, its fingerprint, and `none` (see [Key store](#key-store)) |
 | `bot_user_id` | the App's bot user id, recorded by `store-credentials.sh` (`create`, or `bot-id` for an existing config) |
 
-From those, `common.sh` derives the bot login, `<slug>[bot]` (`msw_bot_login [CONFIG]`), and the noreply e-mail, `<bot_user_id>+<slug>[bot]@users.noreply.github.com` (`msw_bot_email [CONFIG]`), with `CONFIG` the bee's by default; `push.sh` and `bot-identity.sh` refuse, writing nothing, when the bee's config has no usable slug or `bot_user_id`. The Python tools derive the same login from the bee's config, and the keeper's from the keeper's config where they count its records and steers, and `crates/github`'s `AppConfig` gives `bot_login()` and `noreply_email()`.
+From those, `common.sh` derives the bot login, `<slug>[bot]` (`msw_bot_login [CONFIG]`), and the noreply e-mail, `<bot_user_id>+<slug>[bot]@users.noreply.github.com` (`msw_bot_email [CONFIG]`), with `CONFIG` the bee's by default; `push.sh`, `tool push` and `bot-identity.sh` refuse, writing nothing, when the bee's config has no usable slug or `bot_user_id`. The Python tools derive the same login from the bee's config, and the keeper's from the keeper's config where they count its records and steers, and `crates/github`'s `AppConfig` gives `bot_login()` and `noreply_email()`.
 
 - **Creating a role's App:** `store-credentials.sh create ROLE MANIFEST`, with `ROLE` `bee` or `keeper`. The role picks the config file; the key's service and label are derived from the manifest's name, which GitHub must return as the slug. `create` stores the key first, then reads the bot user id from `https://api.github.com/users/<slug>%5Bbot%5D`, a public endpoint, with no credential, then writes the config with it. When that read fails, the config is written without `bot_user_id`: `create` warns, prints `MSW_APP_CONFIG=<config> store-credentials.sh bot-id` as the next step and still exits 0.
 - **Recording the bot user id** in an existing config: `store-credentials.sh bot-id`, for the config `MSW_APP_CONFIG` names (for the keeper, `MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json store-credentials.sh bot-id`). It keeps GitHub's answer only when its type is `Bot` and its login `<slug>[bot]`, and changes no other field.
-- **Renaming an App** is a slug edit: rename it in GitHub's settings, which keeps its id, key, installations and bot user id, then set the new `slug` in its role's config. For the bee, run `bot-identity.sh install` again so that new commits carry the new login and e-mail; `push.sh` then refuses commits authored under the old login. For the keeper, change its entry in `tracker.actions.merge.apps` in `.mintswarm/config.yaml` too: `land.py` acts only as a keeper whose slug is listed there. The key's service keeps its old name, which is only a label.
+- **Renaming an App** is a slug edit: rename it in GitHub's settings, which keeps its id, key, installations and bot user id, then set the new `slug` in its role's config. For the bee, run `bot-identity.sh install` again so that new commits carry the new login and e-mail; `tool push` and `push.sh` then refuse commits authored under the old login. For the keeper, change its entry in `tracker.actions.merge.apps` in `.mintswarm/config.yaml` too: `land.py` acts only as a keeper whose slug is listed there. The key's service keeps its old name, which is only a label.
 
 ## Scripts
 
@@ -143,7 +143,7 @@ The include from step 3 makes every commit on a checked-out `mintswarm/*` branch
 git -c user.name='mintswarm-dev-bee[bot]' -c user.email='359856778+mintswarm-dev-bee[bot]@users.noreply.github.com' rebase --continue
 ```
 
-`push.sh` refuses any commit that is not the bot's, so a slip is caught before it leaves the machine.
+`tool push` refuses any commit that is not the bot's, so a slip is caught before it leaves the machine.
 
 ## Rotation
 
@@ -211,7 +211,15 @@ MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json store-credentials.sh rotate ~
 
 Every push, PR, issue and artifact the session makes as the runner goes through these scripts, or through the runner tools `mintswarm-runner tool pr open` and `tool artefact publish` (`.mintswarm/dogfood/README.md`, "Artefacts and PRs"); plain `git push` and plain `gh` are never used for factory work.
 
-1. **Push:** `.mintswarm/dogfood/github/push.sh mintswarm/<id>-<slug>`. After a rebase, `push.sh BRANCH --force-with-lease=<sha the branch has on GitHub>`.
+1. **Push:** from the job worktree, run `tool push` from the work branch:
+
+   ```
+   MSW_TOKEN="$(.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write"}')" \
+     bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh push mintswarm/<id>-<slug> \
+     --repo <repo> --work-branch <work branch>
+   ```
+
+   `<repo>` and `<work branch>` come from `.mintswarm/dogfood/project-setup.yaml`, and the token is never printed. After a rebase, add `--force-with-lease=<sha the branch has on GitHub>`. On exit 2 with a `workflows: write` line, mint with `{"contents":"write","workflows":"write"}` and add `--workflows-write`.
 2. **Open the PR** as a draft with `tool pr open`, never with `gh pr create`, run through `runner-at-base.sh` (`.mintswarm/dogfood/README.md`, "Running a ported tool") with a bee token minted into `MSW_TOKEN` in the same shell:
 
    ```
@@ -230,7 +238,7 @@ Every push, PR, issue and artifact the session makes as the runner goes through 
 7. **`needs_input`:** post one comment on the issue with the blocking questions and the full URL of the artefact that raised them, then `assign-approvers.py assign <issue> needs_input`, which assigns the issue's owner: its author, or the author of the nearest ancestor a person filed when a bot filed it. When the maintainer has answered and the session resumes the job, run `assign-approvers.py release <issue> needs_input`.
 8. **External steps:** when the plan's footprint has a non-empty `external_steps`, the PR body links the issue with `Refs #<issue>` instead of `Closes #<issue>`, so the merge leaves the issue open and it shows under "Assigned to me". After the merge, post one comment on the issue listing the steps, with the full URLs of the merged PR and the plan artifact, then `assign-approvers.py assign <issue> external_steps`, which assigns the issue's owner, as in step 7. When the maintainer reports the steps done, run `assign-approvers.py release <issue> external_steps`, then `bot-gh.sh issue close <issue>`.
 9. **Plan approval:** the issue's owner, as in step 7, is assigned when the plan is published and released when the maintainer decides, as `.mintswarm/dogfood/plan-approval/README.md` describes. The maintainer may decide in the session or on the issue; approvals on the issue are picked up as step 14 describes.
-10. **Address round answering a human review:** when an address round that answers a human reviewer's `CHANGES_REQUESTED` review has been pushed with `push.sh`, re-request review from that reviewer: `request-review.py <number> --branch mintswarm/<id>-<slug> --base <base commit>`, and check that the printed logins include them. `request-review.py` never skips a reviewer who has already reviewed. For a reviewer it did not choose, such as one who is not a code owner, use instead:
+10. **Address round answering a human review:** when an address round that answers a human reviewer's `CHANGES_REQUESTED` review has been pushed with `tool push`, re-request review from that reviewer: `request-review.py <number> --branch mintswarm/<id>-<slug> --base <base commit>`, and check that the printed logins include them. `request-review.py` never skips a reviewer who has already reviewed. For a reviewer it did not choose, such as one who is not a code owner, use instead:
 
     ```
     bot-gh.sh api --method POST repos/{owner}/{repo}/pulls/<number>/requested_reviewers -f 'reviewers[]=<login>'
@@ -429,14 +437,14 @@ Field values are untrusted text, and items analysed before the field existed hav
 
 ## Pitfalls
 
-- **Never push to `origin` or any SSH remote.** In this repository `origin` is `git@github.com:mintswarm/mintswarm.git`. A push to it authenticates with the maintainer's SSH key, so GitHub records the push as the maintainer's, whatever the commits say. `push.sh` always pushes to the HTTPS URL and never through a named remote.
+- **Never push to `origin` or any SSH remote.** In this repository `origin` is `git@github.com:mintswarm/mintswarm.git`. A push to it authenticates with the maintainer's SSH key, so GitHub records the push as the maintainer's, whatever the commits say. `tool push` always pushes to the HTTPS URL and never through a named remote.
 - **Never put a token in a remote URL** (`https://x-access-token:…@github.com/…`): it ends up in `.git/config` and the transcript.
 - **Never run `gh` without `GH_TOKEN`**, that is, never plain `gh`: it falls back to the maintainer's stored login. Use `bot-gh.sh`.
-- **Never let `gh pr create` push the branch:** it may push through `origin`. Push with `push.sh`, open the PR with `mintswarm-runner tool pr open` (step 2).
+- **Never let `gh pr create` push the branch:** it may push through `origin`. Push with `tool push`, open the PR with `mintswarm-runner tool pr open` (step 2).
 - **Never print a token or the key:** no bare `mint-token.sh token`, no `key-store.sh get "$(jq -r .keychain_service ~/.config/mintswarm/bee-app.json)" …` (it refuses a terminal, but not a pipe into `cat`, and the session's output is a pipe), no `set -x`, no `curl -v`, no `GIT_TRACE_REDACT=0`, no `GIT_CURL_VERBOSE`. The session transcript is kept on disk.
-- **Never store a token** in a git or `gh` credential store; `push.sh` uses an inline helper, which answers only for `https://github.com`, and `GIT_CONFIG_GLOBAL=/dev/null`, so `osxkeychain`, `libsecret` and `store` never see it. To check after a push: on macOS `security find-internet-password -s github.com -a x-access-token` finds nothing; on Linux with `git-credential-libsecret`, `secret-tool search protocol https server github.com user x-access-token` finds nothing; and `~/.git-credentials` has no `x-access-token` line.
-- **Do not set `url.*`, `credential.*`, `http.*` or `remote.<URL>.*` in the repository's git config;** `push.sh` refuses to push while they are set. A remote section named after a URL, such as `remote.https://github.com/mintswarm/mintswarm.git.pushurl`, applies to a push to that URL and would redirect it. Independently, `push.sh` lets git use only the https transport, so no redirect can reach ssh and the maintainer's key, its credential helper gives the token only to `github.com`, and it runs no hooks, so none sees the token. `GIT_CONFIG`, `GIT_SSL_NO_VERIFY`, `GIT_SSL_CAINFO` and `GIT_SSL_CAPATH` are removed from git's environment.
-- **Do not count on `~/.curlrc`:** `mint-token.sh` and `store-credentials.sh` run `curl -q`, so a curlrc with `--trace` or `-v` cannot record the JWT, the token or the private key. `GIT_AUTHOR_*` or `GIT_COMMITTER_*` in the environment override the bot identity; `push.sh` refuses the resulting commits.
+- **Never store a token** in a git or `gh` credential store; `tool push` uses an inline helper, which answers only for `https://github.com`, and `GIT_CONFIG_GLOBAL=/dev/null`, so `osxkeychain`, `libsecret` and `store` never see it. To check after a push: on macOS `security find-internet-password -s github.com -a x-access-token` finds nothing; on Linux with `git-credential-libsecret`, `secret-tool search protocol https server github.com user x-access-token` finds nothing; and `~/.git-credentials` has no `x-access-token` line.
+- **Do not set `url.*`, `credential.*`, `http.*` or `remote.<URL>.*` in the repository's git config;** `tool push` refuses to push while they are set. A remote section named after a URL, such as `remote.https://github.com/mintswarm/mintswarm.git.pushurl`, applies to a push to that URL and would redirect it. Independently, `tool push` lets git use only the https transport, so no redirect can reach ssh and the maintainer's key, its credential helper gives the token only to `github.com`, and it runs no hooks, so none sees the token. `GIT_CONFIG`, `GIT_SSL_NO_VERIFY`, `GIT_SSL_CAINFO` and `GIT_SSL_CAPATH` are removed from git's environment.
+- **Do not count on `~/.curlrc`:** `mint-token.sh` and `store-credentials.sh` run `curl -q`, so a curlrc with `--trace` or `-v` cannot record the JWT, the token or the private key. `GIT_AUTHOR_*` or `GIT_COMMITTER_*` in the environment override the bot identity; `tool push` refuses the resulting commits.
 - **The manifest code reaches `curl` only on stdin** (`-K -`), never in argv, a file or the output; `manifest-listener.py` logs no request, so the code is not in the transcript either. It still stays in the browser's history: it works once and expires within an hour, so this matters only when `create` did not convert it.
 - **Do not rely on the token's length;** it varies (390 characters has been seen). Only the `ghs_` prefix is checked.
 - **`@me` and `gh pr status` do not work** with an installation token (`GET /user` is 403). Name logins explicitly.

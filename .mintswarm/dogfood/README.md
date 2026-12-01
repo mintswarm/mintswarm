@@ -46,6 +46,8 @@ Ported tools:
 | `keep-round` | `landing/keep-round.py` | `mintswarm-runner tool keep-round` | `rust-test` |
 | `artefact`, `pr` | `bot-gh.sh api` (artefacts and PRs) | `mintswarm-runner tool artefact publish`, `mintswarm-runner tool pr open` | `rust-test` |
 
+| `push` | `github/push.sh` | `mintswarm-runner tool push` | `rust-test` |
+
 ## Artefacts and PRs
 
 `tool artefact publish` and `tool pr open` are the tracker writes, over `crates/github`, with no Python counterpart; the session calls them in place of `bot-gh.sh api` (`github/README.md`, "Session procedure", steps 2 and 5). Each reads its token from `MSW_TOKEN` only, a bee installation token the session mints, and never mints one; an empty one is no token. Each checks its arguments and files before it reads the token, and sends nothing before all of these pass. Neither runs a script.
