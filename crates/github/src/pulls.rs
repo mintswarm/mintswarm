@@ -60,6 +60,8 @@ pub struct PullSummary {
     pub number: PrNumber,
     /// The head branch, from `head.ref`.
     pub head: BranchName,
+    /// The head commit, from `head.sha`.
+    pub head_sha: String,
     pub state: PullState,
     /// Whether it is a draft; a listing without `draft` reads as not.
     pub draft: bool,
@@ -378,6 +380,7 @@ fn map_pull_summary(body: &Value, endpoint: &str) -> Result<PullSummary, ReadErr
     Ok(PullSummary {
         number: PrNumber(u64_at(body, "number", endpoint)?),
         head: BranchName(str_at(head, "ref", endpoint)?),
+        head_sha: str_at(head, "sha", endpoint)?,
         state,
         draft,
         merged_at: opt_utc_at(body, "merged_at", endpoint)?,

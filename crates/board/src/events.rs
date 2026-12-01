@@ -2,8 +2,9 @@
 //! last [`RING_SIZE`].
 //!
 //! [`derive`] compares an item's previous view with its new one and gives, in this order:
-//! `state_changed`, `closed`, `pr_opened`, one `review_round` per new review, `merged`, and
-//! `blocked` or `unblocked` when its open blockers turn from none to some or back. Each event is
+//! `state_changed`, `closed`, `pr_opened`, one `review_round` per new review, `merged`,
+//! `checks_passed` when its pull request's checks all pass, `checks_failed` when some turn
+//! failed, and `blocked` or `unblocked` when its open blockers turn from none to some or back. Each event is
 //! `{id, at, kind, item}` with only its kind's extra keys, and its id, from [`Ids`], is
 //! `<start-secs>-<counter>`.
 
@@ -58,6 +59,18 @@ pub enum Detail {
     Unblocked,
     /// The issue was closed.
     Closed,
+    /// Every check on the pull request's head completed and none failed.
+    ChecksPassed {
+        /// How many checks ran.
+        total: u64,
+    },
+    /// Checks on the pull request's head turned from none failed to some.
+    ChecksFailed {
+        /// How many failed.
+        failed: u64,
+        /// How many there are.
+        total: u64,
+    },
 }
 
 /// Event ids: the board's start time in seconds and a counter from 1.
@@ -148,6 +161,20 @@ pub fn derive(
         if pr.merged_at.is_some() && before.is_none_or(|old| old.merged_at.is_none()) {
             details.push(Detail::Merged);
         }
+        if let Some(checks) = pr.checks {
+            let was = before.and_then(|old| old.checks);
+            if checks.passed() && !was.is_some_and(|was| was.passed()) {
+                details.push(Detail::ChecksPassed {
+                    total: checks.total,
+                });
+            }
+            if checks.failed > 0 && was.is_none_or(|was| was.failed == 0) {
+                details.push(Detail::ChecksFailed {
+                    failed: checks.failed,
+                    total: checks.total,
+                });
+            }
+        }
     }
     match (old.blocked_by.is_empty(), new.blocked_by.is_empty()) {
         (true, false) => details.push(Detail::Blocked),
@@ -199,6 +226,7 @@ mod tests {
             },
             review_rounds,
             merged_at: merged.then(|| AT.to_owned()),
+            checks: None,
         })
     }
 

@@ -15,7 +15,9 @@ use mintswarm_github::{PullState, PullSummary};
 
 use crate::events::{Ids, Ring, derive};
 use crate::reconcile::{Listings, ReadPlan, Scope, Snapshot, item_of_branch};
-use crate::view::{BoardView, ItemView, PrView, VERSION, component_names, pr_state, short_title};
+use crate::view::{
+    BoardView, Checks, ItemView, PrView, VERSION, component_names, pr_state, short_title,
+};
 
 /// The states whose entry hands an item to a person, each one leg.
 pub const HANDOFF_STATES: [&str; 3] = ["awaiting approval", "escalated", "awaiting merge"];
@@ -49,6 +51,8 @@ pub struct Projection {
     merged_prs: Option<u64>,
     /// How many pull requests are open, from the last listing.
     open_prs: Option<u64>,
+    /// Each open pull request's head commit and its checks, as last read.
+    checks: BTreeMap<u64, (String, Checks)>,
     ring: Ring,
     ids: Ids,
     generated_at: Option<String>,
@@ -67,6 +71,7 @@ impl Projection {
             pulls_read: BTreeMap::new(),
             merged_prs: None,
             open_prs: None,
+            checks: BTreeMap::new(),
             ring: Ring::default(),
             ids: Ids::new(start),
             generated_at: None,
@@ -123,6 +128,11 @@ impl Projection {
         self.pulls_read = shadow.pulls_read;
         self.merged_prs = shadow.merged_prs.or(self.merged_prs);
         self.open_prs = shadow.open_prs.or(self.open_prs);
+        let mut checks = shadow.checks;
+        for (number, read) in std::mem::take(&mut self.checks) {
+            checks.entry(number).or_insert(read);
+        }
+        self.checks = checks;
         self.stamp(now);
     }
 
@@ -173,6 +183,18 @@ impl Projection {
                 {
                     plan.reviews.insert(number);
                 }
+                // An open pull request's checks are read again until they have all completed
+                // on its current head, and whenever it is named.
+                let settled = self.checks.get(&number).is_some_and(|(sha, checks)| {
+                    *sha == pull.head_sha && checks.total > 0 && checks.completed == checks.total
+                });
+                if pull.state == PullState::Open
+                    && (scope.covers(number)
+                        || !settled && scope.reads_changed()
+                        || !self.checks.contains_key(&number))
+                {
+                    plan.checks.insert(number, pull.head_sha.clone());
+                }
             }
         }
         if let Scope::Named(numbers) = scope {
@@ -219,6 +241,14 @@ impl Projection {
                     .insert(pull.number.0, pull.updated_at.clone());
             }
         }
+        self.checks.extend(reads.checks);
+        let open_pulls = listings
+            .pulls
+            .iter()
+            .filter(|pull| pull.state == PullState::Open)
+            .map(|pull| pull.number.0)
+            .collect::<BTreeSet<_>>();
+        self.checks.retain(|number, _| open_pulls.contains(number));
         self.reviews.extend(reads.reviews);
         self.reviews
             .retain(|number, _| listed_pulls.contains(number));
@@ -314,6 +344,11 @@ impl Projection {
                     state: pr_state(pull),
                     review_rounds: outcomes.len() as u64,
                     merged_at: pull.merged_at.clone(),
+                    checks: self
+                        .checks
+                        .get(&pull.number.0)
+                        .filter(|(sha, _)| *sha == pull.head_sha)
+                        .map(|(_, checks)| *checks),
                 }),
                 legs,
                 updated_at: issue.updated_at.clone(),
@@ -684,6 +719,7 @@ mod tests {
         PullSummary {
             number: PrNumber(number),
             head: BranchName(head.into()),
+            head_sha: format!("{number:040}"),
             state: if open {
                 PullState::Open
             } else {

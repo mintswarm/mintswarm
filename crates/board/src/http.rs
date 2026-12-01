@@ -41,13 +41,15 @@ pub const EVENT_HEADER: &str = "x-github-event";
 pub const DELIVERY_HEADER: &str = "x-github-delivery";
 
 /// The delivery kinds the board applies.
-pub const APPLIED_EVENTS: [&str; 6] = [
+pub const APPLIED_EVENTS: [&str; 8] = [
     "issues",
     "issue_comment",
     "pull_request",
     "pull_request_review",
     "sub_issues",
     "issue_dependencies",
+    "check_run",
+    "check_suite",
 ];
 
 struct Routes {
@@ -143,6 +145,9 @@ pub fn scope_of(event: &str, delivery: &str, body: Vec<u8>, repository: &str) ->
     if !APPLIED_EVENTS.contains(&event) {
         return None;
     }
+    if event == "check_run" || event == "check_suite" {
+        return check_scope(event, &body, repository);
+    }
     let sub_issues = (event == "sub_issues")
         .then(|| sub_issue_numbers(&body))
         .flatten();
@@ -171,6 +176,31 @@ pub fn scope_of(event: &str, delivery: &str, body: Vec<u8>, repository: &str) ->
         }
     }
     Some(Scope::Named(numbers))
+}
+
+/// A `check_run` or `check_suite` delivery for `repository`: the pull requests its run or suite
+/// belongs to, or the changed items when it names none (a push to a branch with no pull request
+/// yet, or one the payload leaves out).
+fn check_scope(event: &str, body: &[u8], repository: &str) -> Option<Scope> {
+    let body = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let full_name = body.get("repository")?.get("full_name")?.as_str()?;
+    if !full_name.eq_ignore_ascii_case(repository) {
+        return None;
+    }
+    let numbers = body
+        .get(event)
+        .and_then(|subject| subject.get("pull_requests"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|pull| pull.get("number")?.as_u64())
+        .filter(|number| *number > 0)
+        .collect::<BTreeSet<_>>();
+    Some(if numbers.is_empty() {
+        Scope::changed()
+    } else {
+        Scope::Named(numbers)
+    })
 }
 
 /// The parent's and the sub-issue's numbers a `sub_issues` delivery names, when it names both.
@@ -259,6 +289,35 @@ mod tests {
                 })
             ),
             named(&[4])
+        );
+    }
+
+    #[test]
+    fn a_check_delivery_names_its_pull_requests() {
+        let repository = json!({"full_name": REPO});
+        assert_eq!(
+            scope(
+                "check_run",
+                json!({"action": "completed", "repository": repository,
+                       "check_run": {"pull_requests": [{"number": 12}, {"number": 14}]}})
+            ),
+            named(&[12, 14])
+        );
+        assert_eq!(
+            scope(
+                "check_suite",
+                json!({"action": "requested", "repository": repository,
+                       "check_suite": {"pull_requests": []}})
+            ),
+            Some(Scope::changed())
+        );
+        assert_eq!(
+            scope(
+                "check_run",
+                json!({"action": "completed", "repository": {"full_name": "other/repo"},
+                       "check_run": {"pull_requests": [{"number": 12}]}})
+            ),
+            None
         );
     }
 

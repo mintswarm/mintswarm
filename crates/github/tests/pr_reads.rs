@@ -545,6 +545,7 @@ async fn a_pull_summary_carries_exactly_its_fields() {
         PullSummary {
             number: PrNumber(401),
             head: BranchName("mintswarm/401-branch".to_owned()),
+            head_sha: HEAD.to_owned(),
             state: PullState::Closed,
             draft: false,
             merged_at: Some("2026-11-27T10:00:00Z".to_owned()),

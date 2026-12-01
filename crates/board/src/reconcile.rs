@@ -15,15 +15,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::{StreamExt, stream};
 use mintswarm_domain::field::FieldError;
-use mintswarm_domain::ids::{IssueNumber, PrNumber};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::time::format_utc_seconds;
-use mintswarm_domain::tracker::{Dependency, Direction, Login};
+use mintswarm_domain::tracker::{CheckRun, Dependency, Direction, Login};
 use mintswarm_github::{
     ClientError, Clock, FieldClient, GitHubReads, IssueQuery, IssueState, IssueSummary, Kinds,
     MAX_PAGES, Permissions, PullState, PullSummary, ReadError, Token, TokenClient, TokenError,
 };
 
 use crate::config::Config;
+use crate::view::Checks;
 
 /// The label every work item carries.
 pub const ITEM_LABEL: &str = "mintswarm";
@@ -114,6 +115,8 @@ pub struct ReadPlan {
     pub issues: BTreeMap<u64, u64>,
     /// The pull requests whose reviews to read.
     pub reviews: BTreeSet<u64>,
+    /// The open pull requests whose head's checks to read, each with its head commit.
+    pub checks: BTreeMap<u64, String>,
     /// Whether to list the issues updated in the last [`RECENT_SECS`].
     pub recent: bool,
 }
@@ -138,6 +141,9 @@ pub struct Reads {
     pub issues: BTreeMap<u64, ItemRead>,
     /// Each read pull request's submitted reviews' states, in lower case and in order.
     pub reviews: BTreeMap<u64, Vec<String>>,
+    /// Each read pull request's head commit and its checks, counted; a pull request whose read
+    /// failed is left out.
+    pub checks: BTreeMap<u64, (String, Checks)>,
     /// The issues updated in the last [`RECENT_SECS`], and whether each is open.
     pub recent: BTreeMap<u64, bool>,
 }
@@ -347,6 +353,29 @@ impl Reader {
             let (number, outcomes) = review?;
             reads.reviews.insert(number, outcomes);
         }
+        let heads = plan
+            .checks
+            .iter()
+            .map(|(&number, sha)| (number, sha.clone()))
+            .collect::<Vec<_>>();
+        let checks = stream::iter(heads.into_iter().map(|(number, sha)| async move {
+            let runs = self.reads.read_check_runs(token, &RevId(sha.clone())).await;
+            (number, sha, runs)
+        }))
+        .buffer_unordered(CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        for (number, sha, runs) in checks {
+            // Checks are shown, never acted on: a failed read leaves the last count in place.
+            match runs {
+                Ok(runs) => {
+                    reads.checks.insert(number, (sha, count_checks(&runs)));
+                }
+                Err(error) => {
+                    tracing::warn!(pr = number, %error, "the checks read failed");
+                }
+            }
+        }
         if plan.recent {
             let query = IssueQuery {
                 state: IssueState::All,
@@ -368,6 +397,29 @@ fn labelled(state: IssueState, since: Option<String>) -> IssueQuery {
         since,
         labels: vec![ITEM_LABEL.to_owned()],
         creator: None,
+    }
+}
+
+/// `runs`, the latest check run of each name on a head, counted.
+pub fn count_checks(runs: &[CheckRun]) -> Checks {
+    let completed = runs.iter().filter(|run| run.status == "completed");
+    Checks {
+        total: runs.len() as u64,
+        completed: completed.clone().count() as u64,
+        failed: completed
+            .filter(|run| {
+                matches!(
+                    run.conclusion.as_deref(),
+                    Some(
+                        "failure"
+                            | "timed_out"
+                            | "cancelled"
+                            | "action_required"
+                            | "startup_failure"
+                    )
+                )
+            })
+            .count() as u64,
     }
 }
 

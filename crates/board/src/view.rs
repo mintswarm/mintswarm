@@ -76,6 +76,27 @@ pub struct PrView {
     pub review_rounds: u64,
     /// When it was merged.
     pub merged_at: Option<String>,
+    /// Its head commit's checks, while it is open and once they have been read.
+    pub checks: Option<Checks>,
+}
+
+/// The latest check run of each name on a pull request's head commit, counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Checks {
+    /// How many there are.
+    pub total: u64,
+    /// How many have completed, whatever their conclusion.
+    pub completed: u64,
+    /// How many completed as a failure: `failure`, `timed_out`, `cancelled`, `action_required`
+    /// or `startup_failure`.
+    pub failed: u64,
+}
+
+impl Checks {
+    /// Whether every check completed and none failed.
+    pub fn passed(&self) -> bool {
+        self.total > 0 && self.completed == self.total && self.failed == 0
+    }
 }
 
 /// A pull request's state on the board. A draft is open.
@@ -188,6 +209,7 @@ mod tests {
         PullSummary {
             number: PrNumber(5),
             head: BranchName("feat/1-x".into()),
+            head_sha: "a".repeat(40),
             state,
             draft,
             merged_at: merged.then(|| "2027-01-01T00:00:00Z".into()),

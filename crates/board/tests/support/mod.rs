@@ -141,6 +141,8 @@ pub struct Pull {
     pub updated_at: u64,
     /// Its reviews' states, such as `APPROVED` or `PENDING`.
     pub reviews: Vec<String>,
+    /// Its head's check runs: `(status, conclusion)`, such as `("completed", Some("success"))`.
+    pub checks: Vec<(String, Option<String>)>,
 }
 
 impl Pull {
@@ -155,7 +157,24 @@ impl Pull {
             closed_at: None,
             updated_at: NOW,
             reviews: Vec::new(),
+            checks: Vec::new(),
         }
+    }
+
+    /// Its head commit: the number, zero-padded to 40 digits.
+    pub fn sha(&self) -> String {
+        format!("{:040}", self.number)
+    }
+
+    /// Check runs on its head: `done` completed with `conclusion` and `running` still in progress.
+    #[must_use]
+    pub fn runs(mut self, done: &[&str], running: usize) -> Self {
+        self.checks = done
+            .iter()
+            .map(|conclusion| ("completed".to_owned(), Some((*conclusion).to_owned())))
+            .chain((0..running).map(|_| ("in_progress".to_owned(), None)))
+            .collect();
+        self
     }
 
     #[must_use]
@@ -322,6 +341,20 @@ impl World {
             );
         }
         for pull in &self.pulls {
+            let runs = pull
+                .checks
+                .iter()
+                .enumerate()
+                .map(|(at, (status, conclusion))| {
+                    json!({"id": 5000 + at, "name": format!("check {at}"), "status": status,
+                           "conclusion": conclusion, "app": {"slug": "github-actions"},
+                           "check_suite": {"id": 77}})
+                })
+                .collect::<Vec<_>>();
+            routes.insert(
+                format!("GET {repo}/commits/{}/check-runs?filter=latest", pull.sha()),
+                (200, json!({"total_count": runs.len(), "check_runs": runs})),
+            );
             let reviews = pull
                 .reviews
                 .iter()
@@ -382,7 +415,7 @@ fn pull_json(pull: &Pull) -> Value {
         "title": MARKER,
         "body": MARKER,
         "user": {"login": MARKER_LOGIN, "type": "User"},
-        "head": {"ref": pull.head},
+        "head": {"ref": pull.head, "sha": pull.sha()},
         "merged_at": pull.merged_at.map(time),
         "closed_at": pull.closed_at.map(time),
         "updated_at": time(pull.updated_at),

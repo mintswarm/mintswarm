@@ -24,7 +24,7 @@ const ITEM_KEYS: [&str; 10] = [
     "updated_at",
 ];
 
-const PR_KEYS: [&str; 4] = ["number", "state", "review_rounds", "merged_at"];
+const PR_KEYS: [&str; 5] = ["number", "state", "review_rounds", "merged_at", "checks"];
 
 #[tokio::test]
 async fn starts_and_turns_ready() {
@@ -132,7 +132,8 @@ async fn item_fields_and_key_sets() {
             "waiting_on_human": true,
             "parent": 2,
             "blocked_by": [3],
-            "pr": {"number": 10, "state": "open", "review_rounds": 2, "merged_at": null},
+            "pr": {"number": 10, "state": "open", "review_rounds": 2, "merged_at": null,
+                   "checks": {"total": 0, "completed": 0, "failed": 0}},
             "legs": null,
             "updated_at": time(NOW),
         })
@@ -160,7 +161,7 @@ async fn item_fields_and_key_sets() {
     assert_eq!(
         three["pr"],
         json!({"number": 11, "state": "merged", "review_rounds": 0,
-               "merged_at": time(NOW - 60)})
+               "merged_at": time(NOW - 60), "checks": null})
     );
     assert_eq!(keys(&three["pr"]), sorted(&PR_KEYS));
 }
@@ -615,5 +616,57 @@ async fn fields_are_read_by_name_without_the_organisation_catalogue() {
             .iter()
             .all(|request| !request.path.starts_with("/orgs/")),
         "{requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn checks_are_counted_and_announced() {
+    let mut world = World::with(
+        vec![Issue::new(1).state("in review")],
+        vec![Pull::new(10, "mintswarm/1-x").runs(&["success", "skipped", "success"], 2)],
+    );
+    let board = Board::ready(&world, None).await;
+    let view = board.view().await;
+    assert_eq!(
+        item(&view, 1)["pr"]["checks"],
+        json!({"total": 5, "completed": 3, "failed": 0})
+    );
+
+    *world.pull(10) = Pull::new(10, "mintswarm/1-x").runs(&["success"; 5], 0);
+    board.reconcile(&world, NOW + 60).await;
+    board.running.handle.settled().await;
+    let view = board.view().await;
+    assert_eq!(
+        item(&view, 1)["pr"]["checks"],
+        json!({"total": 5, "completed": 5, "failed": 0})
+    );
+    let passed = view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "checks_passed")
+        .expect("a checks_passed event");
+    assert_eq!(
+        (passed["item"].as_u64(), passed["total"].as_u64()),
+        (Some(1), Some(5))
+    );
+
+    *world.pull(10) = Pull::new(10, "mintswarm/1-x").runs(&["success", "failure", "timed_out"], 1);
+    board.reconcile(&world, NOW + 120).await;
+    board.running.handle.settled().await;
+    let view = board.view().await;
+    assert_eq!(
+        item(&view, 1)["pr"]["checks"],
+        json!({"total": 4, "completed": 3, "failed": 2})
+    );
+    let failed = view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "checks_failed")
+        .expect("a checks_failed event");
+    assert_eq!(
+        (failed["failed"].as_u64(), failed["total"].as_u64()),
+        (Some(2), Some(4))
     );
 }
