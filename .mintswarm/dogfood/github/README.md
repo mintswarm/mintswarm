@@ -211,15 +211,15 @@ MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json store-credentials.sh rotate ~
 
 Every push, PR, issue and artifact the session makes as the runner goes through these scripts, or through the runner tools `mintswarm-runner tool pr open` and `tool artefact publish` (`.mintswarm/dogfood/README.md`, "Artefacts and PRs"); plain `git push` and plain `gh` are never used for factory work.
 
-1. **Push:** from the job worktree, run `tool push` from the work branch:
+1. **Push:** with the job worktree as the working directory, run `tool push` through the work-branch checkout's runner-at-base.sh:
 
    ```
-   MSW_TOKEN="$(.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write"}')" \
+   MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write"}')" \
      bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh push mintswarm/<id>-<slug> \
      --repo <repo> --work-branch <work branch>
    ```
 
-   `<repo>` and `<work branch>` come from `.mintswarm/dogfood/project-setup.yaml`, and the token is never printed. After a rebase, add `--force-with-lease=<sha the branch has on GitHub>`. On exit 2 with a `workflows: write` line, mint with `{"contents":"write","workflows":"write"}` and add `--workflows-write`.
+   `<repo>` and `<work branch>` come from `.mintswarm/dogfood/project-setup.yaml`, and the token is never printed. After a rebase, add `--force-with-lease=<sha the branch has on GitHub>`. On exit 2 with a `workflows: write` line, mint with `<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write","workflows":"write"}'` and add `--workflows-write`. No script runs from the job worktree's copy: the job branch is what is being pushed, and its scripts are not trusted. The token is minted before runner-at-base.sh may build the tool at the base, and a cold build can outlast it, so a push that fails for authentication is retried with a freshly minted token.
 2. **Open the PR** as a draft with `tool pr open`, never with `gh pr create`, run through `runner-at-base.sh` (`.mintswarm/dogfood/README.md`, "Running a ported tool") with a bee token minted into `MSW_TOKEN` in the same shell:
 
    ```
