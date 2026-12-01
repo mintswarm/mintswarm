@@ -339,9 +339,6 @@ fn two_rounds_on_one_slot_run_one_after_the_other() {
     let slots = Arc::new(TempDir::new().expect("a slot root"));
     let log_dir = TempDir::new().expect("a log directory");
     let log = log_dir.path().join("log");
-    // The slot files exist before the race: concurrent first creations of the queue file can
-    // fail on macOS, which is the slot module's concern and not this test's.
-    drop(Job::sharing(Arc::clone(&slots)).hold_slot());
     let barrier = Arc::new(Barrier::new(2));
     let threads: Vec<_> = ["one", "two"]
         .into_iter()
