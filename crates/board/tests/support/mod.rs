@@ -222,6 +222,15 @@ impl World {
             format!("GET {repo}/installation"),
             (200, json!({"id": INSTALLATION})),
         );
+        let merged = self
+            .pulls
+            .iter()
+            .filter(|pull| pull.merged_at.is_some())
+            .count();
+        routes.insert(
+            format!("GET /search/issues?q=repo:{REPO}+is:pr+is:merged"),
+            (200, json!({"total_count": merged, "items": []})),
+        );
         routes.insert(
             format!("POST {MINT}"),
             (

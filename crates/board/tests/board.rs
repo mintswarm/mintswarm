@@ -104,8 +104,16 @@ async fn item_fields_and_key_sets() {
     let view = board.view().await;
     assert_eq!(
         keys(&view),
-        sorted(&["version", "generated_at", "poll_secs", "items", "events"])
+        sorted(&[
+            "version",
+            "generated_at",
+            "poll_secs",
+            "merged_prs",
+            "items",
+            "events"
+        ])
     );
+    assert_eq!(view["merged_prs"], 1);
     assert_eq!(view["generated_at"], time(NOW));
     for number in [1, 2, 3] {
         assert_eq!(keys(&item(&view, number)), sorted(&ITEM_KEYS));

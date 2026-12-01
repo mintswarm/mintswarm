@@ -268,6 +268,7 @@ fn partial(listings: &Listings, read: &BTreeSet<u64>, tracks: impl Fn(u64) -> bo
             .cloned()
             .collect(),
         pulls: listings.pulls.clone(),
+        merged_prs: listings.merged_prs,
     }
 }
 
@@ -439,6 +440,7 @@ mod tests {
                 })
                 .collect(),
             pulls: Vec::new(),
+            merged_prs: None,
         }
     }
 

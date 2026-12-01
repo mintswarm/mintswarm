@@ -103,6 +103,8 @@ pub struct Listings {
     pub issues: Vec<IssueSummary>,
     /// The open pull requests and the pull requests closed within the day.
     pub pulls: Vec<PullSummary>,
+    /// How many pull requests have been merged, all time; `None` when the count failed.
+    pub merged_prs: Option<u64>,
 }
 
 /// The per-item reads a refresh makes.
@@ -263,9 +265,18 @@ impl Reader {
                 .into_iter()
                 .filter(|pull| closed_within(pull.closed_at.as_deref(), now)),
         );
+        // The count is for display only: when it fails, the board keeps the last one.
+        let merged_prs = match self.reads.count_merged_pulls(token).await {
+            Ok(count) => Some(count),
+            Err(error) => {
+                tracing::warn!(%error, "the merged pull request count failed");
+                None
+            }
+        };
         Ok(Listings {
             issues: issues.into_values().collect(),
             pulls,
+            merged_prs,
         })
     }
 

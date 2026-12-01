@@ -497,6 +497,17 @@ impl GitHubReads {
     /// A parent whose `user` is missing or not an object, or whose `login` is not a string, has
     /// no author: [`ParentIssue::author`] is `None`, which is no error. A missing `number` is
     /// [`ReadError::Unexpected`].
+    /// How many pull requests of the repository have been merged, all time: the `total_count`
+    /// of a search for them, which reads one result.
+    pub async fn count_merged_pulls(&self, token: &Token) -> Result<u64, ReadError> {
+        let path = format!(
+            "/search/issues?q=repo:{}/{}+is:pr+is:merged&per_page=1",
+            self.owner, self.repo
+        );
+        let body = self.get(token, &path).await?;
+        u64_at(&body, "total_count", &path)
+    }
+
     pub async fn read_parent(
         &self,
         token: &Token,
