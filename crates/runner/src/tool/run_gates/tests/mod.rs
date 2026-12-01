@@ -374,10 +374,10 @@ fn hashes_are_hex_runs_after_a_dash() {
 fn a_leader_exit_is_seen_without_reaping_it() {
     let mut child = Command::new("true").spawn().expect("true runs");
     let leader = Pid::from_child(&child);
-    assert!(leader_exited(
-        leader,
-        Instant::now() + Duration::from_secs(10)
-    ));
+    assert_eq!(
+        watch_leader(leader, Instant::now() + Duration::from_secs(10)),
+        Leader::Exited
+    );
     assert!(
         child.try_wait().expect("a status").is_some(),
         "the leader was still there to reap"
@@ -385,13 +385,24 @@ fn a_leader_exit_is_seen_without_reaping_it() {
 }
 
 #[test]
-fn a_running_leader_is_not_seen_as_exited() {
+fn a_running_leader_is_seen_running_at_the_deadline() {
     let mut child = Command::new("sleep").arg("10").spawn().expect("sleep runs");
     let leader = Pid::from_child(&child);
-    assert!(!leader_exited(
-        leader,
-        Instant::now() + Duration::from_millis(50)
-    ));
+    assert_eq!(
+        watch_leader(leader, Instant::now() + Duration::from_millis(50)),
+        Leader::Running
+    );
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn a_reaped_leader_is_not_waitable() {
+    let mut child = Command::new("true").spawn().expect("true runs");
+    let leader = Pid::from_child(&child);
+    child.wait().expect("the leader is reaped");
+    assert!(matches!(
+        watch_leader(leader, Instant::now() + Duration::from_secs(10)),
+        Leader::NotWaitable(_)
+    ));
 }

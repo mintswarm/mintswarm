@@ -503,7 +503,12 @@ pub(crate) fn execute(command: &str, cwd: &Path, timeout: Duration) -> io::Resul
     });
 
     let leader = Pid::from_child(&child);
-    let exited = leader_exited(leader, deadline);
+    let exited = match watch_leader(leader, deadline) {
+        Leader::Exited => true,
+        Leader::Running => false,
+        // The leader may be reaped already, and its group id reused: nothing is signalled.
+        Leader::NotWaitable(e) => return Err(e.into()),
+    };
     // The leader is still unreaped, so its pid still names its group.
     match rustix::process::kill_process_group(leader, Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => {}
@@ -527,20 +532,30 @@ pub(crate) fn execute(command: &str, cwd: &Path, timeout: Duration) -> io::Resul
     })
 }
 
-/// Whether the child `leader` exited before `deadline`, seen without reaping it.
-pub(crate) fn leader_exited(leader: Pid, deadline: Instant) -> bool {
+/// What [`watch_leader`] saw of a gate's leader.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Leader {
+    /// It exited and is still unreaped, so its pid still names its group.
+    Exited,
+    /// It was still running at the deadline, unreaped.
+    Running,
+    /// It cannot be waited for, as when it was reaped already: its group must not be signalled.
+    NotWaitable(rustix::io::Errno),
+}
+
+/// Watches the child `leader` until it exits or `deadline` passes, without reaping it.
+pub(crate) fn watch_leader(leader: Pid, deadline: Instant) -> Leader {
     let mut pause = BACKOFF.0;
     loop {
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
         match rustix::process::waitid(WaitId::Pid(leader), options) {
-            Ok(Some(_)) => return true,
+            Ok(Some(_)) => return Leader::Exited,
             Ok(None) | Err(rustix::io::Errno::INTR) => {}
-            // No such child: it is gone already, so there is nothing to wait for.
-            Err(_) => return true,
+            Err(e) => return Leader::NotWaitable(e),
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return false;
+            return Leader::Running;
         }
         std::thread::sleep(pause.min(left));
         pause = (pause * 2).min(BACKOFF.1);
