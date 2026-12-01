@@ -1,4 +1,5 @@
-# Keeps a mintswarm-runner built at each master commit in the Actions cache, for the gates
+# Keeps a mintswarm-runner built at the latest master commit in the Actions cache (a run queued
+# behind a newer push is dropped, so a commit merged in a burst may never be warmed), for the gates
 # workflow's gates-matrix job to restore on a PR whose merge base's pipeline.gates declares crates
 # or crate_inputs: there it runs tool gate-select, the Rust selection rule, built from the merge
 # base's sources. The key and the binary's path come from the runner-key action, which the gates

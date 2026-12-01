@@ -14,8 +14,9 @@
 # and the job summary lists every gate with its reason and crates. Where a selection leaves
 # {packages} or {lib_packages} in a command, as every full run does, it becomes --workspace; that
 # is the only change made to a command. Every gate runs, with the cause in the summary, when the
-# base has no gate-match.py, there is no merge base, the key, the restore, the toolchain or the
-# build fails, a selector fails, or its document is unusable. A PR from a mintswarm-glossary/*
+# base has no gate-match.py, there is no merge base, the merge-base worktree cannot be created,
+# the key, the restore, the toolchain or the build fails, a selector fails, or its document is
+# unusable. A PR from a mintswarm-glossary/*
 # branch runs none of the gates: its matrix is one entry, no gates: glossary PR, whose job skips
 # every step and succeeds, since an empty matrix would fail the workflow. glossary.yml checks such
 # a PR instead. The gates job succeeds only when the matrix job and every gate job succeeded: it is
@@ -86,9 +87,13 @@ jobs:
           elif [ "$crates" = true ]; then
             selector=runner
             worktree="$RUNNER_TEMP/merge-base"
-            if ! merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA") || ! git worktree add --detach "$worktree" "$merge_base"; then
-              selector=full
+            if ! merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA"); then
               cause="no merge base"
+            elif ! git worktree add --detach "$worktree" "$merge_base"; then
+              cause="the merge-base worktree could not be created"
+            fi
+            if [ -n "$cause" ]; then
+              selector=full
               merge_base=""
               worktree=""
             fi
