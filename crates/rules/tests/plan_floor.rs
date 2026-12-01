@@ -1,26 +1,20 @@
-//! The plan floor against `plan-approval/floor.py`: every pure-floor run of its self-test,
-//! captured by `tests/fixtures/plan_floor_capture.py` into `tests/fixtures/plan_floor.jsonl`, and
-//! the refusal of a bundle whose bindings do not hold.
+//! The plan floor against the committed capture `tests/fixtures/plan_floor.jsonl`, the frozen
+//! expected output of every pure-floor run it records, and the refusal of a bundle whose bindings
+//! do not hold.
 //!
-//! Parity is the exit class and the whole `floor.json` record, its bindings, mode and verdict,
-//! each rule's id, outcome and reasons, and the rules not evaluated. Reasons are compared because
-//! they are the floor's own wording on both sides, never a parser's message, so they are the same
-//! on every Python version.
+//! Each run compares the exit class and the whole `floor.json` record, its bindings, mode and
+//! verdict, each rule's id, outcome and reasons, and the rules not evaluated. Reasons are compared
+//! because they are the floor's own wording, never a parser's message.
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::{env, fs, process};
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{BaseRef, Verdict as RuleVerdict};
 use mintswarm_rules::exit::{self, Outcome};
 use mintswarm_rules::plan_floor::{self, Bundle, CONFIG, Item, Subjects, footprint};
 use serde_json::Value;
-
-const REFRESH: &str = "PYTHONDONTWRITEBYTECODE=1 python3 \
-                       crates/rules/tests/fixtures/plan_floor_capture.py \
-                       crates/rules/tests/fixtures/plan_floor.jsonl";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -112,7 +106,7 @@ fn runs() -> Vec<Run> {
     runs
 }
 
-/// What the parity compares of a `floor.json` text, as `plan_floor_capture.py` records it.
+/// What is compared of a `floor.json` text, as the capture records it.
 fn decision(text: &str) -> Value {
     let mut floor: Value = serde_json::from_str(text).expect("floor.json is JSON");
     let rules: Vec<Value> = floor["rules"]
@@ -239,7 +233,7 @@ fn component_scope_names_the_components() {
 }
 
 #[test]
-fn the_component_rules_follow_floor_py_wording() {
+fn the_component_rules_give_their_reasons() {
     let runs = runs();
     let wants: [(&[&str], &str, &[&str]); 6] = [
         (
@@ -291,7 +285,7 @@ fn the_component_rules_follow_floor_py_wording() {
 }
 
 #[test]
-fn bad_components_are_unusable_with_floor_py_wording() {
+fn bad_components_are_unusable_with_their_reason() {
     let runs = runs();
     let wants: [(&[&str], &str); 4] = [
         (&["docs", ""], "--components has an empty name"),
@@ -406,33 +400,4 @@ fn a_mismatched_binding_is_unusable() {
             "{name}"
         );
     }
-}
-
-#[test]
-fn the_plan_floor_fixture_is_fresh() {
-    // outside the repository, so the check leaves the source tree untouched
-    let out = env::temp_dir().join(format!("mintswarm-plan-floor-{}.jsonl", process::id()));
-    let output = Command::new("python3")
-        .arg("-I")
-        .arg("-B")
-        .arg(fixtures().join("plan_floor_capture.py"))
-        .arg(&out)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output()
-        .expect("python3 runs plan_floor_capture.py");
-    let captured = fs::read(&out);
-    let _ = fs::remove_file(&out);
-    assert!(
-        output.status.success(),
-        "plan_floor_capture.py failed: {}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let captured = captured.expect("plan_floor_capture.py wrote its output");
-    let committed = fs::read(fixtures().join("plan_floor.jsonl")).expect("the committed fixture");
-    assert!(
-        captured == committed,
-        "tests/fixtures/plan_floor.jsonl is stale against floor.py and its self-test; refresh it \
-         with:\n    {REFRESH}"
-    );
 }

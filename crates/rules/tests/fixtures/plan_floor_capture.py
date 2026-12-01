@@ -30,13 +30,8 @@ with exit 2 and floor null.
 It reads `.mintswarm/dogfood/` and never modifies it. Run it with PYTHONDONTWRITEBYTECODE=1. Two
 runs write the same bytes. It exits 1 when any self-test check fails, and writes nothing then.
 
-`tests/plan_floor.rs` runs it into a temporary file and fails when the committed fixture differs.
-Refresh the fixture whenever `floor.py`, its self-test or the repository's `.mintswarm/config.yaml`
-changes:
-
-    PYTHONDONTWRITEBYTECODE=1 python3 crates/rules/tests/fixtures/plan_floor_capture.py \
-        crates/rules/tests/fixtures/plan_floor.jsonl
-    cargo test -p mintswarm-rules --test plan_floor
+No crate test runs it any more: the committed `tests/fixtures/plan_floor.jsonl` is the Rust
+tests' frozen expected output.
 """
 
 import contextlib

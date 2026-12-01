@@ -1,4 +1,4 @@
-//! Contract tests: the record types against the Python tools' output, the plane types through
+//! Contract tests: the record types against their committed fixtures, the plane types through
 //! serde_json, the code host's lack of a merge, and the ten steps.
 
 use std::convert::Infallible;
@@ -59,17 +59,13 @@ fn field<'a>(tree: &'a Json, key: &str) -> &'a Json {
     }
 }
 
-/// `records.jsonl`, or `MSW_RECORD_FIXTURES`, relative to the workspace root.
+/// The committed `tests/fixtures/records.jsonl`.
 fn fixtures() -> PathBuf {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    match std::env::var_os("MSW_RECORD_FIXTURES") {
-        Some(path) => manifest.join("../..").join(path),
-        None => manifest.join("tests/fixtures/records.jsonl"),
-    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/records.jsonl")
 }
 
 #[test]
-fn records_match_python_fixtures() {
+fn records_round_trip_the_committed_fixtures() {
     let path = fixtures();
     let text = std::fs::read_to_string(&path).expect("the fixtures are readable");
     let mut seen = Vec::new();

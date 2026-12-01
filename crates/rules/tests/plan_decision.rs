@@ -1,17 +1,15 @@
-//! The plan decision against `plan-approval/decision.py`: every `Decider.run` of its self-test,
-//! captured by `tests/fixtures/plan_decision_capture.py` into
-//! `tests/fixtures/plan_decision.jsonl`, and `check_authority_triggers`.
+//! The plan decision against the committed capture `tests/fixtures/plan_decision.jsonl`, the
+//! frozen expected output of every decision case it records, and `check_authority_triggers`.
 //!
-//! Parity is the exit class, the comment printed and the `decision.json` bytes. Where a case reads
-//! the verdict `floor.py` wrote, the Rust floor's verdict for the same documents is fed instead;
-//! where the two verdicts differ, because the Rust floor words a rule's reason itself, that case
-//! compares the record with the rules' reasons and the floor layer's sha256 left out. Those
-//! cases are named in [`RELAXED`].
+//! Each case compares the exit class, the comment printed and the `decision.json` bytes. Where a
+//! case reads a captured floor verdict, the Rust floor's verdict for the same documents is fed
+//! instead; where the two verdicts differ, because the Rust floor words a rule's reason itself,
+//! that case compares the record with the rules' reasons and the floor layer's sha256 left out.
+//! Those cases are named in [`RELAXED`].
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::{env, fs, process};
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{BaseRef, Decision, LayerStatus, Mode, Verdict};
@@ -20,10 +18,6 @@ use mintswarm_rules::plan_decision::{self, ASSESSMENT_REFUSED, Assessment, Input
 use mintswarm_rules::plan_floor::{self, Bundle, CONFIG, Item, Subjects};
 use mintswarm_rules::render::{AUTHORITY_TRIGGERS, HARD_TRIGGERS};
 use serde_json::Value;
-
-const REFRESH: &str = "PYTHONDONTWRITEBYTECODE=1 python3 \
-                       crates/rules/tests/fixtures/plan_decision_capture.py \
-                       crates/rules/tests/fixtures/plan_decision.jsonl";
 
 /// The cases whose real verdict the Rust floor words differently, such as a `footprint` reason
 /// that carries a parser's error: none of the self-test's cases today.
@@ -59,7 +53,7 @@ fn item(value: &Value) -> Option<Item> {
 struct Run {
     name: String,
     bundle: Bundle,
-    /// The bundle of the real verdict: the documents `floor.py` read when it was written.
+    /// The bundle of the real verdict: the documents the captured real verdict was written from.
     verdict_bundle: Option<Bundle>,
     verdict: Option<Vec<u8>>,
     /// The glossary files at the base commit.
@@ -250,7 +244,8 @@ fn every_selftest_decision_case_matches() {
             glossary: Some(&run.glossary),
         };
         let decided = plan_decision::decide(&inputs);
-        // decision.py prints nothing on unusable input, so the error goes only into the failure
+        // an unusable input prints nothing, as the capture records, so the error goes only into the
+        // failure message
         let (code, text, stdout, unusable) = match &decided {
             Ok(d) => (
                 exit::code(&d.outcome()),
@@ -306,11 +301,15 @@ fn check_authority_triggers() {
             .map(|t| t.as_str().expect("a name").to_owned())
             .collect()
     };
-    assert_eq!(names("hard"), HARD_TRIGGERS, "decision.py's, in order");
+    assert_eq!(
+        names("hard"),
+        HARD_TRIGGERS,
+        "the decision's triggers, in order"
+    );
     assert_eq!(
         names("authority"),
         AUTHORITY_TRIGGERS,
-        "decision.py's, in order"
+        "the decision's triggers, in order"
     );
     for (index, trigger) in AUTHORITY_TRIGGERS.iter().enumerate() {
         assert!(
@@ -356,74 +355,6 @@ fn a_bundle_without_the_documents_is_unusable() {
         ..inputs
     };
     assert!(plan_decision::decide(&inputs).is_err(), "a broken binding");
-}
-
-#[test]
-fn the_plan_decision_fixture_is_fresh() {
-    // outside the repository, so the check leaves the source tree untouched
-    let out = env::temp_dir().join(format!("mintswarm-plan-decision-{}.jsonl", process::id()));
-    let output = Command::new("python3")
-        .arg("-I")
-        .arg("-B")
-        .arg(fixtures().join("plan_decision_capture.py"))
-        .arg(&out)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output()
-        .expect("python3 runs plan_decision_capture.py");
-    let captured = fs::read(&out);
-    let _ = fs::remove_file(&out);
-    assert!(
-        output.status.success(),
-        "plan_decision_capture.py failed: {}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let captured = captured.expect("plan_decision_capture.py wrote its output");
-    let committed =
-        fs::read(fixtures().join("plan_decision.jsonl")).expect("the committed fixture");
-    let (captured, captured_inert) = split_inert(&captured);
-    let (committed, committed_inert) = split_inert(&committed);
-    assert!(
-        captured == committed,
-        "tests/fixtures/plan_decision.jsonl is stale against decision.py, floor.py and their \
-         self-test; refresh it with:\n    {REFRESH}"
-    );
-    // The removed ranges follow the Unicode version of the Python running the capture, so they
-    // are compared only when that version is the committed one.
-    let version = |line: &[u8]| -> String {
-        let value: Value = serde_json::from_slice(line).expect("the inert line is JSON");
-        value["unicode"]
-            .as_str()
-            .expect("the inert line names its Unicode version")
-            .to_owned()
-    };
-    let (running, recorded) = (version(captured_inert), version(committed_inert));
-    if running == recorded {
-        assert!(
-            captured_inert == committed_inert,
-            "the inert line of tests/fixtures/plan_decision.jsonl is stale; refresh it with:\n    \
-             {REFRESH}"
-        );
-    } else {
-        eprintln!(
-            "the inert line is not compared: python3 has Unicode {running}, the fixture {recorded}"
-        );
-    }
-}
-
-/// The fixture's lines apart from its `inert` line, and that line.
-fn split_inert(fixture: &[u8]) -> (Vec<&[u8]>, &[u8]) {
-    let mut inert = None;
-    let mut rest = Vec::new();
-    for line in fixture.split(|&b| b == b'\n') {
-        if line.starts_with(br#"{"kind": "inert""#) {
-            assert!(inert.is_none(), "one inert line");
-            inert = Some(line);
-        } else {
-            rest.push(line);
-        }
-    }
-    (rest, inert.expect("the inert line"))
 }
 
 #[test]

@@ -33,13 +33,8 @@ Bytes are `{"utf8": text}`, or `{"hex": digits}` when they are not valid UTF-8.
 It reads `.mintswarm/dogfood/` and never modifies it. Run it with PYTHONDONTWRITEBYTECODE=1. Two
 runs write the same bytes. It exits 1 when any self-test check fails, and writes nothing then.
 
-`tests/plan_decision.rs` runs it into a temporary file and fails when the committed fixture
-differs. Refresh the fixture whenever `decision.py`, `floor.py`, their self-test or the
-repository's `.mintswarm/config.yaml` changes:
-
-    PYTHONDONTWRITEBYTECODE=1 python3 crates/rules/tests/fixtures/plan_decision_capture.py \
-        crates/rules/tests/fixtures/plan_decision.jsonl
-    cargo test -p mintswarm-rules --test plan_decision
+No crate test runs it any more: the committed `tests/fixtures/plan_decision.jsonl` is the Rust
+tests' frozen expected output.
 """
 
 import contextlib

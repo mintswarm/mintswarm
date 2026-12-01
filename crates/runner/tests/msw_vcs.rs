@@ -1,99 +1,65 @@
-//! `msw-vcs` against the dogfood shim, and the client end to end.
+//! `mintswarm-runner tool msw-vcs` end to end over a work tree built in the test, and the client
+//! end to end.
 //!
-//! Parity: `fixtures/msw-vcs-record.py` runs every case of `.mintswarm/dogfood/msw-vcs-selftest.py`
-//! through the shim and through `mintswarm-runner tool msw-vcs`, live, and the two must give the
-//! same stdout, stderr and exit code on each.
+//! Tool mode: each case runs the built binary in a work tree whose history has a root `R`, a
+//! main-line base `B` and a job line `H1`, `H` from `R`, with `.mintswarm/job/inputs/vcs.json`
+//! naming `B`, and compares stdout, stderr and the exit code with the literal text written in the
+//! test:
+//!
+//! - `log_lists_the_commits_and_their_paths`: `log`, `log base`, `log merge-base..head -- dir` and
+//!   an empty `log head..head`;
+//! - `diff_gives_each_form`: the patch, `--numstat`, `--name-only` and `--raw` of `diff --job`, and
+//!   `diff base head -- a.txt`;
+//! - `show_gives_the_commit_a_file_and_a_tree`: `show head`, `show head:a.txt` and `show head:dir`;
+//! - `an_unknown_revision_exits_3`: a full id that names no commit;
+//! - `a_missing_or_invalid_job_input_exits_4`: `vcs.json` missing, not an object, and with a branch
+//!   name as `base`.
 //!
 //! End to end: the built `msw-vcs` client, copied into an attempt's tool directory, answers from
 //! an unrelated working directory with only `PATH` in its environment.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{self, Command};
 use std::sync::Arc;
 use std::{env, fs};
 
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::probe::{ProbeResult, ProbeValue};
-use mintswarm_domain::records::Json;
-use mintswarm_rules::json;
 use mintswarm_runner::exec::git::{GitStore, store_path};
 use mintswarm_runner::exec::tools::{RequestRecord, RequestSink, ToolDir};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 const CLIENT: &str = env!("CARGO_BIN_EXE_msw-vcs");
 
-fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+/// The repository a fixture git call works on.
+enum GitDir<'a> {
+    /// A bare store: `GIT_DIR` is the store.
+    Bare(&'a Path),
+    /// A work tree: `GIT_DIR` is its `.git` and `GIT_WORK_TREE` the tree itself.
+    WorkTree(&'a Path),
 }
 
-fn field<'v>(value: &'v Json, key: &str) -> &'v Json {
-    match value {
-        Json::Object(pairs) => pairs
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
-            .unwrap_or_else(|| panic!("{key} is recorded")),
-        _ => panic!("a recorded line is an object"),
-    }
-}
-
-/// Runs the recorder into a file outside the repository and returns its lines.
-fn record() -> Vec<Json> {
-    let root = repository();
-    let out = env::temp_dir().join(format!("mintswarm-runner-msw-vcs-{}.jsonl", process::id()));
-    let run = Command::new("python3")
-        .arg("-I")
-        .arg("-B")
-        .arg(root.join("crates/runner/tests/fixtures/msw-vcs-record.py"))
-        .arg(root.join(".mintswarm/dogfood/msw-vcs-selftest.py"))
-        .arg(BIN)
-        .arg(&out)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output()
-        .expect("python3 runs msw-vcs-record.py");
-    let recorded = fs::read_to_string(&out);
-    let _ = fs::remove_file(&out);
-    assert!(
-        run.status.success(),
-        "msw-vcs-record.py failed: {}\n{}",
-        run.status,
-        String::from_utf8_lossy(&run.stderr)
-    );
-    recorded
-        .expect("msw-vcs-record.py wrote its output")
-        .lines()
-        .map(|line| json::read(line).expect("each recorded line is JSON"))
-        .collect()
-}
-
-#[test]
-fn every_selftest_case_equals_the_shim() {
-    let mut lines = record();
-    let total = match lines.pop().as_ref().map(|last| field(last, "cases")) {
-        Some(Json::Int(total)) => usize::try_from(*total).expect("a count"),
-        other => panic!("the last line counts the cases, not {other:?}"),
-    };
-    let differing: Vec<String> = lines
-        .iter()
-        .filter(|line| field(line, "shim") != field(line, "rust"))
-        .map(|line| match field(line, "name") {
-            Json::String(name) => name.clone(),
-            other => format!("{other:?}"),
-        })
-        .collect();
-    assert!(differing.is_empty(), "differ from the shim: {differing:#?}");
-    assert_ne!(total, 0);
-    assert_eq!(lines.len(), total);
-}
-
-/// Fixture git on the store, with no configuration from the system or the user.
-fn git(store: &Path, args: &[&str], input: &str, date: &str) -> String {
+/// Fixture git on `repo`, with no configuration from the system or the user, fixed identities
+/// and `date` as the author and committer date.
+fn git(repo: &GitDir<'_>, args: &[&str], input: &str, date: &str) -> String {
     use std::io::Write;
-    let mut child = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .env_clear()
-        .env("PATH", env::var_os("PATH").unwrap_or_default())
+        .env("PATH", env::var_os("PATH").unwrap_or_default());
+    match repo {
+        GitDir::Bare(store) => {
+            command.env("GIT_DIR", store);
+        }
+        GitDir::WorkTree(dir) => {
+            command
+                .env("GIT_DIR", dir.join(".git"))
+                .env("GIT_WORK_TREE", dir)
+                .current_dir(dir);
+        }
+    }
+    let mut child = command
         .envs([
-            ("GIT_DIR", store.to_str().expect("a UTF-8 store path")),
             ("GIT_CONFIG_NOSYSTEM", "1"),
             ("GIT_CONFIG_GLOBAL", "/dev/null"),
             ("LC_ALL", "C"),
@@ -123,6 +89,252 @@ fn git(store: &Path, args: &[&str], input: &str, date: &str) -> String {
         .to_owned()
 }
 
+/// What a tool run gave.
+#[derive(Debug, PartialEq)]
+struct Ran {
+    stdout: String,
+    stderr: String,
+    code: Option<i32>,
+}
+
+/// The expected run: `stdout`, nothing on stderr and exit 0.
+fn ok(stdout: &str) -> Ran {
+    Ran {
+        stdout: stdout.to_owned(),
+        stderr: String::new(),
+        code: Some(0),
+    }
+}
+
+/// The expected refusal: nothing on stdout, `stderr` and `code`.
+fn refused(stderr: &str, code: i32) -> Ran {
+    Ran {
+        stdout: String::new(),
+        stderr: stderr.to_owned(),
+        code: Some(code),
+    }
+}
+
+/// A work tree whose history is a root `R` (`a.txt`, `dir/c.txt`), a main-line base `B` that adds
+/// `main.txt`, and a job line from `R`: `H1` changes `a.txt` and adds `b.txt`, and `H` changes
+/// `dir/c.txt`. `H` is checked out and `vcs.json` names `B` as the base.
+struct Worktree {
+    dir: tempfile::TempDir,
+    r: String,
+    b: String,
+    h1: String,
+    h: String,
+}
+
+impl Worktree {
+    fn new() -> Worktree {
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let root = dir.path();
+        let repo = GitDir::WorkTree(root);
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("the parent directory");
+            fs::write(path, text).expect("a file");
+        };
+        let commit = |paths: &[&str], subject: &str, date: &str| {
+            let mut add = vec!["add", "--"];
+            add.extend(paths);
+            git(&repo, &add, "", date);
+            git(&repo, &["commit", "-q", "-m", subject], "", date);
+            git(&repo, &["rev-parse", "HEAD"], "", date)
+        };
+        git(
+            &repo,
+            &["init", "-q", "-b", "main"],
+            "",
+            "2026-01-01T00:00:00Z",
+        );
+        write("a.txt", "a\n");
+        write("dir/c.txt", "c\n");
+        let r = commit(&["a.txt", "dir/c.txt"], "root", "2026-01-01T00:00:00Z");
+        write("main.txt", "main\n");
+        let b = commit(&["main.txt"], "main: add main", "2026-01-02T00:00:00Z");
+        git(
+            &repo,
+            &["checkout", "-q", "-b", "job", &r],
+            "",
+            "2026-01-03T00:00:00Z",
+        );
+        write("a.txt", "a\nmore\n");
+        write("b.txt", "b\n");
+        let h1 = commit(
+            &["a.txt", "b.txt"],
+            "job: edit a, add b",
+            "2026-01-03T00:00:00Z",
+        );
+        write("dir/c.txt", "c\nmore\n");
+        let h = commit(&["dir/c.txt"], "job: edit c", "2026-01-04T10:30:00Z");
+        let worktree = Worktree { dir, r, b, h1, h };
+        worktree.vcs_json(Some(&format!("{{\"base\": \"{}\"}}", worktree.b)));
+        worktree
+    }
+
+    /// Writes `.mintswarm/job/inputs/vcs.json` with `text`, or removes it.
+    fn vcs_json(&self, text: Option<&str>) {
+        let path = self.dir.path().join(".mintswarm/job/inputs/vcs.json");
+        match text {
+            Some(text) => {
+                fs::create_dir_all(path.parent().expect("a parent")).expect("the inputs");
+                fs::write(path, text).expect("vcs.json");
+            }
+            None => fs::remove_file(path).expect("vcs.json is removed"),
+        }
+    }
+
+    /// `BIN tool msw-vcs argv` in the work tree.
+    fn run(&self, argv: &[&str]) -> Ran {
+        let output = Command::new(BIN)
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(self.dir.path())
+            .arg("tool")
+            .arg("msw-vcs")
+            .args(argv)
+            .output()
+            .expect("the tool runs");
+        Ran {
+            stdout: String::from_utf8(output.stdout).expect("UTF-8 stdout"),
+            stderr: String::from_utf8(output.stderr).expect("UTF-8 stderr"),
+            code: output.status.code(),
+        }
+    }
+}
+
+#[test]
+fn log_lists_the_commits_and_their_paths() {
+    let w = Worktree::new();
+    let (r, b, h1, h) = (&w.r, &w.b, &w.h1, &w.h);
+    let job_c = format!(
+        "commit {h}\nparent {h1}\nauthor Ada Author <ada@example.invalid>\n\
+         date 2026-01-04T10:30:00Z\nsubject job: edit c\npath M dir/c.txt\n"
+    );
+    assert_eq!(
+        w.run(&["log"]),
+        ok(&format!(
+            "{job_c}\ncommit {h1}\nparent {r}\nauthor Ada Author <ada@example.invalid>\n\
+             date 2026-01-03T00:00:00Z\nsubject job: edit a, add b\npath M a.txt\npath A b.txt\n"
+        ))
+    );
+    assert_eq!(
+        w.run(&["log", "base"]),
+        ok(&format!(
+            "commit {b}\nparent {r}\nauthor Ada Author <ada@example.invalid>\n\
+             date 2026-01-02T00:00:00Z\nsubject main: add main\npath A main.txt\n\n\
+             commit {r}\nauthor Ada Author <ada@example.invalid>\n\
+             date 2026-01-01T00:00:00Z\nsubject root\npath A a.txt\npath A dir/c.txt\n"
+        ))
+    );
+    assert_eq!(w.run(&["log", "merge-base..head", "--", "dir"]), ok(&job_c));
+    assert_eq!(w.run(&["log", "head..head"]), ok(""));
+}
+
+#[test]
+fn diff_gives_each_form() {
+    let w = Worktree::new();
+    let a_patch = "diff --git a/a.txt b/a.txt\n\
+                   index 78981922613b2afb6025042ff6bd878ac1994e85..\
+                   d49c2e721b44b101b9b65c1e2847063a0f0c53b9 100644\n\
+                   --- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n a\n+more\n";
+    assert_eq!(
+        w.run(&["diff", "--job"]),
+        ok(&format!(
+            "{a_patch}diff --git a/b.txt b/b.txt\nnew file mode 100644\n\
+             index 0000000000000000000000000000000000000000..\
+             61780798228d17af2d34fce4cfbdf35556832472\n\
+             --- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+b\n\
+             diff --git a/dir/c.txt b/dir/c.txt\n\
+             index f2ad6c76f0115a6ba5b00456a849810e7ec0af20..\
+             fcfcb6951794d32a501226b5eff692d86508bb18 100644\n\
+             --- a/dir/c.txt\n+++ b/dir/c.txt\n@@ -1 +1,2 @@\n c\n+more\n"
+        ))
+    );
+    assert_eq!(
+        w.run(&["diff", "--numstat", "--job"]),
+        ok("1\t0\ta.txt\n1\t0\tb.txt\n1\t0\tdir/c.txt\n")
+    );
+    assert_eq!(
+        w.run(&["diff", "--name-only", "--job"]),
+        ok("a.txt\nb.txt\ndir/c.txt\n")
+    );
+    assert_eq!(
+        w.run(&["diff", "--raw", "--job"]),
+        ok(":100644 100644 78981922613b2afb6025042ff6bd878ac1994e85 \
+            d49c2e721b44b101b9b65c1e2847063a0f0c53b9 M\ta.txt\n\
+            :000000 100644 0000000000000000000000000000000000000000 \
+            61780798228d17af2d34fce4cfbdf35556832472 A\tb.txt\n\
+            :100644 100644 f2ad6c76f0115a6ba5b00456a849810e7ec0af20 \
+            fcfcb6951794d32a501226b5eff692d86508bb18 M\tdir/c.txt\n")
+    );
+    assert_eq!(w.run(&["diff", "base", "head", "--", "a.txt"]), ok(a_patch));
+}
+
+#[test]
+fn show_gives_the_commit_a_file_and_a_tree() {
+    let w = Worktree::new();
+    let (h1, h) = (&w.h1, &w.h);
+    assert_eq!(
+        w.run(&["show", "head"]),
+        ok(&format!(
+            "commit {h}\nparent {h1}\nauthor Ada Author <ada@example.invalid>\n\
+             date 2026-01-04T10:30:00Z\nsubject job: edit c\npath M dir/c.txt\n\n    job: edit c\n"
+        ))
+    );
+    assert_eq!(w.run(&["show", "head:a.txt"]), ok("a\nmore\n"));
+    assert_eq!(
+        w.run(&["show", "head:dir"]),
+        ok("100644 fcfcb6951794d32a501226b5eff692d86508bb18\tdir/c.txt\n")
+    );
+}
+
+#[test]
+fn an_unknown_revision_exits_3() {
+    let w = Worktree::new();
+    let missing = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(
+        w.run(&["show", missing]),
+        refused(
+            &format!("msw-vcs: unknown revision or path: {missing}\n"),
+            3
+        )
+    );
+}
+
+#[test]
+fn a_missing_or_invalid_job_input_exits_4() {
+    let w = Worktree::new();
+    w.vcs_json(None);
+    assert_eq!(
+        w.run(&["log"]),
+        refused(
+            "msw-vcs: missing job input .mintswarm/job/inputs/vcs.json\n",
+            4
+        )
+    );
+    w.vcs_json(Some("[]"));
+    assert_eq!(
+        w.run(&["log"]),
+        refused(
+            "msw-vcs: invalid job input .mintswarm/job/inputs/vcs.json\n",
+            4
+        )
+    );
+    w.vcs_json(Some("{\"base\": \"main\"}"));
+    assert_eq!(
+        w.run(&["log"]),
+        refused(
+            "msw-vcs: base in .mintswarm/job/inputs/vcs.json is not a full commit id\n",
+            4
+        )
+    );
+}
+
 struct Discard;
 
 impl RequestSink for Discard {
@@ -143,19 +355,29 @@ fn the_client_answers_with_only_its_path() {
 
     let date = "2026-01-02T00:00:00Z";
     let tree = |name: &str, data: &str| {
-        let blob = git(&path, &["hash-object", "-w", "--stdin"], data, date);
+        let blob = git(
+            &GitDir::Bare(&path),
+            &["hash-object", "-w", "--stdin"],
+            data,
+            date,
+        );
         git(
-            &path,
+            &GitDir::Bare(&path),
             &["mktree"],
             &format!("100644 blob {blob}\t{name}\n"),
             date,
         )
     };
     let base_tree = tree("a.txt", "a\n");
-    let base = git(&path, &["commit-tree", &base_tree, "-m", "base"], "", date);
+    let base = git(
+        &GitDir::Bare(&path),
+        &["commit-tree", &base_tree, "-m", "base"],
+        "",
+        date,
+    );
     let head_tree = tree("b.txt", "b\n");
     let head = git(
-        &path,
+        &GitDir::Bare(&path),
         &["commit-tree", &head_tree, "-p", &base, "-m", "job: add b"],
         "",
         "2026-01-03T00:00:00Z",

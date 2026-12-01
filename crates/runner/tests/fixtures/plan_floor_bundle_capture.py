@@ -25,12 +25,8 @@ valid both for `floor.py` and for the repository config schema the Rust floor lo
 It reads `.mintswarm/dogfood/` and never modifies it; it needs git and yq. Run it with
 PYTHONDONTWRITEBYTECODE=1. Two runs write the same bytes.
 
-`src/exec/git/tests/bundle.rs` runs it into a temporary file and fails when the committed fixture differs.
-Refresh the fixture whenever `floor.py` changes:
-
-    PYTHONDONTWRITEBYTECODE=1 python3 crates/runner/tests/fixtures/plan_floor_bundle_capture.py \\
-        crates/runner/tests/fixtures/plan_floor_bundle.jsonl
-    cargo test -p mintswarm-runner plan_floor
+No crate test runs it any more: the committed `tests/fixtures/plan_floor_bundle.jsonl` is the Rust
+tests' frozen expected output.
 """
 
 import json

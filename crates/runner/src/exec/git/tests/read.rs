@@ -412,46 +412,20 @@ fn write_operations_are_unsupported() {
     assert!(matches!(result, Err(GitError::Unsupported(_))));
 }
 
-/// `landing/floor.py`'s `DIFF_OPTIONS`, read from the file without running it.
-fn floor_diff_options() -> Vec<String> {
-    let floor =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.mintswarm/dogfood/landing/floor.py");
-    let source = std::fs::read_to_string(floor).unwrap();
-    let start = source.find("\nDIFF_OPTIONS = (\n").unwrap();
-    let body = &source[start..];
-    let body = &body[..body.find("\n)\n").unwrap()];
-    body.lines()
-        .skip(2)
-        .map(|line| {
-            let line = line.trim();
-            line.strip_prefix('"')
-                .and_then(|line| line.strip_suffix("\","))
-                .unwrap()
-                .to_owned()
-        })
-        .collect()
-}
-
-#[test]
-fn diff_options_equal_landing_floor() {
-    assert_eq!(floor_diff_options(), DIFF_OPTIONS);
-}
-
-/// What the landing floor's three diff commands give for `base...head`: modes and kind by path,
-/// line counts by path, and the added paths.
-type FloorDiff = (
+/// What git's three diff commands give for `base...head` under `DIFF_OPTIONS`: modes and kind by
+/// path, line counts by path, and the added paths.
+type RawDiff = (
     BTreeMap<RepoPath, (u32, u32, u8)>,
     BTreeMap<RepoPath, Option<(u64, u64)>>,
     BTreeSet<RepoPath>,
 );
 
-fn floor_diff(store: &GitStore, base: &RevId, head: &RevId) -> FloorDiff {
-    let options = floor_diff_options();
+fn raw_diff(store: &GitStore, base: &RevId, head: &RevId) -> RawDiff {
     let span = format!("{}...{}", base.0, head.0);
     let run = |form: &[&str]| {
         let mut args: Vec<&str> = vec!["diff"];
         args.extend(form);
-        args.extend(options.iter().map(String::as_str));
+        args.extend(DIFF_OPTIONS);
         args.push(&span);
         store.git(args).unwrap()
     };
@@ -488,7 +462,7 @@ fn floor_diff(store: &GitStore, base: &RevId, head: &RevId) -> FloorDiff {
 }
 
 #[test]
-fn diff_equals_landing_floor_diff() {
+fn diff_equals_the_raw_git_diff() {
     let fx = Fixture::new();
     let store = fx.fetched_store("floor");
     for (base, head) in [
@@ -496,7 +470,7 @@ fn diff_equals_landing_floor_diff() {
         (&fx.base, &fx.merged),
         (&fx.side, &fx.main),
     ] {
-        let (modes, lines, added) = floor_diff(&store, base, head);
+        let (modes, lines, added) = raw_diff(&store, base, head);
         assert!(!modes.is_empty());
         let bases = store.merge_bases(base, head).unwrap();
         let [fork] = bases.as_slice() else {

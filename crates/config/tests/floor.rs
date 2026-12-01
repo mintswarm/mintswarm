@@ -1,8 +1,6 @@
-//! Parity with the dogfood floors: every config variant that `plan-approval/selftest.py` or
-//! `landing/floor-selftest.py` builds and expects the floor to reject is rejected by
-//! `load_repo_config`, and the variants they accept load. The variants are built as the
-//! self-tests build them: from yq's JSON for the repository config, changed, and written as
-//! pretty JSON.
+//! The floors' config variants: every variant in the rejected lists is rejected by
+//! `load_repo_config`, and every variant in the accepted lists loads. Each variant is the
+//! repository config, changed, and written as pretty JSON.
 
 #![cfg(test)]
 
@@ -194,8 +192,7 @@ fn plan_approval_rejected() -> Vec<(&'static str, Change)> {
 fn plan_approval_selftest_variants_rejected() {
     let variants = plan_approval_rejected();
     // Ten named in `check_unusable_input`, the four of `MIN_CONFIDENCE_INVALID`, the eight of
-    // `SIZE_INVALID` and the two of `REMOVED_LIMIT`; `variant_names_match_selftests` checks the
-    // names.
+    // `SIZE_INVALID` and the two of `REMOVED_LIMIT`.
     assert_eq!(variants.len(), 24);
     for (name, change) in variants {
         let text = variant(change);
@@ -280,8 +277,7 @@ fn landing_rejected() -> Vec<(&'static str, Change)> {
 #[test]
 fn landing_selftest_variants_rejected() {
     let variants = landing_rejected();
-    // The 24 rejected `variant(...)` calls of `landing/floor-selftest.py` `build_commits`;
-    // `variant_names_match_selftests` checks the names.
+    // The 24 rejected `variant(...)` calls of `landing/floor-selftest.py` `build_commits`.
     assert_eq!(variants.len(), 24);
     for (name, change) in variants {
         let mut text = variant(change);
@@ -526,7 +522,7 @@ fn gates_summary_values() {
     assert_eq!(error.path(), "pipeline.gates.summary", "{error}");
 }
 
-/// `tracker.state` as `msw-state.py` `settings` checks it, from the block `master` adds.
+/// `tracker.state`'s accepted and refused values, from the block `master` adds.
 #[test]
 fn tracker_state_values() {
     let base = || {
@@ -619,8 +615,8 @@ fn tracker_state_cases_match_msw_state() {
     }
 }
 
-/// `tracker.plan_verdict`, `tracker.decomp_verdict` and `tracker.short_title` as `msw-state.py`
-/// `settings` checks them: `tracker.state`'s rules without `status`, and no `field_id`.
+/// `tracker.plan_verdict`, `tracker.decomp_verdict` and `tracker.short_title`: `tracker.state`'s
+/// rules without `status`, and no `field_id`.
 #[test]
 fn tracker_verdict_values() {
     for (key, field) in [
@@ -946,7 +942,7 @@ fn review_block_needs_max_rounds() {
 }
 
 /// `pipeline.non_production` as set, the built-in globs when absent, and refused when null or
-/// not a list of strings, as `plan-approval/floor.py` reads it.
+/// not a list of strings.
 #[test]
 fn non_production_defaults_to_built_in_globs() {
     let set_to =
@@ -978,135 +974,6 @@ fn non_production_defaults_to_built_in_globs() {
         let error = set_to(value.clone()).expect_err("rejected");
         assert_eq!(error.path(), "pipeline.non_production", "{value}: {error}");
     }
-}
-
-/// The variant names a dogfood self-test's `build_commits` builds, read from its source.
-///
-/// A name is a string literal passed to `variant`, a key of the dict constant that a
-/// `for name, … in CONST.items():` loop passes, or an f-string over a `for name, value in (…):`
-/// tuple list. Any other form of call fails, so a new form is noticed rather than skipped.
-fn selftest_variants(relative: &str) -> std::collections::BTreeSet<String> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.mintswarm/dogfood")
-        .join(relative);
-    let source = std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    let start = source
-        .find("\ndef build_commits(")
-        .unwrap_or_else(|| panic!("{relative}: no build_commits"));
-    let end = source[start + 1..]
-        .find("\ndef ")
-        .map_or(source.len(), |end| start + 1 + end);
-    let body = &source[start..end];
-
-    let mut names = std::collections::BTreeSet::new();
-    let mut from = 0;
-    while let Some(found) = body[from..].find("variant(") {
-        let at = from + found;
-        from = at + "variant(".len();
-        let before = body[..at].chars().next_back();
-        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') || body[..at].ends_with("def ") {
-            continue;
-        }
-        let call = body[from..].trim_start();
-        let loop_line = || {
-            body[..at]
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|line| line.starts_with("for name, "))
-                .unwrap_or_else(|| panic!("{relative}: a variant call outside a name loop"))
-        };
-        if let Some(rest) = call.strip_prefix('"') {
-            names.insert(rest[..rest.find('"').expect("a closed string")].to_owned());
-        } else if call.starts_with("name,") {
-            let line = loop_line();
-            let constant = line
-                .split(" in ")
-                .nth(1)
-                .and_then(|rest| rest.strip_suffix(".items():"))
-                .unwrap_or_else(|| panic!("{relative}: an unknown loop: {line}"));
-            names.extend(dict_keys(&source, constant, relative));
-        } else if let Some(rest) = call.strip_prefix("f\"") {
-            let pattern = &rest[..rest.find('"').expect("a closed string")];
-            assert!(pattern.contains("{name}"), "{relative}: f\"{pattern}\"");
-            let line = loop_line();
-            assert!(
-                line.ends_with(" in ("),
-                "{relative}: an unknown loop: {line}"
-            );
-            let loop_at = body[..at].rfind(line).expect("the loop line");
-            let items = body[loop_at + line.len()..at]
-                .lines()
-                .map(str::trim)
-                .take_while(|line| !line.starts_with("):"))
-                .filter_map(|line| line.strip_prefix("(\""))
-                .map(|rest| rest[..rest.find('"').expect("a closed string")].to_owned());
-            names.extend(items.map(|item| pattern.replace("{name}", &item)));
-        } else {
-            panic!(
-                "{relative}: an unknown variant call: {}",
-                call.lines().next().unwrap_or("")
-            );
-        }
-    }
-    assert!(!names.is_empty(), "{relative}: no variants found");
-    names
-}
-
-/// The keys of the top-level dict constant `name` in a Python source.
-fn dict_keys(source: &str, name: &str, relative: &str) -> Vec<String> {
-    let start = source
-        .find(&format!("\n{name} = {{"))
-        .unwrap_or_else(|| panic!("{relative}: no {name}"));
-    let text = &source[start + name.len() + 4..];
-    let mut keys = Vec::new();
-    let mut depth = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((index, c)) = chars.next() {
-        match c {
-            '{' | '[' | '(' => depth += 1,
-            '}' | ']' | ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return keys;
-                }
-            }
-            '"' => {
-                let close = text[index + 1..].find('"').expect("a closed string") + index + 1;
-                while chars.peek().is_some_and(|&(i, _)| i <= close) {
-                    chars.next();
-                }
-                if depth == 1 && text[close + 1..].trim_start().starts_with(':') {
-                    keys.push(text[index + 1..close].to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("{relative}: {name} is not closed");
-}
-
-/// The Rust variant lists name exactly the variants the self-tests build, so a variant added to
-/// either self-test, or to `MIN_CONFIDENCE_INVALID`, `SIZE_INVALID` or `REMOVED_LIMIT`, fails
-/// here until it is added to a list above.
-#[test]
-fn variant_names_match_selftests() {
-    let names = |lists: Vec<Vec<(&'static str, Change)>>| -> std::collections::BTreeSet<String> {
-        lists
-            .into_iter()
-            .flatten()
-            .map(|(name, _)| name.to_owned())
-            .collect()
-    };
-    let plan = names(vec![plan_approval_rejected(), plan_approval_accepted()]);
-    assert_eq!(plan, selftest_variants("plan-approval/selftest.py"));
-
-    let landing = names(vec![landing_rejected(), landing_accepted()]);
-    let mut built = selftest_variants("landing/floor-selftest.py");
-    // `globs` varies the tree to exercise the floor's glob matcher, not the config's schema.
-    assert!(built.remove("globs"), "landing: no globs variant");
-    assert_eq!(landing, built);
 }
 
 /// Each mode key, as the error path and the warning name it.

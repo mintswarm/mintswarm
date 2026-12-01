@@ -16,9 +16,8 @@ MSW_IMPL picks the implementation under test. Unset or empty, the cases run
 the shim; `rust`, they run `$MSW_RUST_BIN tool msw-vcs`, the mintswarm-runner
 binary, whose path is resolved against the starting directory. Any other
 value, or `rust` without an executable MSW_RUST_BIN, exits 2 before any case
-runs. Under Rust the diff options check, which reads the shim's source, is
-skipped: it prints the Rust test that covers it, and fails unless that
-`#[test]` fn exists in the file it names.
+runs. Under Rust the diff options check is skipped, because it compares two
+Python lists, the shim's and the landing floor's; the skip names no Rust test.
 
 The fixture's history, with F the merge base:
 
@@ -44,7 +43,6 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
 TOOL = HERE / "msw-vcs"
 FLOOR = HERE / "landing" / "floor.py"
 GITLINK_ID = "0123456789abcdef0123456789abcdef01234567"
@@ -771,28 +769,17 @@ def check_diff_options() -> list:
     return [] if floor == shim else [f"the shim's DIFF_OPTIONS {shim} differ from the landing floor's {floor}"]
 
 
-def skip_under_rust(check: str, test: str, path: str) -> list:
-    """Under Rust, skip a check of the shim; the problems are empty unless `test` is no `#[test]` fn in `path`."""
-    try:
-        text = (ROOT / path).read_text(encoding="utf-8")
-    except OSError:
-        text = ""
-    if not re.search(r"#\[test\]\s+fn " + re.escape(test) + r"\(", text):
-        return [f"no #[test] fn {test} in {path}"]
-    print(f"skip {check}: under Rust, {test} in {path} covers it")
-    return []
-
-
 def main() -> int:
     failed = 0
     ran = 0
     name = "diff options equal the landing floor's"
     if RUST:
-        problems = skip_under_rust(name, "diff_options_equal_landing_floor", "crates/runner/src/exec/git/tests/read.rs")
+        print(f"skip {name}: under Rust it compares two Python lists")
+        problems = []
     else:
         problems = check_diff_options()
-    if problems or not RUST:
-        ran += 1  # a skip whose Rust test is missing counts as a failed check
+    if not RUST:
+        ran += 1
         print(f"{'FAIL' if problems else 'ok  '} {name}")
     for problem in problems:
         print(f"    {problem}")

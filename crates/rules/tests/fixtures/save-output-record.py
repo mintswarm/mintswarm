@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record every save-output.py call that save-output-selftest.py makes, for the rules crate's parity test.
+"""Record every save-output.py call that save-output-selftest.py makes; no crate test runs it any more.
 
 Usage: save-output-record.py OUT
 
@@ -21,13 +21,11 @@ still exists:
 
 The last line is `{"unrecorded": [...], "failed": [...], "errored": [...]}`: the tests that made
 no save-output.py call, those whose assertions failed, and those that raised. A failing or
-erroring test does not fail the recording, and the calls it made are recorded; the parity tests
-fail on any test listed in `failed` or `errored`. Reads `.mintswarm/dogfood/` without modifying it
+erroring test does not fail the recording, and the calls it made are recorded; no crate test
+reads `failed` or `errored` any more. Reads `.mintswarm/dogfood/` without modifying it
 and writes only OUT and the self-test's own temporary directories.
 
-`tests/save_output.rs` runs it into a temporary file and replays every entry through
-`mintswarm_rules::output`; `crates/runner/tests/save_output.rs` replays them through
-`mintswarm-runner tool save-output`.
+No crate test runs it any more, and no committed file holds its output.
 """
 
 import importlib.util

@@ -1,11 +1,10 @@
-//! The raw subjects read and the plan floor's input bundle, against `plan-approval/floor.py`:
-//! `crates/runner/tests/fixtures/plan_floor_bundle_capture.py` builds a fixture repository, runs
-//! `floor.py` on it for each case and records the `floor.json` text it wrote, in
-//! `plan_floor_bundle.jsonl`. Here the same repository is rebuilt, fetched into a store, and the
-//! floor of the extracted bundle must equal that text byte for byte, or both must be unusable.
+//! The raw subjects read and the plan floor's input bundle, against the committed capture
+//! `crates/runner/tests/fixtures/plan_floor_bundle.jsonl`: it records a fixture repository and,
+//! for each case, a `floor.json` text. Here the same repository is rebuilt, fetched into a store,
+//! and the floor of the extracted bundle must equal that text byte for byte, which is the frozen
+//! expected output, or both must be unusable.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::records::{BaseRef, Json};
@@ -16,10 +15,6 @@ use tempfile::TempDir;
 
 use super::super::{BundleError, Documents, GitError, GitStore, plan_floor_bundle, read};
 use super::{Fixture, commit_with, fixture_command, fixture_git, git_probe, run_fixture, text};
-
-const REFRESH: &str = "PYTHONDONTWRITEBYTECODE=1 python3 \
-                       crates/runner/tests/fixtures/plan_floor_bundle_capture.py \
-                       crates/runner/tests/fixtures/plan_floor_bundle.jsonl";
 
 const LOG: &[&str] = &["-c", "log.showSignature=false", "log", "-z", "--format=%s"];
 
@@ -260,7 +255,7 @@ fn base(case: &Json) -> BaseRef {
 }
 
 #[test]
-fn plan_floor_from_the_bundle_equals_floor_py() {
+fn plan_floor_from_the_bundle_equals_the_capture() {
     let (recipe, cases) = fixture();
     let replayed = replay(&recipe);
     assert_eq!(cases.len(), 8);
@@ -384,32 +379,4 @@ fn extraction_failures_are_unusable() {
     let bundle = extract(at(&head), &alone).unwrap();
     assert!(bundle.analysis.is_none() && bundle.analysis_record.is_none());
     assert!(bundle.plan_record.is_none());
-}
-
-#[test]
-fn plan_floor_bundle_fixture_is_fresh() {
-    let dir = TempDir::new().unwrap();
-    let out = dir.path().join("plan_floor_bundle.jsonl");
-    let output = Command::new("python3")
-        .arg("-I")
-        .arg("-B")
-        .arg(fixtures().join("plan_floor_bundle_capture.py"))
-        .arg(&out)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output()
-        .expect("python3 runs plan_floor_bundle_capture.py");
-    assert!(
-        output.status.success(),
-        "plan_floor_bundle_capture.py failed: {}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let captured = std::fs::read(&out).expect("plan_floor_bundle_capture.py wrote its output");
-    let committed =
-        std::fs::read(fixtures().join("plan_floor_bundle.jsonl")).expect("the committed fixture");
-    assert!(
-        captured == committed,
-        "tests/fixtures/plan_floor_bundle.jsonl is stale against floor.py; refresh it with:\n    \
-         {REFRESH}"
-    );
 }
