@@ -223,7 +223,7 @@ Every push, PR, issue and artifact the session makes as the runner goes through 
 2. **Open the PR** as a draft with `tool pr open`, never with `gh pr create`, run through `runner-at-base.sh` (`.mintswarm/dogfood/README.md`, "Running a ported tool") with a bee token minted into `MSW_TOKEN` in the same shell:
 
    ```
-   MSW_TOKEN="$(.mintswarm/dogfood/github/mint-token.sh token '{"pull_requests":"write","issues":"write"}')" \
+   MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"pull_requests":"write","issues":"write"}')" \
      bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh pr open --repo mintswarm/mintswarm \
      --head mintswarm/<id>-<slug> --base <work branch> --title 'feat(<components>): …' --body-file <file> [--labels NAMES]
    ```
