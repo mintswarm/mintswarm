@@ -37,9 +37,10 @@
 //!    `restored <path>: …` line each, and re-stages the staged set. Files are put back also after
 //!    a failing formatter, which stops the run. The created files are removed first, so a file a
 //!    formatter put in place of a recorded file's directory does not block it. A directory a
-//!    formatter left where a recorded path was is never removed, so that path cannot be put back;
-//!    it does not stop the others: after them, and after the failing formatter's line if there is
-//!    one, one line names every path not put back, and the tool exits 2.
+//!    formatter left where an untracked or locally changed path was is never removed, so that path
+//!    cannot be put back; a path that matched the index is put back by `git checkout`. A path that
+//!    cannot be put back does not stop the others: after them, and after the failing formatter's
+//!    line if there is one, one line names every path not put back, and the tool exits 2.
 //! 7. In `--hook` mode the tool stops here: git makes the commit. Otherwise it runs
 //!    `git commit --no-verify` with the `-m` messages, or with `--no-edit` during a merge, the
 //!    bot identity's login and e-mail as author and committer.
