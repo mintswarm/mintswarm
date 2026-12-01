@@ -22,7 +22,9 @@ use mintswarm_proto::watch::v1::{
     watch_event, watch_service_client, watch_service_server,
 };
 use prost::Message;
-use prost_reflect::{DescriptorPool, FileDescriptor, MessageDescriptor};
+use prost_reflect::{
+    DescriptorPool, DynamicMessage, FileDescriptor, Kind, MapKey, MessageDescriptor, Value,
+};
 
 /// The package.
 const PACKAGE: &str = "mintswarm.watch.v1";
@@ -588,10 +590,18 @@ fn field_comment(full_name: &str, number: u32) -> String {
 }
 
 /// The names in `message`, its nested messages and enums included: its own,
-/// its fields', its oneofs' and its reserved names.
+/// its fields' names, JSON names, default values and type names, its oneofs'
+/// and its reserved names.
 fn message_names<'a>(message: &'a DescriptorProto, names: &mut Vec<&'a str>) {
     names.push(message.name());
-    names.extend(message.field.iter().map(|field| field.name()));
+    for field in &message.field {
+        names.extend([
+            field.name(),
+            field.json_name(),
+            field.default_value(),
+            field.type_name(),
+        ]);
+    }
     names.extend(message.oneof_decl.iter().map(|oneof| oneof.name()));
     names.extend(message.reserved_name.iter().map(String::as_str));
     for nested in &message.nested_type {
@@ -609,12 +619,116 @@ fn enum_names<'a>(enumeration: &'a EnumDescriptorProto, names: &mut Vec<&'a str>
     names.extend(enumeration.reserved_name.iter().map(String::as_str));
 }
 
+/// The text of every option set in `options`: each field's name, or each
+/// extension's full name, and its value, nested messages, lists and maps
+/// included, with enum values by name.
+fn option_texts(options: &DynamicMessage, texts: &mut Vec<String>) {
+    for (field, value) in options.fields() {
+        texts.push(field.name().to_owned());
+        value_texts(value, &field.kind(), texts);
+    }
+    for (extension, value) in options.extensions() {
+        texts.push(extension.full_name().to_owned());
+        value_texts(value, &extension.kind(), texts);
+    }
+}
+
+/// The text of the option value `value`, whose type is `kind`.
+fn value_texts(value: &Value, kind: &Kind, texts: &mut Vec<String>) {
+    match value {
+        Value::Bool(value) => texts.push(value.to_string()),
+        Value::I32(value) => texts.push(value.to_string()),
+        Value::I64(value) => texts.push(value.to_string()),
+        Value::U32(value) => texts.push(value.to_string()),
+        Value::U64(value) => texts.push(value.to_string()),
+        Value::F32(value) => texts.push(value.to_string()),
+        Value::F64(value) => texts.push(value.to_string()),
+        Value::String(value) => texts.push(value.clone()),
+        Value::Bytes(value) => texts.push(String::from_utf8_lossy(value).into_owned()),
+        Value::EnumNumber(number) => texts.push(
+            kind.as_enum()
+                .and_then(|enumeration| enumeration.get_value(*number))
+                .map_or_else(|| number.to_string(), |value| value.name().to_owned()),
+        ),
+        Value::Message(message) => option_texts(message, texts),
+        Value::List(values) => {
+            for value in values {
+                value_texts(value, kind, texts);
+            }
+        }
+        Value::Map(entries) => {
+            let value_kind = kind
+                .as_message()
+                .map(|entry| entry.map_entry_value_field().kind());
+            for (key, value) in entries {
+                texts.push(match key {
+                    MapKey::Bool(key) => key.to_string(),
+                    MapKey::I32(key) => key.to_string(),
+                    MapKey::I64(key) => key.to_string(),
+                    MapKey::U32(key) => key.to_string(),
+                    MapKey::U64(key) => key.to_string(),
+                    MapKey::String(key) => key.clone(),
+                });
+                value_texts(value, value_kind.as_ref().unwrap_or(kind), texts);
+            }
+        }
+    }
+}
+
+/// The text of every option set in the package file `name`: the file's own
+/// options and those of every message, field, oneof, enum, enum value,
+/// service and method in it. Options are read by reflection, so every option
+/// the descriptor pool resolves is covered, extensions such as
+/// `google.api.http` included; only an option whose extension the pool does
+/// not define stays an unknown field, which has no name to read.
+fn file_option_texts(name: &str) -> Vec<String> {
+    let mut texts = Vec::new();
+    let file = file(name);
+    option_texts(&file.options(), &mut texts);
+    let in_file = |file: FileDescriptor| file.name() == name;
+    for message in pool()
+        .all_messages()
+        .filter(|message| in_file(message.parent_file()))
+    {
+        option_texts(&message.options(), &mut texts);
+        for field in message.fields() {
+            option_texts(&field.options(), &mut texts);
+        }
+        for oneof in message.oneofs() {
+            option_texts(&oneof.options(), &mut texts);
+        }
+    }
+    for enumeration in pool()
+        .all_enums()
+        .filter(|enumeration| in_file(enumeration.parent_file()))
+    {
+        option_texts(&enumeration.options(), &mut texts);
+        for value in enumeration.values() {
+            option_texts(&value.options(), &mut texts);
+        }
+    }
+    for service in file.services() {
+        option_texts(&service.options(), &mut texts);
+        for method in service.methods() {
+            option_texts(&method.options(), &mut texts);
+        }
+    }
+    texts
+}
+
 /// Every identifier token of the package's files: the package name, the names
-/// of every message, field, oneof, enum, enum value, service and method, the
-/// reserved names, the imported file names, and every leading, trailing and
-/// detached comment.
+/// of every message, field, oneof, enum, enum value, service and method, each
+/// field's JSON name, default value and type name, each method's input and
+/// output types, the reserved names, the imported file names, every option
+/// name and value (see [`file_option_texts`]), and every leading, trailing
+/// and detached comment.
 fn package_tokens() -> Vec<String> {
+    let options: Vec<String> = [WATCH_PROTO, GITHUB_PROTO, COMMON_PROTO]
+        .into_iter()
+        .flat_map(file_option_texts)
+        .collect();
     let mut texts: Vec<&str> = vec![PACKAGE];
+    texts.extend(options.iter().map(String::as_str));
     for name in [WATCH_PROTO, GITHUB_PROTO, COMMON_PROTO] {
         let proto = pool()
             .file_descriptor_protos()
@@ -630,7 +744,9 @@ fn package_tokens() -> Vec<String> {
         }
         for service in &proto.service {
             texts.push(service.name());
-            texts.extend(service.method.iter().map(|method| method.name()));
+            for method in &service.method {
+                texts.extend([method.name(), method.input_type(), method.output_type()]);
+            }
         }
         let locations = proto
             .source_code_info

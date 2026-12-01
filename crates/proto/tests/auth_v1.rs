@@ -1,8 +1,8 @@
 //! The `mintswarm.auth.v1` contract (design #634, §5 and §13): its value
 //! sets, field shapes and HTTP annotations, checked against the embedded
-//! descriptor set through `mintswarm_proto::descriptor_pool`; the redaction of every `Secret` it holds; the
-//! exported tonic client and server; and `docs/architecture/authentication.md`
-//! against the contract.
+//! descriptor set through `mintswarm_proto::descriptor_pool`; the redaction
+//! of every `Secret` it holds; the exported tonic client and server; and
+//! `docs/architecture/authentication.md` against the contract.
 
 #![cfg(test)]
 
