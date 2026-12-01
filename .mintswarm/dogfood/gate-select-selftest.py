@@ -149,6 +149,8 @@ import json, os, subprocess, sys, time
 ctl = os.environ["GATE_SELECT_STUB_DIR"]
 with open(os.path.join(ctl, "tool.count"), "a") as count:
     count.write(" ".join(sys.argv[1:]) + "\\n")
+with open(os.path.join(ctl, "tool.env"), "w") as seen:
+    json.dump({{k: os.environ.get(k) for k in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_PREFIX")}}, seen)
 if os.environ.get("GATE_SELECT_STUB_TOOL_BLOCK") == "1":
     open(os.path.join(ctl, "tool.started"), "w").close()
     deadline = time.monotonic() + 300
@@ -1001,6 +1003,30 @@ def case_runner_writes_under_build(f: Case) -> None:
     expect((f.root / "target").is_dir(), "no shared target under build/runner-at-base")
 
 
+def case_git_local_env(f: Case) -> None:
+    # As under a pre-commit hook in a linked worktree: git's repository-local variables reach the
+    # tool unchanged, and none of the helper's own commands, nor the build, uses them.
+    linked = f.base / "linked"
+    f.git("worktree", "add", "-q", "--detach", str(linked), f.c[5])
+    gitdir = f.git("rev-parse", "--absolute-git-dir", cwd=linked).strip()
+    index = str(f.ctl / "hook-index")
+    local = {"GIT_DIR": gitdir, "GIT_INDEX_FILE": index, "GIT_PREFIX": ""}
+    commit = f.c[3]
+    args = ("--base", commit, "--head", commit, "--checkout", "some-tool")
+    for _ in range(2):
+        code, out, err = f.runner(*args, extra_env=local, cwd=linked).finish()
+        expect(code == 0, f"the helper exited {code}: {err!r}")
+        expect(stub_output(out)["commit"] == commit, f"built at {stub_output(out)['commit']}, expected {commit}")
+        seen = json.loads((f.ctl / "tool.env").read_text())
+        expect(seen == local, f"the tool saw {seen}, expected {local}")
+        expect(not os.path.exists(index), "the helper's own commands wrote the hook's index")
+    expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
+    src = linked / "build" / "runner-at-base" / commit / "src"
+    expect(f.git("rev-parse", "HEAD", cwd=src).strip() == commit, "src is not at the merge base")
+    f.git("worktree", "remove", "--force", str(src))
+    f.git("worktree", "remove", "--force", str(linked))
+
+
 CASES = [
     ("protocol", case_protocol),
     ("unknown-protocol", case_unknown_protocol),
@@ -1039,6 +1065,7 @@ CASES = [
     ("runner-writes-under-build", case_runner_writes_under_build),
     ("prune-in-gap", case_prune_in_gap),
     ("prune-in-gap-bounded", case_prune_in_gap_bounded),
+    ("git-local-env", case_git_local_env),
 ]
 
 
