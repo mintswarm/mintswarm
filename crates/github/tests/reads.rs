@@ -1402,6 +1402,8 @@ async fn a_summary_carries_exactly_its_fields() {
     issue["closed_at"] = "2026-11-27T11:00:00Z".into();
     issue["issue_dependencies_summary"] =
         serde_json::json!({ "blocked_by": 2, "total_blocked_by": 3 });
+    issue["sub_issues_summary"] =
+        serde_json::json!({ "total": 7, "completed": 4, "percent_completed": 57 });
     assert_eq!(
         summary(issue).await,
         IssueSummary {
@@ -1413,6 +1415,8 @@ async fn a_summary_carries_exactly_its_fields() {
             updated_at: "2026-11-26T09:50:00Z".to_owned(),
             closed_at: Some("2026-11-27T11:00:00Z".to_owned()),
             blocked_by: 3,
+            sub_issues: 7,
+            sub_issues_done: 4,
         }
     );
 }

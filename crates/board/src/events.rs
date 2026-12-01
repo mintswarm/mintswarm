@@ -211,6 +211,7 @@ mod tests {
             parent: None,
             blocked_by: Vec::new(),
             pr: None,
+            children: None,
             legs: Some(0),
             updated_at: AT.into(),
         }
@@ -227,6 +228,7 @@ mod tests {
             review_rounds,
             merged_at: merged.then(|| AT.to_owned()),
             checks: None,
+            conflicting: false,
         })
     }
 

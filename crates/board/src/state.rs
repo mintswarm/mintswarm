@@ -16,7 +16,7 @@ use mintswarm_github::{PullState, PullSummary};
 use crate::events::{Ids, Ring, derive};
 use crate::reconcile::{Listings, ReadPlan, Scope, Snapshot, item_of_branch};
 use crate::view::{
-    BoardView, Checks, ItemView, PrView, VERSION, component_names, pr_state, short_title,
+    BoardView, Checks, Children, ItemView, PrView, VERSION, component_names, pr_state, short_title,
 };
 
 /// The states whose entry hands an item to a person, each one leg.
@@ -53,6 +53,8 @@ pub struct Projection {
     open_prs: Option<u64>,
     /// Each open pull request's head commit and its checks, as last read.
     checks: BTreeMap<u64, (String, Checks)>,
+    /// Each open pull request's `mergeable`, as last read.
+    mergeable: BTreeMap<u64, Option<bool>>,
     ring: Ring,
     ids: Ids,
     generated_at: Option<String>,
@@ -72,6 +74,7 @@ impl Projection {
             merged_prs: None,
             open_prs: None,
             checks: BTreeMap::new(),
+            mergeable: BTreeMap::new(),
             ring: Ring::default(),
             ids: Ids::new(start),
             generated_at: None,
@@ -133,6 +136,11 @@ impl Projection {
             checks.entry(number).or_insert(read);
         }
         self.checks = checks;
+        let mut mergeable = shadow.mergeable;
+        for (number, read) in std::mem::take(&mut self.mergeable) {
+            mergeable.entry(number).or_insert(read);
+        }
+        self.mergeable = mergeable;
         self.stamp(now);
     }
 
@@ -188,6 +196,10 @@ impl Projection {
                 let settled = self.checks.get(&number).is_some_and(|(sha, checks)| {
                     *sha == pull.head_sha && checks.total > 0 && checks.completed == checks.total
                 });
+                if pull.state == PullState::Open && (scope.covers(number) || scope.reads_changed())
+                {
+                    plan.mergeable.insert(number);
+                }
                 if pull.state == PullState::Open
                     && (scope.covers(number)
                         || !settled && scope.reads_changed()
@@ -249,6 +261,9 @@ impl Projection {
             .map(|pull| pull.number.0)
             .collect::<BTreeSet<_>>();
         self.checks.retain(|number, _| open_pulls.contains(number));
+        self.mergeable.extend(reads.mergeable);
+        self.mergeable
+            .retain(|number, _| open_pulls.contains(number));
         self.reviews.extend(reads.reviews);
         self.reviews
             .retain(|number, _| listed_pulls.contains(number));
@@ -339,6 +354,10 @@ impl Projection {
                     .filter(|blocker| blocker.repository() == self.repository)
                     .map(|blocker| blocker.issue().0)
                     .collect(),
+                children: (issue.sub_issues > 0).then_some(Children {
+                    total: issue.sub_issues,
+                    done: issue.sub_issues_done.min(issue.sub_issues),
+                }),
                 pr: pull.map(|pull| PrView {
                     number: pull.number.0,
                     state: pr_state(pull),
@@ -349,6 +368,8 @@ impl Projection {
                         .get(&pull.number.0)
                         .filter(|(sha, _)| *sha == pull.head_sha)
                         .map(|(_, checks)| *checks),
+                    conflicting: pull.state == PullState::Open
+                        && self.mergeable.get(&pull.number.0) == Some(&Some(false)),
                 }),
                 legs,
                 updated_at: issue.updated_at.clone(),
@@ -465,6 +486,8 @@ mod tests {
             updated_at: format_utc_seconds(NOW),
             closed_at: None,
             blocked_by,
+            sub_issues: 0,
+            sub_issues_done: 0,
         }
     }
 

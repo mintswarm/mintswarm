@@ -11,7 +11,7 @@ use support::{
     comment_delivery, item, keys, kinds_of, numbers, sorted, time,
 };
 
-const ITEM_KEYS: [&str; 10] = [
+const ITEM_KEYS: [&str; 11] = [
     "number",
     "short_title",
     "state",
@@ -20,11 +20,19 @@ const ITEM_KEYS: [&str; 10] = [
     "parent",
     "blocked_by",
     "pr",
+    "children",
     "legs",
     "updated_at",
 ];
 
-const PR_KEYS: [&str; 5] = ["number", "state", "review_rounds", "merged_at", "checks"];
+const PR_KEYS: [&str; 6] = [
+    "number",
+    "state",
+    "review_rounds",
+    "merged_at",
+    "checks",
+    "conflicting",
+];
 
 #[tokio::test]
 async fn starts_and_turns_ready() {
@@ -133,7 +141,8 @@ async fn item_fields_and_key_sets() {
             "parent": 2,
             "blocked_by": [3],
             "pr": {"number": 10, "state": "open", "review_rounds": 2, "merged_at": null,
-                   "checks": {"total": 0, "completed": 0, "failed": 0}},
+                   "checks": {"total": 0, "completed": 0, "failed": 0}, "conflicting": false},
+            "children": null,
             "legs": null,
             "updated_at": time(NOW),
         })
@@ -152,6 +161,7 @@ async fn item_fields_and_key_sets() {
             "parent": null,
             "blocked_by": [],
             "pr": null,
+            "children": null,
             "legs": 0,
             "updated_at": time(NOW),
         })
@@ -161,7 +171,7 @@ async fn item_fields_and_key_sets() {
     assert_eq!(
         three["pr"],
         json!({"number": 11, "state": "merged", "review_rounds": 0,
-               "merged_at": time(NOW - 60), "checks": null})
+               "merged_at": time(NOW - 60), "checks": null, "conflicting": false})
     );
     assert_eq!(keys(&three["pr"]), sorted(&PR_KEYS));
 }
@@ -669,4 +679,34 @@ async fn checks_are_counted_and_announced() {
         (failed["failed"].as_u64(), failed["total"].as_u64()),
         (Some(2), Some(4))
     );
+}
+
+#[tokio::test]
+async fn children_and_conflicts_are_shown() {
+    let mut parent = Issue::new(1).state("implementing");
+    parent.children = (7, 3);
+    let mut conflicting = Pull::new(10, "mintswarm/2-x");
+    conflicting.mergeable = Some(false);
+    let world = World::with(
+        vec![
+            parent,
+            Issue::new(2).state("in review"),
+            Issue::new(3).state("in review"),
+        ],
+        vec![conflicting, Pull::new(11, "mintswarm/3-x")],
+    );
+    let board = Board::ready(&world, None).await;
+    let view = board.view().await;
+    assert_eq!(item(&view, 1)["children"], json!({"total": 7, "done": 3}));
+    assert_eq!(item(&view, 2)["children"], Value::Null);
+    assert_eq!(item(&view, 2)["pr"]["conflicting"], json!(true));
+    assert_eq!(item(&view, 3)["pr"]["conflicting"], json!(false));
+
+    // Mergeability changes with the base, not the pull request: a quiet poll reads it again.
+    let mut world = world;
+    world.pull(10).mergeable = Some(true);
+    board.reconcile(&world, NOW + 60).await;
+    board.running.handle.settled().await;
+    let view = board.view().await;
+    assert_eq!(item(&view, 2)["pr"]["conflicting"], json!(false));
 }

@@ -117,6 +117,9 @@ pub struct ReadPlan {
     pub reviews: BTreeSet<u64>,
     /// The open pull requests whose head's checks to read, each with its head commit.
     pub checks: BTreeMap<u64, String>,
+    /// The open pull requests whose mergeability to read: whether they conflict with their
+    /// base changes without any change to the pull request, so a poll reads every open one.
+    pub mergeable: BTreeSet<u64>,
     /// Whether to list the issues updated in the last [`RECENT_SECS`].
     pub recent: bool,
 }
@@ -144,6 +147,9 @@ pub struct Reads {
     /// Each read pull request's head commit and its checks, counted; a pull request whose read
     /// failed is left out.
     pub checks: BTreeMap<u64, (String, Checks)>,
+    /// Each read pull request's `mergeable`, `None` while GitHub computes it; a pull request
+    /// whose read failed is left out.
+    pub mergeable: BTreeMap<u64, Option<bool>>,
     /// The issues updated in the last [`RECENT_SECS`], and whether each is open.
     pub recent: BTreeMap<u64, bool>,
 }
@@ -365,6 +371,24 @@ impl Reader {
         .buffer_unordered(CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
+        let pulls = plan.mergeable.iter().copied().collect::<Vec<_>>();
+        let details = stream::iter(pulls.into_iter().map(|number| async move {
+            (number, self.reads.read_pull(token, PrNumber(number)).await)
+        }))
+        .buffer_unordered(CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        for (number, detail) in details {
+            // Shown, never acted on: a failed read keeps the last answer.
+            match detail {
+                Ok(detail) => {
+                    reads.mergeable.insert(number, detail.mergeable);
+                }
+                Err(error) => {
+                    tracing::warn!(pr = number, %error, "the pull request read failed");
+                }
+            }
+        }
         for (number, sha, runs) in checks {
             // Checks are shown, never acted on: a failed read leaves the last count in place.
             match runs {

@@ -88,6 +88,8 @@ pub struct Issue {
     pub parent: Option<u64>,
     /// Its blockers in the board's repository; each one's state is its own issue's.
     pub blockers: Vec<u64>,
+    /// Its sub-issue summary: `(total, completed)`.
+    pub children: (u64, u64),
 }
 
 impl Issue {
@@ -105,6 +107,7 @@ impl Issue {
             short_title: None,
             parent: None,
             blockers: Vec::new(),
+            children: (0, 0),
         }
     }
 
@@ -143,6 +146,8 @@ pub struct Pull {
     pub reviews: Vec<String>,
     /// Its head's check runs: `(status, conclusion)`, such as `("completed", Some("success"))`.
     pub checks: Vec<(String, Option<String>)>,
+    /// GitHub's `mergeable`: `None` while it computes it.
+    pub mergeable: Option<bool>,
 }
 
 impl Pull {
@@ -158,6 +163,7 @@ impl Pull {
             updated_at: NOW,
             reviews: Vec::new(),
             checks: Vec::new(),
+            mergeable: Some(true),
         }
     }
 
@@ -341,6 +347,31 @@ impl World {
             );
         }
         for pull in &self.pulls {
+            routes.insert(
+                format!("GET {repo}/pulls/{}", pull.number),
+                (
+                    200,
+                    json!({
+                        "number": pull.number,
+                        "html_url": format!("https://github.com/octo/board/pull/{}", pull.number),
+                        "title": MARKER,
+                        "state": if pull.open { "open" } else { "closed" },
+                        "draft": pull.draft,
+                        "base": {"ref": "master"},
+                        "head": {"ref": pull.head, "sha": pull.sha(), "repo": null},
+                        "labels": [],
+                        "mergeable": pull.mergeable,
+                        "mergeable_state": match pull.mergeable {
+                            Some(true) => "clean",
+                            Some(false) => "dirty",
+                            None => "unknown",
+                        },
+                        "merged": pull.merged_at.is_some(),
+                        "merge_commit_sha": null,
+                        "changed_files": 1,
+                    }),
+                ),
+            );
             let runs = pull
                 .checks
                 .iter()
@@ -403,6 +434,7 @@ impl World {
             "updated_at": time(issue.updated_at),
             "closed_at": issue.closed_at.map(time),
             "issue_dependencies_summary": {"total_blocked_by": issue.blockers.len()},
+            "sub_issues_summary": {"total": issue.children.0, "completed": issue.children.1},
         })
     }
 }

@@ -58,6 +58,8 @@ pub struct ItemView {
     pub blocked_by: Vec<u64>,
     /// Its pull request.
     pub pr: Option<PrView>,
+    /// Its sub-issues, counted; `None` when it has none.
+    pub children: Option<Children>,
     /// The hand-offs to a person seen since start; `null` when the item was first seen past
     /// `queued` or `blocked`.
     pub legs: Option<u32>,
@@ -78,6 +80,18 @@ pub struct PrView {
     pub merged_at: Option<String>,
     /// Its head commit's checks, while it is open and once they have been read.
     pub checks: Option<Checks>,
+    /// Whether it conflicts with its base: GitHub's `mergeable` is `false`. False while it is
+    /// closed, before it is read, and while GitHub is still computing it.
+    pub conflicting: bool,
+}
+
+/// An item's sub-issues, counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Children {
+    /// How many there are.
+    pub total: u64,
+    /// How many are closed.
+    pub done: u64,
 }
 
 /// The latest check run of each name on a pull request's head commit, counted.

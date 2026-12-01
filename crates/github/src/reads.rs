@@ -248,6 +248,10 @@ pub struct IssueSummary {
     /// How many issues block it, from `issue_dependencies_summary.total_blocked_by`; 0 without
     /// the summary.
     pub blocked_by: u64,
+    /// How many sub-issues it has, from `sub_issues_summary.total`; 0 without the summary.
+    pub sub_issues: u64,
+    /// How many of them are closed, from `sub_issues_summary.completed`; 0 without the summary.
+    pub sub_issues_done: u64,
 }
 
 /// Reads of one repository with a token its caller passes in: GETs, and read-only GraphQL
@@ -854,6 +858,8 @@ fn map_issue_summary(body: &Value, endpoint: &str) -> Result<IssueSummary, ReadE
             "total_blocked_by",
             endpoint,
         )?,
+        sub_issues: summary_total_at(body, "sub_issues_summary", "total", endpoint)?,
+        sub_issues_done: summary_total_at(body, "sub_issues_summary", "completed", endpoint)?,
     })
 }
 

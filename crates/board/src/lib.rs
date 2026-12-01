@@ -277,7 +277,7 @@ const BATCH: usize = 20;
 
 /// `plan` split into batches of at most [`BATCH`] issues, the most recently updated first, so
 /// a long refresh (the first one reads every listed issue) shows active work within seconds.
-/// The first batch also carries every review and checks read and the recent listing; there is
+/// The first batch also carries every review, checks and mergeability read and the recent listing; there is
 /// always at least one batch.
 fn batches(listings: &Listings, plan: ReadPlan) -> Vec<ReadPlan> {
     let mut order = listings
@@ -302,6 +302,7 @@ fn batches(listings: &Listings, plan: ReadPlan) -> Vec<ReadPlan> {
     }
     batches[0].reviews = plan.reviews;
     batches[0].checks = plan.checks;
+    batches[0].mergeable = plan.mergeable;
     batches[0].recent = plan.recent;
     batches
 }
@@ -438,6 +439,8 @@ mod tests {
                     updated_at: (*updated_at).to_owned(),
                     closed_at: None,
                     blocked_by: *number % 2,
+                    sub_issues: 0,
+                    sub_issues_done: 0,
                 })
                 .collect(),
             pulls: Vec::new(),
@@ -462,6 +465,7 @@ mod tests {
                 .collect(),
             reviews: [7, 8].into(),
             checks: BTreeMap::new(),
+            mergeable: BTreeSet::new(),
             recent: true,
         };
         let batches = batches(&listings, plan.clone());
