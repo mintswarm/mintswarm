@@ -5,7 +5,7 @@
 
 use mintswarm_config::{
     AWAITING_APPROVAL, AWAITING_MERGE, PLAN_APPROVED, PLANNING, REQUIRED_OPTIONS, RepoConfig,
-    StateOption, StatusMode, load_repo_config,
+    StateOption, StatusMode, TrackerField, load_repo_config,
 };
 use mintswarm_domain::field::FieldSource;
 use serde_json::{Value, json};
@@ -215,4 +215,62 @@ fn approval_states_are_required() {
 fn missing_options_are_rejected() {
     let error = variant(|c| drop(state(c).remove("options"))).expect_err("no options");
     assert_eq!(error.path(), "tracker.state.options", "{error}");
+}
+
+fn short_title(config: &mut Value) -> &mut serde_json::Map<String, Value> {
+    config
+        .pointer_mut("/tracker/short_title")
+        .and_then(Value::as_object_mut)
+        .expect("tracker.short_title is a mapping")
+}
+
+#[test]
+fn the_short_title_block_gives_its_source() {
+    let config = load_repo_config(REPO_YAML).expect("the snapshot loads");
+    assert_eq!(
+        config.short_title(),
+        Some(&FieldSource::Field {
+            name: "msw-short-title".to_owned()
+        })
+    );
+    let config = variant(|c| {
+        let block = short_title(c);
+        block.insert("source".to_owned(), json!("labels"));
+        block.remove("field");
+    })
+    .expect("labels mode loads");
+    assert_eq!(
+        config.short_title(),
+        Some(&FieldSource::Labels {
+            label: "msw-short-title:{option}".to_owned()
+        })
+    );
+}
+
+#[test]
+fn an_absent_short_title_block_gives_none() {
+    let config = variant(|c| {
+        c.pointer_mut("/tracker")
+            .and_then(Value::as_object_mut)
+            .expect("tracker is a mapping")
+            .remove("short_title");
+    })
+    .expect("a config without tracker.short_title loads");
+    assert!(config.short_title().is_none());
+}
+
+#[test]
+fn field_names_map_to_their_roles() {
+    let state = TrackerField::from_name("state").expect("state has a role");
+    assert_eq!(state, TrackerField::State);
+    assert_eq!((state.name(), state.role()), ("state", "tracker.state"));
+    let short = TrackerField::from_name("short-title").expect("short-title has a role");
+    assert_eq!(short, TrackerField::ShortTitle);
+    assert_eq!(
+        (short.name(), short.role()),
+        ("short-title", "tracker.short_title")
+    );
+    for name in ["colour", "size", "plan-verdict", "State", "short_title", ""] {
+        assert_eq!(TrackerField::from_name(name), None, "{name:?}");
+    }
 }

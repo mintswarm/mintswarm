@@ -2,6 +2,7 @@
 //!
 //! The values live in `tracker.state.options` only. The eight names the pipeline itself sets
 //! are the constants here, the only Rust copy of any value; there is no enum of the values.
+//! [`TrackerField`] maps the field names `tool field` takes to the `tracker` blocks they write.
 
 use mintswarm_domain::field::{FieldRef, FieldSource};
 use serde_json::Value;
@@ -78,6 +79,43 @@ impl StateSettings {
     /// The option of exactly that name.
     pub fn option(&self, name: &str) -> Option<&StateOption> {
         self.options.iter().find(|option| option.name == name)
+    }
+}
+
+/// A tracker role a field name stands for, as `tool field <name>` names it: each name maps to
+/// one block of `tracker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackerField {
+    /// `state`, the block `tracker.state`.
+    State,
+    /// `short-title`, the block `tracker.short_title`.
+    ShortTitle,
+}
+
+impl TrackerField {
+    /// The role `name` stands for, matched exactly; `None` for any other name.
+    pub fn from_name(name: &str) -> Option<TrackerField> {
+        match name {
+            "state" => Some(TrackerField::State),
+            "short-title" => Some(TrackerField::ShortTitle),
+            _ => None,
+        }
+    }
+
+    /// The field's name, as [`from_name`](Self::from_name) takes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            TrackerField::State => "state",
+            TrackerField::ShortTitle => "short-title",
+        }
+    }
+
+    /// The key path of the role's block in the repository config.
+    pub fn role(self) -> &'static str {
+        match self {
+            TrackerField::State => "tracker.state",
+            TrackerField::ShortTitle => "tracker.short_title",
+        }
     }
 }
 

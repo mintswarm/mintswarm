@@ -278,6 +278,7 @@ pub struct RepoConfig {
     toolchain: Vec<String>,
     trust: Trust,
     state: Option<StateSettings>,
+    short_title: Option<FieldSource>,
     actions: ActionTable,
     activity_rules: Vec<ActivityRule>,
     tenets: Settings,
@@ -390,9 +391,14 @@ impl RepoConfig {
                 "tenets",
             ],
         )?;
-        let (trust, state, actions) = match top.get("tracker") {
+        let Tracker {
+            trust,
+            state,
+            short_title,
+            actions,
+        } = match top.get("tracker") {
             Some(tracker) => check_tracker(tracker, &root.key("tracker"), roles)?,
-            None => (Trust::default(), None, ActionTable::default()),
+            None => Tracker::default(),
         };
         let (components, parsed_components) =
             check_components(top.get("components"), &root.key("components"))?;
@@ -463,6 +469,7 @@ impl RepoConfig {
             toolchain,
             trust,
             state,
+            short_title,
             actions,
             activity_rules,
             tenets,
@@ -581,6 +588,11 @@ impl RepoConfig {
     /// `tracker.state`, `None` when it is absent.
     pub fn state(&self) -> Option<&StateSettings> {
         self.state.as_ref()
+    }
+
+    /// Where `tracker.short_title` lives on the tracker, `None` when the block is absent.
+    pub fn short_title(&self) -> Option<&FieldSource> {
+        self.short_title.as_ref()
     }
 
     /// `tracker.actions`, trusting no one with any action when absent.
@@ -759,11 +771,20 @@ fn check_metrics(value: Option<&Value>, path: &Path) -> Result<Vec<ActivityRule>
     }
 }
 
+/// What `tracker` gives the typed config; every part is empty when `tracker` is absent.
+#[derive(Default)]
+struct Tracker {
+    trust: Trust,
+    state: Option<StateSettings>,
+    short_title: Option<FieldSource>,
+    actions: ActionTable,
+}
+
 fn check_tracker(
     value: &Value,
     path: &Path,
     roles: &[&dyn RoleDescriptor],
-) -> Result<(Trust, Option<StateSettings>, ActionTable), Error> {
+) -> Result<Tracker, Error> {
     let tracker = mapping(value, path)?;
     known(
         tracker,
@@ -809,12 +830,16 @@ fn check_tracker(
         )?;
     }
     let state = match tracker.get("state") {
-        Some(state) => check_tracker_value(state, &path.key("state"), true)?,
+        Some(state) => check_tracker_value(state, &path.key("state"), true)?.1,
         None => None,
     };
+    let mut short_title = None;
     for key in ["plan_verdict", "decomp_verdict", "short_title"] {
-        if let Some(verdict) = tracker.get(key) {
-            check_tracker_value(verdict, &path.key(key), false)?;
+        if let Some(block) = tracker.get(key) {
+            let (source, _) = check_tracker_value(block, &path.key(key), false)?;
+            if key == "short_title" {
+                short_title = Some(source);
+            }
         }
     }
     if let Some(fields) = tracker.get("fields") {
@@ -828,7 +853,12 @@ fn check_tracker(
         Some(actions) => check_actions(actions, &path.key("actions"))?,
         None => ActionTable::default(),
     };
-    Ok((trust, state, actions))
+    Ok(Tracker {
+        trust,
+        state,
+        short_title,
+        actions,
+    })
 }
 
 /// `tracker.ingest`, built into a [`Trust`]. A missing `match` reads as `any`.
@@ -952,13 +982,13 @@ fn is_app_slug(app: &str) -> bool {
 /// `tracker.short_title`, checked as `msw-state.py` `settings` checks it. Fields are named only:
 /// their ids are resolved per account, so a `field_id` key is unknown here.
 ///
-/// `tracker.state` also takes `options`, and is built into [`StateSettings`]; the other blocks
-/// give `None`.
+/// Every block gives its [`FieldSource`]. `tracker.state` also takes `options`, and is built into
+/// [`StateSettings`]; the other blocks give `None` for it.
 fn check_tracker_value(
     value: &Value,
     path: &Path,
     with_status: bool,
-) -> Result<Option<StateSettings>, Error> {
+) -> Result<(FieldSource, Option<StateSettings>), Error> {
     let block = mapping(value, path)?;
     let keys: &[&str] = if with_status {
         &["source", "field", "label", "status", "options"]
@@ -995,25 +1025,28 @@ fn check_tracker_value(
             ));
         }
     };
-    if !with_status {
-        return Ok(None);
-    }
-    let status = match one_of("status", ["issue_status", "off"])? {
-        "issue_status" => StatusMode::IssueStatus,
-        _ => StatusMode::Off,
-    };
-    let options = check_options(block.get("options"), &path.key("options"))?;
     let source = match field {
         Some(name) => FieldSource::Field { name: name.clone() },
         None => FieldSource::Labels {
             label: label.clone(),
         },
     };
-    Ok(Some(StateSettings {
-        source,
-        status,
-        options,
-    }))
+    if !with_status {
+        return Ok((source, None));
+    }
+    let status = match one_of("status", ["issue_status", "off"])? {
+        "issue_status" => StatusMode::IssueStatus,
+        _ => StatusMode::Off,
+    };
+    let options = check_options(block.get("options"), &path.key("options"))?;
+    Ok((
+        source.clone(),
+        Some(StateSettings {
+            source,
+            status,
+            options,
+        }),
+    ))
 }
 
 /// `tracker.fields`: each `<role>` entry is checked through the registered descriptor of that
