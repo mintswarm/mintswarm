@@ -35,7 +35,8 @@ impl Context<'_> {
     pub fn gate(&self, gate: &RunGate) -> Gate {
         let declared = self.declarations.crates.get(&gate.name);
         let lib_only = gate.command.contains(LIB_PACKAGES);
-        let (run, reason, units) = self.decide(gate, declared, lib_only);
+        let per_crate = lib_only || gate.command.contains(PACKAGES);
+        let (run, reason, units) = self.decide(gate, declared, lib_only, per_crate);
         Gate {
             name: gate.name.clone(),
             command: expand(&gate.command, &units),
@@ -46,12 +47,20 @@ impl Context<'_> {
         }
     }
 
-    fn decide(&self, gate: &RunGate, declared: Option<&Crates>, lib_only: bool) -> Decision {
+    /// `per_crate` says whether the command at the tree holds a placeholder: only then does a
+    /// merge-base `crates: workspace` give a unit per crate.
+    fn decide(
+        &self,
+        gate: &RunGate,
+        declared: Option<&Crates>,
+        lib_only: bool,
+        per_crate: bool,
+    ) -> Decision {
         if self.mode == Mode::All {
             return whole(FULL_RUN.to_owned());
         }
         let workspace = match declared {
-            Some(Crates::Workspace) => self.graph,
+            Some(Crates::Workspace) if per_crate => self.graph,
             _ => None,
         };
         if let Some(path) = self.shared {
@@ -68,19 +77,28 @@ impl Context<'_> {
                 return self.every(workspace, lib_only, reason);
             }
         }
-        if let Some(decision) = declared.and_then(|crates| self.by_crates(crates, lib_only)) {
+        if let Some(decision) =
+            declared.and_then(|crates| self.by_crates(crates, lib_only, per_crate))
+        {
             return decision;
         }
         (false, NOT_AFFECTED.to_owned(), Vec::new())
     }
 
     /// Steps 2 and 4: every member, or every library member, of a `crates: workspace` gate with
-    /// the step's reason; one unit with no crate after a root `Cargo.toml` change or for any
-    /// other gate.
+    /// a placeholder, with the step's reason; one unit with no crate after a root `Cargo.toml`
+    /// change or for any other gate. A `{lib_packages}` gate of a workspace with no library
+    /// member does not run, whether or not the root `Cargo.toml` changed.
     fn every(&self, workspace: Option<&Graph>, lib_only: bool, reason: String) -> Decision {
-        let Some(graph) = workspace.filter(|_| !self.root_changed) else {
+        let Some(graph) = workspace else {
             return whole(reason);
         };
+        if lib_only && !graph.members().iter().any(|member| member.lib) {
+            return (false, NO_LIBRARY.to_owned(), Vec::new());
+        }
+        if self.root_changed {
+            return whole(reason);
+        }
         let units: Vec<Unit> = graph
             .members()
             .iter()
@@ -94,8 +112,9 @@ impl Context<'_> {
     }
 
     /// Step 5, and 5a: the affected crates that meet the merge-base `crates`, or `None` when none
-    /// is affected.
-    fn by_crates(&self, crates: &Crates, lib_only: bool) -> Option<Decision> {
+    /// is affected. A `crates: workspace` gate without a placeholder (`per_crate` false) has one
+    /// unit with no crate.
+    fn by_crates(&self, crates: &Crates, lib_only: bool, per_crate: bool) -> Option<Decision> {
         let graph = self.graph?;
         let affected = self.affected.as_deref()?;
         let changed_root = || format!("changed: {ROOT_MANIFEST}");
@@ -126,7 +145,12 @@ impl Context<'_> {
                     return Some((false, NO_LIBRARY.to_owned(), units));
                 }
                 let names: Vec<&str> = units.iter().filter_map(|u| u.krate.as_deref()).collect();
-                Some((true, affected_crates(&names), units))
+                let reason = affected_crates(&names);
+                if !per_crate {
+                    let units = vec![Unit::new(None, &reason)];
+                    return Some((true, reason, units));
+                }
+                Some((true, reason, units))
             }
             Crates::List(listed) => {
                 let names: Vec<&str> = listed

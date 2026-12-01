@@ -287,7 +287,10 @@ fn load_reports_the_tree() {
         message(b"gates: [unclosed"),
         "config: .mintswarm/config.yaml at the tree is not valid YAML"
     );
-    assert!(message(format!("{PIPELINE}bogus: 1\n").as_bytes()).starts_with("config: "));
+    assert!(
+        message(format!("{PIPELINE}bogus: 1\n").as_bytes())
+            .starts_with("config: .mintswarm/config.yaml at the tree: ")
+    );
 }
 
 // --- the coarse gate paths of the repository's config -------------------------------------------

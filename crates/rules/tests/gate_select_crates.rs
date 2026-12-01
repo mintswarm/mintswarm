@@ -584,6 +584,111 @@ fn a_paths_match_on_a_workspace_gate_runs_every_member() {
 }
 
 #[test]
+fn a_workspace_gate_without_a_placeholder_runs_once() {
+    // The merge base declares `crates: workspace`; the tree's command holds no placeholder.
+    let mut run = tree();
+    run[1].command = "cargo nextest run --no-tests=pass".to_owned();
+    let selection = try_select(
+        &run,
+        &["Cargo.lock"],
+        &declared(),
+        Some(&graph()),
+        &["crates/base/src/lib.rs"],
+        Mode::Diff,
+    )
+    .expect("a selection");
+    let test = by_name(&selection, "rust-test");
+    let reason = "affected crates: base, mid, quiet, tool, xtask";
+    assert_eq!(test.reason, reason);
+    assert_eq!(units(test), [(None, reason)]);
+    assert_eq!(
+        test.command.as_deref(),
+        Some("cargo nextest run --no-tests=pass")
+    );
+
+    let shared = "shared input changed: Cargo.lock";
+    let selection = try_select(
+        &run,
+        &["Cargo.lock"],
+        &declared(),
+        Some(&graph()),
+        &["Cargo.lock"],
+        Mode::Diff,
+    )
+    .expect("a selection");
+    assert_eq!(units(by_name(&selection, "rust-test")), [(None, shared)]);
+
+    run[1].paths = Some(strings(&["docs/**"]));
+    let selection = try_select(
+        &run,
+        &[],
+        &declared(),
+        Some(&graph()),
+        &["docs/guide.md"],
+        Mode::Diff,
+    )
+    .expect("a selection");
+    assert_eq!(
+        units(by_name(&selection, "rust-test")),
+        [(None, "affected: docs/guide.md matches docs/**")]
+    );
+}
+
+/// A workspace whose only member `x` has no library target.
+const NO_LIBRARY_MEMBER: &str = r#"{
+  "packages": [
+    {"name": "x", "id": "path+file:///r/crates/x#0.1.0", "manifest_path": "/r/crates/x/Cargo.toml",
+     "targets": [{"kind": ["bin"]}], "dependencies": []}
+  ],
+  "workspace_members": ["path+file:///r/crates/x#0.1.0"],
+  "workspace_root": "/r"
+}"#;
+
+#[test]
+fn a_lib_packages_gate_without_a_library_never_runs() {
+    let graph = Graph::from_metadata(NO_LIBRARY_MEMBER.as_bytes()).expect("a member graph");
+    let mut run = vec![
+        gate("whitespace", "check whitespace", None, None),
+        gate("rust-doc", RUST_DOC, None, Some(Crates::Workspace)),
+    ];
+    let base = declarations(&run, &[]);
+    // Step 2, with and without a root `Cargo.toml` change, and step 5 after one.
+    for changed in [
+        &["Cargo.lock"][..],
+        &["Cargo.lock", "Cargo.toml"],
+        &["Cargo.toml"],
+    ] {
+        let selection = try_select(
+            &run,
+            &["Cargo.lock"],
+            &base,
+            Some(&graph),
+            changed,
+            Mode::Diff,
+        )
+        .expect("a selection");
+        let doc = by_name(&selection, "rust-doc");
+        assert!(!doc.run, "{changed:?}");
+        assert_eq!(doc.reason, NO_LIBRARY, "{changed:?}");
+        assert_eq!(doc.command, None, "{changed:?}");
+    }
+    // Step 4 after a root `Cargo.toml` change.
+    run[1].paths = Some(strings(&["docs/**"]));
+    let selection = try_select(
+        &run,
+        &[],
+        &base,
+        Some(&graph),
+        &["Cargo.toml", "docs/guide.md"],
+        Mode::Diff,
+    )
+    .expect("a selection");
+    let doc = by_name(&selection, "rust-doc");
+    assert!(!doc.run);
+    assert_eq!(doc.reason, NO_LIBRARY);
+}
+
+#[test]
 fn a_full_run_needs_no_graph() {
     let selection =
         try_select(&tree(), &[], &declared(), None, &[], Mode::All).expect("a selection");
@@ -670,6 +775,18 @@ pipeline:
         Err(Error::Config(unusable)) => assert_eq!(
             unusable.message(),
             "config: .mintswarm/config.yaml at the merge base is not valid YAML"
+        ),
+        other => panic!("a config error, not {other:?}"),
+    }
+    let invalid = format!("{config}bogus: 1\n");
+    match load_at_merge_base(Some(invalid.as_bytes())) {
+        // Only our own prefix: the rest is the loader's wording.
+        Err(Error::Config(unusable)) => assert!(
+            unusable
+                .message()
+                .starts_with("config: .mintswarm/config.yaml at the merge base: "),
+            "{}",
+            unusable.message()
         ),
         other => panic!("a config error, not {other:?}"),
     }

@@ -275,7 +275,7 @@ impl From<Error> for Unusable {
 
 /// The config `bytes` read at the tree, loaded with `mintswarm_config`'s loader. A YAML failure
 /// is worded from its class alone, since its message may carry the parser's own text; a schema
-/// failure keeps the loader's wording.
+/// failure names the place and keeps the loader's wording after it.
 pub fn load(bytes: &[u8]) -> Result<RepoConfig, Error> {
     load_at(bytes, "the tree")
 }
@@ -299,7 +299,7 @@ fn load_at(bytes: &[u8], at: &str) -> Result<RepoConfig, Error> {
     load_repo_config(text).map_err(|error| {
         Error::Config(Unusable::new(match error {
             ConfigError::Yaml { .. } => format!("config: {CONFIG} at {at} is not valid YAML"),
-            ConfigError::Schema { .. } => format!("config: {error}"),
+            ConfigError::Schema { .. } => format!("config: {CONFIG} at {at}: {error}"),
         }))
     })
 }
