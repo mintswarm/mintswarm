@@ -21,8 +21,12 @@ existed when it started, then `<stub>.started.<n>`, which the cases wait on as h
 sleeps. Stub `cargo` writes $CARGO_TARGET_DIR/debug/mintswarm-runner, a stub tool that prints the
 commit it was built from, the content of `file.txt` at that commit, its working directory and its
 arguments on stdout, one fixed line on stderr, and exits with the code in `tool.exit` (0 when
-absent). When the run's environment sets GATE_SELECT_STUB_TOOL_BLOCK=1, the stub tool writes
-`tool.started` and waits for `tool.release`.
+absent); each call appends its arguments to `tool.count`. When the run's environment sets
+GATE_SELECT_STUB_TOOL_BLOCK=1, the stub tool writes `tool.started` and waits for `tool.release`.
+When it sets GATE_SELECT_STUB_TOOL_NEST to a helper's path, the stub tool, after its own lines,
+runs `bash <helper> --protocol 2` with its own `--base` and `--head`, with
+MSW_RUNNER_AT_BASE_BACKSTOP=5 and without GATE_SELECT_STUB_TOOL_NEST, so the nested call does not
+nest again, and prints `nested_exit=<code>` and `nested=<its stdout as JSON>`.
 
 The prune-in-gap cases also put a `python3` shim first on PATH, written once per run under
 <run>/shim. It passes every call to the real interpreter, but before a call that takes a merge
@@ -37,7 +41,9 @@ The cases cover gate-select.sh's protocols and refusals, and protocol 2: its too
 `--checkout`; `--cache DIR` and `--no-cache` reach the tool unchanged and in order, and `--base`
 is still read after `--no-cache`; a `src` with an untracked file, a modified tracked file or no
 worktree at all is added again under an installed binary without a second build, and a `src`
-that stays unclean ends in a failure that names it. They cover the
+that stays unclean ends in a failure that names it; and a protocol-2 helper nested in an outer
+`runner-at-base.sh --checkout gate-launch` run, as `tool gate-launch` runs it under run-gates.py,
+finishes without waiting when the outer run found `src` with an untracked file. They cover the
 helper's pass-through of any tool,
 default base of origin/<work branch>, refusals, shared and exclusive locks, bounded steps, crash
 leftovers and pruning. After each case the scratch repository shows nothing outside build/ in
@@ -138,9 +144,11 @@ os.replace(binary + ".new", binary)
 """
 
 TOOL_STUB = """#!{python}
-import json, os, sys, time
+import json, os, subprocess, sys, time
 
 ctl = os.environ["GATE_SELECT_STUB_DIR"]
+with open(os.path.join(ctl, "tool.count"), "a") as count:
+    count.write(" ".join(sys.argv[1:]) + "\\n")
 if os.environ.get("GATE_SELECT_STUB_TOOL_BLOCK") == "1":
     open(os.path.join(ctl, "tool.started"), "w").close()
     deadline = time.monotonic() + 300
@@ -148,6 +156,18 @@ if os.environ.get("GATE_SELECT_STUB_TOOL_BLOCK") == "1":
         time.sleep(0.01)
 sys.stdout.write("commit=@COMMIT@\\nsource=@SOURCE@\\ncwd=" + os.getcwd() + "\\nargs=" + json.dumps(sys.argv[1:]) + "\\n")
 sys.stderr.write("stub tool stderr\\n")
+nest = os.environ.get("GATE_SELECT_STUB_TOOL_NEST")
+if nest:
+    args = sys.argv[1:]
+    commits = []
+    for flag in ("--base", "--head"):
+        commits += [flag, args[args.index(flag) + 1]]
+    env = {{k: v for k, v in os.environ.items() if k != "GATE_SELECT_STUB_TOOL_NEST"}}
+    env["MSW_RUNNER_AT_BASE_BACKSTOP"] = "5"
+    inner = subprocess.run(
+        ["bash", nest, "--protocol", "2", *commits], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
+    )
+    sys.stdout.write("nested_exit=" + str(inner.returncode) + "\\nnested=" + json.dumps(inner.stdout.decode()) + "\\n")
 try:
     with open(os.path.join(ctl, "tool.exit")) as handle:
         code = int(handle.read())
@@ -506,6 +526,28 @@ def case_protocol_2_src_never_clean(f: Case) -> None:
     expect(last.startswith(expected), f"stderr: {err!r}")
     expect(b"was removed" not in err, f"a src never clean was reported as a removed binary: {err!r}")
     expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds, expected one")
+
+
+def case_nested_protocol_2(f: Case) -> None:
+    commit = f.c[5]
+    args = ["--base", commit, "--head", commit]
+    code, _, err = f.runner(*args, "some-tool").finish()
+    expect(code == 0, f"the installing run exited {code}: {err!r}")
+    src = f.mb(commit) / "src"
+    (src / "untracked.txt").write_text("new\n")
+    nest = {"GATE_SELECT_STUB_TOOL_NEST": str(HELPER)}
+    before = f.calls("tool")
+    code, out, err = f.runner(*args, "--checkout", "gate-launch", *args, extra_env=nest).finish()
+    expect(code == 0, f"the outer run exited {code}: {err!r}")
+    got = stub_output(out)
+    outer = got["args"]
+    expect(outer[:-1] == ["tool", "gate-launch", *args, "--checkout"], f"outer tool arguments {outer}")
+    expect(got["nested_exit"] == "0", f"the nested helper exited {got['nested_exit']}: {err!r}")
+    expect_checkout(f, stub_output(json.loads(got["nested"]).encode()), commit, args)
+    calls = f.calls("tool") - before
+    expect(calls == 2, f"the outer run called the stub tool {calls} times, expected two: one nested call")
+    expect(not (src / "untracked.txt").exists(), "the outer --checkout run kept the untracked file")
+    expect((f.calls("cargo"), f.calls("rustup")) == (1, 1), "an installed binary was built again")
 
 
 def case_refusals(f: Case) -> None:
@@ -966,6 +1008,7 @@ CASES = [
     ("protocol-2-cache-flags", case_protocol_2_cache_flags),
     ("protocol-2-readds-src", case_protocol_2_readds_src),
     ("protocol-2-src-never-clean", case_protocol_2_src_never_clean),
+    ("nested-protocol-2-under-checkout", case_nested_protocol_2),
     ("refusals", case_refusals),
     ("passthrough", case_passthrough),
     ("sigkill-release", case_sigkill_release),

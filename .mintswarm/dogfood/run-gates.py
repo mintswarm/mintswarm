@@ -15,13 +15,21 @@ runner prepared in .mintswarm/job/inputs/gates.json:
     run-gates.py --failures   the failed gates as plain text, for the gates agent
 
 Running the gates first deletes any stale report, then selects the gates the
-job's change can affect: it reads `base` from .mintswarm/job/inputs/vcs.json
-and runs `bash .mintswarm/dogfood/gate-select.sh --protocol 1 --base BASE
---head HEAD`, which prints each gate with `run` and `reason` (see
-crates/rules/src/gate_select.rs). A gate of the input that the document does
-not name runs. A missing or unusable vcs.json, or a selection that fails, does
-not parse or times out (SELECT_TIMEOUT_S, 3600 s), runs every gate; one
-`gate selection: ` line says which gates run, or why every gate does.
+job's change can affect through `mintswarm-runner tool gate-launch`, built at
+the merge base: it reads `base` from .mintswarm/job/inputs/vcs.json and runs
+`bash .mintswarm/dogfood/runner-at-base.sh --base BASE --head HEAD --checkout
+gate-launch --base BASE --head HEAD`, never with `--cache`. The tool runs the
+merge base's own gate selection helper, or selects every gate when the merge base has
+none it can run, and prints each gate with `run`, `reason` and `command`, its
+`{packages}` and `{lib_packages}` expanded (see crates/rules/src/gate_select.rs
+and crates/runner/src/tool/gate_launch.rs). Each selected gate runs the
+document's `command`. A missing or unusable vcs.json, or a launch that fails,
+times out (SELECT_TIMEOUT_S, 3600 s) or prints no selection, which includes a
+running gate without a command and a merge base whose runner has no
+`gate-launch`, runs every gate; so does a gate of the input that the document
+does not name. Such a gate runs the input's command with `{packages}` and
+`{lib_packages}` replaced by `--workspace`. One `gate selection: ` line says
+which gates run, or why every gate does.
 
 It then writes .mintswarm/job/outputs/gates.ctrf.json, a CTRF 0.3.0 report
 (https://ctrf.io): `results.tool.name` is `mintswarm-gates` and each gate of
@@ -128,7 +136,8 @@ from pathlib import Path
 JOB = Path(".mintswarm/job")
 INPUT = JOB / "inputs" / "gates.json"
 VCS = JOB / "inputs" / "vcs.json"
-GATE_SELECT = Path(".mintswarm/dogfood/gate-select.sh")
+RUNNER_AT_BASE = Path(".mintswarm/dogfood/runner-at-base.sh")
+PLACEHOLDERS = ("{packages}", "{lib_packages}")
 SELECT_TIMEOUT_S = 3600
 REPORT = JOB / "outputs" / "gates.ctrf.json"
 DEFAULT_TIMEOUT_S = 1800
@@ -249,8 +258,8 @@ def run_gate(gate: dict) -> dict:
     return test
 
 
-def select(gates: list) -> tuple:
-    """The selection for the job's change: ({name: (run, reason)}, None), or (None, why every gate runs)."""
+def select() -> tuple:
+    """The selection for the job's change: ({name: (run, reason, command)}, None), or (None, why every gate runs)."""
     try:
         base = json.loads(VCS.read_text(encoding="utf-8"))["base"]
         if not isinstance(base, str) or not base:
@@ -259,28 +268,38 @@ def select(gates: list) -> tuple:
         return None, f"no {VCS}"
     except (OSError, ValueError, KeyError, TypeError):
         return None, f"unusable {VCS}"
-    argv = ["bash", str(GATE_SELECT), "--protocol", "1", "--base", base, "--head", "HEAD"]
+    commits = ["--base", base, "--head", "HEAD"]
+    argv = ["bash", str(RUNNER_AT_BASE), *commits, "--checkout", "gate-launch", *commits]
     try:
         code, out, timed_out = run_in_session(
             argv, SELECT_TIMEOUT_S, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
     except OSError:
-        return None, "gate-select.sh did not run"
+        return None, "tool gate-launch did not run"
     if timed_out:
-        return None, f"gate-select.sh timed out after {seconds(SELECT_TIMEOUT_S)} s"
+        return None, f"tool gate-launch timed out after {seconds(SELECT_TIMEOUT_S)} s"
     if code != 0:
-        return None, f"gate-select.sh exited {code}"
+        return None, f"tool gate-launch exited {code}"
     try:
         document = json.loads(out)
         decided = {}
         for gate in document["gates"]:
-            name, runs, reason = gate["name"], gate["run"], gate["reason"]
+            name, runs, reason, command = gate["name"], gate["run"], gate["reason"], gate["command"]
             if not isinstance(name, str) or not isinstance(runs, bool) or not isinstance(reason, str):
                 raise TypeError("a gate without name, run or reason")
-            decided[name] = (runs, reason)
+            if runs and (not isinstance(command, str) or not command):
+                raise TypeError("a running gate without a command")
+            decided[name] = (runs, reason, command)
     except (ValueError, KeyError, TypeError):
-        return None, "gate-select.sh printed no selection"
+        return None, "tool gate-launch printed no selection"
     return decided, None
+
+
+def every_gate_command(command: str) -> str:
+    """The input's command for a run of every gate: each placeholder becomes `--workspace`."""
+    for placeholder in PLACEHOLDERS:
+        command = command.replace(placeholder, "--workspace")
+    return command
 
 
 def skip_gate(gate: dict, reason: str) -> dict:
@@ -310,20 +329,23 @@ def run() -> int:
     except InputError as exc:
         print(f"run-gates: {exc}", file=sys.stderr)
         return 2
-    decided, why = select(gates)
+    decided, why = select()
     if decided is None:
         print(f"gate selection: every gate runs ({why})")
         decided = {}
-    chosen = [decided.get(g["name"], (True, "")) for g in gates]
+    chosen = [decided.get(g["name"], (True, "", every_gate_command(g["command"]))) for g in gates]
     if decided:
-        print(f"gate selection: {sum(1 for runs, _ in chosen if runs)} of {len(gates)} gates selected")
+        print(f"gate selection: {sum(1 for runs, _, _ in chosen if runs)} of {len(gates)} gates selected")
 
     start_ns = time.time_ns()
     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     start = start_ns // 1_000_000
     started = time.monotonic()
     target, reset, skipped = prepare_prune()
-    tests = [run_gate(gate) if runs else skip_gate(gate, reason) for gate, (runs, reason) in zip(gates, chosen)]
+    tests = [
+        run_gate({**gate, "command": command}) if runs else skip_gate(gate, reason)
+        for gate, (runs, reason, command) in zip(gates, chosen)
+    ]
     duration = int((time.monotonic() - started) * 1000)
     stop = now_ms()
     passed = sum(1 for t in tests if t["status"] == "passed")

@@ -44,12 +44,21 @@ otherwise no case runs and the self-test fails. The cases:
        report has 2 passed and 1 skipped test, the skipped one with the
        selection's reason, status `skipped` and exit code null, and the
        verdict passes
-    8  in-process, with a vcs.json naming a base and no gate-select.sh in the
-       fixture, the selection fails and every gate runs
+    8  in-process, with a vcs.json naming a base and no runner-at-base.sh in
+       the fixture, `tool gate-launch` fails and every gate runs
     9  in-process, with select patched to leave every gate out, the round
        exits 1 and the verdict fails: no gate ran
+   10  in-process, with a vcs.json naming a base and RUNNER_AT_BASE patched to
+       a stub that records its arguments and prints a document whose command
+       for an `echo {packages} > selected.txt` gate is
+       `echo -p fixture > selected.txt`: the stub gets exactly
+       `--base B --head HEAD --checkout gate-launch --base B --head HEAD`,
+       with no `--cache`, selected.txt reads `-p fixture` and the report
+       names the expanded command
+   11  in-process, with no vcs.json, an `echo {packages} {lib_packages} >
+       fallback.txt` gate runs with both placeholders as `--workspace`
 
-Every case but 7 to 9 runs without a vcs.json, so the round runs every gate.
+Every case but 7 to 10 runs without a vcs.json, so the round runs every gate.
 
 When the fixture's filesystem records no access times (a `noatime` mount),
 cases 2 and 3 run in skip mode instead: each round must print
@@ -68,6 +77,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -420,11 +430,11 @@ def case_no_workspace(_: Fixture) -> None:
 def case_selected(fixture: Fixture) -> None:
     reason = "not affected: no changed path or crate selects it"
     chosen = {
-        "gate-0": (True, "no paths declared"),
-        "gate-1": (False, reason),
-        "gate-2": (True, "affected: a matches **"),
+        "gate-0": (True, "no paths declared", "true"),
+        "gate-1": (False, reason, None),
+        "gate-2": (True, "affected: a matches **", "true"),
     }
-    code, output = run_in_process(fixture, ["true", "false", "true"], select=lambda gates: (chosen, None))
+    code, output = run_in_process(fixture, ["true", "false", "true"], select=lambda: (chosen, None))
     expect(code == 0, f"the round exited {code}:\n{output}")
     expect("gate selection: 2 of 3 gates selected" in output, output)
     expect(re.search(r"^skip\s+gate-1 ", output, re.MULTILINE), output)
@@ -448,7 +458,7 @@ def case_selection_fails(fixture: Fixture) -> None:
     finally:
         vcs.unlink()
     expect(code == 0, f"the round exited {code}:\n{output}")
-    expect("gate selection: every gate runs (gate-select.sh exited" in output, output)
+    expect("gate selection: every gate runs (tool gate-launch exited" in output, output)
     summary = report_of(fixture)["results"]["summary"]
     expect((summary["passed"], summary["skipped"]) == (2, 0), summary)
 
@@ -456,11 +466,64 @@ def case_selection_fails(fixture: Fixture) -> None:
 def case_nothing_selected(fixture: Fixture) -> None:
     reason = "not affected: no changed path or crate selects it"
     code, output = run_in_process(
-        fixture, ["true", "true"], select=lambda gates: ({g["name"]: (False, reason) for g in gates}, None)
+        fixture, ["true", "true"], select=lambda: ({f"gate-{i}": (False, reason, None) for i in range(2)}, None)
     )
     expect(code == 1, f"the round exited {code}, expected 1:\n{output}")
     code, output = run_in_process(fixture, [], entry="verdict")
     expect(code == 1 and "no gate ran" in output, f"the verdict exited {code}: {output}")
+
+
+def case_selected_command(fixture: Fixture) -> None:
+    base = "1" * 40
+    vcs = fixture.root / ".mintswarm" / "job" / "inputs" / "vcs.json"
+    recorded = fixture.root.parent / "runner-at-base-args"
+    stub = fixture.root.parent / "runner-at-base-stub.sh"
+    document = {
+        "gates": [
+            {
+                "name": "gate-0",
+                "command": "echo -p fixture > selected.txt",
+                "timeout": 600,
+                "run": True,
+                "reason": "affected crates: fixture",
+                "units": [],
+            }
+        ],
+        "selection": {},
+    }
+    stub.write_text(
+        f"printf '%s\\n' \"$@\" > {shlex.quote(str(recorded))}\n"
+        f"printf '%s\\n' {shlex.quote(json.dumps(document))}\n",
+        encoding="utf-8",
+    )
+    selected = fixture.root / "selected.txt"
+    vcs.write_text(json.dumps({"base": base}) + "\n", encoding="utf-8")
+    try:
+        code, output = run_in_process(fixture, ["echo {packages} > selected.txt"], RUNNER_AT_BASE=stub)
+        expect(code == 0, f"the round exited {code}:\n{output}")
+        commits = ["--base", base, "--head", "HEAD"]
+        args = recorded.read_text(encoding="utf-8").splitlines()
+        expect(args == [*commits, "--checkout", "gate-launch", *commits], args)
+        expect(selected.read_text(encoding="utf-8") == "-p fixture\n", selected.read_text(encoding="utf-8"))
+        gate = report_of(fixture)["results"]["tests"][0]["extra"]["mintswarm.gate"]
+        expect(gate["command"] == "echo -p fixture > selected.txt", gate)
+    finally:
+        vcs.unlink()
+        selected.unlink(missing_ok=True)
+        recorded.unlink(missing_ok=True)
+        stub.unlink()
+
+
+def case_every_gate_placeholders(fixture: Fixture) -> None:
+    written = fixture.root / "fallback.txt"
+    try:
+        code, output = run_in_process(fixture, ["echo {packages} {lib_packages} > fallback.txt"])
+        expect(code == 0, f"the round exited {code}:\n{output}")
+        expect("gate selection: every gate runs (no " in output, output)
+        text = written.read_text(encoding="utf-8")
+        expect(text == "--workspace --workspace\n", text)
+    finally:
+        written.unlink(missing_ok=True)
 
 
 CASES = [
@@ -473,6 +536,8 @@ CASES = [
     ("unselected gates are reported as skipped and the verdict passes", case_selected),
     ("a failing selection runs every gate", case_selection_fails),
     ("a round that skips every gate fails", case_nothing_selected),
+    ("a selected gate runs the selection's expanded command", case_selected_command),
+    ("a round of every gate runs placeholders as --workspace", case_every_gate_placeholders),
 ]
 
 
