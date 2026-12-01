@@ -552,3 +552,40 @@ terms:
     kind: "project"
     see: ["lease", "job queue"]
     refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "canonical form"
+    aliases: ["canonical bytes"]
+    definition: >-
+      The one byte form of a stage's output document that is saved, published and covered by its
+      sha256: UTF-8, LF line endings and exactly one final newline.
+    kind: "project"
+    see: ["artefact kind", "blob", "result record"]
+    refs: ["docs/architecture/runner-protocol.md", ".mintswarm/stages.md"]
+
+  - term: "result block"
+    definition: >-
+      The `msw-result` block that ends a stage agent's final reply, in a strict subset of YAML:
+      its status, artefact kind, its one output path, questions and reason.
+    kind: "project"
+    see: ["stage", "result record", "artefact kind"]
+    refs: [".mintswarm/stages.md"]
+
+  - term: "result record"
+    definition: >-
+      The `<name>.result.json` file a saver writes beside a stage's output document: the result
+      block as a StageOutcome in serde JSON form, with the job's stage round and its output
+      given as artefact kind, path and the sha256 of the document's canonical form; bookkeeping,
+      not an artefact.
+    kind: "project"
+    see: ["result block", "canonical form", "artefact kind", "stage round"]
+    refs: [".mintswarm/stages.md"]
+    symbols: ["StageOutcome"]
+
+  - term: "stage round"
+    definition: >-
+      The number of one run of a stage for a work item, from 1, assigned by the control plane on
+      the stage job and echoed by its outcome; a stage's output is identified by its artefact
+      kind, stage round and sha256.
+    kind: "project"
+    see: ["stage", "review round", "result record"]
+    refs: ["docs/architecture/runner-protocol.md"]
