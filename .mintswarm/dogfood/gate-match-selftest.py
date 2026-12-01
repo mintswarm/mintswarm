@@ -26,7 +26,7 @@ The other cases run gate-match.py's rule in process: shared inputs by run_all an
 case-insensitive matching, order-independent reasons and the empty selection; a glob table pins
 glob.rs's semantics and its simple lowercase. The coarse cases read COARSE through yq and check
 that a web/ change selects no Rust gate and a docs/ change no Rust or TypeScript gate, and that
-COARSE's `run` and `run_all` are CONFIG's. The command-line cases check gate-match.py's refusals.
+COARSE's `pipeline.gates` block is CONFIG's. The command-line cases check gate-match.py's refusals.
 
 Prints one line per case; exits 0 only when every case passes, 1 otherwise, and 2 on a usage
 error. The scratch directory is removed afterwards. Needs python3, git and yq on PATH.
@@ -51,6 +51,7 @@ RUST_GATES = [
     "rust-format",
     "rust-lint",
     "rust-test",
+    "rust-doctest",
     "rust-test-postgres",
     "schemas-drift",
     "tenet-imports",
@@ -368,9 +369,9 @@ def case_coarse_shared(fixture: Path, _config: Path) -> None:
 
 
 def case_coarse_is_the_config(fixture: Path, config: Path) -> None:
-    query = '.pipeline.gates | {"run": .run, "run_all": .run_all}'
+    query = ".pipeline.gates"
     copy, live = yq_json(fixture, query), yq_json(config, query)
-    expect(copy == live, f"{fixture} and {config} differ in pipeline.gates.run or run_all")
+    expect(copy == live, f"{fixture} and {config} differ in pipeline.gates")
 
 
 # --- the command line ---------------------------------------------------------------------------
@@ -426,7 +427,7 @@ COARSE_CASES = [
     ("a docs/ change selects no Rust or TypeScript gate", case_coarse_docs),
     ("a glossary change selects glossary-check", case_coarse_glossary),
     ("a shared input selects every coarse gate", case_coarse_shared),
-    ("the coarse fixture carries the config's gates and run_all", case_coarse_is_the_config),
+    ("the coarse fixture carries the config's pipeline.gates block", case_coarse_is_the_config),
 ]
 
 
