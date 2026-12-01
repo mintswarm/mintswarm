@@ -4,6 +4,9 @@
 # Web dependencies
 node_modules/
 
+# Python bytecode
+__pycache__/
+
 # Agent worktrees and job scratch
 .claude/worktrees/
 .claude/settings.local.json
