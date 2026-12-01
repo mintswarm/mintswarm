@@ -3,9 +3,9 @@
 //! of `docs/architecture/metrics.md`.
 //!
 //! The inputs are the example facts of `tests/fixtures/fact-ids.json`, a curated copy of the
-//! domain crate's id fixture. Line *i* of `tests/fixtures/otlp/journal.jsonl` is the line of the first example of
-//! `FactKind::ALL[i]`. With `MSW_OTLP_BLESS=1` the golden test writes the file instead of
-//! comparing it.
+//! domain crate's id fixture. Line *i* of `tests/fixtures/otlp/journal.jsonl` is the line of the
+//! first example of `FactKind::ALL[i]`. With `MSW_OTLP_BLESS=1` the golden test writes the file
+//! instead of comparing it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
