@@ -104,6 +104,8 @@ Checks:
   rewritten to pass with recomputed sha256 values, leaves the facts
   unchanged, and given as --rounds exits 2 (the same copy outside the
   repository does read as passed);
+- no gate round: rounds holding only review rounds assemble, with
+  `gate_rounds` `[]` and the review rounds as kept;
 - static: every import of the three scripts is in the standard library,
   keep-round.py's docstring names report-gates.py --clean and the next
   review round, both scripts' docstrings say that keeping rounds out of
@@ -1539,6 +1541,17 @@ def runner_state_tests(sb: Sandbox, baseline: dict, stale: Path) -> None:
         )
     else:
         T.check("assemble: rounds kept at the base and the head", False, detail(proc))
+
+    review_only = sb.tmp / "rounds-review-only"
+    shutil.copytree(sb.rounds, review_only, ignore=shutil.ignore_patterns("gates-*"))
+    proc, facts = assemble(sb, replace={"--rounds": str(review_only)})
+    T.check(
+        "assemble: no gate round is usable and reports gate_rounds []",
+        written(proc, facts)
+        and facts["gate_rounds"] == []
+        and [r["round"] for r in facts["review_rounds"]] == [r["round"] for r in baseline["review_rounds"]],
+        detail(proc),
+    )
 
     writable = sb.repo / JOB / "rounds"
     shutil.copytree(sb.rounds, writable)

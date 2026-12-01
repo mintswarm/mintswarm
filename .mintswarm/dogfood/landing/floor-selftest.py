@@ -76,11 +76,10 @@ Checks:
   .github/workflows still hits `protected`;
 - protected: each fixed path, also under a config without require_human;
 - footprint: an unusable footprint skips the three diff rules and still
-  evaluates the other eight;
-- facts rules, each clean and hit: `gates` (failed then passed is clean; no
-  round, a last round failed, passed with a failed test, an unknown
-  verdict, failed tests without a string name, a passed last round from
-  the base commit), `checks` (zero checks and
+  evaluates the other seven;
+- gate rounds are never required: no gate round, a failed last round with
+  failed tests and a stale failed last round are all clean;
+- facts rules, each clean and hit: `checks` (zero checks and
   successes are clean and listed; a failure, a run not completed, a
   pending status, a neutral run, a name holding a newline, U+2028 and
   U+0085 that stays escaped on its printed line; on a base
@@ -90,8 +89,8 @@ Checks:
   stale earlier rounds followed by current passing ones are clean, `steers`
   (none is clean; one and two steers,
   named by author and URL), `review-requests` (none is clean; one and two
-  re-requested, one reason per login), and all four of gates, checks, review and
-  steers at once, also with an unusable footprint;
+  re-requested, one reason per login), and all three of checks, review and
+  steers at once, with no gate round, also with an unusable footprint;
 - submodules: a gitlink hidden by a worktree `.gitmodules` `ignore = all` is
   still a changed and added path, and every gitlink is unmeasurable for
   `size`; with hostile system, global, environment and repository config,
@@ -130,9 +129,10 @@ Checks:
   assemble`, from saved responses and version 2 kept rounds made here, in a
   runner-state directory outside the repository, are read by
   the floor: clean ones, with a first review request pending, are clean,
-  and a CTRF test without a name, a failed check run, a human comment
-  after the approval and a request re-made after a change request give
-  `gates` (an unnamed gate), `checks`, `steers` and `review-requests` hits;
+  a failed check run, a human comment after the approval and a request
+  re-made after a change request give `checks`, `steers` and
+  `review-requests` hits, and neither a gate round with a CTRF test without
+  a name nor a stale gate round hits anything;
 - the plan floor's own verdict is left alone, and a copy of both scripts,
   with the errors.py the plan floor loads, elsewhere gives the same verdict;
 - historic replays: the squash commits bb7f812 and 4e7ba0a, rebuilt from the
@@ -202,14 +202,13 @@ RULES = [
     "require-human-paths",
     "require-human-components",
     "protected",
-    "gates",
     "checks",
     "review",
     "steers",
     "review-requests",
 ]
 DIFF_RULES = ["undeclared-files", "undeclared-new-files", "size"]
-FACTS_RULES = ["gates", "checks", "review", "steers", "review-requests"]
+FACTS_RULES = ["checks", "review", "steers", "review-requests"]
 VERDICT_KEYS = [
     "tool",
     "version",
@@ -1047,7 +1046,7 @@ def check_footprint_hit(r: Runner) -> None:
         and "no '## Footprint' section" in reasons_of(verdict, "footprint")
     )
     T.check(
-        "no footprint: diff rules not evaluated, the other eight are",
+        "no footprint: diff rules not evaluated, the other seven are",
         ok,
         f"exit {proc.returncode}: {proc.stdout.strip()} {proc.stderr.strip()}",
     )
@@ -2062,80 +2061,21 @@ def check_facts_rules(r: Runner) -> None:
     def expect(name: str, facts, hits: dict, **kwargs):
         return r.expect(f"facts {name}", fp, change, hits, facts=facts, **kwargs)
 
-    # gates
+    # gate rounds: the CI checks are the gate evidence, and no rule reads a kept gate round
+    expect("gate rounds: none is clean", {"gate_rounds": []}, {})
     expect(
-        "gates: failed then passed",
-        {"gate_rounds": [gate_round(1, "failed", ["whitespace"], "a test failed"), gate_round(2)]},
+        "gate rounds: a failed last round with failed tests is clean",
+        {"gate_rounds": [gate_round(1), gate_round(2, "failed", ["whitespace", None], "a test failed")]},
         {},
     )
-    expect("gates: no gate round", {"gate_rounds": []}, {"gates": "there is no gate round"})
-    _, verdict = expect(
-        "gates: last round failed",
-        {"gate_rounds": [gate_round(1), gate_round(2, "failed", ["whitespace"], "a test failed")]},
-        {"gates": "gate whitespace failed in the last gate round, 2"},
-    )
-    T.check(
-        "facts gates: last round failed names the round and its reason",
-        "the last gate round, 2, has verdict 'failed', not 'passed': a test failed" in reasons_of(verdict, "gates"),
-        str(reasons_of(verdict, "gates")),
-    )
-    expect(
-        "gates: passed with a failed test",
-        {"gate_rounds": [gate_round(1, "passed", ["agents-drift"])]},
-        {"gates": "gate agents-drift failed in the last gate round, 1"},
-    )
-    expect(
-        "gates: unknown verdict",
-        {"gate_rounds": [gate_round(1, "skipped")]},
-        {"gates": "the last gate round, 1, has verdict 'skipped', not 'passed'"},
-    )
-    _, verdict = expect(
-        "gates: unnamed failed tests",
-        {"gate_rounds": [gate_round(1, "failed", [None, 7, "whitespace"], "a test failed")]},
-        {"gates": "an unnamed gate (null) failed in the last gate round, 1"},
-    )
-    T.check(
-        "facts gates: unnamed failed tests are each a reason",
-        reasons_of(verdict, "gates")[1:]
-        == [
-            "an unnamed gate (null) failed in the last gate round, 1",
-            "an unnamed gate (7) failed in the last gate round, 1",
-            "gate whitespace failed in the last gate round, 1",
-        ],
-        str(reasons_of(verdict, "gates")),
-    )
-
     base = r.commits["real"]
     other = r.commits["shadow"]
     head = r.sb.child(base, change, "stale rounds")
-    reason = f"the last gate round, 1, judged commit {base}, not the head {head}"
-    _, verdict = expect(
-        "gates: a passed last round from the base commit",
-        {"gate_rounds": [gate_round(1, commit=base)]},
-        {"gates": reason},
-        head=head,
-    )
-    T.check(
-        "facts gates: a stale passed round gives only the commit reason",
-        reasons_of(verdict, "gates") == [reason],
-        str(reasons_of(verdict, "gates")),
-    )
     expect(
-        "gates: a stale earlier round, then a current pass",
-        {"gate_rounds": [gate_round(1, commit=base), gate_round(2)]},
+        "gate rounds: a stale failed last round is clean",
+        {"gate_rounds": [gate_round(1, "failed", ["whitespace"], "a test failed", commit=base)]},
         {},
         head=head,
-    )
-    _, verdict = expect(
-        "gates: a stale failed last round",
-        {"gate_rounds": [gate_round(1, "failed", ["whitespace"], "a test failed", commit=base)]},
-        {"gates": reason},
-        head=head,
-    )
-    T.check(
-        "facts gates: a stale failed round gives the verdict and the commit reasons",
-        len(reasons_of(verdict, "gates")) == 3,
-        str(reasons_of(verdict, "gates")),
     )
 
     # checks
@@ -2257,27 +2197,26 @@ def check_facts_rules(r: Runner) -> None:
         str(reasons_of(verdict, "review-requests")),
     )
 
-    # all four together, also with an unusable footprint
+    # all three together, with no gate round, also with an unusable footprint
     def all_hit(c: dict) -> dict:
         c.update(gate_rounds=[], checks=[check_entry("build", "failure")], review_rounds=[], steers=[one])
         return c
 
     hits = {
-        "gates": "there is no gate round",
         "checks": "check build (check-run, app github-actions) has conclusion 'failure', not 'success'",
         "review": "there is no review round",
         "steers": first,
     }
-    expect("all four rules hit", all_hit, hits)
+    expect("all three rules hit", all_hit, hits)
     _, verdict = r.expect(
-        "facts all four rules hit with no footprint",
+        "facts all three rules hit with no footprint",
         plan_text(None),
         change,
         {"footprint": "no '## Footprint' section", **hits},
         facts=all_hit,
     )
     T.check(
-        "facts all four rules hit with no footprint: only the diff rules are skipped",
+        "facts all three rules hit with no footprint: only the diff rules are skipped",
         isinstance(verdict, dict) and verdict["not_evaluated"] == DIFF_RULES,
         str(verdict.get("not_evaluated") if isinstance(verdict, dict) else verdict),
     )
@@ -2412,7 +2351,6 @@ def check_collected_facts(r: Runner, sb: Sandbox) -> None:
             green,
             [],
             {
-                "gates": f"the last gate round, 1, judged commit {base}, not the head {{head}}",
                 "review": f"the last review round, 1, judged commit {base}, not the head {{head}}",
             },
         ),
@@ -2431,7 +2369,6 @@ def check_collected_facts(r: Runner, sb: Sandbox) -> None:
                 }
             ],
             {
-                "gates": "an unnamed gate (null) failed in the last gate round, 1",
                 "checks": "check build (check-run, app ci) has conclusion 'failure', not 'success'",
                 "steers": "pr-comment by alice at 2026-01-02T00:00:00Z is a steer: "
                 "https://github.com/o/r/pull/1#issuecomment-9",

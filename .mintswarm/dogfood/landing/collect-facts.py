@@ -105,7 +105,10 @@ ensure_ascii off):
                  "status" for commit statuses (name is the context,
                  conclusion the state, app null); sorted by source, name
                  and app; [] when there are none
-  gate_rounds    in round order, {round, commit, current, verdict,
+  gate_rounds    the kept gate rounds, reported when present and never
+                 required: gates run in CI, the checks above are the gate
+                 evidence, and [] (no gates-<n> directory) is usable. In
+                 round order, {round, commit, current, verdict,
                  failed_tests, reason, files}: commit the round.json
                  `head`, the commit the round judged, and current whether
                  it is the facts' head; a round whose current is false is

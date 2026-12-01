@@ -51,8 +51,9 @@ Inputs:
   before the plan, and must be strict UTF-8 JSON (no duplicate keys, no
   NaN or Infinity) holding an object with `tool`
   `mintswarm-landing-facts`, `version` 3, and `head` and `base` full
-  hashes equal to the commits resolved from --head and --base. Only the
-  fields the rules read are checked, by type: `checks` a list of objects
+  hashes equal to the commits resolved from --head and --base. Only these
+  fields are checked, by type (no rule reads `gate_rounds`; it is checked
+  so that the facts stay well formed for the landing stage): `checks` a list of objects
   with `name` and `source` strings and `conclusion` and `app` a string or
   null; `gate_rounds` with `round` an integer (never a boolean), `commit`
   a full hash, `current` a boolean, `verdict` a string, `failed_tests` a
@@ -172,11 +173,6 @@ footprint's `files` plus each new dependency's `manifest`.
                              file, symlink or gitlink standing in for that
                              directory), compared case-insensitively; fixed
                              here, whatever the config says
-  gates                      there is no gate round, or the last one's
-                             verdict is not `passed`, or it lists a failed
-                             test (each named, or called unnamed when its
-                             name is not a string), or its `commit` is not
-                             the head (a round from another commit)
   checks                     a check on the head has a conclusion other
                              than `success`, a null conclusion (not
                              completed) included, each named with its
@@ -186,7 +182,9 @@ footprint's `files` plus each new dependency's `manifest`.
                              base's root tree and of its .github tree).
                              Zero checks is clean only while the base has
                              no workflows; revisit both with the
-                             required-checks list, once CI exists
+                             required-checks list, once CI exists. The
+                             checks are the gate evidence: gates run in
+                             CI, and no rule requires a kept gate round
   review                     there is no review round, or the last one's
                              verdict is not `pass`, or its `commit` is not
                              the head
@@ -213,7 +211,7 @@ computed exactly, the overrun is recorded as a reason in the verdict's
 code; it is there for the landing decision and the judge to weigh as a
 doubt. It is empty when `footprint` is a hit.
 
-The three rules above `gates` ask a human only about what the approved
+The three rules above `checks` ask a human only about what the approved
 plan did not cover. A changed path is covered when all of these hold:
 
 - the plan was approved by a human: the facts' `approval` is an object
@@ -251,7 +249,7 @@ convention like the rest of the facts, so under a `judged` mode the
 protected targets rest on that convention too.
 
 The facts rules trust what the facts file says, apart from staleness: a
-last gate or review round that judged another commit is a hit whatever its
+last review round that judged another commit is a hit whatever its
 verdict, so an old green round kept honestly at an earlier commit cannot
 stand for a later head. That is no defence against an edit: a round's
 `commit` comes from the kept round.json's `head`, a plain field that
@@ -350,7 +348,6 @@ RULES = (
     "require-human-paths",
     "require-human-components",
     "protected",
-    "gates",
     "checks",
     "review",
     "steers",
@@ -1075,25 +1072,6 @@ def facts_rules(facts: dict, base: str, head: str, git_dir=None) -> list:
 
     def rule(name: str, reasons: list) -> None:
         results.append({"rule": name, "result": "hit" if reasons else "clean", "reasons": reasons})
-
-    reasons = []
-    if not facts["gate_rounds"]:
-        reasons.append("there is no gate round")
-    else:
-        last = facts["gate_rounds"][-1]
-        if last["verdict"] != "passed":
-            line = f"the last gate round, {last['round']}, has verdict {last['verdict']!r}, not 'passed'"
-            if last["reason"]:
-                line += f": {last['reason']}"
-            reasons.append(line)
-        for test in last["failed_tests"]:
-            if isinstance(test, str):
-                reasons.append(f"gate {test} failed in the last gate round, {last['round']}")
-            else:  # the collector names a CTRF test without a string name as it found it
-                reasons.append(f"an unnamed gate ({brief(test)}) failed in the last gate round, {last['round']}")
-        if last["commit"] != head:
-            reasons.append(f"the last gate round, {last['round']}, judged commit {last['commit']}, not the head {head}")
-    rule("gates", reasons)
 
     reasons = []
     for check in facts["checks"]:

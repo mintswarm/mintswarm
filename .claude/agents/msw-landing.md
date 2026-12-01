@@ -19,14 +19,14 @@ You judge a change you did not make, against the plan that was approved for it. 
   - `head`, `base`: the full commit hashes of the change's head and base.
   - `fetched_at`: when GitHub was read; checks, steers and comments after it are not in these facts.
   - `checks`: one `{name, conclusion, source, app}` per check on the head; for a check run (`source` `check-run`) `conclusion` is `null` while it runs, and for a commit status (`source` `status`) it is the state, `pending` while it runs; `[]` when there are none.
-  - `gate_rounds`: in round order, `{round, commit, current, verdict, failed_tests, reason, files}`; `commit` is the commit the round judged and `current` whether it is `head`; `verdict` is `passed` or `failed`, the round's own, and a round whose `current` is `false` is not passed whatever its verdict; `files` the `{name, sha256}` list of the kept round.
+  - `gate_rounds`: the kept local gate rounds, reported when present and never required: gates run in CI, and the `checks` on the head are the gate evidence. In round order, `{round, commit, current, verdict, failed_tests, reason, files}`; `commit` is the commit the round judged and `current` whether it is `head`; `verdict` is `passed` or `failed`, the round's own, and a round whose `current` is `false` is not passed whatever its verdict; `files` the `{name, sha256}` list of the kept round; `[]` when none was kept.
   - `review_rounds`: in round order, `{round, commit, current, verdict, findings, files}`; `commit` and `current` as for gate rounds; `verdict` is `pass` or `changes_required`, `findings` the counts `{blocker, major, minor, nit}`.
   - `steers`: `{kind, author, time, edited_at, url, via}` per steer given after the plan's approval, with no bodies; `[]` when there are none.
   - `review_requests`: the logins whose review is re-requested on the PR and not yet given, sorted: each has an earlier approval or change request, which is not current. A first request is not listed. `[]` when there are none.
   - `approval`: `approver`, `approved_at` and `approval_ref`; then, when present, `decision` (the plan approval's `decision` artefact, its decision record, under `record`), `kickoff_floor` (the plan floor's verdict, under `record`) and `assessment` (the plan assessment's auto-approval `confidence` and its `band`, both null when the assessment was unusable).
 - `.mintswarm/job/inputs/ancestors.md`: the maintainer decisions and steers of every ancestor of the issue, nearest first, each with its issue, author, time, edit time and URL, gathered when the landing facts are collected.
 - The kept rounds, a read-only copy of the runner's for you to read; each `round.json` holds the `head` the round judged:
-  - `.mintswarm/job/inputs/rounds/gates-<n>/`: `round.json`, `gates.input.json`, and `gates.ctrf.json` and `gates.md` when the round produced them;
+  - `.mintswarm/job/inputs/rounds/gates-<n>/`, only when gate rounds were kept: `round.json`, `gates.input.json`, and `gates.ctrf.json` and `gates.md` when the round produced them;
   - `.mintswarm/job/inputs/rounds/review-<n>/`: `round.json`, `review.md`, and `address.md` when the implementer answered that round.
 - The repository at the change's head, for the code around the diff.
 - `.mintswarm/config.yaml` at the base, read only with `msw-vcs show base:.mintswarm/config.yaml`, for `pipeline.landing.footprint.lines_factor`, `pipeline.non_production`, `pipeline.clear` (`major` when absent, any other value read as `nit`) and `pipeline.gates.run`.
@@ -72,9 +72,9 @@ You do not get the analysis, the handoff, the implementer's reasoning or the lan
 - **Process:**
   - the review rounds, with their verdicts, finding counts and the address answers;
   - in each address answer, every blocker or major finding that was disputed rather than fixed, and every fix that does not match what its finding asked, read against the diff;
-  - the gate history, with the failed rounds and their failed tests;
+  - the CI `checks` on the head, the gate evidence: each one's conclusion, and whether one is missing, failed or still pending (see `process-not-passed`); checks completing after `fetched_at` are not seen;
+  - the kept gate rounds, if any, with the failed rounds and their failed tests; there being none is not a doubt;
   - "a gate failed and was then changed", read conservatively: any failed gate round together with any change in the diff to the config or a gate-named file counts, as does a `gates.input.json` that differs between kept rounds;
-  - the CI `checks`: when none are listed, say so; checks completing after `fetched_at` are not seen;
   - the steers, by count, author, `via` and time; they have no bodies;
   - the ancestor decisions in `ancestors.md` given or edited after `approval.approved_at`, by count, issue, author and time; a body section (`via: issue body`) is dated by its issue's created_at and edited at the body's last edit (`lastEditedAt`), and is late when either is after `approval.approved_at`;
   - the pending re-requested reviews, by login, from `review_requests`; say so when there are none.
@@ -110,16 +110,15 @@ Pick exactly one band. Check them in this order and take the first whose conditi
    - `criterion-not-met`: an acceptance criterion is `no`.
    - `outside-footprint`: a changed path is outside `files`, or an added path is outside `new_files`; or an entry cannot be measured (a binary file or a gitlink); or a dependency appears that `new_dependencies` does not declare; or `.mintswarm/config.yaml` or a gate-named file changed without a `gate_changes` entry for it.
    - `footprint-unusable`: the plan has no `## Footprint`, or it does not parse.
-   - `process-not-passed`: there is no gate round, or the latest one is `failed` or not `current`; or there is no review round, or the latest one is `changes_required`, lists a finding at or above `pipeline.clear`, or is not `current`; or a check completed with a conclusion other than `success`.
+   - `process-not-passed`: a CI check on the head is missing, failed or still pending: no check is listed while the base has `.github/workflows` (`msw-vcs show base:.github/workflows`), a check completed with a conclusion other than `success`, or a check is still running (a check run with a `null` conclusion or a commit status `pending`); or there is no review round, or the latest one is `changes_required`, lists a finding at or above `pipeline.clear`, or is not `current`. A missing, failed or stale kept gate round never fires it.
    - `inconsistent-inputs`: a consistency check fails, or an input other than the four required ones is absent or cannot be read (a kept round, `ancestors.md`, the base config).
 2. `uncertain` (shown as Uncertain), confidence 1 to 49, when no unusable trigger holds and any of these holds:
    - an acceptance criterion is `partly` met;
-   - a check is still running: a check run with a `null` conclusion or a commit status `pending`;
    - a review is re-requested and not yet given: `review_requests` is not `[]`;
    - an unresolved doubt would change whether the change does what the plan says.
 3. `needs-review` (shown as Needs review), confidence 50 to 79, when none of the above holds and any of these holds:
    - an earlier blocker or major finding was disputed, or its fix does not match what was asked;
-   - an earlier gate round failed;
+   - a kept gate round failed;
    - a steer is listed: `steers` is not `[]`, or `ancestors.md` lists an ancestor decision given or edited after `approval.approved_at`;
    - a broad catch-all appears: a catch-everything handler, a swallowed error, `|| true`;
    - `external_steps` is not empty;
@@ -133,11 +132,10 @@ The conditions of `likely-safe` and `safe`:
 - the diff is within the footprint, apart from going over a line limit, which is a stated doubt;
 - no undeclared dependency, no disabled check or weakened assertion other than a removed or loosened gate that a plan approved by a human declared, or a weakening a listed `weakens-safeguard` trigger names, and no broad catch-all appears;
 - review passed: the last review round is `pass` and `current`, it lists no finding at or above `pipeline.clear` and, whatever the setting, no blocker or major finding, and no blocker or major finding was disputed; for a plan not approved by a human, also in its first round: exactly one review round;
-- every gate round passed, and the latest is `current`;
 - there is no steer: `steers` is `[]`, and `ancestors.md` lists no ancestor decision given or edited after `approval.approved_at`;
 - no review is re-requested: `review_requests` is `[]`;
 - every consistency check holds;
-- every listed check concluded `success`;
+- the CI checks on the head passed: every listed check concluded `success`, and at least one is listed when the base has `.github/workflows`;
 - `external_steps` is empty; for a plan not approved by a human, also `gate_changes` is empty and the diff changes no config or gate-named file.
 
 When none of the bands' conditions is met exactly, take `needs-review`.
