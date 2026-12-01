@@ -61,7 +61,9 @@ impl Checkout {
             .map(|arg| arg.as_ref().to_string_lossy().into_owned())
             .unwrap_or_default();
         let mut command = self.store.command(&args);
-        command.env("GIT_WORK_TREE", &self.top).current_dir(&self.top);
+        command
+            .env("GIT_WORK_TREE", &self.top)
+            .current_dir(&self.top);
         if let Some(index) = index {
             command.env("GIT_INDEX_FILE", index);
         }

@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
+use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     check, commit, gate_launch, gate_paths, gate_select, glossary, msw_vcs, plan_decision,
@@ -175,6 +176,20 @@ enum Tool {
     )]
     ReportGates {
         /// `--config PATH [--check] | --clean`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Keep a gates or review round's documents under its round number: the port of
+    /// `landing/keep-round.py`
+    #[command(
+        name = "keep-round",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool keep-round gates N --head SHA --rounds DIR; \
+                          mintswarm-runner tool keep-round review N --head SHA --rounds DIR \
+                          [--no-address]"
+    )]
+    KeepRound {
+        /// The arguments of `keep-round.py`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -395,6 +410,15 @@ fn main() -> ExitCode {
                 &mut io::stderr().lock(),
             );
             return ExitCode::from(u8::try_from(code).unwrap_or(2));
+        }
+        Command::Tool(Tool::KeepRound { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            keep_round::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
         }
         Command::Tool(Tool::Check { .. }) => {
             let (argv, cwd) = operands_and_cwd();
