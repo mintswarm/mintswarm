@@ -13,7 +13,9 @@
 //! [`run_gates`] is the gate runner, the port of `run-gates.py`: it runs a job's gates round,
 //! selecting in-process with [`gate_select`]'s local selection, while holding one gate slot, and
 //! gives the round's verdict and failures; with `--cache DIR` it reports the cached passes, and
-//! records new passes in the gate result cache and evicts old ones. [`check`]
+//! records new passes in the gate result cache and evicts old ones. [`commit`] is the port of
+//! `commit.py`: it formats the staged files with the repository's formatters and commits them as
+//! the bot identity, or, with `--hook`, formats them for the pre-commit hook. [`check`]
 //! holds the live checks, each run as a gate on the files given as its arguments:
 //! [`check::config`] checks a repository config and a project setup file and prints what it
 //! resolved from them, [`check::otlp_boundary`] checks that no manifest adds an OTLP crate and no
@@ -28,6 +30,7 @@
 pub mod atomic_write;
 pub mod changed;
 pub mod check;
+pub mod commit;
 pub mod gate_launch;
 pub mod gate_paths;
 pub mod gate_select;

@@ -1,0 +1,655 @@
+//! `mintswarm-runner tool commit`: formats the staged files with the repository's formatters, then
+//! commits them as the bee's bot identity; the port of `commit.py`, with its `--hook` mode.
+//!
+//! ```text
+//! commit [-m MSG]... [--config PATH] [--hook] [-- PATHS...]
+//! ```
+//!
+//! Run from anywhere in a work tree. Every git command inherits the process environment, so under
+//! a pre-commit hook it works on the index git chose (`GIT_INDEX_FILE`) and, in a linked worktree,
+//! the repository git names (`GIT_DIR`). The lookup `env` is the tool's one source for
+//! `MSW_APP_CONFIG` and `HOME`, which name the bee's App config, and for `GIT_INDEX_FILE`, which
+//! the temporary-index check reads.
+//!
+//! **Command line.** An unknown argument, a flag without its value, `--config` given twice,
+//! `--hook` with `-m` or paths, or an empty path is a usage error, and so is a missing `-m`
+//! outside a merge (no `git rev-parse --git-path MERGE_HEAD`).
+//!
+//! **The steps.**
+//! 1. Outside `--hook`, the bot identity is resolved first ([`BotIdentity::resolve`]).
+//! 2. In `--hook` mode, a temporary index is refused: a commit with paths (`git commit <paths>`,
+//!    `--only`) gives the hook an index other than the repository's index or its `.lock`, which
+//!    would take the formatted files while the index kept them unformatted.
+//! 3. PATHS are staged with `git add -A --`, relative to the working directory and read
+//!    literally, not as globs.
+//! 4. An unmerged path, then a staged path that also has unstaged changes, is refused, naming
+//!    each path and committing nothing. The staged set is every path the index adds or modifies
+//!    against `HEAD`, or every staged path before the first commit; deletions are not part of it.
+//! 5. When the staged set is not empty, the formatters come from `pipeline.gates.format` in
+//!    `HEAD:.mintswarm/config.yaml`, or in PATH with `--config`, through
+//!    [`load_repo_config`]; without `HEAD` or without that file no formatter runs. Those with a
+//!    `paths` glob ([`Glob`]) that matches a staged path are selected, in declaration order.
+//! 6. Only when a formatter is selected, the tool records every non-ignored work-tree path
+//!    outside the staged set, runs each selected command with `sh -c` at the top of the work tree,
+//!    its stdout on stderr, then puts back every recorded file a formatter changed or deleted (its
+//!    recorded bytes and mode, or `git checkout` for a file that matched the index) and removes
+//!    every file a formatter created, with one `restored <path>: …` line each, and re-stages the
+//!    staged set. Files are put back also after a failing formatter, which stops the run.
+//! 7. In `--hook` mode the tool stops here: git makes the commit. Otherwise it runs
+//!    `git commit --no-verify` with the `-m` messages, or with `--no-edit` during a merge, the
+//!    bot identity's login and e-mail as author and committer.
+//!
+//! **Exits.** 0 on success, 1 on a refusal or a failing formatter, 2 on a usage error, a git
+//! failure, an unusable config or an unresolvable identity, each with one `commit: ` line on
+//! stderr. Paths are handed to and read from git as bytes, NUL-separated.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, Write};
+use std::os::fd::AsFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use mintswarm_config::{Formatter, load_repo_config};
+use mintswarm_github::{BEE_CONFIG_VAR, BotIdentity};
+use mintswarm_rules::gate_select::CONFIG;
+use mintswarm_rules::glob::Glob;
+use sha2::{Digest, Sha256};
+
+/// The usage line.
+pub const USAGE: &str =
+    "usage: mintswarm-runner tool commit [-m MSG]... [--config PATH] [--hook] [-- PATHS...]";
+
+/// The environment lookup the tool reads its own variables through.
+pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+/// Why nothing, or not all, was done.
+enum Failure {
+    /// A refusal or a failing formatter: exit 1.
+    Refused(String),
+    /// A usage error, a git failure, an unusable config or identity: exit 2.
+    Unusable(String),
+}
+
+type Outcome<T> = Result<T, Failure>;
+
+fn unusable<T>(message: impl Into<String>) -> Outcome<T> {
+    Err(Failure::Unusable(message.into()))
+}
+
+/// Runs the tool on `argv`, the arguments after `tool commit`, in the working directory `cwd`,
+/// reading its variables through `env`; its lines go to `stderr`. Returns the exit code.
+pub fn run(argv: &[OsString], cwd: &Path, env: Env<'_>, stderr: &mut impl Write) -> i32 {
+    let (code, message) = match parse(argv).and_then(|args| commit(&args, cwd, env, stderr)) {
+        Ok(()) => return 0,
+        Err(Failure::Refused(message)) => (1, message),
+        Err(Failure::Unusable(message)) => (2, message),
+    };
+    let _ = writeln!(stderr, "commit: {}", message.replace('\n', "; "));
+    code
+}
+
+/// The parsed command line.
+#[derive(Debug, Default)]
+struct Args {
+    messages: Vec<OsString>,
+    config: Option<PathBuf>,
+    hook: bool,
+    paths: Vec<OsString>,
+}
+
+fn parse(argv: &[OsString]) -> Outcome<Args> {
+    let mut args = Args::default();
+    let mut rest = argv.iter();
+    while let Some(arg) = rest.next() {
+        let flag = arg.to_string_lossy();
+        match flag.as_ref() {
+            "--" => {
+                args.paths = rest.cloned().collect();
+                break;
+            }
+            "-m" | "--config" => {
+                let Some(value) = rest.next() else {
+                    return unusable(format!("{flag} needs a value; {USAGE}"));
+                };
+                if flag == "-m" {
+                    args.messages.push(value.clone());
+                } else if args.config.is_some() {
+                    return unusable(format!("--config is given twice; {USAGE}"));
+                } else {
+                    args.config = Some(PathBuf::from(value));
+                }
+            }
+            "--hook" => args.hook = true,
+            _ => return unusable(format!("unknown argument '{flag}'; {USAGE}")),
+        }
+    }
+    if args.hook && !(args.messages.is_empty() && args.paths.is_empty()) {
+        return unusable(format!("--hook takes no -m and no PATHS; {USAGE}"));
+    }
+    if args.paths.iter().any(|path| path.is_empty()) {
+        return unusable(format!("an empty path; {USAGE}"));
+    }
+    Ok(args)
+}
+
+fn commit(args: &Args, cwd: &Path, env: Env<'_>, stderr: &mut impl Write) -> Outcome<()> {
+    let identity = if args.hook {
+        None
+    } else {
+        Some(identity(env)?)
+    };
+    let top = PathBuf::from(OsString::from_vec(trim(git(
+        cwd,
+        &["rev-parse", "--show-toplevel"],
+    )?)));
+    if args.hook && temporary_index(&top, env)? {
+        return Err(Failure::Refused(
+            "cannot format a commit with paths (git commit <paths>); stage the paths and run git \
+             commit"
+                .into(),
+        ));
+    }
+    let merging = git_path(&top, "MERGE_HEAD")?.exists();
+    if !args.hook && args.messages.is_empty() && !merging {
+        return unusable(format!("-m is required outside a merge; {USAGE}"));
+    }
+    if !args.paths.is_empty() {
+        let mut add = Command::new("git");
+        add.current_dir(cwd)
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["add", "-A", "--"])
+            .args(&args.paths);
+        output(&mut add, None, "git add")?;
+    }
+    let unmerged = unmerged_paths(&top)?;
+    if !unmerged.is_empty() {
+        return Err(Failure::Refused(format!(
+            "resolve and stage these unmerged paths first: {}",
+            listing(&unmerged)
+        )));
+    }
+    let staged = staged_paths(&top)?;
+    let dirty = unstaged_paths(&top)?;
+    let partial: BTreeSet<Vec<u8>> = staged.intersection(&dirty).cloned().collect();
+    if !partial.is_empty() {
+        return Err(Failure::Refused(format!(
+            "these staged paths also have unstaged changes; stage them whole or stash the rest: {}",
+            listing(&partial)
+        )));
+    }
+    let chosen = if staged.is_empty() {
+        Vec::new()
+    } else {
+        select(&formatters(&top, args.config.as_deref())?, &staged)
+    };
+    if !chosen.is_empty() {
+        let shot = snapshot(&top, &staged)?;
+        let ran = run_formatters(&top, &chosen, stderr);
+        let restored = restore(&top, &staged, &shot)?;
+        for name in restored {
+            let _ = writeln!(
+                stderr,
+                "commit: restored {}: a formatter changed or created it, but it is not staged",
+                String::from_utf8_lossy(&name)
+            );
+        }
+        ran?;
+        let mut add = Command::new("git");
+        add.current_dir(&top)
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+        output(&mut add, Some(&nul_join(&staged)), "git add")?;
+    }
+    let Some(identity) = identity else {
+        return Ok(());
+    };
+    let mut command = Command::new("git");
+    command.current_dir(&top).args(["commit", "--no-verify"]);
+    if args.messages.is_empty() {
+        command.arg("--no-edit");
+    }
+    for message in &args.messages {
+        command.arg("-m").arg(message);
+    }
+    for (variable, value) in [
+        ("GIT_AUTHOR_NAME", &identity.login.0),
+        ("GIT_AUTHOR_EMAIL", &identity.email),
+        ("GIT_COMMITTER_NAME", &identity.login.0),
+        ("GIT_COMMITTER_EMAIL", &identity.email),
+    ] {
+        command.env(variable, value);
+    }
+    let _ = stderr.flush();
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => unusable(format!("git commit failed: {status}")),
+        Err(err) => unusable(format!("cannot run git: {err}")),
+    }
+}
+
+/// The bee's bot identity, from the App config `env` names.
+fn identity(env: Env<'_>) -> Outcome<BotIdentity> {
+    let named = env(BEE_CONFIG_VAR).is_some_and(|value| !value.is_empty());
+    let home = env("HOME").filter(|value| !value.is_empty());
+    if !named && home.is_none() {
+        return unusable(format!(
+            "cannot find the App config: neither {BEE_CONFIG_VAR} nor HOME is set"
+        ));
+    }
+    let home = PathBuf::from(home.unwrap_or_default());
+    BotIdentity::resolve(env, &home).map_err(|err| {
+        let mut text = err.to_string();
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            text.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+        Failure::Unusable(text)
+    })
+}
+
+/// Whether git runs the hook on a temporary index, as for `git commit <paths>`: a plain commit
+/// uses the index and `git commit -a` or `-i` its lock, both of which become the index, while a
+/// commit with paths uses a separate lock file and leaves the paths unformatted in the index.
+fn temporary_index(top: &Path, env: Env<'_>) -> Outcome<bool> {
+    let Some(chosen) = env("GIT_INDEX_FILE").filter(|value| !value.is_empty()) else {
+        return Ok(false);
+    };
+    let mut command = Command::new("git");
+    command.current_dir(top).env_remove("GIT_INDEX_FILE").args([
+        "rev-parse",
+        "--git-path",
+        "index",
+    ]);
+    let index = real(&top.join(OsString::from_vec(trim(output(
+        &mut command,
+        None,
+        "git rev-parse",
+    )?))));
+    let mut lock = index.clone().into_os_string();
+    lock.push(".lock");
+    let chosen = real(&top.join(chosen));
+    Ok(chosen != index && chosen != Path::new(&lock))
+}
+
+/// `path` with its symbolic links resolved, as far as it exists: its directory's real path and
+/// its name when only the directory exists, and `path` itself when neither does.
+fn real(path: &Path) -> PathBuf {
+    if let Ok(found) = fs::canonicalize(path) {
+        return found;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => fs::canonicalize(parent)
+            .map(|dir| dir.join(name))
+            .unwrap_or_else(|_| path.to_owned()),
+        _ => path.to_owned(),
+    }
+}
+
+/// `git rev-parse --git-path NAME`, under `top`.
+fn git_path(top: &Path, name: &str) -> Outcome<PathBuf> {
+    let found = trim(git(top, &["rev-parse", "--git-path", name])?);
+    Ok(top.join(OsString::from_vec(found)))
+}
+
+/// The formatters of the config at `config`, or at `HEAD` without it; none without `HEAD` or
+/// without a config there.
+fn formatters(top: &Path, config: Option<&Path>) -> Outcome<Vec<Formatter>> {
+    let (text, what) = match config {
+        Some(path) => match fs::read(path) {
+            Ok(bytes) => (bytes, path.display().to_string()),
+            Err(err) => return unusable(format!("cannot read {}: {err}", path.display())),
+        },
+        None => {
+            let blob = format!("HEAD:{CONFIG}");
+            if !succeeds(top, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])?
+                || !succeeds(top, &["cat-file", "-e", &blob])?
+            {
+                return Ok(Vec::new());
+            }
+            (git(top, &["cat-file", "blob", &blob])?, blob)
+        }
+    };
+    let Ok(text) = String::from_utf8(text) else {
+        return unusable(format!("{what} is not UTF-8"));
+    };
+    match load_repo_config(&text) {
+        Ok(config) => Ok(config.formatters().to_vec()),
+        Err(err) => unusable(format!("unusable config {what}: {err}")),
+    }
+}
+
+/// The formatters with a `paths` glob that matches one of `staged`, in declaration order.
+fn select(formatters: &[Formatter], staged: &BTreeSet<Vec<u8>>) -> Vec<Formatter> {
+    let paths: Vec<String> = staged
+        .iter()
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect();
+    formatters
+        .iter()
+        .filter(|formatter| {
+            formatter.paths.iter().any(|pattern| {
+                let glob = Glob::new(pattern);
+                paths.iter().any(|path| glob.matches(path))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Every path the index adds or modifies against `HEAD`, or every staged path without `HEAD`.
+fn staged_paths(top: &Path) -> Outcome<BTreeSet<Vec<u8>>> {
+    let listed = git(
+        top,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--diff-filter=d",
+            "--",
+        ],
+    )?;
+    Ok(nul_split(&listed).collect())
+}
+
+/// Every path whose work-tree file differs from the index.
+fn unstaged_paths(top: &Path) -> Outcome<BTreeSet<Vec<u8>>> {
+    let listed = git(
+        top,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--",
+        ],
+    )?;
+    Ok(nul_split(&listed).collect())
+}
+
+/// Every unmerged path.
+fn unmerged_paths(top: &Path) -> Outcome<BTreeSet<Vec<u8>>> {
+    let listed = git(top, &["ls-files", "-u", "-z"])?;
+    Ok(nul_split(&listed)
+        .filter_map(|entry| {
+            let tab = entry.iter().position(|&byte| byte == b'\t')?;
+            Some(entry[tab + 1..].to_vec())
+        })
+        .collect())
+}
+
+/// What restoring compares a path by.
+#[derive(Debug, PartialEq, Eq)]
+enum State {
+    /// A symbolic link, and its target.
+    Link(OsString),
+    /// Neither a regular file nor a link.
+    Other,
+    /// A regular file: its sha256 and whether its owner may execute it.
+    File([u8; 32], bool),
+}
+
+/// The state of `path`, `None` when it is missing.
+fn state(path: &Path) -> Outcome<Option<State>> {
+    let failed =
+        |err: io::Error| Failure::Unusable(format!("cannot read {}: {err}", path.display()));
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(failed(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(Some(State::Link(
+            fs::read_link(path).map_err(failed)?.into_os_string(),
+        )));
+    }
+    if !meta.is_file() {
+        return Ok(Some(State::Other));
+    }
+    let digest = Sha256::digest(fs::read(path).map_err(failed)?);
+    Ok(Some(State::File(
+        digest.into(),
+        meta.permissions().mode() & 0o100 != 0,
+    )))
+}
+
+/// One recorded path: its state, and its bytes and mode when it is a regular file that is
+/// untracked or differs from the index.
+type Shot = BTreeMap<Vec<u8>, (Option<State>, Option<(Vec<u8>, u32)>)>;
+
+/// The non-ignored work-tree paths, tracked or not.
+fn listed_paths(top: &Path) -> Outcome<Vec<Vec<u8>>> {
+    let listed = git(top, &["ls-files", "-co", "--exclude-standard", "-z"])?;
+    Ok(nul_split(&listed).collect())
+}
+
+/// Every non-ignored work-tree path outside `staged`, recorded.
+fn snapshot(top: &Path, staged: &BTreeSet<Vec<u8>>) -> Outcome<Shot> {
+    let tracked: BTreeSet<Vec<u8>> = nul_split(&git(top, &["ls-files", "-z"])?).collect();
+    let dirty = unstaged_paths(top)?;
+    let mut shot = Shot::new();
+    for name in listed_paths(top)? {
+        if staged.contains(&name) || shot.contains_key(&name) {
+            continue;
+        }
+        let path = work_path(top, &name);
+        let before = state(&path)?;
+        let keep = match before {
+            Some(State::File(..)) if !tracked.contains(&name) || dirty.contains(&name) => {
+                let failed = |err: io::Error| {
+                    Failure::Unusable(format!("cannot read {}: {err}", path.display()))
+                };
+                let bytes = fs::read(&path).map_err(failed)?;
+                let mode = fs::symlink_metadata(&path)
+                    .map_err(failed)?
+                    .permissions()
+                    .mode();
+                Some((bytes, mode))
+            }
+            _ => None,
+        };
+        shot.insert(name, (before, keep));
+    }
+    Ok(shot)
+}
+
+/// Puts back what the formatters changed outside `staged`; the paths it put back, sorted.
+fn restore(top: &Path, staged: &BTreeSet<Vec<u8>>, shot: &Shot) -> Outcome<BTreeSet<Vec<u8>>> {
+    let mut touched = BTreeSet::new();
+    let mut checkout = BTreeSet::new();
+    for (name, (before, keep)) in shot {
+        if matches!(before, Some(State::Other)) {
+            continue;
+        }
+        let path = work_path(top, name);
+        if state(&path)? == *before {
+            continue;
+        }
+        touched.insert(name.clone());
+        let failed =
+            |err: io::Error| Failure::Unusable(format!("cannot restore {}: {err}", path.display()));
+        match (before, keep) {
+            (None, _) => fs::remove_file(&path).map_err(failed)?,
+            (Some(_), Some((bytes, mode))) => {
+                let now = fs::symlink_metadata(&path);
+                if now.is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_dir()) {
+                    return unusable(format!(
+                        "cannot restore {}: a formatter made it a link or a directory",
+                        String::from_utf8_lossy(name)
+                    ));
+                }
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).map_err(failed)?;
+                }
+                fs::write(&path, bytes).map_err(failed)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o7777))
+                    .map_err(failed)?;
+            }
+            (Some(_), None) => {
+                checkout.insert(name.clone());
+            }
+        }
+    }
+    if !checkout.is_empty() {
+        let mut command = Command::new("git");
+        command
+            .current_dir(top)
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["checkout", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+        output(&mut command, Some(&nul_join(&checkout)), "git checkout")?;
+    }
+    for name in listed_paths(top)? {
+        if staged.contains(&name) || shot.contains_key(&name) {
+            continue;
+        }
+        let path = work_path(top, &name);
+        let created = fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_file());
+        if created {
+            fs::remove_file(&path).map_err(|err| {
+                Failure::Unusable(format!("cannot remove {}: {err}", path.display()))
+            })?;
+            touched.insert(name);
+        }
+    }
+    Ok(touched)
+}
+
+/// Runs each formatter with `sh -c` at `top`, its stdout on the process's stderr, stopping at the
+/// first that fails.
+fn run_formatters(top: &Path, chosen: &[Formatter], stderr: &mut impl Write) -> Outcome<()> {
+    for formatter in chosen {
+        let _ = writeln!(
+            stderr,
+            "commit: running {}: {}",
+            formatter.name, formatter.command
+        );
+        let _ = stderr.flush();
+        let out = io::stderr()
+            .as_fd()
+            .try_clone_to_owned()
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(&formatter.command)
+            .current_dir(top)
+            .stdin(Stdio::null())
+            .stdout(out)
+            .status();
+        match status {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                return Err(Failure::Refused(format!(
+                    "formatter {} failed: {status}; nothing is committed",
+                    formatter.name
+                )));
+            }
+            Err(err) => {
+                return Err(Failure::Refused(format!(
+                    "formatter {} cannot run: {err}",
+                    formatter.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `git ARGS` in `dir`; its stdout.
+fn git(dir: &Path, args: &[&str]) -> Outcome<Vec<u8>> {
+    let mut command = Command::new("git");
+    command.current_dir(dir).args(args);
+    output(&mut command, None, &format!("git {}", args[0]))
+}
+
+/// Whether `git ARGS` in `dir` succeeds.
+fn succeeds(dir: &Path, args: &[&str]) -> Outcome<bool> {
+    match Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => Ok(status.success()),
+        Err(err) => unusable(format!("cannot run git: {err}")),
+    }
+}
+
+/// Runs `command`, giving it `input` on stdin; its stdout, or a failure naming `what`.
+fn output(command: &mut Command, input: Option<&[u8]>, what: &str) -> Outcome<Vec<u8>> {
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => return unusable(format!("cannot run git: {err}")),
+    };
+    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+        // a write error shows as the command's failure
+        let _ = stdin.write_all(data);
+    }
+    match child.wait_with_output() {
+        Ok(out) if out.status.success() => Ok(out.stdout),
+        Ok(out) => unusable(format!(
+            "{what} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(err) => unusable(format!("cannot run git: {err}")),
+    }
+}
+
+/// `bytes` without its trailing newline.
+fn trim(mut bytes: Vec<u8>) -> Vec<u8> {
+    while bytes
+        .last()
+        .is_some_and(|&byte| byte == b'\n' || byte == b'\r')
+    {
+        bytes.pop();
+    }
+    bytes
+}
+
+/// The work-tree file of the git path `name`.
+fn work_path(top: &Path, name: &[u8]) -> PathBuf {
+    top.join(OsStr::from_bytes(name))
+}
+
+/// The non-empty NUL-separated entries of `data`.
+fn nul_split(data: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    data.split(|&byte| byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(<[u8]>::to_vec)
+}
+
+/// `paths`, each followed by a NUL.
+fn nul_join(paths: &BTreeSet<Vec<u8>>) -> Vec<u8> {
+    paths
+        .iter()
+        .flat_map(|path| path.iter().copied().chain([0]))
+        .collect()
+}
+
+/// `paths` as one line, comma-separated.
+fn listing(paths: &BTreeSet<Vec<u8>>) -> String {
+    paths
+        .iter()
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect::<Vec<_>>()
+        .join(", ")
+}

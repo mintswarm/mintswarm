@@ -11,8 +11,8 @@ use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::{
-    check, gate_launch, gate_paths, gate_select, glossary, msw_vcs, plan_decision, plan_floor,
-    pr_labels, run_gates, save_output,
+    check, commit, gate_launch, gate_paths, gate_select, glossary, msw_vcs, plan_decision,
+    plan_floor, pr_labels, run_gates, save_output,
 };
 
 /// The mintswarm runner
@@ -148,6 +148,18 @@ enum Tool {
     )]
     RunGates {
         /// `[--cache DIR | --verdict | --failures]`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Format the staged files with the repository's formatters, then commit them as the bot
+    /// identity; with --hook, format them for the pre-commit hook: the port of `commit.py`
+    #[command(
+        name = "commit",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool commit [-m MSG]... [--config PATH] [--hook] [-- PATHS...]"
+    )]
+    Commit {
+        /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -342,6 +354,17 @@ fn main() -> ExitCode {
                 std::path::Path::new(SLOT_ROOT),
                 true,
                 &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            );
+            return ExitCode::from(u8::try_from(code).unwrap_or(2));
+        }
+        Command::Tool(Tool::Commit { .. }) => {
+            // the tool's own exit code: 0 committed, 1 refused, 2 could not run
+            let (argv, cwd) = operands_and_cwd();
+            let code = commit::run(
+                &argv,
+                &cwd,
+                &|name| std::env::var_os(name),
                 &mut io::stderr().lock(),
             );
             return ExitCode::from(u8::try_from(code).unwrap_or(2));
