@@ -16,7 +16,7 @@ use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     artefact, check, commit, gate_launch, gate_paths, gate_select, glossary, msw_vcs,
-    plan_decision, plan_floor, pr, pr_labels, run_gates, save_output,
+    plan_decision, plan_floor, pr, pr_labels, push, run_gates, save_output,
 };
 
 /// The mintswarm runner
@@ -214,6 +214,17 @@ enum Tool {
         override_usage = "mintswarm-runner tool pr open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH [--labels NAMES]"
     )]
     Pr {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Push a job branch to GitHub as the bee, with MSW_TOKEN, refusing what push.sh refuses
+    #[command(
+        name = "push",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool push BRANCH --repo OWNER/NAME --work-branch BRANCH [--force-with-lease=SHA] [--workflows-write]"
+    )]
+    Push {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -461,6 +472,16 @@ fn main() -> ExitCode {
                 &argv,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Push { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            push::run(
+                &argv,
+                &cwd,
+                &|name| std::env::var_os(name),
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )

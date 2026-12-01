@@ -33,6 +33,9 @@
 //! [`artefact`] and [`pr`] are the tracker writes, with no Python counterpart, over
 //! `mintswarm_github`: publishing a stage artefact on an issue, and opening a job's draft PR.
 //!
+//! [`push`] pushes a job branch to GitHub as the bee, the port of `github/push.sh`, refusing what
+//! the script refuses before anything reaches the network.
+//!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output` and
 //! [`step_record`] write through. [`step_record`] is the composites' driver over an ordered list
 //! of named steps, whose record of completed steps lets a rerun resume after the last of them.
@@ -53,6 +56,7 @@ pub mod plan_decision;
 pub mod plan_floor;
 pub mod pr;
 pub mod pr_labels;
+pub mod push;
 pub mod report_gates;
 pub mod run_gates;
 pub mod save_output;
