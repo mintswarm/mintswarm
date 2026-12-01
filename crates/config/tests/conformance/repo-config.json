@@ -869,6 +869,26 @@
           ]
         },
         {
+          "name": "config-check",
+          "command": "cargo build --locked -p mintswarm-runner && printf '%s\\n' 'action approve_plan people issue_owner apps -' 'action approve_design people issue_owner apps -' 'action approve_decomposition people issue_owner apps -' 'action approve_pr people codeowners apps -' 'action merge people none apps mintswarm-dev-keeper' 'work_branch mintswarm--mintswarm master' 'definitions_in_tree yes' 'decision_tracker mintswarm--mintswarm' 'memories_branch mintswarm-memories' > build/config-check.expected && set -o pipefail && build/target/debug/mintswarm-runner tool check config --config .mintswarm/config.yaml --setup .mintswarm/dogfood/project-setup.yaml | diff -u build/config-check.expected -",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
+        },
+        {
           "name": "run-gates-selftest",
           "command": "python3 .mintswarm/dogfood/run-gates-selftest.py",
           "paths": [

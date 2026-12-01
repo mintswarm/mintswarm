@@ -7,9 +7,8 @@
 #![cfg(test)]
 
 use mintswarm_config::{
-    DependencyReview, GatesSummary, Mode, ReviewClear, Stage, load_repo_config, parse_yaml,
+    DependencyReview, GatesSummary, Mode, ReviewClear, Stage, load_repo_config,
 };
-use mintswarm_domain::field::LabelPattern;
 use serde_json::{Value, json};
 
 const REPO_JSON: &str = include_str!("conformance/repo-config.json");
@@ -978,37 +977,6 @@ fn non_production_defaults_to_built_in_globs() {
     for value in [Value::Null, json!("**/tests/**"), json!([1])] {
         let error = set_to(value.clone()).expect_err("rejected");
         assert_eq!(error.path(), "pipeline.non_production", "{value}: {error}");
-    }
-}
-
-#[test]
-fn live_repository_config_loads() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.mintswarm/config.yaml");
-    let text = std::fs::read_to_string(&path).expect("the repository config is readable");
-    if let Err(error) = load_repo_config(&text) {
-        panic!("{}: {error}", path.display());
-    }
-}
-
-/// Each tracker label in the live config is a `LabelPattern` as written, with no rewriting.
-#[test]
-fn live_tracker_labels_are_label_patterns() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.mintswarm/config.yaml");
-    let text = std::fs::read_to_string(&path).expect("the repository config is readable");
-    let config = parse_yaml(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    for key in ["state", "plan_verdict", "decomp_verdict"] {
-        let label = config["tracker"][key]["label"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no tracker.{key}.label in the live config"));
-        let pattern = LabelPattern::new(label)
-            .unwrap_or_else(|| panic!("tracker.{key}.label {label:?} is not a label pattern"));
-        assert_eq!(
-            pattern.option_of(&pattern.label("queued")),
-            Some("queued"),
-            "tracker.{key}.label {label:?}"
-        );
     }
 }
 

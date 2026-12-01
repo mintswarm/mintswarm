@@ -400,20 +400,3 @@ fn action_names_follow_the_variants() {
         assert_eq!(action.as_str(), name);
     }
 }
-
-#[test]
-fn live_actions_trust_only_the_keeper_to_merge() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.mintswarm/config.yaml");
-    let text = std::fs::read_to_string(&path).expect("the repository config is readable");
-    let config = load_repo_config(&text).expect("the repository config loads");
-    for action in Action::ALL {
-        let row = config.actions().get(action);
-        if action == Action::Merge {
-            assert_eq!(row.apps, [KEEPER], "{}", action.as_str());
-        } else {
-            assert!(row.apps.is_empty(), "{}", action.as_str());
-        }
-        assert_eq!(row, &repository_row(action), "{}", action.as_str());
-    }
-}

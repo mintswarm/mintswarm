@@ -1,0 +1,11 @@
+# A minimal valid project setup for `tool check config`, with no project's own values.
+project: acme
+repositories:
+  - { repo_key: acme--app, repo: acme/app, work_branch: trunk }
+trackers:
+  - { tracker_key: acme--app, repo: acme/app }
+locations:
+  definitions: { repo: acme/app, ref: trunk, path: .mintswarm }
+  settings: { repo: acme/app, ref: trunk, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/app, branch: acme-memories }
+decision_tracker: acme--app

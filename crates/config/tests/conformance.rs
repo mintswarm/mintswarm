@@ -11,8 +11,8 @@
 //! holds yq's exit status with its output or error. `conformance/repo-config.yaml` is a snapshot
 //! of `.mintswarm/config.yaml` and `conformance/repo-config.json` is yq's output for it. The
 //! snapshot is refreshed by hand (copy the file, then re-record `repo-config.json` with yq
-//! v4.45.1), so it may lag the live config; `live_repository_config_loads` in `floor.rs` loads
-//! the live config instead. `cargo test` never runs yq.
+//! v4.45.1), so it may lag the live config; the `config-check` gate loads the live config
+//! instead. `cargo test` never runs yq.
 
 #![cfg(test)]
 

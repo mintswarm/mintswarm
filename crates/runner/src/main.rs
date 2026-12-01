@@ -10,8 +10,8 @@ use clap::{Parser, Subcommand};
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::{
-    gate_launch, gate_paths, gate_select, glossary, msw_vcs, plan_decision, plan_floor, pr_labels,
-    save_output,
+    check, gate_launch, gate_paths, gate_select, glossary, msw_vcs, plan_decision, plan_floor,
+    pr_labels, save_output,
 };
 
 /// The mintswarm runner
@@ -124,14 +124,26 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Report the files each gate's command loads that its paths do not cover, at HEAD
+    /// Report the files each gate's command loads that its paths do not cover, from the config
+    /// given and the tree at HEAD
     #[command(
         name = "gate-paths",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool gate-paths"
+        override_usage = "mintswarm-runner tool gate-paths --config FILE"
     )]
     GatePaths {
-        /// The tool's arguments, refused by the tool itself
+        /// `--config FILE`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Run a live check on the files given as its arguments
+    #[command(
+        name = "check",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool check config --config FILE --setup FILE"
+    )]
+    Check {
+        /// The check's name and its arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -294,6 +306,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::GatePaths { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             gate_paths::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Check { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            check::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),

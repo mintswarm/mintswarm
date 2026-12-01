@@ -1,9 +1,12 @@
-//! `mintswarm-runner tool gate-paths`: the files each gate's command loads that its `paths` do
-//! not cover, by [`mintswarm_rules::gate_paths`], from the tree at `HEAD`.
+//! `mintswarm-runner tool gate-paths --config FILE`: the files each gate's command loads that
+//! its `paths` do not cover, by [`mintswarm_rules::gate_paths`], from the config in `FILE` and
+//! the tree at `HEAD`.
 //!
-//! It opens the working directory's repository as [`super::gate_select`] does, reads
-//! `.mintswarm/config.yaml` at `HEAD`, lists the commit's files and reads those the rule follows
-//! from the same commit, so uncommitted edits are not seen. It takes no arguments.
+//! It reads the config from `FILE` on the filesystem, a path relative to the working directory
+//! or absolute, given once. It then opens the working directory's repository as
+//! [`super::gate_select`] does, lists the files of the commit at `HEAD` and reads those the rule
+//! follows from the same commit, so uncommitted edits to them are not seen. It takes no other
+//! argument.
 //!
 //! It prints one line per finding on stdout and exits 0 whatever it finds: it reports and does
 //! not enforce. Any unusable input is one `gate-paths: ` line on stderr, exit 2 and nothing on
@@ -13,16 +16,18 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
+use mintswarm_config::{Error as ConfigError, RepoConfig, load_repo_config};
 use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::gate_paths;
-use mintswarm_rules::gate_select::{self, CONFIG, Gates};
+use mintswarm_rules::gate_select::Gates;
 
 use super::changed::failure;
+use super::check::{file_flags, read};
 use crate::exec::git::{GitError, GitStore};
 
-/// The usage line, appended to the argument refusal.
-pub const USAGE: &str = "usage: mintswarm-runner tool gate-paths";
+/// The usage line, appended to the argument refusals.
+pub const USAGE: &str = "usage: mintswarm-runner tool gate-paths --config FILE";
 
 /// The git mode of a gitlink, which has no bytes to read.
 const GITLINK: u32 = 0o160000;
@@ -51,9 +56,8 @@ pub fn run(
 
 /// The findings, one line each, or why there are none.
 fn report(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
-    if !argv.is_empty() {
-        return Err(Unusable::new(format!("takes no arguments; {USAGE}")));
-    }
+    let [path] = file_flags(argv, ["--config"], cwd, USAGE)?;
+    let config = load(&read(&path)?, &path)?;
     let checkout = match GitStore::open_checkout(cwd) {
         Ok(checkout) => checkout,
         Err(GitError::NotInRepository(_)) => return Err(Unusable::new("not in a repository")),
@@ -64,12 +68,6 @@ fn report(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         .head
         .clone()
         .ok_or_else(|| Unusable::new("HEAD is not a commit"))?;
-
-    let config = store
-        .read_blob(&head, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(|error| failure(&error))?
-        .ok_or_else(|| Unusable::new(format!("no {CONFIG} at HEAD")))?;
-    let config = gate_select::load(&config)?;
 
     let files: Vec<String> = store
         .list_tree(&head)
@@ -89,4 +87,18 @@ fn report(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         .iter()
         .map(|finding| format!("{finding}\n"))
         .collect())
+}
+
+/// The config in `bytes`, read from `path`, or why it does not load, naming `path`: not UTF-8,
+/// not valid YAML (by its class alone), or the loader's schema error.
+fn load(bytes: &[u8], path: &Path) -> Result<RepoConfig, Unusable> {
+    let shown = path.display();
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Unusable::new(format!("config: {shown} is not UTF-8")))?;
+    load_repo_config(text).map_err(|error| {
+        Unusable::new(match error {
+            ConfigError::Yaml { .. } => format!("config: {shown} is not valid YAML"),
+            ConfigError::Schema { .. } => format!("config: {shown}: {error}"),
+        })
+    })
 }

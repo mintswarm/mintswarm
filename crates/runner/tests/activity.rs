@@ -1,8 +1,7 @@
-//! The embedded default activity rules parse and classify the common calls and every gate.
+//! The embedded default activity rules parse and classify the common calls.
 
 #![cfg(test)]
 
-use mintswarm_config::load_repo_config;
 use mintswarm_domain::facts::catalogue::{ActivitySource, Harness};
 use mintswarm_rules::activity::{BASE_ACTIVITIES, Call, OTHER, Rules};
 use mintswarm_runner::activity::default_activity_rules;
@@ -64,23 +63,4 @@ fn the_common_calls_get_a_base_activity() {
         assert_classified(&rules, &bash("python3 .mintswarm/dogfood/run-gates.py")),
         "testing"
     );
-}
-
-#[test]
-fn every_live_gate_command_gets_a_base_activity() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.mintswarm/config.yaml");
-    let text = std::fs::read_to_string(&path).expect("the repository config is readable");
-    let config = load_repo_config(&text).expect("the repository config loads");
-    let gates = config.value()["pipeline"]["gates"]["run"]
-        .as_array()
-        .expect("pipeline.gates.run is a list");
-    assert!(!gates.is_empty());
-    let rules = defaults();
-    for gate in gates {
-        let command = gate["command"]
-            .as_str()
-            .expect("a gate command is a string");
-        assert_classified(&rules, &bash(command));
-    }
 }

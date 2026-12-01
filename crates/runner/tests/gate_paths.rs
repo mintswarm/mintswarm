@@ -1,10 +1,11 @@
-//! `mintswarm-runner tool gate-paths` in temporary git repositories: findings from the commit at
-//! `HEAD` with exit 0 whatever they are, uncommitted edits unseen, and unusable input checked by
-//! exit code, an empty stdout and one `gate-paths: ` line on stderr starting with the tool's own
-//! words, never by foreign wording.
+//! `mintswarm-runner tool gate-paths --config FILE` in temporary git repositories, with the
+//! config in a file beside the repository: findings from the config in `FILE` and the tree at
+//! `HEAD` with exit 0 whatever they are, uncommitted edits to the tree unseen, and unusable input
+//! checked by exit code, an empty stdout and one `gate-paths: ` line on stderr starting with the
+//! tool's own words, never by foreign wording.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
@@ -32,23 +33,24 @@ fn config(extra: &str) -> String {
     )
 }
 
-/// A repository with the config and two scripts, one Python and one shell load site each,
-/// committed.
+/// A directory holding `config.yaml` and the repository `repo`, with the same config and two
+/// scripts, one Python and one shell load site each, committed.
 struct Fixture {
-    repo: TempDir,
+    root: TempDir,
 }
 
 impl Fixture {
     fn new(config: &str) -> Fixture {
-        let repo = TempDir::new().expect("a temporary repository");
+        let root = TempDir::new().expect("a temporary directory");
         let status = Command::new("git")
             .args(["-c", "init.defaultBranch=work", "init", "-q"])
-            .arg(repo.path())
+            .arg(root.path().join("repo"))
             .env_remove("GIT_DIR")
             .status()
             .expect("git init runs");
         assert!(status.success(), "git init");
-        let fixture = Fixture { repo };
+        let fixture = Fixture { root };
+        fixture.set_config(config);
         fixture.write(".mintswarm/config.yaml", config);
         fixture.write(
             "tools/a.py",
@@ -62,8 +64,18 @@ impl Fixture {
         fixture
     }
 
-    fn dir(&self) -> &Path {
-        self.repo.path()
+    fn dir(&self) -> PathBuf {
+        self.root.path().join("repo")
+    }
+
+    /// The config file beside the repository.
+    fn config(&self) -> PathBuf {
+        self.root.path().join("config.yaml")
+    }
+
+    /// Writes `text` to the config file beside the repository.
+    fn set_config(&self, text: &str) {
+        fs::write(self.config(), text).expect("the config is written");
     }
 
     fn write(&self, path: &str, text: &str) {
@@ -105,7 +117,13 @@ impl Fixture {
 
     /// The tool run in the repository with `args`.
     fn run(&self, args: &[&str]) -> Output {
-        run_in(self.dir(), args)
+        run_in(&self.dir(), args)
+    }
+
+    /// The tool run in the repository with `--config` naming the config beside it.
+    fn run_config(&self) -> Output {
+        let config = self.config();
+        self.run(&["--config", config.to_str().expect("a UTF-8 path")])
     }
 }
 
@@ -148,7 +166,7 @@ fn assert_unusable(output: &Output, ours: &str) {
 fn uncovered_loads_are_printed_with_exit_0() {
     let fixture = Fixture::new(&config(""));
     assert_eq!(
-        stdout(&fixture.run(&[])),
+        stdout(&fixture.run_config()),
         "py: lib/b.py is not covered by its paths, loaded at tools/a.py:2\n\
          sh: lib/common.sh is not covered by its paths, loaded at tools/a.sh:2\n"
     );
@@ -157,65 +175,114 @@ fn uncovered_loads_are_printed_with_exit_0() {
 #[test]
 fn covered_loads_print_nothing_with_exit_0() {
     let fixture = Fixture::new(&config(", \"lib/**\""));
-    assert_eq!(stdout(&fixture.run(&[])), "");
+    assert_eq!(stdout(&fixture.run_config()), "");
 }
 
 #[test]
-fn uncommitted_edits_are_not_seen() {
+fn the_config_given_decides_over_the_one_at_head() {
     let fixture = Fixture::new(&config(", \"lib/**\""));
+    fixture.set_config(&config(""));
+    assert_eq!(
+        stdout(&fixture.run_config()),
+        "py: lib/b.py is not covered by its paths, loaded at tools/a.py:2\n\
+         sh: lib/common.sh is not covered by its paths, loaded at tools/a.sh:2\n"
+    );
+    fixture.set_config(&config(", \"lib/**\""));
     fixture.write(".mintswarm/config.yaml", &config(""));
+    fixture.commit_all();
+    assert_eq!(stdout(&fixture.run_config()), "");
+}
+
+#[test]
+fn a_relative_config_is_read_from_the_working_directory() {
+    let fixture = Fixture::new(&config(", \"lib/**\""));
+    assert_eq!(stdout(&fixture.run(&["--config", "../config.yaml"])), "");
+}
+
+#[test]
+fn uncommitted_edits_to_the_tree_are_not_seen() {
+    let fixture = Fixture::new(&config(", \"lib/**\""));
     fixture.write(
         "tools/a.py",
-        "spec_from_file_location(\"c\", \"lib/c.py\")\n",
+        "spec_from_file_location(\"c\", \"other/c.py\")\n",
     );
-    fixture.write("lib/c.py", "\n");
-    assert_eq!(stdout(&fixture.run(&[])), "");
+    fixture.write("other/c.py", "\n");
+    assert_eq!(stdout(&fixture.run_config()), "");
 }
 
 #[test]
-fn a_missing_config_is_unusable() {
+fn an_unreadable_config_is_unusable() {
     let fixture = Fixture::new(&config(""));
-    fixture.git(&["rm", "-q", ".mintswarm/config.yaml"]);
-    fixture.git(&["commit", "-q", "-m", "no config"]);
-    assert_unusable(&fixture.run(&[]), "no .mintswarm/config.yaml at HEAD");
+    fs::remove_file(fixture.config()).expect("the config is removed");
+    assert_unusable(&fixture.run_config(), "cannot read ");
 }
 
 #[test]
 fn invalid_yaml_is_unusable() {
     let fixture = Fixture::new(&config(""));
-    fixture.write(".mintswarm/config.yaml", "gates: [unclosed\n");
-    fixture.commit_all();
+    fixture.set_config("gates: [unclosed\n");
+    let shown = fixture.config().display().to_string();
     assert_unusable(
-        &fixture.run(&[]),
-        "config: .mintswarm/config.yaml at the tree is not valid YAML",
+        &fixture.run_config(),
+        &format!("config: {shown} is not valid YAML"),
+    );
+}
+
+#[test]
+fn a_config_that_is_not_utf8_is_unusable() {
+    let fixture = Fixture::new(&config(""));
+    fs::write(fixture.config(), b"\xff\n").expect("the config is written");
+    let shown = fixture.config().display().to_string();
+    assert_unusable(
+        &fixture.run_config(),
+        &format!("config: {shown} is not UTF-8"),
     );
 }
 
 #[test]
 fn a_schema_failure_is_unusable() {
     let fixture = Fixture::new(&config(""));
-    fixture.write(".mintswarm/config.yaml", &format!("{PIPELINE}bogus: 1\n"));
-    fixture.commit_all();
-    assert_unusable(&fixture.run(&[]), "config: ");
+    fixture.set_config(&format!("{PIPELINE}bogus: 1\n"));
+    let shown = fixture.config().display().to_string();
+    assert_unusable(&fixture.run_config(), &format!("config: {shown}: "));
 }
 
 #[test]
-fn an_operand_is_refused() {
+fn argument_refusals_are_unusable() {
     let fixture = Fixture::new(&config(""));
+    let usage = "usage: mintswarm-runner tool gate-paths --config FILE";
+    assert_unusable(&fixture.run(&[]), &format!("missing --config; {usage}"));
     assert_unusable(
-        &fixture.run(&["--all"]),
-        "takes no arguments; usage: mintswarm-runner tool gate-paths",
+        &fixture.run(&["--config"]),
+        &format!("--config needs a value; {usage}"),
+    );
+    assert_unusable(
+        &fixture.run(&["--config", "../config.yaml", "--config", "../config.yaml"]),
+        &format!("--config given twice; {usage}"),
+    );
+    assert_unusable(
+        &fixture.run(&["--config", "../config.yaml", "--all"]),
+        &format!("unknown argument \"--all\"; {usage}"),
     );
 }
 
 #[test]
 fn a_directory_outside_a_repository_is_unusable() {
+    let fixture = Fixture::new(&config(""));
     let dir = TempDir::new().expect("a temporary directory");
-    assert_unusable(&run_in(dir.path(), &[]), "not in a repository");
+    let config = fixture.config();
+    assert_unusable(
+        &run_in(
+            dir.path(),
+            &["--config", config.to_str().expect("a UTF-8 path")],
+        ),
+        "not in a repository",
+    );
 }
 
 #[test]
 fn a_repository_without_commits_is_unusable() {
+    let fixture = Fixture::new(&config(""));
     let dir = TempDir::new().expect("a temporary directory");
     let status = Command::new("git")
         .args(["-c", "init.defaultBranch=work", "init", "-q"])
@@ -224,5 +291,12 @@ fn a_repository_without_commits_is_unusable() {
         .status()
         .expect("git init runs");
     assert!(status.success(), "git init");
-    assert_unusable(&run_in(dir.path(), &[]), "HEAD is not a commit");
+    let config = fixture.config();
+    assert_unusable(
+        &run_in(
+            dir.path(),
+            &["--config", config.to_str().expect("a UTF-8 path")],
+        ),
+        "HEAD is not a commit",
+    );
 }

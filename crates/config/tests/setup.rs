@@ -1,11 +1,11 @@
 //! The project setup file: `load_project_setup` and `BranchName::is_valid` against the case table
 //! `conformance/project-setup.json`, which `.mintswarm/dogfood/github/selftest.sh` also runs
-//! through `.mintswarm/dogfood/project-setup.py`, and the live setup file.
+//! through `.mintswarm/dogfood/project-setup.py`.
 
 #![cfg(test)]
 
 use mintswarm_config::{Error, load_project_setup};
-use mintswarm_domain::ids::{RepoKey, TrackerKey};
+use mintswarm_domain::ids::RepoKey;
 use mintswarm_domain::project::{ProjectMode, TrackerRole};
 use mintswarm_domain::vcs::BranchName;
 use serde_json::Value;
@@ -222,25 +222,4 @@ fn the_fields_the_file_does_not_name_are_filled_in() {
     for repository in record.repositories() {
         assert_eq!(repository.installation_id, None);
     }
-}
-
-#[test]
-fn the_live_setup_is_mintswarm() {
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.mintswarm/dogfood/project-setup.yaml");
-    let text = std::fs::read_to_string(&file).expect("the live setup file reads");
-    let record = load_project_setup(&text).unwrap();
-    assert_eq!(
-        record.work_branch(&repo_key("mintswarm--mintswarm")),
-        Some(&BranchName("master".to_owned()))
-    );
-    assert!(record.in_tree(record.definitions()));
-    assert_eq!(
-        record.decision_tracker(),
-        &TrackerKey::new("mintswarm--mintswarm").unwrap()
-    );
-    assert_eq!(
-        record.memories().branch,
-        BranchName("mintswarm-memories".to_owned())
-    );
 }
