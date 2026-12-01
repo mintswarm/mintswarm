@@ -163,10 +163,11 @@ terms:
   - term: "shadow"
     aliases: ["shadow mode"]
     definition: >-
-      An approval mode in which the floor, the judge and the decision run and are recorded, but a
-      person still decides. The person's decisions become the comparison that calibrates the
+      An approval mode in which the floor, the judge and the decision run and are recorded, but
+      a person still decides. The person's decisions become the comparison that calibrates the
       judge.
     kind: "project"
+    see: ["approval mode", "shadow record"]
     not: ["judged"]
     refs: [".mintswarm/dogfood/plan-approval/README.md"]
 
@@ -176,6 +177,7 @@ terms:
       An approval mode in which an artefact is approved without a person when the floor is
       clean, the assessment names no hard trigger and its confidence reaches the threshold.
     kind: "project"
+    see: ["approval mode"]
     not: ["shadow"]
     refs: [".mintswarm/dogfood/plan-approval/README.md"]
 
@@ -286,8 +288,8 @@ terms:
   - term: "decision record"
     definition: >-
       What an approval tool writes for one plan, decomposition or change: the floor's verdict
-      combined with the judge's assessment, and the resulting approval or referral to a person
-      (plan-decision, the landing decision.py).
+      combined with the judge's assessment where one ran, and the resulting approval or referral
+      to a person (plan-decision, the landing decision.py).
     kind: "project"
     see: ["floor", "assessment"]
     not: ["decision"]
@@ -648,3 +650,54 @@ terms:
     see: ["project", "runner"]
     refs: ["crates/domain/src/ids.rs"]
     symbols: ["RepoKey"]
+
+  - term: "approval mode"
+    definition: >-
+      The setting that decides who approves a plan or a change and which layers of the approval
+      run: human, shadow, judged or dangerously-auto, set by pipeline.plan.approval.mode and
+      pipeline.landing.mode.
+    kind: "project"
+    see: ["floor", "assessment"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/landing/README.md"]
+
+  - term: "human mode"
+    definition: >-
+      An approval mode in which neither the floor nor the assessment nor the decision runs, and
+      a person decides every plan or change from its approval package.
+    kind: "project"
+    see: ["approval mode", "approval package"]
+    not: ["shadow"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md"]
+    replaces: ["always mode"]
+
+  - term: "dangerously-auto"
+    aliases: ["dangerously-auto mode"]
+    definition: >-
+      An approval mode in which the floor runs and the assessment does not: a clean floor
+      approves without a person, and a hit goes to one. Loading it warns, and every record made
+      under it states the mode.
+    kind: "project"
+    see: ["approval mode", "floor"]
+    not: ["judged"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/landing/README.md"]
+    replaces: ["never mode"]
+
+  - term: "approval package"
+    aliases: ["package record"]
+    definition: >-
+      The comment that asks a person to approve a plan, a decomposition or a change. For a plan
+      or a decomposition it gives the artefact and its digest, the size, the floor and
+      assessment results where they ran, the mode and the commands that answer it; for a change
+      it is the ready-for-review comment on its pull request, which states the modes and links
+      the plan and the records that ran.
+    kind: "project"
+    see: ["approval mode"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md"]
+
+  - term: "shadow record"
+    definition: >-
+      The comment posted in shadow mode with the decision judged mode would have made, which a
+      person's decision is later compared against.
+    kind: "project"
+    see: ["shadow", "decision record"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md"]
