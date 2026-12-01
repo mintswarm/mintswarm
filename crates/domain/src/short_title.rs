@@ -2,7 +2,7 @@
 //!
 //! A display shows an item's `msw-short-title` value sanitised, or, when that leaves nothing,
 //! its title cut ([`cut_title`]). Only the cut title ever leaves the tracker adapter, so a
-//! display never holds a full title.
+//! display never holds a full title. [`is_name`] checks a short title before it is written.
 
 /// The widest name a display shows, in characters.
 pub const WIDTH: usize = 24;
@@ -26,6 +26,17 @@ pub fn sanitise(value: &str) -> String {
     // Every character kept is ASCII, so byte and character positions agree.
     out.truncate(WIDTH.min(out.len()));
     out.trim_end().to_owned()
+}
+
+/// Whether `value` has a short title's shape, as the analyse stage proposes one: two or three
+/// words of ASCII letters and digits, separated by single spaces, at most [`WIDTH`] characters.
+pub fn is_name(value: &str) -> bool {
+    let words = value.split(' ');
+    value.len() <= WIDTH
+        && matches!(words.clone().count(), 2 | 3)
+        && words
+            .into_iter()
+            .all(|word| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric()))
 }
 
 /// `title` without a Conventional Commits prefix (`type(scope)!: `), sanitised.
@@ -57,6 +68,34 @@ fn strip_prefix(title: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_two_or_three_single_spaced_ascii_words() {
+        for good in [
+            "Board service",
+            "Tool field writer",
+            "abcdefghijk mnopqrstuvwx",
+            "v2 runner",
+        ] {
+            assert!(is_name(good), "{good:?}");
+        }
+        assert_eq!("abcdefghijk mnopqrstuvwx".len(), WIDTH);
+        for bad in [
+            "Board",
+            "One two three four",
+            "Board  service",
+            " Board service",
+            "Board service ",
+            "Board-service x",
+            "Board service!",
+            "Börd service",
+            "Board\tservice",
+            "abcdefghijkl mnopqrstuvwx",
+            "",
+        ] {
+            assert!(!is_name(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn sanitise_keeps_the_display_set_and_collapses_spaces() {
