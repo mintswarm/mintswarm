@@ -1005,8 +1005,9 @@ def case_runner_writes_under_build(f: Case) -> None:
 
 def case_git_local_env(f: Case) -> None:
     # As under a pre-commit hook in a linked worktree: git's repository-local variables reach the
-    # tool unchanged, and none of the helper's own commands, nor the build, uses them.
-    linked = f.base / "linked"
+    # tool unchanged, and none of the helper's own commands, nor the build, uses them. The `=` in
+    # the worktree's path, and so in the binary's, is never read as an assignment.
+    linked = f.base / "linked=wt"
     f.git("worktree", "add", "-q", "--detach", str(linked), f.c[5])
     gitdir = f.git("rev-parse", "--absolute-git-dir", cwd=linked).strip()
     index = str(f.ctl / "hook-index")

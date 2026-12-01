@@ -47,7 +47,7 @@
 # GIT_WORK_TREE, GIT_INDEX_FILE, GIT_PREFIX, GIT_CONFIG_PARAMETERS and the rest), are kept away
 # from the helper's own commands: before project-setup.py and its first git command, the helper
 # saves each one that is set, even if empty, and unsets it. The tool alone gets them back,
-# unchanged, on the line that runs it, so under a pre-commit hook, which git gives GIT_INDEX_FILE
+# unchanged, exported in the subshell that runs it, so under a pre-commit hook, which git gives GIT_INDEX_FILE
 # and, in a linked worktree, GIT_DIR, the tool works on the commit's index while the helper reads
 # and builds its own worktrees.
 #
@@ -396,7 +396,12 @@ touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
 if [ "$checkout" = 1 ]; then
     set -- "$@" --checkout "$src"
 fi
-env ${saved[@]+"${saved[@]}"} "$bin" tool "$tool" "$@" 9>&- 8>&- 7>&-
+(
+    for pair in ${saved[@]+"${saved[@]}"}; do
+        export "${pair?}"
+    done
+    exec "$bin" tool "$tool" "$@"
+) 9>&- 8>&- 7>&-
 code=$?
 
 # Pruning, silent and best-effort: nothing more reaches stdout or stderr, and the code stays.
