@@ -89,6 +89,7 @@ mod tests {
         );
         assert_eq!(cut_title("fix(core,agents)!: retry limit"), "retry limit");
         assert_eq!(cut_title("docs: glossary entry"), "glossary entry");
+        assert_eq!(cut_title("feat(): empty scope"), "empty scope");
         assert_eq!(cut_title("Short work-item names"), "Short work-item names");
         assert_eq!(cut_title("feat(core blob store"), "feat core blob store");
         assert_eq!(cut_title("note: "), "");
