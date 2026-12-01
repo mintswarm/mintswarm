@@ -473,6 +473,7 @@ fn propose(
                 &BranchName(request.into.clone()),
                 &title,
                 &body(&summary, &request.source),
+                false,
             )
             .await
             .map_err(|e| e.to_string())?;

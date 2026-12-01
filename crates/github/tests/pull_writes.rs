@@ -66,7 +66,7 @@ async fn a_pull_request_is_opened_once() {
     let responder = Responder::start().await;
     responder.reply(201, CREATED);
     let pull = client(&responder)
-        .open(&token(), &head(), &base(), "docs: glossary", "Body.")
+        .open(&token(), &head(), &base(), "docs: glossary", "Body.", false)
         .await;
     assert_eq!(pull, Ok(opened()));
     let requests = responder.requests();
@@ -79,12 +79,26 @@ async fn a_pull_request_is_opened_once() {
 }
 
 #[tokio::test]
+async fn open_sends_the_draft_flag() {
+    let responder = Responder::start().await;
+    responder.reply(201, CREATED);
+    let pull = client(&responder)
+        .open(&token(), &head(), &base(), "docs: glossary", "Body.", true)
+        .await;
+    assert_eq!(pull, Ok(opened()));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    let sent: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(sent["draft"], true);
+}
+
+#[tokio::test]
 async fn an_ambiguous_create_is_answered_by_the_probe() {
     let responder = Responder::start().await;
     responder.drop_connection();
     responder.reply(200, format!("[{CREATED}]"));
     let pull = client(&responder)
-        .open(&token(), &head(), &base(), "docs: glossary", "Body.")
+        .open(&token(), &head(), &base(), "docs: glossary", "Body.", false)
         .await;
     assert_eq!(pull, Ok(opened()));
     let requests = responder.requests();
@@ -100,7 +114,7 @@ async fn a_probe_that_finds_nothing_opens_again() {
     responder.reply(200, "[]");
     responder.reply(201, CREATED);
     let pull = client(&responder)
-        .open(&token(), &head(), &base(), "docs: glossary", "Body.")
+        .open(&token(), &head(), &base(), "docs: glossary", "Body.", false)
         .await;
     assert_eq!(pull, Ok(opened()));
     assert_eq!(posts(&responder.requests()), 2);
@@ -111,7 +125,7 @@ async fn an_unprocessable_head_is_its_own_error() {
     let responder = Responder::start().await;
     responder.reply(422, r#"{"message":"Validation Failed"}"#);
     let pull = client(&responder)
-        .open(&token(), &head(), &base(), "docs: glossary", "Body.")
+        .open(&token(), &head(), &base(), "docs: glossary", "Body.", false)
         .await;
     assert!(
         matches!(pull, Err(PullWriteError::Unprocessable { .. })),

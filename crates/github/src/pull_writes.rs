@@ -112,8 +112,9 @@ impl PullWrites {
         Permissions::write(["pull_requests", "issues"]).and(Permissions::read(["metadata"]))
     }
 
-    /// Opens a ready pull request from `head`, a branch of this repository, into `base`. An
-    /// earlier attempt that landed is found by the probe and returned instead of a second one.
+    /// Opens a pull request from `head`, a branch of this repository, into `base`, as a draft
+    /// when `draft` is true. An earlier attempt that landed is found by the probe and returned
+    /// instead of a second one.
     pub async fn open(
         &self,
         token: &Token,
@@ -121,6 +122,7 @@ impl PullWrites {
         base: &BranchName,
         title: &str,
         body: &str,
+        draft: bool,
     ) -> Result<OpenedPull, PullWriteError> {
         let path = format!("/repos/{}/{}/pulls", self.owner, self.repo);
         let request = serde_json::json!({
@@ -128,7 +130,7 @@ impl PullWrites {
             "base": base.0,
             "title": title,
             "body": body,
-            "draft": false,
+            "draft": draft,
         });
         self.grant().await;
         let probe: Probe<'_> = Box::new(move || Box::pin(self.probe(token, head, base)));
