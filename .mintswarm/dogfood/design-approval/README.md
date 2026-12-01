@@ -6,7 +6,7 @@ This directory describes how the session takes a design document to approval unt
 
 After the design stage (`.mintswarm/stages/design.md`) returns a design, in this order:
 
-1. **Publish the design** as an issue artifact on the design issue, through `bot-gh.sh api` (see "Session procedure" in `.mintswarm/dogfood/github/README.md`), and note the sha256 of the published document.
+1. **Publish the design** as an issue artifact on the design issue, through `tool artefact publish` (see "Session procedure" in `.mintswarm/dogfood/github/README.md`, step 5), and note the sha256 of the published document.
 2. **Post the approval package** (below) as one comment on the design issue, opening with the line `<!-- mintswarm: design approval package -->` and ending with the output of `.mintswarm/dogfood/github/watch-plan-approvals.py --commands design`, through `bot-gh.sh` (`-F body=@<file>`), with the full URLs GitHub returned (`html_url`).
 3. **Assign the issue** with `.mintswarm/dogfood/github/assign-approvers.py assign <issue> plan --base <base commit>`. The script has no `design` reason yet, so design approvals use `plan` until it gains one.
 4. **Act on the maintainer's answer**, a comment whose first line is the command:

@@ -10,8 +10,8 @@
 # GH_HOST=github.com and GH_REPO=$MSW_REPO are set, so gh api fills
 # {owner} and {repo} with that repository. Prompts are disabled.
 #
-# Open PRs with "bot-gh.sh api repos/{owner}/{repo}/pulls ...", never with
-# "gh pr create", which may push the branch through origin itself.
+# Open PRs with "mintswarm-runner tool pr open", never with "gh pr create",
+# which may push the branch through origin itself.
 set -euo pipefail
 
 # shellcheck source=common.sh
