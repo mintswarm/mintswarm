@@ -25,6 +25,7 @@ fn gate(name: &str, paths: Option<&[&str]>) -> RunGate {
         command: format!("run {name}"),
         timeout: 1800,
         paths: paths.map(|globs| globs.iter().map(|glob| (*glob).to_owned()).collect()),
+        crates: None,
     }
 }
 

@@ -598,6 +598,7 @@ fn a_gate_without_paths_covers_everything() {
         command: "python3 tools/a.py".to_owned(),
         timeout: 1800,
         paths: Some(Vec::new()),
+        crates: None,
     };
     let gates = [gate];
     assert!(

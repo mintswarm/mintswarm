@@ -51,13 +51,25 @@
 //!
 //! - a `pipeline.gates.run[].name` that is missing or empty;
 //! - the reserved name `gates-matrix`, kept for the CI job that reads `pipeline.gates.run`;
+//! - the reserved name `gates`, kept for the CI job that stands for the whole run;
 //! - a name given to two `pipeline.gates.run` entries;
 //! - an empty `pipeline.gates.run[].command`, empty after trim included;
 //! - a `pipeline.gates.run[].paths` that is not a non-empty list of non-empty strings;
+//! - a `pipeline.gates.run[].crates` that is neither `workspace` nor a non-empty list of
+//!   distinct non-empty crate names;
+//! - a `crates: workspace` command that holds neither `{packages}` nor `{lib_packages}`, or
+//!   both;
+//! - `{packages}` or `{lib_packages}` in any other command;
+//! - a `pipeline.gates.crate_inputs` that is not a mapping from crate names to non-empty lists
+//!   of non-empty globs;
 //! - a `pipeline.gates.run_all` that is not a list of non-empty strings;
 //! - `pipeline.gates.run: []`;
-//! - a `pipeline.gates.run` in which every entry has `paths`, since a change must always select
-//!   a gate.
+//! - a `pipeline.gates.run` in which every entry has `paths` or `crates`, since a change must
+//!   always select a gate.
+//!
+//! Whether the crate names in `crates` and `crate_inputs` name members of the workspace is not
+//! the loader's to know: the gate selection rule refuses an unknown name when it reads the
+//! merge base's Cargo graph.
 //!
 //! The `tracker.actions` check is the loader's own as well. When present, the table holds a row
 //! for every [`Action`], each with a `people` rule allowed for that row and an `apps` list that
@@ -209,10 +221,28 @@ pub struct Formatter {
     pub gate: String,
 }
 
+/// The placeholder a `crates: workspace` command holds for every selected crate.
+pub const PACKAGES: &str = "{packages}";
+/// The placeholder a `crates: workspace` command holds for every selected crate with a library
+/// target.
+pub const LIB_PACKAGES: &str = "{lib_packages}";
+
+/// `pipeline.gates.run[].crates`: the workspace crates whose change selects the gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Crates {
+    /// `workspace`: every member, one unit per affected crate; the command holds exactly one
+    /// kind of placeholder, [`PACKAGES`] or [`LIB_PACKAGES`].
+    Workspace,
+    /// A non-empty list of distinct crate names: the gate runs as one unit when any of them is
+    /// affected; the command holds no placeholder.
+    List(Vec<String>),
+}
+
 /// One `pipeline.gates.run` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunGate {
-    /// `name`: a non-empty string, unique within `pipeline.gates.run`, and never `gates-matrix`.
+    /// `name`: a non-empty string, unique within `pipeline.gates.run`, and never `gates-matrix`
+    /// or `gates`.
     pub name: String,
     /// `command`: a non-empty string that splits as a shell command line.
     pub command: String,
@@ -221,6 +251,8 @@ pub struct RunGate {
     /// `paths`: globs over the paths whose change selects the gate, a non-empty list of
     /// non-empty strings; `None` when absent.
     pub paths: Option<Vec<String>>,
+    /// `crates`: the crates whose change selects the gate; `None` when absent.
+    pub crates: Option<Crates>,
 }
 
 /// A validated repository config.
@@ -238,6 +270,7 @@ pub struct RepoConfig {
     formatters: Vec<Formatter>,
     gates: Vec<RunGate>,
     run_all: Vec<String>,
+    crate_inputs: BTreeMap<String, Vec<String>>,
     trust: Trust,
     state: Option<StateSettings>,
     actions: ActionTable,
@@ -293,7 +326,14 @@ fn block_keys(stage: Stage) -> &'static [&'static str] {
         Stage::Implement => &["agent"],
         Stage::Address => &["agent"],
         Stage::Gates => &[
-            "agent", "tests", "run", "run_all", "summary", "report", "format",
+            "agent",
+            "tests",
+            "run",
+            "run_all",
+            "crate_inputs",
+            "summary",
+            "report",
+            "format",
         ],
         Stage::Review => &["agent", "max_rounds", "dependencies"],
         Stage::Landing => &[
@@ -394,6 +434,7 @@ impl RepoConfig {
             formatters,
             run: gates,
             run_all,
+            crate_inputs,
         } = check_gates(block(Stage::Gates), &block_path(Stage::Gates))?;
         let activity_rules = check_metrics(top.get("metrics"), &root.key("metrics"))?;
         let tenets = check_tenets(top.get("tenets"), &root.key("tenets"))?;
@@ -411,6 +452,7 @@ impl RepoConfig {
             formatters,
             gates,
             run_all,
+            crate_inputs,
             trust,
             state,
             actions,
@@ -510,6 +552,11 @@ impl RepoConfig {
     /// `pipeline.gates.run_all`; empty when absent, null or empty.
     pub fn run_all(&self) -> &[String] {
         &self.run_all
+    }
+
+    /// `pipeline.gates.crate_inputs`, by crate name; empty when absent or null.
+    pub fn crate_inputs(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.crate_inputs
     }
 
     /// `tracker.ingest`, trusting nothing when absent.
@@ -1484,6 +1531,7 @@ struct Gates {
     formatters: Vec<Formatter>,
     run: Vec<RunGate>,
     run_all: Vec<String>,
+    crate_inputs: BTreeMap<String, Vec<String>>,
 }
 
 /// `pipeline.gates`, at `path`, whose keys [`check_pipeline_keys`] has checked; absent reads
@@ -1495,6 +1543,7 @@ fn check_gates(gates: Option<&Map<String, Value>>, path: &Path) -> Result<Gates,
             formatters: Vec::new(),
             run: Vec::new(),
             run_all: Vec::new(),
+            crate_inputs: BTreeMap::new(),
         });
     };
     match gates.get("tests") {
@@ -1522,16 +1571,21 @@ fn check_gates(gates: Option<&Map<String, Value>>, path: &Path) -> Result<Gates,
         let gate = check_gate(gate, &run_path, index, &checked)?;
         checked.push(gate);
     }
-    if !checked.is_empty() && checked.iter().all(|gate| gate.paths.is_some()) {
+    if !checked.is_empty()
+        && checked
+            .iter()
+            .all(|gate| gate.paths.is_some() || gate.crates.is_some())
+    {
         return Err(Error::schema(
             &run_path,
-            "needs at least one entry without paths, so that a change always selects a gate",
+            "needs at least one entry without paths or crates, so that a change always selects a gate",
         ));
     }
     let run_all = match gates.get("run_all") {
         None | Some(Value::Null) => Vec::new(),
         Some(value) => glob_list(value, &path.key("run_all"), true)?,
     };
+    let crate_inputs = check_crate_inputs(gates.get("crate_inputs"), &path.key("crate_inputs"))?;
     if let Some(report) = gates.get("report") {
         check_report(report, &path.key("report"))?;
     }
@@ -1552,7 +1606,34 @@ fn check_gates(gates: Option<&Map<String, Value>>, path: &Path) -> Result<Gates,
         formatters,
         run: checked,
         run_all,
+        crate_inputs,
     })
+}
+
+/// `pipeline.gates.crate_inputs`, absent or null reading as empty: a mapping from a crate name
+/// to the non-empty list of globs over the build inputs Cargo cannot see.
+fn check_crate_inputs(
+    value: Option<&Value>,
+    path: &Path,
+) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    let map = match value {
+        None | Some(Value::Null) => return Ok(BTreeMap::new()),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(Error::schema(
+                path,
+                "must be a mapping from crate names to lists of globs",
+            ));
+        }
+    };
+    let mut inputs = BTreeMap::new();
+    for (name, globs) in map {
+        if name.trim().is_empty() {
+            return Err(Error::schema(path, "must not have an empty crate name"));
+        }
+        inputs.insert(name.clone(), glob_list(globs, &path.key(name), false)?);
+    }
+    Ok(inputs)
 }
 
 /// `pipeline.gates.format`, absent or null reading as empty, each entry naming a
@@ -1675,7 +1756,11 @@ fn check_gate(
     let map = gate
         .as_object()
         .ok_or_else(|| Error::schema(path, "must be a mapping with a command string"))?;
-    known(map, path, &["name", "command", "timeout", "paths"])?;
+    known(
+        map,
+        path,
+        &["name", "command", "timeout", "paths", "crates"],
+    )?;
     let required = |key: &str| {
         map.get(key)
             .ok_or_else(|| Error::schema(&path.key(key), "is missing"))
@@ -1690,6 +1775,12 @@ fn check_gate(
         return Err(Error::schema(
             &name_path,
             "gates-matrix is reserved for the CI job that reads pipeline.gates.run",
+        ));
+    }
+    if name == "gates" {
+        return Err(Error::schema(
+            &name_path,
+            "gates is reserved for the CI job that stands for the whole run",
         ));
     }
     if let Some(other) = earlier.iter().position(|gate| gate.name == name) {
@@ -1716,13 +1807,76 @@ fn check_gate(
         None => None,
         Some(value) => Some(glob_list(value, &path.key("paths"), false)?),
     };
+    let crates = match map.get("crates") {
+        None => None,
+        Some(value) => Some(check_crates(value, &path.key("crates"))?),
+    };
+    check_placeholders(&command, crates.as_ref(), &command_path)?;
 
     Ok(RunGate {
         name,
         command,
         timeout,
         paths,
+        crates,
     })
+}
+
+/// `pipeline.gates.run[].crates`: `workspace`, or a non-empty list of distinct non-empty names.
+fn check_crates(value: &Value, path: &Path) -> Result<Crates, Error> {
+    let names = match value {
+        Value::String(word) if word == "workspace" => return Ok(Crates::Workspace),
+        Value::Array(names) if !names.is_empty() => names,
+        _ => {
+            return Err(Error::schema(
+                path,
+                "must be workspace or a non-empty list of crate names",
+            ));
+        }
+    };
+    let mut list: Vec<String> = Vec::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
+        let name = match name {
+            Value::String(name) if !name.trim().is_empty() => name.clone(),
+            _ => {
+                return Err(Error::schema(
+                    &path.index(index),
+                    "must be a non-empty string",
+                ));
+            }
+        };
+        if let Some(other) = list.iter().position(|earlier| *earlier == name) {
+            return Err(Error::schema(
+                &path.index(index),
+                format!("{name} is already listed at {}", path.index(other)),
+            ));
+        }
+        list.push(name);
+    }
+    Ok(Crates::List(list))
+}
+
+/// A `crates: workspace` command holds exactly one kind of placeholder, and any other command
+/// holds none.
+fn check_placeholders(command: &str, crates: Option<&Crates>, path: &Path) -> Result<(), Error> {
+    let packages = command.contains(PACKAGES);
+    let lib_packages = command.contains(LIB_PACKAGES);
+    match crates {
+        Some(Crates::Workspace) if !packages && !lib_packages => Err(Error::schema(
+            path,
+            "a crates: workspace command must hold {packages} or {lib_packages}",
+        )),
+        Some(Crates::Workspace) if packages && lib_packages => Err(Error::schema(
+            path,
+            "a crates: workspace command must hold only one of {packages} and {lib_packages}",
+        )),
+        Some(Crates::Workspace) => Ok(()),
+        _ if packages || lib_packages => Err(Error::schema(
+            path,
+            "only a crates: workspace command may hold {packages} or {lib_packages}",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A format name: `[a-z0-9][a-z0-9-]*`.

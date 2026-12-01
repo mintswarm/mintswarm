@@ -1,11 +1,11 @@
-//! `pipeline.gates.run` and `pipeline.gates.run_all`: the typed gate entries and the loader's own
-//! refusals. The variants are built from yq's JSON for the repository config. Per-entry cases
+//! `pipeline.gates.run`, `pipeline.gates.run_all` and `pipeline.gates.crate_inputs`: the typed
+//! gate entries and the loader's own refusals, one case for each. The variants are built from yq's JSON for the repository config. Per-entry cases
 //! change entries 0 and 1 (`whitespace` and `agents-drift`), which no `pipeline.gates.format`
 //! entry names, so the snapshot's formatters keep loading.
 
 #![cfg(test)]
 
-use mintswarm_config::{RepoConfig, RunGate, load_repo_config};
+use mintswarm_config::{Crates, RepoConfig, RunGate, load_repo_config};
 use serde_json::{Map, Value, json};
 
 const REPO_JSON: &str = include_str!("conformance/repo-config.json");
@@ -71,6 +71,7 @@ fn snapshot_gates() -> Vec<RunGate> {
                     .map(|glob| glob.as_str().expect("a glob").to_owned())
                     .collect()
             }),
+            crates: None,
         })
         .collect()
 }
@@ -237,7 +238,238 @@ fn a_run_in_which_every_entry_has_paths_is_refused() {
     refused(
         config,
         "pipeline.gates.run",
-        "needs at least one entry without paths, so that a change always selects a gate",
+        "needs at least one entry without paths or crates, so that a change always selects a gate",
+    );
+}
+
+#[test]
+fn a_run_in_which_every_entry_has_paths_or_crates_is_refused() {
+    let config = with_gates(|gates| {
+        for (index, entry) in gates
+            .get_mut("run")
+            .and_then(Value::as_array_mut)
+            .expect("the snapshot has pipeline.gates.run")
+            .iter_mut()
+            .enumerate()
+        {
+            if index == 0 {
+                entry["crates"] = json!(["mintswarm-runner"]);
+            } else {
+                entry["paths"] = json!(["**"]);
+            }
+        }
+    });
+    refused(
+        config,
+        "pipeline.gates.run",
+        "needs at least one entry without paths or crates, so that a change always selects a gate",
+    );
+}
+
+#[test]
+fn the_name_gates_is_reserved() {
+    refused(
+        with_entry(0, |entry| {
+            entry.insert("name".to_owned(), json!("gates"));
+        }),
+        "pipeline.gates.run[0].name",
+        "gates is reserved for the CI job that stands for the whole run",
+    );
+}
+
+#[test]
+fn crates_load_as_workspace_or_a_list() {
+    let config = with_gates(|gates| {
+        let run = gates
+            .get_mut("run")
+            .and_then(Value::as_array_mut)
+            .expect("the snapshot has pipeline.gates.run");
+        run[0]["crates"] = json!("workspace");
+        run[0]["command"] = json!("cargo nextest run {packages} && cargo doc {packages}");
+        run[1]["crates"] = json!(["a", "b"]);
+    });
+    let loaded = load(config).expect("the config loads");
+    assert_eq!(loaded.gates()[0].crates, Some(Crates::Workspace));
+    assert_eq!(
+        loaded.gates()[1].crates,
+        Some(Crates::List(strings(&["a", "b"])))
+    );
+    assert_eq!(loaded.gates()[2].crates, None);
+
+    let lib = with_entry(0, |entry| {
+        entry.insert("crates".to_owned(), json!("workspace"));
+        entry.insert(
+            "command".to_owned(),
+            json!("cargo test --doc {lib_packages}"),
+        );
+    });
+    let loaded = load(lib).expect("the config loads");
+    assert_eq!(loaded.gates()[0].crates, Some(Crates::Workspace));
+}
+
+#[test]
+fn crates_must_be_workspace_or_a_non_empty_list() {
+    for value in [
+        json!("all"),
+        json!([]),
+        json!(3),
+        Value::Null,
+        json!({"a": 1}),
+    ] {
+        refused(
+            with_entry(1, |entry| {
+                entry.insert("crates".to_owned(), value.clone());
+            }),
+            "pipeline.gates.run[1].crates",
+            "must be workspace or a non-empty list of crate names",
+        );
+    }
+}
+
+#[test]
+fn crate_names_must_be_non_empty_strings() {
+    for value in [json!(["a", ""]), json!(["a", " "]), json!(["a", 1])] {
+        refused(
+            with_entry(1, |entry| {
+                entry.insert("crates".to_owned(), value.clone());
+            }),
+            "pipeline.gates.run[1].crates[1]",
+            "must be a non-empty string",
+        );
+    }
+}
+
+#[test]
+fn a_crate_listed_twice_is_refused() {
+    refused(
+        with_entry(1, |entry| {
+            entry.insert("crates".to_owned(), json!(["a", "b", "a"]));
+        }),
+        "pipeline.gates.run[1].crates[2]",
+        "a is already listed at pipeline.gates.run[1].crates[0]",
+    );
+}
+
+#[test]
+fn a_workspace_command_without_a_placeholder_is_refused() {
+    refused(
+        with_entry(1, |entry| {
+            entry.insert("crates".to_owned(), json!("workspace"));
+            entry.insert("command".to_owned(), json!("cargo test --workspace"));
+        }),
+        "pipeline.gates.run[1].command",
+        "a crates: workspace command must hold {packages} or {lib_packages}",
+    );
+}
+
+#[test]
+fn a_workspace_command_with_both_placeholders_is_refused() {
+    refused(
+        with_entry(1, |entry| {
+            entry.insert("crates".to_owned(), json!("workspace"));
+            entry.insert(
+                "command".to_owned(),
+                json!("cargo test {packages} && cargo test --doc {lib_packages}"),
+            );
+        }),
+        "pipeline.gates.run[1].command",
+        "a crates: workspace command must hold only one of {packages} and {lib_packages}",
+    );
+}
+
+#[test]
+fn a_placeholder_outside_a_workspace_command_is_refused() {
+    let on_list = with_entry(1, |entry| {
+        entry.insert("crates".to_owned(), json!(["a"]));
+        entry.insert("command".to_owned(), json!("cargo test {packages}"));
+    });
+    let undeclared = with_entry(1, |entry| {
+        entry.insert(
+            "command".to_owned(),
+            json!("cargo test --doc {lib_packages}"),
+        );
+    });
+    for config in [on_list, undeclared] {
+        refused(
+            config,
+            "pipeline.gates.run[1].command",
+            "only a crates: workspace command may hold {packages} or {lib_packages}",
+        );
+    }
+}
+
+#[test]
+fn crate_inputs_load_by_crate_name() {
+    let config = with_gates(|gates| {
+        gates.insert(
+            "crate_inputs".to_owned(),
+            json!({"b": ["api/**"], "a": ["assets/**", "x.txt"]}),
+        );
+    });
+    let loaded = load(config).expect("the config loads");
+    let inputs: Vec<(&str, &[String])> = loaded
+        .crate_inputs()
+        .iter()
+        .map(|(name, globs)| (name.as_str(), globs.as_slice()))
+        .collect();
+    assert_eq!(
+        inputs,
+        [
+            ("a", &strings(&["assets/**", "x.txt"])[..]),
+            ("b", &strings(&["api/**"])[..]),
+        ]
+    );
+    assert!(
+        load(real())
+            .expect("the snapshot loads")
+            .crate_inputs()
+            .is_empty()
+    );
+    let null = with_gates(|gates| {
+        gates.insert("crate_inputs".to_owned(), Value::Null);
+    });
+    assert!(
+        load(null)
+            .expect("the config loads")
+            .crate_inputs()
+            .is_empty()
+    );
+}
+
+#[test]
+fn crate_inputs_must_be_a_mapping() {
+    for value in [json!(["a"]), json!("a"), json!(1)] {
+        refused(
+            with_gates(|gates| {
+                gates.insert("crate_inputs".to_owned(), value.clone());
+            }),
+            "pipeline.gates.crate_inputs",
+            "must be a mapping from crate names to lists of globs",
+        );
+    }
+}
+
+#[test]
+fn crate_inputs_need_non_empty_glob_lists() {
+    for value in [json!([]), json!([""]), json!("api/**"), Value::Null] {
+        refused(
+            with_gates(|gates| {
+                gates.insert("crate_inputs".to_owned(), json!({"a": value.clone()}));
+            }),
+            "pipeline.gates.crate_inputs.a",
+            "must be a non-empty list of non-empty strings",
+        );
+    }
+}
+
+#[test]
+fn crate_inputs_need_crate_names() {
+    refused(
+        with_gates(|gates| {
+            gates.insert("crate_inputs".to_owned(), json!({" ": ["api/**"]}));
+        }),
+        "pipeline.gates.crate_inputs",
+        "must not have an empty crate name",
     );
 }
 
