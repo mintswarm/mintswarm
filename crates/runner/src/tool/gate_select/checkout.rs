@@ -17,11 +17,13 @@ use mintswarm_rules::exit::Unusable;
 use super::super::changed::failure;
 use crate::exec::git::{GitError, GitStore};
 
-/// Variables that would point git at another repository, index or configuration than the
-/// checkout's own.
-const DROPPED_ENV: [&str; 11] = [
+/// The subset of `exec/git`'s dropped variables that locate the repository: those that would
+/// point git at another repository, index, configuration or attribute source than the
+/// checkout's own. The user's own configuration is kept.
+const DROPPED_ENV: [&str; 13] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -31,6 +33,7 @@ const DROPPED_ENV: [&str; 11] = [
     "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
+    "GIT_ATTR_SOURCE",
 ];
 
 /// `dir` canonicalised, when it is a clean checkout of `merge_base` at the top of its worktree.
