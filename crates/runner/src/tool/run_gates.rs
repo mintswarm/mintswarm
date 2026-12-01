@@ -287,17 +287,14 @@ fn choose(
             }
         })
         .collect();
-    let count = |cached: bool| {
-        chosen
-            .iter()
-            .filter(|chosen| match chosen.choice {
-                Choice::Skip(_) => false,
-                Choice::Cached => true,
-                Choice::Run(_) => !cached,
-            })
-            .count()
-    };
-    let (selected, from_cache) = (count(false), count(true));
+    let selected = chosen
+        .iter()
+        .filter(|chosen| !matches!(chosen.choice, Choice::Skip(_)))
+        .count();
+    let from_cache = chosen
+        .iter()
+        .filter(|chosen| chosen.choice == Choice::Cached)
+        .count();
     let mut line = format!(
         "gate selection: {selected} of {} gates selected",
         gates.len()
