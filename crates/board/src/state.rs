@@ -67,6 +67,70 @@ impl Projection {
         }
     }
 
+    /// A fresh, empty projection of the same repository, for a full re-read built on the side
+    /// while this one keeps serving.
+    pub fn shadow(&self, now: u64) -> Self {
+        Self::new(&self.repository, self.poll_secs, now)
+    }
+
+    /// Takes `shadow`'s items, graph and reviews, the result of a full re-read, in one step at
+    /// `now`. Each item keeps the legs counted so far, plus one when the re-read finds it handed
+    /// to a person since, and what changed against the served view is appended as events, with
+    /// this projection's ids.
+    pub fn adopt(&mut self, shadow: Projection, now: u64) {
+        let at = format_utc_seconds(now);
+        let mut items = shadow.items;
+        let mut events = Vec::new();
+        for (number, item) in &mut items {
+            if let Some(old) = self.items.get(number) {
+                let legs = if old.state != item.state && is_handoff(item.state.as_deref()) {
+                    old.legs.map(|legs| legs + 1)
+                } else {
+                    old.legs
+                };
+                item.legs = legs;
+                item.view.legs = legs;
+                let outcomes = item
+                    .view
+                    .pr
+                    .as_ref()
+                    .and_then(|pr| shadow.reviews.get(&pr.number))
+                    .cloned()
+                    .unwrap_or_default();
+                events.extend(derive(
+                    &old.view,
+                    &item.view,
+                    old.open,
+                    item.open,
+                    &outcomes,
+                    &at,
+                    &mut self.ids,
+                ));
+            }
+        }
+        for event in events {
+            self.ring.push(event);
+        }
+        self.graph = shadow.graph;
+        self.items = items;
+        self.reviews = shadow.reviews;
+        self.pulls_read = shadow.pulls_read;
+        self.stamp(now);
+    }
+
+    /// Sets `generated_at` to `now`, never backwards: a refresh served between a long read's
+    /// batches may be later than that read's next batch.
+    fn stamp(&mut self, now: u64) {
+        let at = format_utc_seconds(now);
+        if self
+            .generated_at
+            .as_deref()
+            .is_none_or(|held| held < at.as_str())
+        {
+            self.generated_at = Some(at);
+        }
+    }
+
     /// Whether a refresh has been applied.
     pub fn is_ready(&self) -> bool {
         self.generated_at.is_some()
@@ -265,15 +329,7 @@ impl Projection {
         }
         self.items = items;
         if first || changed || scope.reads_changed() {
-            // Never backwards: a refresh served between a long read's batches may be later
-            // than that read's next batch.
-            if self
-                .generated_at
-                .as_deref()
-                .is_none_or(|held| held < at.as_str())
-            {
-                self.generated_at = Some(at);
-            }
+            self.stamp(now);
         }
     }
 
@@ -416,6 +472,46 @@ mod tests {
             body(&projection)["generated_at"],
             format_utc_seconds(NOW + 60)
         );
+    }
+
+    #[test]
+    fn adopting_a_re_read_keeps_legs_and_announces_changes() {
+        let mut projection = Projection::new(REPO, 60, NOW);
+        projection.apply(
+            snapshot(&[(1, "queued"), (2, "planning")]),
+            &Scope::All,
+            NOW,
+        );
+        projection.apply(
+            snapshot(&[(1, "awaiting approval"), (2, "planning")]),
+            &Scope::All,
+            NOW + 60,
+        );
+        let events = body(&projection)["events"].clone();
+        assert_eq!(legs(&projection, 1), 1);
+
+        let mut shadow = projection.shadow(NOW + 120);
+        shadow.apply(
+            snapshot(&[(1, "awaiting approval"), (2, "awaiting merge")]),
+            &Scope::All,
+            NOW + 120,
+        );
+        projection.adopt(shadow, NOW + 180);
+
+        let view = body(&projection);
+        assert_eq!(view["items"][1]["state"], "awaiting merge");
+        assert_eq!(legs(&projection, 1), 1);
+        let new = view["events"].as_array().unwrap();
+        assert_eq!(
+            new[..events.as_array().unwrap().len()],
+            events.as_array().unwrap()[..]
+        );
+        let last = new.last().unwrap();
+        assert_eq!(
+            (last["kind"].as_str(), last["item"].as_u64()),
+            (Some("state_changed"), Some(2))
+        );
+        assert_eq!(view["generated_at"], format_utc_seconds(NOW + 180));
     }
 
     #[test]

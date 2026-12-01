@@ -416,6 +416,8 @@ async fn generated_at_follows_changes_and_polls() {
     assert_eq!(board.view().await["generated_at"], time(NOW + 100));
 
     board.reconcile(&world, NOW + 200).await;
+    // A full re-read asks for a poll to follow it; let that run at the same time too.
+    board.running.handle.settled().await;
     let view = board.view().await;
     assert_eq!(view["generated_at"], time(NOW + 200));
     assert_eq!(view["events"].as_array().unwrap().len(), 1);

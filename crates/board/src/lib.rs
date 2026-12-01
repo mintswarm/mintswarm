@@ -66,10 +66,13 @@ pub fn start(config: Config, api_base: &str, clock: Clock) -> Result<Running, Bo
     let projection = Projection::new(&config.repository(), config.poll_secs, clock.now());
     let handle = Handle::new();
     handle.request(Scope::All);
-    tokio::spawn(drive(
+    tokio::spawn(tick(
         handle.clone(),
         Duration::from_secs(config.poll_secs),
         Duration::from_secs(config.full_secs),
+    ));
+    tokio::spawn(drive(
+        handle.clone(),
         Board {
             reader,
             projection,
@@ -215,20 +218,26 @@ trait Refresh: Send + 'static {
     fn refresh(&mut self, scope: Scope) -> impl Future<Output = Option<Vec<u8>>> + Send;
 }
 
-/// The refresh task: a refresh of the changed items every `poll` and a full re-read every
-/// `full`, each first due one interval after the start, and the refreshes `handle` asks for,
-/// one at a time.
-async fn drive(handle: Handle, poll: Duration, full: Duration, mut refresher: impl Refresh) {
+/// The timer task: asks for a refresh of the changed items every `poll` and a full re-read
+/// every `full`, each first due one interval after the start. It runs apart from the refresh
+/// task, so a poll is asked for, and served between batches, while a long re-read reads.
+async fn tick(handle: Handle, poll: Duration, full: Duration) {
     let mut polls = tokio::time::interval_at(Instant::now() + poll, poll);
     polls.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut fulls = tokio::time::interval_at(Instant::now() + full, full);
     fulls.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            () = handle.shared.wake.notified() => {}
             _ = polls.tick() => handle.request(Scope::changed()),
             _ = fulls.tick() => handle.request(Scope::All),
         }
+    }
+}
+
+/// The refresh task: the refreshes `handle` asks for, one at a time.
+async fn drive(handle: Handle, mut refresher: impl Refresh) {
+    loop {
+        handle.shared.wake.notified().await;
         while let Some((scope, covered)) = handle.take() {
             if let Some(body) = refresher.refresh(scope).await {
                 handle.publish(body);
@@ -245,6 +254,21 @@ struct Board {
     projection: Projection,
     clock: Clock,
     handle: Handle,
+}
+
+/// `listings` without the issues a projection does not show yet (`tracks` is false) and a
+/// read has not reached yet (not in `read`): until its last batch, such an issue is left out,
+/// rather than shown without its state or dropped as gone.
+fn partial(listings: &Listings, read: &BTreeSet<u64>, tracks: impl Fn(u64) -> bool) -> Listings {
+    Listings {
+        issues: listings
+            .issues
+            .iter()
+            .filter(|issue| read.contains(&issue.number.0) || tracks(issue.number.0))
+            .cloned()
+            .collect(),
+        pulls: listings.pulls.clone(),
+    }
 }
 
 /// The most issues one batch of a refresh reads before the board is published again.
@@ -295,7 +319,47 @@ impl Board {
         }
     }
 
+    /// A full re-read of a board already serving: read into a fresh projection on the side,
+    /// serving the polls and deliveries asked for meanwhile on the served one, then swap it in
+    /// whole and ask for a poll to pick up what changed during the read.
+    async fn re_read(&mut self) -> Result<(), RefreshError> {
+        let now = self.clock.now();
+        let token = self.reader.token().await?;
+        let listings = self.reader.list(&token, now).await?;
+        let mut shadow = self.projection.shadow(now);
+        let plan = shadow.plan(&listings, &Scope::All);
+        let batches = batches(&listings, plan);
+        let last = batches.len() - 1;
+        let mut read = BTreeSet::new();
+        for (index, batch) in batches.into_iter().enumerate() {
+            read.extend(batch.issues.keys().copied());
+            let reads = self.reader.read(&token, &batch, now).await?;
+            let listed = if index == last {
+                listings.clone()
+            } else {
+                partial(&listings, &read, |number| shadow.tracks(number))
+            };
+            shadow.apply(
+                Snapshot {
+                    listings: listed,
+                    reads,
+                },
+                &Scope::All,
+                self.clock.now(),
+            );
+            if index != last {
+                self.serve_narrow().await;
+            }
+        }
+        self.projection.adopt(shadow, self.clock.now());
+        self.handle.request(Scope::changed());
+        Ok(())
+    }
+
     async fn try_refresh(&mut self, scope: Scope) -> Result<(), RefreshError> {
+        if scope == Scope::All && self.projection.is_ready() {
+            return self.re_read().await;
+        }
         let now = self.clock.now();
         let token = self.reader.token().await?;
         let listings = self.reader.list(&token, now).await?;
@@ -314,22 +378,10 @@ impl Board {
                     .apply(Snapshot { listings, reads }, &scope, applied);
                 break;
             }
-            // Until the last batch, an issue the board does not show yet and has not read is
-            // left out, rather than shown without its state or dropped as gone.
-            let partial = Listings {
-                issues: listings
-                    .issues
-                    .iter()
-                    .filter(|issue| {
-                        read.contains(&issue.number.0) || self.projection.tracks(issue.number.0)
-                    })
-                    .cloned()
-                    .collect(),
-                pulls: listings.pulls.clone(),
-            };
+            let listed = partial(&listings, &read, |number| self.projection.tracks(number));
             self.projection.apply(
                 Snapshot {
-                    listings: partial,
+                    listings: listed,
                     reads,
                 },
                 &scope,
@@ -462,8 +514,6 @@ mod tests {
         handle.request(Scope::All);
         tokio::spawn(drive(
             handle.clone(),
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
             Gated {
                 scopes: Arc::clone(&scopes),
                 gate: Arc::clone(&gate),
