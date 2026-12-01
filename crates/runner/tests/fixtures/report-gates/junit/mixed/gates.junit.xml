@@ -1,0 +1,36 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<testsuites name="mintswarm-gates" tests="8" failures="2" errors="2" time="12.345">
+  <testsuite name="mintswarm-gates" tests="8" failures="2" errors="2" skipped="2" time="12.345" timestamp="2026-12-01T10:00:00Z">
+    <testcase name="whitespace" classname="mintswarm-gates" time="1.200">
+      <system-out>ok
+done</system-out>
+    </testcase>
+    <testcase name="rust-lint" classname="mintswarm-gates" time="3.000">
+      <failure type="failed" message="exit code 101">error: x
+  --&gt; a.rs</failure>
+      <system-out>error: x
+  --&gt; a.rs</system-out>
+    </testcase>
+    <testcase name="rust-test" classname="mintswarm-gates" time="1.000">
+      <error type="timeout" message="timed out after 1 s">running</error>
+      <system-out>running</system-out>
+    </testcase>
+    <testcase name="docs" classname="mintswarm-gates" time="0.000">
+      <skipped message="not affected" />
+      <system-out>skip trace</system-out>
+    </testcase>
+    <testcase name="pending-gate" classname="mintswarm-gates" time="0.000">
+      <skipped />
+    </testcase>
+    <testcase name="odd" classname="mintswarm-gates" time="0.005">
+      <error type="other" message="ended otherwise" />
+    </testcase>
+    <testcase name="escapes" classname="mintswarm-gates" time="0.007">
+      <failure type="failed" message="a &amp; b &lt; c &quot;d&quot;&#10;next">x &gt; y &amp; z</failure>
+      <system-out>x &gt; y &amp; z</system-out>
+    </testcase>
+    <testcase name="colours" classname="mintswarm-gates" time="0.010">
+      <system-out>�[31mred�[0m</system-out>
+    </testcase>
+  </testsuite>
+</testsuites>

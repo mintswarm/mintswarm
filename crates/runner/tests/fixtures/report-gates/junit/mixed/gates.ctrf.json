@@ -1,0 +1,181 @@
+{
+  "reportFormat": "CTRF",
+  "specVersion": "0.3.0",
+  "reportId": "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+  "timestamp": "2026-12-01T10:00:00Z",
+  "generatedBy": "mintswarm-runner tool run-gates",
+  "results": {
+    "tool": {
+      "name": "mintswarm-gates"
+    },
+    "summary": {
+      "tests": 8,
+      "passed": 2,
+      "failed": 3,
+      "skipped": 1,
+      "pending": 1,
+      "other": 1,
+      "start": 1796112000000,
+      "stop": 1796112012345,
+      "duration": 12345
+    },
+    "tests": [
+      {
+        "name": "whitespace",
+        "status": "passed",
+        "duration": 1200,
+        "start": 1796112000000,
+        "stop": 1796112001200,
+        "stdout": [
+          "ok",
+          "done"
+        ],
+        "extra": {
+          "mintswarm.gate": {
+            "command": "true",
+            "exitCode": 0,
+            "timedOut": false,
+            "timeoutSeconds": 1800,
+            "selected": true,
+            "units": []
+          }
+        }
+      },
+      {
+        "name": "rust-lint",
+        "status": "failed",
+        "duration": 3000,
+        "start": 1796112000000,
+        "stop": 1796112003000,
+        "message": "exit code 101",
+        "trace": "error: x\n  --> a.rs",
+        "extra": {
+          "mintswarm.gate": {
+            "command": "true",
+            "exitCode": 101,
+            "timedOut": false,
+            "timeoutSeconds": 1800,
+            "selected": true,
+            "units": []
+          }
+        }
+      },
+      {
+        "name": "rust-test",
+        "status": "failed",
+        "duration": 1000,
+        "start": 1796112000000,
+        "stop": 1796112001000,
+        "stdout": [
+          "running"
+        ],
+        "message": "timed out after 1 s",
+        "trace": "running",
+        "rawStatus": "timeout",
+        "extra": {
+          "mintswarm.gate": {
+            "command": "true",
+            "exitCode": null,
+            "timedOut": true,
+            "timeoutSeconds": 1800,
+            "selected": true,
+            "units": []
+          }
+        }
+      },
+      {
+        "name": "docs",
+        "status": "skipped",
+        "duration": 0,
+        "start": 1796112000000,
+        "stop": 1796112000000,
+        "message": "not affected",
+        "trace": "skip trace",
+        "extra": {
+          "mintswarm.gate": {
+            "command": "true",
+            "exitCode": null,
+            "timedOut": false,
+            "timeoutSeconds": 1800,
+            "selected": true,
+            "units": []
+          }
+        }
+      },
+      {
+        "name": "pending-gate",
+        "status": "pending",
+        "duration": 0,
+        "start": 1796112000000,
+        "stop": 1796112000000,
+        "extra": {
+          "mintswarm.gate": {
+            "command": "true",
+            "exitCode": null,
+            "timedOut": false,
+            "timeoutSeconds": 1800,
+            "selected": true,
+            "units": []
+          }
+        }
+      },
+      {
+        "name": "odd",
+        "status": "other",
+        "duration": 5,
+        "start": 1796112000000,
+        "stop": 1796112000005,
+        "message": "ended otherwise",
+        "extra": {
+          "mintswarm.gate": {
+            "command": "true",
+            "exitCode": null,
+            "timedOut": false,
+            "timeoutSeconds": 1800,
+            "selected": true,
+            "units": []
+          }
+        }
+      },
+      {
+        "name": "escapes",
+        "status": "failed",
+        "duration": 7,
+        "start": 1796112000000,
+        "stop": 1796112000007,
+        "message": "a & b < c \"d\"\nnext",
+        "trace": "x > y & z",
+        "extra": {
+          "mintswarm.gate": {
+            "command": "true",
+            "exitCode": 1,
+            "timedOut": false,
+            "timeoutSeconds": 1800,
+            "selected": true,
+            "units": []
+          }
+        }
+      },
+      {
+        "name": "colours",
+        "status": "passed",
+        "duration": 10,
+        "start": 1796112000000,
+        "stop": 1796112000010,
+        "stdout": [
+          "\u001b[31mred\u001b[0m"
+        ],
+        "extra": {
+          "mintswarm.gate": {
+            "command": "true",
+            "exitCode": 0,
+            "timedOut": false,
+            "timeoutSeconds": 1800,
+            "selected": true,
+            "units": []
+          }
+        }
+      }
+    ]
+  }
+}

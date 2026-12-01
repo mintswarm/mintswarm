@@ -5,11 +5,13 @@ use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::process::Stdio;
 
 use clap::{Parser, Subcommand};
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
+use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     check, commit, gate_launch, gate_paths, gate_select, glossary, msw_vcs, plan_decision,
     plan_floor, pr_labels, run_gates, save_output,
@@ -160,6 +162,19 @@ enum Tool {
     )]
     Commit {
         /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Convert the job's CTRF report into the configured report formats, check them, or delete an
+    /// earlier round's reports. The config names the converters that run, so callers pass the
+    /// work branch's config
+    #[command(
+        name = "report-gates",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool report-gates --config PATH [--check] | --clean"
+    )]
+    ReportGates {
+        /// `--config PATH [--check] | --clean`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -365,6 +380,18 @@ fn main() -> ExitCode {
                 &argv,
                 &cwd,
                 &|name| std::env::var_os(name),
+                &mut io::stderr().lock(),
+            );
+            return ExitCode::from(u8::try_from(code).unwrap_or(2));
+        }
+        Command::Tool(Tool::ReportGates { .. }) => {
+            // the tool's own exit code: 0 written, 1 a format failed, 2 could not run
+            let (argv, cwd) = operands_and_cwd();
+            let code = report_gates::run(
+                &argv,
+                &cwd,
+                &|| Stdio::from(io::stderr()),
+                &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             );
             return ExitCode::from(u8::try_from(code).unwrap_or(2));

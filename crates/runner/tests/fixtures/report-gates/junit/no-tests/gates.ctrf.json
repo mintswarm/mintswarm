@@ -1,0 +1,24 @@
+{
+  "reportFormat": "CTRF",
+  "specVersion": "0.3.0",
+  "reportId": "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+  "timestamp": "2026-12-01T10:00:00Z",
+  "generatedBy": "mintswarm-runner tool run-gates",
+  "results": {
+    "tool": {
+      "name": "mintswarm-gates"
+    },
+    "summary": {
+      "tests": 0,
+      "passed": 0,
+      "failed": 0,
+      "skipped": 0,
+      "pending": 0,
+      "other": 0,
+      "start": 1796112000000,
+      "stop": 1796112000000,
+      "duration": 0
+    },
+    "tests": []
+  }
+}
