@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Exports this crate's test fixtures, in `mintswarm_github::test_fixtures`, to other crates' tests.
+test-fixtures = []
+
 [dependencies]
 hmac = { workspace = true }
 jsonwebtoken = { workspace = true }

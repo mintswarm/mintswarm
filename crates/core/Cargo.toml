@@ -36,6 +36,8 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 hyper-util = { workspace = true }
+mintswarm-github = { path = "../github", features = ["test-fixtures"] }
+mintswarm-rules = { path = "../rules", features = ["test-fixtures"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "test-util"] }
 tower = { workspace = true }

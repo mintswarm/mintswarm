@@ -51,6 +51,9 @@
 //! Every request goes through one retry layer: a transient failure is retried within a
 //! [`RetryPolicy`], with bounded, jittered backoff and the waits a rate limit names, and a call
 //! whose retries run out ends in [`Exhausted`].
+//!
+//! `test_fixtures`, behind the `test-fixtures` feature: the recorded and hand-written GitHub
+//! replies under `tests/fixtures/` that other crates' tests replay.
 
 mod assignees;
 mod catalogue;
@@ -72,6 +75,8 @@ mod retry;
 mod secret;
 mod signature;
 mod status;
+#[cfg(feature = "test-fixtures")]
+pub mod test_fixtures;
 mod token;
 mod writes;
 

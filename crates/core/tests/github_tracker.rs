@@ -82,28 +82,26 @@ const COMMENTS_JSON: &str = r#"[{
 const STATUSES: &str = r#"{"data":{"node":{"repository":{"planningStatuses":{"nodes":[
   {"id":"PS_kwDOAcmeQueued","name":"Queued"},{"id":"PS_kwDOAcmeDone","name":"Done"}]}}}}}"#;
 const SET_STATUS: &str = r#"{"data":{"setIssueStatus":{"clientMutationId":null}}}"#;
-/// The fixtures `mintswarm-github` recorded against GitHub.
-const REACTION: &str = include_str!("../../github/tests/fixtures/writes/reaction.json");
-const COMMENT_EDITED: &str = include_str!("../../github/tests/fixtures/writes/comment-edited.json");
-const ARTIFACT_UPDATED: &str =
-    include_str!("../../github/tests/fixtures/writes/artifact-updated.json");
-const REFUSED: &str = include_str!("../../github/tests/fixtures/writes/refused.json");
-const PERMISSION: &str = include_str!("../../github/tests/fixtures/reads/permission.json");
-const PERMISSION_NONE: &str =
-    include_str!("../../github/tests/fixtures/reads/permission-none.json");
-const PARENT_NONE: &str = include_str!("../../github/tests/fixtures/reads/parent-none.json");
-/// `mintswarm-github`'s hand-written fixtures of keyed records, assignees and artefacts.
-const CREATED_RECORD: &str =
-    include_str!("../../github/tests/fixtures/comments/created-record.json");
-const SINCE_RECORD: &str = include_str!("../../github/tests/fixtures/comments/since-record.json");
-const ASSIGNEES_ISSUE: &str = include_str!("../../github/tests/fixtures/assignees/issue.json");
-const ASSIGNED_EVENTS: &str = include_str!("../../github/tests/fixtures/assignees/events.json");
-const ASSIGNED: &str = include_str!("../../github/tests/fixtures/assignees/assigned.json");
-const ASSIGN_DROPPED: &str =
-    include_str!("../../github/tests/fixtures/assignees/assign-dropped.json");
-const RELEASED: &str = include_str!("../../github/tests/fixtures/assignees/released.json");
-const RELEASE_KEPT: &str = include_str!("../../github/tests/fixtures/assignees/release-kept.json");
-const ARTIFACT: &str = include_str!("../../github/tests/fixtures/reads/artifact.json");
+/// The fixtures `mintswarm-github` recorded against GitHub, through
+/// `mintswarm_github::test_fixtures`.
+const REACTION: &str = mintswarm_github::test_fixtures::writes::REACTION;
+const COMMENT_EDITED: &str = mintswarm_github::test_fixtures::writes::COMMENT_EDITED;
+const ARTIFACT_UPDATED: &str = mintswarm_github::test_fixtures::writes::ARTIFACT_UPDATED;
+const REFUSED: &str = mintswarm_github::test_fixtures::writes::REFUSED;
+const PERMISSION: &str = mintswarm_github::test_fixtures::reads::PERMISSION;
+const PERMISSION_NONE: &str = mintswarm_github::test_fixtures::reads::PERMISSION_NONE;
+const PARENT_NONE: &str = mintswarm_github::test_fixtures::reads::PARENT_NONE;
+/// `mintswarm-github`'s hand-written fixtures of keyed records, assignees and artefacts, through
+/// `mintswarm_github::test_fixtures`.
+const CREATED_RECORD: &str = mintswarm_github::test_fixtures::comments::CREATED_RECORD;
+const SINCE_RECORD: &str = mintswarm_github::test_fixtures::comments::SINCE_RECORD;
+const ASSIGNEES_ISSUE: &str = mintswarm_github::test_fixtures::assignees::ISSUE;
+const ASSIGNED_EVENTS: &str = mintswarm_github::test_fixtures::assignees::EVENTS;
+const ASSIGNED: &str = mintswarm_github::test_fixtures::assignees::ASSIGNED;
+const ASSIGN_DROPPED: &str = mintswarm_github::test_fixtures::assignees::ASSIGN_DROPPED;
+const RELEASED: &str = mintswarm_github::test_fixtures::assignees::RELEASED;
+const RELEASE_KEPT: &str = mintswarm_github::test_fixtures::assignees::RELEASE_KEPT;
+const ARTIFACT: &str = mintswarm_github::test_fixtures::reads::ARTIFACT;
 /// 2026-11-26T12:00:00Z, as in `crates/github/tests/comments.rs`.
 const NOW: u64 = 1_795_694_400;
 /// The probe's first page: comments since [`NOW`] less the probe margin.
@@ -124,8 +122,9 @@ const CREATED: &str = r#"{
   "created_at": "2026-11-26T12:00:02Z", "updated_at": "2026-11-26T12:00:02Z"
 }"#;
 
-/// The recorded pull request fixture of `mintswarm-github`, every reply under its own key.
-const PR_400: &str = include_str!("../../github/tests/fixtures/pulls/pr-400.json");
+/// The recorded pull request fixture of `mintswarm-github`, every reply under its own key, through
+/// `mintswarm_github::test_fixtures`.
+const PR_400: &str = mintswarm_github::test_fixtures::pulls::PR_400;
 const PR: PrNumber = PrNumber(400);
 const PULL_PATH: &str = "/repos/acme/widgets/pulls/400";
 /// Pull request 400's head in the fixture.
@@ -961,8 +960,7 @@ async fn pr_reads_ask_for_the_read_permissions_only() {
     assert!(!format!("{read:?}").contains("Write"), "{read:?}");
 }
 
-/// The contents API's answer for a file `name` holding `* @acme/maintainers\n`, in the shape of
-/// `crates/github/tests/fixtures/repo/config-contents.json`.
+/// The contents API's answer for a file `name` holding `* @acme/maintainers\n`.
 fn codeowners_contents(name: &str) -> String {
     format!(
         r#"{{"type":"file","encoding":"base64","size":20,"name":"{}","path":"{name}",

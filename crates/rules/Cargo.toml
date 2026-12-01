@@ -8,6 +8,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Exports this crate's test fixtures, in `mintswarm_rules::test_fixtures`, to other crates' tests.
+test-fixtures = []
+
 [dependencies]
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }

@@ -14,8 +14,9 @@ use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::approver::{Approver, NotApprover, OwnerError};
 use serde_json::Value;
 
-/// The owner cases the rules crate's walk is tested on, shared so both crates check the same.
-const OWNER_CASES: &str = include_str!("../../rules/tests/fixtures/issue_owner.json");
+/// The owner cases the rules crate's walk is tested on, shared so both crates check the same,
+/// through the rules crate's `test-fixtures` export.
+const OWNER_CASES: &str = mintswarm_rules::test_fixtures::ISSUE_OWNER;
 const BOT: &str = "mintswarm-dev-keeper[bot]";
 
 fn login(name: &str) -> Login {
