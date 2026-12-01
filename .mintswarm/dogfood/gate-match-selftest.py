@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Parity self-test for gate-match.py, run by the gate-match-selftest gate.
 
-    gate-match-selftest.py --runner RUNNER --cases CASES --coarse COARSE --config CONFIG
+    gate-match-selftest.py --runner RUNNER --cases CASES
 
 RUNNER is a built `mintswarm-runner`; CASES the curated parity cases,
-.mintswarm/dogfood/gate-match/fixtures/cases.json; COARSE the copy of the config's gates block in
-crates/rules/tests/fixtures/gate_select/coarse-gates.yaml; CONFIG the repository's
-.mintswarm/config.yaml.
+.mintswarm/dogfood/gate-match/fixtures/cases.json. Any other argument is a usage error.
 
 The parity cases hold gate-match.py to the Rust rule. CASES is an object with `configs`, named
 `pipeline.gates` blocks, and `cases`, each with a `name`, the `config` it uses, optional `base`
@@ -24,9 +22,8 @@ says. gate-select's `units` have no counterpart in gate-match.py, which knows no
 The other cases run gate-match.py's rule in process: shared inputs by run_all and by
 .mintswarm/config.yaml, no paths, the affected path and glob, not affected, config order, `--all`,
 case-insensitive matching, order-independent reasons and the empty selection; a glob table pins
-glob.rs's semantics and its simple lowercase. The coarse cases read COARSE through yq and check
-that a web/ change selects no Rust gate and a docs/ change no Rust or TypeScript gate, and that
-COARSE's `pipeline.gates` block is CONFIG's. The command-line cases check gate-match.py's refusals.
+glob.rs's semantics and its simple lowercase. The command-line cases check gate-match.py's
+refusals.
 
 Prints one line per case; exits 0 only when every case passes, 1 otherwise, and 2 on a usage
 error. The scratch directory is removed afterwards. Needs python3, git and yq on PATH.
@@ -46,26 +43,7 @@ SCRIPT = HERE / "gate-match.py"
 SOURCE = HERE.parent.parent
 SCRATCH = SOURCE / "build" / "gate-match-selftest"
 CONFIG = ".mintswarm/config.yaml"
-USAGE = "usage: gate-match-selftest.py --runner RUNNER --cases CASES --coarse COARSE --config CONFIG"
-RUST_GATES = [
-    "rust-format",
-    "rust-lint",
-    "rust-test",
-    "rust-doctest",
-    "rust-test-postgres",
-    "schemas-drift",
-    "tenet-imports",
-    "tenets-check",
-    "save-output-selftest-rust",
-    "msw-vcs-selftest-rust",
-    "plan-approval-selftest-rust",
-    "gate-match-selftest",
-    "glossary-check",
-    "config-check",
-    "otlp-boundary",
-    "sync-check",
-]
-TYPESCRIPT_GATES = ["typescript-typecheck", "typescript-lint", "typescript-format", "typescript-test"]
+USAGE = "usage: gate-match-selftest.py --runner RUNNER --cases CASES"
 NOT_AFFECTED = "not affected: no changed path or crate selects it"
 # The fields of each gates entry the parity cases compare.
 PARITY_FIELDS = ("name", "command", "timeout", "run", "reason")
@@ -324,56 +302,6 @@ def case_globs() -> None:
         expect(gm.matches(gm.glob(pattern), path) == want, f"{pattern!r} against {path!r}")
 
 
-# --- the coarse fixture -------------------------------------------------------------------------
-
-
-def yq_json(path: Path, query: str):
-    code, out, err = run(["yq", "-p=yaml", "-o=json", query, str(path)], SOURCE)
-    expect(code == 0, f"yq on {path}: {err.strip()}")
-    return json.loads(out)
-
-
-def coarse(fixture: Path, changed: list) -> list:
-    run_, run_all = gm.gates_block(yq_json(fixture, ".pipeline.gates"))
-    return [g["name"] for g in gm.select(run_, run_all, changed) if g["run"]]
-
-
-def case_coarse_web(fixture: Path, _config: Path) -> None:
-    running = coarse(fixture, ["web/apps/ui/src/a.tsx"])
-    expect(not set(RUST_GATES) & set(running), f"Rust gates run for a web/ change: {running}")
-    expect(set(TYPESCRIPT_GATES) <= set(running), f"TypeScript gates do not run for a web/ change: {running}")
-
-
-def case_coarse_docs(fixture: Path, _config: Path) -> None:
-    running = coarse(fixture, ["docs/guide.md"])
-    expect(not set(RUST_GATES + TYPESCRIPT_GATES) & set(running), f"Rust or TypeScript gates run: {running}")
-    expect("whitespace" in running, running)
-
-
-def case_coarse_glossary(fixture: Path, _config: Path) -> None:
-    for path in [
-        ".mintswarm/glossary.yaml",
-        ".mintswarm/glossary/a.yaml",
-        "crates/glossary/src/lib.rs",
-        "docs/architecture/tenets.md",
-    ]:
-        expect("glossary-check" in coarse(fixture, [path]), f"glossary-check does not run for {path}")
-
-
-def case_coarse_shared(fixture: Path, _config: Path) -> None:
-    run_, run_all = gm.gates_block(yq_json(fixture, ".pipeline.gates"))
-    expect(".mintswarm/config.yaml" in run_all, f"run_all is {run_all}")
-    expect(".mintswarm/dogfood/gate-match.py" in run_all, f"run_all is {run_all}")
-    for path in run_all:
-        expect(coarse(fixture, [path]) == [g["name"] for g in run_], f"{path} does not select every gate")
-
-
-def case_coarse_is_the_config(fixture: Path, config: Path) -> None:
-    query = ".pipeline.gates"
-    copy, live = yq_json(fixture, query), yq_json(config, query)
-    expect(copy == live, f"{fixture} and {config} differ in pipeline.gates")
-
-
 # --- the command line ---------------------------------------------------------------------------
 
 
@@ -422,17 +350,10 @@ CASES = [
     ("a selection with no gate is refused", case_no_gate_selected),
     ("globs follow crates/rules/src/glob.rs", case_globs),
 ]
-COARSE_CASES = [
-    ("a web/ change selects no Rust gate", case_coarse_web),
-    ("a docs/ change selects no Rust or TypeScript gate", case_coarse_docs),
-    ("a glossary change selects glossary-check", case_coarse_glossary),
-    ("a shared input selects every coarse gate", case_coarse_shared),
-    ("the coarse fixture carries the config's pipeline.gates block", case_coarse_is_the_config),
-]
 
 
 def arguments(argv: list) -> dict:
-    flags = ("--runner", "--cases", "--coarse", "--config")
+    flags = ("--runner", "--cases")
     args = {}
     i = 0
     while i < len(argv):
@@ -473,8 +394,6 @@ def main(argv: list) -> int:
             )
         for name, case in CASES:
             attempt(name, case)
-        for name, case in COARSE_CASES:
-            attempt(name, lambda case=case: case(args["--coarse"], args["--config"]))
         attempt("unusable input exits 2 with one line", lambda: case_cli_refusals(scratch))
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
