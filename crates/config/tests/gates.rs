@@ -53,7 +53,8 @@ fn refused(config: Value, path: &str, message: &str) {
     assert_eq!(error.message(), message, "{error}");
 }
 
-/// The snapshot's `pipeline.gates.run`, each entry as the loader reads it without changes.
+/// The snapshot's `pipeline.gates.run`, each entry as the loader reads it without changes, its
+/// `paths` kept as the snapshot gives them.
 fn snapshot_gates() -> Vec<RunGate> {
     real()
         .pointer("/pipeline/gates/run")
@@ -64,7 +65,12 @@ fn snapshot_gates() -> Vec<RunGate> {
             name: entry["name"].as_str().expect("a name").to_owned(),
             command: entry["command"].as_str().expect("a command").to_owned(),
             timeout: 1800,
-            paths: None,
+            paths: entry.get("paths").and_then(Value::as_array).map(|globs| {
+                globs
+                    .iter()
+                    .map(|glob| glob.as_str().expect("a glob").to_owned())
+                    .collect()
+            }),
         })
         .collect()
 }
@@ -80,7 +86,7 @@ fn gates_load_with_their_fields_in_order() {
             .get_mut("run")
             .and_then(Value::as_array_mut)
             .expect("the snapshot has pipeline.gates.run");
-        run[0]["paths"] = json!(["**/*.rs", "docs/**"]);
+        run[1]["paths"] = json!(["**/*.rs", "docs/**"]);
         run[1]["timeout"] = json!(60);
         gates.insert(
             "run_all".to_owned(),
@@ -90,7 +96,7 @@ fn gates_load_with_their_fields_in_order() {
     let loaded = load(config).expect("the config loads");
 
     let mut expected = snapshot_gates();
-    expected[0].paths = Some(strings(&["**/*.rs", "docs/**"]));
+    expected[1].paths = Some(strings(&["**/*.rs", "docs/**"]));
     expected[1].timeout = 60;
     assert_eq!(loaded.gates(), expected);
     assert_eq!(loaded.gates()[0].name, "whitespace");
@@ -99,7 +105,7 @@ fn gates_load_with_their_fields_in_order() {
         "python3 -I .mintswarm/dogfood/project-setup.py diff-check"
     );
     assert_eq!(loaded.gates()[0].timeout, 1800);
-    assert_eq!(loaded.gates()[1].paths, None);
+    assert_eq!(loaded.gates()[0].paths, None);
     assert_eq!(
         loaded.run_all(),
         strings(&["Cargo.toml", "rust-toolchain.toml"])
@@ -108,7 +114,10 @@ fn gates_load_with_their_fields_in_order() {
 
 #[test]
 fn run_all_reads_as_empty_when_absent_null_or_empty() {
-    let loaded = load(real()).expect("the snapshot loads");
+    let absent = with_gates(|gates| {
+        gates.remove("run_all");
+    });
+    let loaded = load(absent).expect("the config loads");
     assert!(loaded.run_all().is_empty());
     assert_eq!(loaded.gates(), snapshot_gates());
     for value in [Value::Null, json!([])] {

@@ -294,8 +294,8 @@ fn load_reports_the_tree() {
 /// no live repository file.
 const COARSE: &str = include_str!("fixtures/gate_select/coarse-gates.yaml");
 
-/// The cargo gates on Rust code.
-const RUST_GATES: [&str; 10] = [
+/// The gates whose command builds Rust.
+const RUST_GATES: [&str; 11] = [
     "rust-format",
     "rust-lint",
     "rust-test",
@@ -306,6 +306,7 @@ const RUST_GATES: [&str; 10] = [
     "msw-vcs-selftest-rust",
     "plan-approval-selftest-rust",
     "gate-match-selftest",
+    "glossary-check",
 ];
 
 /// The TypeScript gates.
@@ -333,7 +334,7 @@ fn running(selection: &Selection) -> Vec<&str> {
 }
 
 #[test]
-fn every_coarse_gate_but_glossary_check_declares_paths() {
+fn every_coarse_gate_but_whitespace_declares_paths() {
     let config = load(COARSE.as_bytes()).expect("the coarse fixture loads");
     let view = Gates::from(&config);
     for name in RUST_GATES.iter().chain(&TYPESCRIPT_GATES) {
@@ -348,7 +349,7 @@ fn every_coarse_gate_but_glossary_check_declares_paths() {
         .filter(|gate| gate.paths.is_none())
         .map(|gate| gate.name.as_str())
         .collect();
-    assert_eq!(undeclared, ["glossary-check"]);
+    assert_eq!(undeclared, ["whitespace"]);
 }
 
 #[test]
@@ -373,8 +374,23 @@ fn a_docs_only_change_selects_no_rust_or_typescript_gate() {
     for name in RUST_GATES.iter().chain(&TYPESCRIPT_GATES) {
         assert!(!running.contains(name), "{name} runs for a docs/ change");
     }
-    assert!(running.contains(&"glossary-check"));
     assert!(running.contains(&"whitespace"));
+}
+
+#[test]
+fn a_glossary_change_selects_glossary_check() {
+    for path in [
+        ".mintswarm/glossary.yaml",
+        ".mintswarm/glossary/a.yaml",
+        "crates/glossary/src/lib.rs",
+        "docs/architecture/tenets.md",
+    ] {
+        let selection = coarse(&[path]);
+        assert!(
+            running(&selection).contains(&"glossary-check"),
+            "glossary-check does not run for {path}"
+        );
+    }
 }
 
 #[test]

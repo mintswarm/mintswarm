@@ -16,13 +16,13 @@ pipeline:
     # A change to any of these runs every gate.
     run_all: ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/gates.yml", ".gitignore", ".editorconfig", ".mintswarm/dogfood/gate-match.py", ".mintswarm/config.yaml"]
     # Each gate's paths: the globs whose change selects it, covering every file its command or its
-    # tests read; glossary-check declares none and runs on every change. Anchored groups: dogfood
-    # (the Python and shell self-tests: everything but web/), rust (the cargo gates on Rust code)
-    # and web (the TypeScript gates).
+    # tests read; whitespace declares none and runs on every change, and glossary-check's include
+    # the repository paths the glossary's refs name. Anchored groups: dogfood (the Python and shell
+    # self-tests: everything but web/), rust (the cargo gates on Rust code) and web (the TypeScript
+    # gates).
     run:
       - name: whitespace
         command: "python3 -I .mintswarm/dogfood/project-setup.py diff-check"
-        paths: ["**"]
       - name: agents-drift
         command: "python3 .mintswarm/dogfood/render-agents.py --check"
         paths: &dogfood [".mintswarm/**", ".claude/**", "crates/**", "xtask/**", "api/**", "defaults/**", "tests/**", "docs/**", "packaging/**", "docker/**", ".github/**", "*"]
@@ -100,6 +100,7 @@ pipeline:
         paths: *rust
       - name: glossary-check
         command: "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check"
+        paths: [".mintswarm/glossary.yaml", ".mintswarm/glossary/**", "crates/glossary/**", "crates/domain/**", "crates/config/**", "crates/*/Cargo.toml", "xtask/Cargo.toml", "api/proto/mintswarm/runner/v1/**", ".mintswarm/config.yaml", ".mintswarm/stages.md", ".mintswarm/stages/README.md", ".mintswarm/stages/assess.md", ".mintswarm/dogfood/README.md", ".mintswarm/dogfood/github/README.md", ".mintswarm/dogfood/landing/README.md", ".mintswarm/dogfood/plan-approval/README.md", "AGENTS.md", "LICENSE.md", "crates/core/src/state_sync/sweep.rs", "crates/rules/src/command.rs", "docs/architecture/job-queue.md", "docs/architecture/runner-protocol.md", "docs/architecture/tenets.md"]
       - name: proto-lint
         command: "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto"
         paths: ["api/**", "web/**", ".mintswarm/dogfood/web-install.sh"]

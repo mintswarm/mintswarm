@@ -207,7 +207,8 @@
       "description": "control plane: store, scheduler, ingest, event log, tracker adapters, HTTP transcoding, server binary",
       "paths": [
         "crates/core/**",
-        "crates/server/**"
+        "crates/server/**",
+        "crates/board/**"
       ],
       "system": {
         "lang": [
@@ -396,6 +397,17 @@
         "effort": "low"
       },
       "tests": "selftests",
+      "run_all": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        ".cargo/config.toml",
+        ".github/workflows/gates.yml",
+        ".gitignore",
+        ".editorconfig",
+        ".mintswarm/dogfood/gate-match.py",
+        ".mintswarm/config.yaml"
+      ],
       "run": [
         {
           "name": "whitespace",
@@ -403,143 +415,628 @@
         },
         {
           "name": "agents-drift",
-          "command": "python3 .mintswarm/dogfood/render-agents.py --check"
+          "command": "python3 .mintswarm/dogfood/render-agents.py --check",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "packs-check",
-          "command": "python3 -I .mintswarm/dogfood/project-setup.py packs-check"
+          "command": "python3 -I .mintswarm/dogfood/project-setup.py packs-check",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "packs-selftest",
-          "command": "python3 .mintswarm/dogfood/packs/selftest.py"
+          "command": "python3 .mintswarm/dogfood/packs/selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "python-format",
-          "command": "black --check . .mintswarm/dogfood/github/linux/yq .mintswarm/dogfood/msw-vcs .mintswarm/dogfood/hooks/pre-commit"
+          "command": "black --check . .mintswarm/dogfood/github/linux/yq .mintswarm/dogfood/msw-vcs .mintswarm/dogfood/hooks/pre-commit",
+          "paths": [
+            "**/*.py",
+            "pyproject.toml",
+            ".mintswarm/dogfood/github/linux/yq",
+            ".mintswarm/dogfood/msw-vcs",
+            ".mintswarm/dogfood/hooks/pre-commit"
+          ]
         },
         {
           "name": "shell-lint",
-          "command": "bash .mintswarm/dogfood/shell-lint.sh"
+          "command": "bash .mintswarm/dogfood/shell-lint.sh",
+          "paths": [
+            "**/*.sh",
+            ".shellcheckrc",
+            ".mintswarm/dogfood/**"
+          ]
         },
         {
           "name": "save-output-selftest",
-          "command": "python3 .mintswarm/dogfood/save-output-selftest.py"
+          "command": "python3 .mintswarm/dogfood/save-output-selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "save-output-selftest-rust",
-          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/save-output-selftest.py"
+          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/save-output-selftest.py",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
         },
         {
           "name": "msw-vcs-selftest",
-          "command": "python3 .mintswarm/dogfood/msw-vcs-selftest.py"
+          "command": "python3 .mintswarm/dogfood/msw-vcs-selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "msw-vcs-selftest-rust",
-          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/msw-vcs-selftest.py"
+          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/msw-vcs-selftest.py",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
         },
         {
           "name": "plan-approval-selftest",
-          "command": "python3 .mintswarm/dogfood/plan-approval/selftest.py"
+          "command": "python3 .mintswarm/dogfood/plan-approval/selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "plan-approval-selftest-rust",
-          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/plan-approval/selftest.py"
+          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/plan-approval/selftest.py",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
         },
         {
           "name": "decomposition-approval-selftest",
-          "command": "python3 .mintswarm/dogfood/decomposition-approval/selftest.py"
+          "command": "python3 .mintswarm/dogfood/decomposition-approval/selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "landing-floor-selftest",
-          "command": "python3 .mintswarm/dogfood/landing/floor-selftest.py"
+          "command": "python3 .mintswarm/dogfood/landing/floor-selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "landing-facts-selftest",
-          "command": "python3 .mintswarm/dogfood/landing/facts-selftest.py"
+          "command": "python3 .mintswarm/dogfood/landing/facts-selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "landing-judgement-selftest",
-          "command": "python3 .mintswarm/dogfood/landing/judgement-selftest.py"
+          "command": "python3 .mintswarm/dogfood/landing/judgement-selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "landing-decision-selftest",
-          "command": "python3 .mintswarm/dogfood/landing/decision-selftest.py"
+          "command": "python3 .mintswarm/dogfood/landing/decision-selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "github-selftest",
-          "command": "bash .mintswarm/dogfood/github/selftest.sh"
+          "command": "bash .mintswarm/dogfood/github/selftest.sh",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "ancestor-decisions-selftest",
-          "command": "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py"
+          "command": "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "readiness-selftest",
-          "command": "python3 .mintswarm/dogfood/readiness/selftest.py"
+          "command": "python3 .mintswarm/dogfood/readiness/selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "rust-format",
-          "command": "cargo fmt --all --check"
+          "command": "cargo fmt --all --check",
+          "paths": [
+            "**/*.rs",
+            "**/Cargo.toml",
+            "rustfmt.toml"
+          ]
         },
         {
           "name": "rust-lint",
-          "command": "cargo clippy --workspace --all-targets -- -D warnings"
+          "command": "cargo clippy --workspace --all-targets -- -D warnings",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
         },
         {
           "name": "rust-test",
-          "command": "cargo nextest run --workspace && cargo test --doc --workspace"
+          "command": "cargo nextest run --workspace && cargo test --doc --workspace",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
         },
         {
           "name": "rust-test-postgres",
-          "command": "cargo nextest run -p mintswarm-core --features pg-tests"
+          "command": "cargo nextest run -p mintswarm-core --features pg-tests",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
         },
         {
           "name": "schemas-drift",
-          "command": "cargo xtask schemas --check"
+          "command": "cargo xtask schemas --check",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
         },
         {
           "name": "tenet-imports",
-          "command": "cargo xtask tenet-imports"
+          "command": "cargo xtask tenet-imports",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
         },
         {
           "name": "glossary-check",
-          "command": "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check"
+          "command": "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check",
+          "paths": [
+            ".mintswarm/glossary.yaml",
+            ".mintswarm/glossary/**",
+            "crates/glossary/**",
+            "crates/domain/**",
+            "crates/config/**",
+            "crates/*/Cargo.toml",
+            "xtask/Cargo.toml",
+            "api/proto/mintswarm/runner/v1/**",
+            ".mintswarm/config.yaml",
+            ".mintswarm/stages.md",
+            ".mintswarm/stages/README.md",
+            ".mintswarm/stages/assess.md",
+            ".mintswarm/dogfood/README.md",
+            ".mintswarm/dogfood/github/README.md",
+            ".mintswarm/dogfood/landing/README.md",
+            ".mintswarm/dogfood/plan-approval/README.md",
+            "AGENTS.md",
+            "LICENSE.md",
+            "crates/core/src/state_sync/sweep.rs",
+            "crates/rules/src/command.rs",
+            "docs/architecture/job-queue.md",
+            "docs/architecture/runner-protocol.md",
+            "docs/architecture/tenets.md"
+          ]
         },
         {
           "name": "proto-lint",
-          "command": "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto"
+          "command": "bash .mintswarm/dogfood/web-install.sh && ./web/node_modules/.bin/buf lint api/proto",
+          "paths": [
+            "api/**",
+            "web/**",
+            ".mintswarm/dogfood/web-install.sh"
+          ]
         },
         {
           "name": "dependencies-selftest",
-          "command": "python3 .mintswarm/dogfood/dependencies/selftest.py"
+          "command": "python3 .mintswarm/dogfood/dependencies/selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "dependencies-prefetch-selftest",
-          "command": "python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py"
+          "command": "python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "typescript-typecheck",
-          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/tsc --noEmit"
+          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/tsc --noEmit",
+          "paths": [
+            "web/**",
+            "api/**",
+            ".mintswarm/dogfood/web-install.sh"
+          ]
         },
         {
           "name": "typescript-lint",
-          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/eslint ."
+          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/eslint .",
+          "paths": [
+            "web/**",
+            "api/**",
+            ".mintswarm/dogfood/web-install.sh"
+          ]
         },
         {
           "name": "typescript-format",
-          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --check ."
+          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --check .",
+          "paths": [
+            "web/**",
+            "api/**",
+            ".mintswarm/dogfood/web-install.sh"
+          ]
         },
         {
           "name": "typescript-test",
-          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web/apps/ui && ./node_modules/.bin/vitest run"
+          "command": "bash .mintswarm/dogfood/web-install.sh && cd ./web/apps/ui && ./node_modules/.bin/vitest run",
+          "paths": [
+            "web/**",
+            "api/**",
+            ".mintswarm/dogfood/web-install.sh"
+          ]
         },
         {
           "name": "commit-selftest",
-          "command": "python3 .mintswarm/dogfood/commit-selftest.py"
+          "command": "python3 .mintswarm/dogfood/commit-selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         },
         {
           "name": "gate-select-selftest",
-          "command": "python3 .mintswarm/dogfood/gate-select-selftest.py"
+          "command": "python3 .mintswarm/dogfood/gate-select-selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
+        },
+        {
+          "name": "gate-match-selftest",
+          "command": "cargo build --locked -p mintswarm-runner && python3 .mintswarm/dogfood/gate-match-selftest.py --runner build/target/debug/mintswarm-runner --cases .mintswarm/dogfood/gate-match/fixtures/cases.json --coarse crates/rules/tests/fixtures/gate_select/coarse-gates.yaml --config .mintswarm/config.yaml",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
+        },
+        {
+          "name": "run-gates-selftest",
+          "command": "python3 .mintswarm/dogfood/run-gates-selftest.py",
+          "paths": [
+            ".mintswarm/**",
+            ".claude/**",
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "tests/**",
+            "docs/**",
+            "packaging/**",
+            "docker/**",
+            ".github/**",
+            "*"
+          ]
         }
       ],
       "format": [

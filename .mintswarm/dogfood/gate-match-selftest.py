@@ -57,6 +57,7 @@ RUST_GATES = [
     "msw-vcs-selftest-rust",
     "plan-approval-selftest-rust",
     "gate-match-selftest",
+    "glossary-check",
 ]
 TYPESCRIPT_GATES = ["typescript-typecheck", "typescript-lint", "typescript-format", "typescript-test"]
 NOT_AFFECTED = "not affected: no changed path matches its paths"
@@ -334,7 +335,17 @@ def case_coarse_web(fixture: Path, _config: Path) -> None:
 def case_coarse_docs(fixture: Path, _config: Path) -> None:
     running = coarse(fixture, ["docs/guide.md"])
     expect(not set(RUST_GATES + TYPESCRIPT_GATES) & set(running), f"Rust or TypeScript gates run: {running}")
-    expect({"glossary-check", "whitespace"} <= set(running), running)
+    expect("whitespace" in running, running)
+
+
+def case_coarse_glossary(fixture: Path, _config: Path) -> None:
+    for path in [
+        ".mintswarm/glossary.yaml",
+        ".mintswarm/glossary/a.yaml",
+        "crates/glossary/src/lib.rs",
+        "docs/architecture/tenets.md",
+    ]:
+        expect("glossary-check" in coarse(fixture, [path]), f"glossary-check does not run for {path}")
 
 
 def case_coarse_shared(fixture: Path, _config: Path) -> None:
@@ -402,6 +413,7 @@ CASES = [
 COARSE_CASES = [
     ("a web/ change selects no Rust gate", case_coarse_web),
     ("a docs/ change selects no Rust or TypeScript gate", case_coarse_docs),
+    ("a glossary change selects glossary-check", case_coarse_glossary),
     ("a shared input selects every coarse gate", case_coarse_shared),
     ("the coarse fixture carries the config's gates and run_all", case_coarse_is_the_config),
 ]
