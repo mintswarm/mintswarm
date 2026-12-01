@@ -572,7 +572,7 @@ fn gate_rounds_all_passed_passes() {
     assert_passed(&judge(&ctrf(&BOTH_PASSED), &gates_input(&TWO)));
 }
 
-// --- the captured round and the exit classes ---------------------------------------------------
+// --- the fixture round and the exit classes ----------------------------------------------------
 
 #[test]
 fn fixture_round_fails_on_passed_count() {

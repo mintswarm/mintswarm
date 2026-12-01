@@ -3,7 +3,7 @@
   "specVersion": "0.3.0",
   "reportId": "8b0f488c-a40e-4858-8a55-68fdea056b1d",
   "timestamp": "2026-11-30T20:39:24+00:00",
-  "generatedBy": "mintswarm run-gates.py",
+  "generatedBy": "mintswarm-runner tool run-gates",
   "results": {
     "tool": {
       "name": "mintswarm-gates"
