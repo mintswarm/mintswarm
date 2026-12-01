@@ -588,10 +588,10 @@ fn tracker_state_values() {
 
 const TRACKER_STATE_JSON: &str = include_str!("conformance/tracker-state.json");
 
-/// The shared `tracker.state` cases, which `github/selftest.sh` also runs through
-/// `msw-state.py` `settings`: an accepted block loads, and a rejected one fails at its `path`.
+/// The shared `tracker.state` conformance cases: an accepted block loads, and a rejected one fails
+/// at its `path`.
 #[test]
-fn tracker_state_cases_match_msw_state() {
+fn tracker_state_conformance_cases_load_or_fail_at_their_path() {
     let cases: Value =
         serde_json::from_str(TRACKER_STATE_JSON).expect("tracker-state.json is JSON");
     let cases = cases["cases"].as_array().expect("a list of cases");
