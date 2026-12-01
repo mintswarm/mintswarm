@@ -126,6 +126,7 @@ fn fallback_runs_every_gate_over_the_workspace() {
                 reason: FALLBACK.to_owned(),
                 key: None,
                 cached: false,
+                pass: None,
             }],
             "{}",
             gate.name

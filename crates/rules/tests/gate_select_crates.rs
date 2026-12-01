@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use mintswarm_config::{Crates, LIB_PACKAGES, PACKAGES, RunGate};
 use mintswarm_rules::gate_select::{
-    Base, Declarations, Error, Gate, Gates, Graph, Mode, Selection, Unit, load_at_merge_base,
+    Base, Declarations, Error, Gate, Gates, Graph, Mode, Pass, Selection, Unit, load_at_merge_base,
     needs_graph, select_from,
 };
 
@@ -262,6 +262,7 @@ fn declarations(gates: &[RunGate], inputs: &[(&str, &[&str])]) -> Declarations {
             .iter()
             .map(|(name, globs)| ((*name).to_owned(), strings(globs)))
             .collect(),
+        ..Default::default()
     }
 }
 
@@ -295,7 +296,8 @@ fn try_select(
 }
 
 /// N11 and the units: a gate runs exactly when it has a unit; no entry with no unit to run
-/// carries a placeholder command; every unit has no key and is not cached until the cache lands.
+/// carries a placeholder command; `select_from` computes no keys, so every unit has no key and
+/// is not cached.
 fn invariants(gate: &Gate, entry: &RunGate) {
     assert_eq!(
         gate.run,
@@ -320,6 +322,7 @@ fn invariants(gate: &Gate, entry: &RunGate) {
     for unit in &gate.units {
         assert_eq!(unit.key, None, "{}: key", gate.name);
         assert!(!unit.cached, "{}: cached", gate.name);
+        assert_eq!(unit.pass, None, "{}: pass", gate.name);
     }
 }
 
@@ -800,6 +803,7 @@ fn units_serialise_with_crate_key_and_cached() {
         reason: "changed: crates/base/src/lib.rs".to_owned(),
         key: None,
         cached: false,
+        pass: None,
     };
     assert_eq!(
         serde_json::to_value(&unit).expect("a unit serialises"),
@@ -809,5 +813,29 @@ fn units_serialise_with_crate_key_and_cached() {
             "key": null,
             "cached": false,
         })
+    );
+    let cached = Unit {
+        key: Some(format!("sha256:{}", "a".repeat(64))),
+        cached: true,
+        pass: Some(Pass {
+            head: "c".repeat(40),
+            recorded_at: "2026-12-01T10:00:00Z".to_owned(),
+        }),
+        ..unit
+    };
+    let value = serde_json::to_value(&cached).expect("a unit serialises");
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "crate": "base",
+            "reason": "changed: crates/base/src/lib.rs",
+            "key": format!("sha256:{}", "a".repeat(64)),
+            "cached": true,
+            "pass": {"head": "c".repeat(40), "recorded_at": "2026-12-01T10:00:00Z"},
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<Unit>(value).expect("a unit reads back"),
+        cached
     );
 }

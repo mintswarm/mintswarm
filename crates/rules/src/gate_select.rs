@@ -36,10 +36,16 @@
 //!   running gate has one unit with no crate. A root `Cargo.toml` change at step 5 makes every
 //!   member, or every listed crate, affected, with the unit's reason `changed: Cargo.toml`.
 //!
-//! `{packages}` and `{lib_packages}` expand at every occurrence to `-p <name>` for each unit, or
-//! to `--workspace` when the unit has no crate. A gate with a placeholder and no unit has no
-//! command; every other gate keeps its command as the tree has it. Until the gate result cache
-//! lands, no unit has a key and none is cached.
+//! `{packages}` and `{lib_packages}` expand at every occurrence to `-p <name>` for each uncached
+//! unit, or to `--workspace` when the unit has no crate. A gate with a placeholder and no unit has
+//! no command; every other gate keeps its command as the tree has it.
+//!
+//! [`select_from`] and [`select`] compute no keys: every unit has none and is not cached.
+//! [`select_keyed`] also gives every unit its gate key, or none when the unit is not cacheable,
+//! by the rules [`key`] describes, reading every key rule from the merge base's declarations.
+//! After the caller has looked the keys up, [`mark`] sets `cached` and `pass` on each unit a
+//! recorded pass covers, and expands each command for the uncached units only; a running gate
+//! whose units are all cached has no command (N11).
 //!
 //! The graph decides only in diff mode and only when the merge base declares any `crates` or
 //! `crate_inputs` ([`needs_graph`]); then a missing graph, and a declared crate name that is no
@@ -50,10 +56,12 @@
 
 mod expand;
 mod graph;
+pub mod key;
 
 pub use graph::{Affected, Graph, Member};
+pub use key::{Input, KEY_RULE, Keying, ProbeStatus, Toolchain};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use mintswarm_config::{Crates, Error as ConfigError, RepoConfig, RunGate, load_repo_config};
@@ -110,31 +118,55 @@ impl<'a> From<&'a RepoConfig> for Gates<'a> {
     }
 }
 
-/// What the merge base declares for the crate graph: each gate's `crates`, by gate name, and
-/// `pipeline.gates.crate_inputs`.
+/// What the merge base declares: for the crate graph, each gate's `crates`, by gate name, and
+/// `pipeline.gates.crate_inputs`; for the gate keys, each gate's `paths`, the gate names, the
+/// `cache: false` gates, `pipeline.gates.run_all` and `pipeline.gates.toolchain`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Declarations {
     /// `pipeline.gates.run[].crates`, by gate name, for the gates that declare it.
     pub crates: BTreeMap<String, Crates>,
     /// `pipeline.gates.crate_inputs`, by crate name.
     pub crate_inputs: BTreeMap<String, Vec<String>>,
+    /// `pipeline.gates.run[].paths`, by gate name, for the gates that declare it.
+    pub paths: BTreeMap<String, Vec<String>>,
+    /// The name of every `pipeline.gates.run` entry.
+    pub names: BTreeSet<String>,
+    /// The names of the `pipeline.gates.run` entries with `cache: false`.
+    pub uncached: BTreeSet<String>,
+    /// `pipeline.gates.run_all`.
+    pub run_all: Vec<String>,
+    /// `pipeline.gates.toolchain`, the toolchain probe commands in config order.
+    pub toolchain: Vec<String>,
 }
 
 impl From<&RepoConfig> for Declarations {
     fn from(config: &RepoConfig) -> Self {
+        let gates = config.gates();
         Declarations {
-            crates: config
-                .gates()
+            crates: gates
                 .iter()
                 .filter_map(|gate| Some((gate.name.clone(), gate.crates.clone()?)))
                 .collect(),
             crate_inputs: config.crate_inputs().clone(),
+            paths: gates
+                .iter()
+                .filter_map(|gate| Some((gate.name.clone(), gate.paths.clone()?)))
+                .collect(),
+            names: gates.iter().map(|gate| gate.name.clone()).collect(),
+            uncached: gates
+                .iter()
+                .filter(|gate| !gate.cache)
+                .map(|gate| gate.name.clone())
+                .collect(),
+            run_all: config.run_all().to_vec(),
+            toolchain: config.toolchain().to_vec(),
         }
     }
 }
 
 impl Declarations {
-    /// Whether nothing is declared for the crate graph.
+    /// Whether nothing is declared for the crate graph: no `crates` and no `crate_inputs`,
+    /// whatever else is declared.
     pub fn is_empty(&self) -> bool {
         self.crates.is_empty() && self.crate_inputs.is_empty()
     }
@@ -149,18 +181,30 @@ pub struct Base<'a> {
     pub graph: Option<&'a Graph>,
 }
 
-/// One part of a gate that runs and is reported on its own.
+/// A recorded pass: the head it was recorded at and when.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pass {
+    /// The head commit the pass was recorded at.
+    pub head: String,
+    /// When it was recorded, `YYYY-MM-DDTHH:MM:SSZ`.
+    pub recorded_at: String,
+}
+
+/// One part of a gate that runs and is reported on its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unit {
     /// The crate the unit runs for, or `None` for the whole gate.
     #[serde(rename = "crate")]
     pub krate: Option<String>,
     /// Why the unit runs.
     pub reason: String,
-    /// The unit's cache key; `None` until the gate result cache lands.
+    /// The unit's gate key, or `None` when the unit is not cacheable or no `--cache` was given.
     pub key: Option<String>,
-    /// Whether a recorded pass covers the unit; `false` until the gate result cache lands.
+    /// Whether a recorded pass covers the unit, which then carries it in `pass`.
     pub cached: bool,
+    /// The recorded pass that covers the unit; absent when none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<Pass>,
 }
 
 impl Unit {
@@ -171,6 +215,7 @@ impl Unit {
             reason: reason.to_owned(),
             key: None,
             cached: false,
+            pass: None,
         }
     }
 }
@@ -376,6 +421,49 @@ pub fn select_from(
         return Err(Error::NoGateSelected);
     }
     Ok(Selection { gates })
+}
+
+/// The selection [`select_from`] gives, with every unit's gate key, or `None` where the unit is
+/// not cacheable, from `keying`, by the rules [`key`] describes.
+pub fn select_keyed(
+    config: Gates<'_>,
+    base: Base<'_>,
+    changed: &[String],
+    mode: Mode,
+    keying: &Keying<'_>,
+) -> Result<Selection, Error> {
+    let mut selection = select_from(config, base, changed, mode)?;
+    key::assign(&mut selection, config, base, changed, mode, keying);
+    Ok(selection)
+}
+
+/// Marks each unit of `selection` whose key has a recorded pass in `passes` as cached, with
+/// that pass, and expands each gate's command, read at the tree in `config`, for its uncached
+/// units only. A running gate whose units are all cached has no command (N11). `selection` is
+/// the one [`select_keyed`] gave for `config`.
+pub fn mark(selection: &mut Selection, config: Gates<'_>, passes: &BTreeMap<String, Pass>) {
+    for (gate, entry) in selection.gates.iter_mut().zip(config.run) {
+        for unit in &mut gate.units {
+            if let Some(pass) = unit.key.as_ref().and_then(|key| passes.get(key)) {
+                unit.cached = true;
+                unit.pass = Some(pass.clone());
+            }
+        }
+        if !gate.units.iter().any(|unit| unit.cached) {
+            continue;
+        }
+        let uncached: Vec<Unit> = gate
+            .units
+            .iter()
+            .filter(|unit| !unit.cached)
+            .cloned()
+            .collect();
+        gate.command = if gate.run && uncached.is_empty() {
+            None
+        } else {
+            expand::expand(&entry.command, &uncached)
+        };
+    }
 }
 
 /// Every crate name the merge base declares names a member of `graph`.

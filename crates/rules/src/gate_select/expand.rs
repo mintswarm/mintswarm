@@ -188,9 +188,10 @@ fn affected_crates(names: &[&str]) -> String {
     format!("affected crates: {}", names.join(", "))
 }
 
-/// `command` with its placeholders expanded for `units`: `-p <name>` for each unit, or
-/// `--workspace` when a unit has no crate; `None` when it holds a placeholder and there is no
-/// unit. A command without a placeholder is kept as it is.
+/// `command` with its placeholders expanded for `units`, the gate's units or, once marked, its
+/// uncached units: `-p <name>` for each unit, or `--workspace` when a unit has no crate; `None`
+/// when it holds a placeholder and there is no unit. A command without a placeholder is kept as
+/// it is.
 pub(super) fn expand(command: &str, units: &[Unit]) -> Option<String> {
     if !command.contains(PACKAGES) && !command.contains(LIB_PACKAGES) {
         return Some(command.to_owned());
