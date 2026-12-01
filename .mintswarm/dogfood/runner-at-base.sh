@@ -331,7 +331,13 @@ touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
 passes=3
 pass=0
 while ! ready; do
-    [ "$pass" -lt "$passes" ] || fail "$bin was removed before it could run, $passes times"
+    if [ "$pass" -ge "$passes" ]; then
+        # Name what is not ready: the binary, or with --checkout, src.
+        if [ -f "$bin" ] && [ -x "$bin" ]; then
+            fail "src not clean at $mb, $passes times"
+        fi
+        fail "$bin was removed before it could run, $passes times"
+    fi
     pass=$((pass + 1))
     unlock 9 "$mb" || exit 2
     lock 9 "$mb" ex || exit 2

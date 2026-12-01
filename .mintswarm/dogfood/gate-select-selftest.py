@@ -36,7 +36,8 @@ The cases cover gate-select.sh's protocols and refusals, and protocol 2: its too
 `--checkout <merge-base>/src`, which is at the merge base and clean, and protocol 1 never passes
 `--checkout`; `--cache DIR` and `--no-cache` reach the tool unchanged and in order, and `--base`
 is still read after `--no-cache`; a `src` with an untracked file, a modified tracked file or no
-worktree at all is added again under an installed binary without a second build. They cover the
+worktree at all is added again under an installed binary without a second build, and a `src`
+that stays unclean ends in a failure that names it. They cover the
 helper's pass-through of any tool,
 default base of origin/<work branch>, refusals, shared and exclusive locks, bounded steps, crash
 leftovers and pruning. After each case the scratch repository shows nothing outside build/ in
@@ -488,6 +489,23 @@ def case_protocol_2_readds_src(f: Case) -> None:
         expect_checkout(f, protocol_2(f, *args), commit, args)
         expect(not (src / "untracked.txt").exists(), f"src with {what} was reused")
     expect((f.calls("cargo"), f.calls("rustup")) == (1, 1), "an installed binary was built again")
+
+
+def case_protocol_2_src_never_clean(f: Case) -> None:
+    # A post-checkout hook leaves an untracked file in every worktree git adds, so src is never
+    # clean however often the helper adds it again.
+    hook = f.repo / ".git" / "hooks" / "post-checkout"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text("#!/bin/sh\necho dirty > untracked.txt\n")
+    hook.chmod(0o755)
+    commit = f.c[5]
+    code, out, err = f.helper("--protocol", "2", "--base", commit, "--head", commit)
+    expect(code == 2 and out == b"", f"a src never clean gave {code}, {out!r}")
+    last = err.splitlines()[-1] if err else b""
+    expected = f"runner-at-base.sh: src not clean at {commit}, ".encode()
+    expect(last.startswith(expected), f"stderr: {err!r}")
+    expect(b"was removed" not in err, f"a src never clean was reported as a removed binary: {err!r}")
+    expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds, expected one")
 
 
 def case_refusals(f: Case) -> None:
@@ -947,6 +965,7 @@ CASES = [
     ("protocol-2-checkout", case_protocol_2_checkout),
     ("protocol-2-cache-flags", case_protocol_2_cache_flags),
     ("protocol-2-readds-src", case_protocol_2_readds_src),
+    ("protocol-2-src-never-clean", case_protocol_2_src_never_clean),
     ("refusals", case_refusals),
     ("passthrough", case_passthrough),
     ("sigkill-release", case_sigkill_release),
