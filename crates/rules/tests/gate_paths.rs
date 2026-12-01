@@ -446,6 +446,19 @@ fn cargo_global_flags_are_skipped() {
 }
 
 #[test]
+fn a_cargo_directory_flag_value_is_still_a_load() {
+    let files = [("crates/foo/Cargo.toml", "\n")];
+    assert_eq!(
+        report(
+            &[("g", "cargo -C crates/foo build", Some(&["tools/**"]))],
+            &[],
+            &files
+        ),
+        [line("g", "crates/foo/", "command")]
+    );
+}
+
+#[test]
 fn a_later_word_equal_to_the_subcommand_is_still_a_load() {
     let files = [("xtask/src/main.rs", "\n")];
     assert_eq!(
