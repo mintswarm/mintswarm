@@ -1,3 +1,4 @@
+// scratch change for #742's cache-hit check (do not merge)
 //! Pure rules shared by the runner and the plane.
 //!
 //! - [`field`] and [`size`]: how a value is written to a tracker field, how a read is
