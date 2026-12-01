@@ -325,7 +325,7 @@ pipeline:
         paths: *web
       - name: commit-selftest
         command: "python3 .mintswarm/dogfood/commit-selftest.py"
-        paths: [".mintswarm/dogfood/commit-selftest.py", ".mintswarm/dogfood/commit.py", ".mintswarm/dogfood/hooks/**", ".mintswarm/dogfood/plan-approval/floor.py", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml"]
+        paths: [".mintswarm/dogfood/commit-selftest.py", ".mintswarm/dogfood/commit.py", ".mintswarm/dogfood/plan-approval/floor.py", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml"]
       - name: gate-select-selftest
         command: "python3 .mintswarm/dogfood/gate-select-selftest.py"
         paths: [".mintswarm/dogfood/gate-select-selftest.py", ".mintswarm/dogfood/gate-select.sh", ".mintswarm/dogfood/runner-at-base.sh", ".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", ".mintswarm/dogfood/packs/pack.py", ".mintswarm/dogfood/errors.py"]
@@ -385,8 +385,9 @@ pipeline:
       - name: run-gates-selftest
         command: "python3 .mintswarm/dogfood/run-gates-selftest.py"
         paths: [".mintswarm/dogfood/run-gates-selftest.py", ".mintswarm/dogfood/run-gates.py"]
-    # Formatters that rewrite files, run on the paths a commit stages by .mintswarm/dogfood/commit.py
-    # and its pre-commit hook; gate names the pipeline.gates.run entry that checks the same formatting.
+    # Formatters that rewrite files, run on the paths a commit stages by `mintswarm-runner tool commit`,
+    # its pre-commit hook and .mintswarm/dogfood/commit.py; gate names the pipeline.gates.run entry
+    # that checks the same formatting.
     format:
       - name: rust-format
         command: "cargo fmt --all"

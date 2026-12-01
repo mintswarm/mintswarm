@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-test for the commit helper and its pre-commit hook, run by the commit-selftest gate.
+"""Self-test for the commit helper, run by the commit-selftest gate.
 
     commit-selftest.py
 
@@ -13,10 +13,9 @@ pinned identities. Its .mintswarm/config.yaml declares three formatters:
     web-stub        touches a marker file outside the repository
                                                   paths web/**
 
-Each case starts from a fresh fixture and runs .mintswarm/dogfood/commit.py,
-or `git commit` with core.hooksPath at .mintswarm/dogfood/hooks. Two more
-cases read the source tree's own .mintswarm/config.yaml. Prints one line per
-case; exits 0 only when every case passes and the source tree's
+Each case starts from a fresh fixture and runs .mintswarm/dogfood/commit.py.
+Two more cases read the source tree's own .mintswarm/config.yaml. Prints one
+line per case; exits 0 only when every case passes and the source tree's
 `git status --porcelain --ignored` is the same afterwards, 1 otherwise.
 Needs git, yq and black on PATH.
 """
@@ -31,7 +30,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HELPER = HERE / "commit.py"
-HOOKS = HERE / "hooks"
 SOURCE = HERE.parent.parent
 UNFORMATTED = "x  =  [1,2 ,\n 3]\n"
 FIXTURE_CONFIG = """pipeline:
@@ -206,37 +204,6 @@ def case_merge(f: Fixture) -> None:
     expect(f.black_check_committed("m.py"), "black --check fails on the committed m.py")
 
 
-def case_hook_formats(f: Fixture) -> None:
-    f.write("h.py", UNFORMATTED)
-    f.git("add", "h.py")
-    proc = f.run(["git", "-c", f"core.hooksPath={HOOKS}", "commit", "-q", "-m", "hook"])
-    expect(proc.returncode == 0, f"exit {proc.returncode}: {proc.stderr}")
-    expect(f.black_check_committed("h.py"), "black --check fails on the committed h.py")
-    expect(f.git("status", "--porcelain") == "", "the work tree is not clean after the commit")
-
-
-def case_hook_partial(f: Fixture) -> None:
-    f.write("q.py", "q = 1\n")
-    f.git("add", "q.py")
-    f.write("q.py", "q = 2\n")
-    head = f.head()
-    proc = f.run(["git", "-c", f"core.hooksPath={HOOKS}", "commit", "-q", "-m", "hook"])
-    expect(proc.returncode != 0, "git commit succeeded")
-    expect("q.py" in proc.stderr, f"stderr does not name q.py: {proc.stderr}")
-    expect(f.head() == head, "a commit was made")
-
-
-def case_hook_pathspec(f: Fixture) -> None:
-    f.write("r.py", UNFORMATTED)
-    f.git("add", "r.py")
-    head = f.head()
-    proc = f.run(["git", "-c", f"core.hooksPath={HOOKS}", "commit", "-q", "-m", "hook", "--", "r.py"])
-    expect(proc.returncode != 0, "git commit with paths succeeded")
-    expect("git commit <paths>" in proc.stderr, f"stderr does not explain the refusal: {proc.stderr}")
-    expect(f.head() == head, "a commit was made")
-    expect(f.git("status", "--porcelain") == "A  r.py\n", "the index or the work tree changed")
-
-
 def case_literal_paths(f: Fixture) -> None:
     # git reads an existing file's name literally even as a glob; a deleted one it does not
     f.write("app/[id].txt", "named\n")
@@ -295,9 +262,6 @@ CASES = [
     ("selection", case_selection),
     ("restore-others", case_restore_others),
     ("merge", case_merge),
-    ("hook-formats", case_hook_formats),
-    ("hook-partial", case_hook_partial),
-    ("hook-pathspec", case_hook_pathspec),
     ("literal-paths", case_literal_paths),
     ("live-config", case_live_config),
     ("live-selection", case_live_selection),
