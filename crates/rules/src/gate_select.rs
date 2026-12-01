@@ -6,7 +6,8 @@
 //! merge base, the [`Declarations`], with the merge base's member [`Graph`]. It decides each gate
 //! by the first of six steps that applies, and gives one reason for it:
 //!
-//! 1. a full run was requested: `full run requested`;
+//! 1. a full run was requested: `full run requested`; or, in the fallback a caller takes when the
+//!    merge base has no compatible gate selection, every gate runs with [`FALLBACK`];
 //! 2. a changed path matches `pipeline.gates.run_all` or is `.mintswarm/config.yaml`:
 //!    `shared input changed: <path>`;
 //! 3. the gate declares no `paths` at the tree and no `crates` at the merge base:
@@ -30,10 +31,10 @@
 //!   per library member, each with the step's reason;
 //! - every other gate that runs has one unit with no crate and the gate's reason, and a gate
 //!   that does not run has none;
-//! - when the root `Cargo.toml` changed, a full run was requested, or the gate holds a
-//!   placeholder without `crates: workspace` at the merge base, a running gate has one unit with
-//!   no crate. A root `Cargo.toml` change at step 5 makes every member, or every listed crate,
-//!   affected, with the unit's reason `changed: Cargo.toml`.
+//! - when the root `Cargo.toml` changed, a full run was requested, the selection is the
+//!   fallback, or the gate holds a placeholder without `crates: workspace` at the merge base, a
+//!   running gate has one unit with no crate. A root `Cargo.toml` change at step 5 makes every
+//!   member, or every listed crate, affected, with the unit's reason `changed: Cargo.toml`.
 //!
 //! `{packages}` and `{lib_packages}` expand at every occurrence to `-p <name>` for each unit, or
 //! to `--workspace` when the unit has no crate. A gate with a placeholder and no unit has no
@@ -67,6 +68,9 @@ pub const PROTOCOL: u64 = 2;
 pub const CONFIG: &str = ".mintswarm/config.yaml";
 /// The reason of every gate in a full run.
 pub const FULL_RUN: &str = "full run requested";
+/// The reason of every gate in the fallback: the merge base has no gate selection the caller
+/// can run.
+pub const FALLBACK: &str = "full run: the merge base has no compatible gate selection";
 /// The reason of a gate that declares no `paths`.
 pub const NO_PATHS: &str = "no paths declared";
 /// The reason of a gate no changed path or crate selects: step 6.
@@ -84,6 +88,8 @@ pub enum Mode {
     Diff,
     /// Every gate runs.
     All,
+    /// Every gate runs, because the merge base has no compatible gate selection.
+    Fallback,
 }
 
 /// The parts of the config the rule reads.

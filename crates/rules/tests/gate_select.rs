@@ -1,10 +1,13 @@
-//! The gate selection rule: each of the five steps with its reason, config order, the config's
-//! own change, case-insensitive matching, the order-independent reasons and the empty selection.
-//! Load errors are checked by class and by our own wording only, never by the YAML parser's.
+//! The gate selection rule: each of the five steps with its reason, the fallback, config order,
+//! the config's own change, case-insensitive matching, the order-independent reasons and the empty
+//! selection. Load errors are checked by class and by our own wording only, never by the YAML
+//! parser's.
 
 use mintswarm_config::RunGate;
 use mintswarm_rules::exit::Unusable;
-use mintswarm_rules::gate_select::{Error, Gate, Gates, Mode, Selection, load, select};
+use mintswarm_rules::gate_select::{
+    Error, FALLBACK, Gate, Gates, Mode, Selection, Unit, load, select,
+};
 
 /// The sections every config needs besides `pipeline.gates`.
 const PIPELINE: &str = "components: {}
@@ -77,6 +80,56 @@ fn full_run_requested() {
             ("beta", true, "full run requested"),
         ]
     );
+}
+
+#[test]
+fn fallback_runs_every_gate_over_the_workspace() {
+    let run = vec![
+        RunGate {
+            command: "cargo test {packages}".to_owned(),
+            ..gate("rust-test", None)
+        },
+        RunGate {
+            command: "cargo doc {lib_packages} --no-deps".to_owned(),
+            ..gate("rust-doc", None)
+        },
+        gate("alpha", Some(&["a/**"])),
+    ];
+    let selection = selection(&run, &[], &[], Mode::Fallback);
+    assert_eq!(
+        decisions(&selection),
+        [
+            ("rust-test", true, FALLBACK),
+            ("rust-doc", true, FALLBACK),
+            ("alpha", true, FALLBACK),
+        ]
+    );
+    let commands: Vec<Option<&str>> = selection
+        .gates
+        .iter()
+        .map(|gate| gate.command.as_deref())
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            Some("cargo test --workspace"),
+            Some("cargo doc --workspace --no-deps"),
+            Some("run alpha"),
+        ]
+    );
+    for gate in &selection.gates {
+        assert_eq!(
+            gate.units,
+            [Unit {
+                krate: None,
+                reason: FALLBACK.to_owned(),
+                key: None,
+                cached: false,
+            }],
+            "{}",
+            gate.name
+        );
+    }
 }
 
 #[test]

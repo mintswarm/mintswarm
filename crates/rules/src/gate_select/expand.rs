@@ -4,8 +4,8 @@
 use mintswarm_config::{Crates, LIB_PACKAGES, PACKAGES, RunGate};
 
 use super::{
-    Affected, Declarations, FULL_RUN, Gate, Graph, Mode, NO_LIBRARY, NO_PATHS, NOT_AFFECTED,
-    ROOT_MANIFEST, Unit,
+    Affected, Declarations, FALLBACK, FULL_RUN, Gate, Graph, Mode, NO_LIBRARY, NO_PATHS,
+    NOT_AFFECTED, ROOT_MANIFEST, Unit,
 };
 use crate::glob::Glob;
 
@@ -56,8 +56,10 @@ impl Context<'_> {
         lib_only: bool,
         per_crate: bool,
     ) -> Decision {
-        if self.mode == Mode::All {
-            return whole(FULL_RUN.to_owned());
+        match self.mode {
+            Mode::All => return whole(FULL_RUN.to_owned()),
+            Mode::Fallback => return whole(FALLBACK.to_owned()),
+            Mode::Diff => {}
         }
         let workspace = match declared {
             Some(Crates::Workspace) if per_crate => self.graph,
