@@ -67,7 +67,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -679,19 +679,7 @@ pub(crate) fn execute(command: &str, cwd: &Path, timeout: Duration) -> io::Resul
         let _ = done.send(());
     });
 
-    let leader = Pid::from_child(&child);
-    let exited = match watch_leader(leader, deadline) {
-        Leader::Exited => true,
-        Leader::Running => false,
-        // The leader may be reaped already, and its group id reused: nothing is signalled.
-        Leader::NotWaitable(e) => return Err(e.into()),
-    };
-    // The leader is still unreaped, so its pid still names its group.
-    match rustix::process::kill_process_group(leader, Signal::KILL) {
-        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-        Err(e) => tracing::warn!(error = %e, "cannot kill a gate's process group"),
-    }
-    let status = child.wait()?;
+    let (status, exited) = wait_in_group(&mut child, deadline)?;
     let left = deadline.saturating_duration_since(Instant::now());
     let _ = finished.recv_timeout(left + GRACE);
     let lines = tail
@@ -707,6 +695,28 @@ pub(crate) fn execute(command: &str, cwd: &Path, timeout: Duration) -> io::Resul
         timed_out: !exited,
         lines,
     })
+}
+
+/// Watches `child`, the leader of its own process group, until it exits or `deadline` passes,
+/// then kills its whole group whatever the outcome and only then reaps it, so the kill never
+/// reaches a reused group id; its exit status and whether it exited before the deadline.
+pub(crate) fn wait_in_group(
+    child: &mut Child,
+    deadline: Instant,
+) -> io::Result<(ExitStatus, bool)> {
+    let leader = Pid::from_child(child);
+    let exited = match watch_leader(leader, deadline) {
+        Leader::Exited => true,
+        Leader::Running => false,
+        // The leader may be reaped already, and its group id reused: nothing is signalled.
+        Leader::NotWaitable(e) => return Err(e.into()),
+    };
+    // The leader is still unreaped, so its pid still names its group.
+    match rustix::process::kill_process_group(leader, Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+        Err(e) => tracing::warn!(error = %e, "cannot kill a process group"),
+    }
+    Ok((child.wait()?, exited))
 }
 
 /// What [`watch_leader`] saw of a gate's leader.
