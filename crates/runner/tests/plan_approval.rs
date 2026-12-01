@@ -226,10 +226,11 @@ fn git_command(line: &str) -> Vec<&str> {
 }
 
 /// Stands in for the self-test's `object store: the store is made in TMPDIR, and the base,
-/// config and history are read through it` and its `no store is left` checks: git is run with
-/// `GIT_DIR` at a store in a `msw-floor-objects-` directory of TMPDIR, which is empty again after
-/// a clean run and after an exit 2 run. Every content read and fetch runs in the store; on the job
-/// repository git runs only `rev-parse`, `config --list -z` and `hash-object` without `-w`.
+/// config and history are read through it` and its `no store is left` checks: for `plan-floor`
+/// and then `plan-decision`, git is run with `GIT_DIR` at a store in a `msw-floor-objects-`
+/// directory of TMPDIR, which is empty again after each clean run and after an exit 2 run. Every
+/// content read and fetch runs in the store; on the job repository git runs only `rev-parse`,
+/// `config --list -z` and `hash-object` without `-w`.
 #[test]
 fn the_store_is_fresh_in_tmpdir_and_removed() {
     let sandbox = Sandbox::new();
@@ -250,40 +251,44 @@ fn the_store_is_fresh_in_tmpdir_and_removed() {
             .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
     )
     .expect("a PATH");
-    let floor = sandbox.run("plan-floor", &sandbox.floor_args(), &path);
-    assert!(
-        matches!(floor.status.code(), Some(0 | 1)),
-        "{}",
-        String::from_utf8_lossy(&floor.stderr)
-    );
     let store = format!("{}/msw-floor-objects-", sandbox.tmp.display());
-    let calls = fs::read_to_string(&log).expect("git ran through the wrapper");
-    for line in calls.lines() {
-        let (in_store, command) = (line.starts_with(&store), git_command(line));
-        match command.first().copied() {
-            Some("ls-tree" | "cat-file" | "log" | "diff" | "show" | "rev-list" | "fetch") => {
-                assert!(in_store, "a content read outside the store: {line}");
+    for (tool, args) in [
+        ("plan-floor", sandbox.floor_args()),
+        ("plan-decision", sandbox.decision_args()),
+    ] {
+        fs::write(&log, "").expect("an empty log");
+        let ran = sandbox.run(tool, &args, &path);
+        assert!(
+            matches!(ran.status.code(), Some(0 | 1)),
+            "{tool}: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let calls = fs::read_to_string(&log).expect("git ran through the wrapper");
+        for line in calls.lines() {
+            let (in_store, command) = (line.starts_with(&store), git_command(line));
+            match command.first().copied() {
+                Some("ls-tree" | "cat-file" | "log" | "diff" | "show" | "rev-list" | "fetch") => {
+                    assert!(in_store, "{tool}: a content read outside the store: {line}");
+                }
+                _ if in_store => {}
+                Some("rev-parse") => {}
+                Some("config") => assert_eq!(command, ["config", "--list", "-z"], "{tool}: {line}"),
+                Some("hash-object") => assert!(!command.contains(&"-w"), "{tool}: a write: {line}"),
+                _ => {
+                    panic!("{tool}: a git call on the job repository outside the allowlist: {line}")
+                }
             }
-            _ if in_store => {}
-            Some("rev-parse") => {}
-            Some("config") => assert_eq!(command, ["config", "--list", "-z"], "{line}"),
-            Some("hash-object") => assert!(!command.contains(&"-w"), "a write: {line}"),
-            _ => panic!("a git call on the job repository outside the allowlist: {line}"),
         }
+        for step in [" fetch ", " rev-list "] {
+            assert!(
+                calls
+                    .lines()
+                    .any(|line| line.starts_with(&store) && line.contains(step)),
+                "{tool}: no{step}in the store: {calls}"
+            );
+        }
+        assert_eq!(sandbox.tmp_entries(), Vec::<String>::new(), "{tool}");
     }
-    assert!(
-        calls
-            .lines()
-            .any(|line| line.starts_with(&store) && line.contains(" fetch ")),
-        "{calls}"
-    );
-    assert!(
-        calls
-            .lines()
-            .any(|line| line.starts_with(&store) && line.contains(" rev-list ")),
-        "{calls}"
-    );
-    assert_eq!(sandbox.tmp_entries(), Vec::<String>::new());
 
     let mut missing_plan = sandbox.floor_args();
     missing_plan[1] = "missing.md".to_owned();
