@@ -30,6 +30,10 @@ uuid = { workspace = true }
 # The repository config snapshot, for the harness tests and `tests/plan_approval.rs`; the lib's
 # in-crate tests get the feature too.
 mintswarm-config = { path = "../config", features = ["test-fixtures"] }
+# The scripted GitHub responder and recorded replies, for `tests/tracker_writes.rs`, which drives
+# the tracker write tools from blocking threads of a multi-thread test runtime.
+mintswarm-github = { path = "../github", features = ["test-fixtures"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 
 [lints]
 workspace = true
