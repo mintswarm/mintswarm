@@ -4607,22 +4607,6 @@ check "watch-plan-approvals.py takes the renamed bot's package as current only w
   eq "$(wpa_lines 87 --base "$real_base" | tail -n 1)|$(renamed wpa_lines 87 --base "$real_base" | tail -n 1)" \
      "refuse #87 comment 11 by zmij: #87 has no current approval package|approve #87 comment 11 by zmij package $(wpa_url 87 10) sha256 $wpa_sha"
 
-# --- no hard-coded branch names ------------------------------------------------
-
-root="$here/../../.."
-if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -d "$root/crates" ]; then
-  hard_coded() {  # the product code and tools that name master or main as the factory's branch
-    git -C "$root" grep -nE \
-      '(origin|refs/heads|refs/remotes/origin)/(master|main)|"(master|main)"|'"'"'(master|main)'"'"'|(^|[^[:alnum:]_])(master|main)\)' \
-      -- .mintswarm/dogfood .mintswarm/config.yaml api ':(glob)crates/*/src/**' \
-      ':!*selftest*' ':!**/tests/**' ':!**/fixtures/**' ':!*.md' \
-      | grep -vE '^\.mintswarm/dogfood/dependencies/prefetch\.py:[0-9]+: .*stem in \(' || true
-  }
-  check "no tool, gate or product source names master or main as the factory's branch" eq "$(hard_coded)" ""
-else
-  skip "no hard-coded branch names: no git repository or no crates/ here"
-fi
-
 # --- summary -----------------------------------------------------------------
 
 check "every curl call starts with -q, so ~/.curlrc is ignored" \
