@@ -108,7 +108,8 @@ fn both_forms_holding_files_exit_1() {
     let text = String::from_utf8(out.stdout).expect("UTF-8");
     assert!(
         text.lines()
-            .any(|line| line.starts_with(utf8(&dir.path().join(FILE))) && line.contains("not both")),
+            .any(|line| line.starts_with(utf8(&dir.path().join(FILE)))
+                && line.contains("more than one holds files")),
         "{text}"
     );
 }
@@ -144,6 +145,33 @@ fn usage_errors_exit_2() {
         run(&["check", "--glossary", FILE, "--root", ".", "--root", "."])
             .status
             .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn a_form_given_twice_exits_2() {
+    let dir = tempfile::tempdir().expect("a directory");
+    write(dir.path(), FILE, VALID);
+    let file = dir.path().join(FILE);
+    let dotted = dir.path().join(".").join(FILE);
+    for repeat in [&file, &dotted] {
+        let out = check_with(&[&file, repeat], dir.path());
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+    }
+    assert_eq!(
+        run(&[
+            "check",
+            "--glossary",
+            FILE,
+            "--glossary",
+            &format!("./{FILE}"),
+            "--root",
+            "."
+        ])
+        .status
+        .code(),
         Some(2)
     );
 }

@@ -37,7 +37,7 @@ fn form_files(form: &Path) -> Vec<PathBuf> {
 /// The glossary files of the forms `glossaries` names, each with its path as given (joined with
 /// the file name for a directory), in the order of the forms. More than one form holding files
 /// is a problem, as is a file that can't be read or decoded; the files that do decode are
-/// returned with the problems.
+/// returned with the problems. The forms are expected to be distinct paths.
 pub fn load(glossaries: &[PathBuf]) -> (Vec<(String, Glossary)>, Vec<Problem>) {
     let mut problems = Vec::new();
     let forms: Vec<(&PathBuf, Vec<PathBuf>)> = glossaries
@@ -54,7 +54,7 @@ pub fn load(glossaries: &[PathBuf]) -> (Vec<(String, Glossary)>, Vec<Problem>) {
             file: first.display().to_string(),
             term: None,
             message: format!(
-                "a glossary is one file or the files of one directory, not both: {}",
+                "a glossary is one form, a file or the files of one directory, but more than one holds files: {}",
                 names.join(", ")
             ),
         });
@@ -164,7 +164,7 @@ mod tests {
         write(dir.path(), FILE, "terms: []\n");
         write(dir.path(), &format!("{DIR}/a.yaml"), "terms: []\n");
         let out = lines(dir.path());
-        assert!(out.contains("not both"), "{out}");
+        assert!(out.contains("more than one holds files"), "{out}");
     }
 
     #[test]

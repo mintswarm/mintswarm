@@ -2,12 +2,14 @@
 //!
 //! - `check --glossary G [--glossary G]... --root R` reads the glossary forms G, each a single
 //!   file or a directory of `*.yaml` files, and reads nothing else; a form that does not exist
-//!   is skipped, and more than one form holding files is a problem. It resolves each entry's
+//!   is skipped, a form given twice (compared by its normal path components) is a usage error,
+//!   and more than one form holding files is a problem. It resolves each entry's
 //!   `refs` against the directory R. It prints one problem per line on stdout and exits 0 when
 //!   there are none, 1 when it finds problems, and 2 on a usage error, when no G exists or when
 //!   R isn't a directory.
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: mintswarm-glossary check --glossary G [--glossary G]... --root R";
@@ -41,7 +43,25 @@ fn check_args(args: &[String]) -> Option<(Vec<PathBuf>, PathBuf)> {
     if glossaries.is_empty() {
         return None;
     }
+    for (index, glossary) in glossaries.iter().enumerate() {
+        if glossaries[..index]
+            .iter()
+            .any(|earlier| normal(earlier) == normal(glossary))
+        {
+            return None;
+        }
+    }
     Some((glossaries, root?))
+}
+
+/// A path's normal components, so that `./a/b/` and `a/b` compare equal.
+fn normal(path: &Path) -> Vec<&OsStr> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect()
 }
 
 fn check(glossaries: &[PathBuf], root: PathBuf) -> ExitCode {
