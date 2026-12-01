@@ -243,7 +243,7 @@ Every push, PR, issue and artifact the session makes as the runner goes through 
     3. Dispatch decompose as a new job whose `issue.md` has the printed `kind:`. The analyse job's inputs are never edited.
     4. The comment that asks the maintainer to approve the decomposition (the decomposition approval package) opens with the line `<!-- mintswarm: decomposition approval package -->`, then the printed `package:` line, when there is one, and ends with the output of `watch-plan-approvals.py --commands decomposition`. Once the decomposition's assessment is saved and published, and before the package is posted, run `msw-state.py verdict set <issue> decomp <band> --base <base commit>` with the band of the assessment's envelope (step 16).
     5. Decompositions are always approved by a human. The maintainer answers the package with a comment whose first line is the command:
-       - `approve`: post a `decomposition approved` record on the issue with `keeper-gh.sh`, laid out as in step 14, then release the issue with `assign-approvers.py release <issue> plan` and file the children, as in the next item. A decomposition the maintainer approves in the session gets the same record.
+       - `approve`: post a `decomposition approved` record on the issue with `keeper-gh.sh`, laid out as in step 14, then release the issue with `assign-approvers.py release <issue> plan` and file the children, as in the next item. A decomposition the maintainer approves in the session gets the same record. A filing that `check-parent` stops, before or between children (item 6), leaves the issue `escalated` (steps 7 and 12). Once every child is filed, run `msw-state.py set <issue> implementing --base <base commit>`: a decomposed parent stays `implementing` until all its children are done, and `blocked` means open blocked-by dependencies only.
        - `changes`: release the issue, apply the comment as a steer under "Decisions and notes" in a new decompose job's `issue.md` (with the line `<!-- mintswarm: steer -->`, as in `.mintswarm/dogfood/plan-approval/README.md`), put the previous decomposition at `.mintswarm/job/inputs/artefacts/decomposition.md`, and run decompose again. The revision gets a new package, from item 4.
        - `reject`: release the issue; nothing more runs for it until the maintainer says otherwise.
     6. Before filing each child, run `reclassify.py check-parent <issue> --base <base commit>`. On a non-zero exit, file nothing more and stop the job for a human as in step 7: post the refusal and run `assign-approvers.py assign <issue> needs_input`, which assigns the issue's owner. Each implementation child is filed with one `component:<name>` label per name in its `components` list.
@@ -355,7 +355,7 @@ Each fine state of the runner ([#152](https://github.com/mintswarm/mintswarm/iss
 | `designing` | `designing` |
 | `reclassifying`, `decomposing`, `filing_children`, `planning`, `plan_floor`, `assessing`, `deciding` | `planning` |
 | `awaiting_design_approval`, `awaiting_decomposition_approval`, `awaiting_plan_approval` | `awaiting approval` |
-| `awaiting_children` | `blocked` |
+| `awaiting_children` | `implementing` |
 | `implementing`, `committing`, `gating`, `summarising_gates`, `pushing` | `implementing` |
 | `reviewing`, `addressing`, `landing_floor`, `landing_judging`, `landing_deciding` | `in review` |
 | `ready`, `merging`, `releasing` | `awaiting merge` |
@@ -378,7 +378,7 @@ Each Status wording the session writes to the Pipeline state artifact or the `<!
 | Implementing | `implementing` |
 | Reviewing, round N (PR #M) | `in review` |
 | Awaiting approval, PR #N | `awaiting merge` |
-| Decomposed into #a, #b, … (tracked through its children) | `blocked` |
+| Decomposed into #a, #b, … (tracked through its children) | `implementing` |
 | Done (merged and closed) | `done` |
 | Stopped for `needs_input` (Session procedure, step 7) | `escalated` |
 | Waiting on external steps after the merge (Session procedure, step 8) | `escalated` |
