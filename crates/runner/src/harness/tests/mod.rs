@@ -2,7 +2,7 @@
 //! them, the agent precedence, and reads from the trusted store only.
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use mintswarm_config::{RepoConfig, load_repo_config, parse_yaml};
 use mintswarm_domain::ids::{RepoKey, RevId};
@@ -17,11 +17,6 @@ use super::render::{
 };
 use crate::exec::git::tests::{fixture_command, git_probe, run_fixture, text};
 use crate::exec::git::{GitStore, store_path};
-
-/// The repository this crate is in.
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
 
 /// A definition of `plan` with `frontmatter` lines and a body.
 fn definition(frontmatter: &str) -> String {
