@@ -3,9 +3,9 @@
 
     report-gates.py [--check | --clean] [--config PATH]
 
-Dogfooding stand-in for the runner's report step. run-gates.py writes the
-canonical result, .mintswarm/job/outputs/gates.ctrf.json; every other format
-comes from a converter. The configuration is .mintswarm/config.yaml at the
+Dogfooding stand-in for the runner's report step. `tool run-gates`, the gate
+runner, writes the canonical result, .mintswarm/job/outputs/gates.ctrf.json;
+every other format comes from a converter. The configuration is .mintswarm/config.yaml at the
 root of the checkout holding this script (or --config), read with
 `yq -o=json`; outputs are under .mintswarm/job/outputs/ relative to the
 working directory, which is the worktree root. Agents never read this setting.
@@ -59,8 +59,10 @@ Runner sequence, in every gates round (the dogfooding session follows it):
 1. report-gates.py --check; stop the job on exit 2.
 2. report-gates.py --clean, so that no report from an earlier round is left.
 3. Write inputs/gates.json from pipeline.gates.run.
-4. Dispatch the gates stage and save gates.md.
-5. run-gates.py --verdict for the verdict. It fails when the report is
+4. Dispatch the gates stage and save gates.md. The stage runs
+   `tool run-gates --cache <cache dir>`, which selects in-process and looks
+   up cached passes, so nothing in the round calls `gate-launch`.
+5. `tool run-gates --verdict` for the verdict. It fails when the report is
    missing or older than inputs/gates.json.
 6. report-gates.py, noting any warnings.
 
