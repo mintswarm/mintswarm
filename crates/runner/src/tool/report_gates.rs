@@ -39,9 +39,11 @@
 //! the timeout, and only when it is a non-empty regular file (a symlink is not); otherwise it is
 //! deleted. The reasons a warning gives: `cannot delete <path>: <error>`, `cannot copy the CTRF
 //! report: <error>`, `could not start <argv0>: <error>`, `cannot wait for <argv0>: <error>`,
-//! `timed out after N s`, `killed by signal N`, `exit code N`, `no output written`, `the output is
-//! not a regular file`, `empty output` and `cannot rename the output: <error>`; for `junit`, also
-//! `cannot read the CTRF report: <error>` and `cannot write <path>: <error>`.
+//! `timed out after N s`, `killed by signal N`, `exit code N`, `exit code unknown` (a status with
+//! neither a code nor a signal), `no output written`, `the output is not a regular file`, `empty
+//! output` and `cannot rename the output: <error>`; for `junit`, also `cannot read the CTRF
+//! report: <error>` and `cannot write <path>: <error>`. A timeout too large for the clock waits
+//! until the latest deadline the clock can hold.
 //!
 //! **`--clean`** deletes every entry of `.mintswarm/job/outputs/` named `gates.` + a format name
 //! (`[a-z0-9][a-z0-9-]*`) + `.` + an extension (`[a-z0-9]+`), optionally followed by `.tmp`, a
@@ -49,8 +51,8 @@
 //! prints `deleted <path>` for each, in name order.
 //!
 //! **Exits.** 0 when every format was written, or none was asked for, or with `--clean` when the
-//! old reports are gone (also when there is no outputs directory); 1 when any format failed or an
-//! entry could not be deleted; 2 on bad arguments, a config that does not load, or a missing CTRF
+//! old reports are gone (also when there is no outputs directory); 1 when any format failed, or
+//! with `--clean` when the outputs directory cannot be read or an entry could not be deleted; 2 on bad arguments, a config that does not load, or a missing CTRF
 //! report, with one `report-gates: ` line on stderr.
 
 pub mod junit;
@@ -397,8 +399,7 @@ fn run_converter(
         .spawn()
         .map_err(|e| format!("could not start {program}: {e}"))?;
     drop(command);
-    let deadline = Instant::now() + Duration::from_secs(timeout);
-    let (status, exited) = wait_in_group(&mut child, deadline)
+    let (status, exited) = wait_in_group(&mut child, deadline(Instant::now(), timeout))
         .map_err(|e| format!("cannot wait for {program}: {e}"))?;
     drop(scratch);
     if !exited {
@@ -411,6 +412,17 @@ fn run_converter(
         Some(0) => Ok(()),
         Some(code) => Err(format!("exit code {code}")),
         None => Err("exit code unknown".to_owned()),
+    }
+}
+
+/// `timeout` seconds after `now`, or the latest instant the clock can hold when that is beyond it.
+fn deadline(now: Instant, timeout: u64) -> Instant {
+    let mut wait = Duration::from_secs(timeout);
+    loop {
+        if let Some(deadline) = now.checked_add(wait) {
+            return deadline;
+        }
+        wait /= 2;
     }
 }
 
@@ -428,7 +440,17 @@ fn accept(temporary: &Path, final_path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_report_name;
+    use std::time::{Duration, Instant};
+
+    use super::{deadline, is_report_name};
+
+    #[test]
+    fn a_deadline_never_overflows() {
+        let now = Instant::now();
+        assert_eq!(deadline(now, 5), now + Duration::from_secs(5));
+        let far = deadline(now, u64::MAX);
+        assert!(far > now + Duration::from_secs(365 * 24 * 3600), "{far:?}");
+    }
 
     #[test]
     fn report_names_follow_the_clean_rule() {
