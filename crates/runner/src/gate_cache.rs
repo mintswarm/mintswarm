@@ -1,8 +1,9 @@
 //! The gate result cache: the local record of gate passes, one entry per gate key, under the
 //! directory a caller passes as `--cache DIR`.
 //!
-//! - **Entries.** A pass of the unit with key `sha256:<hex>` is `v1/<first two hex digits>/<hex>.json`,
-//!   an [`Entry`]. Only keys of `sha256:` and 64 lowercase hex digits have an entry path.
+//! - **Entries.** A pass of the unit with key `sha256:<hex>` is `v1/<xx>/<hex>.json`, an
+//!   [`Entry`], where `<xx>` is the first two hex digits. Only keys of `sha256:` and 64 lowercase
+//!   hex digits have an entry path.
 //! - **Lookup.** [`lookup`] reads a missing directory or file, an unreadable file, malformed JSON
 //!   and an entry whose `key` differs from the one looked up as a miss: a miss only costs a run.
 //! - **Record.** [`record`] writes an entry through a temporary file beside it and a no-replace

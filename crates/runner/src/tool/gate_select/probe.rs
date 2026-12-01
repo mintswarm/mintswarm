@@ -8,11 +8,18 @@
 //! toolchain hashes as a failure instead of being installed. It runs in its own process group.
 //!
 //! One deadline, [`LIMIT`], bounds the exit and both pipe readers. At the deadline the process
-//! group is killed while the child is still unreaped, so that its pid still holds the group id,
-//! and the child is then reaped; a child already reaped is never signalled. The readers are left
-//! detached, and the probe hashes as timed out, a child that exited while a grandchild holds a
-//! pipe included. A probe that does not split or start hashes as not started, one a signal ended
-//! as signalled, and one that prints more than [`CAP`] on either stream as over the limit.
+//! group gets SIGKILL:
+//!
+//! - while the child is still unreaped, so that its pid still holds the group id, and the child
+//!   is then reaped;
+//! - after the child was reaped, only while a reader is still pending: some process still holds
+//!   the pipe, normally a grandchild in the group, and a group id is not reused while the group
+//!   has members. A group with no member left (`ESRCH`) means there is nothing to kill.
+//!
+//! The readers are left detached, and the probe hashes as timed out, a child that exited while a
+//! grandchild holds a pipe included. A probe that does not split or start hashes as not started,
+//! one a signal ended as signalled, and one that prints more than [`CAP`] on either stream as
+//! over the limit.
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -119,17 +126,34 @@ pub fn run_one(command: &str, cwd: &Path, limit: Duration, cap: usize) -> Probe 
     }
     drop(sender);
     match wait(&mut child, &receiver, deadline) {
-        Some((status, stdout, stderr)) => finished(status, stdout, stderr),
-        None => {
+        Ok((status, stdout, stderr)) => finished(status, stdout, stderr),
+        Err(Pending { reader }) => {
+            let group = rustix::process::Pid::from_child(&child);
             if matches!(child.try_wait(), Ok(None)) {
                 // The child is unreaped, so its pid still names its process group.
-                let group = rustix::process::Pid::from_child(&child);
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+                kill_group(group);
                 let _ = child.wait();
+            } else if reader {
+                // A process still holds a pipe, so the group normally still has a member.
+                kill_group(group);
             }
             Probe::failed(ProbeStatus::TimedOut)
         }
     }
+}
+
+/// Sends SIGKILL to the process group `group`; a group with no member left is nothing to do.
+fn kill_group(group: rustix::process::Pid) {
+    match rustix::process::kill_process_group(group, rustix::process::Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+        Err(error) => tracing::warn!(error = %error, "cannot kill a toolchain probe's group"),
+    }
+}
+
+/// What was still awaited at the deadline.
+struct Pending {
+    /// Whether a pipe reader had not finished.
+    reader: bool,
 }
 
 /// What a reader gives: the bytes kept, and whether the stream went past the cap.
@@ -155,12 +179,12 @@ fn drain(mut pipe: Box<dyn Read + Send>, cap: usize) -> Drained {
     (kept, over)
 }
 
-/// The child's exit and both streams, or `None` when the deadline comes first.
+/// The child's exit and both streams, or what was still pending when the deadline came first.
 fn wait(
     child: &mut Child,
     receiver: &Receiver<(Stream, Drained)>,
     deadline: Instant,
-) -> Option<(ExitStatus, Drained, Drained)> {
+) -> Result<(ExitStatus, Drained, Drained), Pending> {
     let mut status = None;
     let mut stdout = None;
     let mut stderr = None;
@@ -170,13 +194,19 @@ fn wait(
         {
             status = Some(exited);
         }
-        if let (Some(status), Some(_), Some(_)) = (status, &stdout, &stderr) {
-            return Some((status, stdout?, stderr?));
+        if let (Some(exited), true, true) = (status, stdout.is_some(), stderr.is_some())
+            && let (Some(out), Some(err)) = (stdout.take(), stderr.take())
+        {
+            return Ok((exited, out, err));
         }
-        let left = deadline.checked_duration_since(Instant::now())?;
-        if left.is_zero() {
-            return None;
-        }
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero());
+        let Some(left) = left else {
+            return Err(Pending {
+                reader: stdout.is_none() || stderr.is_none(),
+            });
+        };
         let slice = if status.is_none() {
             left.min(POLL)
         } else {
@@ -243,15 +273,36 @@ mod tests {
     }
 
     #[test]
-    fn a_grandchild_holding_a_pipe_times_out_within_the_deadline() {
+    fn a_grandchild_holding_a_pipe_times_out_and_is_killed() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let pid_file = dir.path().join("grandchild.pid");
+        let command = format!(
+            "sh -c 'sleep 5 & echo $! > \"$0\"; echo x' {}",
+            pid_file.display()
+        );
         let started = Instant::now();
-        let probe = run_one("sh -c 'sleep 5 & echo x'", &here(), SHORT, CAP);
+        let probe = run_one(&command, &here(), SHORT, CAP);
         assert_eq!(probe, Probe::failed(ProbeStatus::TimedOut));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "{:?}",
             started.elapsed()
         );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("the grandchild wrote its pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        let pid = rustix::process::Pid::from_raw(pid).expect("a non-zero pid");
+        // The killed grandchild is reparented and reaped shortly; until then it is a zombie.
+        let gone = (0..200).any(|_| {
+            let gone = rustix::process::test_kill_process(pid).is_err();
+            if !gone {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            gone
+        });
+        assert!(gone, "the grandchild {pid:?} still runs");
     }
 
     #[test]

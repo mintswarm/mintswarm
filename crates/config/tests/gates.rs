@@ -1,7 +1,7 @@
 //! `pipeline.gates.run`, `pipeline.gates.run_all`, `pipeline.gates.crate_inputs` and
-//! `pipeline.gates.toolchain`: the typed
-//! gate entries and the loader's own refusals, one case for each. The variants are built from yq's JSON for the repository config. Per-entry cases
-//! change entries 0 to 2 (`whitespace`, `agents-drift` and `packs-check`), which no
+//! `pipeline.gates.toolchain`: the typed gate entries and the loader's own refusals, one case for
+//! each. The variants are built from yq's JSON for the repository config. Per-entry cases change
+//! entries 0 to 2 (`whitespace`, `agents-drift` and `packs-check`), which no
 //! `pipeline.gates.format` entry names, so the snapshot's formatters keep loading. Entry 0 is the
 //! only one without paths, so cases that give entries `crates` leave it alone.
 

@@ -5,9 +5,9 @@
 //!
 //! [`stage`] writes and syncs the temporary file, and [`Staged::persist`] renames it into place;
 //! [`write`] does both. [`Staged::persist_noclobber`] renames it only when the target does not
-//! exist yet, for files that are written once and never replaced. Callers that write several files all or none, as
-//! [`save_output::write_both`](super::save_output::write_both) does, stage every file first and
-//! persist them in turn.
+//! exist yet, for files that are written once and never replaced. Callers that write several files
+//! all or none, as [`save_output::write_both`](super::save_output::write_both) does, stage every
+//! file first and persist them in turn.
 
 use std::ffi::OsString;
 use std::fs;
