@@ -4,7 +4,8 @@
 //! them, after a killed process as well as after a crash.
 //!
 //! [`stage`] writes and syncs the temporary file, and [`Staged::persist`] renames it into place;
-//! [`write`] does both. Callers that write several files all or none, as
+//! [`write`] does both. [`Staged::persist_noclobber`] renames it only when the target does not
+//! exist yet, for files that are written once and never replaced. Callers that write several files all or none, as
 //! [`save_output::write_both`](super::save_output::write_both) does, stage every file first and
 //! persist them in turn.
 
@@ -34,6 +35,16 @@ impl Staged {
     pub fn persist(self) -> io::Result<()> {
         self.temp
             .persist(&self.path)
+            .map(drop)
+            .map_err(|failed| failed.error)
+    }
+
+    /// Renames the temporary file onto its target only when the target does not exist, with the
+    /// platform's no-replace rename. An existing target is [`ErrorKind::AlreadyExists`] and keeps
+    /// its bytes. On every error the temporary file is removed.
+    pub fn persist_noclobber(self) -> io::Result<()> {
+        self.temp
+            .persist_noclobber(&self.path)
             .map(drop)
             .map_err(|failed| failed.error)
     }
@@ -136,6 +147,32 @@ mod tests {
     fn a_path_without_a_name_is_refused() {
         let error = stage(Path::new("/"), b"x").expect_err("`/` names no file");
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn persist_noclobber_refuses_an_existing_target() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("record.json");
+        fs::write(&path, "old\n").expect("a previous file");
+        let error = stage(&path, b"new\n")
+            .expect("the file is staged")
+            .persist_noclobber()
+            .expect_err("the target exists");
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).expect("the file"), "old\n");
+        assert_eq!(names(dir.path()), ["record.json"]);
+    }
+
+    #[test]
+    fn persist_noclobber_writes_a_new_target() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("v1/ab/record.json");
+        stage(&path, b"new\n")
+            .expect("the file is staged")
+            .persist_noclobber()
+            .expect("the target is absent");
+        assert_eq!(fs::read_to_string(&path).expect("the file"), "new\n");
+        assert_eq!(names(&dir.path().join("v1/ab")), ["record.json"]);
     }
 
     #[test]
