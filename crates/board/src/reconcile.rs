@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures_util::{StreamExt, stream};
 use mintswarm_domain::field::FieldError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber};
 use mintswarm_domain::time::format_utc_seconds;
@@ -38,6 +39,9 @@ pub const CLOSED_WINDOW_SECS: u64 = 86_400;
 
 /// How many pages of closed pull requests are read.
 pub const CLOSED_PULL_PAGES: u32 = 3;
+
+/// How many per-item reads run at once.
+pub const CONCURRENCY: usize = 8;
 
 /// How far back the unlabelled listing for blockers looks, in seconds.
 pub const RECENT_SECS: u64 = 600;
@@ -273,8 +277,14 @@ impl Reader {
         now: u64,
     ) -> Result<Reads, RefreshError> {
         let pass = self.fields.pass(token);
+        let pass = &pass;
         let mut reads = Reads::default();
-        for (&number, &blocked_by) in &plan.issues {
+        let wanted = plan
+            .issues
+            .iter()
+            .map(|(&n, &b)| (n, b))
+            .collect::<Vec<_>>();
+        let issues = stream::iter(wanted.into_iter().map(|(number, blocked_by)| async move {
             let issue = IssueNumber(number);
             let state = pass.read_named(issue.clone(), STATE_FIELD).await?;
             let short_title = pass.read_named(issue.clone(), SHORT_TITLE_FIELD).await?;
@@ -290,7 +300,7 @@ impl Reader {
             } else {
                 Vec::new()
             };
-            reads.issues.insert(
+            Ok::<_, RefreshError>((
                 number,
                 ItemRead {
                     state,
@@ -298,9 +308,17 @@ impl Reader {
                     parent,
                     blockers,
                 },
-            );
+            ))
+        }))
+        .buffer_unordered(CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        for read in issues {
+            let (number, read) = read?;
+            reads.issues.insert(number, read);
         }
-        for &number in &plan.reviews {
+        let pulls = plan.reviews.iter().copied().collect::<Vec<_>>();
+        let reviews = stream::iter(pulls.into_iter().map(|number| async move {
             let outcomes = self
                 .reads
                 .read_reviews(token, PrNumber(number))
@@ -308,7 +326,14 @@ impl Reader {
                 .into_iter()
                 .filter(|review| review.state != "PENDING")
                 .map(|review| review.state.to_ascii_lowercase())
-                .collect();
+                .collect::<Vec<_>>();
+            Ok::<_, RefreshError>((number, outcomes))
+        }))
+        .buffer_unordered(CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        for review in reviews {
+            let (number, outcomes) = review?;
             reads.reviews.insert(number, outcomes);
         }
         if plan.recent {

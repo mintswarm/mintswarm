@@ -1161,6 +1161,7 @@ name = "mintswarm-board"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
  "hmac",
  "mintswarm-core",
  "mintswarm-domain",
