@@ -1,7 +1,8 @@
 //! The gate paths rule's argument coverage: each Python, shell and command-word load site
 //! reported when the gate's `paths` miss it and silent when they cover it, transitive loads, data
 //! that is not a load, `NAME=path` values, the directory rule, the `build/` exemption, undeclared
-//! gates, the config never covered implicitly, case-insensitive matching, and sorted,
+//! gates, the word after `cargo` and its global flags read as a subcommand and never a load, the
+//! config never covered implicitly, case-insensitive matching, and sorted,
 //! deduplicated findings. The lexers are checked on the shapes the dogfood scripts use:
 //! docstrings that hold paths, comments that hold `HERE / "x"` and line continuations.
 
@@ -400,6 +401,82 @@ fn command_words() {
             &files
         )
         .is_empty()
+    );
+}
+
+#[test]
+fn a_cargo_subcommand_is_not_a_load() {
+    let files = [("xtask/src/main.rs", "\n"), ("api/a.txt", "\n")];
+    let command = "cargo xtask schemas --api api";
+    assert!(report(&[("g", command, Some(&["api/**"]))], &[], &files).is_empty());
+    assert_eq!(
+        report(&[("g", command, Some(&["tools/**"]))], &[], &files),
+        [line("g", "api/", "command")]
+    );
+}
+
+#[test]
+fn a_cargo_subcommand_after_cd_is_not_a_load() {
+    let files = [
+        ("xtask/src/main.rs", "\n"),
+        ("crates/xtask/src/main.rs", "\n"),
+    ];
+    assert_eq!(
+        report(
+            &[("g", "cd crates && cargo xtask", Some(&["tools/**"]))],
+            &[],
+            &files
+        ),
+        [line("g", "crates/", "command")]
+    );
+}
+
+#[test]
+fn cargo_global_flags_are_skipped() {
+    let files = [("xtask/src/main.rs", "\n"), ("always/a.txt", "\n")];
+    for command in [
+        "cargo --color always xtask",
+        "cargo +nightly --locked xtask",
+    ] {
+        assert!(
+            report(&[("g", command, Some(&["tools/**"]))], &[], &files).is_empty(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_later_word_equal_to_the_subcommand_is_still_a_load() {
+    let files = [("xtask/src/main.rs", "\n")];
+    assert_eq!(
+        report(
+            &[("g", "cargo xtask foo && ls xtask", Some(&["tools/**"]))],
+            &[],
+            &files
+        ),
+        [line("g", "xtask/", "command")]
+    );
+}
+
+#[test]
+fn cargo_run_arguments_are_still_checked() {
+    let files = [("xtask/src/main.rs", "\n"), ("some/dir/a.txt", "\n")];
+    assert_eq!(
+        report(
+            &[("g", "cargo run -p x -- some/dir", Some(&["tools/**"]))],
+            &[],
+            &files
+        ),
+        [line("g", "some/dir/", "command")]
+    );
+}
+
+#[test]
+fn a_non_cargo_word_naming_a_directory_is_still_a_load() {
+    let files = [("xtask/src/main.rs", "\n")];
+    assert_eq!(
+        report(&[("g", "ls xtask", Some(&["tools/**"]))], &[], &files),
+        [line("g", "xtask/", "command")]
     );
 }
 
