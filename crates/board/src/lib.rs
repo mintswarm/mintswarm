@@ -306,9 +306,12 @@ impl Board {
         for (index, batch) in batches.into_iter().enumerate() {
             read.extend(batch.issues.keys().copied());
             let reads = self.reader.read(&token, &batch, now).await?;
+            // Each batch confirms the view when it is applied, not when the read began: a full
+            // re-read takes minutes, and the page judges the board stale by `generated_at`.
+            let applied = self.clock.now();
             if index == last {
                 self.projection
-                    .apply(Snapshot { listings, reads }, &scope, now);
+                    .apply(Snapshot { listings, reads }, &scope, applied);
                 break;
             }
             // Until the last batch, an issue the board does not show yet and has not read is
@@ -330,7 +333,7 @@ impl Board {
                     reads,
                 },
                 &scope,
-                now,
+                applied,
             );
             self.handle.publish(self.projection.publish());
             self.serve_narrow().await;

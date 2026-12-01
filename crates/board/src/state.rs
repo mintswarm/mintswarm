@@ -265,7 +265,15 @@ impl Projection {
         }
         self.items = items;
         if first || changed || scope.reads_changed() {
-            self.generated_at = Some(at);
+            // Never backwards: a refresh served between a long read's batches may be later
+            // than that read's next batch.
+            if self
+                .generated_at
+                .as_deref()
+                .is_none_or(|held| held < at.as_str())
+            {
+                self.generated_at = Some(at);
+            }
         }
     }
 
@@ -408,6 +416,18 @@ mod tests {
             body(&projection)["generated_at"],
             format_utc_seconds(NOW + 60)
         );
+    }
+
+    #[test]
+    fn generated_at_never_moves_backwards() {
+        let mut projection = Projection::new(REPO, 60, NOW);
+        projection.apply(snapshot(&[(1, "queued")]), &Scope::All, NOW + 60);
+        projection.apply(snapshot(&[(1, "planning")]), &Scope::All, NOW + 30);
+        assert_eq!(
+            body(&projection)["generated_at"],
+            format_utc_seconds(NOW + 60)
+        );
+        assert_eq!(body(&projection)["items"][0]["state"], "planning");
     }
 
     #[test]
