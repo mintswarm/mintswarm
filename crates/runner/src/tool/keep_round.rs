@@ -47,8 +47,10 @@
 //!   lists no path outside `.mintswarm/job/`, with only `.gitignore` files hiding paths, so a
 //!   file staged but not committed counts as untracked;
 //! - in the repository's own index no entry is marked assume-unchanged or skip-worktree;
-//! - no untracked `.gitignore` outside `.mintswarm/job/` is ignored unless a `.gitignore` tracked
-//!   in `HEAD` ignores it, so an untracked `.gitignore` cannot hide itself.
+//! - every untracked path outside `.mintswarm/job/` that a `.gitignore` hides is hidden by a
+//!   `.gitignore` tracked in `HEAD`, as `git check-ignore` names the deciding source, so an
+//!   untracked file the file system opens as a `.gitignore`, in any spelling, cannot hide itself
+//!   or the paths beside it.
 //!
 //! Every git command runs through the runner's neutral command builder. Before any of them reads
 //! an object, a repository whose config makes it a partial clone is refused, so no missing
@@ -409,10 +411,19 @@ fn check_rounds_location(
     Ok(path)
 }
 
+/// The most symbolic links [`real_path`] follows by their target, as the kernel's limit.
+const MAX_LINKS: u32 = 40;
+
 /// `path`, absolute, resolved as `os.path.realpath` resolves it: component by component, `..`
-/// taking the parent, an existing component canonicalised and a missing one appended as it is.
+/// taking the parent, an existing component canonicalised, a dangling symbolic link followed by
+/// its target (at most [`MAX_LINKS`] times), and a missing component appended as it is.
 fn real_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::from("/");
+    let mut links = 0;
+    resolve_onto(PathBuf::from("/"), path, &mut links)
+}
+
+/// `path` resolved onto `out`, which is already resolved, counting the links followed by target.
+fn resolve_onto(mut out: PathBuf, path: &Path, links: &mut u32) -> PathBuf {
     for component in path.components() {
         match component {
             Component::Prefix(_) | Component::RootDir => out = PathBuf::from("/"),
@@ -422,7 +433,16 @@ fn real_path(path: &Path) -> PathBuf {
             }
             Component::Normal(name) => {
                 let next = out.join(name);
-                out = fs::canonicalize(&next).unwrap_or(next);
+                out = match fs::canonicalize(&next) {
+                    Ok(resolved) => resolved,
+                    Err(_) => match fs::read_link(&next) {
+                        Ok(target) if *links < MAX_LINKS => {
+                            *links += 1;
+                            resolve_onto(out, &target, links)
+                        }
+                        _ => next,
+                    },
+                };
             }
         }
     }
@@ -587,19 +607,17 @@ fn worktree_problems(
         "-z",
         "--exclude-per-directory=.gitignore",
     ];
-    let hiding: Vec<Vec<u8>> = records(checkout, &ignored, Some(index), b"")?
+    // Not selected by name: on a case-insensitive file system git opens `sub/.GITIGNORE` as
+    // `sub/.gitignore`, so every ignored path is checked for the source that hides it.
+    let ignored: Vec<Vec<u8>> = records(checkout, &ignored, Some(index), b"")?
         .into_iter()
-        .filter(|path| {
-            path.rsplit(|&byte| byte == b'/').next() == Some(b".gitignore")
-                && !path.starts_with(JOB_PREFIX)
-        })
+        .filter(|path| !path.starts_with(JOB_PREFIX))
         .collect();
-    if !hiding.is_empty() {
-        // An untracked .gitignore that is itself ignored: only a tracked one may hide it.
+    if !ignored.is_empty() {
         let tracked: BTreeSet<Vec<u8>> = records(checkout, &["ls-files", "-z"], Some(index), b"")?
             .into_iter()
             .collect();
-        let input: Vec<u8> = hiding
+        let input: Vec<u8> = ignored
             .iter()
             .flat_map(|path| path.iter().copied().chain([0]))
             .collect();
@@ -610,14 +628,23 @@ fn worktree_problems(
         if !matches!(output.status.code(), Some(0 | 1)) || fields.len() % 4 != 0 {
             return Err(Unusable::new("git check-ignore failed"));
         }
+        // With `--non-matching`, a path no pattern decides has an empty source, which no tracked
+        // file is.
+        let reported: BTreeSet<&[u8]> = fields.chunks(4).map(|group| group[3].as_slice()).collect();
         let hiding: Vec<Vec<u8>> = fields
             .chunks(4)
             .filter(|group| !tracked.contains(&group[0]))
             .map(|group| group[3].clone())
+            .chain(
+                ignored
+                    .iter()
+                    .filter(|path| !reported.contains(path.as_slice()))
+                    .cloned(),
+            )
             .collect();
         if !hiding.is_empty() {
             problems.push(format!(
-                "untracked .gitignore files that hide paths: {}",
+                "untracked paths hidden by something other than a tracked .gitignore: {}",
                 shown(hiding)
             ));
         }

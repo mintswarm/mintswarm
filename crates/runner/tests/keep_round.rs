@@ -814,6 +814,20 @@ fn self_hiding_gitignore_is_refused() {
 }
 
 #[test]
+fn self_hiding_gitignore_in_another_case_is_refused() {
+    let fixture = Fixture::new();
+    if !case_insensitive(fixture.outside.path()) {
+        return;
+    }
+    fixture.gates_job();
+    fixture.write("sub/.GITIGNORE", "*\n");
+    fixture.write("sub/hidden.txt", "hidden\n");
+    assert_eq!(fixture.status(), "", "hidden from git status");
+    let ran = fixture.refused_gates("self-hiding .GITIGNORE");
+    assert!(ran.stderr.contains("sub/hidden.txt"), "{ran:?}");
+}
+
+#[test]
 fn staged_but_uncommitted_file_is_refused() {
     let fixture = Fixture::new();
     fixture.gates_job();
@@ -1094,6 +1108,7 @@ fn rounds_location_is_refused_in_the_wrong_place() {
     fs::create_dir(&target).expect("a target");
     symlink(&target, outside.join("link")).expect("the link");
     let repo_name = fixture.path().file_name().expect("a name").to_owned();
+    symlink(fixture.path().join("missing"), outside.join("dangling")).expect("the dangling link");
     let mut dotdot = outside.join("..");
     dotdot.push(&repo_name);
     dotdot.push("kept");
@@ -1109,6 +1124,10 @@ fn rounds_location_is_refused_in_the_wrong_place() {
         ),
         ("the worktree itself", fixture.path().into()),
         ("a .. spelling", dotdot.into()),
+        (
+            "under a dangling link into the worktree",
+            outside.join("dangling/kept").into(),
+        ),
     ];
     for (what, rounds) in cases {
         let mut args = os(&["review", "1", "--head", &head, "--rounds"]);
