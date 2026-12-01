@@ -701,3 +701,44 @@ terms:
     kind: "project"
     see: ["shadow", "decision record"]
     refs: [".mintswarm/dogfood/plan-approval/README.md"]
+
+  - term: "location"
+    definition: >-
+      Where a project keeps one kind of its content: a repository, a ref and a path. A project
+      has a factory definitions location and a factory settings location, and its memory store
+      names a repository and a branch the same way.
+    kind: "project"
+    see: ["in tree", "memory store"]
+    symbols: ["Location"]
+
+  - term: "in tree"
+    definition: >-
+      Said of a location whose repository is one of the project's code repositories and whose
+      ref is that repository's work branch. It is derived from the location, never recorded.
+    kind: "project"
+    see: ["location", "work branch"]
+
+  - term: "tracker"
+    definition: >-
+      Where a project's issues live, independent of its code repositories; on GitHub, one
+      repository's issues, keyed in the project by its tracker key.
+    kind: "project"
+    see: ["tracker key"]
+    symbols: ["Tracker"]
+
+  - term: "tracker key"
+    definition: >-
+      A tracker's key within its project, one path component like a repo key, which names the
+      tracker's settings file and the project's decision tracker.
+    kind: "project"
+    see: ["tracker"]
+    refs: ["crates/domain/src/ids.rs"]
+    symbols: ["TrackerKey"]
+
+  - term: "memory store"
+    definition: >-
+      Where a project's memories are kept: a backend, a repository and a branch, by default the
+      github-branch backend on mintswarm-memories.
+    kind: "project"
+    see: ["memory", "location"]
+    symbols: ["MemoryStore"]
