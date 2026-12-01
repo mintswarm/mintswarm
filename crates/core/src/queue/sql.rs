@@ -213,9 +213,10 @@ pub(super) const REPEAT: &str = concat!(
     " + make_interval(secs => $2) WHERE id = $1"
 );
 
-/// Re-opens the job holding coalesce key `$1` when it is `failed` with at least `$2` counted
-/// failures, exhausted, as [`REPEAT`] does: `attempts` back to 0 and `not_before` `$3` seconds
-/// from the plane's clock. Gives the job's id, or no row.
+/// Re-opens the job holding coalesce key `$1` when it is exhausted, with at least `$2` counted
+/// failures, whether `failed` by its last attempt or `open` after an expiry that exhausted it,
+/// as [`REPEAT`] does: `attempts` back to 0 and `not_before` `$3` seconds from the plane's
+/// clock. A leased or cancelled job is left alone. Gives the job's id, or no row.
 pub(super) const REPEAT_EXHAUSTED: &str = concat!(
     "UPDATE mintswarm.jobs SET status = 'open', rerun = false, attempts = 0, \
      lease_holder = NULL, lease_attempt = NULL, lease_granted_at = NULL, \
@@ -224,7 +225,8 @@ pub(super) const REPEAT_EXHAUSTED: &str = concat!(
     ", not_before = ",
     clock!(),
     " + make_interval(secs => $3) \
-     WHERE coalesce_key = $1 AND status = 'failed' AND attempts >= $2::bigint RETURNING id"
+     WHERE coalesce_key = $1 AND status IN ('open', 'failed') AND attempts >= $2::bigint \
+     RETURNING id"
 );
 
 /// The job that holds coalesce key `$1`: its id, kind and status. Run under the lock, so the

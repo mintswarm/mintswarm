@@ -1,7 +1,7 @@
 //! The plane executor against a real database: lease expiry, mutual exclusion between
 //! instances, cancellation on a revoked lease and on renewals that hang, `not_before`,
-//! attempt-log pruning, the one `prune_attempts` job and its re-opening once exhausted, and the
-//! job queue's opening once the leader has migrated.
+//! attempt-log pruning, the one `prune_attempts` job and its re-opening once exhausted by a
+//! failure or a lost lease, and the job queue's opening once the leader has migrated.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -700,7 +700,7 @@ async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
         )
         .await
         .unwrap();
-    let _restarted = executor_with(&db, Handlers::new(), retries, TIMINGS);
+    let restarted = executor_with(&db, Handlers::new(), retries.clone(), TIMINGS);
     until("the re-opening at start", async || {
         prune_job(&admin).await.0 == "open"
     })
@@ -708,6 +708,79 @@ async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
     let (_, attempts, not_before) = prune_job(&admin).await;
     assert_eq!(attempts, 0);
     assert!(not_before <= queue.plane_time().await.unwrap());
+    drop(restarted);
+
+    // So is one an expiry exhausted, `open` with its retries spent, which no take picks up.
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'open', attempts = 1, \
+             not_before = now() + interval '1 day' WHERE kind = 'prune_attempts'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let _restarted = executor_with(&db, Handlers::new(), retries, TIMINGS);
+    until("the re-opening of an expired job at start", async || {
+        prune_job(&admin).await.1 == 0
+    })
+    .await;
+    let (status, _, not_before) = prune_job(&admin).await;
+    assert_eq!(status, "open");
+    assert!(not_before <= queue.plane_time().await.unwrap());
+}
+
+#[tokio::test]
+async fn a_prune_job_exhausted_by_a_lost_lease_is_reopened_for_its_next_run() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let mut retries = RetrySettings::default();
+    retries.by_kind.insert(
+        JobKind::PruneAttempts,
+        Retries {
+            max_attempts: 1,
+            backoff_seconds: 30,
+        },
+    );
+    // No handlers: the executor plans the job and runs the expiry tick, and the test holds the
+    // lease, never renewing it.
+    let _executor = executor_with(&db, Handlers::new(), retries.clone(), TIMINGS);
+    until("the prune job to be planned", async || {
+        prune_jobs(&admin).await == 1
+    })
+    .await;
+    let filter = TakeFilter {
+        executor: Executor::Plane,
+        runner: None,
+        kinds: Some(vec![Kind::Job(JobKind::PruneAttempts)]),
+        limit: 1,
+        retries,
+    };
+    let taken = queue
+        .take(filter, Holder::Plane("a".into()), TIMINGS.lease)
+        .await
+        .unwrap();
+    assert_eq!(taken.len(), 1);
+
+    until("the lost attempt and the re-opening", async || {
+        let lost = scalar::<i64>(
+            &admin,
+            "SELECT count(*) FROM mintswarm.job_attempts \
+             WHERE kind = 'prune_attempts' AND outcome = 'lost'",
+            &[],
+        )
+        .await;
+        let (status, attempts, _) = prune_job(&admin).await;
+        lost == 1 && status == "open" && attempts == 0
+    })
+    .await;
+    let (_, _, not_before) = prune_job(&admin).await;
+    let due = queue.plane_time().await.unwrap() + PRUNE_INTERVAL;
+    let gap = if due > not_before {
+        due.duration_since(not_before).unwrap()
+    } else {
+        not_before.duration_since(due).unwrap()
+    };
+    assert!(gap < Duration::from_secs(60), "{gap:?}");
 }
 
 async fn prune_jobs(admin: &Client) -> i64 {

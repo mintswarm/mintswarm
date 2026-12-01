@@ -224,11 +224,12 @@ impl PgJobQueue {
         from_bigint(get(&row, 0)?, "pruned rows")
     }
 
-    /// Re-opens the job holding coalesce key `key` when it is `failed` and `retries` reads it
-    /// as exhausted: `attempts` goes back to 0 and it is not ready until `after` past the
-    /// plane's clock, as a completion with `repeat_after` re-opens it. Returns its id, or `None`
-    /// when no job holds the key or the holder is not an exhausted failure. This keeps a
-    /// plane-wide service job, which no escalation can be raised for, running.
+    /// Re-opens the job holding coalesce key `key` when `retries` reads it as exhausted, whether
+    /// it is `failed` by its last attempt or `open` after an expiry exhausted it: `attempts`
+    /// goes back to 0 and it is not ready until `after` past the plane's clock, as a completion
+    /// with `repeat_after` re-opens it. Returns its id, or `None` when no job holds the key or
+    /// the holder is not exhausted, leased or cancelled. This keeps a plane-wide service job,
+    /// which no escalation can be raised for, running.
     pub async fn repeat_exhausted(
         &self,
         key: &str,

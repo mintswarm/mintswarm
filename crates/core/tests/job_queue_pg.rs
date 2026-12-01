@@ -18,8 +18,8 @@ use mintswarm_domain::job::{
     AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
 };
 use mintswarm_domain::queue::{
-    Coalesced, Edge, EdgeEnd, Fenced, Holder, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge,
-    NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, ServiceScope,
+    Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder, JobQueue, JobScope, Kind, LoggedOutcome,
+    NewEdge, NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, ServiceScope,
     Successors, TakeFilter, Taken,
 };
 use serde_json::{Value, json};
@@ -1384,6 +1384,76 @@ async fn repeat_exhausted_reopens_only_an_exhausted_failure() {
     assert!(
         take(&queue, 1, LEASE).await.is_empty(),
         "not before `after`"
+    );
+}
+
+#[tokio::test]
+async fn repeat_exhausted_reopens_a_job_an_expiry_exhausted() {
+    let (_db, queue, admin) = setup().await;
+    let once = Retries {
+        max_attempts: 1,
+        ..RETRIES
+    };
+    let id = queue
+        .coalesce(keyed(1, JobKind::Evaluate, "k", json!({})))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let after = Duration::from_secs(3600);
+    let taken = take(&queue, 1, SHORT_LEASE).await.remove(0);
+    assert_eq!(taken.job.id, id);
+    let none_left = Retries {
+        max_attempts: 0,
+        ..RETRIES
+    };
+    assert_eq!(
+        queue.repeat_exhausted("k", none_left, after).await.unwrap(),
+        None,
+        "a leased job is its holder's, whatever its count"
+    );
+
+    tokio::time::sleep(LAPSE).await;
+    let expired = queue
+        .expire(RetrySettings {
+            default: once,
+            by_kind: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].expiry, Expiry::Exhausted);
+    let row = admin
+        .query_one(
+            "SELECT status, attempts FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "open");
+    assert_eq!(row.get::<_, i32>(1), 1);
+
+    let before = queue.plane_time().await.unwrap();
+    assert_eq!(
+        queue.repeat_exhausted("k", once, after).await.unwrap(),
+        Some(id.clone())
+    );
+    let now = queue.plane_time().await.unwrap();
+    let row = admin
+        .query_one(
+            "SELECT status, attempts, not_before FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "open");
+    assert_eq!(row.get::<_, i32>(1), 0);
+    let not_before: SystemTime = row.get(2);
+    assert!(not_before >= before + after && not_before <= now + after);
+    assert_eq!(
+        queue.repeat_exhausted("k", once, after).await.unwrap(),
+        None,
+        "an open job with retries left is not exhausted"
     );
 }
 

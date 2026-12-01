@@ -23,8 +23,10 @@
 //! - **Attempt-log pruning.** At start it plans the plane-wide `prune_attempts` job once: a
 //!   duplicate coalesce key means another instance has already planned it. Its handler is in
 //!   [`prune`]. No escalation can be raised for a plane-wide job, so when its retries run out
-//!   the executor re-opens it for its next run instead, [`PRUNE_INTERVAL`] later: when it fails
-//!   the job for the last time, when an expiry reports an exhausted job, and, at once, at start.
+//!   the executor re-opens it for its next run instead, [`PRUNE_INTERVAL`] later, whether the
+//!   last attempt failed or lost its lease: when it fails the job for the last time, when an
+//!   expiry reports an exhausted job, and, at once, at start. A task of its own makes the
+//!   re-opening, trying again every [`Timings::poll`] until the queue answers.
 //!
 //! Dropping the [`PlaneExecutor`] aborts every task, handlers included; an aborted job's lease
 //! lapses and the expiry pass of any instance takes it back as `lost`.
@@ -220,6 +222,9 @@ struct Shared {
     holder: Holder,
     report: Report,
     running: RunningJobs,
+    /// Asks the re-open task to re-open an exhausted `prune_attempts` job. A request made while
+    /// the task is busy is kept, so none is lost.
+    reopen_prune: Notify,
 }
 
 /// A running executor. Dropping it aborts every task it started, handlers included.
@@ -260,6 +265,7 @@ impl PlaneExecutor {
             holder: holder.clone(),
             report: Arc::new(report),
             running: Arc::default(),
+            reopen_prune: Notify::new(),
         });
         let notify = Arc::new(Notify::new());
         let mut tasks = JoinSet::new();
@@ -270,6 +276,7 @@ impl PlaneExecutor {
         tasks.spawn(take_loop(Arc::clone(&shared), Arc::clone(&notify)));
         tasks.spawn(renew_loop(Arc::clone(&shared)));
         tasks.spawn(overdue_loop(Arc::clone(&shared)));
+        tasks.spawn(reopen_loop(Arc::clone(&shared)));
         tasks.spawn(expiry_loop(shared));
         Self { holder, tasks }
     }
@@ -337,6 +344,19 @@ async fn repeat_exhausted_prune(shared: &Shared, after: Duration) -> bool {
                 error: &error,
             });
             false
+        }
+    }
+}
+
+/// On each request, re-opens an exhausted `prune_attempts` job [`PRUNE_INTERVAL`] from the
+/// plane's clock, trying again every `timings.poll` until the queue answers, so a failed call
+/// never stops the pruning. A task of its own, so neither a handler nor the expiry tick waits on
+/// it.
+async fn reopen_loop(shared: Arc<Shared>) {
+    loop {
+        shared.reopen_prune.notified().await;
+        while !repeat_exhausted_prune(&shared, PRUNE_INTERVAL).await {
+            tokio::time::sleep(shared.timings.poll).await;
         }
     }
 }
@@ -483,7 +503,7 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                     if decision == RetryDecision::Escalate
                         && kind == Kind::Job(JobKind::PruneAttempts)
                     {
-                        repeat_exhausted_prune(&shared, PRUNE_INTERVAL).await;
+                        shared.reopen_prune.notify_one();
                     }
                 }
                 Ok(Fenced::Stale) => (shared.report)(&ExecutorReport::Stale(&id)),
@@ -609,7 +629,7 @@ async fn expiry_loop(shared: Arc<Shared>) {
                 }
                 // The exhausted job may be `prune_attempts`, which no escalation can restart.
                 if exhausted {
-                    repeat_exhausted_prune(&shared, PRUNE_INTERVAL).await;
+                    shared.reopen_prune.notify_one();
                 }
             }
             Err(error) => (shared.report)(&ExecutorReport::QueueFailed {
