@@ -2,6 +2,10 @@
 //! the commits between the merge base and head, the config from the tree, the head by default.
 //! Commits are addressed by id only. Failures are checked by exit code, an empty stdout and one
 //! `gate-select: ` line on stderr starting with the tool's own words, never by foreign wording.
+//!
+//! The crate cases write a small Cargo workspace into the repository and pass a worktree of the
+//! merge base as `--checkout`, by a path that is not canonical; the tool runs the real
+//! `cargo metadata` from `PATH` there.
 
 use std::fs;
 use std::path::Path;
@@ -43,6 +47,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
+        Fixture::with(&[
+            (".mintswarm/config.yaml", &config("")),
+            ("a/x", "a\n"),
+            ("b/y", "b\n"),
+        ])
+    }
+
+    /// A repository whose first commit holds `files`, each a path and its text.
+    fn with(files: &[(&str, &str)]) -> Fixture {
         let repo = TempDir::new().expect("a temporary repository");
         let status = Command::new("git")
             .args(["-c", "init.defaultBranch=work", "init", "-q"])
@@ -55,9 +68,9 @@ impl Fixture {
             repo,
             root: String::new(),
         };
-        fixture.write(".mintswarm/config.yaml", &config(""));
-        fixture.write("a/x", "a\n");
-        fixture.write("b/y", "b\n");
+        for (path, text) in files {
+            fixture.write(path, text);
+        }
         fixture.git(&["add", "."]);
         fixture.root = fixture.commit("root");
         fixture
@@ -208,7 +221,10 @@ fn diff_run_prints_gates_and_selection() {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["command", "name", "reason", "run", "timeout"]);
+        assert_eq!(
+            keys,
+            ["command", "name", "reason", "run", "timeout", "units"]
+        );
     }
     assert_eq!(gates[1]["command"], "check alpha");
     assert_eq!(gates[1]["timeout"], 60);
@@ -221,20 +237,21 @@ fn diff_run_prints_gates_and_selection() {
             decision(
                 "beta",
                 false,
-                "not affected: no changed path matches its paths"
+                "not affected: no changed path or crate selects it"
             ),
         ]
     );
     assert_eq!(
         document["selection"],
         serde_json::json!({
-            "protocol": 1,
+            "protocol": 2,
             "base": base,
             "merge_base": fixture.root,
             "head": head,
             "tree": head,
             "mode": "diff",
             "changed": 2,
+            "cache": "off: no --cache given",
         })
     );
 }
@@ -352,5 +369,369 @@ fn invalid_config_at_tree_is_one_line_exit_2() {
     assert_unusable(
         &fixture.run(&["--base", &base, "--head", &head, "--tree", &tree]),
         "config: ",
+    );
+}
+
+// --- crate-graph selection ---------------------------------------------------------------------
+
+/// A config whose gates are `whitespace` (no declaration), `rust-test` (`{packages}`),
+/// `rust-doc` (`{lib_packages}`), `xtask-check` (`crates: [xtask]`) and `web` (`web/**`), with
+/// `assets/**` as `mid`'s inputs; `inputs` and `list` replace that input entry and the list.
+fn crate_config(inputs: &str, list: &str) -> String {
+    format!(
+        "components: {{}}\n\
+         pipeline:\n  \
+           plan:\n    approval:\n      mode: human\n      \
+             limits: {{ files: 10, lines: 500, new_files: 3 }}\n  \
+           landing:\n    mode: human\n    footprint: {{ lines_factor: 1.5 }}\n  \
+           gates:\n    \
+             crate_inputs:\n      {inputs}: [\"assets/**\"]\n    \
+             run:\n      \
+               - name: whitespace\n        command: \"check whitespace\"\n      \
+               - name: rust-test\n        \
+                 command: \"cargo nextest run --no-tests=pass {{packages}}\"\n        \
+                 crates: workspace\n      \
+               - name: rust-doc\n        command: \"cargo test --doc {{lib_packages}}\"\n        \
+                 crates: workspace\n      \
+               - name: xtask-check\n        command: \"cargo xtask check\"\n        \
+                 crates: [{list}]\n      \
+               - name: web\n        command: \"check web\"\n        paths: [\"web/**\"]\n"
+    )
+}
+
+/// A package manifest for `name` with `deps`, a dependencies section and its entries.
+fn manifest(name: &str, deps: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{deps}")
+}
+
+/// A repository whose first commit holds the config `config` and a workspace: libraries
+/// `crates/base`, `crates/mid` (depending on `base`) and the test-less `crates/quiet` (a dev
+/// dependency on `base`), the binary-only `xtask` (depending on `mid`), `assets/logo.svg` and
+/// `web/app.ts`.
+fn workspace(config: &str) -> Fixture {
+    let mid = manifest("mid", "[dependencies]\nbase = { path = \"../base\" }\n");
+    let quiet = manifest(
+        "quiet",
+        "[dev-dependencies]\nbase = { path = \"../base\" }\n",
+    );
+    let xtask = manifest(
+        "xtask",
+        "[dependencies]\nmid = { path = \"../crates/mid\" }\n",
+    );
+    Fixture::with(&[
+        (".mintswarm/config.yaml", config),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/base\", \"crates/mid\", \"crates/quiet\", \"xtask\"]\n\
+             resolver = \"2\"\n",
+        ),
+        ("crates/base/Cargo.toml", &manifest("base", "")),
+        ("crates/base/src/lib.rs", "pub fn base() {}\n"),
+        ("crates/mid/Cargo.toml", &mid),
+        ("crates/mid/src/lib.rs", "pub fn mid() {}\n"),
+        ("crates/quiet/Cargo.toml", &quiet),
+        ("crates/quiet/src/lib.rs", "pub fn quiet() {}\n"),
+        ("xtask/Cargo.toml", &xtask),
+        ("xtask/src/main.rs", "fn main() {}\n"),
+        ("assets/logo.svg", "<svg/>\n"),
+        ("web/app.ts", "export {};\n"),
+    ])
+}
+
+/// A worktree of a commit, outside the repository.
+struct Worktree {
+    _dir: TempDir,
+    /// Its path, spelt with a `.` step so that it is not canonical.
+    path: String,
+}
+
+impl Worktree {
+    fn file(&self, path: &str) -> std::path::PathBuf {
+        Path::new(&self.path).join(path)
+    }
+}
+
+impl Fixture {
+    /// A detached worktree of `id` in a temporary directory of its own.
+    fn worktree(&self, id: &str) -> Worktree {
+        let dir = TempDir::new().expect("a temporary directory");
+        let path = format!("{}/./mb", dir.path().display());
+        self.git(&["worktree", "add", "-q", "--detach", &path, id]);
+        Worktree { _dir: dir, path }
+    }
+
+    /// The base line and a head on `pr` changing `paths` from the root, which is the merge base;
+    /// the base's and the head's ids.
+    fn change(&self, paths: &[&str]) -> (String, String) {
+        let base = self.lines();
+        for path in paths {
+            let text = fs::read_to_string(self.dir().join(path)).unwrap_or_default();
+            self.write(path, &format!("{text}# changed\n"));
+            self.git(&["add", path]);
+        }
+        let head = self.commit("change");
+        (base, head)
+    }
+
+    /// The tool for `base` and `head` with `--checkout` at `checkout` and `extra` arguments.
+    fn run_at(&self, base: &str, head: &str, checkout: &Worktree, extra: &[&str]) -> Output {
+        let mut args = vec!["--base", base, "--head", head, "--checkout", &checkout.path];
+        args.extend_from_slice(extra);
+        self.run(&args)
+    }
+}
+
+/// The gate named `name` in a document.
+fn gate<'a>(document: &'a Value, name: &str) -> &'a Value {
+    document["gates"]
+        .as_array()
+        .expect("gates is an array")
+        .iter()
+        .find(|gate| gate["name"] == name)
+        .expect("the gate is in the document")
+}
+
+/// A gate's units as crate and reason.
+fn units(gate: &Value) -> Vec<(Option<String>, String)> {
+    gate["units"]
+        .as_array()
+        .expect("units is an array")
+        .iter()
+        .map(|unit| {
+            assert_eq!(unit["key"], Value::Null);
+            assert_eq!(unit["cached"], false);
+            (
+                unit["crate"].as_str().map(str::to_owned),
+                unit["reason"].as_str().expect("a reason").to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn unit(name: Option<&str>, reason: &str) -> (Option<String>, String) {
+    (name.map(str::to_owned), reason.to_owned())
+}
+
+/// The document for a change to `paths` in the default crate workspace.
+fn crate_run(paths: &[&str]) -> Value {
+    let fixture = workspace(&crate_config("mid", "xtask"));
+    let checkout = fixture.worktree(&fixture.root);
+    let (base, head) = fixture.change(paths);
+    document(&fixture.run_at(&base, &head, &checkout, &[]))
+}
+
+#[test]
+fn a_web_change_runs_no_crate_gate() {
+    let document = crate_run(&["web/app.ts"]);
+    let test = gate(&document, "rust-test");
+    assert_eq!(test["run"], false);
+    assert_eq!(test["command"], Value::Null);
+    assert!(units(test).is_empty());
+    assert_eq!(
+        test["reason"],
+        "not affected: no changed path or crate selects it"
+    );
+    assert_eq!(gate(&document, "web")["run"], true);
+}
+
+#[test]
+fn a_member_change_gives_a_unit_per_affected_crate() {
+    let document = crate_run(&["crates/base/src/lib.rs"]);
+    let test = gate(&document, "rust-test");
+    assert_eq!(test["run"], true);
+    assert_eq!(test["reason"], "affected crates: base, mid, quiet, xtask");
+    assert_eq!(
+        units(test),
+        [
+            unit(Some("base"), "changed: crates/base/src/lib.rs"),
+            unit(Some("mid"), "depends on base"),
+            unit(Some("quiet"), "depends on base"),
+            unit(Some("xtask"), "depends on mid"),
+        ]
+    );
+    assert_eq!(
+        test["command"],
+        "cargo nextest run --no-tests=pass -p base -p mid -p quiet -p xtask"
+    );
+    assert_eq!(
+        units(gate(&document, "xtask-check")),
+        [unit(None, "affected crates: xtask")]
+    );
+}
+
+#[test]
+fn manifests_and_inputs_attribute_crates() {
+    let member = crate_run(&["crates/mid/Cargo.toml"]);
+    assert_eq!(
+        units(gate(&member, "rust-test"))[0],
+        unit(Some("mid"), "changed: crates/mid/Cargo.toml")
+    );
+
+    let root = crate_run(&["Cargo.toml"]);
+    let test = gate(&root, "rust-test");
+    assert_eq!(units(test), [unit(None, "changed: Cargo.toml")]);
+    assert_eq!(
+        test["command"],
+        "cargo nextest run --no-tests=pass --workspace"
+    );
+
+    let inputs = crate_run(&["assets/logo.svg"]);
+    assert_eq!(
+        units(gate(&inputs, "rust-test"))[0],
+        unit(Some("mid"), "inputs: assets/logo.svg matches assets/**")
+    );
+}
+
+#[test]
+fn an_xtask_only_change_and_a_test_less_crate() {
+    let xtask = crate_run(&["xtask/src/main.rs"]);
+    assert_eq!(
+        gate(&xtask, "rust-test")["command"],
+        "cargo nextest run --no-tests=pass -p xtask"
+    );
+    let doc = gate(&xtask, "rust-doc");
+    assert_eq!(doc["run"], false);
+    assert_eq!(
+        doc["reason"],
+        "not affected: no affected crate has a library target"
+    );
+    assert_eq!(doc["command"], Value::Null);
+
+    let quiet = crate_run(&["crates/quiet/src/lib.rs"]);
+    let test = gate(&quiet, "rust-test");
+    assert_eq!(
+        units(test),
+        [unit(Some("quiet"), "changed: crates/quiet/src/lib.rs")]
+    );
+    assert_eq!(
+        test["command"],
+        "cargo nextest run --no-tests=pass -p quiet"
+    );
+    assert_eq!(gate(&quiet, "xtask-check")["run"], false);
+}
+
+#[test]
+fn a_placeholder_undeclared_at_the_merge_base_runs_the_workspace() {
+    let fixture = workspace(&crate_config("mid", "xtask"));
+    let checkout = fixture.worktree(&fixture.root);
+    let tree = fixture.side_config(&format!(
+        "{}      - name: late\n        command: \"cargo test {{packages}}\"\n        \
+         crates: workspace\n",
+        crate_config("mid", "xtask")
+    ));
+    let (base, head) = fixture.change(&["crates/quiet/src/lib.rs"]);
+    let document = document(&fixture.run_at(&base, &head, &checkout, &["--tree", &tree]));
+    let late = gate(&document, "late");
+    assert_eq!(late["reason"], "no paths declared");
+    assert_eq!(units(late), [unit(None, "no paths declared")]);
+    assert_eq!(late["command"], "cargo test --workspace");
+}
+
+#[test]
+fn unknown_crate_names_at_the_merge_base_are_refused() {
+    for config in [crate_config("nope", "xtask"), crate_config("mid", "nope")] {
+        let fixture = workspace(&config);
+        let checkout = fixture.worktree(&fixture.root);
+        let (base, head) = fixture.change(&["web/app.ts"]);
+        let output = fixture.run_at(&base, &head, &checkout, &[]);
+        assert_unusable(&output, "pipeline.gates.");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(" nope,"), "{stderr}");
+    }
+}
+
+#[test]
+fn crate_gates_fail_closed_without_a_usable_checkout() {
+    let fixture = workspace(&crate_config("mid", "xtask"));
+    let checkout = fixture.worktree(&fixture.root);
+    let (base, head) = fixture.change(&["web/app.ts"]);
+    assert_unusable(
+        &fixture.run(&["--base", &base, "--head", &head]),
+        "the merge base declares crates",
+    );
+
+    fs::write(checkout.file("crates/base/src/lib.rs"), "// dirty\n").expect("a tracked edit");
+    assert_unusable(
+        &fixture.run_at(&base, &head, &checkout, &[]),
+        "--checkout is not clean",
+    );
+    fixture.git(&["-C", &checkout.path, "checkout", "-q", "--", "."]);
+    fs::write(checkout.file("crates/new.rs"), "\n").expect("an untracked file");
+    assert_unusable(
+        &fixture.run_at(&base, &head, &checkout, &[]),
+        "--checkout is not clean",
+    );
+    fs::remove_file(checkout.file("crates/new.rs")).expect("the untracked file is removed");
+    document(&fixture.run_at(&base, &head, &checkout, &[]));
+
+    let at_head = fixture.worktree(&head);
+    assert_unusable(
+        &fixture.run_at(&base, &head, &at_head, &[]),
+        "--checkout is not at the merge base",
+    );
+    let below = Worktree {
+        _dir: TempDir::new().expect("a temporary directory"),
+        path: format!("{}/crates", checkout.path),
+    };
+    assert_unusable(
+        &fixture.run_at(&base, &head, &below, &[]),
+        "--checkout is not the top of its worktree",
+    );
+
+    // A full run needs no graph.
+    let all = document(&fixture.run(&["--all", "--base", &base, "--head", &head]));
+    assert_eq!(
+        gate(&all, "rust-test")["command"],
+        "cargo nextest run --no-tests=pass --workspace"
+    );
+}
+
+#[test]
+fn cache_flags_are_accepted_and_look_nothing_up() {
+    let fixture = workspace(&crate_config("mid", "xtask"));
+    let checkout = fixture.worktree(&fixture.root);
+    let (base, head) = fixture.change(&["crates/base/src/lib.rs"]);
+    let cache = TempDir::new().expect("a cache directory");
+    let cache = cache.path().to_str().expect("a UTF-8 path").to_owned();
+    for (extra, expected) in [
+        (vec![], "off: no --cache given"),
+        (vec!["--no-cache"], "off: --no-cache"),
+        (
+            vec!["--cache", cache.as_str()],
+            "off: no lookup in this build",
+        ),
+    ] {
+        let document = document(&fixture.run_at(&base, &head, &checkout, &extra));
+        assert_eq!(document["selection"]["cache"], expected);
+        assert_eq!(document["selection"]["protocol"], 2);
+        for entry in document["gates"].as_array().expect("gates") {
+            units(entry);
+        }
+    }
+    assert_unusable(
+        &fixture.run_at(&base, &head, &checkout, &["--cache", &cache, "--no-cache"]),
+        "--cache and --no-cache exclude each other",
+    );
+}
+
+#[test]
+fn a_checkout_leaves_a_path_only_selection_unchanged() {
+    let fixture = Fixture::new();
+    let checkout = fixture.worktree(&fixture.root);
+    let (base, head) = fixture.change(&["a/x"]);
+    let without = document(&fixture.run(&["--base", &base, "--head", &head]));
+    let with = document(&fixture.run_at(&base, &head, &checkout, &[]));
+    assert_eq!(with, without);
+    assert_eq!(
+        decisions(&with),
+        [
+            decision("whitespace", true, "no paths declared"),
+            decision("alpha", true, "affected: a/x matches a/**"),
+            decision(
+                "beta",
+                false,
+                "not affected: no changed path or crate selects it"
+            ),
+        ]
     );
 }

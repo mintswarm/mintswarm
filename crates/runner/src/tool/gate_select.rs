@@ -9,6 +9,18 @@
 //! base and head to head: both paths of a rename and every deleted path count. They are taken
 //! with `--all` too, so the `selection` block always counts them.
 //!
+//! The gate list, the commands and `paths` come from `.mintswarm/config.yaml` at the tree; each
+//! gate's `crates` and `pipeline.gates.crate_inputs` from the same file at the merge base, read
+//! as no declarations when the merge base has none. `--checkout DIR` names a checkout of the
+//! merge base: it must be the top of a worktree, at the merge base, with no modified tracked
+//! file and no untracked file that is not ignored ([`checkout`]). When the merge base declares
+//! crates in diff mode, the tool runs `cargo metadata` there for the member graph; without
+//! `--checkout` it then refuses, so the crate gates fail closed.
+//!
+//! `--cache DIR` and `--no-cache`, which exclude each other, are accepted for protocol 2's
+//! interface; until the gate result cache lands nothing is looked up, every unit has no key and
+//! is not cached, and the `selection` block's `cache` is `off: <reason>`.
+//!
 //! On success it prints the document as JSON on stdout and exits 0; any unusable input is one
 //! `gate-select: ` line on stderr, exit 2 and nothing on stdout. It makes no network call.
 
@@ -18,23 +30,31 @@ use std::path::Path;
 
 use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
-use mintswarm_rules::gate_select::{self, CONFIG, Document, Gates, Header, Mode, PROTOCOL};
+use mintswarm_rules::gate_select::{
+    self, Base, CONFIG, Document, Gates, Graph, Header, Mode, PROTOCOL,
+};
 
 use super::changed::{self, failure, setup_error};
 use super::msw_vcs::{JobScope, checked_base};
 use super::plan_args::{self, Spec};
 use crate::exec::git::{GitError, GitStore};
 
+mod checkout;
+
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool gate-select --base COMMIT [--head COMMIT] [--tree COMMIT] [--all]";
+pub const USAGE: &str = "usage: mintswarm-runner tool gate-select --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]";
 
 /// The switch that selects every gate.
 const ALL: &str = "--all";
+/// The switch that bypasses the gate result cache.
+const NO_CACHE: &str = "--no-cache";
+/// The switches, which take no value.
+const SWITCHES: [&str; 2] = [ALL, NO_CACHE];
 
 /// The flags with values.
 const SPEC: Spec = Spec {
     required: &["--base"],
-    optional: &["--head", "--tree"],
+    optional: &["--head", "--tree", "--checkout", "--cache"],
     usage: USAGE,
     issue: false,
 };
@@ -61,32 +81,44 @@ pub fn run(
     }
 }
 
-/// `argv` without `--all`, and whether it was given. `--all` is taken only where a flag stands,
-/// so a flag's value is never taken for it; giving it twice is refused.
-fn switch(argv: &[OsString]) -> Result<(Vec<OsString>, bool), Unusable> {
+/// `argv` without the [`SWITCHES`], and which of them were given, in [`SWITCHES`]' order. A
+/// switch is taken only where a flag stands, so a flag's value is never taken for one; giving one
+/// twice is refused.
+fn switch(argv: &[OsString]) -> Result<(Vec<OsString>, [bool; 2]), Unusable> {
     let mut rest = Vec::with_capacity(argv.len());
-    let mut all = false;
+    let mut given = [false; 2];
     let mut i = 0;
     while i < argv.len() {
-        if argv[i] == ALL {
-            if all {
-                return Err(Unusable::new(format!("{ALL} given twice; {USAGE}")));
+        if let Some(index) = SWITCHES.iter().position(|switch| argv[i] == *switch) {
+            if given[index] {
+                let name = SWITCHES[index];
+                return Err(Unusable::new(format!("{name} given twice; {USAGE}")));
             }
-            all = true;
+            given[index] = true;
             i += 1;
         } else {
             rest.extend(argv[i..].iter().take(2).cloned());
             i += 2;
         }
     }
-    Ok((rest, all))
+    Ok((rest, given))
 }
 
 /// The document's JSON and a newline, or why there is none.
 fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
-    let (argv, all) = switch(argv)?;
+    let (argv, [all, no_cache]) = switch(argv)?;
     let args = plan_args::parse(&argv, &SPEC)?;
     let mode = if all { Mode::All } else { Mode::Diff };
+    let cache = match (args.get("--cache"), no_cache) {
+        (Some(_), true) => {
+            return Err(Unusable::new(format!(
+                "--cache and {NO_CACHE} exclude each other; {USAGE}"
+            )));
+        }
+        (None, true) => "off: --no-cache",
+        (None, false) => "off: no --cache given",
+        (Some(_), false) => "off: no lookup in this build",
+    };
 
     let checkout = match GitStore::open_checkout(cwd) {
         Ok(checkout) => checkout,
@@ -114,9 +146,31 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         .map_err(|error| failure(&error))?
         .ok_or_else(|| Unusable::new(format!("no {CONFIG} at the tree")))?;
     let config = gate_select::load(&config)?;
+    let at_merge_base = store
+        .read_blob(&scope.merge_base, &RepoPath(CONFIG.as_bytes().to_vec()))
+        .map_err(|error| failure(&error))?;
+    let declarations = gate_select::load_at_merge_base(at_merge_base.as_deref())?;
     let paths = changed::paths(store, &scope)?;
 
-    let selection = gate_select::select(Gates::from(&config), &paths, mode)?;
+    let checkout = args
+        .get("--checkout")
+        .map(|dir| checkout::check(Path::new(dir), &scope.merge_base))
+        .transpose()?;
+    let graph = match &checkout {
+        Some(dir) if gate_select::needs_graph(&declarations, mode) => {
+            Some(Graph::from_metadata(&checkout::metadata(dir)?)?)
+        }
+        _ => None,
+    };
+    let selection = gate_select::select_from(
+        Gates::from(&config),
+        Base {
+            declarations: &declarations,
+            graph: graph.as_ref(),
+        },
+        &paths,
+        mode,
+    )?;
     let document = Document {
         gates: selection.gates,
         selection: Header {
@@ -127,6 +181,7 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
             tree: tree.0,
             mode,
             changed: paths.len() as u64,
+            cache: cache.to_owned(),
         },
     };
     let mut text = serde_json::to_string(&document)
@@ -147,16 +202,32 @@ mod tests {
     fn all_is_taken_at_flag_positions_only() {
         assert_eq!(
             switch(&os(&["--all", "--base", "b"])).expect("arguments"),
-            (os(&["--base", "b"]), true)
+            (os(&["--base", "b"]), [true, false])
         );
         assert_eq!(
             switch(&os(&["--base", "b", "--all"])).expect("arguments"),
-            (os(&["--base", "b"]), true)
+            (os(&["--base", "b"]), [true, false])
         );
         assert_eq!(
             switch(&os(&["--head", "--all"])).expect("arguments"),
-            (os(&["--head", "--all"]), false)
+            (os(&["--head", "--all"]), [false, false])
         );
         assert!(switch(&os(&["--all", "--all"])).is_err());
+    }
+
+    #[test]
+    fn no_cache_is_a_switch_like_all() {
+        assert_eq!(
+            switch(&os(&["--no-cache", "--base", "b", "--all"])).expect("arguments"),
+            (os(&["--base", "b"]), [true, true])
+        );
+        assert_eq!(
+            switch(&os(&["--cache", "--no-cache", "--base", "b"])).expect("arguments"),
+            (
+                os(&["--cache", "--no-cache", "--base", "b"]),
+                [false, false]
+            )
+        );
+        assert!(switch(&os(&["--no-cache", "--base", "b", "--no-cache"])).is_err());
     }
 }

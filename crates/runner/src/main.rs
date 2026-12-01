@@ -94,7 +94,7 @@ enum Tool {
     #[command(
         name = "gate-select",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool gate-select --base COMMIT [--head COMMIT] [--tree COMMIT] [--all]"
+        override_usage = "mintswarm-runner tool gate-select --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]"
     )]
     GateSelect {
         /// The tool's arguments, checked by the tool itself
