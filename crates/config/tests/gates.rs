@@ -56,7 +56,7 @@ fn refused(config: Value, path: &str, message: &str) {
 }
 
 /// The snapshot's `pipeline.gates.run`, each entry as the loader reads it without changes, its
-/// `paths` kept as the snapshot gives them.
+/// `paths` and `crates` kept as the snapshot gives them.
 fn snapshot_gates() -> Vec<RunGate> {
     real()
         .pointer("/pipeline/gates/run")
@@ -73,7 +73,16 @@ fn snapshot_gates() -> Vec<RunGate> {
                     .map(|glob| glob.as_str().expect("a glob").to_owned())
                     .collect()
             }),
-            crates: None,
+            crates: entry.get("crates").map(|crates| match crates {
+                Value::String(word) if word == "workspace" => Crates::Workspace,
+                Value::Array(names) => Crates::List(
+                    names
+                        .iter()
+                        .map(|name| name.as_str().expect("a crate name").to_owned())
+                        .collect(),
+                ),
+                other => panic!("crates is workspace or a list, not {other}"),
+            }),
             cache: true,
         })
         .collect()
@@ -423,9 +432,12 @@ fn crate_inputs_load_by_crate_name() {
             ("b", &strings(&["api/**"])[..]),
         ]
     );
+    let absent = with_gates(|gates| {
+        gates.remove("crate_inputs");
+    });
     assert!(
-        load(real())
-            .expect("the snapshot loads")
+        load(absent)
+            .expect("the config loads")
             .crate_inputs()
             .is_empty()
     );
