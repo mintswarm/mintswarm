@@ -220,7 +220,8 @@ pub(crate) enum Lock {
     Busy,
     /// The name no longer points to the locked file; try again.
     Replaced,
-    /// The name does not exist, and was not to be created.
+    /// The name does not exist: it was not to be created, or it was removed between the
+    /// exclusive create and the reopen.
     Gone,
 }
 
@@ -447,7 +448,8 @@ impl GateSlots {
     }
 
     /// Opens `name`, creating it with mode 0600 when `create`, and try-locks it with `op`;
-    /// [`Lock::Gone`] when it does not exist and is not created.
+    /// [`Lock::Gone`] when it does not exist and is not created, or when it was removed between
+    /// the exclusive create and the reopen.
     pub(crate) fn try_lock(
         &self,
         name: &str,
@@ -461,16 +463,27 @@ impl GateSlots {
     }
 
     /// Opens `name` read-write and close-on-exec without following a symbolic link, creating
-    /// it with mode 0600 when `create`; `None` when it does not exist and is not created.
+    /// it with mode 0600 when `create`; `None` when it does not exist and is not created, or
+    /// when it was removed between the exclusive create and the reopen.
+    ///
+    /// A name to be created is created exclusively and, when it already exists, opened again
+    /// without creating: concurrent non-exclusive creates relative to a directory can fail
+    /// with ENOENT on macOS.
     pub(crate) fn open_file(&self, name: &str, create: bool) -> Result<Option<File>, Unusable> {
         // Non-blocking, so a FIFO in a lock file's place cannot stall the open.
-        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mode = Mode::from_raw_mode(0o600);
         if create {
-            flags |= OFlags::CREATE;
+            match rustix::fs::openat(&self.dir, name, flags | OFlags::CREATE | OFlags::EXCL, mode) {
+                Ok(fd) => return Ok(Some(File::from(fd))),
+                Err(Errno::EXIST) => {}
+                Err(e) => return Err(failure(&self.path.join(name), "cannot open", e)),
+            }
         }
-        match rustix::fs::openat(&self.dir, name, flags, Mode::from_raw_mode(0o600)) {
+        // The name exists, or is not to be created: open it as it is.
+        match rustix::fs::openat(&self.dir, name, flags, mode) {
             Ok(fd) => Ok(Some(File::from(fd))),
-            Err(Errno::NOENT) if !create => Ok(None),
+            Err(Errno::NOENT) => Ok(None),
             Err(e) => Err(failure(&self.path.join(name), "cannot open", e)),
         }
     }

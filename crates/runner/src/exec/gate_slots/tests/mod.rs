@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use mintswarm_rules::exit;
@@ -224,6 +225,40 @@ fn an_uncontended_acquire_writes_no_notice_and_leaves_no_wait_file() {
         .filter(|name| name.starts_with("wait-"))
         .collect();
     assert!(waiters.is_empty(), "{waiters:?}");
+}
+
+#[test]
+fn concurrent_first_acquires_on_an_empty_root_all_get_a_slot() {
+    const THREADS: usize = 8;
+    for round in 0..20 {
+        let root = Arc::new(TempDir::new().unwrap());
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let root = Arc::clone(&root);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let gate_slots = GateSlots::open(
+                        root.path(),
+                        GateSlotSettings {
+                            slots: slots(8),
+                            wait: Duration::from_secs(30),
+                        },
+                    )?;
+                    gate_slots.acquire(&mut std::io::sink())
+                })
+            })
+            .collect();
+        // Every slot stays held until all the joins are checked.
+        let held: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        for result in &held {
+            assert!(result.is_ok(), "round {round}: {result:?}");
+        }
+    }
 }
 
 #[test]
