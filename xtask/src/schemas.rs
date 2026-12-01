@@ -5,6 +5,10 @@
 //! keyword subset the Python validator reads (`type`, `enum`, `const`, `required`,
 //! `properties`, `additionalProperties: false`, `oneOf` on `kind`, `items`, `minimum`,
 //! `pattern`) and adds an `x-otlp` annotation to each kind's branch from [`FactKind::otlp`].
+//!
+//! Every generated path starts with `api/`; the task writes and checks it under the `--api`
+//! directory it is given. `--check` also runs the [`vendored`] and [`attributes`] checks and
+//! reports every problem the four find.
 
 use std::fmt;
 use std::io;
@@ -14,11 +18,16 @@ use mintswarm_domain::facts::{Fact, FactKind, Signal};
 use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value, json};
 
-/// The fact schema's path, relative to the workspace root.
+use crate::{attributes, vendored};
+
+/// The fact schema's path, relative to the repository root.
 pub const FACT_SCHEMA: &str = "api/schemas/fact.schema.json";
 
-/// The command that regenerates the schemas.
-pub const FIX: &str = "cargo xtask schemas";
+/// The directory every generated path starts with.
+const API: &str = "api/";
+
+/// The command that regenerates this repository's schemas.
+pub const FIX: &str = "cargo xtask schemas --api api";
 
 /// Keywords schemars emits that the schema does not carry: documentation stays in rustdoc.
 const STRIPPED: [&str; 6] = [
@@ -72,17 +81,25 @@ pub fn fact_schema() -> String {
     text
 }
 
-/// Every generated schema: its path, relative to the workspace root, and its text.
+/// Every generated schema: its path, relative to the repository root, and its text.
 fn generated() -> Vec<(String, String)> {
     let mut files = vec![(FACT_SCHEMA.to_owned(), fact_schema())];
     files.extend(mintswarm_tenets::schemas::all());
     files
 }
 
-/// Writes every generated schema under `root`.
-pub fn write(root: &Path) -> Result<(), Error> {
+/// Where the generated path `relative` goes under `api`: its leading `api/` taken off.
+fn under(api: &Path, relative: &str) -> PathBuf {
+    let rest = relative
+        .strip_prefix(API)
+        .unwrap_or_else(|| panic!("the generated path {relative} is outside {API}"));
+    api.join(rest)
+}
+
+/// Writes every generated schema under `api`.
+pub fn write(api: &Path) -> Result<(), Error> {
     for (relative, text) in generated() {
-        let path = root.join(&relative);
+        let path = under(api, &relative);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.to_path_buf(), e))?;
         }
@@ -91,20 +108,47 @@ pub fn write(root: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Compares every schema under `root` with the generated one.
-pub fn check(root: &Path) -> Result<(), Error> {
+/// Compares every schema under `api` with the generated one.
+fn check_schemas(api: &Path) -> Result<(), Error> {
     for (relative, text) in generated() {
-        let path = root.join(&relative);
+        let path = under(api, &relative);
         match std::fs::read_to_string(&path) {
             Ok(committed) if committed == text => {}
-            Ok(_) => return Err(Error::Drift(PathBuf::from(relative))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::Drift(PathBuf::from(relative)));
-            }
+            Ok(_) => return Err(Error::Drift(path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::Drift(path)),
             Err(e) => return Err(Error::Io(path, e)),
         }
     }
     Ok(())
+}
+
+/// Checks the schemas under `api`, the vendored OTLP protos in the directory of
+/// `vendor_script` against `tag` and `files`, their whitespace attribute from the root attributes file `attributes` and the
+/// `.gitattributes` files under `api`, and the fetcher `vendor_script`'s refusals. Prints one
+/// line per problem on stderr, and fails when any check found one.
+pub fn check(
+    api: &Path,
+    attributes: &Path,
+    vendor_script: &Path,
+    tag: &str,
+    files: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut problems = Vec::new();
+    if let Err(error) = check_schemas(api) {
+        problems.push(error.to_string());
+    }
+    let tree = vendored::tree_of(vendor_script);
+    problems.extend(vendored::check_set(tree, tag, files));
+    problems.extend(attributes::check(api, attributes, tree, files));
+    problems.extend(vendored::run_fetcher_cases(vendor_script));
+    for problem in &problems {
+        eprintln!("{problem}");
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} problems in the schemas check", problems.len()))
+    }
 }
 
 fn is_null_schema(schema: &Value) -> bool {
@@ -303,15 +347,105 @@ mod tests {
     #[test]
     fn check_reports_drift() {
         let root = tempfile::tempdir().unwrap();
-        assert!(matches!(check(root.path()), Err(Error::Drift(_))));
+        assert!(matches!(check_schemas(root.path()), Err(Error::Drift(_))));
         write(root.path()).unwrap();
-        check(root.path()).unwrap();
-        let path = root.path().join(FACT_SCHEMA);
+        check_schemas(root.path()).unwrap();
+        let path = root.path().join("schemas/fact.schema.json");
         let mut text = std::fs::read_to_string(&path).unwrap();
         text.push(' ');
         std::fs::write(&path, text).unwrap();
-        assert!(matches!(check(root.path()), Err(Error::Drift(_))));
-        let message = check(root.path()).unwrap_err().to_string();
-        assert!(message.contains(FACT_SCHEMA) && message.contains(FIX));
+        let error = check_schemas(root.path()).unwrap_err();
+        assert!(matches!(&error, Error::Drift(at) if *at == path));
+        let message = error.to_string();
+        assert!(message.contains(&path.display().to_string()) && message.contains(FIX));
+    }
+
+    #[test]
+    fn write_puts_schemas_under_api() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path()).unwrap();
+        assert!(root.path().join("schemas/fact.schema.json").is_file());
+        assert!(
+            root.path()
+                .join("schemas/tenets/v1/manifest.schema.yaml")
+                .is_file()
+        );
+        assert!(!root.path().join("api").exists());
+    }
+
+    /// The files of the two-file table the composed test pins; each holds its name and a newline.
+    const NAMES: [&str; 2] = ["LICENSE", "proto/a.proto"];
+
+    /// A clean tree under `api`: the written schemas, a vendored set matching `files`, its
+    /// `-whitespace` rule and a fetcher that refuses.
+    fn clean_tree(api: &Path, files: &[(&str, String)]) {
+        write(api).unwrap();
+        let vendored = api.join("proto/vendored");
+        std::fs::create_dir_all(vendored.join("proto")).unwrap();
+        std::fs::write(
+            vendored.join("VENDOR"),
+            format!("tag v9\nsha256 {}\n", "0".repeat(64)),
+        )
+        .unwrap();
+        std::fs::write(vendored.join("vendor.py"), "import sys\nsys.exit(1)\n").unwrap();
+        std::fs::write(
+            vendored.join(".gitattributes"),
+            "proto/** -whitespace\nLICENSE -whitespace\n",
+        )
+        .unwrap();
+        for (name, _) in files {
+            std::fs::write(vendored.join(name), format!("{name}\n")).unwrap();
+        }
+    }
+
+    /// A change to a clean tree under the `--api` directory it is given.
+    type Breakage = fn(&Path);
+
+    #[test]
+    fn check_passes_then_fails_on_each_breakage() {
+        let files: Vec<(&str, String)> = NAMES
+            .iter()
+            .map(|name| {
+                (
+                    *name,
+                    mintswarm_domain::digest::sha256_hex(format!("{name}\n").as_bytes()),
+                )
+            })
+            .collect();
+        let table: Vec<(&str, &str)> = files.iter().map(|(n, d)| (*n, d.as_str())).collect();
+        let run = |api: &Path| {
+            check(
+                api,
+                &api.join("absent.gitattributes"),
+                &api.join("proto/vendored/vendor.py"),
+                "v9",
+                &table,
+            )
+        };
+        let breakages: [(&str, Breakage); 4] = [
+            ("none", |_| {}),
+            ("a changed vendored file", |api| {
+                std::fs::write(api.join("proto/vendored/proto/a.proto"), "changed\n").unwrap();
+            }),
+            ("a removed -whitespace rule", |api| {
+                std::fs::write(
+                    api.join("proto/vendored/.gitattributes"),
+                    "proto/** -whitespace\n",
+                )
+                .unwrap();
+            }),
+            ("an edited schema", |api| {
+                let path = api.join("schemas/fact.schema.json");
+                let mut text = std::fs::read_to_string(&path).unwrap();
+                text.push(' ');
+                std::fs::write(path, text).unwrap();
+            }),
+        ];
+        for (name, breakage) in breakages {
+            let root = tempfile::tempdir().unwrap();
+            clean_tree(root.path(), &files);
+            breakage(root.path());
+            assert_eq!(run(root.path()).is_ok(), name == "none", "{name}");
+        }
     }
 }

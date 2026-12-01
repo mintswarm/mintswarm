@@ -1,5 +1,5 @@
 //! The tenet format: the types that define it, from which `mintswarm_tenets::schemas` generates
-//! the YAML schemas that `mintswarm-tenets schema` prints and `cargo xtask schemas` commits in
+//! the YAML schemas that `mintswarm-tenets schema` prints and `cargo xtask schemas --api api` commits in
 //! `api/schemas/tenets/v1/`.
 //!
 //! - [`Manifest`] is a repository's export declaration, `.mintswarm/tenets.yaml`.

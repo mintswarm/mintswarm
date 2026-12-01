@@ -4,7 +4,7 @@
 //! They are read by the people who write packs, so they keep the types' descriptions and are
 //! written as YAML: JSON Schema 2020-12 is a data model, and YAML carries it as well as JSON
 //! does. Keys are sorted, so the text depends only on the types. `mintswarm-tenets schema`
-//! prints them, and `cargo xtask schemas` commits them under [`DIR`] and [`GLOSSARY_DIR`], where
+//! prints them, and `cargo xtask schemas --api api` commits them under [`DIR`] and [`GLOSSARY_DIR`], where
 //! the `schemas-drift` gate keeps them equal to this output.
 
 use mintswarm_domain::glossary::Glossary;

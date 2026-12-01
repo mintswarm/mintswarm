@@ -287,11 +287,11 @@ pipeline:
         crates: [mintswarm-core]
         paths: *rust-outside
       - name: schemas-drift
-        command: "cargo xtask schemas --check"
+        command: "cargo xtask schemas --check --api api --attributes .gitattributes --vendor-script api/proto/opentelemetry/vendor.py"
         crates: [mintswarm-xtask]
-        paths: *rust-outside
+        paths: ["api/**", "defaults/**", "packaging/**", "tests/**", ".mintswarm/**", ".claude/**", ".github/**", "*.toml", "Makefile", ".dockerignore", "docs/architecture/metrics.md", "docs/architecture/authentication.md", ".gitattributes"]
       - name: tenet-imports
-        command: "cargo xtask tenet-imports"
+        command: "cargo xtask tenet-imports --config .mintswarm/config.yaml --clones build/tenet-imports"
         crates: [mintswarm-xtask]
         paths: *rust-outside
       - name: tenets-check

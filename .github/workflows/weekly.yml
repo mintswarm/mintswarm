@@ -33,13 +33,13 @@ jobs:
       - name: Rust toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Validate the pinned tenet imports
-        run: cargo xtask tenet-imports
+        run: cargo xtask tenet-imports --config .mintswarm/config.yaml --clones build/tenet-imports
       - name: Report the failure
         if: failure() && github.event_name == 'schedule'
         env:
           LABELS: component:agents
         run: |
-          .github/scripts/scheduled-issue.sh failed "$TITLE" "The weekly \`tenet-imports\` check failed on \`master\`: a tenet pack that \`.mintswarm/config.yaml\` pins does not validate with this repository's validator, or its repository could not be fetched. \`cargo xtask tenet-imports\` lists the problems. A pack the pin still holds needs a release that validates, and the pin moved to it."
+          .github/scripts/scheduled-issue.sh failed "$TITLE" "The weekly \`tenet-imports\` check failed on \`master\`: a tenet pack that \`.mintswarm/config.yaml\` pins does not validate with this repository's validator, or its repository could not be fetched. \`cargo xtask tenet-imports --config .mintswarm/config.yaml --clones build/tenet-imports\` lists the problems. A pack the pin still holds needs a release that validates, and the pin moved to it."
       - name: Close a report
         if: success() && github.event_name == 'schedule'
         run: .github/scripts/scheduled-issue.sh passed "$TITLE" ""

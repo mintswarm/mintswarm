@@ -30,8 +30,6 @@ tonic-prost = { workspace = true }
 # workspace-wide test and lint runs build every crate against proto with
 # `fakes`, so each crate that uses the fakes must declare the feature itself.
 mintswarm-proto = { path = ".", features = ["fakes"] }
-# Hashes the vendored OTLP files in `tests/otlp_vendor.rs`.
-sha2 = { workspace = true }
 
 [build-dependencies]
 protox = { workspace = true }

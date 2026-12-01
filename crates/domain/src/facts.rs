@@ -1,7 +1,7 @@
 //! The fact catalogue: every fact mintswarm records, its envelope, its attributes and its ids.
 //!
 //! The types here are the one definition of the fact contract; `api/schemas/fact.schema.json`
-//! is generated from them by `cargo xtask schemas`.
+//! is generated from them by `cargo xtask schemas --api api`.
 //!
 //! - [`Fact`] is the serde form a writer hands to the journal: `kind`, `item`, `time` (or
 //!   `start` and `end`), `concerns`, `links` (spans only) and `attributes`. It is tagged by

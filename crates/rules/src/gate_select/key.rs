@@ -36,7 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_config::{Crates, LIB_PACKAGES, PACKAGES, RunGate};
-use sha2::{Digest, Sha256};
+use mintswarm_domain::digest::sha256_hex;
 
 use super::{Base, CONFIG, Declarations, Gates, Graph, Mode, ROOT_MANIFEST, Selection, Unit};
 use crate::glob::Glob;
@@ -105,13 +105,7 @@ pub struct Keying<'a> {
 
 /// `sha256:` and the hex SHA-256 of `bytes`.
 fn sha256(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut text = String::with_capacity(7 + 2 * digest.len());
-    text.push_str("sha256:");
-    for byte in digest {
-        text.push_str(&format!("{byte:02x}"));
-    }
-    text
+    format!("sha256:{}", sha256_hex(bytes))
 }
 
 /// A probe's hash: `sha256:` and the hex SHA-256 of `status <s>\n`, `stdout <len>\n`, the stdout
