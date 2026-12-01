@@ -161,8 +161,6 @@ async fn each_delivery_kind_rereads_what_it_names() {
             "sub_issues",
             sub_issues_delivery(4, 5),
             &[
-                "/repos/octo/board/issues/1/parent",
-                "/repos/octo/board/issues/2/parent",
                 "/repos/octo/board/issues/4/parent",
                 "/repos/octo/board/issues/5/parent",
             ],

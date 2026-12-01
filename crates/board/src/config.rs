@@ -1,9 +1,9 @@
 //! The board's configuration, read from the environment only.
 //!
-//! [`Config::from_vars`] reads six variables: `BOARD_REPO` (`owner/name`), `BOARD_APP_ID`,
+//! [`Config::from_vars`] reads seven variables: `BOARD_REPO` (`owner/name`), `BOARD_APP_ID`,
 //! `BOARD_APP_KEY` (the App's PEM private key as the value), the optional
-//! `BOARD_WEBHOOK_SECRET`, `BOARD_LISTEN` (default [`DEFAULT_LISTEN`]) and `BOARD_POLL_SECS`
-//! (default [`DEFAULT_POLL_SECS`]). An error names the variable and never quotes its value, and
+//! `BOARD_WEBHOOK_SECRET`, `BOARD_LISTEN` (default [`DEFAULT_LISTEN`]), `BOARD_POLL_SECS`
+//! (default [`DEFAULT_POLL_SECS`]) and `BOARD_FULL_SECS` (default [`DEFAULT_FULL_SECS`]). An error names the variable and never quotes its value, and
 //! the key and the secret are held so that `Config`'s `Debug` output is redacted.
 
 use std::ffi::OsString;
@@ -17,7 +17,10 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 /// The seconds between polls without `BOARD_POLL_SECS`.
 pub const DEFAULT_POLL_SECS: u64 = 60;
 
-/// The longest poll interval accepted: one day.
+/// The seconds between full re-reads without `BOARD_FULL_SECS`: one hour.
+pub const DEFAULT_FULL_SECS: u64 = 3_600;
+
+/// The longest poll or full re-read interval accepted: one day.
 pub const MAX_POLL_SECS: u64 = 86_400;
 
 /// The board's configuration.
@@ -35,8 +38,12 @@ pub struct Config {
     pub webhook_secret: Option<WebhookSecret>,
     /// The address to listen on.
     pub listen: SocketAddr,
-    /// The seconds between polls, from 1 to [`MAX_POLL_SECS`].
+    /// The seconds between polls, from 1 to [`MAX_POLL_SECS`]. A poll lists the issues and pull
+    /// requests and reads again only those whose `updated_at` changed.
     pub poll_secs: u64,
+    /// The seconds between full re-reads of every item, from 1 to [`MAX_POLL_SECS`]. The
+    /// served board is updated in place as the re-read goes, never emptied.
+    pub full_secs: u64,
 }
 
 /// Why the configuration was refused. It names the variable, never its value.
@@ -70,6 +77,7 @@ impl Config {
         let mut secret = None;
         let mut listen = None;
         let mut poll = None;
+        let mut full = None;
         for (name, value) in vars {
             let slot = match name.to_str() {
                 Some("BOARD_REPO") => &mut repo,
@@ -78,6 +86,7 @@ impl Config {
                 Some("BOARD_WEBHOOK_SECRET") => &mut secret,
                 Some("BOARD_LISTEN") => &mut listen,
                 Some("BOARD_POLL_SECS") => &mut poll,
+                Some("BOARD_FULL_SECS") => &mut full,
                 _ => continue,
             };
             *slot = Some(value);
@@ -117,17 +126,8 @@ impl Config {
             name: "BOARD_LISTEN",
             rule: "a socket address such as 127.0.0.1:8080",
         })?;
-        let poll_secs = match poll {
-            None => DEFAULT_POLL_SECS,
-            Some(value) => text("BOARD_POLL_SECS", value)?
-                .parse::<u64>()
-                .ok()
-                .filter(|secs| (1..=MAX_POLL_SECS).contains(secs))
-                .ok_or(ConfigError::Invalid {
-                    name: "BOARD_POLL_SECS",
-                    rule: "an integer from 1 to 86400",
-                })?,
-        };
+        let poll_secs = seconds("BOARD_POLL_SECS", poll, DEFAULT_POLL_SECS)?;
+        let full_secs = seconds("BOARD_FULL_SECS", full, DEFAULT_FULL_SECS)?;
         Ok(Self {
             owner,
             repo,
@@ -136,12 +136,28 @@ impl Config {
             webhook_secret,
             listen,
             poll_secs,
+            full_secs,
         })
     }
 
     /// The repository as `owner/name`.
     pub fn repository(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
+    }
+}
+
+/// The interval `name` gives, from 1 to [`MAX_POLL_SECS`] seconds, or `default` without it.
+fn seconds(name: &'static str, value: Option<OsString>, default: u64) -> Result<u64, ConfigError> {
+    match value {
+        None => Ok(default),
+        Some(value) => text(name, value)?
+            .parse::<u64>()
+            .ok()
+            .filter(|secs| (1..=MAX_POLL_SECS).contains(secs))
+            .ok_or(ConfigError::Invalid {
+                name,
+                rule: "an integer from 1 to 86400",
+            }),
     }
 }
 
@@ -220,6 +236,7 @@ mod tests {
         assert_eq!(config.app_id, 42);
         assert_eq!(config.listen, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(config.poll_secs, 60);
+        assert_eq!(config.full_secs, 3_600);
         assert!(config.webhook_secret.is_none());
     }
 
@@ -228,13 +245,28 @@ mod tests {
         let config = with(&[
             ("BOARD_LISTEN", "0.0.0.0:9000"),
             ("BOARD_POLL_SECS", "86400"),
+            ("BOARD_FULL_SECS", "600"),
             ("BOARD_WEBHOOK_SECRET", "s"),
             ("OTHER", "ignored"),
         ])
         .unwrap();
         assert_eq!(config.listen, "0.0.0.0:9000".parse().unwrap());
         assert_eq!(config.poll_secs, 86_400);
+        assert_eq!(config.full_secs, 600);
         assert!(config.webhook_secret.is_some());
+    }
+
+    #[test]
+    fn refuses_an_invalid_full_interval() {
+        for value in ["0", "86401", "hourly"] {
+            assert_eq!(
+                with(&[("BOARD_FULL_SECS", value)]).unwrap_err(),
+                ConfigError::Invalid {
+                    name: "BOARD_FULL_SECS",
+                    rule: "an integer from 1 to 86400",
+                }
+            );
+        }
     }
 
     #[test]

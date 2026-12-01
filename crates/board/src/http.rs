@@ -1,7 +1,7 @@
 //! The board's routes.
 //!
 //! - `GET /api/board` serves the last published view with `Content-Type: application/json` and
-//!   `Cache-Control: public, max-age=3`, or `503` before the first refresh has finished.
+//!   `Cache-Control: public, max-age=3`, or `503` before the first batch of the first read is published.
 //! - `GET /healthz` answers `503` until then, and `200` after.
 //! - `POST /api/webhooks` is mounted only with a webhook secret, and answers `404` without one.
 //!   A body whose `X-Hub-Signature-256` is missing or does not match gets `401` with an empty
@@ -135,20 +135,27 @@ async fn webhook(State(routes): State<Arc<Routes>>, headers: HeaderMap, body: By
 /// The refresh a verified delivery of `event` asks for, or `None` when it is ignored: a kind
 /// the board does not apply, a body [`normalise`] refuses, or another repository's delivery.
 ///
-/// `sub_issues` and a delivery naming no number ask for every item. `issue_dependencies` names
+/// `sub_issues` names its parent and sub-issue; one naming neither, and a delivery naming no
+/// number, ask for the changed items. `issue_dependencies` names
 /// both sides that are in `repository`; the others name the issue or pull request they are
 /// about.
 pub fn scope_of(event: &str, delivery: &str, body: Vec<u8>, repository: &str) -> Option<Scope> {
     if !APPLIED_EVENTS.contains(&event) {
         return None;
     }
+    let sub_issues = (event == "sub_issues")
+        .then(|| sub_issue_numbers(&body))
+        .flatten();
     let normalised = normalise(delivery, event, body, &Senders::default()).ok()?;
     let subject = normalised.event.subject.unwrap_or_default();
     if !subject.repository.is_empty() && !subject.repository.eq_ignore_ascii_case(repository) {
         return None;
     }
+    if let Some(numbers) = sub_issues {
+        return Some(Scope::Named(numbers));
+    }
     if event == "sub_issues" || subject.number == 0 {
-        return Some(Scope::All);
+        return Some(Scope::changed());
     }
     let mut numbers = BTreeSet::from([subject.number]);
     if let Some(v1::watch_event::Body::GithubWebhook(webhook)) = normalised.event.body
@@ -164,6 +171,16 @@ pub fn scope_of(event: &str, delivery: &str, body: Vec<u8>, repository: &str) ->
         }
     }
     Some(Scope::Named(numbers))
+}
+
+/// The parent's and the sub-issue's numbers a `sub_issues` delivery names, when it names both.
+fn sub_issue_numbers(body: &[u8]) -> Option<BTreeSet<u64>> {
+    let body = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let number = |key: &str| body.get(key)?.get("number")?.as_u64().filter(|n| *n > 0);
+    Some(BTreeSet::from([
+        number("parent_issue")?,
+        number("sub_issue")?,
+    ]))
 }
 
 #[cfg(test)]
@@ -215,7 +232,7 @@ mod tests {
                 "sub_issues",
                 json!({"action": "sub_issue_added", "repository": repository})
             ),
-            Some(Scope::All)
+            Some(Scope::changed())
         );
         assert_eq!(
             scope(
@@ -246,13 +263,13 @@ mod tests {
     }
 
     #[test]
-    fn a_delivery_without_a_number_asks_for_everything() {
+    fn a_delivery_without_a_number_asks_for_the_changed_items() {
         assert_eq!(
             scope(
                 "issues",
                 json!({"action": "deleted", "repository": {"full_name": REPO}})
             ),
-            Some(Scope::All)
+            Some(Scope::changed())
         );
     }
 

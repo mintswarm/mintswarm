@@ -43,6 +43,8 @@ pub struct Projection {
     items: BTreeMap<u64, Tracked>,
     /// The submitted reviews' states of each listed pull request whose reviews were read.
     reviews: BTreeMap<u64, Vec<String>>,
+    /// Each pull request's `updated_at` when its reviews were last read.
+    pulls_read: BTreeMap<u64, String>,
     ring: Ring,
     ids: Ids,
     generated_at: Option<String>,
@@ -58,6 +60,7 @@ impl Projection {
             graph: ItemGraph::new(),
             items: BTreeMap::new(),
             reviews: BTreeMap::new(),
+            pulls_read: BTreeMap::new(),
             ring: Ring::default(),
             ids: Ids::new(start),
             generated_at: None,
@@ -77,7 +80,13 @@ impl Projection {
         let mut plan = ReadPlan::default();
         for issue in &listings.issues {
             let number = issue.number.0;
-            if scope.covers(number) || !self.items.contains_key(&number) {
+            let changed = self
+                .items
+                .get(&number)
+                .is_none_or(|tracked| tracked.view.updated_at != issue.updated_at);
+            if scope.covers(number)
+                || changed && (scope.reads_changed() || !self.items.contains_key(&number))
+            {
                 plan.issues.insert(number, issue.blocked_by);
             }
         }
@@ -85,7 +94,11 @@ impl Projection {
         for issue in &listings.issues {
             if let Some(pull) = links.get(&issue.number.0) {
                 let number = pull.number.0;
-                if scope.covers(number) || !self.reviews.contains_key(&number) {
+                let changed = self.pulls_read.get(&number) != Some(&pull.updated_at);
+                if scope.covers(number)
+                    || !self.reviews.contains_key(&number)
+                    || changed && scope.reads_changed()
+                {
                     plan.reviews.insert(number);
                 }
             }
@@ -112,8 +125,16 @@ impl Projection {
             .iter()
             .map(|pull| pull.number.0)
             .collect::<BTreeSet<_>>();
+        for pull in &listings.pulls {
+            if reads.reviews.contains_key(&pull.number.0) {
+                self.pulls_read
+                    .insert(pull.number.0, pull.updated_at.clone());
+            }
+        }
         self.reviews.extend(reads.reviews);
         self.reviews
+            .retain(|number, _| listed_pulls.contains(number));
+        self.pulls_read
             .retain(|number, _| listed_pulls.contains(number));
 
         for (number, read) in &reads.issues {
@@ -247,6 +268,11 @@ impl Projection {
         }
     }
 
+    /// Whether the board already shows item `number`.
+    pub fn tracks(&self, number: u64) -> bool {
+        self.items.contains_key(&number)
+    }
+
     /// The `/api/board` body: the view serialised as JSON.
     pub fn publish(&self) -> Vec<u8> {
         let view = BoardView {
@@ -348,6 +374,37 @@ mod tests {
             .find(|item| item["number"] == number)
             .unwrap()["legs"]
             .clone()
+    }
+
+    #[test]
+    fn a_poll_reads_again_only_what_changed() {
+        let mut projection = Projection::new(REPO, 60, NOW);
+        projection.apply(snapshot(&[(1, "queued"), (2, "queued")]), &Scope::All, NOW);
+        let mut listings = snapshot(&[(1, "queued"), (2, "queued"), (3, "queued")]).listings;
+        listings.issues[1].updated_at = format_utc_seconds(NOW + 5);
+
+        let poll = projection.plan(&listings, &Scope::changed());
+        assert_eq!(poll.issues.keys().copied().collect::<Vec<_>>(), [2, 3]);
+        let named = projection.plan(&listings, &Scope::Named([1].into()));
+        assert_eq!(named.issues.keys().copied().collect::<Vec<_>>(), [1, 3]);
+        let full = projection.plan(&listings, &Scope::All);
+        assert_eq!(full.issues.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_full_re_read_keeps_unread_items() {
+        let mut projection = Projection::new(REPO, 60, NOW);
+        projection.apply(
+            snapshot(&[(1, "queued"), (2, "planning")]),
+            &Scope::All,
+            NOW,
+        );
+        let mut partial = snapshot(&[(1, "implementing"), (2, "planning")]);
+        partial.reads.issues.remove(&2);
+        projection.apply(partial, &Scope::All, NOW + 60);
+        let items = body(&projection)["items"].clone();
+        assert_eq!(items[0]["state"], "implementing");
+        assert_eq!(items[1]["state"], "planning");
     }
 
     #[test]

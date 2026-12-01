@@ -42,33 +42,52 @@ pub const CLOSED_PULL_PAGES: u32 = 3;
 /// How far back the unlabelled listing for blockers looks, in seconds.
 pub const RECENT_SECS: u64 = 600;
 
-/// What a refresh reads again: everything, or the named issue and pull request numbers.
+/// What a refresh reads again: everything, the items that changed since they were read, or
+/// the named issue and pull request numbers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// Every item.
+    /// Every item: the periodic full re-read.
     All,
+    /// The items and pull requests whose listing `updated_at` differs from the one last read,
+    /// plus these numbers: the regular poll, and a delivery that names nothing to re-read.
+    Changed(BTreeSet<u64>),
     /// The items and pull requests with these numbers.
     Named(BTreeSet<u64>),
 }
 
 impl Scope {
-    /// One scope covering both: `All` absorbs everything, and named numbers are unioned.
+    /// The changed items alone.
+    pub fn changed() -> Self {
+        Self::Changed(BTreeSet::new())
+    }
+
+    /// One scope covering both: `All` absorbs everything, `Changed` absorbs `Named`, and the
+    /// numbers are unioned.
     #[must_use]
     pub fn merge(self, other: Self) -> Self {
         match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
             (Self::Named(mut a), Self::Named(b)) => {
                 a.extend(b);
                 Self::Named(a)
             }
-            _ => Self::All,
+            (Self::Changed(mut a) | Self::Named(mut a), Self::Changed(b) | Self::Named(b)) => {
+                a.extend(b);
+                Self::Changed(a)
+            }
         }
+    }
+
+    /// Whether the scope reads again the items whose `updated_at` changed.
+    pub fn reads_changed(&self) -> bool {
+        !matches!(self, Self::Named(_))
     }
 
     /// Whether the scope covers `number`.
     pub fn covers(&self, number: u64) -> bool {
         match self {
             Self::All => true,
-            Self::Named(numbers) => numbers.contains(&number),
+            Self::Changed(numbers) | Self::Named(numbers) => numbers.contains(&number),
         }
     }
 }
@@ -431,6 +450,15 @@ mod tests {
         assert_eq!(named(&[1]).merge(Scope::All), Scope::All);
         assert_eq!(Scope::All.merge(named(&[1])), Scope::All);
         assert!(Scope::All.covers(5));
+        assert_eq!(
+            named(&[1]).merge(Scope::Changed([2].into())),
+            Scope::Changed([1, 2].into())
+        );
+        assert_eq!(Scope::changed().merge(Scope::All), Scope::All);
+        assert!(Scope::Changed([4].into()).covers(4));
+        assert!(!Scope::changed().covers(4));
+        assert!(Scope::changed().reads_changed() && Scope::All.reads_changed());
+        assert!(!named(&[1]).reads_changed());
         assert!(!named(&[1]).covers(5));
     }
 }

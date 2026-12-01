@@ -22,6 +22,7 @@ pub mod reconcile;
 pub mod state;
 pub mod view;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -34,7 +35,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::config::Config;
-use crate::reconcile::{Reader, ReaderError, RefreshError, Snapshot};
+use crate::reconcile::{Listings, ReadPlan, Reader, ReaderError, RefreshError, Snapshot};
 use crate::state::Projection;
 
 pub use crate::reconcile::Scope;
@@ -68,10 +69,12 @@ pub fn start(config: Config, api_base: &str, clock: Clock) -> Result<Running, Bo
     tokio::spawn(drive(
         handle.clone(),
         Duration::from_secs(config.poll_secs),
+        Duration::from_secs(config.full_secs),
         Board {
             reader,
             projection,
             clock,
+            handle: handle.clone(),
         },
     ));
     let router = http::router(
@@ -174,6 +177,24 @@ impl Handle {
             .unwrap_or_else(PoisonError::into_inner) = Some(Bytes::from(body));
     }
 
+    /// Marks every request up to `covered` finished; never moves backwards.
+    fn finish(&self, covered: u64) {
+        self.shared
+            .done
+            .send_if_modified(|done| (covered > *done).then(|| *done = covered).is_some());
+    }
+
+    /// The pending scope, when it is narrower than a full re-read, and the number of the last
+    /// request it covers; a pending full re-read stays pending.
+    fn take_narrow(&self) -> Option<(Scope, u64)> {
+        let mut slot = self.slot();
+        if matches!(slot.pending, None | Some(Scope::All)) {
+            return None;
+        }
+        let requested = slot.requested;
+        slot.pending.take().map(|scope| (scope, requested))
+    }
+
     /// The pending scope and the number of the last request it covers.
     fn take(&self) -> Option<(Scope, u64)> {
         let mut slot = self.slot();
@@ -194,41 +215,126 @@ trait Refresh: Send + 'static {
     fn refresh(&mut self, scope: Scope) -> impl Future<Output = Option<Vec<u8>>> + Send;
 }
 
-/// The refresh task: a full refresh every `poll`, the first one `poll` after the start, and the
-/// refreshes `handle` asks for, one at a time.
-async fn drive(handle: Handle, poll: Duration, mut refresher: impl Refresh) {
-    let mut interval = tokio::time::interval_at(Instant::now() + poll, poll);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+/// The refresh task: a refresh of the changed items every `poll` and a full re-read every
+/// `full`, each first due one interval after the start, and the refreshes `handle` asks for,
+/// one at a time.
+async fn drive(handle: Handle, poll: Duration, full: Duration, mut refresher: impl Refresh) {
+    let mut polls = tokio::time::interval_at(Instant::now() + poll, poll);
+    polls.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut fulls = tokio::time::interval_at(Instant::now() + full, full);
+    fulls.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             () = handle.shared.wake.notified() => {}
-            _ = interval.tick() => handle.request(Scope::All),
+            _ = polls.tick() => handle.request(Scope::changed()),
+            _ = fulls.tick() => handle.request(Scope::All),
         }
         while let Some((scope, covered)) = handle.take() {
             if let Some(body) = refresher.refresh(scope).await {
                 handle.publish(body);
             }
-            handle.shared.done.send_replace(covered);
+            handle.finish(covered);
         }
     }
 }
 
-/// The board's refresher: the reader, the projection and the clock.
+/// The board's refresher: the reader, the projection and the clock, and the handle it
+/// publishes partial views through while a long refresh reads.
 struct Board {
     reader: Reader,
     projection: Projection,
     clock: Clock,
+    handle: Handle,
+}
+
+/// The most issues one batch of a refresh reads before the board is published again.
+const BATCH: usize = 20;
+
+/// `plan` split into batches of at most [`BATCH`] issues, the most recently updated first, so
+/// a long refresh (the first one reads every listed issue) shows active work within seconds.
+/// The first batch also carries every review read and the recent listing; there is always at
+/// least one batch.
+fn batches(listings: &Listings, plan: ReadPlan) -> Vec<ReadPlan> {
+    let mut order = listings
+        .issues
+        .iter()
+        .filter(|issue| plan.issues.contains_key(&issue.number.0))
+        .map(|issue| (issue.updated_at.clone(), issue.number.0))
+        .collect::<Vec<_>>();
+    order.sort_by(|a, b| b.cmp(a));
+    let mut batches = order
+        .chunks(BATCH)
+        .map(|chunk| ReadPlan {
+            issues: chunk
+                .iter()
+                .map(|(_, number)| (*number, plan.issues[number]))
+                .collect(),
+            ..ReadPlan::default()
+        })
+        .collect::<Vec<_>>();
+    if batches.is_empty() {
+        batches.push(ReadPlan::default());
+    }
+    batches[0].reviews = plan.reviews;
+    batches[0].recent = plan.recent;
+    batches
 }
 
 impl Board {
+    /// Refreshes the narrow scopes asked for while a long refresh reads, between its batches,
+    /// so a delivery shows within one batch rather than after the whole read.
+    async fn serve_narrow(&mut self) {
+        while let Some((scope, covered)) = self.handle.take_narrow() {
+            // Boxed, as it may come back here between its own batches.
+            if let Ok(()) = Box::pin(self.try_refresh(scope)).await {
+                self.handle.publish(self.projection.publish());
+            }
+            // The counter is one sequence, so this also counts the long refresh's own request
+            // as finished: a waiter on it may return while its later batches still read.
+            self.handle.finish(covered);
+        }
+    }
+
     async fn try_refresh(&mut self, scope: Scope) -> Result<(), RefreshError> {
         let now = self.clock.now();
         let token = self.reader.token().await?;
         let listings = self.reader.list(&token, now).await?;
         let plan = self.projection.plan(&listings, &scope);
-        let reads = self.reader.read(&token, &plan, now).await?;
-        self.projection
-            .apply(Snapshot { listings, reads }, &scope, now);
+        let batches = batches(&listings, plan);
+        let last = batches.len() - 1;
+        let mut read = BTreeSet::new();
+        for (index, batch) in batches.into_iter().enumerate() {
+            read.extend(batch.issues.keys().copied());
+            let reads = self.reader.read(&token, &batch, now).await?;
+            if index == last {
+                self.projection
+                    .apply(Snapshot { listings, reads }, &scope, now);
+                break;
+            }
+            // Until the last batch, an issue the board does not show yet and has not read is
+            // left out, rather than shown without its state or dropped as gone.
+            let partial = Listings {
+                issues: listings
+                    .issues
+                    .iter()
+                    .filter(|issue| {
+                        read.contains(&issue.number.0) || self.projection.tracks(issue.number.0)
+                    })
+                    .cloned()
+                    .collect(),
+                pulls: listings.pulls.clone(),
+            };
+            self.projection.apply(
+                Snapshot {
+                    listings: partial,
+                    reads,
+                },
+                &scope,
+                now,
+            );
+            self.handle.publish(self.projection.publish());
+            self.serve_narrow().await;
+        }
         Ok(())
     }
 }
@@ -255,7 +361,75 @@ mod tests {
 
     use tokio::sync::Semaphore;
 
+    use std::collections::BTreeMap;
+
+    use mintswarm_domain::ids::IssueNumber;
+    use mintswarm_github::IssueSummary;
+
     use super::*;
+
+    fn listed(numbers: &[(u64, &str)]) -> Listings {
+        Listings {
+            issues: numbers
+                .iter()
+                .map(|(number, updated_at)| IssueSummary {
+                    number: IssueNumber(*number),
+                    open: true,
+                    labels: Vec::new(),
+                    person_assigned: false,
+                    cut_title: String::new(),
+                    updated_at: (*updated_at).to_owned(),
+                    closed_at: None,
+                    blocked_by: *number % 2,
+                })
+                .collect(),
+            pulls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn batches_read_the_most_recently_updated_first_and_carry_reviews_once() {
+        let numbers = (1..=45)
+            .map(|n| (n, format!("2026-12-01T00:{:02}:00Z", n % 60)))
+            .collect::<Vec<_>>();
+        let pairs = numbers
+            .iter()
+            .map(|(n, t)| (*n, t.as_str()))
+            .collect::<Vec<_>>();
+        let listings = listed(&pairs);
+        let plan = ReadPlan {
+            issues: (1..=45)
+                .filter(|n| n % 9 != 0)
+                .map(|n| (n, n % 2))
+                .collect(),
+            reviews: [7, 8].into(),
+            recent: true,
+        };
+        let batches = batches(&listings, plan.clone());
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].issues.len(), BATCH);
+        assert!(batches[0].issues.contains_key(&44));
+        assert!(!batches[0].issues.contains_key(&1));
+        assert_eq!(batches[0].reviews, plan.reviews);
+        assert!(batches[0].recent);
+        assert!(batches[1].reviews.is_empty() && !batches[1].recent);
+        let all = batches
+            .iter()
+            .flat_map(|batch| batch.issues.clone())
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(all, plan.issues);
+    }
+
+    #[test]
+    fn an_empty_plan_is_one_batch_with_its_reviews() {
+        let plan = ReadPlan {
+            reviews: [3].into(),
+            ..ReadPlan::default()
+        };
+        let batches = batches(&listed(&[(1, "2026-12-01T00:00:00Z")]), plan);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].reviews, [3].into());
+    }
 
     /// A refresher that records each scope and waits for a permit before it finishes.
     struct Gated {
@@ -285,6 +459,7 @@ mod tests {
         handle.request(Scope::All);
         tokio::spawn(drive(
             handle.clone(),
+            Duration::from_secs(3600),
             Duration::from_secs(3600),
             Gated {
                 scopes: Arc::clone(&scopes),
