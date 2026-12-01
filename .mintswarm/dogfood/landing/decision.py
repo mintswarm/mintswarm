@@ -31,7 +31,8 @@ The session runs it on a PR once review passes, and again, with a new
 comment, each time review passes on a new head; earlier comments are left
 as they are:
 
-1. keep the round with landing/keep-round.py;
+1. keep the round with `runner-at-base.sh keep-round review N --head SHA
+   --rounds DIR --no-address`;
 2. collect the facts: `landing/collect-facts.py fetch`, then `assemble`,
    which writes .mintswarm/job/inputs/landing/facts.json; right after it,
    `github/ancestor-decisions.py fetch`, then `assemble`, which writes

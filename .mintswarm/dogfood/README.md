@@ -43,6 +43,7 @@ Ported tools:
 | `commit` | `commit.py` | `mintswarm-runner tool commit` | `rust-test` |
 | `report-gates` | `report-gates.py` | `mintswarm-runner tool report-gates` | `rust-test` |
 | `ctrf-to-junit` | `reporters/ctrf-to-junit.py` | `mintswarm-runner tool report-gates` (the built-in `junit`) | `rust-test` |
+| `keep-round` | `landing/keep-round.py` | `mintswarm-runner tool keep-round` | `rust-test` |
 
 ## Running a ported tool
 
