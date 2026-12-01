@@ -175,6 +175,11 @@ impl GitStore {
         Ok(Checkout { store, top, head })
     }
 
+    /// The repository's object format, `sha1` or `sha256`.
+    pub fn object_format(&self) -> &'static str {
+        if self.id_len == 64 { "sha256" } else { "sha1" }
+    }
+
     /// Read the object format, and set the empty tree as the attribute source.
     fn set_format(&mut self) -> Result<(), GitError> {
         self.id_len = match self.line(["rev-parse", "--show-object-format"])?.as_str() {

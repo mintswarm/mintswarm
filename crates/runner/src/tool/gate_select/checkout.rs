@@ -2,8 +2,8 @@
 //!
 //! [`check`] canonicalises the directory and requires that it is the top of a worktree, that its
 //! `HEAD` is the merge base, and that `git status --porcelain --untracked-files=normal` prints
-//! nothing: no modified tracked file and no untracked file that is not ignored, since an
-//! untracked manifest would change the member graph unseen. [`metadata`] runs
+//! nothing ([`is_clean`]): no modified tracked file and no untracked file that is not ignored,
+//! since an untracked manifest would change the member graph unseen. [`metadata`] runs
 //! `cargo metadata --format-version 1 --no-deps --offline` there, with the checkout as its
 //! working directory so that rustup and Cargo take the merge base's toolchain file and Cargo
 //! config, offline and with stdin closed. Neither needs the network.
@@ -36,6 +36,15 @@ pub fn check(dir: &Path, merge_base: &RevId) -> Result<PathBuf, Unusable> {
     if checkout.head.as_ref() != Some(merge_base) {
         return Err(Unusable::new("--checkout is not at the merge base"));
     }
+    if !is_clean(&dir)? {
+        return Err(Unusable::new("--checkout is not clean"));
+    }
+    Ok(dir)
+}
+
+/// Whether `git status --porcelain --untracked-files=normal` prints nothing in `dir`: no
+/// modified tracked file and no untracked file that is not ignored.
+pub fn is_clean(dir: &Path) -> Result<bool, Unusable> {
     // The runner's neutral environment drops the variables that would point git at another
     // repository, index, configuration or attribute source; the user's own configuration is kept.
     let mut status = Command::new("git");
@@ -50,7 +59,7 @@ pub fn check(dir: &Path, merge_base: &RevId) -> Result<PathBuf, Unusable> {
             "core.hooksPath=/dev/null",
         ])
         .args(["status", "--porcelain", "--untracked-files=normal", "-z"])
-        .current_dir(&dir)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .output()
         .map_err(|error| {
@@ -61,10 +70,7 @@ pub fn check(dir: &Path, merge_base: &RevId) -> Result<PathBuf, Unusable> {
         tracing::warn!(stderr = %String::from_utf8_lossy(&output.stderr), "git status failed");
         return Err(Unusable::new("the VCS failed"));
     }
-    if !output.stdout.is_empty() {
-        return Err(Unusable::new("--checkout is not clean"));
-    }
-    Ok(dir)
+    Ok(output.stdout.is_empty())
 }
 
 /// What `cargo metadata --format-version 1 --no-deps --offline` prints for the workspace whose
