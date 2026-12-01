@@ -2,8 +2,9 @@
 //! with a cleared environment (only `PATH`, a temporary `HOME`, no global or system git config,
 //! fixture author and committer variables and, outside the hook cases, a temporary bee config),
 //! since the tool's git commands inherit its environment. The formatters are stubs: `exit 3`, an
-//! upper-casing rewrite of `*.fmt` files, a marker `touch` outside the repository and a creator of
-//! new files. The hook cases install a `pre-commit` hook that runs `tool commit --hook` and run a
+//! upper-casing rewrite of `*.fmt` files, a marker `touch` outside the repository, a creator of
+//! new files, a wrecker that deletes and rewrites files and then fails, and a linker that
+//! retargets links. The hook cases install a `pre-commit` hook that runs `tool commit --hook` and run a
 //! real `git commit`, also from a linked worktree. Failures are checked by exit code and the
 //! tool's own wording, never by text git writes.
 
@@ -36,6 +37,12 @@ const UPPER: &str = "find . -name '*.fmt' ! -path './.git/*' | while read -r f; 
 const CREATE: &str = "echo created > created.txt\nmkdir -p newdir\necho created > newdir/created.txt\n\
                       rm -f stray.txt\n";
 
+/// Deletes `c.fmt` and `u.txt`, rewrites `t.fmt` and fails.
+const WRECK: &str = "rm -f c.fmt u.txt\necho wrecked > t.fmt\nexit 4\n";
+
+/// Retargets the links `ul` and `tl`.
+const LINK: &str = "ln -sfn elsewhere ul\nln -sfn elsewhere tl\n";
+
 /// A temporary directory holding the repository `repo`, the formatter scripts, the bee config and
 /// the marker's place.
 struct Fixture {
@@ -63,6 +70,8 @@ impl Fixture {
         fs::create_dir_all(tmp.path().join("home")).expect("the home directory");
         fs::write(tmp.path().join("upper.sh"), UPPER).expect("upper.sh");
         fs::write(tmp.path().join("create.sh"), CREATE).expect("create.sh");
+        fs::write(tmp.path().join("wreck.sh"), WRECK).expect("wreck.sh");
+        fs::write(tmp.path().join("link.sh"), LINK).expect("link.sh");
         fs::write(
             tmp.path().join("bee-app.json"),
             r#"{"app_id": 1, "slug": "test-bee", "client_id": "Iv1test",
@@ -79,7 +88,7 @@ impl Fixture {
     }
 
     /// The stub config: `broken` on `fail/**`, `upper` on `**/*.fmt`, `marker` on `web/**` and
-    /// `creator` on `new/**`.
+    /// `creator` on `new/**`, `wrecker` on `wreck/**` and `linker` on `link/**`.
     fn config(&self) -> String {
         let dir = self.dir().display();
         format!(
@@ -88,7 +97,9 @@ impl Fixture {
              - name: broken\n        command: \"exit 3\"\n        paths: [\"fail/**\"]\n        gate: check\n      \
              - name: upper\n        command: \"sh {dir}/upper.sh\"\n        paths: [\"**/*.fmt\"]\n        gate: check\n      \
              - name: marker\n        command: \"touch {dir}/marker\"\n        paths: [\"web/**\"]\n        gate: check\n      \
-             - name: creator\n        command: \"sh {dir}/create.sh\"\n        paths: [\"new/**\"]\n        gate: check\n"
+             - name: creator\n        command: \"sh {dir}/create.sh\"\n        paths: [\"new/**\"]\n        gate: check\n      \
+             - name: wrecker\n        command: \"sh {dir}/wreck.sh\"\n        paths: [\"wreck/**\"]\n        gate: check\n      \
+             - name: linker\n        command: \"sh {dir}/link.sh\"\n        paths: [\"link/**\"]\n        gate: check\n"
         )
     }
 
@@ -340,8 +351,9 @@ fn restores_unstaged_files_a_formatter_changed_and_reports_them() {
 }
 
 #[test]
-fn removes_files_a_formatter_created() {
+fn removes_files_a_formatter_created_and_puts_back_those_it_deleted() {
     let f = Fixture::new();
+    f.write("stray.txt", "stray\n");
     f.write("new/a.txt", "a\n");
     let output = f.tool(&["-m", "x", "--", "new/a.txt"]);
     exits(&output, 0);
@@ -353,7 +365,57 @@ fn removes_files_a_formatter_created() {
         text.contains("commit: restored newdir/created.txt: "),
         "{text}"
     );
-    assert_eq!(f.git(&["status", "--porcelain"]), "");
+    assert!(text.contains("commit: restored stray.txt: "), "{text}");
+    assert_eq!(f.read("stray.txt"), "stray\n");
+    assert_eq!(f.git(&["status", "--porcelain"]), "?? stray.txt\n");
+}
+
+#[test]
+fn a_failing_formatter_still_puts_files_back() {
+    let f = Fixture::new();
+    let head = f.head();
+    f.write("t.fmt", "changed\n");
+    f.write("u.txt", "untracked\n");
+    f.write("wreck/a.txt", "a\n");
+    let output = f.tool(&["-m", "x", "--", "wreck/a.txt"]);
+    refused(&output, 1, "formatter wrecker failed");
+    let text = stderr(&output);
+    for name in ["c.fmt", "t.fmt", "u.txt"] {
+        assert!(
+            text.contains(&format!("commit: restored {name}: ")),
+            "{text}"
+        );
+    }
+    assert_eq!(f.read("c.fmt"), "clean\n");
+    assert_eq!(f.read("t.fmt"), "changed\n");
+    assert_eq!(f.read("u.txt"), "untracked\n");
+    assert_eq!(f.git(&["status", "--porcelain", "--", "c.fmt"]), "");
+    assert_eq!(f.head(), head);
+}
+
+#[test]
+fn restores_links_by_their_target() {
+    let f = Fixture::new();
+    std::os::unix::fs::symlink("a", f.repo.join("tl")).expect("the tracked link");
+    f.git(&["add", "tl"]);
+    f.git(&["commit", "-q", "-m", "tl"]);
+    fs::remove_file(f.repo.join("tl")).expect("the old link removed");
+    std::os::unix::fs::symlink("b", f.repo.join("tl")).expect("the retargeted link");
+    std::os::unix::fs::symlink("target", f.repo.join("ul")).expect("the untracked link");
+    f.write("link/a.txt", "a\n");
+    let output = f.tool(&["-m", "x", "--", "link/a.txt"]);
+    exits(&output, 0);
+    let target = |name: &str| fs::read_link(f.repo.join(name)).expect("a link");
+    assert_eq!(target("ul"), PathBuf::from("target"));
+    assert_eq!(target("tl"), PathBuf::from("b"));
+    let text = stderr(&output);
+    for name in ["tl", "ul"] {
+        assert!(
+            text.contains(&format!("commit: restored {name}: ")),
+            "{text}"
+        );
+    }
+    assert_eq!(f.committed("link/a.txt"), "a\n");
 }
 
 /// `text` after whitespace cleanup: trailing whitespace stripped from each line, and leading and

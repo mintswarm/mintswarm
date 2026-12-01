@@ -31,9 +31,10 @@
 //!    `paths` glob ([`Glob`]) that matches a staged path are selected, in declaration order.
 //! 6. Only when a formatter is selected, the tool records every non-ignored work-tree path
 //!    outside the staged set, runs each selected command with `sh -c` at the top of the work tree,
-//!    its stdout on stderr, then puts back every recorded file a formatter changed or deleted (its
-//!    recorded bytes and mode, or `git checkout` for a file that matched the index) and removes
-//!    every file a formatter created, with one `restored <path>: …` line each, and re-stages the
+//!    its stdout on stderr, then puts back every recorded file or link a formatter changed or
+//!    deleted (a file's recorded bytes and mode, a link's recorded target, or `git checkout` for a
+//!    path that matched the index) and removes every file or link a formatter created, with one
+//!    `restored <path>: …` line each, and re-stages the
 //!    staged set. Files are put back also after a failing formatter, which stops the run.
 //! 7. In `--hook` mode the tool stops here: git makes the commit. Otherwise it runs
 //!    `git commit --no-verify` with the `-m` messages, or with `--no-edit` during a merge, the
@@ -193,7 +194,7 @@ fn commit(args: &Args, cwd: &Path, env: Env<'_>, stderr: &mut impl Write) -> Out
         for name in restored {
             let _ = writeln!(
                 stderr,
-                "commit: restored {}: a formatter changed or created it, but it is not staged",
+                "commit: restored {}: a formatter changed, created or deleted it, but it is not staged",
                 String::from_utf8_lossy(&name)
             );
         }
@@ -421,9 +422,18 @@ fn state(path: &Path) -> Outcome<Option<State>> {
     )))
 }
 
-/// One recorded path: its state, and its bytes and mode when it is a regular file that is
-/// untracked or differs from the index.
-type Shot = BTreeMap<Vec<u8>, (Option<State>, Option<(Vec<u8>, u32)>)>;
+/// What restoring writes back for a path that is untracked or differs from the index.
+#[derive(Debug)]
+enum Keep {
+    /// A regular file's bytes and mode.
+    File(Vec<u8>, u32),
+    /// A symbolic link's target.
+    Link(OsString),
+}
+
+/// One recorded path: its state, and what to write back when it is untracked or differs from the
+/// index; a path without it is put back from the index.
+type Shot = BTreeMap<Vec<u8>, (Option<State>, Option<Keep>)>;
 
 /// The non-ignored work-tree paths, tracked or not.
 fn listed_paths(top: &Path) -> Outcome<Vec<Vec<u8>>> {
@@ -442,8 +452,10 @@ fn snapshot(top: &Path, staged: &BTreeSet<Vec<u8>>) -> Outcome<Shot> {
         }
         let path = work_path(top, &name);
         let before = state(&path)?;
-        let keep = match before {
-            Some(State::File(..)) if !tracked.contains(&name) || dirty.contains(&name) => {
+        let own = !tracked.contains(&name) || dirty.contains(&name);
+        let keep = match &before {
+            Some(State::Link(target)) if own => Some(Keep::Link(target.clone())),
+            Some(State::File(..)) if own => {
                 let failed = |err: io::Error| {
                     Failure::Unusable(format!("cannot read {}: {err}", path.display()))
                 };
@@ -452,7 +464,7 @@ fn snapshot(top: &Path, staged: &BTreeSet<Vec<u8>>) -> Outcome<Shot> {
                     .map_err(failed)?
                     .permissions()
                     .mode();
-                Some((bytes, mode))
+                Some(Keep::File(bytes, mode))
             }
             _ => None,
         };
@@ -478,7 +490,23 @@ fn restore(top: &Path, staged: &BTreeSet<Vec<u8>>, shot: &Shot) -> Outcome<BTree
             |err: io::Error| Failure::Unusable(format!("cannot restore {}: {err}", path.display()));
         match (before, keep) {
             (None, _) => fs::remove_file(&path).map_err(failed)?,
-            (Some(_), Some((bytes, mode))) => {
+            (Some(_), Some(Keep::Link(target))) => {
+                let now = fs::symlink_metadata(&path);
+                if now.as_ref().is_ok_and(|meta| meta.is_dir()) {
+                    return unusable(format!(
+                        "cannot restore {}: a formatter made it a directory",
+                        String::from_utf8_lossy(name)
+                    ));
+                }
+                if now.is_ok() {
+                    fs::remove_file(&path).map_err(failed)?;
+                }
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).map_err(failed)?;
+                }
+                std::os::unix::fs::symlink(target, &path).map_err(failed)?;
+            }
+            (Some(_), Some(Keep::File(bytes, mode))) => {
                 let now = fs::symlink_metadata(&path);
                 if now.is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_dir()) {
                     return unusable(format!(
@@ -490,7 +518,7 @@ fn restore(top: &Path, staged: &BTreeSet<Vec<u8>>, shot: &Shot) -> Outcome<BTree
                     fs::create_dir_all(parent).map_err(failed)?;
                 }
                 fs::write(&path, bytes).map_err(failed)?;
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o7777))
+                fs::set_permissions(&path, fs::Permissions::from_mode(*mode & 0o7777))
                     .map_err(failed)?;
             }
             (Some(_), None) => {
