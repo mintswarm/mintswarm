@@ -83,7 +83,7 @@ const SPEC: Spec = Spec {
 struct Request {
     /// The resolved commits.
     scope: JobScope,
-    /// The commit the config is read at, when `--tree` was given.
+    /// Whether `--tree` was given, so it is forwarded to the helper.
     tree_given: bool,
     /// The commit the config is read at.
     tree: RevId,
