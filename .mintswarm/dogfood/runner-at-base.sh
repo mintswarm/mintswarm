@@ -57,6 +57,15 @@
 # Needs git and python3, yq without --base, and rustup and cargo to build.
 set -u
 
+# MSW_TOKEN is kept unexported and given to the tool alone: no build step, git or helper sees it.
+unset msw_token
+msw_token_set=0
+if [ -n "${MSW_TOKEN+set}" ]; then
+    msw_token_set=1
+    msw_token="$MSW_TOKEN"
+fi
+unset MSW_TOKEN
+
 fail() {
     printf 'runner-at-base.sh: %s\n' "$1" >&2
     exit 2
@@ -400,6 +409,9 @@ fi
     for pair in ${saved[@]+"${saved[@]}"}; do
         export "${pair?}"
     done
+    if [ "$msw_token_set" = 1 ]; then
+        export MSW_TOKEN="$msw_token"
+    fi
     exec "$bin" tool "$tool" "$@"
 ) 9>&- 8>&- 7>&-
 code=$?
