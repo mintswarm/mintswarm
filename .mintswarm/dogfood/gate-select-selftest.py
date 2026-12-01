@@ -32,7 +32,12 @@ lock exclusive without waiting, which succeeds only because the helper holds no 
 removes the merge base as pruning does, and appends a line to `prune.count`, for as many calls as
 `prune.limit` says. The helper's own sequence is the handshake, so these cases need no sleeps.
 
-The cases cover gate-select.sh's protocol and refusals, and the helper's pass-through of any tool,
+The cases cover gate-select.sh's protocols and refusals, and protocol 2: its tool arguments end in
+`--checkout <merge-base>/src`, which is at the merge base and clean, and protocol 1 never passes
+`--checkout`; `--cache DIR` and `--no-cache` reach the tool unchanged and in order, and `--base`
+is still read after `--no-cache`; a `src` with an untracked file, a modified tracked file or no
+worktree at all is added again under an installed binary without a second build. They cover the
+helper's pass-through of any tool,
 default base of origin/<work branch>, refusals, shared and exclusive locks, bounded steps, crash
 leftovers and pruning. After each case the scratch repository shows nothing outside build/ in
 `git status --porcelain --untracked-files=all`; every process a case started is reaped or killed
@@ -412,13 +417,77 @@ def expect_tool(f: Case, out: bytes, commit: str, args, cwd=None, tool="gate-sel
 
 def case_protocol(f: Case) -> None:
     code, out, err = f.helper("--protocol")
-    expect((code, out, err) == (0, b"1\n", b""), f"--protocol gave {code}, {out!r}, {err!r}")
+    expect((code, out, err) == (0, b"1 2\n", b""), f"--protocol gave {code}, {out!r}, {err!r}")
 
 
 def case_unknown_protocol(f: Case) -> None:
-    code, out, _ = f.helper("--protocol", "2", "--base", f.c[1])
-    expect((code, out) == (3, b""), f"--protocol 2 gave {code}, {out!r}")
+    code, out, _ = f.helper("--protocol", "3", "--base", f.c[1])
+    expect((code, out) == (3, b""), f"--protocol 3 gave {code}, {out!r}")
     expect(f.calls("cargo") == 0, "an unknown protocol built")
+
+
+def stub_output(out: bytes) -> dict:
+    """The stub tool's lines as {key: value}, with `args` read as JSON."""
+    lines = dict(line.split("=", 1) for line in out.decode().splitlines())
+    lines["args"] = json.loads(lines["args"])
+    return lines
+
+
+def protocol_2(f: Case, *args) -> dict:
+    """gate-select.sh --protocol 2 ARGS, which must succeed; the stub tool's output."""
+    code, out, err = f.helper("--protocol", "2", *args)
+    expect(code == 0, f"--protocol 2 {list(args)} exited {code}: {err!r}")
+    return stub_output(out)
+
+
+def expect_checkout(f: Case, got: dict, commit: str, args) -> None:
+    """The tool got ARGS and then `--checkout` with the merge base's src, at commit and clean."""
+    src = f.mb(commit) / "src"
+    expect(got["commit"] == commit, f"built at {got['commit']}, expected {commit}")
+    argv = got["args"]
+    expect(argv[:-1] == ["tool", "gate-select", *args, "--checkout"], f"tool arguments {argv}")
+    expect(os.path.realpath(argv[-1]) == os.path.realpath(src), f"--checkout {argv[-1]}, expected {src}")
+    expect(f.git("rev-parse", "HEAD", cwd=src).strip() == commit, "the checkout is not at the merge base")
+    status = f.git("status", "--porcelain", "--untracked-files=normal", cwd=src)
+    expect(status == "", f"the checkout is not clean: {status!r}")
+
+
+def case_protocol_2_checkout(f: Case) -> None:
+    commit = f.c[3]
+    args = ["--base", commit, "--head", commit]
+    expect_checkout(f, protocol_2(f, *args), commit, args)
+    code, out, err = f.helper("--protocol", "1", *args)
+    expect(code == 0, f"--protocol 1 exited {code}: {err!r}")
+    expect(stub_output(out)["args"] == ["tool", "gate-select", *args], "protocol 1 passed more than ARGS")
+    expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
+
+
+def case_protocol_2_cache_flags(f: Case) -> None:
+    cache = str(f.base / "cache")
+    for args in (
+        ["--cache", cache, "--base", f.c[2], "--head", f.c[4]],
+        ["--no-cache", "--base", f.c[2], "--head", f.c[4]],
+        ["--base", f.c[2], "--no-cache", "--head", f.c[4], "--cache", cache],
+    ):
+        expect_checkout(f, protocol_2(f, *args), f.c[2], args)
+    expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
+
+
+def case_protocol_2_readds_src(f: Case) -> None:
+    commit = f.c[5]
+    args = ["--base", commit, "--head", commit]
+    src = f.mb(commit) / "src"
+    expect_checkout(f, protocol_2(f, *args), commit, args)
+    spoils = (
+        ("an untracked file", lambda: (src / "untracked.txt").write_text("new\n")),
+        ("a modified tracked file", lambda: (src / "file.txt").write_text("modified\n")),
+        ("no worktree", lambda: f.git("worktree", "remove", "--force", str(src))),
+    )
+    for what, spoil in spoils:
+        spoil()
+        expect_checkout(f, protocol_2(f, *args), commit, args)
+        expect(not (src / "untracked.txt").exists(), f"src with {what} was reused")
+    expect((f.calls("cargo"), f.calls("rustup")) == (1, 1), "an installed binary was built again")
 
 
 def case_refusals(f: Case) -> None:
@@ -875,6 +944,9 @@ def case_runner_writes_under_build(f: Case) -> None:
 CASES = [
     ("protocol", case_protocol),
     ("unknown-protocol", case_unknown_protocol),
+    ("protocol-2-checkout", case_protocol_2_checkout),
+    ("protocol-2-cache-flags", case_protocol_2_cache_flags),
+    ("protocol-2-readds-src", case_protocol_2_readds_src),
     ("refusals", case_refusals),
     ("passthrough", case_passthrough),
     ("sigkill-release", case_sigkill_release),

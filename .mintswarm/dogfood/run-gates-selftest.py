@@ -418,7 +418,7 @@ def case_no_workspace(_: Fixture) -> None:
 
 
 def case_selected(fixture: Fixture) -> None:
-    reason = "not affected: no changed path matches its paths"
+    reason = "not affected: no changed path or crate selects it"
     chosen = {
         "gate-0": (True, "no paths declared"),
         "gate-1": (False, reason),
@@ -454,7 +454,7 @@ def case_selection_fails(fixture: Fixture) -> None:
 
 
 def case_nothing_selected(fixture: Fixture) -> None:
-    reason = "not affected: no changed path matches its paths"
+    reason = "not affected: no changed path or crate selects it"
     code, output = run_in_process(
         fixture, ["true", "true"], select=lambda gates: ({g["name"]: (False, reason) for g in gates}, None)
     )

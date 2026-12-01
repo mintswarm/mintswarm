@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run any `mintswarm-runner tool` built from the merge base with the work branch, never from HEAD.
 #
-#   runner-at-base.sh [--base REF] [--head REF] TOOL [ARGS...]
+#   runner-at-base.sh [--base REF] [--head REF] [--checkout] TOOL [ARGS...]
 #
 # Finds the one merge base of --base and --head (default HEAD) with `git merge-base --all`, makes
 # sure build/runner-at-base/<merge-base>/mintswarm-runner exists, and runs `<merge-base>/
@@ -9,7 +9,9 @@
 # and the exit code through unchanged. The helper's flags come first; the first word that does not
 # start with `--` is the tool name, and everything after it goes to the tool. Without --base, the
 # base is origin/<work branch>, the work branch read by project-setup.py beside this script; the
-# helper never fetches, so callers fetch first, and it never falls back to HEAD.
+# helper never fetches, so callers fetch first, and it never falls back to HEAD. With --checkout,
+# which takes no value, the helper also makes sure <merge-base>/src is clean, and passes
+# `--checkout <merge-base>/src` to the tool after ARGS.
 #
 # Layout, under build/runner-at-base/ at `git rev-parse --show-toplevel` of the working directory:
 #   <merge-base>/src               a detached worktree of the merge base
@@ -31,8 +33,12 @@
 # MSW_RUNNER_AT_BASE_BUILD_CAP (1800) seconds; a cap kills the process group and exits 2, and a
 # watchdog kills that group when the helper dies first, by any signal.
 #
-# `src` is reused only when it is its own worktree, at the merge base, with clean tracked files;
-# otherwise it is removed and added again, and a failed build removes it. The binary is installed
+# `src` is reused for a build only when it is its own worktree, at the merge base, with clean
+# tracked files; otherwise it is removed and added again, and a failed build removes it. With
+# --checkout, a run also requires `src` to be clean, with no untracked file that is not ignored
+# either, whether or not it builds: under the exclusive lock it removes and adds again a `src`
+# that is not, without building again, and the check is repeated each time the shared lock is
+# retaken, as for the binary. The binary is installed
 # by a temporary copy and a rename, after removing the copies an interrupted install left. After
 # the tool, the three merge bases with the newest `last-used` are kept, and every other one whose
 # lock is free is removed; pruning is silent and never changes the exit code.
@@ -54,11 +60,16 @@ seconds() {
     esac
 }
 
-usage="usage: runner-at-base.sh [--base REF] [--head REF] TOOL [ARGS...]"
+usage="usage: runner-at-base.sh [--base REF] [--head REF] [--checkout] TOOL [ARGS...]"
 base=""
 head="HEAD"
+checkout=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
+    --checkout)
+        checkout=1
+        shift
+        ;;
     --base | --head)
         [ "$#" -ge 2 ] || fail "$1 needs a value"
         [ -n "$2" ] || fail "$1 is empty"
@@ -261,8 +272,9 @@ sys.exit(0 if code == 0 else 1)
 ' "$@" 9>&- 8>&- 7>&-
 }
 
-# src_reusable: src is its own worktree, at the merge base, with no modified tracked file.
-src_reusable() {
+# src_state UNTRACKED: src is its own worktree, at the merge base, and `git status --porcelain
+# --untracked-files=UNTRACKED` prints nothing there.
+src_state() {
     [ -d "$src" ] || return 1
     local real toplevel commit status
     real="$(cd "$src" 2>/dev/null && pwd -P)" || return 1
@@ -270,8 +282,31 @@ src_reusable() {
     [ "$toplevel" = "$real" ] || return 1
     commit="$(git -C "$src" rev-parse HEAD 2>/dev/null 9>&- 8>&- 7>&-)" || return 1
     [ "$commit" = "$mb" ] || return 1
-    status="$(git -C "$src" status --porcelain --untracked-files=no 2>/dev/null 9>&- 8>&- 7>&-)" || return 1
+    status="$(git -C "$src" status --porcelain --untracked-files="$1" 2>/dev/null 9>&- 8>&- 7>&-)" || return 1
     [ -z "$status" ]
+}
+
+# src_reusable: src is its own worktree, at the merge base, with no modified tracked file.
+src_reusable() {
+    src_state no
+}
+
+# src_clean: src_reusable, and no untracked file that is not ignored either.
+src_clean() {
+    src_state normal
+}
+
+# ready: the binary is installed and, with --checkout, src is clean.
+ready() {
+    [ -f "$bin" ] && [ -x "$bin" ] || return 1
+    [ "$checkout" = 0 ] || src_clean
+}
+
+# add_src: src removed and added again as a detached worktree of the merge base.
+add_src() {
+    remove_src || fail "cannot remove $src"
+    git -C "$top" worktree add --force --detach "$src" "$mb" >&2 9>&- 8>&- 7>&- ||
+        fail "cannot add the worktree of $mb"
 }
 
 # remove_src: the worktree removed through git, or deleted and pruned when git does not know it.
@@ -291,11 +326,11 @@ lock 9 "$mb" sh || exit 2
 mkdir -p "$mbdir" 9>&- || fail "cannot create $mbdir"
 touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
 
-# A concurrent run may prune this merge base whenever its lock is free, so the binary is checked
-# again each time the shared lock is retaken, for up to `passes` passes.
+# A concurrent run may prune this merge base whenever its lock is free, so the binary, and with
+# --checkout src, are checked again each time the shared lock is retaken, for up to `passes` passes.
 passes=3
 pass=0
-while [ ! -f "$bin" ] || [ ! -x "$bin" ]; do
+while ! ready; do
     [ "$pass" -lt "$passes" ] || fail "$bin was removed before it could run, $passes times"
     pass=$((pass + 1))
     unlock 9 "$mb" || exit 2
@@ -304,11 +339,7 @@ while [ ! -f "$bin" ] || [ ! -x "$bin" ]; do
     mkdir -p "$mbdir" 9>&- || fail "cannot create $mbdir"
     touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
     if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
-        if ! src_reusable; then
-            remove_src || fail "cannot remove $src"
-            git -C "$top" worktree add --force --detach "$src" "$mb" >&2 9>&- 8>&- 7>&- ||
-                fail "cannot add the worktree of $mb"
-        fi
+        src_reusable || add_src
         bounded "$rustup_cap" "$src" rustup toolchain install >&2 || fail "rustup toolchain install failed"
 
         exec 8>>"$root/locks/target" || fail "cannot open the lock target"
@@ -329,12 +360,18 @@ while [ ! -f "$bin" ] || [ ! -x "$bin" ]; do
         fi
         exec 8>&-
     fi
+    if [ "$checkout" = 1 ] && ! src_clean; then
+        add_src
+    fi
     touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
     unlock 9 "$mb" || exit 2
     lock 9 "$mb" sh || exit 2
 done
 
 touch "$mbdir/last-used" 9>&- 8>&- 7>&- || fail "cannot touch $mbdir/last-used"
+if [ "$checkout" = 1 ]; then
+    set -- "$@" --checkout "$src"
+fi
 "$bin" tool "$tool" "$@" 9>&- 8>&- 7>&-
 code=$?
 

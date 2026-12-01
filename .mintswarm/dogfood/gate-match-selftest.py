@@ -17,8 +17,9 @@ git repository under build/gate-match-selftest/ of this repository, commits a co
 block and the base files at the base and the change at the head, and runs `RUNNER tool
 gate-select` and gate-match.py on it with the same base, head and `--all`. gate-match.py gets the
 block through `yq -o=json -I=0 '.pipeline.gates // {}'`, as CI gives it. The two must exit with
-the same code, print the same `gates` array on success and nothing on stdout on failure, and give
-what `expect` says.
+the same code, print `gates` arrays of one length whose entries agree on `name`, `command`,
+`timeout`, `run` and `reason` on success, and nothing on stdout on failure, and give what `expect`
+says. gate-select's `units` have no counterpart in gate-match.py, which knows no crates.
 
 The other cases run gate-match.py's rule in process: shared inputs by run_all and by
 .mintswarm/config.yaml, no paths, the affected path and glob, not affected, config order, `--all`,
@@ -60,7 +61,9 @@ RUST_GATES = [
     "glossary-check",
 ]
 TYPESCRIPT_GATES = ["typescript-typecheck", "typescript-lint", "typescript-format", "typescript-test"]
-NOT_AFFECTED = "not affected: no changed path matches its paths"
+NOT_AFFECTED = "not affected: no changed path or crate selects it"
+# The fields of each gates entry the parity cases compare.
+PARITY_FIELDS = ("name", "command", "timeout", "run", "reason")
 # The rest of a config that loads, around the gates block.
 SKELETON = {
     "components": {},
@@ -180,7 +183,11 @@ def parity_case(runner: Path, configs: dict, case: dict, scratch: Path, index: i
     )
     if rust[0] == 0:
         rust_gates, python_gates = json.loads(rust[1])["gates"], json.loads(python[1])["gates"]
-        expect(rust_gates == python_gates, f"gate-select gives {rust_gates}, gate-match.py {python_gates}")
+        expect(len(rust_gates) == len(python_gates), f"gate-select gives {rust_gates}, gate-match.py {python_gates}")
+        for rust_gate, python_gate in zip(rust_gates, python_gates):
+            rust_fields = {key: rust_gate.get(key) for key in PARITY_FIELDS}
+            python_fields = {key: python_gate.get(key) for key in PARITY_FIELDS}
+            expect(rust_fields == python_fields, f"gate-select gives {rust_fields}, gate-match.py {python_fields}")
     else:
         expect(rust[1] == "" and python[1] == "", f"stdout on failure: {rust[1]!r} {python[1]!r}")
     want = case["expect"]

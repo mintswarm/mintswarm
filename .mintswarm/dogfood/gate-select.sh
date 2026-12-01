@@ -3,13 +3,18 @@
 #
 #   gate-select.sh --protocol
 #   gate-select.sh --protocol 1 --base COMMIT [--head COMMIT] [--tree COMMIT] [--all]
+#   gate-select.sh --protocol 2 --base COMMIT [--head COMMIT] [--tree COMMIT] [--all]
+#                  [--cache DIR] [--no-cache]
 #
-# `--protocol` alone prints the protocol versions this helper speaks, space-separated (`1`), and
+# `--protocol` alone prints the protocol versions this helper speaks, space-separated (`1 2`), and
 # exits 0. `--protocol 1 ARGS` reads --base and --head (default HEAD) from ARGS as the tool does
 # and delegates to runner-at-base.sh beside this script (exit 2 when it is missing), as
 # `runner-at-base.sh --base B --head H gate-select ARGS`, which builds `mintswarm-runner` at the one
 # merge base of the two and runs `tool gate-select ARGS` in the caller's working directory, passing
-# ARGS, stdout, stderr and the exit code through unchanged. Any other protocol exits 3.
+# ARGS, stdout, stderr and the exit code through unchanged. `--protocol 2 ARGS` delegates the same
+# way as `runner-at-base.sh --base B --head H --checkout gate-select ARGS`, so the tool also gets
+# `--checkout <merge-base>/src`, a clean worktree of the merge base, after ARGS; `--cache DIR` and
+# `--no-cache` reach the tool unchanged among ARGS. Any other protocol exits 3.
 #
 # The layout, locks, caps and pruning are runner-at-base.sh's: build/runner-at-base/ at
 # `git rev-parse --show-toplevel` of the working directory, with <merge-base>/src,
@@ -21,7 +26,7 @@
 # for the helper's. Needs bash, git and python3, and rustup and cargo to build.
 set -u
 
-PROTOCOLS="1"
+PROTOCOLS="1 2"
 
 fail() {
     printf 'gate-select.sh: %s\n' "$1" >&2
@@ -36,7 +41,7 @@ if [ "$#" -eq 1 ]; then
     exit 0
 fi
 case "$2" in
-1) ;;
+1 | 2) protocol="$2" ;;
 *)
     printf 'gate-select.sh: unknown protocol %s; this helper speaks %s\n' "$2" "$PROTOCOLS" >&2
     exit 3
@@ -44,14 +49,14 @@ case "$2" in
 esac
 shift 2
 
-# --base and --head as the tool reads them: `--all` stands alone, every other argument is a flag
-# and its value. The arguments themselves are passed to the tool unchanged.
+# --base and --head as the tool reads them: `--all` and `--no-cache` stand alone, every other
+# argument is a flag and its value. The arguments themselves are passed to the tool unchanged.
 base=""
 head="HEAD"
 read_flags() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
-        --all)
+        --all | --no-cache)
             shift
             continue
             ;;
@@ -67,4 +72,7 @@ read_flags "$@"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || fail "cannot find the directory of gate-select.sh"
 [ -f "$here/runner-at-base.sh" ] || fail "no runner-at-base.sh beside gate-select.sh in $here"
+if [ "$protocol" = 2 ]; then
+    exec bash "$here/runner-at-base.sh" --base "$base" --head "$head" --checkout gate-select "$@"
+fi
 exec bash "$here/runner-at-base.sh" --base "$base" --head "$head" gate-select "$@"

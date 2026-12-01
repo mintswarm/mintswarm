@@ -15,15 +15,16 @@ The changed paths are those of the repository in the working directory from the 
 of a rename and every deleted path count. They are taken with `--all` too, so a full run still
 needs a usable base and head.
 
-It applies the rule of `mintswarm_rules::gate_select` (crates/rules/src/gate_select.rs) with its
-reasons word for word. Each gate is decided by the first of five steps that applies:
+It applies the path steps of the rule of `mintswarm_rules::gate_select`
+(crates/rules/src/gate_select.rs) with their reasons word for word; it knows no crates. Each gate
+is decided by the first of five steps that applies:
 
 1. `--all` was given: `full run requested`;
 2. a changed path matches `run_all` or is `.mintswarm/config.yaml`:
    `shared input changed: <path>`;
 3. the gate declares no `paths`: `no paths declared`;
 4. a changed path matches one of the gate's `paths`: `affected: <path> matches <glob>`;
-5. otherwise the gate does not run: `not affected: no changed path matches its paths`.
+5. otherwise the gate does not run: `not affected: no changed path or crate selects it`.
 
 The changed paths are sorted and deduplicated first, so the path a reason names is the first
 sorted one that matches, and the glob is the gate's first in config order that matches it.
@@ -47,7 +48,7 @@ import sys
 CONFIG = ".mintswarm/config.yaml"
 FULL_RUN = "full run requested"
 NO_PATHS = "no paths declared"
-NOT_AFFECTED = "not affected: no changed path matches its paths"
+NOT_AFFECTED = "not affected: no changed path or crate selects it"
 DEFAULT_TIMEOUT = 1800
 USAGE = "usage: gate-match.py --gates GATES --base COMMIT --head COMMIT [--all]"
 
