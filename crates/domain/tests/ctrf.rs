@@ -1,4 +1,6 @@
-//! The CTRF report types against a round captured from `run-gates.py`, and the failures selection.
+//! The CTRF report types against a round kept by hand in `fixtures/ctrf/`, and the failures
+//! selection. The fixtures are edited against the Rust types: `round.ctrf.json` must stay the
+//! exact `to_string_pretty` output of the report it holds, which the round-trip tests check.
 #![cfg(test)]
 
 use mintswarm_domain::ctrf::{Failure, Report, ReportFile, Status, failures};
@@ -17,10 +19,9 @@ fn fixture_report_round_trips_to_the_same_value() {
     assert_eq!(serde_json::to_value(&report).unwrap(), value);
 }
 
-/// Byte equality holds because the fixture's strings are ASCII: Python escapes other characters
-/// and serde_json does not.
+/// The fixture is the bytes the gate runner writes for its report.
 #[test]
-fn fixture_report_serialises_in_run_gates_key_order() {
+fn fixture_report_serialises_to_the_same_bytes() {
     let report: Report = serde_json::from_str(FIXTURE).unwrap();
     assert_eq!(
         serde_json::to_string_pretty(&report).unwrap() + "\n",
@@ -52,6 +53,8 @@ fn fixture_holds_every_test_shape() {
             .any(|t| t.trace.is_some() && !t.extra.gate.timed_out)
     );
     assert!(tests.iter().any(|t| t.extra.gate.timeout_seconds.is_u64()));
+    assert!(tests.iter().all(|t| t.extra.gate.selected));
+    assert!(tests.iter().any(|t| !t.extra.gate.units.is_empty()));
 }
 
 fn failure(name: &str, message: &str, trace: Option<&str>) -> Failure {

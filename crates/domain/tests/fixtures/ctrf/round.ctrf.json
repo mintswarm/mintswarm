@@ -35,7 +35,16 @@
             "command": "printf 'line one\\nline two\\n'",
             "exitCode": 0,
             "timedOut": false,
-            "timeoutSeconds": 60
+            "timeoutSeconds": 60,
+            "selected": true,
+            "units": [
+              {
+                "cached": false,
+                "crate": null,
+                "key": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "reason": "a changed path matches its paths"
+              }
+            ]
           }
         }
       },
@@ -50,7 +59,26 @@
             "command": "true",
             "exitCode": 0,
             "timedOut": false,
-            "timeoutSeconds": 60
+            "timeoutSeconds": 60,
+            "selected": true,
+            "units": [
+              {
+                "cached": true,
+                "crate": "alpha",
+                "key": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                "pass": {
+                  "head": "0123456789abcdef0123456789abcdef01234567",
+                  "recorded_at": "2026-11-29T10:00:00Z"
+                },
+                "reason": "a changed path is in the crate"
+              },
+              {
+                "cached": false,
+                "crate": "beta",
+                "key": null,
+                "reason": "it depends on a changed crate"
+              }
+            ]
           }
         }
       },
@@ -70,7 +98,9 @@
             "command": "echo 'something broke' >&2; exit 3",
             "exitCode": 3,
             "timedOut": false,
-            "timeoutSeconds": 60
+            "timeoutSeconds": 60,
+            "selected": true,
+            "units": []
           }
         }
       },
@@ -86,7 +116,9 @@
             "command": "exit 1",
             "exitCode": 1,
             "timedOut": false,
-            "timeoutSeconds": 60
+            "timeoutSeconds": 60,
+            "selected": true,
+            "units": []
           }
         }
       },
@@ -107,7 +139,9 @@
             "command": "echo waiting; sleep 5",
             "exitCode": null,
             "timedOut": true,
-            "timeoutSeconds": 0.5
+            "timeoutSeconds": 0.5,
+            "selected": true,
+            "units": []
           }
         }
       },
@@ -125,7 +159,9 @@
             "command": "echo done",
             "exitCode": 0,
             "timedOut": false,
-            "timeoutSeconds": 1800
+            "timeoutSeconds": 1800,
+            "selected": true,
+            "units": []
           }
         }
       }

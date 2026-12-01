@@ -1,12 +1,11 @@
 //! The CTRF report of a gates round: the subset of CTRF 0.3.0 (<https://ctrf.io>) that the gate
 //! runner writes, the failures selection over it, and, in [`verdict`], the gates verdict.
 //!
-//! [`Report`] is the one definition of the report's shape: its fields are declared in the order
-//! `run-gates.py` writes its keys, so a report serialised with `serde_json::to_string_pretty`
-//! and a trailing newline has the bytes `run-gates.py` writes, as long as every string is ASCII.
-//! Unknown keys are rejected. Each gate is one [`Test`], `passed` or `failed`, or `skipped` when
-//! the gate selection left it out, with the gate's command, exit code and timeout under
-//! [`EXTRA_KEY`] in its `extra`.
+//! [`Report`] is the one definition of the report's shape: the gate runner serialises it with
+//! `serde_json::to_string_pretty` and a trailing newline, keys in the order its fields are
+//! declared. Unknown keys are rejected. Each gate is one [`Test`], `passed` or `failed`, or
+//! `skipped` when the gate selection left it out, with the gate's command, exit code, timeout,
+//! whether the selection picked it and its units under [`EXTRA_KEY`] in its `extra`.
 //!
 //! The verdict and [`failures`] do not decode into these types: they walk the parsed JSON
 //! condition by condition, as `run-gates.py --verdict` and `--failures` do, so a report the strict
@@ -140,14 +139,20 @@ pub struct Extra {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GateExtra {
-    /// The command the gate ran with `bash -c`.
-    pub command: String,
+    /// The command the gate ran with `bash -c`, or the selection's command for a skipped gate;
+    /// `null` only for a cached pass, which runs nothing.
+    pub command: Option<String>,
     /// The command's exit code; `null` when it timed out or was skipped.
     pub exit_code: Option<i64>,
     /// Whether the gate timed out.
     pub timed_out: bool,
     /// The gate's timeout in seconds, as the input gave it: an integer or a fraction.
     pub timeout_seconds: serde_json::Number,
+    /// Whether the gate selection picked the gate; `true` when every gate runs.
+    pub selected: bool,
+    /// The selection's units of the gate, each as the selection gives it: its crate, why it runs,
+    /// its gate key, whether a recorded pass covers it and that pass. Empty when every gate runs.
+    pub units: Vec<Value>,
 }
 
 /// A CTRF test status.
