@@ -5,7 +5,8 @@
 //! reads each read one resource, so a caller can re-read just that one before it acts. Review
 //! threads are read through GraphQL, since REST does not say whether a thread is resolved.
 //! [`GitHubReads::list_pulls`] lists open or closed pull requests as [`PullSummary`]s, most
-//! recently updated first, up to a number of pages.
+//! recently updated first, up to a number of pages, and [`GitHubReads::list_open_pulls_from`]
+//! the open ones from one head branch.
 
 use serde_json::Value;
 
@@ -349,6 +350,28 @@ impl GitHubReads {
         );
         let endpoint = format!("GET {path}");
         self.get_paged_upto(token, &path, max_pages)
+            .await?
+            .iter()
+            .map(|pull| map_pull_summary(pull, &endpoint))
+            .collect()
+    }
+
+    /// The open pull requests whose head is `head`, a branch of this repository: GitHub
+    /// matches the head only, as `owner:head` with this repository's owner, so a pull request
+    /// from a fork's branch of the same name is not among them. A branch with none gives an
+    /// empty list.
+    pub async fn list_open_pulls_from(
+        &self,
+        token: &Token,
+        head: &BranchName,
+    ) -> Result<Vec<PullSummary>, ReadError> {
+        let path = format!(
+            "{}/pulls?state=open&head={}",
+            self.repo_path(),
+            path_segment(&format!("{}:{}", self.owner(), head.0))
+        );
+        let endpoint = format!("GET {path}");
+        self.get_paged(token, &path, None)
             .await?
             .iter()
             .map(|pull| map_pull_summary(pull, &endpoint))

@@ -649,6 +649,37 @@ async fn the_pull_listing_sends_its_state_and_newest_first_order() {
     }
 }
 
+#[tokio::test]
+async fn open_pulls_from_a_head_are_listed_and_none_for_a_branch_without_one() {
+    let responder = Responder::start().await;
+    responder.reply(200, Value::from(vec![listed_pull(402)]).to_string());
+    responder.reply(200, "[]");
+    let reads = client(&responder);
+    let found = reads
+        .list_open_pulls_from(&token(), &BranchName("mintswarm/402-branch".into()))
+        .await
+        .unwrap();
+    let none = reads
+        .list_open_pulls_from(&token(), &BranchName("mintswarm/403-none".into()))
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].number, PrNumber(402));
+    assert_eq!(found[0].head, BranchName("mintswarm/402-branch".into()));
+    assert!(none.is_empty());
+    let requests = responder.requests();
+    assert_eq!(
+        paths(&requests),
+        vec![
+            format!(
+                "{PULLS_PATH}?state=open&head=acme%3Amintswarm%2F402-branch&per_page=100&page=1"
+            ),
+            format!("{PULLS_PATH}?state=open&head=acme%3Amintswarm%2F403-none&per_page=100&page=1"),
+        ]
+    );
+    assert_gets_with_the_token(&requests);
+}
+
 /// A full page of pull requests numbered from `first`.
 fn pulls_page(first: u64) -> String {
     Value::from((first..first + 100).map(listed_pull).collect::<Vec<_>>()).to_string()
