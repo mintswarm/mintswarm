@@ -35,7 +35,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
@@ -127,15 +127,15 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Vec<String>, Unusable> {
 fn collect_manifests(given: &Path, cwd: &Path, out: &mut BTreeSet<Found>) -> Result<(), Unusable> {
     let path = cwd.join(given);
     let shown = shown(given);
-    if path.is_file() {
+    let Some(metadata) = stat(&path, Follow::Yes)? else {
+        return Ok(());
+    };
+    if !metadata.is_dir() {
         out.insert(Found { shown, path });
         return Ok(());
     }
-    if !path.is_dir() {
-        return Ok(());
-    }
     let own = path.join(MANIFEST);
-    if own.is_file() {
+    if is_file(&own)? {
         out.insert(Found {
             shown: below(&shown, MANIFEST),
             path: own,
@@ -143,7 +143,8 @@ fn collect_manifests(given: &Path, cwd: &Path, out: &mut BTreeSet<Found>) -> Res
     }
     for (name, entry) in entries(&path)? {
         let manifest = entry.join(MANIFEST);
-        if entry.is_dir() && manifest.is_file() {
+        let is_dir = stat(&entry, Follow::Yes)?.is_some_and(|found| found.is_dir());
+        if is_dir && is_file(&manifest)? {
             out.insert(Found {
                 shown: below(&below(&shown, &name), MANIFEST),
                 path: manifest,
@@ -164,20 +165,49 @@ fn collect_sources(
     if excepted.iter().any(|except| path.starts_with(except)) {
         return Ok(());
     }
-    let Ok(metadata) = fs::symlink_metadata(path) else {
+    let Some(metadata) = stat(path, Follow::No)? else {
         return Ok(());
     };
     if metadata.is_dir() {
         for (name, entry) in entries(path)? {
             collect_sources(&below(shown, &name), &entry, excepted, out)?;
         }
-    } else if path.is_file() && is_source(path) {
+    } else if is_source(path) && is_file(path)? {
         out.insert(Found {
             shown: shown.to_owned(),
             path: path.to_owned(),
         });
     }
     Ok(())
+}
+
+/// Whether [`stat`] follows a symlink to what it points at.
+#[derive(Clone, Copy)]
+enum Follow {
+    Yes,
+    No,
+}
+
+/// The metadata of `path`, of the symlink itself unless `follow` says otherwise: none when the
+/// path does not exist, and any other failure as why it cannot be read.
+fn stat(path: &Path, follow: Follow) -> Result<Option<fs::Metadata>, Unusable> {
+    let read = match follow {
+        Follow::Yes => fs::metadata(path),
+        Follow::No => fs::symlink_metadata(path),
+    };
+    match read {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Unusable::new(format!(
+            "cannot read {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Whether `path`, following symlinks, is a file; a path that does not exist is not.
+fn is_file(path: &Path) -> Result<bool, Unusable> {
+    Ok(stat(path, Follow::Yes)?.is_some_and(|found| found.is_file()))
 }
 
 /// Whether the file at `path` is a source by its name.
@@ -249,6 +279,58 @@ mod tests {
         assert!(!names_otlp(b"OTLP"));
         assert!(!names_otlp(b"opentelemetr"));
         assert!(!names_otlp(b""));
+    }
+
+    /// Runs the check in `cwd` with `args`, the arguments after its name, and gives its outcome
+    /// and stdout.
+    fn run_in(cwd: &Path, args: &[&str]) -> (Outcome, String) {
+        let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let outcome = run(&argv, cwd, &mut stdout, &mut stderr);
+        (outcome, String::from_utf8(stdout).expect("stdout is UTF-8"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_it_cannot_read_is_unusable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let sealed = dir.path().join("sealed");
+        fs::create_dir_all(sealed.join("inner")).expect("the tree is written");
+        fs::write(sealed.join(MANIFEST), "").expect("the tree is written");
+        fs::write(sealed.join("lib.rs"), "").expect("the tree is written");
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o600))
+            .expect("the permissions are set");
+        // Listable but not enterable: its entries can be named but not read, unless the test
+        // runs with the rights to read them anyway.
+        let blocked = fs::symlink_metadata(sealed.join(MANIFEST)).is_err();
+        let cases = [
+            ["--manifests", "sealed", "--sources", "absent"],
+            ["--manifests", "absent", "--sources", "sealed"],
+        ];
+        let outcomes: Vec<(Outcome, String)> =
+            cases.iter().map(|args| run_in(dir.path(), args)).collect();
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o755))
+            .expect("the permissions are restored");
+        if !blocked {
+            return;
+        }
+        for (args, (outcome, out)) in cases.iter().zip(outcomes) {
+            assert!(outcome.is_err(), "{args:?}");
+            assert_eq!(out, "", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_does_not_exist_reads_as_empty() {
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let (outcome, out) = run_in(
+            dir.path(),
+            &["--manifests", "absent", "--sources", "absent"],
+        );
+        assert!(matches!(outcome, Ok(Verdict::Clean)));
+        assert_eq!(out, "");
     }
 
     #[test]
