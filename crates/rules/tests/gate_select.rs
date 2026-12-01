@@ -121,7 +121,7 @@ fn affected_names_path_and_glob() {
             (
                 "alpha",
                 false,
-                "not affected: no changed path matches its paths"
+                "not affected: no changed path or crate selects it"
             ),
             ("beta", true, "affected: docs/guide.md matches docs/*.md"),
         ]
@@ -157,10 +157,11 @@ fn not_affected() {
         selection.gates[1],
         Gate {
             name: "alpha".to_owned(),
-            command: "run alpha".to_owned(),
+            command: Some("run alpha".to_owned()),
             timeout: 1800,
             run: false,
-            reason: "not affected: no changed path matches its paths".to_owned(),
+            reason: "not affected: no changed path or crate selects it".to_owned(),
+            units: vec![],
         }
     );
     assert!(!selection.gates[2].run);

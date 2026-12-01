@@ -1,42 +1,80 @@
-//! The gate selection rule: which `pipeline.gates.run` entries a change can affect, and the
-//! gates.json document that carries the selection.
+//! The gate selection rule: which `pipeline.gates.run` entries a change can affect, which crates
+//! each Rust gate runs for, and the gates.json document that carries the selection.
 //!
-//! [`select`] decides each gate by the first of five steps that applies, and gives one reason
-//! for it:
+//! [`select_from`] reads the gate list, the commands and each gate's `paths` from the config at
+//! the tree, and each gate's `crates` and `pipeline.gates.crate_inputs` from the config at the
+//! merge base, the [`Declarations`], with the merge base's member [`Graph`]. It decides each gate
+//! by the first of six steps that applies, and gives one reason for it:
 //!
 //! 1. a full run was requested: `full run requested`;
 //! 2. a changed path matches `pipeline.gates.run_all` or is `.mintswarm/config.yaml`:
 //!    `shared input changed: <path>`;
-//! 3. the gate declares no `paths`: `no paths declared`;
+//! 3. the gate declares no `paths` at the tree and no `crates` at the merge base:
+//!    `no paths declared`;
 //! 4. a changed path matches one of the gate's `paths`: `affected: <path> matches <glob>`;
-//! 5. otherwise the gate does not run: `not affected: no changed path matches its paths`.
+//! 5. an affected crate meets the gate's merge-base `crates`: `affected crates: <names>`;
+//!    - 5a. for a `{lib_packages}` command, when crates are affected but none has a library
+//!      target, the gate does not run: `not affected: no affected crate has a library target`;
+//! 6. otherwise the gate does not run: `not affected: no changed path or crate selects it`.
 //!
 //! Paths match globs case-insensitively. The changed paths are sorted by bytes and deduplicated
 //! first, so the path a reason names is the first sorted one that matches, and the glob is the
 //! gate's first in config order that matches it, whatever order the caller lists the paths in.
-//! A selection in which no gate runs is an error.
+//! The affected crates and their reasons are [`Graph::affected`]'s.
 //!
-//! The rule does no I/O: callers read the config and the changed paths, and print the
-//! [`Document`].
+//! Each gate carries its [`Unit`]s, the parts that run and are reported on their own:
+//!
+//! - a gate with `crates: workspace` at the merge base and a placeholder at the tree has one unit
+//!   per affected crate at step 5, or per affected crate with a library target for
+//!   `{lib_packages}`, in [`Graph::affected`]'s order; at steps 2 and 4 it has one per member, or
+//!   per library member, each with the step's reason;
+//! - every other gate that runs has one unit with no crate and the gate's reason, and a gate
+//!   that does not run has none;
+//! - when the root `Cargo.toml` changed, a full run was requested, or the gate holds a
+//!   placeholder without `crates: workspace` at the merge base, a running gate has one unit with
+//!   no crate. A root `Cargo.toml` change at step 5 makes every member, or every listed crate,
+//!   affected, with the unit's reason `changed: Cargo.toml`.
+//!
+//! `{packages}` and `{lib_packages}` expand at every occurrence to `-p <name>` for each unit, or
+//! to `--workspace` when the unit has no crate. A gate with a placeholder and no unit has no
+//! command; every other gate keeps its command as the tree has it. Until the gate result cache
+//! lands, no unit has a key and none is cached.
+//!
+//! The graph decides only in diff mode and only when the merge base declares any `crates` or
+//! `crate_inputs` ([`needs_graph`]); then a missing graph, and a declared crate name that is no
+//! member, are errors. A selection in which no gate runs is an error.
+//!
+//! The rule does no I/O: callers read the configs, the changed paths and the metadata, and print
+//! the [`Document`].
 
+mod expand;
+mod graph;
+
+pub use graph::{Affected, Graph, Member};
+
+use std::collections::BTreeMap;
 use std::fmt;
 
-use mintswarm_config::{Error as ConfigError, RepoConfig, RunGate, load_repo_config};
+use mintswarm_config::{Crates, Error as ConfigError, RepoConfig, RunGate, load_repo_config};
 use serde::{Deserialize, Serialize};
 
 use crate::exit::Unusable;
 use crate::glob::Glob;
 
 /// The version of the gates.json `selection` block.
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 2;
 /// The config whose change runs every gate, whether or not `pipeline.gates.run_all` lists it.
 pub const CONFIG: &str = ".mintswarm/config.yaml";
 /// The reason of every gate in a full run.
 pub const FULL_RUN: &str = "full run requested";
 /// The reason of a gate that declares no `paths`.
 pub const NO_PATHS: &str = "no paths declared";
-/// The reason of a gate no changed path selects.
-pub const NOT_AFFECTED: &str = "not affected: no changed path matches its paths";
+/// The reason of a gate no changed path or crate selects: step 6.
+pub const NOT_AFFECTED: &str = "not affected: no changed path or crate selects it";
+/// The reason of a `{lib_packages}` gate whose affected crates have no library target: step 5a.
+pub const NO_LIBRARY: &str = "not affected: no affected crate has a library target";
+/// The root manifest, whose change runs every `crates` gate over the whole workspace.
+pub const ROOT_MANIFEST: &str = "Cargo.toml";
 
 /// Whether the selection follows the diff or runs every gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,19 +104,87 @@ impl<'a> From<&'a RepoConfig> for Gates<'a> {
     }
 }
 
+/// What the merge base declares for the crate graph: each gate's `crates`, by gate name, and
+/// `pipeline.gates.crate_inputs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Declarations {
+    /// `pipeline.gates.run[].crates`, by gate name, for the gates that declare it.
+    pub crates: BTreeMap<String, Crates>,
+    /// `pipeline.gates.crate_inputs`, by crate name.
+    pub crate_inputs: BTreeMap<String, Vec<String>>,
+}
+
+impl From<&RepoConfig> for Declarations {
+    fn from(config: &RepoConfig) -> Self {
+        Declarations {
+            crates: config
+                .gates()
+                .iter()
+                .filter_map(|gate| Some((gate.name.clone(), gate.crates.clone()?)))
+                .collect(),
+            crate_inputs: config.crate_inputs().clone(),
+        }
+    }
+}
+
+impl Declarations {
+    /// Whether nothing is declared for the crate graph.
+    pub fn is_empty(&self) -> bool {
+        self.crates.is_empty() && self.crate_inputs.is_empty()
+    }
+}
+
+/// What the rule reads at the merge base: the declarations and, when they need it, the graph.
+#[derive(Clone, Copy, Debug)]
+pub struct Base<'a> {
+    /// The merge base's declarations.
+    pub declarations: &'a Declarations,
+    /// The merge base's member graph, when it was read.
+    pub graph: Option<&'a Graph>,
+}
+
+/// One part of a gate that runs and is reported on its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unit {
+    /// The crate the unit runs for, or `None` for the whole gate.
+    #[serde(rename = "crate")]
+    pub krate: Option<String>,
+    /// Why the unit runs.
+    pub reason: String,
+    /// The unit's cache key; `None` until the gate result cache lands.
+    pub key: Option<String>,
+    /// Whether a recorded pass covers the unit; `false` until the gate result cache lands.
+    pub cached: bool,
+}
+
+impl Unit {
+    /// An uncached unit for `krate`, or for the whole gate.
+    fn new(krate: Option<&str>, reason: &str) -> Unit {
+        Unit {
+            krate: krate.map(str::to_owned),
+            reason: reason.to_owned(),
+            key: None,
+            cached: false,
+        }
+    }
+}
+
 /// One `pipeline.gates.run` entry with the rule's decision on it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gate {
     /// The gate's name.
     pub name: String,
-    /// The gate's command.
-    pub command: String,
+    /// The gate's command, its placeholders expanded; `None` when it holds a placeholder and has
+    /// no unit to run.
+    pub command: Option<String>,
     /// The gate's timeout, in seconds.
     pub timeout: u64,
     /// Whether the gate runs.
     pub run: bool,
     /// Why it runs or does not.
     pub reason: String,
+    /// The units that run, none when the gate does not.
+    pub units: Vec<Unit>,
 }
 
 /// Every `pipeline.gates.run` entry, in config order, with the rule's decision on it.
@@ -105,6 +211,8 @@ pub struct Header {
     pub mode: Mode,
     /// The number of distinct changed paths.
     pub changed: u64,
+    /// `used`, or `off: <reason>`.
+    pub cache: String,
 }
 
 /// The gates.json document: the gates and the `selection` block.
@@ -123,6 +231,18 @@ pub enum Error {
     Config(Unusable),
     /// No gate runs.
     NoGateSelected,
+    /// The merge base declares crates in diff mode, and no graph was read.
+    CheckoutNeeded,
+    /// A merge-base declaration names a crate that is no member of the merge base's workspace.
+    UnknownCrate {
+        /// The crate name.
+        name: String,
+        /// Where it is declared: `pipeline.gates.run <gate> crates` or
+        /// `pipeline.gates.crate_inputs`.
+        place: String,
+    },
+    /// The metadata does not give a member graph.
+    Metadata(String),
 }
 
 impl fmt::Display for Error {
@@ -130,6 +250,14 @@ impl fmt::Display for Error {
         match self {
             Error::Config(unusable) => write!(f, "{unusable}"),
             Error::NoGateSelected => f.write_str("no gate selected"),
+            Error::CheckoutNeeded => {
+                f.write_str("the merge base declares crates, so the selection needs --checkout")
+            }
+            Error::UnknownCrate { name, place } => write!(
+                f,
+                "{place} at the merge base names {name}, which is no member of its workspace"
+            ),
+            Error::Metadata(detail) => write!(f, "metadata: {detail}"),
         }
     }
 }
@@ -149,21 +277,69 @@ impl From<Error> for Unusable {
 /// is worded from its class alone, since its message may carry the parser's own text; a schema
 /// failure keeps the loader's wording.
 pub fn load(bytes: &[u8]) -> Result<RepoConfig, Error> {
+    load_at(bytes, "the tree")
+}
+
+/// The declarations of the config `bytes` read at the merge base, or none when the merge base
+/// has no config. A config that does not load is an error worded as [`load`] words it, naming
+/// the merge base.
+pub fn load_at_merge_base(bytes: Option<&[u8]>) -> Result<Declarations, Error> {
+    match bytes {
+        None => Ok(Declarations::default()),
+        Some(bytes) => Ok(Declarations::from(&load_at(bytes, "the merge base")?)),
+    }
+}
+
+fn load_at(bytes: &[u8], at: &str) -> Result<RepoConfig, Error> {
     let text = std::str::from_utf8(bytes).map_err(|_| {
         Error::Config(Unusable::new(format!(
-            "config: {CONFIG} at the tree is not UTF-8"
+            "config: {CONFIG} at {at} is not UTF-8"
         )))
     })?;
     load_repo_config(text).map_err(|error| {
         Error::Config(Unusable::new(match error {
-            ConfigError::Yaml { .. } => format!("config: {CONFIG} at the tree is not valid YAML"),
+            ConfigError::Yaml { .. } => format!("config: {CONFIG} at {at} is not valid YAML"),
             ConfigError::Schema { .. } => format!("config: {error}"),
         }))
     })
 }
 
-/// The selection `config` gives for the `changed` paths in `mode`.
+/// Whether the selection in `mode` needs the merge base's graph: in diff mode, when the merge
+/// base declares any `crates` or `crate_inputs`.
+pub fn needs_graph(declarations: &Declarations, mode: Mode) -> bool {
+    mode == Mode::Diff && !declarations.is_empty()
+}
+
+/// The selection `config` gives for the `changed` paths in `mode`, with nothing declared at the
+/// merge base.
 pub fn select(config: Gates<'_>, changed: &[String], mode: Mode) -> Result<Selection, Error> {
+    let declarations = Declarations::default();
+    select_from(
+        config,
+        Base {
+            declarations: &declarations,
+            graph: None,
+        },
+        changed,
+        mode,
+    )
+}
+
+/// The selection `config`, read at the tree, gives with `base`, read at the merge base, for the
+/// `changed` paths in `mode`.
+pub fn select_from(
+    config: Gates<'_>,
+    base: Base<'_>,
+    changed: &[String],
+    mode: Mode,
+) -> Result<Selection, Error> {
+    let graph = if needs_graph(base.declarations, mode) {
+        let graph = base.graph.ok_or(Error::CheckoutNeeded)?;
+        check_names(base.declarations, graph)?;
+        Some(graph)
+    } else {
+        None
+    };
     let mut changed: Vec<&str> = changed.iter().map(String::as_str).collect();
     changed.sort_unstable();
     changed.dedup();
@@ -178,45 +354,45 @@ pub fn select(config: Gates<'_>, changed: &[String], mode: Mode) -> Result<Selec
     let shared = changed
         .iter()
         .find(|path| shared.iter().any(|glob| glob.matches_ci(path)));
+    let root = Glob::new(ROOT_MANIFEST);
+    let context = expand::Context {
+        changed: &changed,
+        shared: shared.copied(),
+        mode,
+        root_changed: changed.iter().any(|path| root.matches_ci(path)),
+        declarations: base.declarations,
+        graph,
+        affected: graph.map(|graph| graph.affected(&changed, &base.declarations.crate_inputs)),
+    };
 
-    let gates: Vec<Gate> = config
-        .run
-        .iter()
-        .map(|gate| {
-            let (run, reason) = decide(gate, &changed, shared.copied(), mode);
-            Gate {
-                name: gate.name.clone(),
-                command: gate.command.clone(),
-                timeout: gate.timeout,
-                run,
-                reason,
-            }
-        })
-        .collect();
+    let gates: Vec<Gate> = config.run.iter().map(|gate| context.gate(gate)).collect();
     if !gates.iter().any(|gate| gate.run) {
         return Err(Error::NoGateSelected);
     }
     Ok(Selection { gates })
 }
 
-/// Whether `gate` runs and why, given the sorted `changed` paths and the first of them that is a
-/// shared input.
-fn decide(gate: &RunGate, changed: &[&str], shared: Option<&str>, mode: Mode) -> (bool, String) {
-    if mode == Mode::All {
-        return (true, FULL_RUN.to_owned());
-    }
-    if let Some(path) = shared {
-        return (true, format!("shared input changed: {path}"));
-    }
-    let globs = match gate.paths.as_deref() {
-        None | Some([]) => return (true, NO_PATHS.to_owned()),
-        Some(globs) => globs,
-    };
-    let compiled: Vec<Glob> = globs.iter().map(|glob| Glob::new(glob)).collect();
-    for path in changed {
-        if let Some(index) = compiled.iter().position(|glob| glob.matches_ci(path)) {
-            return (true, format!("affected: {path} matches {}", globs[index]));
+/// Every crate name the merge base declares names a member of `graph`.
+fn check_names(declarations: &Declarations, graph: &Graph) -> Result<(), Error> {
+    for (gate, crates) in &declarations.crates {
+        if let Crates::List(names) = crates
+            && let Some(name) = names.iter().find(|name| graph.member(name).is_none())
+        {
+            return Err(Error::UnknownCrate {
+                name: name.clone(),
+                place: format!("pipeline.gates.run {gate} crates"),
+            });
         }
     }
-    (false, NOT_AFFECTED.to_owned())
+    if let Some(name) = declarations
+        .crate_inputs
+        .keys()
+        .find(|name| graph.member(name).is_none())
+    {
+        return Err(Error::UnknownCrate {
+            name: name.clone(),
+            place: "pipeline.gates.crate_inputs".to_owned(),
+        });
+    }
+    Ok(())
 }
