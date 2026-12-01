@@ -2,30 +2,20 @@
 //! `ArtefactKind` it is generated from: the same values in the same order, and each value's
 //! approvable/evidence split as its `artefact_class` option sets it.
 //!
-//! The proto is read through a `prost-reflect` pool compiled with the `protox` dev-dependency,
-//! never through `descriptors.bin`, whose `prost_types` descriptors drop extension options.
+//! The `artefact_class` extension options are read from the descriptor set `build.rs` embeds,
+//! through `mintswarm_proto::descriptor_pool`.
 
 #![cfg(test)]
-
-use std::path::Path;
 
 use mintswarm_domain::ArtefactKind;
 use mintswarm_proto::runner::v1::{ArtefactClass, ArtefactKind as ProtoKind};
 use prost_reflect::{DescriptorPool, Value};
 
-/// The proto, relative to `api/proto`.
-const PROTO: &str = "mintswarm/runner/v1/artefact.proto";
-
 /// The prefix every `ArtefactKind` value name carries.
 const PREFIX: &str = "ARTEFACT_KIND_";
 
-fn pool() -> DescriptorPool {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/proto");
-    let mut compiler = protox::Compiler::new([&root]).expect("the include path is valid");
-    compiler
-        .open_file(root.join(PROTO))
-        .expect("artefact.proto compiles");
-    compiler.descriptor_pool()
+fn pool() -> &'static DescriptorPool {
+    mintswarm_proto::descriptor_pool().expect("the embedded descriptor set decodes")
 }
 
 /// Each nonzero proto value: its name, its expected serde name and whether its

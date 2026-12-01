@@ -3,16 +3,17 @@
 //! followed by the variant's name in upper snake case, and the proto enum has
 //! no other value besides `<PREFIX>_UNSPECIFIED = 0`.
 //!
-//! Temporary: job-in-proto removes this test, and with it this test's use of
-//! the `protox` dev-dependency. `mintswarm-domain` stays a normal dependency,
-//! for `otlp`.
+//! The proto is read from the embedded descriptor set, through
+//! `mintswarm_proto::descriptor_pool`.
+//!
+//! Temporary: job-in-proto removes this test. `mintswarm-domain` stays a
+//! normal dependency, for `otlp`.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use mintswarm_proto::prost_types::EnumDescriptorProto;
 
-/// The vocabulary file, relative to `api/proto`.
+/// The vocabulary file, its name in the descriptor set.
 const JOB_PROTO: &str = "mintswarm/job/v1/job.proto";
 
 /// The ten enums the package holds.
@@ -42,17 +43,15 @@ fn upper_snake(name: &str) -> String {
     out
 }
 
-/// Compiles `job.proto` and returns its file descriptor's message count and
-/// enum descriptors.
+/// `job.proto`'s message count and enum descriptors, from the embedded
+/// descriptor set.
 fn job_file() -> (usize, Vec<EnumDescriptorProto>) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/proto");
-    let fds = protox::compile([root.join(JOB_PROTO)], [&root]).expect("job.proto compiles");
-    let file = fds
-        .file
-        .into_iter()
-        .find(|file| file.name() == JOB_PROTO)
+    let file = mintswarm_proto::descriptor_pool()
+        .expect("the embedded descriptor set decodes")
+        .get_file_by_name(JOB_PROTO)
         .expect("the descriptor set holds job.proto");
-    (file.message_type.len(), file.enum_type)
+    let file = file.file_descriptor_proto();
+    (file.message_type.len(), file.enum_type.clone())
 }
 
 /// The enum descriptor named `name` in `job.proto`.

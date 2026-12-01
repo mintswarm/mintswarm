@@ -331,17 +331,15 @@ fn rules_are_checked_in_python_order() {
     ));
 }
 
-/// This repository's config.
+/// This repository's config, as the snapshot the config crate exports.
 fn repository_config() -> RepoConfig {
-    let text = std::fs::read_to_string(root().join(".mintswarm/config.yaml")).unwrap();
-    load_repo_config(&text).unwrap()
+    load_repo_config(mintswarm_config::test_fixtures::REPO_CONFIG).unwrap()
 }
 
-/// This repository's config with its agents replaced: `pipeline.agent` by `default` and each
+/// This repository's config snapshot with its agents replaced: `pipeline.agent` by `default` and each
 /// block's `agent` by the one `stages` gives it, every other agent removed.
 fn config_with_agents(default: Option<Value>, stages: &[(&str, Value)]) -> RepoConfig {
-    let text = std::fs::read_to_string(root().join(".mintswarm/config.yaml")).unwrap();
-    let mut value = parse_yaml(&text).unwrap();
+    let mut value = parse_yaml(mintswarm_config::test_fixtures::REPO_CONFIG).unwrap();
     let pipeline = value["pipeline"].as_object_mut().unwrap();
     pipeline.remove("agent");
     for block in pipeline.values_mut().filter_map(Value::as_object_mut) {

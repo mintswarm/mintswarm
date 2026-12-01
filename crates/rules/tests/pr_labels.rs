@@ -8,7 +8,8 @@ use mintswarm_rules::pr_labels::{
     VERDICT_COLOUR, VERDICT_DESCRIPTION, VERDICT_LABEL, View, changes, view,
 };
 
-const REPOSITORY: &[u8] = include_bytes!("../../../.mintswarm/config.yaml");
+/// The repository config snapshot the config crate exports.
+const REPOSITORY: &[u8] = mintswarm_config::test_fixtures::REPO_CONFIG.as_bytes();
 
 const NONE: [&str; 0] = [];
 

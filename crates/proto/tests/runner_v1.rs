@@ -3,6 +3,8 @@
 
 #![cfg(test)]
 
+use std::collections::BTreeSet;
+
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
@@ -157,7 +159,6 @@ fn secret_is_never_read_from_json() {
 /// is typed with the shared message.
 #[test]
 fn secret_lives_in_common_v1() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/proto");
     let files = [
         "mintswarm/runner/v1/artefact.proto",
         "mintswarm/runner/v1/runner.proto",
@@ -165,14 +166,13 @@ fn secret_lives_in_common_v1() {
         "mintswarm/runner/v1/events.proto",
         "mintswarm/runner/v1/steps.proto",
     ];
-    let fds = protox::compile(files.map(|file| root.join(file)), [&root])
-        .expect("the runner protos compile");
-    let runner: Vec<_> = fds
-        .file
-        .iter()
+    let runner: Vec<_> = mintswarm_proto::descriptor_pool()
+        .expect("the embedded descriptor set decodes")
+        .file_descriptor_protos()
         .filter(|file| file.package() == "mintswarm.runner.v1")
         .collect();
-    assert_eq!(runner.len(), files.len());
+    let names: BTreeSet<&str> = runner.iter().map(|file| file.name()).collect();
+    assert_eq!(names, BTreeSet::from(files));
     for file in &runner {
         assert!(
             file.message_type

@@ -6,12 +6,13 @@
 //! is ever logged (the runner protocol design on #156, §9.5).
 //!
 //! Every message implements `prost::Name` with its full proto name, and the
-//! full descriptor set `protox` returns is written to
-//! `OUT_DIR/descriptors.bin`. `src/lib.rs` builds the proto3 JSON mapping on
-//! the two, through `prost-reflect`. The set holds `prost_types` descriptors,
-//! which carry no extension options, so `google.api.http` annotations are not
-//! in it. The well-known types, such as `google.protobuf.Timestamp`, are
-//! `prost-reflect`'s re-export of `prost-types`.
+//! full descriptor set `protox` compiles is written to
+//! `OUT_DIR/descriptors.bin`, in protox's encoding that keeps extension
+//! options, `google.api.http` and `artefact_class` included, and source info,
+//! comments included. `src/lib.rs` builds the proto3 JSON mapping on the two,
+//! through `prost-reflect`, and exposes the set to tests. The well-known
+//! types, such as `google.protobuf.Timestamp`, are `prost-reflect`'s
+//! re-export of `prost-types`.
 //!
 //! The vendored `google.api` files under `api/proto/google/api/` stay in
 //! `descriptors.bin`, so the descriptor pool resolves the imports of the
@@ -32,8 +33,6 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use prost::Message as _;
-
 fn main() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -51,9 +50,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("cargo:rerun-if-changed={}", file.display());
     }
 
-    let mut fds = protox::compile(&files, [&root])?;
+    let mut compiler = protox::Compiler::new([&root])?;
+    compiler
+        .include_source_info(true)
+        .include_imports(true)
+        .open_files(&files)?;
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
-    fs::write(out_dir.join("descriptors.bin"), fds.encode_to_vec())?;
+    // Unlike `prost_types` descriptors, this encoding keeps extension options.
+    fs::write(
+        out_dir.join("descriptors.bin"),
+        compiler.encode_file_descriptor_set(),
+    )?;
+    let mut fds = compiler.file_descriptor_set();
     // Only the HTTP annotations, which are method options, refer to
     // `google.api`; see the module doc.
     fds.file.retain(|file| file.package() != "google.api");

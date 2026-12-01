@@ -294,9 +294,10 @@ impl Sandbox {
             tmp,
             base: String::new(),
         };
-        fs::copy(
-            repository().join(".mintswarm/config.yaml"),
+        // The repository config snapshot the config crate exports.
+        fs::write(
             sandbox.repo.join(".mintswarm/config.yaml"),
+            mintswarm_config::test_fixtures::REPO_CONFIG,
         )
         .expect("the config");
         sandbox.git(&["init", "-q", "-b", "master"]);

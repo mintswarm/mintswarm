@@ -816,12 +816,12 @@ async fn a_label_pattern_without_its_option_is_refused_before_any_request() {
     assert!(responder.requests().is_empty());
 }
 
-/// The live repository config, read from the repository root.
-const REPO_CONFIG: &str = include_str!("../../../.mintswarm/config.yaml");
+/// The repository config snapshot the config crate exports.
+const REPO_CONFIG: &str = mintswarm_config::test_fixtures::REPO_CONFIG;
 /// The id the caller resolved for the msw-state field by name.
 const STATE_ID: Option<u64> = Some(303);
 
-/// `tracker.state.field_ref()` of the live config, with `tracker.state.source` set to `source`.
+/// `tracker.state.field_ref()` of the config snapshot, with `tracker.state.source` set to `source`.
 fn state_ref(source: &str) -> FieldRef {
     let config = if source == "field" {
         load_repo_config(REPO_CONFIG).unwrap()

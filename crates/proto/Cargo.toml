@@ -30,16 +30,10 @@ tonic-prost = { workspace = true }
 # workspace-wide test and lint runs build every crate against proto with
 # `fakes`, so each crate that uses the fakes must declare the feature itself.
 mintswarm-proto = { path = ".", features = ["fakes"] }
-# Compiles the protos for the descriptor-based contract tests in
-# `tests/job_v1.rs`, `tests/runner_v1.rs`, `tests/auth_v1.rs` and
-# `tests/artefact_kind.rs`.
-protox = { workspace = true }
 # Hashes the vendored OTLP files in `tests/otlp_vendor.rs`.
 sha2 = { workspace = true }
 
 [build-dependencies]
-# For `Message::encode_to_vec`, which writes the descriptor set to `OUT_DIR`.
-prost = { workspace = true }
 protox = { workspace = true }
 # Not called by build.rs, which goes through tonic-prost-build; declared so the
 # crates that build on this one share the pinned tonic-build version.

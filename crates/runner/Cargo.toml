@@ -23,5 +23,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }
 
+[dev-dependencies]
+# The repository config snapshot, for the harness tests and `tests/plan_approval.rs`; the lib's
+# in-crate tests get the feature too.
+mintswarm-config = { path = "../config", features = ["test-fixtures"] }
+
 [lints]
 workspace = true

@@ -701,28 +701,16 @@ async fn prunes_at_start_and_every_ten_minutes() {
     assert_eq!(second.removed, 2);
 }
 
-/// The comment above the first line of watch.proto for which `declares` holds, as one line.
-fn proto_comment_above(declares: impl Fn(&str) -> bool, what: &str) -> String {
-    let proto = include_str!("../../../api/proto/mintswarm/watch/v1/watch.proto");
-    let lines: Vec<&str> = proto.lines().collect();
-    let field = lines
-        .iter()
-        .position(|line| declares(line.trim()))
-        .unwrap_or_else(|| panic!("watch.proto declares {what}"));
-    let mut comment: Vec<&str> = lines[..field]
-        .iter()
-        .rev()
-        .map(|line| line.trim())
-        .take_while(|line| line.starts_with("//"))
-        .map(|line| line.trim_start_matches("//").trim())
-        .collect();
-    comment.reverse();
-    comment.join(" ")
+/// The leading comment of the watch.proto element named `full_name`, as one line, read from the
+/// descriptor set `mintswarm-proto` embeds.
+fn proto_comment(full_name: &str) -> String {
+    mintswarm_proto::leading_comment(full_name)
+        .unwrap_or_else(|| panic!("watch.proto documents `{full_name}`"))
 }
 
 #[test]
 fn limit_constants_match_watch_proto() {
-    let comment = proto_comment_above(|line| line == "uint32 limit = 3;", "`uint32 limit = 3;`");
+    let comment = proto_comment("mintswarm.watch.v1.ListWatchEventsRequest.limit");
 
     for stated in [
         format!("at most {LIST_LIMIT_MAX}"),
@@ -738,14 +726,8 @@ fn limit_constants_match_watch_proto() {
 
 #[test]
 fn subscribe_limit_constants_match_watch_proto() {
-    let rpc = proto_comment_above(
-        |line| line.starts_with("rpc Subscribe("),
-        "`rpc Subscribe(`",
-    );
-    let heartbeat = proto_comment_above(
-        |line| line == "uint32 heartbeat_seconds = 4;",
-        "`uint32 heartbeat_seconds = 4;`",
-    );
+    let rpc = proto_comment("mintswarm.watch.v1.WatchService.Subscribe");
+    let heartbeat = proto_comment("mintswarm.watch.v1.SubscribeRequest.heartbeat_seconds");
     let seconds = SUBSCRIBE_UNREAD_TIMEOUT.as_secs();
     assert_eq!(seconds % 60, 0, "the unread timeout is whole minutes");
     assert_eq!(SUBSCRIBE_UNREAD_TIMEOUT.subsec_nanos(), 0);

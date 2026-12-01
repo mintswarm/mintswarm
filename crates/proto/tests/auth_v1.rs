@@ -1,13 +1,13 @@
 //! The `mintswarm.auth.v1` contract (design #634, §5 and §13): its value
-//! sets, field shapes and HTTP annotations, checked against descriptors
-//! compiled with `protox`; the redaction of every `Secret` it holds; the
+//! sets, field shapes and HTTP annotations, checked against the embedded
+//! descriptor set through `mintswarm_proto::descriptor_pool`; the redaction of every `Secret` it holds; the
 //! exported tonic client and server; and `docs/architecture/authentication.md`
 //! against the contract.
 
 #![cfg(test)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use mintswarm_proto::auth::v1::{
     ActionKind, BeginLinkResponse, BeginLoginResponse, CompleteLinkRequest, CompleteLoginRequest,
@@ -26,12 +26,6 @@ use prost_reflect::{DescriptorPool, Kind, MessageDescriptor};
 
 /// A value no formatting should ever print.
 const SENTINEL: &str = "sentinel-secret-5c1d";
-
-/// The service file, relative to `api/proto`.
-const AUTH_PROTO: &str = "mintswarm/auth/v1/auth.proto";
-
-/// The availability file, relative to `api/proto`.
-const AVAILABILITY_PROTO: &str = "mintswarm/auth/v1/availability.proto";
 
 /// The full name of the shared `Secret`.
 const SECRET: &str = ".mintswarm.common.v1.Secret";
@@ -83,19 +77,16 @@ const ANNOTATED: [&str; 6] = [
 /// The architecture document that describes the contract.
 const AUTHENTICATION_MD: &str = include_str!("../../../docs/architecture/authentication.md");
 
-/// `api/proto`.
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/proto")
+/// The embedded descriptor set.
+fn pool() -> &'static DescriptorPool {
+    mintswarm_proto::descriptor_pool().expect("the embedded descriptor set decodes")
 }
 
-/// Compiles both `auth.v1` files with `protox::compile`.
+/// Every file of the embedded descriptor set, as `prost_types` descriptors.
 fn compiled() -> FileDescriptorSet {
-    let root = root();
-    protox::compile(
-        [root.join(AUTH_PROTO), root.join(AVAILABILITY_PROTO)],
-        [&root],
-    )
-    .expect("the auth.v1 protos compile")
+    FileDescriptorSet {
+        file: pool().file_descriptor_protos().cloned().collect(),
+    }
 }
 
 /// The descriptor of the `mintswarm.auth.v1` message `name`.
@@ -340,9 +331,7 @@ fn reaches_secret(message: &MessageDescriptor, seen: &mut BTreeSet<String>) -> b
 /// the redaction test covers every message that holds a `Secret`.
 #[test]
 fn every_secret_holder_is_covered() {
-    let pool =
-        DescriptorPool::from_file_descriptor_set(compiled()).expect("the descriptor set decodes");
-    let holders: BTreeSet<String> = pool
+    let holders: BTreeSet<String> = pool()
         .all_messages()
         .filter(|message| message.package_name() == "mintswarm.auth.v1")
         .filter(|message| reaches_secret(message, &mut BTreeSet::new()))
@@ -463,17 +452,11 @@ fn link_state_values() {
 }
 
 /// The service has exactly the 13 RPCs, and `google.api.http` is set on
-/// exactly the six of design #634, §13. Read through a `protox::Compiler`
-/// pool, since `protox::compile`'s `prost_types` descriptors drop extension
-/// options.
+/// exactly the six of design #634, §13, read from the extension options the
+/// embedded descriptor set keeps.
 #[test]
 fn http_annotations() {
-    let pool = protox::Compiler::new([root()])
-        .expect("the include root opens")
-        .include_imports(true)
-        .open_files([AUTH_PROTO])
-        .expect("auth.proto compiles")
-        .descriptor_pool();
+    let pool = pool();
     let service = pool
         .get_service_by_name("mintswarm.auth.v1.AuthService")
         .expect("auth.proto defines AuthService");

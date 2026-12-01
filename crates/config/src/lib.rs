@@ -44,6 +44,15 @@ pub use state::{
 pub use trust::{Action, ActionTable, ActionTrust, People, Trust, TrustMatch};
 pub use yaml::parse_yaml;
 
+/// Test fixtures this crate owns and exports to other crates' tests, behind the `test-fixtures`
+/// feature, so no crate keeps a copy of its own.
+#[cfg(feature = "test-fixtures")]
+pub mod test_fixtures {
+    /// The hand-refreshed snapshot of the repository config `.mintswarm/config.yaml` that
+    /// `tests/conformance.rs` describes; it may lag the live config.
+    pub const REPO_CONFIG: &str = include_str!("../tests/conformance/repo-config.yaml");
+}
+
 /// An error from loading a config, with the key path it concerns.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {

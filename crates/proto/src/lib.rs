@@ -308,6 +308,97 @@ pub mod json {
     }
 }
 
+/// The descriptors of every compiled proto, as `build.rs` embeds them: with
+/// source info, comments included, and extension options, such as
+/// `google.api.http` and `artefact_class`.
+///
+/// # Errors
+///
+/// Returns the reason when the embedded descriptor set does not decode.
+pub fn descriptor_pool() -> Result<&'static prost_reflect::DescriptorPool, String> {
+    json::pool()
+}
+
+/// The leading comment of the message, field, oneof, enum, enum value,
+/// service or method named `full_name` in [`descriptor_pool`], with each line
+/// trimmed, empty lines dropped and the rest joined by single spaces.
+///
+/// An enum value is named in its protobuf scope, as a sibling of its enum:
+/// `mintswarm.watch.v1.GAP_REASON_STORE_CHANGED`, not
+/// `mintswarm.watch.v1.GapReason.GAP_REASON_STORE_CHANGED`.
+///
+/// Returns `None` when the descriptor set does not decode, no element has
+/// that name, the element has no source location, such as a synthetic map
+/// entry, or its location has no leading comment.
+#[must_use]
+pub fn leading_comment(full_name: &str) -> Option<String> {
+    let pool = descriptor_pool().ok()?;
+    let (file, path) = element_path(pool, full_name)?;
+    let location = file
+        .file_descriptor_proto()
+        .source_code_info
+        .as_ref()?
+        .location
+        .iter()
+        .find(|location| location.path == path)?;
+    let comment = location
+        .leading_comments
+        .as_deref()?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!comment.is_empty()).then_some(comment)
+}
+
+/// The file and source path of the element of `pool` named `full_name`.
+fn element_path(
+    pool: &prost_reflect::DescriptorPool,
+    full_name: &str,
+) -> Option<(prost_reflect::FileDescriptor, Vec<i32>)> {
+    for message in pool.all_messages() {
+        if message.full_name() == full_name {
+            return Some((message.parent_file(), message.path().to_vec()));
+        }
+        if let Some(field) = message
+            .fields()
+            .find(|field| field.full_name() == full_name)
+        {
+            return Some((field.parent_file(), field.path().to_vec()));
+        }
+        if let Some(oneof) = message
+            .oneofs()
+            .find(|oneof| oneof.full_name() == full_name)
+        {
+            return Some((oneof.parent_file(), oneof.path().to_vec()));
+        }
+    }
+    for enumeration in pool.all_enums() {
+        if enumeration.full_name() == full_name {
+            return Some((enumeration.parent_file(), enumeration.path().to_vec()));
+        }
+        if let Some(value) = enumeration
+            .values()
+            .find(|value| value.full_name() == full_name)
+        {
+            return Some((value.parent_file(), value.path().to_vec()));
+        }
+    }
+    for service in pool.services() {
+        if service.full_name() == full_name {
+            return Some((service.parent_file(), service.path().to_vec()));
+        }
+        if let Some(method) = service
+            .methods()
+            .find(|method| method.full_name() == full_name)
+        {
+            return Some((method.parent_file(), method.path().to_vec()));
+        }
+    }
+    None
+}
+
 pub mod otlp;
 
 pub mod schema;

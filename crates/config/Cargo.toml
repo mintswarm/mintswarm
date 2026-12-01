@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Exports test fixtures, such as the repository config snapshot, to other crates' tests; see
+# `test_fixtures` in `src/lib.rs`.
+test-fixtures = []
+
 [dependencies]
 mintswarm-domain = { path = "../domain" }
 serde_json = { workspace = true }
