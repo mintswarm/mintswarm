@@ -1,6 +1,10 @@
-//! The recorded and hand-written GitHub replies under `tests/fixtures/`, for other crates'
-//! tests, behind the `test-fixtures` feature. Each submodule mirrors one fixture directory, and
-//! each constant embeds the file it is named after.
+//! The recorded and hand-written GitHub replies under `tests/fixtures/`, and the scripted
+//! responder that serves them, for other crates' tests, behind the `test-fixtures` feature. Each
+//! reply submodule mirrors one fixture directory, and each constant embeds the file it is named
+//! after. [`responder`] is the github tests' own `tests/support/responder.rs`.
+
+#[path = "../tests/support/responder.rs"]
+pub mod responder;
 
 /// Replies to writes, under `tests/fixtures/writes/`.
 pub mod writes {
@@ -8,6 +12,9 @@ pub mod writes {
     pub const REACTION: &str = include_str!("../tests/fixtures/writes/reaction.json");
     /// A comment after an edit.
     pub const COMMENT_EDITED: &str = include_str!("../tests/fixtures/writes/comment-edited.json");
+    /// An issue artifact as created.
+    pub const ARTIFACT_CREATED: &str =
+        include_str!("../tests/fixtures/writes/artifact-created.json");
     /// An issue artifact after an update.
     pub const ARTIFACT_UPDATED: &str =
         include_str!("../tests/fixtures/writes/artifact-updated.json");

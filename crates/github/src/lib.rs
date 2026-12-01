@@ -53,7 +53,8 @@
 //! whose retries run out ends in [`Exhausted`].
 //!
 //! `test_fixtures`, behind the `test-fixtures` feature: the recorded and hand-written GitHub
-//! replies under `tests/fixtures/` that other crates' tests replay.
+//! replies under `tests/fixtures/` that other crates' tests replay, and the scripted responder
+//! that serves them.
 
 mod assignees;
 mod catalogue;

@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 # Exports this crate's test fixtures, in `mintswarm_github::test_fixtures`, to other crates' tests.
-test-fixtures = []
+test-fixtures = ["tokio/net", "tokio/rt"]
 
 [dependencies]
 hmac = { workspace = true }
