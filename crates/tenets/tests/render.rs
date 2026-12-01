@@ -12,7 +12,7 @@ use mintswarm_tenets::render::{GitTree, Rendered, WorkTree, render};
 use mintswarm_tenets::{import_urls, validate_imports};
 use serde_json::{Value, json};
 
-const REPO_JSON: &str = include_str!("../../config/tests/conformance/repo-config.json");
+const REPO_JSON: &str = include_str!("fixtures/repo-config.json");
 const EXT_URL: &str = "git+https://example.invalid/ext";
 
 fn write(root: &Path, relative: &str, text: &str) {
@@ -205,6 +205,13 @@ fn rendered(s: &Scratch, selection: &Selection) -> Rendered {
 
 fn ids(r: &Rendered) -> Vec<&str> {
     r.record.tenets.iter().map(|t| t.id.as_str()).collect()
+}
+
+#[test]
+fn the_config_copy_loads_with_the_current_types() {
+    if let Err(error) = mintswarm_config::load_repo_config(REPO_JSON) {
+        panic!("the repository config copy does not load: {error}");
+    }
 }
 
 #[test]
