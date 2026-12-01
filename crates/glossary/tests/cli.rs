@@ -159,6 +159,10 @@ fn a_form_given_twice_exits_2() {
         let out = check_with(&[&file, repeat], dir.path());
         assert_eq!(out.status.code(), Some(2), "{out:?}");
         assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("is given twice"),
+            "{out:?}"
+        );
     }
     assert_eq!(
         run(&[
@@ -174,6 +178,29 @@ fn a_form_given_twice_exits_2() {
         .code(),
         Some(2)
     );
+}
+
+#[test]
+fn distinct_forms_that_share_a_name_are_not_a_repeat() {
+    let dir = tempfile::tempdir().expect("a directory");
+    write(dir.path(), "glossary.yaml", VALID);
+    let inner = dir.path().join("inner");
+    std::fs::create_dir(&inner).expect("mkdir");
+    let out = Command::new(env!("CARGO_BIN_EXE_mintswarm-glossary"))
+        .current_dir(&inner)
+        .args([
+            "check",
+            "--glossary",
+            "glossary.yaml",
+            "--glossary",
+            "../glossary.yaml",
+            "--root",
+            ".",
+        ])
+        .output()
+        .expect("the binary runs");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
 }
 
 #[test]

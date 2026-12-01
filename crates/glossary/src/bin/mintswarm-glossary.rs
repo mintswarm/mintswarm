@@ -2,13 +2,12 @@
 //!
 //! - `check --glossary G [--glossary G]... --root R` reads the glossary forms G, each a single
 //!   file or a directory of `*.yaml` files, and reads nothing else; a form that does not exist
-//!   is skipped, a form given twice (compared by its normal path components) is a usage error,
-//!   and more than one form holding files is a problem. It resolves each entry's
+//!   is skipped, a form given twice (compared by its path components, `.` ignored) is a usage
+//!   error, and more than one form holding files is a problem. It resolves each entry's
 //!   `refs` against the directory R. It prints one problem per line on stdout and exits 0 when
 //!   there are none, 1 when it finds problems, and 2 on a usage error, when no G exists or when
 //!   R isn't a directory.
 
-use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
@@ -43,28 +42,32 @@ fn check_args(args: &[String]) -> Option<(Vec<PathBuf>, PathBuf)> {
     if glossaries.is_empty() {
         return None;
     }
-    for (index, glossary) in glossaries.iter().enumerate() {
-        if glossaries[..index]
-            .iter()
-            .any(|earlier| normal(earlier) == normal(glossary))
-        {
-            return None;
-        }
-    }
     Some((glossaries, root?))
 }
 
-/// A path's normal components, so that `./a/b/` and `a/b` compare equal.
-fn normal(path: &Path) -> Vec<&OsStr> {
+/// A path's components without `.`, so that `./a/b/` and `a/b` compare equal while `..`, the
+/// root and any prefix still tell paths apart.
+fn components(path: &Path) -> Vec<Component<'_>> {
     path.components()
-        .filter_map(|c| match c {
-            Component::Normal(part) => Some(part),
-            _ => None,
-        })
+        .filter(|c| !matches!(c, Component::CurDir))
         .collect()
 }
 
+/// The first glossary form given a second time, if any.
+fn repeated(glossaries: &[PathBuf]) -> Option<&PathBuf> {
+    glossaries.iter().enumerate().find_map(|(index, glossary)| {
+        glossaries[..index]
+            .iter()
+            .any(|earlier| components(earlier) == components(glossary))
+            .then_some(glossary)
+    })
+}
+
 fn check(glossaries: &[PathBuf], root: PathBuf) -> ExitCode {
+    if let Some(glossary) = repeated(glossaries) {
+        eprintln!("mintswarm-glossary: {} is given twice", glossary.display());
+        return ExitCode::from(2);
+    }
     if !root.is_dir() {
         eprintln!("mintswarm-glossary: {} is not a directory", root.display());
         return ExitCode::from(2);
