@@ -230,7 +230,8 @@ async fn pr_open_opens_a_draft_with_labels_once() {
     responder.reply(200, "[]");
     responder.reply(201, CREATED_PULL);
     responder.reply(200, r#"[{"name":"mintswarm"},{"name":"component:runner"}]"#);
-    let args = open_args(&body, &["--labels", "mintswarm,component:runner"]);
+    // A space after the comma is trimmed, so the second name is the component label itself.
+    let args = open_args(&body, &["--labels", "mintswarm, component:runner"]);
     let ran = run(Tool::Pr, args.clone(), Some(TOKEN), &responder.base).await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, "42\n");
@@ -302,6 +303,7 @@ async fn usage_errors_send_no_request() {
         (Tool::Pr, strings(&["open", "--repo", "acme/widgets"])),
         (Tool::Pr, strings(&[])),
         (Tool::Pr, open_args(&path, &["--labels", "mintswarm,"])),
+        (Tool::Pr, open_args(&path, &["--labels", "mintswarm, ,x"])),
         (Tool::Pr, open_args(&missing, &[])),
         (
             Tool::Pr,

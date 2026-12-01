@@ -3,7 +3,8 @@
 //!
 //! - `open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH
 //!   [--labels NAMES]` opens a draft pull request from the head branch into the base, with the
-//!   title and the UTF-8 text of PATH as its body, adds the comma-separated labels, and prints
+//!   title and the UTF-8 text of PATH as its body, adds the comma-separated labels, each trimmed of
+//!   surrounding whitespace, and prints
 //!   the pull request's number alone. When the head already has an open pull request, it opens
 //!   none: it adds the labels to the first one found and prints its number.
 //!
@@ -85,13 +86,7 @@ fn open_command(argv: &[OsString], env: Env<'_>, api_base: &str) -> Result<u64, 
     if head == base {
         return Err(format!("--head and --base are both {head:?}"));
     }
-    let labels: Vec<String> = match args.get("--labels") {
-        None => Vec::new(),
-        Some(names) => names.split(',').map(str::to_owned).collect(),
-    };
-    if labels.iter().any(|label| label.trim().is_empty()) {
-        return Err("--labels must not name an empty label".to_owned());
-    }
+    let labels = labels(args.get("--labels"))?;
     let path = args.required("--body-file");
     let body = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let token = read_token(env)?;
@@ -105,6 +100,23 @@ fn open_command(argv: &[OsString], env: Env<'_>, api_base: &str) -> Result<u64, 
         token,
         api_base,
     ))
+}
+
+/// `--labels` split on `,`, each name trimmed of surrounding whitespace, so `a, b` names `a`
+/// and `b`; a name that is empty after trimming is refused. No `--labels` is no labels.
+fn labels(names: Option<&str>) -> Result<Vec<String>, String> {
+    let labels: Vec<String> = names
+        .map(|names| {
+            names
+                .split(',')
+                .map(|name| name.trim().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    if labels.iter().any(String::is_empty) {
+        return Err("--labels must not name an empty label".to_owned());
+    }
+    Ok(labels)
 }
 
 /// Opens a draft pull request from `head` into `base` of `repo` (`OWNER/NAME`) on the API at
@@ -150,4 +162,21 @@ pub async fn open(
             .map_err(|e| e.to_string())?;
     }
     Ok(number)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_names_are_trimmed_and_none_may_be_empty() {
+        assert_eq!(labels(None), Ok(Vec::new()));
+        assert_eq!(
+            labels(Some("mintswarm, component:runner ")),
+            Ok(vec!["mintswarm".to_owned(), "component:runner".to_owned()])
+        );
+        for bad in ["mintswarm,", "a, ,b", " "] {
+            assert!(labels(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
 }
