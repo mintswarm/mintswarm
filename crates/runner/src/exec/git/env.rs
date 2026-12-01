@@ -102,6 +102,24 @@ pub(super) const CONFIG: &[&str] = &[
     "credential.helper=",
 ];
 
+/// Removes from `command`'s environment every [`DROPPED_ENV`] variable and every variable of the
+/// current environment that starts with one of [`DROPPED_ENV_PREFIXES`]. The current process's
+/// own environment is never changed.
+pub(crate) fn remove_dropped_env(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        let bytes = name.as_bytes();
+        if DROPPED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| bytes.starts_with(prefix.as_bytes()))
+        {
+            command.env_remove(&name);
+        }
+    }
+    for name in DROPPED_ENV {
+        command.env_remove(name);
+    }
+}
+
 impl GitStore {
     /// A git command on the store, with the neutral environment and settings.
     pub(super) fn command<I, S>(&self, args: I) -> Command
@@ -119,18 +137,7 @@ impl GitStore {
         S: AsRef<OsStr>,
     {
         let mut command = Command::new(&self.program);
-        for (name, _) in std::env::vars_os() {
-            let bytes = name.as_bytes();
-            if DROPPED_ENV_PREFIXES
-                .iter()
-                .any(|prefix| bytes.starts_with(prefix.as_bytes()))
-            {
-                command.env_remove(&name);
-            }
-        }
-        for name in DROPPED_ENV {
-            command.env_remove(name);
-        }
+        remove_dropped_env(&mut command);
         command.envs(FIXED_ENV.iter().copied());
         command.env("GIT_DIR", &self.path);
         if let Some(tree) = &self.attr_source {
@@ -248,5 +255,29 @@ pub(super) fn stderr_start(output: &Output) -> String {
     match stderr.char_indices().nth(LIMIT) {
         Some((end, _)) => format!("{}…", &stderr[..end]),
         None => stderr.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::process::Command;
+
+    use super::remove_dropped_env;
+
+    #[test]
+    fn remove_dropped_env_removes_the_repository_location() {
+        let mut command = Command::new("true");
+        remove_dropped_env(&mut command);
+        let removed: Vec<&OsStr> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name)
+            .collect();
+        assert!(removed.contains(&OsStr::new("GIT_DIR")), "{removed:?}");
+        assert!(
+            removed.contains(&OsStr::new("GIT_INDEX_FILE")),
+            "{removed:?}"
+        );
     }
 }

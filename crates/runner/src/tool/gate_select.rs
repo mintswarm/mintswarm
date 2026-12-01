@@ -83,8 +83,11 @@ pub fn run(
 
 /// `argv` without the [`SWITCHES`], and which of them were given, in [`SWITCHES`]' order. A
 /// switch is taken only where a flag stands, so a flag's value is never taken for one; giving one
-/// twice is refused.
-fn switch(argv: &[OsString]) -> Result<(Vec<OsString>, [bool; 2]), Unusable> {
+/// twice is refused, with `usage` after the reason.
+pub(super) fn switch(
+    argv: &[OsString],
+    usage: &str,
+) -> Result<(Vec<OsString>, [bool; 2]), Unusable> {
     let mut rest = Vec::with_capacity(argv.len());
     let mut given = [false; 2];
     let mut i = 0;
@@ -92,7 +95,7 @@ fn switch(argv: &[OsString]) -> Result<(Vec<OsString>, [bool; 2]), Unusable> {
         if let Some(index) = SWITCHES.iter().position(|switch| argv[i] == *switch) {
             if given[index] {
                 let name = SWITCHES[index];
-                return Err(Unusable::new(format!("{name} given twice; {USAGE}")));
+                return Err(Unusable::new(format!("{name} given twice; {usage}")));
             }
             given[index] = true;
             i += 1;
@@ -106,7 +109,7 @@ fn switch(argv: &[OsString]) -> Result<(Vec<OsString>, [bool; 2]), Unusable> {
 
 /// The document's JSON and a newline, or why there is none.
 fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
-    let (argv, [all, no_cache]) = switch(argv)?;
+    let (argv, [all, no_cache]) = switch(argv, USAGE)?;
     let args = plan_args::parse(&argv, &SPEC)?;
     let mode = if all { Mode::All } else { Mode::Diff };
     let cache = match (args.get("--cache"), no_cache) {
@@ -201,33 +204,33 @@ mod tests {
     #[test]
     fn all_is_taken_at_flag_positions_only() {
         assert_eq!(
-            switch(&os(&["--all", "--base", "b"])).expect("arguments"),
+            switch(&os(&["--all", "--base", "b"]), USAGE).expect("arguments"),
             (os(&["--base", "b"]), [true, false])
         );
         assert_eq!(
-            switch(&os(&["--base", "b", "--all"])).expect("arguments"),
+            switch(&os(&["--base", "b", "--all"]), USAGE).expect("arguments"),
             (os(&["--base", "b"]), [true, false])
         );
         assert_eq!(
-            switch(&os(&["--head", "--all"])).expect("arguments"),
+            switch(&os(&["--head", "--all"]), USAGE).expect("arguments"),
             (os(&["--head", "--all"]), [false, false])
         );
-        assert!(switch(&os(&["--all", "--all"])).is_err());
+        assert!(switch(&os(&["--all", "--all"]), USAGE).is_err());
     }
 
     #[test]
     fn no_cache_is_a_switch_like_all() {
         assert_eq!(
-            switch(&os(&["--no-cache", "--base", "b", "--all"])).expect("arguments"),
+            switch(&os(&["--no-cache", "--base", "b", "--all"]), USAGE).expect("arguments"),
             (os(&["--base", "b"]), [true, true])
         );
         assert_eq!(
-            switch(&os(&["--cache", "--no-cache", "--base", "b"])).expect("arguments"),
+            switch(&os(&["--cache", "--no-cache", "--base", "b"]), USAGE).expect("arguments"),
             (
                 os(&["--cache", "--no-cache", "--base", "b"]),
                 [false, false]
             )
         );
-        assert!(switch(&os(&["--no-cache", "--base", "b", "--no-cache"])).is_err());
+        assert!(switch(&os(&["--no-cache", "--base", "b", "--no-cache"]), USAGE).is_err());
     }
 }

@@ -15,26 +15,7 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_rules::exit::Unusable;
 
 use super::super::changed::failure;
-use crate::exec::git::{GitError, GitStore};
-
-/// The subset of `exec/git`'s dropped variables that locate the repository: those that would
-/// point git at another repository, index, configuration or attribute source than the
-/// checkout's own. The user's own configuration is kept.
-const DROPPED_ENV: [&str; 13] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-    "GIT_PREFIX",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_ATTR_SOURCE",
-];
+use crate::exec::git::{GitError, GitStore, remove_dropped_env};
 
 /// `dir` canonicalised, when it is a clean checkout of `merge_base` at the top of its worktree.
 pub fn check(dir: &Path, merge_base: &RevId) -> Result<PathBuf, Unusable> {
@@ -55,10 +36,10 @@ pub fn check(dir: &Path, merge_base: &RevId) -> Result<PathBuf, Unusable> {
     if checkout.head.as_ref() != Some(merge_base) {
         return Err(Unusable::new("--checkout is not at the merge base"));
     }
+    // The runner's neutral environment drops the variables that would point git at another
+    // repository, index, configuration or attribute source; the user's own configuration is kept.
     let mut status = Command::new("git");
-    for name in DROPPED_ENV {
-        status.env_remove(name);
-    }
+    remove_dropped_env(&mut status);
     let output = status
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
