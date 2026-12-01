@@ -45,7 +45,6 @@ Ported tools:
 | `ctrf-to-junit` | `reporters/ctrf-to-junit.py` | `mintswarm-runner tool report-gates` (the built-in `junit`) | `rust-test` |
 | `keep-round` | `landing/keep-round.py` | `mintswarm-runner tool keep-round` | `rust-test` |
 | `artefact`, `pr` | `bot-gh.sh api` (artefacts and PRs) | `mintswarm-runner tool artefact publish`, `mintswarm-runner tool pr open` | `rust-test` |
-
 | `push` | `github/push.sh` | `mintswarm-runner tool push` | `rust-test` |
 
 ## Artefacts and PRs
