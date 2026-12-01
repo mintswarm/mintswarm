@@ -8,14 +8,15 @@ use std::process::ExitCode;
 use std::process::Stdio;
 
 use clap::{Parser, Subcommand};
+use mintswarm_github::GITHUB_API;
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
-    check, commit, gate_launch, gate_paths, gate_select, glossary, msw_vcs, plan_decision,
-    plan_floor, pr_labels, run_gates, save_output,
+    artefact, check, commit, gate_launch, gate_paths, gate_select, glossary, msw_vcs,
+    plan_decision, plan_floor, pr, pr_labels, run_gates, save_output,
 };
 
 /// The mintswarm runner
@@ -190,6 +191,30 @@ enum Tool {
     )]
     KeepRound {
         /// The arguments of `keep-round.py`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Publish a file as the artefact of that name on an issue, creating or updating it, and
+    /// print its URL
+    #[command(
+        name = "artefact",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool artefact publish --repo OWNER/NAME --issue N --name NAME --file PATH"
+    )]
+    Artefact {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Open a labelled draft PR from a branch, or label the branch's open one, and print its
+    /// number
+    #[command(
+        name = "pr",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool pr open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH [--labels NAMES]"
+    )]
+    Pr {
+        /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -416,6 +441,26 @@ fn main() -> ExitCode {
             keep_round::run(
                 &argv,
                 &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Artefact { .. }) => {
+            let (argv, _) = operands_and_cwd();
+            artefact::run(
+                &argv,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Pr { .. }) => {
+            let (argv, _) = operands_and_cwd();
+            pr::run(
+                &argv,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )

@@ -30,10 +30,14 @@
 //! [`keep_round`] is the port of `landing/keep-round.py`: it keeps one gates or review round's
 //! documents under its round number in the job's runner state, at the commit the round judged.
 //!
+//! [`artefact`] and [`pr`] are the tracker writes, with no Python counterpart, over
+//! `mintswarm_github`: publishing a stage artefact on an issue, and opening a job's draft PR.
+//!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output` and
 //! [`step_record`] write through. [`step_record`] is the composites' driver over an ordered list
 //! of named steps, whose record of completed steps lets a rerun resume after the last of them.
 
+pub mod artefact;
 pub mod atomic_write;
 pub mod changed;
 pub mod check;
@@ -47,6 +51,7 @@ pub mod msw_vcs;
 pub mod plan_args;
 pub mod plan_decision;
 pub mod plan_floor;
+pub mod pr;
 pub mod pr_labels;
 pub mod report_gates;
 pub mod run_gates;
