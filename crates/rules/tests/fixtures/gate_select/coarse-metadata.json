@@ -1,0 +1,442 @@
+{
+  "packages": [
+    {
+      "name": "mintswarm-board",
+      "id": "path+file:///checkout/crates/board#mintswarm-board@0.1.0",
+      "manifest_path": "/checkout/crates/board/Cargo.toml",
+      "dependencies": [
+        {
+          "name": "mintswarm-core",
+          "kind": null,
+          "path": "/checkout/crates/core"
+        },
+        {
+          "name": "mintswarm-domain",
+          "kind": null,
+          "path": "/checkout/crates/domain"
+        },
+        {
+          "name": "mintswarm-github",
+          "kind": null,
+          "path": "/checkout/crates/github"
+        },
+        {
+          "name": "mintswarm-proto",
+          "kind": null,
+          "path": "/checkout/crates/proto"
+        }
+      ],
+      "targets": [
+        {
+          "name": "mintswarm_board",
+          "kind": [
+            "lib"
+          ]
+        },
+        {
+          "name": "mintswarm-board",
+          "kind": [
+            "bin"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mintswarm-config",
+      "id": "path+file:///checkout/crates/config#mintswarm-config@0.1.0",
+      "manifest_path": "/checkout/crates/config/Cargo.toml",
+      "dependencies": [
+        {
+          "name": "mintswarm-domain",
+          "kind": null,
+          "path": "/checkout/crates/domain"
+        }
+      ],
+      "targets": [
+        {
+          "name": "mintswarm_config",
+          "kind": [
+            "lib"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mintswarm-core",
+      "id": "path+file:///checkout/crates/core#mintswarm-core@0.1.0",
+      "manifest_path": "/checkout/crates/core/Cargo.toml",
+      "dependencies": [
+        {
+          "name": "mintswarm-config",
+          "kind": null,
+          "path": "/checkout/crates/config"
+        },
+        {
+          "name": "mintswarm-domain",
+          "kind": null,
+          "path": "/checkout/crates/domain"
+        },
+        {
+          "name": "mintswarm-github",
+          "kind": null,
+          "path": "/checkout/crates/github"
+        },
+        {
+          "name": "mintswarm-proto",
+          "kind": null,
+          "path": "/checkout/crates/proto"
+        },
+        {
+          "name": "mintswarm-rules",
+          "kind": null,
+          "path": "/checkout/crates/rules"
+        },
+        {
+          "name": "mintswarm-github",
+          "kind": "dev",
+          "path": "/checkout/crates/github"
+        },
+        {
+          "name": "mintswarm-rules",
+          "kind": "dev",
+          "path": "/checkout/crates/rules"
+        }
+      ],
+      "targets": [
+        {
+          "name": "mintswarm_core",
+          "kind": [
+            "lib"
+          ]
+        },
+        {
+          "name": "build-script-build",
+          "kind": [
+            "custom-build"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mintswarm-domain",
+      "id": "path+file:///checkout/crates/domain#mintswarm-domain@0.1.0",
+      "manifest_path": "/checkout/crates/domain/Cargo.toml",
+      "dependencies": [],
+      "targets": [
+        {
+          "name": "mintswarm_domain",
+          "kind": [
+            "lib"
+          ]
+        },
+        {
+          "name": "build-script-build",
+          "kind": [
+            "custom-build"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mintswarm-github",
+      "id": "path+file:///checkout/crates/github#mintswarm-github@0.1.0",
+      "manifest_path": "/checkout/crates/github/Cargo.toml",
+      "dependencies": [
+        {
+          "name": "mintswarm-domain",
+          "kind": null,
+          "path": "/checkout/crates/domain"
+        },
+        {
+          "name": "mintswarm-config",
+          "kind": "dev",
+          "path": "/checkout/crates/config"
+        }
+      ],
+      "targets": [
+        {
+          "name": "mintswarm_github",
+          "kind": [
+            "lib"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mintswarm-glossary",
+      "id": "path+file:///checkout/crates/glossary#mintswarm-glossary@0.1.0",
+      "manifest_path": "/checkout/crates/glossary/Cargo.toml",
+      "dependencies": [
+        {
+          "name": "mintswarm-config",
+          "kind": null,
+          "path": "/checkout/crates/config"
+        },
+        {
+          "name": "mintswarm-domain",
+          "kind": null,
+          "path": "/checkout/crates/domain"
+        }
+      ],
+      "targets": [
+        {
+          "name": "mintswarm_glossary",
+          "kind": [
+            "lib"
+          ]
+        },
+        {
+          "name": "mintswarm-glossary",
+          "kind": [
+            "bin"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mintswarm-proto",
+      "id": "path+file:///checkout/crates/proto#mintswarm-proto@0.1.0",
+      "manifest_path": "/checkout/crates/proto/Cargo.toml",
+      "dependencies": [
+        {
+          "name": "mintswarm-domain",
+          "kind": null,
+          "path": "/checkout/crates/domain"
+        },
+        {
+          "name": "mintswarm-proto",
+          "kind": "dev",
+          "path": "/checkout/crates/proto"
+        }
+      ],
+      "targets": [
+        {
+          "name": "mintswarm_proto",
+          "kind": [
+            "lib"
+          ]
+        },
+        {
+          "name": "build-script-build",
+          "kind": [
+            "custom-build"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mintswarm-rules",
+      "id": "path+file:///checkout/crates/rules#mintswarm-rules@0.1.0",
+      "manifest_path": "/checkout/crates/rules/Cargo.toml",
+      "dependencies": [
+        {
+          "name": "mintswarm-config",
+          "kind": null,
+          "path": "/checkout/crates/config"
+        },
+        {
+          "name": "mintswarm-domain",
+          "kind": null,
+          "path": "/checkout/crates/domain"
+        },
+        {
+          "name": "mintswarm-glossary",
+          "kind": null,
+          "path": "/checkout/crates/glossary"
+        },
+        {
+          "name": "mintswarm-config",
+          "kind": "dev",
+          "path": "/checkout/crates/config"
+        }
+      ],
+      "targets": [
+        {
+          "name": "mintswarm_rules",
+          "kind": [
+            "lib"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mintswarm-runner",
+      "id": "path+file:///checkout/crates/runner#mintswarm-runner@0.1.0",
+      "manifest_path": "/checkout/crates/runner/Cargo.toml",
+      "dependencies": [
+        {
+          "name": "mintswarm-config",
+          "kind": null,
+          "path": "/checkout/crates/config"
+        },
+        {
+          "name": "mintswarm-domain",
+          "kind": null,
+          "path": "/checkout/crates/domain"
+        },
+        {
+          "name": "mintswarm-github",
+          "kind": null,
+          "path": "/checkout/crates/github"
+        },
+        {
+          "name": "mintswarm-glossary",
+          "kind": null,
+          "path": "/checkout/crates/glossary"
+        },
+        {
+          "name": "mintswarm-rules",
+          "kind": null,
+          "path": "/checkout/crates/rules"
+        },
+        {
+          "name": "mintswarm-config",
+          "kind": "dev",
+          "path": "/checkout/crates/config"
+        }
+      ],
+      "targets": [
+        {
+          "name": "mintswarm_runner",
+          "kind": [
+            "lib"
+          ]
+        },
+        {
+          "name": "mintswarm-runner",
+          "kind": [
+            "bin"
+          ]
+        },
+        {
+          "name": "msw-vcs",
+          "kind": [
+            "bin"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mintswarm-server",
+      "id": "path+file:///checkout/crates/server#mintswarm-server@0.1.0",
+      "manifest_path": "/checkout/crates/server/Cargo.toml",
+      "dependencies": [
+        {
+          "name": "mintswarm-config",
+          "kind": null,
+          "path": "/checkout/crates/config"
+        },
+        {
+          "name": "mintswarm-core",
+          "kind": null,
+          "path": "/checkout/crates/core"
+        },
+        {
+          "name": "mintswarm-domain",
+          "kind": null,
+          "path": "/checkout/crates/domain"
+        },
+        {
+          "name": "mintswarm-github",
+          "kind": null,
+          "path": "/checkout/crates/github"
+        },
+        {
+          "name": "mintswarm-proto",
+          "kind": "dev",
+          "path": "/checkout/crates/proto"
+        }
+      ],
+      "targets": [
+        {
+          "name": "mintswarm_server",
+          "kind": [
+            "lib"
+          ]
+        },
+        {
+          "name": "mintswarm-server",
+          "kind": [
+            "bin"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mintswarm-tenets",
+      "id": "path+file:///checkout/crates/tenets#mintswarm-tenets@0.1.0",
+      "manifest_path": "/checkout/crates/tenets/Cargo.toml",
+      "dependencies": [
+        {
+          "name": "mintswarm-config",
+          "kind": null,
+          "path": "/checkout/crates/config"
+        },
+        {
+          "name": "mintswarm-domain",
+          "kind": null,
+          "path": "/checkout/crates/domain"
+        },
+        {
+          "name": "mintswarm-rules",
+          "kind": null,
+          "path": "/checkout/crates/rules"
+        }
+      ],
+      "targets": [
+        {
+          "name": "mintswarm_tenets",
+          "kind": [
+            "lib"
+          ]
+        },
+        {
+          "name": "mintswarm-tenets",
+          "kind": [
+            "bin"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mintswarm-xtask",
+      "id": "path+file:///checkout/xtask#mintswarm-xtask@0.1.0",
+      "manifest_path": "/checkout/xtask/Cargo.toml",
+      "dependencies": [
+        {
+          "name": "mintswarm-domain",
+          "kind": null,
+          "path": "/checkout/crates/domain"
+        },
+        {
+          "name": "mintswarm-tenets",
+          "kind": null,
+          "path": "/checkout/crates/tenets"
+        }
+      ],
+      "targets": [
+        {
+          "name": "mintswarm-xtask",
+          "kind": [
+            "bin"
+          ]
+        }
+      ]
+    }
+  ],
+  "workspace_members": [
+    "path+file:///checkout/crates/domain#mintswarm-domain@0.1.0",
+    "path+file:///checkout/crates/config#mintswarm-config@0.1.0",
+    "path+file:///checkout/crates/github#mintswarm-github@0.1.0",
+    "path+file:///checkout/crates/proto#mintswarm-proto@0.1.0",
+    "path+file:///checkout/crates/rules#mintswarm-rules@0.1.0",
+    "path+file:///checkout/crates/glossary#mintswarm-glossary@0.1.0",
+    "path+file:///checkout/crates/tenets#mintswarm-tenets@0.1.0",
+    "path+file:///checkout/crates/core#mintswarm-core@0.1.0",
+    "path+file:///checkout/crates/server#mintswarm-server@0.1.0",
+    "path+file:///checkout/crates/board#mintswarm-board@0.1.0",
+    "path+file:///checkout/crates/runner#mintswarm-runner@0.1.0",
+    "path+file:///checkout/xtask#mintswarm-xtask@0.1.0"
+  ],
+  "workspace_root": "/checkout"
+}

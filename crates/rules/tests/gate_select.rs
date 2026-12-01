@@ -1,12 +1,14 @@
 //! The gate selection rule: each of the five steps with its reason, the fallback, config order,
 //! the config's own change, case-insensitive matching, the order-independent reasons and the empty
 //! selection. Load errors are checked by class and by our own wording only, never by the YAML
-//! parser's.
+//! parser's. The coarse cases read the repository's `pipeline.gates` block and a curated member
+//! graph of its workspace, both copied under `fixtures/gate_select/`.
 
-use mintswarm_config::RunGate;
+use mintswarm_config::{Crates, RepoConfig, RunGate};
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::gate_select::{
-    Error, FALLBACK, Gate, Gates, Mode, Selection, Unit, load, select,
+    Base, Declarations, Error, FALLBACK, Gate, Gates, Graph, Mode, Selection, Unit, load, select,
+    select_from,
 };
 
 /// The sections every config needs besides `pipeline.gates`.
@@ -349,16 +351,24 @@ fn load_reports_the_tree() {
 }
 
 // --- the coarse gate paths of the repository's config -------------------------------------------
+//
+// The cases select as CI does: the fixture's block is both the config at the tree and the merge
+// base's declarations, and the merge base's graph is the curated member graph.
 
 /// A copy of `.mintswarm/config.yaml`'s `pipeline.gates` block, so that the selection cases read
 /// no live repository file.
 const COARSE: &str = include_str!("fixtures/gate_select/coarse-gates.yaml");
 
+/// A curated `cargo metadata --no-deps` excerpt of the repository's workspace: its 12 members,
+/// their path dependencies and their non-test targets, rooted at `/checkout`.
+const COARSE_METADATA: &[u8] = include_bytes!("fixtures/gate_select/coarse-metadata.json");
+
 /// The gates whose command builds Rust.
-const RUST_GATES: [&str; 15] = [
+const RUST_GATES: [&str; 16] = [
     "rust-format",
     "rust-lint",
     "rust-test",
+    "rust-doctest",
     "rust-test-postgres",
     "schemas-drift",
     "tenet-imports",
@@ -381,10 +391,90 @@ const TYPESCRIPT_GATES: [&str; 4] = [
     "typescript-test",
 ];
 
-/// The selection the coarse fixture gives for `changed`.
+/// The workspace's members, by name.
+const MEMBERS: [&str; 12] = [
+    "mintswarm-board",
+    "mintswarm-config",
+    "mintswarm-core",
+    "mintswarm-domain",
+    "mintswarm-github",
+    "mintswarm-glossary",
+    "mintswarm-proto",
+    "mintswarm-rules",
+    "mintswarm-runner",
+    "mintswarm-server",
+    "mintswarm-tenets",
+    "mintswarm-xtask",
+];
+
+/// The `rust-outside` group: #966's Rust paths without `crates/**` and `xtask/**`.
+const RUST_OUTSIDE: [&str; 12] = [
+    "api/**",
+    "defaults/**",
+    "packaging/**",
+    "tests/**",
+    ".mintswarm/**",
+    ".claude/**",
+    ".github/**",
+    "*.toml",
+    "Makefile",
+    ".dockerignore",
+    "docs/architecture/metrics.md",
+    "docs/architecture/authentication.md",
+];
+
+/// The coarse fixture's config.
+fn coarse_config() -> RepoConfig {
+    load(COARSE.as_bytes()).expect("the coarse fixture loads")
+}
+
+/// The curated member graph.
+fn coarse_graph() -> Graph {
+    Graph::from_metadata(COARSE_METADATA).expect("the curated metadata is a member graph")
+}
+
+/// The gate named `name` of `config`.
+fn coarse_gate<'a>(config: &'a RepoConfig, name: &str) -> &'a RunGate {
+    config
+        .gates()
+        .iter()
+        .find(|gate| gate.name == name)
+        .unwrap_or_else(|| panic!("{name} is a gate"))
+}
+
+/// The selection the coarse fixture gives for `changed`, with its own declarations as the merge
+/// base's and the curated member graph.
 fn coarse(changed: &[&str]) -> Selection {
-    let config = load(COARSE.as_bytes()).expect("the coarse fixture loads");
-    select(Gates::from(&config), &strings(changed), Mode::Diff).expect("a selection")
+    let config = coarse_config();
+    let declarations = Declarations::from(&config);
+    let graph = coarse_graph();
+    select_from(
+        Gates::from(&config),
+        Base {
+            declarations: &declarations,
+            graph: Some(&graph),
+        },
+        &strings(changed),
+        Mode::Diff,
+    )
+    .expect("a selection")
+}
+
+/// The selected gate named `name`.
+fn selected<'a>(selection: &'a Selection, name: &str) -> &'a Gate {
+    selection
+        .gates
+        .iter()
+        .find(|gate| gate.name == name)
+        .unwrap_or_else(|| panic!("{name} is a gate"))
+}
+
+/// The crates of a gate's units.
+fn unit_crates(gate: &Gate) -> Vec<&str> {
+    gate.units
+        .iter()
+        .map(|unit| unit.krate.as_deref().expect("a crate unit"))
+        .collect()
 }
 
 /// The names of the gates that run.
@@ -398,8 +488,192 @@ fn running(selection: &Selection) -> Vec<&str> {
 }
 
 #[test]
+fn the_curated_graph_holds_the_workspace() {
+    let graph = coarse_graph();
+    let names: Vec<&str> = graph
+        .members()
+        .iter()
+        .map(|member| member.name.as_str())
+        .collect();
+    assert_eq!(names, MEMBERS);
+    let mut dependents: Vec<&str> = graph
+        .members()
+        .iter()
+        .filter(|member| member.dependencies.iter().any(|d| d == "mintswarm-github"))
+        .map(|member| member.name.as_str())
+        .collect();
+    dependents.sort_unstable();
+    assert_eq!(
+        dependents,
+        [
+            "mintswarm-board",
+            "mintswarm-core",
+            "mintswarm-runner",
+            "mintswarm-server"
+        ]
+    );
+}
+
+#[test]
+fn the_rust_gates_declare_their_crates() {
+    let config = coarse_config();
+    let runner = Crates::List(vec!["mintswarm-runner".to_owned()]);
+    let core = Crates::List(vec!["mintswarm-core".to_owned()]);
+    let xtask = Crates::List(vec!["mintswarm-xtask".to_owned()]);
+    let expected = [
+        ("rust-lint", Crates::Workspace),
+        ("rust-test", Crates::Workspace),
+        ("rust-doctest", Crates::Workspace),
+        ("rust-test-postgres", core),
+        ("save-output-selftest-rust", runner.clone()),
+        ("msw-vcs-selftest-rust", runner.clone()),
+        ("plan-approval-selftest-rust", runner.clone()),
+        ("gate-match-selftest", runner),
+        ("schemas-drift", xtask.clone()),
+        ("tenet-imports", xtask),
+    ];
+    for (name, crates) in &expected {
+        assert_eq!(
+            coarse_gate(&config, name).crates.as_ref(),
+            Some(crates),
+            "{name}'s crates"
+        );
+    }
+    let declaring: Vec<&str> = config
+        .gates()
+        .iter()
+        .filter(|gate| gate.crates.is_some())
+        .map(|gate| gate.name.as_str())
+        .collect();
+    assert_eq!(declaring.len(), expected.len(), "{declaring:?}");
+
+    let test = &coarse_gate(&config, "rust-test").command;
+    assert!(
+        test.contains("{packages}") && !test.contains("--doc"),
+        "{test}"
+    );
+    let doctest = &coarse_gate(&config, "rust-doctest").command;
+    assert!(doctest.contains("{lib_packages}"), "{doctest}");
+    let lint = &coarse_gate(&config, "rust-lint").command;
+    assert!(lint.contains("{packages}"), "{lint}");
+}
+
+#[test]
+fn gate_match_selftest_paths_hold_its_reads() {
+    let config = coarse_config();
+    let paths = coarse_gate(&config, "gate-match-selftest")
+        .paths
+        .as_deref()
+        .expect("gate-match-selftest declares paths");
+    for read in [
+        ".mintswarm/dogfood/gate-match-selftest.py",
+        ".mintswarm/dogfood/gate-match.py",
+        ".mintswarm/dogfood/gate-match/**",
+        "crates/rules/tests/fixtures/gate_select/**",
+    ] {
+        assert!(
+            paths.iter().any(|path| path == read),
+            "gate-match-selftest's paths lack {read}"
+        );
+    }
+}
+
+#[test]
+fn a_rules_source_change_selects_gate_match_selftest() {
+    let selection = coarse(&["crates/rules/src/gate_select.rs"]);
+    let gate = selected(&selection, "gate-match-selftest");
+    assert!(gate.run, "gate-match-selftest does not run");
+    assert_eq!(gate.reason, "affected crates: mintswarm-runner");
+}
+
+#[test]
+fn a_github_source_change_tests_github_and_its_dependents() {
+    let selection = coarse(&["crates/github/src/lib.rs"]);
+    let expected = [
+        "mintswarm-board",
+        "mintswarm-core",
+        "mintswarm-github",
+        "mintswarm-runner",
+        "mintswarm-server",
+    ];
+    for name in ["rust-test", "rust-lint", "rust-doctest"] {
+        let gate = selected(&selection, name);
+        assert!(gate.run, "{name} does not run");
+        let mut crates = unit_crates(gate);
+        crates.sort_unstable();
+        assert_eq!(crates, expected, "{name}'s units");
+    }
+}
+
+#[test]
+fn no_crates_gate_lists_crates_or_xtask() {
+    let config = coarse_config();
+    for gate in config.gates().iter().filter(|gate| gate.crates.is_some()) {
+        let paths = gate.paths.as_deref().unwrap_or_default();
+        for glob in ["crates/**", "xtask/**"] {
+            assert!(
+                !paths.iter().any(|path| path == glob),
+                "{} lists {glob}",
+                gate.name
+            );
+        }
+        for glob in RUST_OUTSIDE {
+            assert!(
+                paths.iter().any(|path| path == glob),
+                "{} lacks {glob}",
+                gate.name
+            );
+        }
+    }
+}
+
+#[test]
+fn the_other_rust_gates_keep_the_966_paths() {
+    let config = coarse_config();
+    let rust: Vec<&str> = ["crates/**", "xtask/**"]
+        .into_iter()
+        .chain(RUST_OUTSIDE)
+        .collect();
+    for name in [
+        "tenets-check",
+        "config-check",
+        "otlp-boundary",
+        "sync-check",
+    ] {
+        let gate = coarse_gate(&config, name);
+        assert_eq!(gate.crates, None, "{name} declares crates");
+        assert_eq!(gate.paths.as_deref(), Some(&strings(&rust)[..]), "{name}");
+    }
+}
+
+#[test]
+fn crate_inputs_hold_the_build_inputs() {
+    let config = coarse_config();
+    let inputs: Vec<(&str, &[String])> = config
+        .crate_inputs()
+        .iter()
+        .map(|(name, globs)| (name.as_str(), globs.as_slice()))
+        .collect();
+    assert_eq!(
+        inputs,
+        [
+            ("mintswarm-domain", &strings(&["api/proto/**"])[..]),
+            ("mintswarm-proto", &strings(&["api/proto/**"])[..]),
+            (
+                "mintswarm-runner",
+                &strings(&[
+                    "defaults/activity/rules.yaml",
+                    "packaging/systemd/mintswarm-runner.service",
+                    "packaging/launchd/mintswarm-runner.plist",
+                ])[..]
+            ),
+        ]
+    );
+}
+
+#[test]
 fn every_coarse_gate_but_whitespace_declares_paths() {
-    let config = load(COARSE.as_bytes()).expect("the coarse fixture loads");
+    let config = coarse_config();
     let view = Gates::from(&config);
     for name in RUST_GATES.iter().chain(&TYPESCRIPT_GATES) {
         assert!(
@@ -459,7 +733,7 @@ fn a_glossary_change_selects_glossary_check() {
 
 #[test]
 fn every_run_all_entry_selects_every_gate() {
-    let config = load(COARSE.as_bytes()).expect("the coarse fixture loads");
+    let config = coarse_config();
     let mut shared = config.run_all().to_vec();
     assert!(shared.iter().any(|path| path == ".mintswarm/config.yaml"));
     shared.push(".mintswarm/config.yaml".to_owned());
@@ -494,6 +768,8 @@ fn every_file_a_rust_test_reads_outside_crates_selects_the_rust_gates() {
         for name in ["rust-test", "rust-lint", "rust-test-postgres"] {
             assert!(running.contains(&name), "{name} does not run for {path}");
         }
+        let units = unit_crates(selected(&selection, "rust-test"));
+        assert_eq!(units, MEMBERS, "rust-test's units for {path}");
     }
 }
 
@@ -523,7 +799,7 @@ const AUDITED_PYTHON_GATES: [&str; 19] = [
 
 #[test]
 fn a_github_crate_change_selects_no_audited_python_gate() {
-    let config = load(COARSE.as_bytes()).expect("the coarse fixture loads");
+    let config = coarse_config();
     let view = Gates::from(&config);
     for name in AUDITED_PYTHON_GATES {
         assert!(
