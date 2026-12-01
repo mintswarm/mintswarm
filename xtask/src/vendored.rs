@@ -5,14 +5,19 @@
 //! path to it is written here.
 //!
 //! The fetcher cases run copies of the `--vendor-script` file in scratch directories under the
-//! system's temporary directory, with every proxy variable pointed at a dead loopback port, so a
-//! fetcher that tried to fetch fails without leaving the machine.
+//! system's temporary directory, after checking that the file parses. Every proxy variable points
+//! at a loopback listener the case holds: a fetcher that tried to fetch never leaves the machine,
+//! and its connection to the listener fails the case, so a refusal is told apart from a fetch
+//! that failed.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use mintswarm_domain::digest::sha256_hex;
 
@@ -64,7 +69,7 @@ pub const FILES: &[(&str, &str)] = &[
 /// vendored; every other file anywhere under it must be in [`FILES`].
 pub const NOT_VENDORED: &[&str] = &[".gitattributes", "VENDOR", "vendor.py"];
 
-/// The proxy variables a fetcher case points at [`DEAD_PROXY`].
+/// The proxy variables a fetcher case points at its listener.
 const PROXIES: [&str; 6] = [
     "HTTPS_PROXY",
     "https_proxy",
@@ -74,8 +79,14 @@ const PROXIES: [&str; 6] = [
     "all_proxy",
 ];
 
-/// A loopback port nothing listens on: the discard port.
-const DEAD_PROXY: &str = "http://127.0.0.1:9";
+/// How long a fetcher case may run before it is stopped and fails.
+const CASE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often a running case's listener and exit are polled.
+const POLL: Duration = Duration::from_millis(10);
+
+/// Checks that the script parses, without running it or writing a bytecode cache.
+const PARSE: &str = "import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')";
 
 /// Every regular file under `dir`, recursively, or the problem reading it.
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -207,9 +218,22 @@ impl Drop for Scratch {
 /// Tells apart the scratch directories of one process's runs.
 static RUN: AtomicU32 = AtomicU32::new(0);
 
+/// Accepts and drops every connection waiting on `listener`, and returns how many there were.
+fn drain(listener: &TcpListener) -> usize {
+    let mut count = 0;
+    loop {
+        match listener.accept() {
+            Ok(_) => count += 1,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return count,
+        }
+    }
+}
+
 /// Runs a copy of `script` as `vendor.py` beside a VENDOR holding `case.vendor`, in a fresh
-/// scratch directory, and returns the problem when it does not exit 1 or leaves anything but
-/// `VENDOR` and `vendor.py` behind.
+/// scratch directory, with the proxy variables pointing at a loopback listener. Returns the
+/// problem when it does not exit 1, connects to the listener, leaves anything but `VENDOR` and
+/// `vendor.py` behind, or runs past [`CASE_TIMEOUT`].
 fn run_case(script: &Path, case: &Case) -> Result<(), String> {
     let run = RUN.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
@@ -232,6 +256,16 @@ fn run_case(script: &Path, case: &Case) -> Result<(), String> {
         )
     })?;
     fs::write(scratch.0.join("VENDOR"), &case.vendor).map_err(at)?;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.set_nonblocking(true).map(|()| l))
+        .map_err(|e| format!("fetcher case {}: cannot listen on loopback: {e}", case.name))?;
+    let proxy = format!(
+        "http://127.0.0.1:{}",
+        listener
+            .local_addr()
+            .map_err(|e| format!("fetcher case {}: {e}", case.name))?
+            .port()
+    );
     let mut command = Command::new("python3");
     command
         .arg("-I")
@@ -243,12 +277,29 @@ fn run_case(script: &Path, case: &Case) -> Result<(), String> {
         .stderr(Stdio::null())
         .env_remove("NO_PROXY")
         .env_remove("no_proxy");
-    for proxy in PROXIES {
-        command.env(proxy, DEAD_PROXY);
+    for name in PROXIES {
+        command.env(name, &proxy);
     }
-    let status = command
-        .status()
+    let mut child = command
+        .spawn()
         .map_err(|e| format!("fetcher case {}: cannot run python3: {e}", case.name))?;
+    let started = Instant::now();
+    let mut connections = 0;
+    let mut timed_out = false;
+    let status = loop {
+        connections += drain(&listener);
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() > CASE_TIMEOUT => {
+                let _ = child.kill();
+                timed_out = true;
+                break child.wait().ok();
+            }
+            Ok(None) => std::thread::sleep(POLL),
+            Err(e) => return Err(format!("fetcher case {}: {e}", case.name)),
+        }
+    };
+    connections += drain(&listener);
     let mut names: Vec<String> = fs::read_dir(&scratch.0)
         .map_err(at)?
         .filter_map(Result::ok)
@@ -256,8 +307,15 @@ fn run_case(script: &Path, case: &Case) -> Result<(), String> {
         .collect();
     names.sort();
     let mut problems = Vec::new();
-    if status.code() != Some(1) {
+    if timed_out {
+        problems.push(format!("runs past {} seconds", CASE_TIMEOUT.as_secs()));
+    } else if let Some(status) = status.filter(|s| s.code() != Some(1)) {
         problems.push(format!("exits with {status}, not 1"));
+    }
+    if connections > 0 {
+        problems.push(format!(
+            "tried the network: {connections} connections to the proxy"
+        ));
     }
     if names != ["VENDOR", "vendor.py"] {
         problems.push(format!("leaves {names:?}, not only VENDOR and vendor.py"));
@@ -274,9 +332,30 @@ fn run_case(script: &Path, case: &Case) -> Result<(), String> {
     }
 }
 
+/// The problem when `script` does not parse as Python.
+fn parses(script: &Path) -> Result<(), String> {
+    let status = Command::new("python3")
+        .args(["-I", "-c", PARSE])
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("{}: cannot run python3: {e}", script.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{}: the fetcher does not parse", script.display()))
+    }
+}
+
 /// Runs the fetcher `script`'s offline refusal cases: without a recorded hash it refuses to
-/// fetch, and with one it refuses `--record-first-hash`. Returns a problem per failed case.
+/// fetch, and with one it refuses `--record-first-hash`. Returns the problem when the script
+/// does not parse, and otherwise a problem per failed case.
 pub fn run_fetcher_cases(script: &Path) -> Vec<String> {
+    if let Err(problem) = parses(script) {
+        return vec![problem];
+    }
     let cases = [
         Case {
             name: "no-hash",
@@ -402,14 +481,42 @@ mod tests {
     }
 
     #[test]
-    fn a_fetcher_sees_only_the_dead_proxies() {
+    fn a_fetcher_sees_only_the_loopback_proxy() {
         let (_dir, path) = script(
             "import os, sys\n\
-             ok = all(os.environ.get(p) == 'http://127.0.0.1:9' for p in \
-             ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'])\n\
+             names = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']\n\
+             values = {os.environ.get(p) for p in names}\n\
+             ok = len(values) == 1 and values.pop().startswith('http://127.0.0.1:')\n\
              ok = ok and 'NO_PROXY' not in os.environ and 'no_proxy' not in os.environ\n\
              sys.exit(1 if ok else 0)\n",
         );
         assert_eq!(run_fetcher_cases(&path), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_fetcher_that_tries_to_fetch_fails_both_cases() {
+        let (_dir, path) = script(
+            "import sys, urllib.request\n\
+             try:\n    \
+                 urllib.request.urlopen('https://example.invalid/x', timeout=10)\n\
+             except OSError:\n    \
+                 sys.exit(1)\n",
+        );
+        let problems = run_fetcher_cases(&path);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        for (problem, name) in problems.iter().zip(["no-hash", "recorded"]) {
+            assert!(
+                problem.contains(name) && problem.contains("tried the network"),
+                "{problem}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fetcher_that_does_not_parse_fails() {
+        let (_dir, path) = script("import sys\nx(\nsys.exit(1)\n");
+        let problems = run_fetcher_cases(&path);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("does not parse"), "{problems:?}");
     }
 }

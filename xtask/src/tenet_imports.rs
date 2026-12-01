@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mintswarm_tenets::render::Tree;
-use mintswarm_tenets::{CONFIG, import_urls, validate_imports};
+use mintswarm_tenets::{CONFIG, Problem, import_urls, validate_imports};
 
 /// A tree that holds only the config, at the path the validator reads it from.
 struct ConfigFile(String);
@@ -77,6 +77,16 @@ fn fetched(url: &str, cache: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// The problem as printed: the validator names the config by its repository path, so a leading
+/// one is replaced with the `--config` file as given.
+fn shown(problem: &Problem, config: &Path) -> String {
+    let text = problem.to_string();
+    match text.strip_prefix(CONFIG) {
+        Some(rest) => format!("{}{rest}", config.display()),
+        None => text,
+    }
+}
+
 /// Fetches the repositories the config file `config` imports from into `clones`, and validates
 /// their pinned packs.
 pub fn check(config: &Path, clones: &Path) -> Result<(), String> {
@@ -90,7 +100,7 @@ pub fn check(config: &Path, clones: &Path) -> Result<(), String> {
     let clones = fetched_clones;
     let problems = validate_imports(&repo, &clones);
     for problem in &problems {
-        eprintln!("{problem}");
+        eprintln!("{}", shown(problem, config));
     }
     if problems.is_empty() {
         Ok(())
@@ -145,6 +155,27 @@ mod tests {
         let clones = dir.path().join("clones");
         assert_eq!(check(&config, &clones), Ok(()));
         assert!(!clones.exists());
+    }
+
+    #[test]
+    fn problems_name_the_given_config() {
+        let config = Path::new("elsewhere/config.yaml");
+        let at_config = Problem {
+            path: format!("{CONFIG}: tenets.sources[0]"),
+            message: "broken".to_owned(),
+        };
+        assert_eq!(
+            shown(&at_config, config),
+            "elsewhere/config.yaml: tenets.sources[0]: broken"
+        );
+        let in_clone = Problem {
+            path: "https://x@v1: manifest.yaml".to_owned(),
+            message: "no such file".to_owned(),
+        };
+        assert_eq!(
+            shown(&in_clone, config),
+            "https://x@v1: manifest.yaml: no such file"
+        );
     }
 
     #[test]

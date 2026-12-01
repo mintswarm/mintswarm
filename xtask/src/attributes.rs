@@ -3,14 +3,17 @@
 //!
 //! The attribute comes from the root attributes file named by `--attributes` (absent means no
 //! rules) and every `.gitattributes` file under `--api`, read with git's precedence: a deeper
-//! file wins over a shallower one, and a later line over an earlier one. The matcher follows
+//! file wins over a shallower one, and a later line over an earlier one. As in git, the root
+//! file's patterns are relative to its own directory, which must hold `--api`; paths are
+//! compared lexically, without `.` components, after relative ones are joined to the working
+//! directory. The matcher follows
 //! git for the syntax it accepts and refuses the rest, so it cannot silently disagree with git:
 //! `[attr]` macros, negated patterns, character classes, backslash escapes and quoted patterns
 //! are reported as problems.
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// The name of the per-directory attributes files.
 const GITATTRIBUTES: &str = ".gitattributes";
@@ -184,38 +187,39 @@ fn walk(dir: &Path, api: &Path, out: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-/// The `api` directory as patterns of the root attributes file see it: as given, without a
-/// leading `./` or a trailing `/`, split into segments. Empty and `.` segments are dropped, so
-/// an absolute directory is matched by patterns that spell it out.
-fn api_segments(api: &Path) -> Result<Vec<String>, String> {
-    let text = api
-        .to_str()
-        .ok_or_else(|| format!("{}: the name is not UTF-8", api.display()))?;
-    Ok(text
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .map(str::to_owned)
-        .collect())
-}
-
 /// The attributes sources, shallowest first: the root `attributes` file, then each
-/// `.gitattributes` under `api` by depth.
+/// `.gitattributes` under `api` by depth; and where `api` lies under the root file's directory,
+/// the prefix of every path the sources match. Without a root file the prefix is empty.
 fn sources(
     api: &Path,
     attributes: &Path,
     files: &[String],
     problems: &mut Vec<String>,
-) -> Result<Vec<Source>, String> {
+) -> Result<(Vec<Source>, Vec<String>), String> {
     let mut sources = Vec::new();
+    let mut prefix = Vec::new();
     match fs::read_to_string(attributes) {
-        Ok(text) => sources.push(Source {
-            base: Vec::new(),
-            rules: parse(&text, &attributes.display().to_string(), problems),
-        }),
+        Ok(text) => {
+            let parent = match attributes.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => Path::new("."),
+            };
+            prefix = under(parent, api).ok_or_else(|| {
+                format!(
+                    "{}: the --api directory is not under {}, the directory of {}",
+                    api.display(),
+                    parent.display(),
+                    attributes.display()
+                )
+            })?;
+            sources.push(Source {
+                base: Vec::new(),
+                rules: parse(&text, &attributes.display().to_string(), problems),
+            });
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("cannot read {}: {e}", attributes.display())),
     }
-    let prefix = api_segments(api)?;
     let mut nested: Vec<&String> = files
         .iter()
         .filter(|f| f.rsplit('/').next() == Some(GITATTRIBUTES))
@@ -233,7 +237,7 @@ fn sources(
             rules: parse(&text, &path.display().to_string(), problems),
         });
     }
-    Ok(sources)
+    Ok((sources, prefix))
 }
 
 /// The attribute's state for the file at `path`, as segments relative to the root attributes
@@ -260,45 +264,29 @@ fn state(sources: &[Source], path: &[&str]) -> State {
     found
 }
 
-/// The components of `path` without `.` components.
-fn plain(path: &Path) -> Vec<Component<'_>> {
-    path.components()
+/// `path` joined to the working directory when relative, without `.` components.
+fn lexical(path: &Path) -> PathBuf {
+    let full = if path.is_relative() {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    } else {
+        path.to_path_buf()
+    };
+    full.components()
         .filter(|c| *c != Component::CurDir)
         .collect()
 }
 
-/// Where the vendored tree `tree` lies under `api`, as `/`-separated segments, both compared
-/// component by component without `.` components.
-fn tree_under(api: &Path, tree: &Path) -> Result<String, String> {
-    let api_parts = plain(api);
-    let tree_parts = plain(tree);
-    let rest = tree_parts
-        .strip_prefix(api_parts.as_slice())
-        .filter(|rest| !rest.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "{}: the vendored tree is not under {}",
-                tree.display(),
-                api.display()
-            )
-        })?;
-    let mut segments = Vec::new();
-    for part in rest {
-        match part {
-            Component::Normal(name) => segments.push(
-                name.to_str()
-                    .ok_or_else(|| format!("{}: the name is not UTF-8", tree.display()))?,
-            ),
-            _ => {
-                return Err(format!(
-                    "{}: the vendored tree is not under {}",
-                    tree.display(),
-                    api.display()
-                ));
-            }
-        }
-    }
-    Ok(segments.join("/"))
+/// Where `inner` lies under `outer`, compared lexically, as UTF-8 segments; `None` when it does
+/// not, or when the rest holds anything but plain names.
+fn under(outer: &Path, inner: &Path) -> Option<Vec<String>> {
+    let inner = lexical(inner);
+    let rest = inner.strip_prefix(lexical(outer)).ok()?;
+    rest.components()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Checks that the files under `api` whose `whitespace` attribute is unset are exactly
@@ -306,27 +294,24 @@ fn tree_under(api: &Path, tree: &Path) -> Result<String, String> {
 /// `api`. Returns the problems.
 pub fn check(api: &Path, attributes: &Path, tree: &Path, files: &[(&str, &str)]) -> Vec<String> {
     let mut problems = Vec::new();
-    let tree = match tree_under(api, tree) {
-        Ok(tree) => tree,
-        Err(problem) => {
-            problems.push(problem);
-            return problems;
-        }
+    let Some(tree) = under(api, tree)
+        .filter(|segments| !segments.is_empty())
+        .map(|segments| segments.join("/"))
+    else {
+        problems.push(format!(
+            "{}: the vendored tree is not under {}",
+            tree.display(),
+            api.display()
+        ));
+        return problems;
     };
     let mut found = Vec::new();
     if let Err(problem) = walk(api, api, &mut found) {
         problems.push(problem);
         return problems;
     }
-    let sources = match sources(api, attributes, &found, &mut problems) {
-        Ok(sources) => sources,
-        Err(problem) => {
-            problems.push(problem);
-            return problems;
-        }
-    };
-    let prefix = match api_segments(api) {
-        Ok(prefix) => prefix,
+    let (sources, prefix) = match sources(api, attributes, &found, &mut problems) {
+        Ok(read) => read,
         Err(problem) => {
             problems.push(problem);
             return problems;
@@ -464,11 +449,41 @@ mod tests {
     #[test]
     fn a_root_rule_reaches_files_under_api() {
         let root = tree();
-        let pattern = format!("{}/api/proto/*.yaml", root.path().display());
-        set(&root, GITATTRIBUTES, &format!("{pattern} -whitespace\n"));
+        set(&root, GITATTRIBUTES, "api/proto/*.yaml -whitespace\n");
         let problems = run(&root);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("buf.yaml"));
+    }
+
+    #[test]
+    fn root_rules_are_relative_to_the_attributes_file_with_absolute_dotted_arguments() {
+        let root = tree();
+        set(&root, GITATTRIBUTES, "/api/proto/buf.yaml -whitespace\n");
+        let base = root.path().display();
+        let problems = check(
+            Path::new(&format!("{base}/./api/")),
+            Path::new(&format!("{base}/./{GITATTRIBUTES}")),
+            &root.path().join("api").join(TREE),
+            &FILES,
+        );
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("buf.yaml") && problems[0].contains("not vendored"));
+    }
+
+    #[test]
+    fn an_api_outside_the_attributes_directory_fails() {
+        let root = tree();
+        fs::create_dir_all(root.path().join("other")).unwrap();
+        set(&root, "other/.gitattributes", "");
+        let api = root.path().join("api");
+        let problems = check(
+            &api,
+            &root.path().join("other").join(GITATTRIBUTES),
+            &api.join(TREE),
+            &FILES,
+        );
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("is not under"), "{problems:?}");
     }
 
     #[test]
