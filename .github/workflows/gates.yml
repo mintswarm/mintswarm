@@ -1,20 +1,33 @@
 # Runs entries of pipeline.gates.run in .mintswarm/config.yaml, each as its own check named after
-# the gate. A push to master runs every gate. A PR runs only the gates its change can affect:
-# gate-match.py, taken from the PR's base commit so that the change never decides its own selection,
-# matches the paths changed since the merge base against each gate's paths and pipeline.gates.run_all,
-# by the rule of mintswarm-runner tool gate-select, with no Rust build. Unselected gates are dropped
-# from the matrix and listed with their reasons in the job summary; when the base has no
-# gate-match.py or the selection fails, every gate runs. A PR from a mintswarm-glossary/* branch
-# runs none of the gates: its matrix is one entry, no gates: glossary PR, whose job skips every step
-# and succeeds, since an empty matrix would fail the workflow. glossary.yml checks such a PR instead.
-# The gates job succeeds only when the matrix job and every gate job succeeded: it is the one check
-# that stands for the whole run.
+# the gate. A push to master and the daily schedule run every gate. A PR runs only the gates its
+# change can affect, chosen by one of two selectors; the pipeline.gates block of the PR's merge
+# commit picks which. When no gate in it declares crates and it has no crate_inputs, gate-match.py,
+# taken from the PR's base commit so that the change never decides its own selection, matches the
+# paths changed since the merge base against each gate's paths and pipeline.gates.run_all, with no
+# Rust build. Otherwise mintswarm-runner tool gate-select selects, the Rust rule reading the
+# declarations and the crate graph at the merge base, in a clean worktree of it, without the gate
+# result cache. That runner is built from the merge base's sources: it is restored from the Actions
+# cache under the runner-key action's key, and on a miss built at the merge base, with the toolchain
+# and the build each under a step timeout. No run of this workflow saves to the cache; the
+# runner-cache workflow warms it on pushes to master and daily, with the same runner-key action, and
+# any change to the key formula bumps its v1 prefix. Unselected gates are dropped from the matrix,
+# and the job summary lists every gate with its reason and crates. Where a selection leaves
+# {packages} or {lib_packages} in a command, as every full run does, it becomes --workspace; that
+# is the only change made to a command. Every gate runs, with the cause in the summary, when the
+# base has no gate-match.py, there is no merge base, the key, the restore, the toolchain or the
+# build fails, a selector fails, or its document is unusable. A PR from a mintswarm-glossary/*
+# branch runs none of the gates: its matrix is one entry, no gates: glossary PR, whose job skips
+# every step and succeeds, since an empty matrix would fail the workflow. glossary.yml checks such
+# a PR instead. The gates job succeeds only when the matrix job and every gate job succeeded: it is
+# the one check that stands for the whole run.
 name: gates
 
 on:
   pull_request:
   push:
     branches: [master]
+  schedule:
+    - cron: "17 4 * * *"
 
 permissions:
   contents: read
@@ -27,10 +40,11 @@ jobs:
   matrix:
     name: gates-matrix
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     outputs:
       gates: ${{ steps.read.outputs.gates }}
     steps:
+      # The full history: git merge-base, the merge-base worktree and the runner key need it.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -39,8 +53,8 @@ jobs:
         uses: ./.github/actions/yq
         with:
           version: ${{ env.YQ_VERSION }}
-      - name: Read pipeline.gates.run
-        id: read
+      - name: Choose the selector
+        id: route
         env:
           EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
@@ -49,37 +63,202 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gates=$(yq -o=json -I=0 '.pipeline.gates.run // []' .mintswarm/config.yaml)
-          glossary=false
-          if [[ "$HEAD_REF" == mintswarm-glossary/* ]]; then
-            glossary=true
+          # Writes outputs only: a routing problem never fails this step. A malformed block takes the
+          # gate-match route, where the read step's validation names the problem.
+          block="$RUNNER_TEMP/gates-block.json"
+          if ! yq -o=json -I=0 '.pipeline.gates // {}' .mintswarm/config.yaml >"$block"; then
+            echo '{}' >"$block"
           fi
-          # On a PR, keep only the gates the base's gate-match.py selects; anything else runs every gate.
-          everything() {
-            printf '%s\n' "Every gate runs: $1." >>"$GITHUB_STEP_SUMMARY"
-          }
+          selector=gate-match
+          cause=""
+          merge_base=""
+          worktree=""
+          crates=$(jq -r '
+            (if type == "object" then . else {} end) as $b
+            | ([$b.run[]? | select(type == "object" and .crates != null)] | length > 0)
+              or ($b.crate_inputs != null)
+          ' "$block" 2>/dev/null || true)
           if [ "$EVENT" != pull_request ]; then
-            everything "a $EVENT event runs every gate"
-          elif [ "$glossary" = true ]; then
-            :
-          elif ! git show "$BASE_SHA:.mintswarm/dogfood/gate-match.py" >"$RUNNER_TEMP/gate-match.py" 2>/dev/null; then
-            everything "the base commit has no .mintswarm/dogfood/gate-match.py"
-          else
-            merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA" || true)
-            yq -o=json -I=0 '.pipeline.gates // {}' .mintswarm/config.yaml >"$RUNNER_TEMP/gates-block.json"
-            if selection=$(python3 -I "$RUNNER_TEMP/gate-match.py" --gates "$RUNNER_TEMP/gates-block.json" --base "$BASE_SHA" --head "$HEAD_SHA"); then
-              skipped=$(jq -r '.gates[] | select(.run | not) | "- `\(.name)`: \(.reason)"' <<<"$selection")
-              {
-                printf 'Selected %s of %s gates for the paths changed since %s.\n' \
-                  "$(jq '[.gates[] | select(.run)] | length' <<<"$selection")" "$(jq '.gates | length' <<<"$selection")" "$merge_base"
-                if [ -n "$skipped" ]; then
-                  printf '\nSkipped:\n\n%s\n' "$skipped"
-                fi
-              } >>"$GITHUB_STEP_SUMMARY"
-              gates=$(jq -c '[.gates[] | select(.run) | {name, command, timeout}]' <<<"$selection")
-            else
-              everything "the gate selection failed"
+            selector=full
+            cause="a $EVENT event runs every gate"
+          elif [[ "$HEAD_REF" == mintswarm-glossary/* ]]; then
+            selector=glossary
+          elif [ "$crates" = true ]; then
+            selector=runner
+            worktree="$RUNNER_TEMP/merge-base"
+            if ! merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA") || ! git worktree add --detach "$worktree" "$merge_base"; then
+              selector=full
+              cause="no merge base"
+              merge_base=""
+              worktree=""
             fi
+          fi
+          printf 'selector: %s\n' "$selector"
+          {
+            echo "selector=$selector"
+            echo "cause=$cause"
+            echo "merge_base=$merge_base"
+            echo "worktree=$worktree"
+          } >>"$GITHUB_OUTPUT"
+      # The cached-runner chain: each step runs only on the runner route and after every earlier
+      # step of the chain succeeded, and none fails the job; the read step names the first failure
+      # and runs every gate. Nothing here saves to the cache: the runner-cache workflow does.
+      - name: Runner cache key at the merge base
+        id: key
+        if: ${{ steps.route.outputs.selector == 'runner' }}
+        continue-on-error: true
+        uses: ./.github/actions/runner-key
+        with:
+          commit: ${{ steps.route.outputs.merge_base }}
+      - name: Restore the runner from the cache
+        id: restore
+        if: ${{ steps.route.outputs.selector == 'runner' && steps.key.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.key.outputs.key }}
+          path: ${{ steps.key.outputs.path }}
+      - name: Rust toolchain of the merge base
+        id: toolchain
+        if: ${{ steps.route.outputs.selector == 'runner' && steps.key.outcome == 'success' && steps.restore.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        working-directory: ${{ steps.route.outputs.worktree }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustc --version
+          cargo --version
+      - name: Build the runner at the merge base on a cache miss
+        id: build
+        if: ${{ steps.route.outputs.selector == 'runner' && steps.key.outcome == 'success' && steps.restore.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        working-directory: ${{ steps.route.outputs.worktree }}
+        env:
+          RUNNER_PATH: ${{ steps.key.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The target directory is outside the worktree, which tool gate-select requires clean.
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/build/runner-at-base/target"
+          cargo build --locked -p mintswarm-runner
+          install -D -m 0755 "$CARGO_TARGET_DIR/debug/mintswarm-runner" "$GITHUB_WORKSPACE/$RUNNER_PATH"
+      - name: Read pipeline.gates.run
+        id: read
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SELECTOR: ${{ steps.route.outputs.selector }}
+          CAUSE: ${{ steps.route.outputs.cause }}
+          MERGE_BASE: ${{ steps.route.outputs.merge_base }}
+          WORKTREE: ${{ steps.route.outputs.worktree }}
+          KEY: ${{ steps.key.outcome }}
+          RESTORE: ${{ steps.restore.outcome }}
+          TOOLCHAIN: ${{ steps.toolchain.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          HIT: ${{ steps.restore.outputs.cache-hit }}
+          RUNNER_PATH: ${{ steps.key.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          config=$(yq -o=json -I=0 '.pipeline.gates.run // []' .mintswarm/config.yaml)
+          # Every route ends as a selection document, gates[].{name, command, timeout, run, reason,
+          # units}: a selector's, or a full run's, in which every gate runs with the cause as reason.
+          glossary=false
+          selected=false
+          doc=""
+          cause="$CAUSE"
+          since=""
+          selector=none
+          runner="not used"
+          case "$SELECTOR" in
+            glossary)
+              glossary=true
+              ;;
+            gate-match)
+              selector="gate-match.py from the base commit"
+              if ! git show "$BASE_SHA:.mintswarm/dogfood/gate-match.py" >"$RUNNER_TEMP/gate-match.py" 2>/dev/null; then
+                cause="the base commit has no .mintswarm/dogfood/gate-match.py"
+              else
+                since=$(git merge-base "$BASE_SHA" "$HEAD_SHA" || true)
+                if doc=$(python3 -I "$RUNNER_TEMP/gate-match.py" --gates "$RUNNER_TEMP/gates-block.json" --base "$BASE_SHA" --head "$HEAD_SHA"); then
+                  selected=true
+                else
+                  cause="the gate selection failed"
+                fi
+              fi
+              ;;
+            runner)
+              selector="mintswarm-runner tool gate-select from the merge base"
+              since="$MERGE_BASE"
+              if [ "$KEY" != success ]; then
+                cause="the runner cache key could not be computed"
+              elif [ "$RESTORE" != success ]; then
+                cause="the cache restore failed"
+              elif [ "$TOOLCHAIN" != success ]; then
+                cause="the merge base's toolchain could not be installed in 5 minutes"
+              elif [ "$HIT" != true ] && [ "$BUILD" != success ]; then
+                cause="the runner build failed or exceeded 15 minutes"
+              else
+                if [ "$HIT" = true ]; then
+                  runner="restored from the cache"
+                else
+                  runner="built at the merge base on a cache miss"
+                fi
+                echo "merge-base worktree status:"
+                git -C "$WORKTREE" status --porcelain --untracked-files=normal
+                status=0
+                doc=$("$GITHUB_WORKSPACE/$RUNNER_PATH" tool gate-select --base "$BASE_SHA" --head "$HEAD_SHA" --tree "$GITHUB_SHA" --checkout "$WORKTREE" 2>"$RUNNER_TEMP/gate-select.err") || status=$?
+                cat "$RUNNER_TEMP/gate-select.err" >&2
+                if [ "$status" -eq 0 ]; then
+                  selected=true
+                else
+                  cause="tool gate-select exited $status: $(head -n 1 "$RUNNER_TEMP/gate-select.err")"
+                fi
+              fi
+              ;;
+          esac
+          # A selector's document is used only when it is usable; otherwise every gate runs.
+          if [ "$selected" = true ]; then
+            if ! jq -e 'type == "object" and (.gates | type) == "array" and all(.gates[]; type == "object")' <<<"$doc" >/dev/null 2>&1; then
+              cause="the selector printed no valid selection document"
+            elif ! jq -e 'all(.gates[]; .run != true or (.command | type) == "string")' <<<"$doc" >/dev/null; then
+              cause="the selector printed a run gate with no command"
+            elif ! jq -e 'any(.gates[]; .run == true)' <<<"$doc" >/dev/null; then
+              cause="the selection selected no gate"
+            fi
+            if [ -n "$cause" ]; then
+              selected=false
+            fi
+          fi
+          if [ "$selected" != true ]; then
+            doc=$(jq -c --arg cause "$cause" '
+              if type == "array"
+              then {gates: map(if type == "object" then . + {run: true, reason: $cause, units: []} else . end)}
+              else {gates: .} end
+            ' <<<"$config")
+          fi
+          {
+            printf 'Selector: %s.\n' "$selector"
+            printf 'Runner: %s.\n\n' "$runner"
+            if [ "$glossary" = true ]; then
+              printf 'A glossary PR runs no gate: the glossary workflow checks it.\n'
+            elif [ "$selected" = true ]; then
+              printf 'Selected %s of %s gates for the paths changed since %s.\n' \
+                "$(jq '[.gates[] | select(.run == true)] | length' <<<"$doc")" "$(jq '.gates | length' <<<"$doc")" "$since"
+            else
+              printf 'Every gate runs: %s.\n' "$cause"
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          if [ "$glossary" = true ]; then
+            gates="$config"
+          else
+            gates=$(jq -c '
+              if (.gates | type) != "array" then .gates
+              else [.gates[] | if type != "object" then . elif .run == true then {name, command, timeout} else empty end] end
+            ' <<<"$doc")
           fi
           gates=$(jq -c --argjson glossary "$glossary" '
             if type != "array" or length == 0 then error("pipeline.gates.run is missing or empty") else . end
@@ -90,12 +269,27 @@ jobs:
                 | if .name == "gates" then error("gate name gates is reserved for the aggregate job") else . end
                 | if .name == "no gates: glossary PR" and (.skip | not) then error("gate name no gates: glossary PR is reserved for a glossary PR") else . end
                 | if (.command | type) != "string" or .command == "" then error("gate \(.name) has no command") else . end
+                | .command |= gsub("\\{(packages|lib_packages)\\}"; "--workspace")
                 | (.timeout // 1800) as $t
                 | if ($t | type) != "number" or $t <= 0 then error("gate \(.name) has an invalid timeout") else . end
                 | {name, command, timeout: $t, minutes: (($t / 60 | ceil) + 30), skip})
             | ([.[].name] | group_by(.) | map(select(length > 1) | .[0])) as $dups
             | if ($dups | length) > 0 then error("duplicate gate names: \($dups | join(", "))") else . end
           ' <<<"$gates")
+          if [ "$glossary" != true ]; then
+            {
+              printf '\nGates:\n\n'
+              jq -r '
+                .gates[]
+                | ([.units[]? | .crate? | select(. != null)]) as $crates
+                | (if ($crates | length) > 0 then $crates | join(", ")
+                   elif .run != true then "none"
+                   elif (.command | test("\\{(packages|lib_packages)\\}")) then "workspace"
+                   else "not crate-scoped" end) as $c
+                | "- `\(.name)`: \(if .run == true then "ran" else "not affected" end); crates: \($c); \(.reason // "")"
+              ' <<<"$doc"
+            } >>"$GITHUB_STEP_SUMMARY"
+          fi
           echo "gates=$gates" >>"$GITHUB_OUTPUT"
           jq -r '.[].name' <<<"$gates"
 

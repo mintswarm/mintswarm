@@ -1,0 +1,71 @@
+# Keeps a mintswarm-runner built at each master commit in the Actions cache, for the gates
+# workflow's gates-matrix job to restore on a PR whose merge base's pipeline.gates declares crates
+# or crate_inputs: there it runs tool gate-select, the Rust selection rule, built from the merge
+# base's sources. The key and the binary's path come from the runner-key action, which the gates
+# workflow uses too, so both compute the same key for a commit. On a push to master and on the
+# daily schedule the job looks the key up for the pushed commit and, on a miss, builds the runner
+# there and saves it. Caches saved on master are readable from every PR; no PR run saves one. A
+# failure here shows as a failed runner-cache run and never touches the gates workflow, whose PRs
+# then build the runner themselves on a miss. GitHub pauses scheduled workflows in a public
+# repository after 60 days without activity; re-enable this one from the Actions tab.
+name: runner-cache
+
+on:
+  push:
+    branches: [master]
+  schedule:
+    - cron: "17 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-cache
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    name: warm
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # The key reads only objects of github.sha, so the default depth of 1 is enough.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Runner cache key at ${{ github.sha }}
+        id: key
+        uses: ./.github/actions/runner-key
+        with:
+          commit: ${{ github.sha }}
+      - name: Look the runner up in the cache
+        id: lookup
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.key.outputs.key }}
+          path: ${{ steps.key.outputs.path }}
+          lookup-only: true
+      - name: Rust toolchain from rust-toolchain.toml
+        if: ${{ steps.lookup.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustc --version
+          cargo --version
+      - name: Build mintswarm-runner
+        if: ${{ steps.lookup.outputs.cache-hit != 'true' }}
+        env:
+          RUNNER_PATH: ${{ steps.key.outputs.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/build/runner-at-base/target"
+          cargo build --locked -p mintswarm-runner
+          install -D -m 0755 "$CARGO_TARGET_DIR/debug/mintswarm-runner" "$GITHUB_WORKSPACE/$RUNNER_PATH"
+      - name: Save the runner to the cache
+        if: ${{ steps.lookup.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          key: ${{ steps.key.outputs.key }}
+          path: ${{ steps.key.outputs.path }}

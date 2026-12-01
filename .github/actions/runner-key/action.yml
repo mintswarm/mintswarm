@@ -1,0 +1,58 @@
+name: runner-key
+description: >-
+  The Actions cache key and the fixed path of a mintswarm-runner built at a commit, shared by the
+  gates workflow, which restores it, and the runner-cache workflow, which saves it. The key hashes
+  the git object ids of the runner's build inputs at the commit, so it needs no checkout of it.
+inputs:
+  commit:
+    description: The full id of the commit the runner is built from.
+    required: true
+outputs:
+  key:
+    description: mintswarm-runner-v1-<os>-<arch>-<image>-<sha256 of the build inputs' object ids>.
+    value: ${{ steps.key.outputs.key }}
+  path:
+    description: >-
+      The binary's path relative to the workspace. actions/cache versions an entry by its path, so
+      the restore and the save use this same string.
+    value: ${{ steps.key.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - name: Runner cache key at ${{ inputs.commit }}
+      id: key
+      env:
+        COMMIT: ${{ inputs.commit }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        # The formula: one line per build input, in this order, `<path> <object id>` for a path the
+        # commit holds and `<path>` alone for one it does not, hashed with sha256sum; the key adds
+        # the OS, the architecture and the hosted image. Any change to it (the paths, their order,
+        # the line format or the key's fields) bumps the v1 prefix, so that no entry saved under the
+        # old formula matches the new one.
+        if [ -z "${ImageOS:-}" ]; then
+          echo "runner-key: ImageOS is empty" >&2
+          exit 1
+        fi
+        if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$(git rev-parse --verify --quiet "$COMMIT^{commit}" || true)" != "$COMMIT" ]; then
+          echo "runner-key: $COMMIT is not a full commit id" >&2
+          exit 1
+        fi
+        inputs=(Cargo.toml Cargo.lock rust-toolchain.toml .cargo crates api/proto defaults/activity/rules.yaml packaging)
+        lines=""
+        for path in "${inputs[@]}"; do
+          if id=$(git rev-parse --verify --quiet "$COMMIT:$path"); then
+            lines+="$path $id"$'\n'
+          else
+            lines+="$path"$'\n'
+          fi
+        done
+        hash=$(printf '%s' "$lines" | sha256sum | cut -d ' ' -f 1)
+        printf '%s' "$lines"
+        key="mintswarm-runner-v1-$RUNNER_OS-$RUNNER_ARCH-$ImageOS-$hash"
+        echo "key: $key"
+        {
+          echo "key=$key"
+          echo "path=build/runner-at-base/bin/mintswarm-runner"
+        } >>"$GITHUB_OUTPUT"
