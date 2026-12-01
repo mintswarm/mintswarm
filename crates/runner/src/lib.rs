@@ -8,7 +8,8 @@
 //! [`tool::msw_vcs`], the port of the `msw-vcs` shim, and [`tool::plan_floor`] and
 //! [`tool::plan_decision`], the ports of `plan-approval/floor.py` and `decision.py`. It also
 //! embeds the default activity rules, [`activity`]. The runner directory, the directory the
-//! runner is started in, is joined, opened and given a service file by [`runner_dir`].
+//! runner is started in, is joined, opened and given a service file by [`runner_dir`]. The gate
+//! result cache's store, which `tool gate-select` reads, is [`gate_cache`].
 
 /// What stays on the runner whoever owns the job loop.
 pub mod exec {
@@ -18,6 +19,8 @@ pub mod exec {
 }
 
 pub mod activity;
+
+pub mod gate_cache;
 
 pub mod harness;
 
