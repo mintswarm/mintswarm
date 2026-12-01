@@ -61,7 +61,7 @@ mintswarm/
 │   │   └── migrations/     # append-only SQL migrations
 │   ├── server/             # `mintswarm-server` binary
 │   ├── board/              # read-only departures board service
-│   ├── runner/             # `mintswarm-runner` daemon, `tool pr-labels`, `tool gate-select`, `tool gate-paths`
+│   ├── runner/             # `mintswarm-runner` daemon, `tool pr-labels`, `tool gate-select`, `tool gate-launch`, `tool gate-paths`
 │   ├── console-mcp/        # console MCP server (library)
 │   └── cli/                # `mintswarm` CLI binary
 │
