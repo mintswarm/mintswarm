@@ -1,9 +1,11 @@
 //! `mintswarm-runner tool report-gates`: writes a gates round's results in the further report
 //! formats the repository asks for, each converted from the round's CTRF report. It runs no gate.
 //!
+//! ```text
 //! report-gates --config PATH          convert gates.ctrf.json into every configured format
 //! report-gates --check --config PATH  print the configured formats; converts nothing
 //! report-gates --clean                delete the reports of an earlier round; reads no config
+//! ```
 //!
 //! Paths are relative to the working directory, the worktree root, and `--config` is resolved
 //! against it. Outputs are under `.mintswarm/job/outputs/` ([`OUTPUTS`]).
