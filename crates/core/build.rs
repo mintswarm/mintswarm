@@ -14,6 +14,7 @@ use std::process::ExitCode;
 mod tree;
 
 fn main() -> ExitCode {
+    // gate-inputs: none
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.join("migrations");
     println!("cargo:rerun-if-changed=build.rs");

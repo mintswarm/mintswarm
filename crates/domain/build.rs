@@ -29,6 +29,7 @@ const ENUM: &str = "mintswarm.runner.v1.ArtefactKind";
 const OPTION: &str = "mintswarm.runner.v1.artefact_class";
 
 fn main() -> ExitCode {
+    // gate-inputs: api/proto/**
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.join("../../api/proto");
     println!("cargo:rerun-if-changed={}", root.join(PROTO).display());

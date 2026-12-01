@@ -19,6 +19,7 @@ const ESCALATED: &str = "escalated";
 const LATER_VALUE: &str = "a value added later";
 
 fn manifest_dir() -> PathBuf {
+    // gate-inputs: none
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 

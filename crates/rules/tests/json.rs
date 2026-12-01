@@ -231,6 +231,7 @@ fn valid_documents_read_as_python_reads_them() {
 }
 
 fn manifest() -> PathBuf {
+    // gate-inputs: none
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 

@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 fn manifest_dir() -> &'static Path {
+    // gate-inputs: none
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 

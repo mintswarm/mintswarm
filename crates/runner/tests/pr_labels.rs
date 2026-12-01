@@ -356,6 +356,7 @@ fn unresolvable_head_exits_2() {
 /// `tool pr-labels` itself uses no network client, and the manifest names no other.
 #[test]
 fn pr_labels_uses_no_network_dependency() {
+    // gate-inputs: none
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let manifest = fs::read_to_string(dir.join("Cargo.toml")).expect("the manifest is read");
     for name in ["reqwest", "hyper", "ureq", "octocrab"] {

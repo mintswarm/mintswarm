@@ -33,6 +33,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn no_source_names_the_keeper_config() {
+    // gate-inputs: none
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = root.join("src").join("config.rs");
     let mut paths = vec![root.join("Cargo.toml")];
