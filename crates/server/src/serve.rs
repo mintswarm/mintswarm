@@ -184,10 +184,10 @@ pub enum Report {
     QueueWaiting(String),
     /// The plane executor reported an event.
     Executor {
-        /// What happened: `queue_failed`, `listen_failed`, `revoked`, `overdue`, `panicked`,
-        /// `stale`, `failed` or `exhausted`.
+        /// What happened: `queue_failed`, `listen_failed`, `timed_out`, `revoked`, `overdue`,
+        /// `panicked`, `stale`, `failed` or `exhausted`.
         event: &'static str,
-        /// The executor's step, for `queue_failed`.
+        /// The executor's step, for `queue_failed` and `timed_out`.
         step: Option<&'static str>,
         /// The job, when the event is about one.
         job: Option<String>,
@@ -216,6 +216,7 @@ impl Report {
             ExecutorReport::ListenFailed(error) => {
                 event("listen_failed", None, None, Some(chain(*error)))
             }
+            ExecutorReport::TimedOut(step) => event("timed_out", Some(step.as_str()), None, None),
             ExecutorReport::Aborted { job, revoked } => event(
                 if *revoked { "revoked" } else { "overdue" },
                 None,
@@ -1271,7 +1272,7 @@ mod tests {
 
     #[test]
     fn each_executor_and_queue_report_is_one_json_line_with_its_keys() {
-        use mintswarm_core::executor::ExecutorReport;
+        use mintswarm_core::executor::{ExecutorReport, Step};
         use mintswarm_domain::ids::JobId;
         use mintswarm_domain::job::AttemptOutcome;
         use mintswarm_domain::queue::RetryDecision;
@@ -1288,6 +1289,10 @@ mod tests {
                     revoked: true,
                 }),
                 serde_json::json!({ "executor": "revoked", "job": "7" }),
+            ),
+            (
+                Report::executor(&ExecutorReport::TimedOut(Step::Renew)),
+                serde_json::json!({ "executor": "timed_out", "step": "renew" }),
             ),
             (
                 Report::executor(&ExecutorReport::Exhausted(&job)),

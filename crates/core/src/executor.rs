@@ -11,14 +11,20 @@
 //!   kind's [`Retries`]; a [`Fenced::Stale`] answer means another holder owns the job, and is
 //!   reported and dropped.
 //! - **Renewer.** Every [`Timings::renew`] it renews every running lease without the lock. A
-//!   revoked fence aborts its handler at once. A job whose renewals have failed for longer than
-//!   `lease − renew` is aborted too, before another instance can take it over once its lease
-//!   lapses, so two instances never run one job at once.
+//!   revoked fence aborts its handler at once. A renewal that has not answered within
+//!   [`Timings::renew`] is given up and counts as failed, so a hanging call never holds up the
+//!   next one.
+//! - **Overdue watch.** On a timer of its own, independent of the renewals, it aborts each job
+//!   that has gone `lease − renew` without a successful renewal, at that deadline, before
+//!   another instance can take it over once its lease lapses. Two instances never run one job
+//!   at once, even when the renewals hang.
 //! - **Expiry tick.** Every [`Timings::expiry_tick`] it takes back every expired lease, whoever
 //!   held it, and reports each job the lost attempt exhausted.
 //! - **Attempt-log pruning.** At start it plans the plane-wide `prune_attempts` job once: a
 //!   duplicate coalesce key means another instance has already planned it. Its handler is in
-//!   [`prune`].
+//!   [`prune`]. No escalation can be raised for a plane-wide job, so when its retries run out
+//!   the executor re-opens it for its next run instead, [`PRUNE_INTERVAL`] later: when it fails
+//!   the job for the last time, when an expiry reports an exhausted job, and, at once, at start.
 //!
 //! Dropping the [`PlaneExecutor`] aborts every task, handlers included; an aborted job's lease
 //! lapses and the expiry pass of any instance takes it back as `lost`.
@@ -47,6 +53,8 @@ use tokio_postgres::Config;
 use uuid::Uuid;
 
 use crate::queue::{PgJobQueue, PgJobQueueError};
+
+use self::prune::PRUNE_INTERVAL;
 
 /// The coalesce key of the one `prune_attempts` job.
 pub const PRUNE_ATTEMPTS_KEY: &str = "prune_attempts";
@@ -157,6 +165,9 @@ pub enum ExecutorReport<'a> {
     },
     /// The notification connection failed; the take loop polls until it is open again.
     ListenFailed(&'a tokio_postgres::Error),
+    /// A queue call did not answer in time and was given up; the step is tried again on its
+    /// next pass.
+    TimedOut(Step),
     /// A job's lease was revoked, or not renewed in time, and its handler aborted.
     Aborted {
         /// The job.
@@ -258,6 +269,7 @@ impl PlaneExecutor {
         }));
         tasks.spawn(take_loop(Arc::clone(&shared), Arc::clone(&notify)));
         tasks.spawn(renew_loop(Arc::clone(&shared)));
+        tasks.spawn(overdue_loop(Arc::clone(&shared)));
         tasks.spawn(expiry_loop(shared));
         Self { holder, tasks }
     }
@@ -282,8 +294,8 @@ pub fn prune_attempts_job() -> NewJob {
     }
 }
 
-/// Plans the `prune_attempts` job unless a job already holds its key, trying again every
-/// `poll` until the queue answers.
+/// Plans the `prune_attempts` job unless a job already holds its key, and re-opens it at once
+/// when it holds it exhausted, trying again every `poll` until the queue answers.
 async fn plan_prune(shared: &Shared) {
     loop {
         match shared
@@ -291,7 +303,12 @@ async fn plan_prune(shared: &Shared) {
             .insert(vec![prune_attempts_job()], Vec::new())
             .await
         {
-            Ok(_) | Err(PgJobQueueError::DuplicateCoalesceKey(_)) => return,
+            Ok(_) => return,
+            Err(PgJobQueueError::DuplicateCoalesceKey(_)) => {
+                if repeat_exhausted_prune(shared, Duration::ZERO).await {
+                    return;
+                }
+            }
             Err(error) => {
                 (shared.report)(&ExecutorReport::QueueFailed {
                     step: Step::Plan,
@@ -300,6 +317,27 @@ async fn plan_prune(shared: &Shared) {
             }
         }
         tokio::time::sleep(shared.timings.poll).await;
+    }
+}
+
+/// Re-opens the `prune_attempts` job, `after` from the plane's clock, when its retries have run
+/// out, as no escalation can be raised for it. Returns false, after reporting, when the queue
+/// failed.
+async fn repeat_exhausted_prune(shared: &Shared, after: Duration) -> bool {
+    let retries = shared.retries.for_kind(Kind::Job(JobKind::PruneAttempts));
+    match shared
+        .queue
+        .repeat_exhausted(PRUNE_ATTEMPTS_KEY, retries, after)
+        .await
+    {
+        Ok(_) => true,
+        Err(error) => {
+            (shared.report)(&ExecutorReport::QueueFailed {
+                step: Step::Plan,
+                error: &error,
+            });
+            false
+        }
     }
 }
 
@@ -436,11 +474,18 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                 .fail(fence, outcome, Value::Null, retries)
                 .await
             {
-                Ok(Fenced::Accepted(decision)) => (shared.report)(&ExecutorReport::Failed {
-                    job: &id,
-                    outcome,
-                    decision,
-                }),
+                Ok(Fenced::Accepted(decision)) => {
+                    (shared.report)(&ExecutorReport::Failed {
+                        job: &id,
+                        outcome,
+                        decision,
+                    });
+                    if decision == RetryDecision::Escalate
+                        && kind == Kind::Job(JobKind::PruneAttempts)
+                    {
+                        repeat_exhausted_prune(&shared, PRUNE_INTERVAL).await;
+                    }
+                }
                 Ok(Fenced::Stale) => (shared.report)(&ExecutorReport::Stale(&id)),
                 Err(error) => (shared.report)(&ExecutorReport::QueueFailed {
                     step: Step::Fail,
@@ -451,8 +496,7 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
     }
 }
 
-/// Renews every running lease each `timings.renew`, aborting each job whose fence is revoked
-/// or whose lease has not been renewed for `lease − renew`.
+/// Renews every running lease each `timings.renew`, aborting each job whose fence is revoked.
 async fn renew_loop(shared: Arc<Shared>) {
     let mut ticks = tokio::time::interval(shared.timings.renew);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -463,48 +507,65 @@ async fn renew_loop(shared: Arc<Shared>) {
     }
 }
 
-/// One renewal of every running lease.
+/// One renewal of every running lease, given up after `timings.renew`.
 async fn renew_pass(shared: &Shared) {
     let fences: Vec<Fence> = lock(&shared.running)
         .values()
         .map(|running| running.fence.clone())
         .collect();
-    if !fences.is_empty() {
-        let sent = Instant::now();
-        match shared
-            .queue
-            .renew(fences.clone(), shared.timings.lease)
-            .await
-        {
-            Ok(revoked) => {
-                let revoked: Vec<String> =
-                    revoked.into_iter().map(|fence| fence.attempt.0).collect();
-                let mut running = lock(&shared.running);
-                for fence in &fences {
-                    if revoked.contains(&fence.attempt.0) {
-                        continue;
-                    }
-                    if let Some(job) = running.get_mut(&fence.attempt.0) {
-                        job.held_since = job.held_since.max(sent);
-                    }
+    if fences.is_empty() {
+        return;
+    }
+    let sent = Instant::now();
+    let renewal = tokio::time::timeout(
+        shared.timings.renew,
+        shared.queue.renew(fences.clone(), shared.timings.lease),
+    );
+    match renewal.await {
+        Ok(Ok(revoked)) => {
+            let revoked: Vec<String> = revoked.into_iter().map(|fence| fence.attempt.0).collect();
+            let mut running = lock(&shared.running);
+            for fence in &fences {
+                if revoked.contains(&fence.attempt.0) {
+                    continue;
                 }
-                for attempt in revoked {
-                    if let Some(job) = running.remove(&attempt) {
-                        job.task.abort();
-                        (shared.report)(&ExecutorReport::Aborted {
-                            job: &job.job,
-                            revoked: true,
-                        });
-                    }
+                if let Some(job) = running.get_mut(&fence.attempt.0) {
+                    job.held_since = job.held_since.max(sent);
                 }
             }
-            Err(error) => (shared.report)(&ExecutorReport::QueueFailed {
-                step: Step::Renew,
-                error: &error,
-            }),
+            for attempt in revoked {
+                if let Some(job) = running.remove(&attempt) {
+                    job.task.abort();
+                    (shared.report)(&ExecutorReport::Aborted {
+                        job: &job.job,
+                        revoked: true,
+                    });
+                }
+            }
         }
+        Ok(Err(error)) => (shared.report)(&ExecutorReport::QueueFailed {
+            step: Step::Renew,
+            error: &error,
+        }),
+        Err(_) => (shared.report)(&ExecutorReport::TimedOut(Step::Renew)),
     }
-    abort_overdue(shared);
+}
+
+/// Aborts each running job at its deadline, `lease − renew` after its last successful
+/// renewal, on a timer of its own, so a renewal that hangs never delays an abort. It wakes at
+/// the earliest deadline, and at least every `timings.renew` to see jobs taken since.
+async fn overdue_loop(shared: Arc<Shared>) {
+    let deadline = shared.timings.renew_deadline();
+    loop {
+        let latest = Instant::now() + shared.timings.renew;
+        let next = lock(&shared.running)
+            .values()
+            .map(|job| job.held_since + deadline)
+            .min()
+            .map_or(latest, |earliest| earliest.min(latest));
+        tokio::time::sleep_until(next).await;
+        abort_overdue(&shared);
+    }
 }
 
 /// Aborts every job whose lease has gone `lease − renew` without a successful renewal.
@@ -513,7 +574,7 @@ fn abort_overdue(shared: &Shared) {
     let mut running = lock(&shared.running);
     let overdue: Vec<String> = running
         .iter()
-        .filter(|(_, job)| job.held_since.elapsed() > deadline)
+        .filter(|(_, job)| job.held_since.elapsed() >= deadline)
         .map(|(attempt, _)| attempt.clone())
         .collect();
     for attempt in overdue {
@@ -538,11 +599,17 @@ async fn expiry_loop(shared: Arc<Shared>) {
         ticks.tick().await;
         match shared.queue.expire(shared.retries.clone()).await {
             Ok(expired) => {
+                let mut exhausted = false;
                 for expired in expired
                     .iter()
                     .filter(|expired| expired.expiry == Expiry::Exhausted)
                 {
                     (shared.report)(&ExecutorReport::Exhausted(&expired.job));
+                    exhausted = true;
+                }
+                // The exhausted job may be `prune_attempts`, which no escalation can restart.
+                if exhausted {
+                    repeat_exhausted_prune(&shared, PRUNE_INTERVAL).await;
                 }
             }
             Err(error) => (shared.report)(&ExecutorReport::QueueFailed {

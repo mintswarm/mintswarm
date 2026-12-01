@@ -1261,7 +1261,21 @@ async fn repeat_after_reopens_the_job_with_a_delayed_not_before() {
         .await
         .unwrap()
         .remove(0);
+    // One counted failure first, so that the repeat has a count to reset.
+    let failed = take(&queue, 1, LEASE).await.remove(0);
+    queue
+        .fail(failed.fence, AttemptOutcome::Failed, Value::Null, RETRIES)
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET not_before = now() WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .unwrap();
     let taken = take(&queue, 1, LEASE).await.remove(0);
+    assert_eq!(taken.job.attempts, 1);
     let repeat = Duration::from_secs(3600);
     let before = queue.plane_time().await.unwrap();
     queue
@@ -1280,7 +1294,8 @@ async fn repeat_after_reopens_the_job_with_a_delayed_not_before() {
     assert_eq!(status(&admin, &id).await, "open");
     let row = admin
         .query_one(
-            "SELECT not_before, rerun, lease_holder FROM mintswarm.jobs WHERE id = $1",
+            "SELECT not_before, rerun, lease_holder, attempts FROM mintswarm.jobs \
+             WHERE id = $1",
             &[&key(&id)],
         )
         .await
@@ -1289,11 +1304,87 @@ async fn repeat_after_reopens_the_job_with_a_delayed_not_before() {
     assert!(not_before >= before + repeat && not_before <= after + repeat);
     assert!(!row.get::<_, bool>(1));
     assert_eq!(row.get::<_, Option<String>>(2), None);
+    assert_eq!(
+        row.get::<_, i32>(3),
+        0,
+        "the repeat resets the counted failures"
+    );
     assert!(
         take(&queue, 1, LEASE).await.is_empty(),
         "not before the delay"
     );
-    assert_eq!(attempt_rows(&admin, &id).await, 1);
+    assert_eq!(attempt_rows(&admin, &id).await, 2);
+}
+
+#[tokio::test]
+async fn repeat_exhausted_reopens_only_an_exhausted_failure() {
+    let (_db, queue, admin) = setup().await;
+    let twice = Retries {
+        max_attempts: 2,
+        ..RETRIES
+    };
+    let id = queue
+        .coalesce(keyed(1, JobKind::Evaluate, "k", json!({})))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let after = Duration::from_secs(3600);
+    assert_eq!(
+        queue.repeat_exhausted("k", twice, after).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        queue.repeat_exhausted("none", twice, after).await.unwrap(),
+        None
+    );
+
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    queue
+        .fail(taken.fence, AttemptOutcome::Failed, Value::Null, twice)
+        .await
+        .unwrap();
+    assert_eq!(status(&admin, &id).await, "failed");
+    assert_eq!(
+        queue.repeat_exhausted("k", twice, after).await.unwrap(),
+        None,
+        "a failure with retries left is the backoff's"
+    );
+
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET not_before = now() WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .unwrap();
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    let decision = queue
+        .fail(taken.fence, AttemptOutcome::Failed, Value::Null, twice)
+        .await
+        .unwrap();
+    assert_eq!(decision, Fenced::Accepted(RetryDecision::Escalate));
+    let before = queue.plane_time().await.unwrap();
+    assert_eq!(
+        queue.repeat_exhausted("k", twice, after).await.unwrap(),
+        Some(id.clone())
+    );
+    let now = queue.plane_time().await.unwrap();
+    let row = admin
+        .query_one(
+            "SELECT status, attempts, not_before FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "open");
+    assert_eq!(row.get::<_, i32>(1), 0);
+    let not_before: SystemTime = row.get(2);
+    assert!(not_before >= before + after && not_before <= now + after);
+    assert!(
+        take(&queue, 1, LEASE).await.is_empty(),
+        "not before `after`"
+    );
 }
 
 #[tokio::test]

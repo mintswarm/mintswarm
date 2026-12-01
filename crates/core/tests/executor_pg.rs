@@ -1,6 +1,7 @@
 //! The plane executor against a real database: lease expiry, mutual exclusion between
-//! instances, cancellation on a revoked lease, `not_before`, attempt-log pruning and the one
-//! `prune_attempts` job, and the job queue's opening once the leader has migrated.
+//! instances, cancellation on a revoked lease and on renewals that hang, `not_before`,
+//! attempt-log pruning, the one `prune_attempts` job and its re-opening once exhausted, and the
+//! job queue's opening once the leader has migrated.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -23,11 +24,13 @@ use mintswarm_core::plane;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
-use mintswarm_domain::job::{Executor, JobKind, WorkItemKind};
+use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, WorkItemKind};
 use mintswarm_domain::queue::{
-    Holder, Job, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, RetrySettings, TakeFilter,
+    Holder, Job, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, Retries, RetrySettings,
+    TakeFilter,
 };
 use serde_json::json;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_postgres::{Client, NoTls};
 
@@ -88,11 +91,21 @@ fn queue_on(db: &TestDatabase) -> PgJobQueue {
 
 /// Starts an executor on `db` with `handlers`, the default retries and `timings`.
 fn executor(db: &TestDatabase, handlers: Handlers, timings: Timings) -> PlaneExecutor {
+    executor_with(db, handlers, RetrySettings::default(), timings)
+}
+
+/// Starts an executor on `db` with `handlers`, `retries` and `timings`.
+fn executor_with(
+    db: &TestDatabase,
+    handlers: Handlers,
+    retries: RetrySettings,
+    timings: Timings,
+) -> PlaneExecutor {
     PlaneExecutor::start(
         queue_on(db),
         db.config().clone(),
         handlers,
-        RetrySettings::default(),
+        retries,
         timings,
         |_: &ExecutorReport<'_>| {},
     )
@@ -371,6 +384,122 @@ impl PlaneJobHandler for ClockAtEntry {
     }
 }
 
+/// Signals when its run starts, then blocks until dropped and signals the drop.
+#[derive(Clone)]
+struct SignalsDrop {
+    started: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    dropped: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+/// Sends on its channel when dropped.
+struct SendOnDrop(Option<oneshot::Sender<()>>);
+
+impl Drop for SendOnDrop {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
+impl PlaneJobHandler for SignalsDrop {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        let this = self.clone();
+        Box::pin(async move {
+            let _guard = SendOnDrop(this.dropped.lock().expect("unpoisoned").take());
+            if let Some(started) = this.started.lock().expect("unpoisoned").take() {
+                let _ = started.send(());
+            }
+            std::future::pending::<()>().await;
+            Ok(Done::default())
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_lease_whose_renewals_hang_is_abandoned_before_it_lapses() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    // A lease of 2 s, so the handler is due to be dropped 500 ms before the lease lapses; expiry
+    // is left out, so nothing but the overdue watch can end the run.
+    let timings = Timings {
+        lease: Duration::from_secs(2),
+        renew: Duration::from_millis(500),
+        expiry_tick: Duration::from_secs(3600),
+        ..TIMINGS
+    };
+    let (started, on_start) = oneshot::channel();
+    let (dropped, on_drop) = oneshot::channel();
+    let handler = SignalsDrop {
+        started: Arc::new(Mutex::new(Some(started))),
+        dropped: Arc::new(Mutex::new(Some(dropped))),
+    };
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let _executor = PlaneExecutor::start(
+        queue_on(&db),
+        db.config().clone(),
+        effect_handlers(handler),
+        RetrySettings::default(),
+        timings,
+        {
+            let reports = Arc::clone(&reports);
+            move |report: &ExecutorReport<'_>| {
+                let line = match report {
+                    ExecutorReport::Aborted { revoked, .. } => format!("aborted revoked={revoked}"),
+                    ExecutorReport::TimedOut(step) => format!("timed_out {}", step.as_str()),
+                    _ => return,
+                };
+                reports.lock().expect("unpoisoned").push(line);
+            }
+        },
+    );
+    let id = queue
+        .insert(vec![effect(1)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    tokio::time::timeout(DEADLINE, on_start)
+        .await
+        .expect("the run starts")
+        .expect("the handler signals");
+
+    // Holding the job's row makes every renewal hang until the transaction ends.
+    admin.batch_execute("BEGIN").await.unwrap();
+    let lapses: SystemTime = scalar(
+        &admin,
+        "SELECT lease_expires_at FROM mintswarm.jobs WHERE id = $1 FOR UPDATE",
+        &[&key(&id)],
+    )
+    .await;
+    tokio::time::timeout(DEADLINE, on_drop)
+        .await
+        .expect("the run is dropped while the renewals hang")
+        .expect("the handler signals");
+    let now: SystemTime = scalar(&admin, "SELECT clock_timestamp()", &[]).await;
+    assert!(
+        now < lapses,
+        "dropped at {now:?}, the lease lapsed at {lapses:?}"
+    );
+    let status: String = scalar(
+        &admin,
+        "SELECT status FROM mintswarm.jobs WHERE id = $1",
+        &[&key(&id)],
+    )
+    .await;
+    assert_eq!(status, "leased");
+    admin.batch_execute("ROLLBACK").await.unwrap();
+
+    let reports = reports.lock().expect("unpoisoned").clone();
+    assert!(
+        reports.contains(&"aborted revoked=false".to_owned()),
+        "{reports:?}"
+    );
+    assert!(
+        reports.contains(&"timed_out renew".to_owned()),
+        "{reports:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_delayed_job_waits_for_not_before() {
     let (db, admin) = setup().await;
@@ -496,6 +625,89 @@ async fn prune_attempts_deletes_old_rows_and_requeues_itself() {
         not_before.duration_since(due).unwrap()
     };
     assert!(gap < Duration::from_secs(60), "{gap:?}");
+}
+
+/// Fails every run.
+struct AlwaysFails;
+
+impl PlaneJobHandler for AlwaysFails {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        Box::pin(async { Err(AttemptOutcome::Failed) })
+    }
+}
+
+/// The status, counted failures and `not_before` of the one `prune_attempts` job.
+async fn prune_job(admin: &Client) -> (String, i32, SystemTime) {
+    let row = admin
+        .query_one(
+            "SELECT status, attempts, not_before FROM mintswarm.jobs \
+             WHERE kind = 'prune_attempts'",
+            &[],
+        )
+        .await
+        .expect("one prune_attempts job");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+#[tokio::test]
+async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let mut handlers = Handlers::new();
+    handlers.insert(Kind::Job(JobKind::PruneAttempts), Arc::new(AlwaysFails));
+    let mut retries = RetrySettings::default();
+    retries.by_kind.insert(
+        JobKind::PruneAttempts,
+        Retries {
+            max_attempts: 1,
+            backoff_seconds: 30,
+        },
+    );
+    let executor = executor_with(&db, handlers, retries.clone(), TIMINGS);
+    until("the failed run", async || {
+        scalar::<i64>(
+            &admin,
+            "SELECT count(*) FROM mintswarm.job_attempts \
+             WHERE kind = 'prune_attempts' AND outcome = 'failed'",
+            &[],
+        )
+        .await
+            == 1
+    })
+    .await;
+    until("the re-opening", async || {
+        prune_job(&admin).await.0 == "open"
+    })
+    .await;
+    let (_, attempts, not_before) = prune_job(&admin).await;
+    assert_eq!(attempts, 0);
+    let due = queue.plane_time().await.unwrap() + PRUNE_INTERVAL;
+    let gap = if due > not_before {
+        due.duration_since(not_before).unwrap()
+    } else {
+        not_before.duration_since(due).unwrap()
+    };
+    assert!(gap < Duration::from_secs(60), "{gap:?}");
+    drop(executor);
+
+    // An exhausted job left from before, here by an instance that stopped before re-opening
+    // it, is re-opened at once at start.
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1 \
+             WHERE kind = 'prune_attempts'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let _restarted = executor_with(&db, Handlers::new(), retries, TIMINGS);
+    until("the re-opening at start", async || {
+        prune_job(&admin).await.0 == "open"
+    })
+    .await;
+    let (_, attempts, not_before) = prune_job(&admin).await;
+    assert_eq!(attempts, 0);
+    assert!(not_before <= queue.plane_time().await.unwrap());
 }
 
 async fn prune_jobs(admin: &Client) -> i64 {

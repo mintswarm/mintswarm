@@ -224,6 +224,30 @@ impl PgJobQueue {
         from_bigint(get(&row, 0)?, "pruned rows")
     }
 
+    /// Re-opens the job holding coalesce key `key` when it is `failed` and `retries` reads it
+    /// as exhausted: `attempts` goes back to 0 and it is not ready until `after` past the
+    /// plane's clock, as a completion with `repeat_after` re-opens it. Returns its id, or `None`
+    /// when no job holds the key or the holder is not an exhausted failure. This keeps a
+    /// plane-wide service job, which no escalation can be raised for, running.
+    pub async fn repeat_exhausted(
+        &self,
+        key: &str,
+        retries: Retries,
+        after: Duration,
+    ) -> Result<Option<JobId>, PgJobQueueError> {
+        let max_attempts = i64::from(retries.max_attempts);
+        self.locked(async |tx| {
+            let row = tx
+                .query_opt(
+                    sql::REPEAT_EXHAUSTED,
+                    &[&key, &max_attempts, &seconds(after)],
+                )
+                .await?;
+            row.map(|row| get::<i64>(&row, 0).map(job_id)).transpose()
+        })
+        .await
+    }
+
     /// Runs `body` in one [`LockedTx`]: the prologue, the lock as the first statement that
     /// reads or writes, the clock reading the body stamps with, the body, the notification, and
     /// the commit, in that order.

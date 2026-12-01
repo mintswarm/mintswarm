@@ -553,9 +553,10 @@ pub struct Successors {
     pub jobs: Vec<NewJob>,
     /// The edges to insert.
     pub edges: Vec<NewEdge>,
-    /// When set, the completed job is not deleted but re-opened, with the same id and key, and
-    /// is not ready until this long after the store's clock: a job that plans itself again,
-    /// such as `prune_attempts`. A `rerun` takes precedence and re-opens the job at once.
+    /// When set, the completed job is not deleted but re-opened, with the same id and key and
+    /// its counted failures, `attempts`, reset to 0, and is not ready until this long after the
+    /// store's clock: a job that plans itself again, such as `prune_attempts`. A `rerun` takes
+    /// precedence and re-opens the job at once.
     pub repeat_after: Option<Duration>,
 }
 
@@ -758,10 +759,11 @@ pub trait JobQueue: Send + Sync {
     /// Ends the fenced attempt in one transaction: inserts `successors` as [`JobQueue::insert`]
     /// does, then ends the job. When `rerun` is set the job re-opens at once, with `rerun`
     /// cleared; otherwise, when `successors.repeat_after` is set, it re-opens with the same id
-    /// and key and `not_before` that long after the store's clock; otherwise it is deleted with
-    /// its edges, its work item too when it was the item's last job, and every job it left with
-    /// no blocker gets a new `open_since`. The attempt is logged with `outcome` and `usage`.
-    /// Returns the successors' ids, in order.
+    /// and key, `attempts` reset to 0 and `not_before` that long after the store's clock, so
+    /// each repeat starts with all its retries; otherwise it is deleted with its edges, its work
+    /// item too when it was the item's last job, and every job it left with no blocker gets a
+    /// new `open_since`. The attempt is logged with `outcome` and `usage`. Returns the
+    /// successors' ids, in order.
     ///
     /// The successors are written before the job is deleted, so a job they block, such as a work
     /// item's `release`, is never left with no blocker in between.

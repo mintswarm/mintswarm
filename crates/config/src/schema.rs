@@ -14,13 +14,13 @@
 //!
 //! The stage settings sit under `pipeline`, which holds two kinds of key: the shared keys
 //! `agent`, `clear`, `reviewers`, `non_production` and `retries`, owned by no stage, and one
-//! optional block
-//! per [`Stage`], keyed by [`Stage::name`]. A block is a mapping or null, null reading as an
-//! empty block that is present. Each block allows `agent`, which falls back key by key to
-//! `pipeline.agent`, and the stage's own keys, which `block_keys` gives: `pipeline.design.store`,
-//! `pipeline.plan.approval`, `pipeline.gates.*`, `pipeline.review.{max_rounds,dependencies}` and
-//! `pipeline.landing.*`. `pipeline.plan.approval` is required, and `pipeline.review.max_rounds`
-//! is required whenever `pipeline.review` is present.
+//! optional block per [`Stage`], keyed by [`Stage::name`]. A block is a mapping or null, null
+//! reading as an empty block that is present. Each block allows `agent`, which falls back key by
+//! key to `pipeline.agent`, and the stage's own keys, which `block_keys` gives:
+//! `pipeline.design.store`, `pipeline.plan.approval`, `pipeline.gates.*`,
+//! `pipeline.review.{max_rounds,dependencies}` and `pipeline.landing.*`. `pipeline.plan.approval`
+//! is required, and `pipeline.review.max_rounds` is required whenever `pipeline.review` is
+//! present.
 //!
 //! The loader is stricter than the dogfood tools. They read only the keys they use and coerce
 //! some mismatched types; this module checks every key and rejects each mismatch instead. A

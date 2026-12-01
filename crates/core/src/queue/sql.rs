@@ -213,6 +213,20 @@ pub(super) const REPEAT: &str = concat!(
     " + make_interval(secs => $2) WHERE id = $1"
 );
 
+/// Re-opens the job holding coalesce key `$1` when it is `failed` with at least `$2` counted
+/// failures, exhausted, as [`REPEAT`] does: `attempts` back to 0 and `not_before` `$3` seconds
+/// from the plane's clock. Gives the job's id, or no row.
+pub(super) const REPEAT_EXHAUSTED: &str = concat!(
+    "UPDATE mintswarm.jobs SET status = 'open', rerun = false, attempts = 0, \
+     lease_holder = NULL, lease_attempt = NULL, lease_granted_at = NULL, \
+     lease_expires_at = NULL, open_since = ",
+    clock!(),
+    ", not_before = ",
+    clock!(),
+    " + make_interval(secs => $3) \
+     WHERE coalesce_key = $1 AND status = 'failed' AND attempts >= $2::bigint RETURNING id"
+);
+
 /// The job that holds coalesce key `$1`: its id, kind and status. Run under the lock, so the
 /// holder cannot change before the transaction writes.
 pub(super) const COALESCE_FIND: &str =
@@ -245,8 +259,9 @@ pub(super) const ANY_EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.job
      WHERE status = 'leased' AND lease_expires_at <= statement_timestamp())";
 
 /// Takes back every expired lease (design 8.4), mirroring `Job::expire`, and logs each lost
-/// attempt as `lost`, `AttemptOutcome::Lost`: `$1` and `$2` are the per-kind overrides' kinds and maxima, `$3` the
-/// default `max_attempts`. Gives each job's id and whether the lost attempt exhausted it.
+/// attempt as `lost`, `AttemptOutcome::Lost`: `$1` and `$2` are the per-kind overrides' kinds
+/// and maxima, `$3` the default `max_attempts`. Gives each job's id and whether the lost attempt
+/// exhausted it.
 ///
 /// The update checks the lapse again on the row as it stands when it reaches it, so a lease a
 /// concurrent lock-free `renew` has just renewed is kept, and is neither logged nor given.
@@ -348,6 +363,7 @@ pub(super) const ALL: &[&str] = &[
     FENCED_JOB,
     RERUN,
     REPEAT,
+    REPEAT_EXHAUSTED,
     COALESCE_FIND,
     COALESCE_MERGE,
     FAIL_RETRY,
