@@ -324,6 +324,9 @@ pipeline:
           build/target/debug/mintswarm-runner tool check config --config .mintswarm/config.yaml --setup .mintswarm/dogfood/project-setup.yaml
           | diff -u build/config-check.expected -
         paths: *rust
+      - name: otlp-boundary
+        command: "cargo build --locked -p mintswarm-runner && build/target/debug/mintswarm-runner tool check otlp-boundary --manifests Cargo.toml --manifests crates --manifests xtask --sources crates --sources xtask --sources tests --except crates/proto --except crates/runner/src/tool/check/otlp_boundary.rs --except crates/runner/tests/fixtures/otlp-boundary"
+        paths: *rust
       - name: run-gates-selftest
         command: "python3 .mintswarm/dogfood/run-gates-selftest.py"
         paths: [".mintswarm/dogfood/run-gates-selftest.py", ".mintswarm/dogfood/run-gates.py"]

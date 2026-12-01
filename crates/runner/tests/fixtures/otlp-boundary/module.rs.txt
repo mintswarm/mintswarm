@@ -1,0 +1,13 @@
+//! A stand-in for the check's own module, which holds the word it scans for.
+
+/// The word that names OTLP.
+const WORD: &[u8] = b"opentelemetry";
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_word_rule_names_the_bounded_word_only() {
+        assert!(super::names(b"use acme_proto::{opentelemetry as o};"));
+        assert!(super::names(b"opentelemetry-proto = \"0.33\""));
+    }
+}

@@ -889,6 +889,26 @@
           ]
         },
         {
+          "name": "otlp-boundary",
+          "command": "cargo build --locked -p mintswarm-runner && build/target/debug/mintswarm-runner tool check otlp-boundary --manifests Cargo.toml --manifests crates --manifests xtask --sources crates --sources xtask --sources tests --except crates/proto --except crates/runner/src/tool/check/otlp_boundary.rs --except crates/runner/tests/fixtures/otlp-boundary",
+          "paths": [
+            "crates/**",
+            "xtask/**",
+            "api/**",
+            "defaults/**",
+            "packaging/**",
+            "tests/**",
+            ".mintswarm/**",
+            ".claude/**",
+            ".github/**",
+            "*.toml",
+            "Makefile",
+            ".dockerignore",
+            "docs/architecture/metrics.md",
+            "docs/architecture/authentication.md"
+          ]
+        },
+        {
           "name": "run-gates-selftest",
           "command": "python3 .mintswarm/dogfood/run-gates-selftest.py",
           "paths": [

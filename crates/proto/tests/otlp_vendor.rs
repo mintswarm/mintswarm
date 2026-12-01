@@ -1,6 +1,6 @@
 //! The vendored OTLP protos under `api/proto/opentelemetry/`: the pinned tag, the exact file
-//! set with each file's SHA-256, their exemption from the whitespace check, the fetcher's
-//! offline refusals, and the boundary that keeps the generated OTLP types inside this crate.
+//! set with each file's SHA-256, their exemption from the whitespace check, and the fetcher's
+//! offline refusals.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -242,84 +242,4 @@ fn fetcher_refuses_a_first_hash_when_one_is_recorded() {
     let (code, names) = run_fetcher("otlp-vendor-recorded", &vendor, &["--record-first-hash"]);
     assert_eq!(code, Some(1));
     assert_eq!(names, ["VENDOR", "vendor.py"]);
-}
-
-/// Whether `text` holds the word `opentelemetry`, bounded by characters other than ASCII
-/// letters, digits and `_`, and not followed by `.io`.
-fn names_otlp_word(text: &str) -> bool {
-    const WORD: &str = "opentelemetry";
-    let bytes = text.as_bytes();
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    text.match_indices(WORD).any(|(at, _)| {
-        let end = at + WORD.len();
-        let before = at == 0 || !is_word(bytes[at - 1]);
-        let after = end == bytes.len() || !is_word(bytes[end]);
-        before && after && !text[end..].starts_with(".io")
-    })
-}
-
-#[test]
-fn word_scan_rules() {
-    assert!(names_otlp_word(
-        "use mintswarm_proto::{opentelemetry as o};"
-    ));
-    assert!(names_otlp_word("opentelemetry-proto = \"0.33\""));
-    assert!(names_otlp_word("package = \"opentelemetry\""));
-    assert!(!names_otlp_word("https://opentelemetry.io/schemas/1.40.0"));
-    assert!(!names_otlp_word("my_opentelemetry_thing"));
-    assert!(!names_otlp_word("OTLP"));
-}
-
-/// Every workspace manifest: the root's and each member's.
-fn manifests() -> Vec<PathBuf> {
-    let root = root();
-    let mut out = vec![root.join("Cargo.toml"), root.join("xtask/Cargo.toml")];
-    for entry in fs::read_dir(root.join("crates")).expect("the crates directory reads") {
-        let manifest = entry
-            .expect("the crates directory reads")
-            .path()
-            .join("Cargo.toml");
-        if manifest.exists() {
-            out.push(manifest);
-        }
-    }
-    out
-}
-
-#[test]
-fn no_other_crate_names_the_generated_otlp_types() {
-    let root = root();
-    let mut files = Vec::new();
-    for entry in fs::read_dir(root.join("crates")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() && path.file_name().is_some_and(|name| name != "proto") {
-            walk(&path, &mut files);
-        }
-    }
-    walk(&root.join("xtask"), &mut files);
-    if root.join("tests").is_dir() {
-        walk(&root.join("tests"), &mut files);
-    }
-    files.push(root.join("Cargo.toml"));
-    let mut offenders: Vec<String> = files
-        .iter()
-        .filter(|path| {
-            path.extension().is_some_and(|ext| ext == "rs")
-                || path.file_name().is_some_and(|name| name == "Cargo.toml")
-        })
-        .filter(|path| names_otlp_word(&fs::read_to_string(path).unwrap()))
-        .map(|path| path.display().to_string())
-        .collect();
-    offenders.sort();
-    assert!(offenders.is_empty(), "{offenders:?}");
-}
-
-#[test]
-fn no_workspace_manifest_adds_an_otlp_crate() {
-    let offenders: Vec<String> = manifests()
-        .iter()
-        .filter(|path| names_otlp_word(&fs::read_to_string(path).unwrap()))
-        .map(|path| path.display().to_string())
-        .collect();
-    assert!(offenders.is_empty(), "{offenders:?}");
 }

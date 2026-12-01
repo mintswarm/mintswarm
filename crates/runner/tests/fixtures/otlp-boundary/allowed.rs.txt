@@ -1,0 +1,9 @@
+//! OTLP facts, named without the generated types.
+
+/// The schema the facts follow.
+pub const SCHEMA_URL: &str = "https://opentelemetry.io/schemas/1.40.0";
+
+/// A name that holds the word inside an identifier.
+pub fn my_opentelemetry_thing() -> &'static str {
+    "OTLP"
+}

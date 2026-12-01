@@ -1,0 +1,7 @@
+[package]
+name = "acme-telemetry"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+opentelemetry-proto = "0.33"

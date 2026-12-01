@@ -1,0 +1,7 @@
+//! Exports spans in the generated OTLP types.
+
+use acme_proto::opentelemetry::proto::trace::v1::Span;
+
+pub fn span_name(span: &Span) -> &str {
+    &span.name
+}

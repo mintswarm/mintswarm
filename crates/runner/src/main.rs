@@ -140,7 +140,7 @@ enum Tool {
     #[command(
         name = "check",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool check config --config FILE --setup FILE"
+        override_usage = "mintswarm-runner tool check (config --config FILE --setup FILE | otlp-boundary --manifests PATH... --sources PATH... [--except PATH...])"
     )]
     Check {
         /// The check's name and its arguments, checked by the tool itself

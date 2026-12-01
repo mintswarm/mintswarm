@@ -59,6 +59,8 @@ RUST_GATES = [
     "plan-approval-selftest-rust",
     "gate-match-selftest",
     "glossary-check",
+    "config-check",
+    "otlp-boundary",
 ]
 TYPESCRIPT_GATES = ["typescript-typecheck", "typescript-lint", "typescript-format", "typescript-test"]
 NOT_AFFECTED = "not affected: no changed path or crate selects it"
