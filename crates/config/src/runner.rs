@@ -94,6 +94,9 @@ pub struct RunnerConfig {
 }
 
 impl RunnerConfig {
+    /// The longest `gate_wait`: one week.
+    pub const MAX_GATE_WAIT: Duration = Duration::from_secs(7 * 24 * 3600);
+
     /// `workers`: how many jobs run at once, 1 when absent.
     pub fn workers(&self) -> u64 {
         self.workers
@@ -142,8 +145,8 @@ impl RunnerConfig {
 /// below `base_delay`, default [`DEFAULT_MAX_DELAY`](mintswarm_domain::retry::DEFAULT_MAX_DELAY),
 /// 20 s) and `total` (default [`DEFAULT_TOTAL`](mintswarm_domain::retry::DEFAULT_TOTAL), 127 s),
 /// the last three in positive seconds. `gate_slots` (an integer of 1 or more) and `gate_wait`
-/// (whole seconds, 1 or more) have no default here: the runner resolves them when absent. Any
-/// other key is rejected, under `github_retry` too.
+/// (whole seconds from 1 to [`RunnerConfig::MAX_GATE_WAIT`], one week) have no default here:
+/// the runner resolves them when absent. Any other key is rejected, under `github_retry` too.
 pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
     let value = parse_yaml(text)?;
     let root = Path::root();
@@ -224,10 +227,16 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         Some(value) => Some(
             value
                 .as_u64()
-                .filter(|&n| n >= 1)
+                .filter(|&n| (1..=RunnerConfig::MAX_GATE_WAIT.as_secs()).contains(&n))
                 .map(Duration::from_secs)
                 .ok_or_else(|| {
-                    Error::schema(&root.key("gate_wait"), "must be whole seconds, 1 or more")
+                    Error::schema(
+                        &root.key("gate_wait"),
+                        format!(
+                            "must be whole seconds from 1 to {}",
+                            RunnerConfig::MAX_GATE_WAIT.as_secs()
+                        ),
+                    )
                 })?,
         ),
     };

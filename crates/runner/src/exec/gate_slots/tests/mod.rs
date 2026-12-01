@@ -130,13 +130,20 @@ type Case<'a> = (Option<&'a str>, &'a [(&'a str, &'a str)], &'a str);
 
 #[test]
 fn invalid_settings_are_exit_class_2() {
-    let cases: [Case<'_>; 6] = [
+    let cases: [Case<'_>; 9] = [
         (Some("gate_slots: 0\n"), &[], "runner.yaml: gate_slots"),
         (Some("gate_wait: abc\n"), &[], "runner.yaml: gate_wait"),
         (Some("gate_slots: [\n"), &[], "runner.yaml: "),
         (None, &[(SLOTS_ENV, "0")], SLOTS_ENV),
         (None, &[(WAIT_ENV, "x")], WAIT_ENV),
         (None, &[(SLOTS_ENV, "-2")], SLOTS_ENV),
+        (None, &[(WAIT_ENV, "18446744073709551615")], WAIT_ENV),
+        (None, &[(WAIT_ENV, "604801")], WAIT_ENV),
+        (
+            Some("gate_wait: 18446744073709551615\n"),
+            &[],
+            "runner.yaml: gate_wait",
+        ),
     ];
     for (yaml, vars, prefix) in cases {
         let dir = dir_with(yaml);
@@ -240,4 +247,56 @@ fn acquirer_never_reads_process_list() {
     ] {
         assert!(!source.contains(token), "the acquirer names {token}");
     }
+}
+
+#[test]
+fn a_deadline_beyond_the_clock_is_exit_class_2() {
+    let (_root, gate_slots) = open_slots(1, Duration::MAX);
+    let error = gate_slots.acquire(&mut Vec::new()).unwrap_err();
+    assert!(!error.message().contains('\n'), "{}", error.message());
+    assert_eq!(exit::code(&Err(error)), 2);
+    // Nothing was touched: no queue file and no slot file.
+    assert_eq!(std::fs::read_dir(gate_slots.path()).unwrap().count(), 0);
+}
+
+/// Asserts that acquiring fails with exit class 2 and a message naming `slot-0`.
+fn assert_slot_0_refused(gate_slots: &GateSlots) {
+    let error = gate_slots.acquire(&mut Vec::new()).unwrap_err();
+    let slot = gate_slots.path().join("slot-0");
+    assert!(
+        error.message().contains(&slot.display().to_string()),
+        "{}",
+        error.message()
+    );
+    assert_eq!(exit::code(&Err(error)), 2);
+}
+
+#[test]
+fn a_fifo_in_place_of_a_slot_is_refused_without_blocking() {
+    let (_root, gate_slots) = open_slots(1, Duration::from_secs(5));
+    let slot = gate_slots.path().join("slot-0");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&slot)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mkfifo failed: {status}");
+    assert_slot_0_refused(&gate_slots);
+    assert_eq!(gate_slots.holder_pid("slot-0"), "unknown");
+}
+
+#[test]
+fn a_directory_in_place_of_a_slot_is_refused() {
+    let (_root, gate_slots) = open_slots(1, Duration::from_secs(5));
+    std::fs::create_dir(gate_slots.path().join("slot-0")).unwrap();
+    assert_slot_0_refused(&gate_slots);
+}
+
+#[test]
+fn a_hard_linked_slot_is_refused_and_left_alone() {
+    let (root, gate_slots) = open_slots(1, Duration::from_secs(5));
+    let other = root.path().join("other");
+    std::fs::write(&other, b"keep me").unwrap();
+    std::fs::hard_link(&other, gate_slots.path().join("slot-0")).unwrap();
+    assert_slot_0_refused(&gate_slots);
+    assert_eq!(std::fs::read(&other).unwrap(), b"keep me");
 }

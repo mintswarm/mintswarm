@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use mintswarm_config::{DEFAULT_WALL_CLOCK, Stage, load_runner_config};
+use mintswarm_config::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
 use mintswarm_domain::retry::RetryPolicy;
 
 #[test]
@@ -160,5 +160,14 @@ fn gate_settings_accepted_and_rejected() {
             let error = load_runner_config(&text).expect_err("not a positive integer");
             assert_eq!(error.path(), key, "{value}: {error}");
         }
+        let text = format!("{key}: {}\n", u64::MAX);
+        let error = load_runner_config(&text).expect_err("too large");
+        assert_eq!(error.path(), key, "{error}");
     }
+    let week = RunnerConfig::MAX_GATE_WAIT.as_secs();
+    assert_eq!(week, 604_800);
+    let config = load_runner_config(&format!("gate_wait: {week}\n")).expect("the longest wait");
+    assert_eq!(config.gate_wait(), Some(RunnerConfig::MAX_GATE_WAIT));
+    let error = load_runner_config(&format!("gate_wait: {}\n", week + 1)).expect_err("too long");
+    assert_eq!(error.path(), "gate_wait", "{error}");
 }

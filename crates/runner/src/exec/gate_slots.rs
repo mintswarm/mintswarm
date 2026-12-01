@@ -34,7 +34,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mintswarm_config::load_runner_config;
+use mintswarm_config::{RunnerConfig, load_runner_config};
 use mintswarm_rules::exit::Unusable;
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
@@ -88,8 +88,9 @@ pub fn default_slots(cpus: Option<NonZeroUsize>) -> NonZeroU32 {
 /// `runner.yaml` in `dir`, then [`default_slots`] of `cpus` and [`DEFAULT_GATE_WAIT`].
 ///
 /// `runner.yaml` is read only when some setting is not overridden, and is then validated as a
-/// whole. An override that is not a positive integer is [`Unusable`] naming the variable, and a
-/// `runner.yaml` that cannot be read or is not a valid runner config is [`Unusable`] as
+/// whole. An override that is not a positive integer, or a wait above
+/// [`RunnerConfig::MAX_GATE_WAIT`], is [`Unusable`] naming the variable, and a `runner.yaml`
+/// that cannot be read or is not a valid runner config is [`Unusable`] as
 /// `runner.yaml: <error>`.
 pub fn resolve(
     env: &dyn Fn(&str) -> Option<OsString>,
@@ -109,7 +110,17 @@ pub fn resolve(
     let wait = env(WAIT_ENV)
         .map(|value| positive(WAIT_ENV, &value))
         .transpose()?
-        .map(Duration::from_secs);
+        .map(|n| {
+            Some(Duration::from_secs(n))
+                .filter(|wait| *wait <= RunnerConfig::MAX_GATE_WAIT)
+                .ok_or_else(|| {
+                    Unusable::new(format!(
+                        "{WAIT_ENV}: {n} is above the longest wait, {} s",
+                        RunnerConfig::MAX_GATE_WAIT.as_secs()
+                    ))
+                })
+        })
+        .transpose()?;
     let (file_slots, file_wait) = if slots.is_some() && wait.is_some() {
         (None, None)
     } else {
@@ -148,7 +159,7 @@ fn positive(name: &str, value: &OsString) -> Result<u64, Unusable> {
 }
 
 /// The runner config in `dir`'s `runner.yaml`, `None` when there is none.
-fn read_runner_yaml(dir: &Path) -> Result<Option<mintswarm_config::RunnerConfig>, Unusable> {
+fn read_runner_yaml(dir: &Path) -> Result<Option<RunnerConfig>, Unusable> {
     let text = match std::fs::read_to_string(dir.join(RUNNER_YAML)) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -281,9 +292,15 @@ impl GateSlots {
     /// The first time it has to wait after taking its ticket, it writes one line to `notice`
     /// naming the lock it waits on and that lock's holder pid. When the wait reaches
     /// `settings.wait` from the start of the call it returns [`Unusable`], one line naming the
-    /// lock it was waiting on; it leaves the queue in every case.
+    /// lock it was waiting on; it leaves the queue in every case. A deadline too far ahead for
+    /// the clock is [`Unusable`] before anything is touched.
     pub fn acquire(&self, notice: &mut dyn Write) -> Result<GateSlot, Unusable> {
-        let mut wait = Wait::new(self.settings.wait);
+        let mut wait = Wait::new(self.settings.wait).ok_or_else(|| {
+            Unusable::new(format!(
+                "the gate slot wait of {} s is too long for the clock",
+                self.settings.wait.as_secs_f64()
+            ))
+        })?;
         let entry = self.join_queue(&mut wait)?;
         let mut noticed = false;
         loop {
@@ -446,7 +463,8 @@ impl GateSlots {
     /// Opens `name` read-write and close-on-exec without following a symbolic link, creating
     /// it with mode 0600 when `create`; `None` when it does not exist and is not created.
     pub(crate) fn open_file(&self, name: &str, create: bool) -> Result<Option<File>, Unusable> {
-        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        // Non-blocking, so a FIFO in a lock file's place cannot stall the open.
+        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         if create {
             flags |= OFlags::CREATE;
         }
@@ -459,16 +477,26 @@ impl GateSlots {
 
     /// Try-locks `file`, opened from `name`, with `op`, and checks that `name` still points to
     /// it; a mismatch is [`Lock::Replaced`] and drops the lock.
+    ///
+    /// Before and after locking, the file must be a regular file owned by this user with no
+    /// other link, or it is [`Unusable`]; one with no link left was removed after the open and
+    /// is [`Lock::Replaced`].
     pub(crate) fn lock_checked(
         &self,
         name: &str,
         file: File,
         op: FlockOperation,
     ) -> Result<Lock, Unusable> {
+        if !self.plain_file(name, &file)? {
+            return Ok(Lock::Replaced);
+        }
         match rustix::fs::flock(&file, op) {
             Ok(()) => {}
             Err(Errno::WOULDBLOCK) => return Ok(Lock::Busy),
             Err(e) => return Err(failure(&self.path.join(name), "cannot lock", e)),
+        }
+        if !self.plain_file(name, &file)? {
+            return Ok(Lock::Replaced);
         }
         let held = rustix::fs::fstat(&file)
             .map_err(|e| failure(&self.path.join(name), "cannot stat", e))?;
@@ -481,18 +509,51 @@ impl GateSlots {
         }
     }
 
-    /// The pid stamped in `name`, or `unknown` when it is empty, unparsable or unreadable.
+    /// Whether `file`, opened from `name`, is still linked: [`Unusable`] unless it is a regular
+    /// file owned by this user with at most one link, and `false` when it has none.
+    fn plain_file(&self, name: &str, file: &File) -> Result<bool, Unusable> {
+        let path = self.path.join(name);
+        let stat = rustix::fs::fstat(file).map_err(|e| failure(&path, "cannot stat", e))?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(Unusable::new(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        let uid = rustix::process::getuid().as_raw();
+        if stat.st_uid != uid {
+            return Err(Unusable::new(format!(
+                "{} is owned by uid {}, not {uid}",
+                path.display(),
+                stat.st_uid
+            )));
+        }
+        match stat.st_nlink {
+            0 => Ok(false),
+            1 => Ok(true),
+            links => Err(Unusable::new(format!(
+                "{} has {links} links, not 1",
+                path.display()
+            ))),
+        }
+    }
+
+    /// The pid stamped in `name`, or `unknown` when it is empty, unparsable, unreadable or not
+    /// a regular file.
     pub(crate) fn holder_pid(&self, name: &str) -> String {
         let Ok(fd) = rustix::fs::openat(
             &self.dir,
             name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         ) else {
             return "unknown".to_owned();
         };
+        let file = File::from(fd);
+        let regular = rustix::fs::fstat(&file)
+            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile);
         let mut text = String::new();
-        if File::from(fd).read_to_string(&mut text).is_err() {
+        if !regular || (&file).read_to_string(&mut text).is_err() {
             return "unknown".to_owned();
         }
         match text.trim().parse::<u32>() {
@@ -550,12 +611,12 @@ struct Wait {
 }
 
 impl Wait {
-    /// A wait that ends `limit` from now.
-    fn new(limit: Duration) -> Wait {
-        Wait {
-            deadline: Instant::now() + limit,
+    /// A wait that ends `limit` from now; `None` when the clock cannot represent that time.
+    fn new(limit: Duration) -> Option<Wait> {
+        Some(Wait {
+            deadline: Instant::now().checked_add(limit)?,
             next: BACKOFF.0,
-        }
+        })
     }
 
     /// Sleeps for the next backoff step, never past the deadline; `false` once the deadline is
