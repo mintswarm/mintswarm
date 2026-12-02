@@ -16,7 +16,9 @@
 //! clock at its first reply, issue artifacts, and pull requests with their reviews, review
 //! comments, review threads (a read-only GraphQL query), requested reviewers and changed files,
 //! and the check runs, check suites and statuses on a commit, paged, revalidated with ETags and
-//! paused by `retry-after`. [`GitHubReads::list_issue_summaries`] and
+//! paused by `retry-after`. The raw-reply reads give an issue's parent, the issue, one page of
+//! its comments, a login's permission and the body's `lastEditedAt` (a read-only GraphQL query)
+//! as the JSON GitHub sent, for a caller that saves them. [`GitHubReads::list_issue_summaries`] and
 //! [`GitHubReads::list_pulls`] list issues and pull requests as [`IssueSummary`] and
 //! [`PullSummary`], which carry no title, body or login. [`comment_mark`] tells steers and notes
 //! from other comments.

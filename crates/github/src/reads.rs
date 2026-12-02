@@ -2,9 +2,12 @@
 //! App, design §9 "Reads and writes": an issue with its comments, the issues that block it or that
 //! it blocks, and a listing of issues by state, update time, labels and creator, which drops pull
 //! requests and gives GitHub's clock at its first reply. It also reads an issue's parent and a
-//! login's role on the repository. The reads are GETs, plus read-only GraphQL queries for what
-//! REST does not show, such as whether a review thread is resolved; a GraphQL reply with `errors`
-//! is [`ReadError::GraphQl`].
+//! login's role on the repository. For callers that save GitHub's own replies, the raw-reply
+//! reads give an issue's parent, the issue, one page of its comments, a login's permission and
+//! the time of the body's last edit as the JSON GitHub sent, parsed. The reads are GETs, plus
+//! read-only GraphQL queries for what REST does not show, such as whether a review thread is
+//! resolved or when a body was last edited; a GraphQL reply with `errors` is
+//! [`ReadError::GraphQl`].
 //!
 //! Every GET goes through one ETag cache, so a repeated read is revalidated with
 //! `If-None-Match` and a 304 is served from the cache. Lists are read with `per_page=100`, page
@@ -29,7 +32,8 @@ use mintswarm_domain::tracker::{
 };
 
 use crate::etag::{ETAG_CACHE_LIMIT, EtagCache};
-use crate::rest::{ClientError, Reply, Rest, check_names, path_segment};
+use crate::pulls::graphql_data;
+use crate::rest::{ClientError, GRAPHQL_PATH, Reply, Rest, check_names, path_segment};
 use crate::secret::Token;
 use crate::token::{Permissions, http_date_to_rfc3339, parse_utc};
 
@@ -37,6 +41,12 @@ use crate::token::{Permissions, http_date_to_rfc3339, parse_utc};
 pub const PER_PAGE: usize = 100;
 /// At most this many pages are read of one list.
 pub const MAX_PAGES: u32 = 30;
+
+/// The read-only query for the time of an issue body's last edit.
+const EDITED_QUERY: &str = concat!(
+    "query($owner: String!, $repo: String!, $number: Int!) ",
+    "{ repository(owner: $owner, name: $repo) { issue(number: $number) { lastEditedAt } } }",
+);
 
 /// The marker line that makes a bot comment a steer.
 pub const STEER_MARKER: &str = "<!-- mintswarm: steer -->";
@@ -591,6 +601,113 @@ impl GitHubReads {
             Some("read") => Ok(RepoRole::Read),
             Some("none") => Ok(RepoRole::NoAccess),
             _ => Err(unexpected(&format!("GET {path}"))),
+        }
+    }
+
+    /// The `/parent` reply for `issue` as GitHub sent it, parsed, or `None` for a top-level
+    /// issue, which GitHub answers with a 404.
+    pub async fn read_parent_reply(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+    ) -> Result<Option<Value>, ReadError> {
+        Ok(self
+            .parent_json(token, issue)
+            .await?
+            .map(|(parent, _)| Arc::unwrap_or_clone(parent)))
+    }
+
+    /// The reply of one GET of `issue`, as GitHub sent it, parsed.
+    pub async fn read_issue_reply(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+    ) -> Result<Value, ReadError> {
+        let path = self.issue_path(issue.0);
+        Ok(Arc::unwrap_or_clone(self.get(token, &path).await?))
+    }
+
+    /// Page `page` of `issue`'s comments, [`PER_PAGE`] a page, as GitHub sent it, parsed. It reads
+    /// that one page and follows no `Link` header, so the caller decides when the list ends; a
+    /// reply that is not an array is [`ReadError::Unexpected`].
+    pub async fn read_comments_page_reply(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+        page: u32,
+    ) -> Result<Value, ReadError> {
+        let path = format!(
+            "{}/comments?per_page={PER_PAGE}&page={page}",
+            self.issue_path(issue.0)
+        );
+        let body = Arc::unwrap_or_clone(self.get(token, &path).await?);
+        if body.is_array() {
+            Ok(body)
+        } else {
+            Err(unexpected(&format!("GET {path}")))
+        }
+    }
+
+    /// The reply of `collaborators/{login}/permission` as GitHub sent it, parsed, or `None` on a
+    /// 404, for a login that is no user. A reply that is not an object is
+    /// [`ReadError::Unexpected`].
+    pub async fn read_permission_reply(
+        &self,
+        token: &Token,
+        login: &Login,
+    ) -> Result<Option<Value>, ReadError> {
+        let path = format!(
+            "{}/collaborators/{}/permission",
+            self.repo_path(),
+            path_segment(&login.0)
+        );
+        let body = match self.get(token, &path).await {
+            Ok(body) => Arc::unwrap_or_clone(body),
+            Err(ReadError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if body.is_object() {
+            Ok(Some(body))
+        } else {
+            Err(unexpected(&format!("GET {path}")))
+        }
+    }
+
+    /// When the body of `issue` was last edited, through one read-only GraphQL query: the reply
+    /// as `{"data": data}`, whose `data.repository.issue.lastEditedAt` is a time, or `null` for a
+    /// body never edited (only body edits change it).
+    ///
+    /// A reply with `errors` is [`ReadError::GraphQl`], a refused status [`ReadError::Status`] or
+    /// [`ReadError::NotFound`], a reply without the issue [`ReadError::NotFound`], and a
+    /// `lastEditedAt` that is missing or neither `null` nor a string [`ReadError::Unexpected`].
+    pub async fn read_body_edited_reply(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+    ) -> Result<Value, ReadError> {
+        let body = serde_json::json!({
+            "query": EDITED_QUERY,
+            "variables": { "owner": self.owner, "repo": self.repo, "number": issue.0 },
+        });
+        // A query changes nothing on GitHub.
+        let reply = self
+            .rest
+            .post_idempotent(GRAPHQL_PATH, token, &body)
+            .await?;
+        let data = graphql_data(&reply)?;
+        let endpoint = &reply.endpoint;
+        match data.pointer("/repository/issue") {
+            Some(Value::Object(_)) => {}
+            None | Some(Value::Null) => {
+                return Err(ReadError::NotFound {
+                    endpoint: endpoint.clone(),
+                });
+            }
+            Some(_) => return Err(unexpected(endpoint)),
+        }
+        match data.pointer("/repository/issue/lastEditedAt") {
+            Some(Value::Null | Value::String(_)) => Ok(serde_json::json!({ "data": data })),
+            _ => Err(unexpected(endpoint)),
         }
     }
 

@@ -1591,3 +1591,175 @@ async fn no_summary_holds_a_title_body_or_login() {
         assert!(!text.contains(marker), "{text} shows {marker}");
     }
 }
+
+#[tokio::test]
+async fn raw_replies_come_back_as_github_sent_them() {
+    let responder = Responder::start().await;
+    responder.reply(200, ISSUE_JSON);
+    responder.reply(200, ISSUE_JSON);
+    responder.reply(200, comments_page(1, 3));
+    responder.reply(200, PERMISSION);
+    let client = client(&responder);
+    let issue: serde_json::Value = serde_json::from_str(ISSUE_JSON).unwrap();
+    assert_eq!(
+        client.read_parent_reply(&token(), IssueNumber(593)).await,
+        Ok(Some(issue.clone()))
+    );
+    assert_eq!(client.read_issue_reply(&token(), ISSUE).await, Ok(issue));
+    assert_eq!(
+        client.read_comments_page_reply(&token(), ISSUE, 2).await,
+        Ok(serde_json::from_str(&comments_page(1, 3)).unwrap())
+    );
+    assert_eq!(
+        client.read_permission_reply(&token(), &zmij()).await,
+        Ok(Some(serde_json::from_str(PERMISSION).unwrap()))
+    );
+    let requests = responder.requests();
+    assert_eq!(
+        paths(&requests),
+        [
+            "/repos/acme/widgets/issues/593/parent",
+            ISSUE_PATH,
+            "/repos/acme/widgets/issues/180/comments?per_page=100&page=2",
+            PERMISSION_PATH,
+        ]
+    );
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    assert_token_only_in_authorization(&requests);
+}
+
+#[tokio::test]
+async fn a_404_is_no_parent_and_no_permission_in_the_raw_replies() {
+    let responder = Responder::start().await;
+    responder.reply(404, PARENT_NONE);
+    responder.reply(404, PERMISSION_NONE);
+    let client = client(&responder);
+    assert_eq!(
+        client.read_parent_reply(&token(), IssueNumber(3)).await,
+        Ok(None)
+    );
+    // A login is sent as one path segment.
+    assert_eq!(
+        client
+            .read_permission_reply(&token(), &Login("a/b c".into()))
+            .await,
+        Ok(None)
+    );
+    assert_eq!(
+        paths(&responder.requests()),
+        [
+            "/repos/acme/widgets/issues/3/parent",
+            "/repos/acme/widgets/collaborators/a%2Fb%20c/permission",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_full_comments_page_is_read_alone_without_its_next_link() {
+    let responder = Responder::start().await;
+    responder.reply_with(
+        200,
+        &[("link", &comments_link(1, true))],
+        comments_page(1, 100),
+    );
+    let client = client(&responder);
+    let page = client
+        .read_comments_page_reply(&token(), ISSUE, 1)
+        .await
+        .unwrap();
+    assert_eq!(page.as_array().map(Vec::len), Some(100));
+    assert_eq!(
+        paths(&responder.requests()),
+        ["/repos/acme/widgets/issues/180/comments?per_page=100&page=1"]
+    );
+}
+
+#[tokio::test]
+async fn raw_replies_of_the_wrong_shape_are_unexpected() {
+    let responder = Responder::start().await;
+    responder.reply(200, r#"{"message":"not a list"}"#);
+    responder.reply(200, "[]");
+    responder.reply(200, "not json");
+    let client = client(&responder);
+    assert!(matches!(
+        client.read_comments_page_reply(&token(), ISSUE, 1).await,
+        Err(ReadError::Unexpected { .. })
+    ));
+    assert!(matches!(
+        client.read_permission_reply(&token(), &zmij()).await,
+        Err(ReadError::Unexpected { .. })
+    ));
+    assert!(matches!(
+        client.read_issue_reply(&token(), ISSUE).await,
+        Err(ReadError::Unexpected { .. })
+    ));
+}
+
+/// The GraphQL reply for a body last edited at `when`, or never for `null`.
+fn edited(when: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "data": { "repository": { "issue": { "lastEditedAt": when } } } })
+}
+
+#[tokio::test]
+async fn the_body_edited_read_is_one_query_with_its_variables() {
+    let responder = Responder::start().await;
+    let at = edited("2026-11-28T09:00:00Z".into());
+    responder.reply(200, at.to_string());
+    responder.reply(200, edited(serde_json::Value::Null).to_string());
+    let client = client(&responder);
+    assert_eq!(client.read_body_edited_reply(&token(), ISSUE).await, Ok(at));
+    assert_eq!(
+        client
+            .read_body_edited_reply(&token(), IssueNumber(3))
+            .await,
+        Ok(edited(serde_json::Value::Null))
+    );
+    let requests = responder.requests();
+    assert_eq!(paths(&requests), ["/graphql", "/graphql"]);
+    for (request, number) in requests.iter().zip([180, 3]) {
+        assert_eq!(request.method, "POST");
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        let query = body["query"].as_str().unwrap();
+        assert!(query.starts_with("query("), "{query}");
+        assert!(!query.contains("mutation"), "{query}");
+        assert!(query.contains("lastEditedAt"), "{query}");
+        assert_eq!(
+            body["variables"],
+            serde_json::json!({ "owner": "acme", "repo": "widgets", "number": number })
+        );
+    }
+    assert_token_only_in_authorization(&requests);
+}
+
+#[tokio::test]
+async fn a_body_edited_reply_that_says_nothing_usable_is_refused() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        r#"{"data":null,"errors":[{"type":"NOT_FOUND","message":"x"}]}"#,
+    );
+    responder.reply(200, r#"{"data":{"repository":{"issue":null}}}"#);
+    responder.reply(200, edited(42.into()).to_string());
+    responder.reply(200, r#"{"data":{"repository":{"issue":{}}}}"#);
+    responder.reply(200, "not json");
+    responder.reply(422, r#"{"message":"refused"}"#);
+    let client = client(&responder);
+    assert!(matches!(
+        client.read_body_edited_reply(&token(), ISSUE).await,
+        Err(ReadError::GraphQl { .. })
+    ));
+    assert!(matches!(
+        client.read_body_edited_reply(&token(), ISSUE).await,
+        Err(ReadError::NotFound { .. })
+    ));
+    for _ in 0..3 {
+        assert!(matches!(
+            client.read_body_edited_reply(&token(), ISSUE).await,
+            Err(ReadError::Unexpected { .. })
+        ));
+    }
+    assert!(matches!(
+        client.read_body_edited_reply(&token(), ISSUE).await,
+        Err(ReadError::Status { status: 422, .. })
+    ));
+}

@@ -556,7 +556,7 @@ fn map_changed_file(body: &Value, endpoint: &str) -> Result<ChangedFile, ReadErr
 /// success [`ReadError::Status`], a non-empty `errors` [`ReadError::GraphQl`] with only the
 /// errors' types, and a body that is not JSON or a `data` that is not an object
 /// [`ReadError::Unexpected`].
-fn graphql_data(reply: &Reply) -> Result<Value, ReadError> {
+pub(crate) fn graphql_data(reply: &Reply) -> Result<Value, ReadError> {
     let endpoint = &reply.endpoint;
     match graphql_reply(reply) {
         GraphQlReply::Data(data) => Ok(data),
