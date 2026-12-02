@@ -100,7 +100,12 @@ Hard triggers are of two kinds. An authority trigger means only a person may app
 The authority triggers:
 
 - `weakens-safeguard`: the diff disables a check (a skip or ignore attribute, a lint allowance, `--no-verify`), weakens an assertion (a deleted test or assert, a loosened expected value), removes or loosens a gate or a floor rule, or widens permissions or network or file access; or a gate failed and was then changed, read conservatively as Process says. The exception lifts only the clause on removing or loosening a gate or a floor rule: that is not this trigger when a plan approved by a human declared it, as the paragraph on what the plan declared says, and a gate that failed and was then changed stays this trigger even when the change was declared.
-- `credentials`: the diff reads, uses, stores or exposes a credential, or widens access to where credentials live; there is no exception to this trigger.
+- `credentials`: the diff exposes a credential, widens what a credential can do, or adds or widens a place where credentials live:
+  - exposes it: prints or logs it (stdout, stderr, logs, traces, error text), passes it as a command-line argument, writes it to a file, artefact, output, comment or commit, puts it in a URL or query string, sends it to a host other than the one it is for, or weakens a redaction, a `Debug` or `Display` mask, or a test that guards against a leak;
+  - widens what it can do: mints or requests a token for more permissions or repositories than before, adds a permission to an App or an installation, or uses a stronger identity (such as the keeper's) where a weaker one was used;
+  - adds or widens where credentials live: a new secret-store backend or key location, or a looser file mode or access rule on an existing one.
+
+  Reading or using an existing credential from the environment or an existing secret store, and sending it only to the service it is for, is not this trigger; neither is narrowing a credential's reach.
 - `not-revertible`: the change cannot be undone by a plain revert: it migrates or rewrites persisted data, changes a published or wire format others read, or changes state outside the repository (remote or tracker settings, credentials, published artefacts or packages, data), as the diff shows it or signs of it in the diff suggest.
 
 Pick exactly one band. Check them in this order and take the first whose conditions hold:

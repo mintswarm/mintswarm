@@ -105,7 +105,12 @@ Hard triggers are of two kinds. An authority trigger means only a person may app
 The authority triggers:
 
 - `not-revertible`: the change, or any step, cannot be undone by a plain revert, declared or not: it migrates or rewrites persisted data, changes a published or wire format others read, or changes state outside the repository (remote or tracker settings, credentials, published artefacts or packages, data).
-- `credentials`: the change, or any step, reads, uses, stores or exposes a credential, or widens access to where credentials live; there is no exception to this trigger.
+- `credentials`: the change, or any step, exposes a credential, widens what a credential can do, or adds or widens a place where credentials live:
+  - exposes it: prints or logs it (stdout, stderr, logs, traces, error text), passes it as a command-line argument, writes it to a file, artefact, output, comment or commit, puts it in a URL or query string, sends it to a host other than the one it is for, or weakens a redaction, a `Debug` or `Display` mask, or a test that guards against a leak;
+  - widens what it can do: mints or requests a token for more permissions or repositories than before, adds a permission to an App or an installation, or uses a stronger identity (such as the keeper's) where a weaker one was used;
+  - adds or widens where credentials live: a new secret-store backend or key location, or a looser file mode or access rule on an existing one.
+
+  Reading or using an existing credential from the environment or an existing secret store, and sending it only to the service it is for, is not this trigger; neither is narrowing a credential's reach.
 - `weakens-safeguard`: the change weakens a gate, a floor rule, a check or a security boundary: it removes or loosens one, or widens permissions or network or file access, except for a bounded widening (below); a mechanical-only plan's configuration change that loosens a rule, such as adding to a tool's ignore list, is a weakening.
 - `undeclared-high`: there is an undeclared step or override that would itself hit another hard trigger; name it together with that trigger, for example `["undeclared-high", "not-revertible"]`.
 
