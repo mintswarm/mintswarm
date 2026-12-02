@@ -18,10 +18,10 @@ use mintswarm_rules::approver::{
     self as rule, Approver, Cover, NotApprover, OwnerError, OwnerStep, OwnerWalk,
 };
 
-/// Why the owner of an issue could not be found.
+/// Why the owner of an issue could not be found or assigned.
 #[derive(Debug, thiserror::Error)]
 pub enum ApproverError<E: std::error::Error + 'static> {
-    /// A tracker read failed.
+    /// A tracker read, or the assignment, failed.
     #[error(transparent)]
     Tracker(E),
     /// The parent chain gives no owner.

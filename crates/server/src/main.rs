@@ -382,10 +382,7 @@ fn main() -> ExitCode {
 /// done, with the owner's login on stdout for `assign`, or one line on stderr and exit 2 for a
 /// refusal before GitHub is reached, 1 for anything else.
 fn run_assign(action: assign::Action, args: AssignArgs) -> ExitCode {
-    let name = match action {
-        assign::Action::Assign => "assign",
-        assign::Action::Release => "release",
-    };
+    let name = action.name();
     let Ok(runtime) = runtime() else {
         eprintln!("mintswarm-server {name}: cannot start the runtime");
         return ExitCode::from(assign::REFUSED);

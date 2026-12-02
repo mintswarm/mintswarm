@@ -42,7 +42,7 @@ pub enum Action {
 
 impl Action {
     /// The subcommand's name.
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Assign => "assign",
             Self::Release => "release",
