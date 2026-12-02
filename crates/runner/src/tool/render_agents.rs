@@ -1,0 +1,212 @@
+//! `mintswarm-runner tool render-agents [--check]`, the port of `.mintswarm/dogfood/render-agents.py`.
+//!
+//! It renders every stage under `.mintswarm/stages/` of the working directory (`README.md`
+//! aside), with the fragments it includes from `.mintswarm/stages/fragments/`, as the Claude
+//! agent of [`crate::harness::claude`] whose header names [`GENERATOR`], so the agents it writes
+//! are the ones `tool check sync` checks.
+//!
+//! - With no argument it writes each `.claude/agents/msw-<stage>.md` through
+//!   [`atomic_write::write`](super::atomic_write::write), printing `wrote <path>`, then deletes
+//!   each `msw-*.md` there with no stage, printing `removed <path>`, and exits 0.
+//! - With `--check` it writes nothing. It prints `missing: <path>` for an agent that is not
+//!   there, `differs: <path>` and then `line <N> differs from the rendered stage` for one that
+//!   differs, and `orphan: <path>` for one with no stage; on any of them it prints
+//!   `run mintswarm-runner tool render-agents to regenerate` last and exits 1, and otherwise it
+//!   prints nothing and exits 0.
+//!
+//! Any other argument is the usage line on stderr and exit 2. Sources it cannot use (no stage, a
+//! stage that does not parse, a fragment that cannot be read or spliced in, a fragment no stage
+//! includes) and files it cannot read, write or delete are one `render-agents: ` line on stderr
+//! and exit 2, with nothing on stdout when it fails before writing. OS errors are given in the
+//! fixed phrases of [`mintswarm_rules::io_phrase`]. It runs no process.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
+use mintswarm_rules::io_phrase::{read_phrase, write_phrase};
+
+use super::atomic_write;
+use crate::harness::claude::{
+    AGENT_PREFIX, FRAGMENTS, GENERATOR, STAGE_README, claude_agent, first_difference,
+    markdown_files, sources, spliced,
+};
+use crate::harness::render::{STAGES_DIR, parse};
+
+/// The usage line.
+pub const USAGE: &str = "usage: mintswarm-runner tool render-agents [--check]";
+
+/// The directory the agents are written to, relative to the working directory.
+pub const AGENTS_DIR: &str = ".claude/agents";
+
+/// The last line of a drift report.
+pub const REGENERATE: &str = "run mintswarm-runner tool render-agents to regenerate";
+
+/// Runs the tool on `argv`, the arguments after `tool render-agents` exactly as given, in the
+/// working directory `cwd`. Failures to write either stream are ignored.
+pub fn run(
+    argv: &[OsString],
+    cwd: &Path,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Outcome {
+    let check = match argv {
+        [] => false,
+        [flag] if flag == "--check" => true,
+        _ => {
+            let _ = writeln!(stderr, "{USAGE}");
+            return Err(Unusable::new(USAGE));
+        }
+    };
+    let outcome = render(cwd).and_then(|rendered| {
+        if check {
+            drift(cwd, &rendered, stdout)
+        } else {
+            write(cwd, &rendered, stdout)
+        }
+    });
+    let _ = stdout.flush();
+    if let Err(unusable) = &outcome {
+        let _ = writeln!(stderr, "render-agents: {unusable}");
+    }
+    outcome
+}
+
+/// Why the file or directory `path` cannot be read.
+fn cannot_read(path: &Path, error: &std::io::Error) -> Unusable {
+    Unusable::new(format!(
+        "cannot read {}: {}",
+        path.display(),
+        read_phrase(error.kind())
+    ))
+}
+
+/// The agent path, relative to the working directory, of each stage, and its rendered text.
+fn render(cwd: &Path) -> Result<Vec<(PathBuf, String)>, Unusable> {
+    let stage_dir = Path::new(STAGES_DIR);
+    let fragments_dir = stage_dir.join(FRAGMENTS);
+    let stage_files: Vec<String> = markdown_files(&cwd.join(stage_dir), true)
+        .map_err(|error| cannot_read(stage_dir, &error))?
+        .into_iter()
+        .filter(|file| file != STAGE_README)
+        .collect();
+    if stage_files.is_empty() {
+        return Err(Unusable::new(format!(
+            "no stage definitions in {STAGES_DIR}"
+        )));
+    }
+    let mut included: BTreeSet<String> = BTreeSet::new();
+    let mut rendered = Vec::new();
+    for file in &stage_files {
+        let stage = file.strip_suffix(".md").unwrap_or(file);
+        let path = stage_dir.join(file);
+        let bytes = std::fs::read(cwd.join(&path)).map_err(|error| cannot_read(&path, &error))?;
+        let (frontmatter, body) = parse(stage, &bytes)
+            .map_err(|error| Unusable::new(format!("{}: {error}", path.display())))?;
+        included.extend(frontmatter.includes.iter().cloned());
+        let (frontmatter, body) = spliced(cwd, &fragments_dir, &bytes, frontmatter, &body)
+            .map_err(|error| Unusable::new(format!("{}: {error}", path.display())))?;
+        let text = claude_agent(
+            &frontmatter,
+            &body,
+            &sources(stage_dir, &frontmatter),
+            GENERATOR,
+        );
+        let agent = Path::new(AGENTS_DIR).join(format!("{AGENT_PREFIX}{stage}.md"));
+        rendered.push((agent, text));
+    }
+    let fragments = markdown_files(&cwd.join(&fragments_dir), true)
+        .map_err(|error| cannot_read(&fragments_dir, &error))?;
+    for file in fragments {
+        let name = file.strip_suffix(".md").unwrap_or(&file);
+        if !included.contains(name) {
+            return Err(Unusable::new(format!(
+                "{}: fragment `{name}` is included by no stage",
+                fragments_dir.join(&file).display()
+            )));
+        }
+    }
+    Ok(rendered)
+}
+
+/// The `msw-*.md` files in the agents directory that no rendered agent names, relative to the
+/// working directory, sorted.
+fn orphans(cwd: &Path, rendered: &[(PathBuf, String)]) -> Result<Vec<PathBuf>, Unusable> {
+    let dir = Path::new(AGENTS_DIR);
+    let files = markdown_files(&cwd.join(dir), true).map_err(|error| cannot_read(dir, &error))?;
+    Ok(files
+        .into_iter()
+        .filter(|file| file.starts_with(AGENT_PREFIX))
+        .map(|file| dir.join(file))
+        .filter(|path| !rendered.iter().any(|(agent, _)| agent == path))
+        .collect())
+}
+
+/// Writes every rendered agent and deletes the orphans, printing each path.
+fn write(
+    cwd: &Path,
+    rendered: &[(PathBuf, String)],
+    stdout: &mut impl Write,
+) -> Result<Verdict, Unusable> {
+    for (path, text) in rendered {
+        atomic_write::write(&cwd.join(path), text.as_bytes()).map_err(|error| {
+            Unusable::new(format!(
+                "cannot write {}: {}",
+                path.display(),
+                write_phrase(error.kind())
+            ))
+        })?;
+        let _ = writeln!(stdout, "wrote {}", path.display());
+    }
+    for path in orphans(cwd, rendered)? {
+        std::fs::remove_file(cwd.join(&path)).map_err(|error| {
+            Unusable::new(format!(
+                "cannot remove {}: {}",
+                path.display(),
+                write_phrase(error.kind())
+            ))
+        })?;
+        let _ = writeln!(stdout, "removed {}", path.display());
+    }
+    Ok(Verdict::Clean)
+}
+
+/// Reports how the agents on disk differ from the rendered ones, writing nothing.
+fn drift(
+    cwd: &Path,
+    rendered: &[(PathBuf, String)],
+    stdout: &mut impl Write,
+) -> Result<Verdict, Unusable> {
+    let mut lines = Vec::new();
+    for (path, text) in rendered {
+        let bytes = match std::fs::read(cwd.join(path)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                lines.push(format!("missing: {}", path.display()));
+                continue;
+            }
+            Err(error) => return Err(cannot_read(path, &error)),
+        };
+        if bytes == text.as_bytes() {
+            continue;
+        }
+        let on_disk = String::from_utf8_lossy(&bytes);
+        lines.push(format!("differs: {}", path.display()));
+        // The bytes differ, so a difference is found: lossy decoding changes some line.
+        let line = first_difference(&on_disk, text).unwrap_or(1);
+        lines.push(format!("line {line} differs from the rendered stage"));
+    }
+    for path in orphans(cwd, rendered)? {
+        lines.push(format!("orphan: {}", path.display()));
+    }
+    if lines.is_empty() {
+        return Ok(Verdict::Clean);
+    }
+    lines.push(REGENERATE.to_owned());
+    for line in lines {
+        let _ = writeln!(stdout, "{line}");
+    }
+    Ok(Verdict::Hit)
+}

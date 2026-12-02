@@ -18,7 +18,8 @@ use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     artefact, check, commit, decomposition_floor, gate_launch, gate_paths, gate_select, glossary,
-    msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, run_gates, save_output, ship,
+    msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, render_agents, run_gates, save_output,
+    ship, size,
 };
 
 /// The mintswarm runner
@@ -277,6 +278,30 @@ enum Tool {
     )]
     AncestorDecisions {
         /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Write the Claude agents from the stages in the working directory, or with --check report
+    /// their drift: the port of `render-agents.py`
+    #[command(
+        name = "render-agents",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool render-agents [--check]"
+    )]
+    RenderAgents {
+        /// `[--check]`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Read the size an analysis or a plan states, and print a plan's size raised to the lines
+    /// floor: the port of `plan-approval/size.py`
+    #[command(
+        name = "size",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool size analysis PATH | mintswarm-runner tool size plan PATH"
+    )]
+    Size {
+        /// `analysis PATH | plan PATH`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -575,6 +600,24 @@ fn main() -> ExitCode {
                 &argv,
                 &cwd,
                 &|name| std::env::var_os(name),
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::RenderAgents { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            render_agents::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Size { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            size::run(
+                &argv,
+                &cwd,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
