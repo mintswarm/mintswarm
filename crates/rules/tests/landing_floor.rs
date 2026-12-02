@@ -5,7 +5,7 @@
 //! Each test starts from a clean case, a human-approved plan whose footprint declares the one
 //! changed path, green checks and a passing review round at the head, and changes one thing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{BaseRef, LandingFloorRecord, RuleResult, Verdict};
@@ -13,9 +13,12 @@ use mintswarm_rules::binding::digest;
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::landing_floor::rules::Factor;
 use mintswarm_rules::landing_floor::{
-    self, Bundle, DIFF_RULES, DiffEntry, Floor, HUMAN_REFUSED, Item, RULES, TreeEntry,
+    self, Bundle, DIFF_RULES, DiffEntry, Floor, HUMAN_REFUSED, Hunk, Item, RULES, TreeEntry,
+    content_blobs,
 };
 use serde_json::{Value, json};
+use sha1::Sha1;
+use sha2::{Digest as _, Sha256};
 
 const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -139,6 +142,7 @@ fn entry(path: &str, counts: Option<(u64, u64)>) -> DiffEntry {
         new_mode: "100644".into(),
         old_blob: BLOB_A.into(),
         new_blob: BLOB_B.into(),
+        hunks: None,
     }
 }
 
@@ -147,6 +151,28 @@ fn added(path: &str, counts: (u64, u64)) -> DiffEntry {
         old_mode: "000000".into(),
         old_blob: ZERO.into(),
         ..entry(path, Some(counts))
+    }
+}
+
+/// The git object id of a blob holding `bytes`, computed here independently of the floor:
+/// SHA-1, or SHA-256 when `wide`.
+fn git_id(bytes: &[u8], wide: bool) -> String {
+    let mut object = format!("blob {}\0", bytes.len()).into_bytes();
+    object.extend_from_slice(bytes);
+    let digest = if wide {
+        Sha256::digest(&object).to_vec()
+    } else {
+        Sha1::digest(&object).to_vec()
+    };
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hunk(old_start: u64, old_lines: u64, new_start: u64, new_lines: u64) -> Hunk {
+    Hunk {
+        old_start,
+        old_lines,
+        new_start,
+        new_lines,
     }
 }
 
@@ -162,6 +188,7 @@ struct Case {
     diff: Vec<DiffEntry>,
     added: Vec<String>,
     probes: BTreeMap<String, Vec<u8>>,
+    contents: BTreeMap<String, Vec<u8>>,
     base_root: Vec<TreeEntry>,
     base_github: BTreeMap<String, Vec<String>>,
 }
@@ -182,9 +209,41 @@ impl Case {
                 (BLOB_A.to_owned(), b"fn a() {}\n".to_vec()),
                 (BLOB_B.to_owned(), b"fn b() {}\n".to_vec()),
             ]),
+            contents: BTreeMap::new(),
             base_root: vec![tree("crates")],
             base_github: BTreeMap::new(),
         }
+    }
+
+    /// The diff becomes one entry for `path`, from `old` (`None` for an added file) to `new`,
+    /// with `hunks`, its numstat counts their totals, and its blobs probed and carried whole.
+    fn edit(mut self, path: &str, old: Option<&str>, new: &str, hunks: Vec<Hunk>) -> Self {
+        let added = hunks.iter().map(|h| h.new_lines).sum();
+        let deleted = hunks.iter().map(|h| h.old_lines).sum();
+        let new_blob = git_id(new.as_bytes(), false);
+        let mut entry = DiffEntry {
+            new_blob: new_blob.clone(),
+            hunks: Some(hunks),
+            ..entry(path, Some((added, deleted)))
+        };
+        self.probes = BTreeMap::from([(new_blob.clone(), new.as_bytes().to_vec())]);
+        self.contents = BTreeMap::from([(new_blob, new.as_bytes().to_vec())]);
+        match old {
+            Some(old) => {
+                let old_blob = git_id(old.as_bytes(), false);
+                entry.old_blob = old_blob.clone();
+                self.probes
+                    .insert(old_blob.clone(), old.as_bytes().to_vec());
+                self.contents.insert(old_blob, old.as_bytes().to_vec());
+            }
+            None => {
+                entry.old_mode = "000000".into();
+                entry.old_blob = ZERO.into();
+                self.added = vec![path.to_owned()];
+            }
+        }
+        self.diff = vec![entry];
+        self
     }
 
     fn footprint(mut self, changes: Value) -> Self {
@@ -220,6 +279,7 @@ impl Case {
             diff: self.diff.clone(),
             added: self.added.clone(),
             probes: self.probes.clone(),
+            contents: self.contents.clone(),
             base_root: self.base_root.clone(),
             base_github: self.base_github.clone(),
         }
@@ -1180,6 +1240,120 @@ fn an_inconsistent_diff_is_unusable() {
         case.unusable(),
         "the diff's added paths are not all among its changed paths"
     );
+}
+
+#[test]
+fn content_blobs_are_the_regular_files_of_production_entries() {
+    let tests = "crates/core/tests/t.rs";
+    let diff = vec![
+        entry(LIB, Some((1, 1))),
+        added("crates/core/src/new.rs", (3, 0)),
+        DiffEntry {
+            old_blob: OLD.into(),
+            new_blob: "3333333333333333333333333333333333333333".into(),
+            ..entry(tests, Some((1, 1)))
+        },
+        DiffEntry {
+            old_mode: "120000".into(),
+            old_blob: "4444444444444444444444444444444444444444".into(),
+            new_mode: "100755".into(),
+            new_blob: "5555555555555555555555555555555555555555".into(),
+            ..entry("crates/core/run.sh", Some((1, 1)))
+        },
+        DiffEntry {
+            new_mode: "160000".into(),
+            new_blob: "6666666666666666666666666666666666666666".into(),
+            old_blob: "7777777777777777777777777777777777777777".into(),
+            ..entry("vendor/sub", None)
+        },
+    ];
+    let expected: BTreeSet<String> = [
+        BLOB_A,
+        BLOB_B,
+        "5555555555555555555555555555555555555555",
+        "7777777777777777777777777777777777777777",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(content_blobs(&diff, &["**/tests/**"]), expected);
+}
+
+#[test]
+fn bound_contents_and_consistent_hunks_are_usable() {
+    let case = Case::new().edit(LIB, Some("a\nb\n"), "a\nc\n", vec![hunk(2, 1, 2, 1)]);
+    case.run();
+    let mut case = Case::new();
+    case.contents.insert(git_id(b"x", true), b"x".to_vec());
+    case.run();
+}
+
+#[test]
+fn content_that_does_not_hash_to_its_id_is_unusable() {
+    let mut case = Case::new();
+    case.contents.insert(BLOB_A.into(), b"fn a() {}\n".to_vec());
+    assert_eq!(
+        case.unusable(),
+        format!("the bundle's content for blob {BLOB_A} does not hash to its id")
+    );
+    let wide = git_id(b"x", true);
+    let mut case = Case::new();
+    case.contents.insert(wide.clone(), b"y".to_vec());
+    assert_eq!(
+        case.unusable(),
+        format!("the bundle's content for blob {wide} does not hash to its id")
+    );
+}
+
+#[test]
+fn hunks_on_an_entry_numstat_does_not_measure_are_unusable() {
+    let mut case = Case::new();
+    case.diff[0].counts = None;
+    case.diff[0].hunks = Some(vec![hunk(1, 1, 1, 1)]);
+    assert_eq!(
+        case.unusable(),
+        format!("the diff gives hunks for {LIB}, which numstat does not measure")
+    );
+}
+
+#[test]
+fn hunks_that_disagree_with_numstat_are_unusable() {
+    let mut case = Case::new().edit(LIB, Some("a\nb\n"), "a\nc\n", vec![hunk(2, 1, 2, 1)]);
+    case.diff[0].counts = Some((2, 1));
+    assert_eq!(
+        case.unusable(),
+        format!("the hunks of {LIB} do not add up to its numstat counts")
+    );
+}
+
+#[test]
+fn hunks_without_their_contents_are_unusable() {
+    let mut case = Case::new().edit(LIB, Some("a\nb\n"), "a\nc\n", vec![hunk(2, 1, 2, 1)]);
+    let old = case.diff[0].old_blob.clone();
+    case.contents.remove(&old);
+    assert_eq!(
+        case.unusable(),
+        format!("the bundle holds no content for blob {old} of {LIB}")
+    );
+}
+
+#[test]
+fn a_hunk_past_the_end_of_its_blob_is_unusable() {
+    let case = Case::new().edit(LIB, Some("a\nb\n"), "a\nc\n", vec![hunk(2, 1, 3, 1)]);
+    let new = case.diff[0].new_blob.clone();
+    assert_eq!(
+        case.unusable(),
+        format!("a hunk of {LIB} runs past the end of blob {new}")
+    );
+    let case = Case::new().edit(LIB, Some("a\nb\n"), "a\nb\nc\n", vec![hunk(3, 0, 3, 1)]);
+    let old = case.diff[0].old_blob.clone();
+    assert_eq!(
+        case.unusable(),
+        format!("a hunk of {LIB} runs past the end of blob {old}")
+    );
+    Case::new()
+        .edit(LIB, Some("a\nb\n"), "a\nb\nc\n", vec![hunk(2, 0, 3, 1)])
+        .run();
 }
 
 #[test]
