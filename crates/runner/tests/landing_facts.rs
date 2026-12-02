@@ -3,7 +3,10 @@
 //! `mintswarm_rules::test_fixtures` with their placeholder head replaced by the repository's, and
 //! rounds kept outside the repository. Each repository has its own `HOME` and no system or global
 //! git config, and `MSW_KEEPER_CONFIG` names a full keeper config with slug `acme-keeper`.
-//! Failures are checked by exit class and the tool's own wording only.
+//! Failures are checked by exit class and the tool's own wording only. The dispatch tests check
+//! that only `fetch` leaves the facts file alone, and `fetched_pages_assemble_like_the_fixture_pages`
+//! runs `fetch` in-process against a scripted local GitHub serving the same pages, then assembles
+//! what it saved.
 
 use std::ffi::OsString;
 use std::fs;
@@ -13,9 +16,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mintswarm_domain::records::{Band, FactsRecord, Json, SteerVia};
+use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_rules::binding::digest;
+use mintswarm_rules::exit;
 use mintswarm_rules::json;
 use mintswarm_rules::test_fixtures::{LANDING_PAGES, LANDING_PLACEHOLDER_HEAD};
+use mintswarm_runner::tool::landing_facts;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -457,8 +463,115 @@ fn bad_arguments_exit_2_with_no_facts_file() {
 #[test]
 fn another_command_or_none_exits_2_with_no_facts_file() {
     let fixture = Fixture::new();
-    fixture.refused(&["fetch".into()], "landing-facts: usage: ");
+    fixture.refused(&["bogus".into()], "landing-facts: usage: ");
     fixture.refused(&[], "landing-facts: usage: ");
+}
+
+#[test]
+fn fetch_without_arguments_keeps_the_facts_file() {
+    let fixture = Fixture::new();
+    Fixture::stale(fixture.path());
+    let ran = fixture.run(&["fetch".into()]);
+    assert_eq!(ran.code, Some(2), "{ran:?}");
+    assert!(
+        ran.stderr.starts_with("landing-facts: ") && ran.stderr.lines().count() == 1,
+        "{ran:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.path().join(FACTS)).expect("the facts file is kept"),
+        "{\"stale\": true}\n"
+    );
+}
+
+/// The request path of each saved landing page, for PR 52, issue 47 and `head`, in the order
+/// fetch asks for them; `None` for `request.json`, which fetch writes itself.
+fn page_path(name: &str, head: &str) -> Option<String> {
+    let repo = "/repos/acme/widgets";
+    let (path, page) = match name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)?
+        .rsplit_once('.')
+    {
+        Some(("pull", "1")) => return Some(format!("{repo}/pulls/52")),
+        Some(("check-runs", page)) => (format!("commits/{head}/check-runs?filter=latest&"), page),
+        Some(("status", page)) => (format!("commits/{head}/status?"), page),
+        Some(("pr-comments", page)) => ("issues/52/comments?".to_owned(), page),
+        Some(("reviews", page)) => ("pulls/52/reviews?".to_owned(), page),
+        Some(("review-comments", page)) => ("pulls/52/comments?".to_owned(), page),
+        Some(("issue-comments", page)) => ("issues/47/comments?".to_owned(), page),
+        _ => return None,
+    };
+    Some(format!("{repo}/{path}per_page=100&page={page}"))
+}
+
+/// The facts `assemble` writes from the pages in `responses`.
+#[track_caller]
+fn assembled(fixture: &Fixture, responses: &str) -> FactsRecord {
+    fixture.facts(&fixture.args(&[("--responses", some(responses))], &[]))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetched_pages_assemble_like_the_fixture_pages() {
+    let fixture = Fixture::new();
+    let responder = Responder::start().await;
+    let mut served = Vec::new();
+    for (name, text) in LANDING_PAGES {
+        if let Some(path) = page_path(name, &fixture.head) {
+            responder.reply(200, text.replace(LANDING_PLACEHOLDER_HEAD, &fixture.head));
+            served.push(path);
+        }
+    }
+    assert_eq!(served.len(), LANDING_PAGES.len() - 1);
+    let fetched = ".mintswarm/job/landing/fetched";
+    let argv: Vec<OsString> = [
+        "fetch",
+        "--repo",
+        "acme/widgets",
+        "--pr",
+        "52",
+        "--issue",
+        "47",
+        "--head",
+        fixture.head.as_str(),
+        "--out",
+        fetched,
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    let (cwd, base) = (fixture.path().to_owned(), responder.base.clone());
+    let code = tokio::task::spawn_blocking(move || {
+        let env = |name: &str| (name == "MSW_TOKEN").then(|| OsString::from("ghs_par1tyT0ken"));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let outcome = landing_facts::run(&argv, &cwd, &env, &base, &mut out, &mut err);
+        (
+            exit::code(&outcome),
+            String::from_utf8_lossy(&err).into_owned(),
+        )
+    })
+    .await
+    .expect("the fetch runs");
+    assert_eq!(code.0, 0, "{}", code.1);
+    let requested: Vec<String> = responder
+        .requests()
+        .iter()
+        .map(|request| request.path.clone())
+        .collect();
+    assert_eq!(requested, served);
+    let mut from_fetch = assembled(&fixture, fetched);
+    let from_fixture = assembled(&fixture, RESPONSES);
+    let time = &from_fetch.fetched_at;
+    let shape = time.len() == 20
+        && time.bytes().enumerate().all(|(i, byte)| match i {
+            4 | 7 => byte == b'-',
+            10 => byte == b'T',
+            13 | 16 => byte == b':',
+            19 => byte == b'Z',
+            _ => byte.is_ascii_digit(),
+        });
+    assert!(shape, "{time}");
+    from_fetch.fetched_at.clone_from(&from_fixture.fetched_at);
+    assert_eq!(from_fetch, from_fixture);
 }
 
 #[test]

@@ -32,10 +32,10 @@
 //!
 //! [`keep_round`] is the port of `landing/keep-round.py`: it keeps one gates or review round's
 //! documents under its round number in the job's runner state, at the commit the round judged.
-//! [`landing_facts`] is the port of `landing/collect-facts.py assemble`: it builds a pull
-//! request's landing facts from its saved GitHub pages, those kept rounds and the session's
-//! arguments, over [`mintswarm_rules::landing_facts`], checking `--rounds` with `keep_round`'s
-//! check.
+//! [`landing_facts`] is the port of both halves of `landing/collect-facts.py`: `fetch` saves a
+//! pull request's GitHub pages byte for byte, and `assemble` builds its landing facts from those
+//! saved pages, those kept rounds and the session's arguments, over
+//! [`mintswarm_rules::landing_facts`], checking `--rounds` with `keep_round`'s check.
 //!
 //! [`dependencies`] holds the dependency tools: [`dependencies::new_packages`] is the port of
 //! `dependencies/new-packages.py`, which lists the packages a change adds or upgrades, and

@@ -223,18 +223,20 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Build a pull request's landing facts from its saved pages and kept rounds, the port of
-    /// `landing/collect-facts.py assemble`
+    /// Save a pull request's GitHub pages (fetch), or build its landing facts from those saved
+    /// pages and kept rounds (assemble): the port of `landing/collect-facts.py`
     #[command(
         name = "landing-facts",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool landing-facts assemble --responses DIR --pr N \
+        override_usage = "mintswarm-runner tool landing-facts fetch --repo OWNER/NAME --pr N \
+                          --issue N --head SHA [--out DIR]\n       \
+                          mintswarm-runner tool landing-facts assemble --responses DIR --pr N \
                           --issue N --head REF --base REF --approver LOGIN --approved-at TIME \
                           [--approval-url URL] [--approval-id ID] [--decision PATH] \
                           [--kickoff-floor PATH] [--assessment PATH] --rounds DIR"
     )]
     LandingFacts {
-        /// `assemble` and its arguments, checked by the tool itself
+        /// `fetch` or `assemble` and its arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -600,6 +602,7 @@ fn main() -> ExitCode {
                 &argv,
                 &cwd,
                 &|name| std::env::var_os(name),
+                GITHUB_API,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )

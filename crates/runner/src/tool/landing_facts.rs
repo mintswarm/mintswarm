@@ -1,16 +1,23 @@
-//! `mintswarm-runner tool landing-facts assemble`, the port of `landing/collect-facts.py
-//! assemble`: it builds `.mintswarm/job/inputs/landing/facts.json` from the saved GitHub pages,
-//! the kept rounds and the session's arguments.
+//! `mintswarm-runner tool landing-facts`, the port of `landing/collect-facts.py`: `fetch` saves a
+//! pull request's GitHub pages, and `assemble` builds `.mintswarm/job/inputs/landing/facts.json`
+//! from those saved pages, the kept rounds and the session's arguments.
 //!
 //! ```text
+//! mintswarm-runner tool landing-facts fetch --repo OWNER/NAME --pr N --issue N --head SHA
+//!     [--out DIR]
 //! mintswarm-runner tool landing-facts assemble --responses DIR --pr N --issue N --head REF
 //!     --base REF --approver LOGIN --approved-at TIME [--approval-url URL] [--approval-id ID]
 //!     [--decision PATH] [--kickoff-floor PATH] [--assessment PATH] --rounds DIR
 //! ```
 //!
-//! The rules are [`mintswarm_rules::landing_facts`]'s; this tool does the file and git work.
-//! Paths are relative to the working directory, the worktree root. It first deletes a stale facts
-//! file, then checks the arguments, which must be UTF-8, with
+//! `fetch` is handed over before anything else, so it is the only command line that leaves the
+//! facts file alone; its contract is in its own module. Every other command line, `assemble`, no
+//! subcommand or an unknown one, first deletes a stale facts file, and a missing or unknown
+//! subcommand is refused with both usage lines.
+//!
+//! For `assemble`, the rules are [`mintswarm_rules::landing_facts`]'s; this tool does the file
+//! and git work. Paths are relative to the working directory, the worktree root. It first deletes
+//! a stale facts file, then checks the arguments, which must be UTF-8, with
 //! [`Args::parse`](mintswarm_rules::landing_facts::Args::parse). It reads the
 //! `--decision`, `--kickoff-floor` and `--assessment` files without following a symbolic link,
 //! and resolves `--head` and `--base` with
@@ -24,9 +31,10 @@
 //! `HOME`, by [`AppConfig::load`], and its slug must match `[A-Za-z0-9-]+`. The keeper's login is
 //! then `<slug>[bot]`.
 //!
-//! The facts are written to a temporary file beside the facts file and renamed onto it. Exits 0
-//! when written, printing one `facts: ` line, and 2 on any unusable input, leaving no facts file,
-//! with one `landing-facts: ` line on stderr. No other program than git runs.
+//! The facts are written to a temporary file beside the facts file and renamed onto it.
+//! `assemble` exits 0 when written, printing one `facts: ` line, and 2 on any unusable input,
+//! leaving no facts file, with one `landing-facts: ` line on stderr. No other program than git
+//! runs.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -49,19 +57,29 @@ use super::plan_floor::remove_stale;
 use super::push::Lookup;
 use crate::exec::git::{Checkout, GitStore};
 
+mod fetch;
+
+pub use fetch::{FETCH_USAGE, RESPONSES};
+
 /// The variable that names the keeper's config.
 pub const KEEPER_CONFIG_VAR: &str = "MSW_KEEPER_CONFIG";
 
 /// Runs the tool on `argv`, the arguments after `tool landing-facts` exactly as given, in the
-/// working directory `cwd`, with the environment `env`. Failures to write stdout or stderr are
-/// ignored.
+/// working directory `cwd`, with the environment `env` and, for `fetch`, GitHub at `api_base`.
+/// Failures to write stdout or stderr are ignored.
 pub fn run(
     argv: &[OsString],
     cwd: &Path,
     env: Lookup<'_>,
+    api_base: &str,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
+    if let Some((command, rest)) = argv.split_first()
+        && command == "fetch"
+    {
+        return fetch::fetch(rest, cwd, env, api_base, stdout, stderr);
+    }
     match facts(argv, cwd, env) {
         Ok(line) => {
             let _ = writeln!(stdout, "{line}");
@@ -82,10 +100,10 @@ fn facts(argv: &[OsString], cwd: &Path, env: Lookup<'_>) -> Result<String, Unusa
         return Err(Unusable::new(format!("cannot delete the stale {FACTS}")));
     }
     let Some((command, rest)) = argv.split_first() else {
-        return Err(Unusable::new(USAGE));
+        return Err(both_usages());
     };
     if command.as_os_str() != "assemble" {
-        return Err(Unusable::new(USAGE));
+        return Err(both_usages());
     }
     let operands = rest
         .iter()
@@ -142,6 +160,11 @@ fn facts(argv: &[OsString], cwd: &Path, env: Lookup<'_>) -> Result<String, Unusa
         ))
     })?;
     Ok(summary(&record, FACTS))
+}
+
+/// The refusal of a missing or unknown subcommand: both usage lines, on one line.
+fn both_usages() -> Unusable {
+    Unusable::new(format!("{USAGE}; {FETCH_USAGE}"))
 }
 
 /// The full commit id `reference` names, `name` being its option.
