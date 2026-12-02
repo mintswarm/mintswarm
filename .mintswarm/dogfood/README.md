@@ -55,6 +55,8 @@ Ported tools:
 | `size` | `plan-approval/size.py` | `mintswarm-runner tool size` | `rust-test` |
 | `new-packages` | `dependencies/new-packages.py` | `mintswarm-runner tool new-packages` | `dependencies-selftest-rust` |
 | `prefetch` | `dependencies/prefetch.py` | `mintswarm-runner tool prefetch` | `rust-test` |
+| `screen` | `dependencies/screen.py review` | `mintswarm-runner tool screen review` | `rust-test` |
+| `advisories` | `dependencies/advisories.py` | `mintswarm-runner tool screen` (the built-in OSV source) | `rust-test` |
 | `address` | the session's address wrapper | `mintswarm-runner tool address` | `rust-test` |
 | `readiness` | `readiness/check.py` | `mintswarm-runner tool readiness` | `rust-test` |
 | `guideline-pack` | `packs/pack.py check`, `packs/pack.py render` | `mintswarm-runner tool guideline-pack check`, `mintswarm-runner tool guideline-pack render` | `rust-test` |
