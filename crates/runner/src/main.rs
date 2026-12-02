@@ -17,7 +17,7 @@ use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     artefact, check, commit, gate_launch, gate_paths, gate_select, glossary, msw_vcs,
-    plan_decision, plan_floor, pr, pr_labels, push, run_gates, save_output,
+    plan_decision, plan_floor, pr, pr_labels, push, run_gates, save_output, ship,
 };
 
 /// The mintswarm runner
@@ -238,6 +238,19 @@ enum Tool {
         override_usage = "mintswarm-runner tool field <name> set <value> --issue N --base COMMIT --repo OWNER/NAME"
     )]
     Field {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// A job's first push: commit the staged work as the bot, write the review inputs, run the
+    /// local gates with --local-gates, push, open the draft PR, publish the handoff, update the
+    /// Pipeline state and set the state to in review, resuming after the last completed step
+    #[command(
+        name = "ship",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool ship --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]"
+    )]
+    Ship {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -502,6 +515,18 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Field { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             field::run(
+                &argv,
+                &cwd,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Ship { .. }) => {
+            // 0 shipped, 1 the gates verdict failed, 2 any other step stopped the run
+            let (argv, cwd) = operands_and_cwd();
+            ship::run(
                 &argv,
                 &cwd,
                 &|name| std::env::var_os(name),

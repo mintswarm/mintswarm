@@ -42,6 +42,12 @@
 //! [`field`] replaces `msw-state.py set` and `short-title set` with a command line of its own, as
 //! [`run_gates`] does, and is checked by `rust-test` rather than a self-test.
 //!
+//! [`ship`] is the first-push composite over the single-step tools, under the `ship` step record:
+//! it commits the staged work as the bot, writes the review inputs, runs the local gates round
+//! when asked, pushes the job branch, opens its draft PR, publishes the handoff, updates the
+//! Pipeline state and sets the issue's state to `in review`, and replaces the session's ship
+//! wrapper.
+//!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output` and
 //! [`step_record`] write through. [`step_record`] is the composites' driver over an ordered list
 //! of named steps, whose record of completed steps lets a rerun resume after the last of them.
@@ -67,5 +73,6 @@ pub mod push;
 pub mod report_gates;
 pub mod run_gates;
 pub mod save_output;
+pub mod ship;
 pub mod step_record;
 pub mod tracker;
