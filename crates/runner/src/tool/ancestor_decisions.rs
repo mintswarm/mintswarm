@@ -71,8 +71,7 @@ use super::run_gates::Env;
 use crate::exec::git::{GitError, GitStore};
 
 /// The usage line.
-pub const USAGE: &str =
-    "usage: mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base REF";
+pub const USAGE: &str = "usage: mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base COMMIT";
 
 /// The output, relative to the working directory.
 pub const OUTPUT: &str = ".mintswarm/job/inputs/ancestors.md";

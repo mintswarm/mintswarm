@@ -273,7 +273,7 @@ enum Tool {
     #[command(
         name = "ancestor-decisions",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base REF"
+        override_usage = "mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base COMMIT"
     )]
     AncestorDecisions {
         /// The tool's arguments, checked by the tool itself
