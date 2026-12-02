@@ -24,6 +24,7 @@ Prints one `ok` or `FAIL` line per check, and exits 1 when any check fails.
 """
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -617,6 +618,131 @@ def test_own_helpers(tmp: Path):
     decoy_run("finish.sh refuses no-job-dir", finish, "no-job-dir")
 
 
+def test_split_read(tmp: Path):
+    common = SKILLS / "msw-new-job" / "common.sh"
+    envelope = {"confidence": 88, "band": "likely-safe", "reason": "small"}
+    assessment = write(tmp, "assessment.md", f"# Assessment\n\n```json\n{json.dumps(envelope)}\n```\n")
+    done = bash(
+        f'set -euo pipefail; source "{common}"; package="$(msw_helper package.py)"; '
+        f'IFS="|" read -r confidence _ why < <(python3 -I "$package" band "{assessment}"); '
+        'printf "%s\\n%s\\n" "$confidence" "$why"',
+        tmp,
+    )
+    ok = done.returncode == 0 and refused(done) is None and done.stdout == "Likely safe · 88\nsmall\n"
+    check("plan-package's split read finds package.py", ok, f"exit {done.returncode}, {done.stderr.strip()[:200]}")
+    # The old one-line form: IFS='|' reaches msw_helper's read, which then cannot find package.py.
+    done = bash(
+        f'set -euo pipefail; source "{common}"; '
+        f'IFS="|" read -r confidence _ why < <(python3 -I "$(msw_helper package.py)" band "{assessment}") || true',
+        tmp,
+    )
+    check("the old split read refuses unknown-helper", refused(done) == "unknown-helper", done.stderr.strip()[:200])
+
+
+# Stubs appended to a copied common.sh: no network, every outside effect logged to $MSW_STUB/log.
+STUBS = r"""
+msw_setup() { MSW_WORK_BRANCH=feat/1-x MSW_REPO=example/repo; export MSW_WORK_BRANCH MSW_REPO; }
+msw_fetch() { :; }
+msw_stub_log() { printf '%s\n' "$*" >>"$MSW_STUB/log"; }
+msw_publish() { msw_stub_log "publish $1 $2"; }
+msw_short_title() { msw_stub_log "short-title $1 [$2]"; }
+msw_pipeline_state() { msw_stub_log "pipeline-state $1 $2"; }
+msw_state() { msw_stub_log "state $1 $2"; }
+msw_keeper_comment() { msw_stub_log "record"; cat "$2" >>"$MSW_STUB/log"; echo https://example.invalid/record; }
+msw_gh() {
+    case "$*" in
+    *--slurp*) cat "$MSW_STUB/comments.json" ;;
+    *collaborators*) echo admin ;;
+    *issues/comments/*) cat "$MSW_STUB/comment.json" ;;
+    *) msw_fail "unstubbed msw_gh $*" ;;
+    esac
+}
+"""
+FAKE_GITHUB = {
+    "assign-approvers.py": "import sys\n\n\ndef bee_login():\n    return 'bee'\n\n\n"
+    "if __name__ == '__main__':\n    print('owner' if sys.argv[1] == 'assign' else 'released')\n",
+    "watch-plan-approvals.py": "import sys\n\n\ndef keeper_login():\n    return 'keeper'\n\n\n"
+    "if __name__ == '__main__':\n    sys.exit('WATCHER-RAN')\n",
+    "ancestor-decisions.py": "BEE_CUTOVER = '2026-01-01T00:00:00Z'\n",
+}
+
+
+def stubbed(tmp: Path) -> tuple:
+    """A copy of the skills with stubbed outside effects, a job for #1 x, and the stub directory."""
+    repo = repository(tmp / "stubbed")
+    with (repo / ".claude" / "skills" / "msw-new-job" / "common.sh").open("a") as f:
+        f.write(STUBS)
+    github = repo / ".mintswarm" / "dogfood" / "github"
+    github.mkdir(parents=True)
+    for name in ("msw-state.py", "reclassify.py"):
+        shutil.copy(ROOT / ".mintswarm" / "dogfood" / "github" / name, github / name)
+    for name, text in FAKE_GITHUB.items():
+        (github / name).write_text(text)
+    job = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x" / ".mintswarm" / "job"
+    (job / "inputs").mkdir(parents=True)
+    (job / "outputs").mkdir()
+    write(job / "inputs", "vcs.json", {"base": BASE})
+    stub = tmp / "stub"
+    stub.mkdir()
+    return repo, job, stub
+
+
+def stub_run(script: str, stub: Path, tmp: Path) -> tuple:
+    log = stub / "log"
+    log.write_text("")
+    done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
+                          env=dict(HERMETIC, MSW_STUB=str(stub)))  # fmt: skip
+    return done, log.read_text()
+
+
+def analysis(short: str) -> str:
+    text = "# Analysis: x\n\n## Size\n\nsize: S\n"
+    return text + (f"\n## Short title\n\n{short}\n" if short else "")
+
+
+def test_save_output(tmp: Path):
+    repo, _, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-save-output" / "save-output.sh"
+    for name, short, wanted in (
+        ("sets the bare short title", "short title: Skill fixes", "short-title 1 [Skill fixes]\n"),
+        ("writes no short title without one", "", ""),
+    ):
+        document = write(tmp, "analysis.md", analysis(short))
+        done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp)
+        expected = "publish 1 Analysis\n" + wanted + "pipeline-state 1 Planning\nstate 1 planning\n"
+        check(f"save-output analysis {name}", done.returncode == 0 and log == expected,
+              f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
+def test_record_approval(tmp: Path):
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
+    plan = job / "outputs" / "plan.md"
+    plan.write_text("# Plan: x\n")
+    sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+    url = "https://example.invalid/issues/1#issuecomment-42"
+    package = {"user": {"login": "bee"}, "created_at": "2026-12-01T10:00:00Z", "html_url": "https://example.invalid/p"}
+    package["body"] = f"<!-- mintswarm: plan approval package -->\nPlan sha256: {sha}\n\n## Approval package: plan\n"
+    write(stub, "comments.json", [[{"user": {"login": "owner"}, "body": "approve"}, package]])
+    for name, body, refusal in (
+        ("records a bare Approve", "Approve", None),
+        ("records /approve-plan", "/approve-plan", None),
+        ("refuses another first line", "changes", "not-approve"),
+    ):
+        data = {"user": {"login": "owner", "type": "User"}, "body": body, "created_at": "2026-12-02T10:00:00Z"}
+        data["updated_at"] = data["created_at"]
+        write(stub, "comment.json", data)
+        done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe plan', stub, tmp)
+        clean = "WATCHER-RAN" not in done.stdout + done.stderr
+        if refusal is None:
+            ok = done.returncode == 0 and clean and "<!-- mintswarm: approve-plan 42 -->" in log
+            ok = ok and f"Plan sha256: {sha}" in log and log.endswith("state 1 plan approved\nstate 1 implementing\n")
+        else:
+            ok = done.returncode == 1 and refused(done) == refusal and clean and "record" not in log
+        check(f"record-approval plan comment {name}", ok,
+              f"exit {done.returncode}, refused {refused(done)}, log {log[-200:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
 def test_coverage():
     for procedure, skill in PROCEDURES.items():
         check(f"procedure {procedure} has its skill", (SKILLS / skill / "SKILL.md").is_file(), skill)
@@ -683,6 +809,10 @@ def main() -> int:
         test_factory_branch(tmp)
         test_rename(tmp)
         test_own_helpers(tmp)
+        for test in (test_split_read, test_save_output, test_record_approval):
+            sub = tmp / test.__name__
+            sub.mkdir()
+            test(sub)
     test_structure()
     test_coverage()
     test_settings()
