@@ -46,7 +46,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::archive::{Archive, ArchiveError, Expected, Limits};
-use super::transport::{Host, HttpsTransport, Method, Transport, TransportError};
+use super::transport::{self, Host, Transport};
 use crate::tool::atomic_write;
 use crate::tool::plan_args::{self, Spec};
 
@@ -85,7 +85,7 @@ const RECORD: &str = "prefetch.json";
 /// The outputs of an earlier run, removed first.
 const STALE: [&str; 3] = [RECORD, "cargo", "npm"];
 /// How the output files are laid out: Python's `json.dumps(indent=2, sort_keys=True)`.
-const STYLE: Style = Style {
+pub(super) const STYLE: Style = Style {
     indent: Some(2),
     ensure_ascii: true,
     sort_keys: true,
@@ -93,13 +93,13 @@ const STYLE: Style = Style {
 
 /// The package ecosystems.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Ecosystem {
+pub(super) enum Ecosystem {
     Cargo,
     Npm,
 }
 
 impl Ecosystem {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Ecosystem::Cargo => "cargo",
             Ecosystem::Npm => "npm",
@@ -109,15 +109,26 @@ impl Ecosystem {
 
 /// One package of `packages.json`, in the shape new-packages writes.
 #[derive(Clone, Debug)]
-struct Entry {
-    ecosystem: Ecosystem,
-    lockfile: String,
-    name: String,
-    version: String,
-    source: String,
-    registry: bool,
-    checksum: Option<String>,
-    integrity: Option<String>,
+pub(super) struct Entry {
+    /// The package's ecosystem.
+    pub(super) ecosystem: Ecosystem,
+    /// The lockfile that lists it.
+    pub(super) lockfile: String,
+    /// Its name in its registry.
+    pub(super) name: String,
+    /// Its locked version.
+    pub(super) version: String,
+    /// The lockfile's source of it.
+    pub(super) source: String,
+    /// Whether it comes from the public registry.
+    pub(super) registry: bool,
+    /// The Cargo.lock checksum, for a crate.
+    pub(super) checksum: Option<String>,
+    /// The pnpm integrity, for an npm package.
+    pub(super) integrity: Option<String>,
+    /// Whether a manifest names it directly: `None` when `packages.json` does not say so as a
+    /// JSON boolean.
+    pub(super) direct: Option<bool>,
 }
 
 impl Entry {
@@ -189,30 +200,41 @@ struct Outcomes {
 /// A copied file: its archive path and its bytes.
 type Copied = (String, Vec<u8>);
 
-/// A transport whose every request fails because the live one could not be built.
-#[derive(Debug)]
-struct Unavailable(String);
-
-impl Transport for Unavailable {
-    fn request(
-        &self,
-        _method: Method,
-        _url: &str,
-        _cap: usize,
-        _body: Option<&[u8]>,
-    ) -> Result<Vec<u8>, TransportError> {
-        Err(TransportError::Setup(self.0.clone()))
-    }
-}
-
 /// The live transport, narrowed to the registry hosts. When it cannot be built, a transport
 /// whose every request fails with that setup error, so each package that would be fetched is
 /// recorded `failed`.
 pub fn live_transport() -> Box<dyn Transport> {
-    match HttpsTransport::new(&Host::REGISTRY, USER_AGENT) {
-        Ok(transport) => Box::new(transport),
-        Err(TransportError::Setup(message)) => Box::new(Unavailable(message)),
-        Err(error) => Box::new(Unavailable(error.to_string())),
+    transport::live(&Host::REGISTRY, USER_AGENT)
+}
+
+/// The `--dir` directory as the messages show it, normalised as Python's `Path` normalises it:
+/// `.` components dropped, and `.` for an empty result. A file under it is shown as Python's `/`
+/// joins it, with no `./` before a file of `.`.
+pub(super) struct Shown(PathBuf);
+
+impl Shown {
+    /// The shown form of the directory `given`.
+    pub(super) fn new(given: &str) -> Self {
+        Self(
+            Path::new(given)
+                .components()
+                .filter(|part| *part != Component::CurDir)
+                .collect(),
+        )
+    }
+
+    /// The directory as shown.
+    pub(super) fn dir(&self) -> String {
+        if self.0.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            self.0.display().to_string()
+        }
+    }
+
+    /// The file `name` under the directory, as shown.
+    pub(super) fn file(&self, name: &str) -> String {
+        self.0.join(name).display().to_string()
     }
 }
 
@@ -263,19 +285,9 @@ pub fn run(
 fn execute(argv: &[OsString], cwd: &Path, transport: &dyn Transport) -> Result<Done, Unusable> {
     let args = plan_args::parse(argv, &SPEC)?;
     let given = args.required("--dir");
-    // The directory as the messages show it, normalised as Python's `Path` normalises it: `.`
-    // components dropped, and `.` for an empty result. A file under it is shown as Python's `/`
-    // joins it, with no `./` before a file of `.`.
-    let shown: PathBuf = Path::new(given)
-        .components()
-        .filter(|part| *part != Component::CurDir)
-        .collect();
-    let shown_file = |name: &str| shown.join(name).display().to_string();
-    let shown_dir = if shown.as_os_str().is_empty() {
-        ".".to_owned()
-    } else {
-        shown.display().to_string()
-    };
+    let shown = Shown::new(given);
+    let shown_file = |name: &str| shown.file(name);
+    let shown_dir = shown.dir();
     let out = cwd.join(given);
     for stale in STALE {
         remove(&out.join(stale))
@@ -378,7 +390,7 @@ fn record(entry: &Entry, outcome: &Outcomes) -> Value {
 
 /// Removes `path`: a symlink or a file is unlinked and never followed, and a directory is
 /// removed recursively. A path that does not exist is left alone.
-fn remove(path: &Path) -> io::Result<()> {
+pub(super) fn remove(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -389,7 +401,7 @@ fn remove(path: &Path) -> io::Result<()> {
 
 /// The packages of `packages.json` at `path`, shown as `shown`, each checked to have the shape
 /// new-packages writes.
-fn load(path: &Path, shown: &str) -> Result<Vec<Entry>, Unusable> {
+pub(super) fn load(path: &Path, shown: &str) -> Result<Vec<Entry>, Unusable> {
     let text = fs::read_to_string(path)
         .map_err(|error| Unusable::new(format!("{shown} cannot be read: {error}")))?;
     let data: Value = serde_json::from_str(&text)
@@ -434,6 +446,7 @@ fn entry(package: &Value) -> Option<Entry> {
         registry: object.get("registry")?.as_bool()?,
         checksum: hash("checksum")?,
         integrity: hash("integrity")?,
+        direct: object.get("direct").and_then(Value::as_bool),
     })
 }
 
@@ -564,7 +577,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Writes `value` to `path` as Python's `json.dumps(indent=2, sort_keys=True)` writes it, with
 /// a final newline, at mode 0644; atomically when `atomic` is set.
-fn write_json(path: &Path, value: &Value, atomic: bool) -> io::Result<()> {
+pub(super) fn write_json(path: &Path, value: &Value, atomic: bool) -> io::Result<()> {
     let json = to_json(value).map_err(io::Error::other)?;
     let text = to_file_text(&json, STYLE);
     if atomic {

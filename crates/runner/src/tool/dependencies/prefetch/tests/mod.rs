@@ -24,9 +24,11 @@ use super::select::{
     build_time, crate_selection, js_partial, js_strings, normpath, npm_selection, py_space,
     py_word, rust_partial, strip_rust,
 };
-use super::{Copied, Ecosystem, Entry, Unavailable, live_transport, refusal, remove, run};
+use super::{Copied, Ecosystem, Entry, live_transport, load, refusal, remove, run};
 use crate::tool::dependencies::archive::{Archive, Expected, Limits};
-use crate::tool::dependencies::transport::{Method, Refusal, Transport, TransportError};
+use crate::tool::dependencies::transport::{
+    Method, Refusal, Transport, TransportError, Unavailable,
+};
 
 // --- archives -----------------------------------------------------------------------------
 
@@ -990,6 +992,29 @@ fn a_malformed_packages_json_exits_2() {
 }
 
 #[test]
+fn load_reads_direct_as_a_json_boolean_only() {
+    let mut entries = Vec::new();
+    for direct in [
+        json!(true),
+        json!(false),
+        json!("yes"),
+        json!(1),
+        Value::Null,
+    ] {
+        let mut entry = crate_entry("demo", "1.2.3", Some("ab"));
+        entry["direct"] = direct;
+        entries.push(entry);
+    }
+    let mut missing = crate_entry("demo", "1.2.3", Some("ab"));
+    missing.as_object_mut().unwrap().remove("direct");
+    entries.push(missing);
+    let dir = workspace(&entries);
+    let loaded = load(&dir.path().join("packages.json"), "packages.json").unwrap();
+    let direct: Vec<Option<bool>> = loaded.iter().map(|entry| entry.direct).collect();
+    assert_eq!(direct, [Some(true), Some(false), None, None, None, None]);
+}
+
+#[test]
 fn an_unwritable_output_exits_2() {
     let dir = workspace(&[]);
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
@@ -1546,6 +1571,7 @@ fn entry(
         registry,
         checksum: hash.map(str::to_owned),
         integrity: hash.map(str::to_owned),
+        direct: None,
     }
 }
 

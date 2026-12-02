@@ -470,6 +470,33 @@ impl Reply for LiveReply<'_> {
     }
 }
 
+/// A transport whose every request fails because the live one could not be built.
+#[derive(Debug)]
+pub struct Unavailable(pub String);
+
+impl Transport for Unavailable {
+    fn request(
+        &self,
+        _method: Method,
+        _url: &str,
+        _cap: usize,
+        _body: Option<&[u8]>,
+    ) -> Result<Vec<u8>, TransportError> {
+        Err(TransportError::Setup(self.0.clone()))
+    }
+}
+
+/// The live transport, narrowed to `hosts` and sending `user_agent`. When it cannot be built, an
+/// [`Unavailable`] transport whose every request fails with that setup error, so each request a
+/// tool would make fails as a request, not the run.
+pub fn live(hosts: &[Host], user_agent: &str) -> Box<dyn Transport> {
+    match HttpsTransport::new(hosts, user_agent) {
+        Ok(transport) => Box::new(transport),
+        Err(TransportError::Setup(message)) => Box::new(Unavailable(message)),
+        Err(error) => Box::new(Unavailable(error.to_string())),
+    }
+}
+
 #[cfg(test)]
 impl HttpsTransport {
     /// A transport over a test sender and clock.
