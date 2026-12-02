@@ -223,8 +223,15 @@ async fn classes(store: &MemoryWatchLog) -> Vec<(String, ActorClass)> {
         .collect()
 }
 
-const BRANCH_REQUEST: &str = "GET /repos/acme/widgets/branches/trunk";
-const CONTENTS_REQUEST: &str = "GET /repos/acme/widgets/contents/.mintswarm/config.yaml?ref=0123456789abcdef0123456789abcdef01234567";
+/// The request for the head of `trunk`.
+fn branch_request() -> String {
+    format!("GET /repos/{REPOSITORY}/branches/trunk")
+}
+
+/// The request for `.mintswarm/config.yaml` at `HEAD`.
+fn contents_request() -> String {
+    format!("GET /repos/{REPOSITORY}/contents/.mintswarm/config.yaml?ref={HEAD}")
+}
 
 /// The replies that serve `config` as `.mintswarm/config.yaml` at `HEAD`, the head of `trunk`.
 fn config_at_head(config: &str) -> HashMap<String, String> {
@@ -236,10 +243,7 @@ fn config_at_head(config: &str) -> HashMap<String, String> {
         "content": base64(config.as_bytes()),
     })
     .to_string();
-    HashMap::from([
-        (BRANCH_REQUEST.to_owned(), branch),
-        (CONTENTS_REQUEST.to_owned(), contents),
-    ])
+    HashMap::from([(branch_request(), branch), (contents_request(), contents)])
 }
 
 /// A source for `REPOSITORY` at the head of `trunk` on `github`.
@@ -267,8 +271,8 @@ fn kinds_of_this_repository() -> Kinds {
 
 #[tokio::test]
 async fn a_trusted_author_on_the_work_branch_is_a_maintainer() {
-    let branch_request = BRANCH_REQUEST.to_owned();
-    let contents_request = CONTENTS_REQUEST.to_owned();
+    let branch_request = branch_request();
+    let contents_request = contents_request();
     let github = ScriptedGitHub::start(config_at_head(CONFIG)).await;
     let tokens = Arc::new(FixedTokens::default());
     let source = trunk_source(&github, &tokens);
@@ -340,10 +344,7 @@ async fn the_settings_hold_trust_kinds_grace_and_the_commit_they_were_read_at() 
     assert_eq!(settings.grace, Duration::from_secs(45));
     assert_eq!(settings.commit, RevId(HEAD.to_owned()));
     // One read of the work branch's head and one of the config at that very commit.
-    assert_eq!(
-        github.requests(),
-        [BRANCH_REQUEST.to_owned(), CONTENTS_REQUEST.to_owned()]
-    );
+    assert_eq!(github.requests(), [branch_request(), contents_request()]);
 
     let admission = ProjectAdmission::default();
     let senders = ProjectSenders::new(base());
