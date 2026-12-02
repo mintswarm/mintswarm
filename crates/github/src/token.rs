@@ -319,6 +319,9 @@ impl fmt::Debug for Cache {
 enum KeySource {
     /// An App configuration, whose key is read from the key store it names at each mint.
     Store(Box<StoreKey>),
+    /// An App configuration already loaded, whose key is read from the key store it names at
+    /// each mint; the file it came from is never read again.
+    Loaded(Box<LoadedKey>),
     /// The App id and its PEM private key, held only in memory.
     Memory { app_id: u64, key: SecretBytes },
 }
@@ -326,6 +329,13 @@ enum KeySource {
 /// The App configuration at `app_config_path`, whose key is read with `tools` in `env`.
 struct StoreKey {
     app_config_path: PathBuf,
+    tools: Tools,
+    env: KeyStoreEnv,
+}
+
+/// An App configuration loaded by the caller, whose key is read with `tools` in `env`.
+struct LoadedKey {
+    config: AppConfig,
     tools: Tools,
     env: KeyStoreEnv,
 }
@@ -351,6 +361,7 @@ impl fmt::Debug for TokenClient {
         out.field("api_base", &self.api_base);
         match &self.key {
             KeySource::Store(store) => out.field("app_config_path", &store.app_config_path),
+            KeySource::Loaded(loaded) => out.field("app_id", &loaded.config.app_id),
             KeySource::Memory { app_id, .. } => out.field("app_id", app_id),
         };
         out.field("clock", &self.clock)
@@ -390,6 +401,27 @@ impl TokenClient {
                 tools,
                 env,
             })),
+            clock,
+            cache: Mutex::new(Cache::default()),
+        })
+    }
+
+    /// A client for the API at `api_base` (normally [`GITHUB_API`]) acting as the App `config`
+    /// describes, which the caller has loaded and checked, reading its key with `tools` in `env`
+    /// and retrying with the default [`RetryPolicy`]. The file `config` came from is never read
+    /// again, so the configuration checked is the one used.
+    pub fn with_app_config(
+        api_base: impl Into<String>,
+        config: AppConfig,
+        tools: Tools,
+        env: KeyStoreEnv,
+        clock: Clock,
+    ) -> Result<Self, TokenError> {
+        let api_base = api_base.into().trim_end_matches('/').to_owned();
+        Ok(Self {
+            rest: Rest::new(&api_base, RetryPolicy::default()).map_err(|_| TokenError::Client)?,
+            api_base,
+            key: KeySource::Loaded(Box::new(LoadedKey { config, tools, env })),
             clock,
             cache: Mutex::new(Cache::default()),
         })
@@ -479,16 +511,10 @@ impl TokenClient {
         let jwt = match &self.key {
             KeySource::Store(source) => {
                 let config = AppConfig::load(&source.app_config_path)?;
-                let store = config.key_store()?;
-                let key = read_key(
-                    store,
-                    &config.keychain_service,
-                    &config.client_id,
-                    &source.tools,
-                    &source.env,
-                )
-                .await?;
-                app_jwt(&config, &key, now)?
+                store_jwt(&config, &source.tools, &source.env, now).await?
+            }
+            KeySource::Loaded(loaded) => {
+                store_jwt(&loaded.config, &loaded.tools, &loaded.env, now).await?
             }
             KeySource::Memory { app_id, key } => sign_jwt(&app_id.to_string(), key, now)?,
         };
@@ -547,6 +573,25 @@ impl TokenClient {
             what: "not the expected JSON",
         })
     }
+}
+
+/// The App JWT for `config`, signed with the key read from the key store it names.
+async fn store_jwt(
+    config: &AppConfig,
+    tools: &Tools,
+    env: &KeyStoreEnv,
+    now: u64,
+) -> Result<Token, TokenError> {
+    let store = config.key_store()?;
+    let key = read_key(
+        store,
+        &config.keychain_service,
+        &config.client_id,
+        tools,
+        env,
+    )
+    .await?;
+    Ok(app_jwt(config, &key, now)?)
 }
 
 /// Parses `YYYY-MM-DDTHH:MM:SSZ` into a Unix time.

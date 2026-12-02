@@ -74,7 +74,7 @@ pub struct MintSource {
 ///
 /// The bee's config is the one [`BotIdentity::config_path`] names. The keeper's is the one
 /// [`keeper_config`] gives, which is refused when it is the bee's file or has the bee's slug,
-/// before any key is read or request sent.
+/// before any key is read or request sent; the config it checked is the one minted with.
 pub async fn mint_token(
     role: Role,
     owner: &str,
@@ -85,17 +85,27 @@ pub async fn mint_token(
     key_env: Result<KeyStoreEnv, KeyStoreError>,
 ) -> Result<Token, MintError> {
     let env = key_env?;
-    let config_path = match role {
-        Role::Bee => BotIdentity::config_path(&lookup, &env.home),
-        Role::Keeper => keeper_config(&lookup, &env.home)?.0,
-    };
-    let client = TokenClient::new(
-        source.api_base.clone(),
-        config_path,
-        source.tools.clone(),
-        env,
-        Clock::system(),
-    )?
+    let client = match role {
+        Role::Bee => TokenClient::new(
+            source.api_base.clone(),
+            BotIdentity::config_path(&lookup, &env.home),
+            source.tools.clone(),
+            env,
+            Clock::system(),
+        )?,
+        // The config keeper_config checked is the one the token is minted with; its file is not
+        // read again.
+        Role::Keeper => {
+            let (_, config) = keeper_config(&lookup, &env.home)?;
+            TokenClient::with_app_config(
+                source.api_base.clone(),
+                config,
+                source.tools.clone(),
+                env,
+                Clock::system(),
+            )?
+        }
+    }
     .with_retry(source.retry);
     Ok(client.token(owner, repo, permissions).await?)
 }
