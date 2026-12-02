@@ -567,6 +567,132 @@ fn an_unmeasurable_entry_is_left_out_of_the_sums() {
     assert!(floor.record().evidence.is_empty());
 }
 
+/// The production lines the floor counted, read from its evidence under a footprint whose
+/// `production_lines` is 0 (so any production line is an overrun); 0 when there is none.
+fn production(case: Case) -> u64 {
+    let floor = case
+        .footprint(json!({ "estimated_lines": 1000, "production_lines": 0 }))
+        .run();
+    floor
+        .record()
+        .evidence
+        .iter()
+        .find_map(|line| {
+            line.strip_prefix("the diff counts ")?
+                .strip_suffix(" production lines, over the limit of 0 (production_lines 0 × lines_factor 1.15)")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn comment_only_lines_are_not_production_lines() {
+    let old = "fn a() {}\n// old comment\nlet x = 1; // trailing\n\nfn z() {}\n";
+    let new = "fn a() {}\n// new comment\n    /// doc\nlet y = 2; // trailing\n\n\nfn z() {}\n";
+    // Deleted: a comment, a code line with a trailing comment and a blank line; added: two
+    // comments, a code line with a trailing comment and two blank lines.
+    let case = Case::new().edit(LIB, Some(old), new, vec![hunk(2, 3, 2, 5)]);
+    assert_eq!(production(case), 5);
+}
+
+#[test]
+fn block_comment_lines_are_not_production_lines() {
+    let old = "/**\n * one\n * two\n * three\n * four\n */\nfn a() {}\n";
+    let new = "/**\n * one\n * two\n * changed\n * more\n * four\n */\nfn b() {}\n";
+    // The first hunk lies inside the block, whose opener is outside it.
+    let case = Case::new().edit(
+        LIB,
+        Some(old),
+        new,
+        vec![hunk(4, 1, 4, 2), hunk(7, 1, 8, 1)],
+    );
+    assert_eq!(production(case), 2);
+}
+
+#[test]
+fn hunk_edges_map_to_the_right_lines() {
+    let start = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n"),
+        "// c\nfn x() {}\nfn a() {}\n",
+        vec![hunk(0, 0, 1, 2)],
+    );
+    assert_eq!(production(start), 1);
+    let deletion = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n// c\nfn b() {}\n"),
+        "fn a() {}\n",
+        vec![hunk(2, 2, 1, 0)],
+    );
+    assert_eq!(production(deletion), 1);
+    let last = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n// old"),
+        "fn a() {}\nfn b() {}",
+        vec![hunk(2, 1, 2, 1)],
+    );
+    assert_eq!(production(last), 1);
+    let added = Case::new()
+        .edit(LIB, None, "// c\nfn a() {}\n", vec![hunk(0, 0, 1, 2)])
+        .footprint(json!({ "new_files": [LIB] }));
+    assert_eq!(production(added), 1);
+}
+
+#[test]
+fn the_total_still_counts_comment_lines() {
+    let old = "fn a() {}\n// old comment\nlet x = 1; // trailing\n\nfn z() {}\n";
+    let new = "fn a() {}\n// new comment\n    /// doc\nlet y = 2; // trailing\n\n\nfn z() {}\n";
+    let case = Case::new()
+        .edit(LIB, Some(old), new, vec![hunk(2, 3, 2, 5)])
+        .footprint(json!({ "estimated_lines": 1, "production_lines": 1 }));
+    assert_eq!(
+        case.run().record().evidence,
+        ["the diff counts 8 lines, over the limit of 1 (estimated_lines 1 × lines_factor 1.15)"]
+    );
+}
+
+#[test]
+fn declared_production_lines_bound_the_comment_free_count() {
+    let old = "fn a() {}\n";
+    let at_limit = "fn a() {}\n// one\nfn b() {}\n// two\nfn c() {}\n// three\n";
+    let case = |new: &str, added: u64| {
+        let mut case = Case::new()
+            .edit(LIB, Some(old), new, vec![hunk(1, 0, 2, added)])
+            .footprint(json!({ "production_lines": 2 }));
+        case.config = config("1", "judged");
+        case
+    };
+    assert!(case(at_limit, 5).run().record().evidence.is_empty());
+    let one_more_code = format!("{at_limit}fn d() {{}}\n");
+    assert_eq!(
+        case(&one_more_code, 6).run().record().evidence,
+        [
+            "the diff counts 3 production lines, over the limit of 2 (production_lines 2 × lines_factor 1)"
+        ]
+    );
+    let one_more_comment = format!("{at_limit}// four\n");
+    assert!(
+        case(&one_more_comment, 6)
+            .run()
+            .record()
+            .evidence
+            .is_empty()
+    );
+}
+
+#[test]
+fn no_hunks_count_in_full() {
+    let mut case = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n"),
+        "fn a() {}\n// c\n// d\n",
+        vec![hunk(1, 0, 2, 2)],
+    );
+    case.diff[0].hunks = None;
+    assert_eq!(production(case), 2);
+}
+
 #[test]
 fn a_whole_float_factor_reads_as_an_integer() {
     // yq writes a whole float below 1e21 as an integer, and the config loader reads it so.

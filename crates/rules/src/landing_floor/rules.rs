@@ -9,7 +9,7 @@ use mintswarm_domain::records::RuleResult;
 use serde_json::Value;
 
 use super::facts::Facts;
-use super::{BINARY_PROBE, Bundle, DiffEntry, GITLINK, probe_blobs, source_name};
+use super::{BINARY_PROBE, Bundle, DiffEntry, GITLINK, Hunk, comments, probe_blobs, source_name};
 use crate::glob::matching;
 use crate::json::float_repr;
 use crate::plan_floor::config::View;
@@ -135,7 +135,41 @@ fn lines(entry: &DiffEntry, unmeasurable: &Unmeasurable) -> Option<u64> {
         .map(|(added, deleted)| added.saturating_add(deleted))
 }
 
-/// The line-limit overruns, total then production: evidence, never a hit.
+/// The comment-only lines among `entry`'s deleted lines (in its old blob) and added lines (in
+/// its new blob), by [`comments::comment_only`]: none when the entry carries no hunks, or a
+/// side's content is missing, not UTF-8 or of no known language.
+fn comment_lines(entry: &DiffEntry, bundle: &Bundle) -> u64 {
+    let Some(hunks) = &entry.hunks else {
+        return 0;
+    };
+    let side = |blob: &str, range: fn(&Hunk) -> std::ops::Range<u64>| -> u64 {
+        let flags = bundle
+            .contents
+            .get(blob)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| comments::comment_only(&entry.path, text));
+        let Some(flags) = flags else {
+            return 0;
+        };
+        let count = hunks
+            .iter()
+            .flat_map(range)
+            .filter(|line| {
+                usize::try_from(*line)
+                    .ok()
+                    .and_then(|line| line.checked_sub(1))
+                    .and_then(|index| flags.get(index))
+                    .is_some_and(|flag| *flag)
+            })
+            .count();
+        u64::try_from(count).unwrap_or(u64::MAX)
+    };
+    side(&entry.old_blob, Hunk::deleted).saturating_add(side(&entry.new_blob, Hunk::added))
+}
+
+/// The line-limit overruns, total then production: evidence, never a hit. The total counts
+/// every measurable line; the production count leaves out the comment-only lines of entries on
+/// production paths ([`comment_lines`]).
 fn evidence(
     footprint: &Footprint,
     bundle: &Bundle,
@@ -152,7 +186,8 @@ fn evidence(
         };
         total = total.saturating_add(count);
         if matching(&view.non_production, &entry.path, false).is_empty() {
-            production = production.saturating_add(count);
+            production =
+                production.saturating_add(count.saturating_sub(comment_lines(entry, bundle)));
         }
     }
     let limit = factor.limit(footprint.estimated_lines);
