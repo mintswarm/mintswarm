@@ -1,5 +1,8 @@
 //! The read operations: `resolve`, ranges, blobs, trees, logs, merge bases and ancestry.
-//! Revisions are full ids only; no revision syntax reaches git.
+//! Revisions are full ids only; no revision syntax reaches git, with one exception:
+//! [`GitStore::resolve_rev`] is the one read that takes revision syntax, a ref name, `HEAD` or an
+//! id, as the session's tools are given them. It is used by session tools such as `tool
+//! new-packages`, never by the [`Vcs`](mintswarm_domain::vcs::Vcs) trait or a stage.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -45,6 +48,33 @@ impl GitStore {
                     to: resolve(self, to)?,
                 })
             }
+        }
+    }
+
+    /// The commit `rev` names, read as `git rev-parse --verify --quiet --end-of-options
+    /// <rev>^{commit}` reads it, so a ref name, `HEAD`, an abbreviated or full id, or a tag of a
+    /// commit is resolved, and a `rev` starting with `-` is a name, never an option. `None` when
+    /// it names no commit; an empty `rev` or one holding a NUL is [`GitError::RevisionSyntax`].
+    pub fn resolve_rev(&self, rev: &str) -> Result<Option<RevId>, GitError> {
+        if rev.is_empty() || rev.contains('\0') {
+            return Err(GitError::RevisionSyntax(rev.to_owned()));
+        }
+        let spec = format!("{rev}^{{commit}}");
+        let output = self.output(
+            self.command([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                spec.as_str(),
+            ]),
+            "rev-parse",
+        )?;
+        match output.status.code() {
+            Some(0) => id_text(self, output.stdout.trim_ascii_end(), "rev-parse")
+                .map(|id| Some(RevId(id))),
+            Some(1) => Ok(None),
+            _ => Err(failure("rev-parse", &output)),
         }
     }
 }

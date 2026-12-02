@@ -527,3 +527,87 @@ fn diff_equals_the_raw_git_diff() {
         assert_eq!(our_added, added);
     }
 }
+
+/// A checkout with one commit on `master`, a linked worktree on the branch `work`, the
+/// remote-tracking ref `refs/remotes/origin/master` and the annotated tag `v1`, all at that
+/// commit; the tempdir, the linked worktree's directory, the commit and its tree.
+fn ref_checkout() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let main = dir.path().join("main");
+    let git = |cwd: &Path, args: &[&str], stdin: &[u8]| {
+        let mut command = super::fixture_command(None);
+        command.current_dir(cwd);
+        super::text(&super::run_fixture(command, args, stdin))
+    };
+    std::fs::create_dir(&main).unwrap();
+    git(&main, &["init", "--quiet", "-b", "master"], b"");
+    let blob = git(&main, &["hash-object", "-w", "--stdin"], b"x\n");
+    let tree = git(
+        &main,
+        &["mktree"],
+        format!("100644 blob {blob}\tfile\n").as_bytes(),
+    );
+    let commit = git(&main, &["commit-tree", &tree, "-m", "one"], b"");
+    git(&main, &["update-ref", "refs/heads/master", &commit], b"");
+    git(
+        &main,
+        &["update-ref", "refs/remotes/origin/master", &commit],
+        b"",
+    );
+    let tag = git(
+        &main,
+        &["mktag"],
+        format!(
+            "object {commit}\ntype commit\ntag v1\n\
+             tagger Ada Lovelace <ada@example.com> 1700000500 +0000\n\nv1\n"
+        )
+        .as_bytes(),
+    );
+    git(&main, &["update-ref", "refs/tags/v1", &tag], b"");
+    let linked = dir.path().join("linked");
+    let linked_arg = linked.to_str().unwrap().to_owned();
+    git(
+        &main,
+        &["worktree", "add", "--quiet", "-b", "work", &linked_arg, "master"],
+        b"",
+    );
+    (dir, linked, commit, tree)
+}
+
+#[test]
+fn resolve_rev_reads_names_and_ids() {
+    let (_dir, linked, commit, _) = ref_checkout();
+    let checkout = GitStore::open_checkout(&linked).unwrap();
+    let store = &checkout.store;
+    for rev in [
+        commit.as_str(),
+        &commit[..12],
+        "HEAD",
+        "refs/remotes/origin/master",
+        "origin/master",
+        "master",
+        "v1",
+    ] {
+        assert_eq!(
+            store.resolve_rev(rev).unwrap(),
+            Some(RevId(commit.clone())),
+            "{rev}"
+        );
+    }
+}
+
+#[test]
+fn resolve_rev_finds_nothing_for_unknown_or_non_commit() {
+    let (_dir, linked, _, tree) = ref_checkout();
+    let checkout = GitStore::open_checkout(&linked).unwrap();
+    let store = &checkout.store;
+    for rev in ["no-such-ref", tree.as_str(), "-x", "--all"] {
+        assert_eq!(store.resolve_rev(rev).unwrap(), None, "{rev}");
+    }
+    for rev in ["", "master\0"] {
+        assert!(
+            matches!(store.resolve_rev(rev), Err(GitError::RevisionSyntax(_))),
+            "{rev:?}"
+        );
+    }
+}
