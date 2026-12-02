@@ -33,6 +33,9 @@
 //! [`keep_round`] is the port of `landing/keep-round.py`: it keeps one gates or review round's
 //! documents under its round number in the job's runner state, at the commit the round judged.
 //!
+//! [`dependencies`] holds the dependency tools: [`dependencies::new_packages`] is the port of
+//! `dependencies/new-packages.py`, which lists the packages a change adds or upgrades.
+//!
 //! [`artefact`] and [`pr`] are the tracker writes, with no Python counterpart, over
 //! `mintswarm_github`: publishing a stage artefact on an issue, and opening a job's draft PR.
 //! [`tracker`] holds the helpers [`artefact`], [`pr`], [`field`] and [`glossary`] share: the token
@@ -72,6 +75,7 @@ pub mod changed;
 pub mod check;
 pub mod commit;
 pub mod decomposition_floor;
+pub mod dependencies;
 pub mod field;
 pub mod gate_launch;
 pub mod gate_paths;

@@ -13,6 +13,7 @@ use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::ancestor_decisions;
+use mintswarm_runner::tool::dependencies::new_packages;
 use mintswarm_runner::tool::field;
 use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::report_gates;
@@ -206,6 +207,18 @@ enum Tool {
     )]
     KeepRound {
         /// The arguments of `keep-round.py`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// List the packages a change adds or upgrades, for the review stage's dependency verdict:
+    /// the port of `dependencies/new-packages.py`
+    #[command(
+        name = "new-packages",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool new-packages --base REF --head REV --out DIR"
+    )]
+    NewPackages {
+        /// The arguments of `new-packages.py`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -535,6 +548,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::KeepRound { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             keep_round::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::NewPackages { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            new_packages::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),
