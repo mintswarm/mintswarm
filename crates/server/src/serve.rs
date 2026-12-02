@@ -785,11 +785,11 @@ pub fn spawn_executor(
 /// Runs the plane of `config` with the watch of `settings` until `stop` resolves.
 ///
 /// In order, it checks the listen and watch addresses before anything connects, builds the
-/// client of GitHub's status page from `config.github_status`, loads the webhook secret, binds both addresses and prints them on stderr, serves [`routes`] on the
-/// listen address, spawns the host task, which waits for the watch log and then runs
-/// [`host`], and only then starts the plane as [`plane::start`] does: while it waits for the
-/// leader lock it is a standby, whose `/readyz` answers `503`, but it receives and serves the
-/// watch all the same.
+/// client of GitHub's status page from `config.github_status`, loads the webhook secret, binds
+/// both addresses and prints them on stderr, serves [`routes`] on the listen address, spawns
+/// the host task, which waits for the watch log and then runs [`host`], and only then starts
+/// the plane as [`plane::start`] does: while it waits for the leader lock it is a standby,
+/// whose `/readyz` answers `503`, but it receives and serves the watch all the same.
 ///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
 /// [`GITHUB_API`], and the plane executor with [`spawn_executor`] once the job queue opens, which

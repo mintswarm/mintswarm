@@ -53,9 +53,9 @@
 //! [`verify`] checks a webhook delivery's `X-Hub-Signature-256` against the [`WebhookSecret`]
 //! in constant time, giving a [`Verdict`]; the `signature` module holds the check.
 //!
-//! Every request to GitHub's API goes through one retry layer: a transient failure is retried within a
-//! [`RetryPolicy`], with bounded, jittered backoff and the waits a rate limit names, and a call
-//! whose retries run out ends in [`Exhausted`].
+//! Every request to GitHub's API goes through one retry layer: a transient failure is retried
+//! within a [`RetryPolicy`], with bounded, jittered backoff and the waits a rate limit names, and
+//! a call whose retries run out ends in [`Exhausted`].
 //!
 //! `test_fixtures`, behind the `test-fixtures` feature: the recorded and hand-written GitHub
 //! replies under `tests/fixtures/` that other crates' tests replay, and the scripted responder
