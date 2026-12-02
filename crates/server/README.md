@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; and `check` checks the plane's own files in the repository.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; and `token` mints an installation token for one repository.
 
 ## Running the control plane
 
@@ -104,6 +104,24 @@ Each flag names one file and runs its own check, which reads only that file; at 
 Each finding is one line on stdout, `<flag>: <message>`, and the run exits 1. With no finding it prints nothing and exits 0. A file that cannot be read, a text input that is not UTF-8, or a schema that does not generate exits 2 with the reason on stderr, as do usage errors.
 
 `--stage-result-schema PATH --write` writes the generated schema to `PATH` instead of checking it, creating any missing directories; it takes none of the other flags. The `plane-check` gate in `.mintswarm/config.yaml` runs the check on the repository's files.
+
+## Minting an installation token
+
+```sh
+msw_token="$(mintswarm-server token --role bee --repo OWNER/NAME --permissions '{"contents":"write","issues":"read"}')"
+```
+
+`token` mints an installation token as one of the factory's GitHub Apps and prints it. Every option is required:
+
+- `--role bee|keeper`: the App to mint as. The bee's App config is the file `MSW_APP_CONFIG` names, or `~/.config/mintswarm/bee-app.json`. The keeper's is the file `MSW_KEEPER_CONFIG` names, or `~/.config/mintswarm/keeper-app.json`; it is refused when it is the bee's file or has the bee's slug, before any key is read or GitHub contacted. The App's private key is read from the key store its config names, as `MSW_KEY_STORE_TIMEOUT` bounds.
+- `--repo OWNER/NAME`: the one repository the token is for. The token request names this repository alone.
+- `--permissions JSON`: a JSON object of permission names to `"read"` or `"write"`, each name once, such as `{"contents":"write","issues":"read"}`. The token request asks for exactly these. An empty object, a repeated name or any other level is refused, so a token is never minted with the installation's full permissions.
+
+stdout carries the token and a newline, nothing else, so callers capture it into a variable and never run the command bare where its output is seen. Neither the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
+
+- `0`: the token is on stdout.
+- `2`: refused before GitHub is reached: a bad argument or permission set, an unusable environment (no `HOME`, a bad `MSW_KEY_STORE_TIMEOUT`), a role config that is missing, invalid or, for the keeper, the bee's, a key that cannot be read or is not an RSA private key, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server token: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it: a request whose retries ran out, an error status, such as GitHub's refusal of a permission the App's installation does not grant, or a response that is not an installation token. Nothing is on stdout, and one `mintswarm-server token: ` line on stderr says why.
 
 ## Receiving webhooks
 
