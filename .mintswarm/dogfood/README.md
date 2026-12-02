@@ -55,6 +55,7 @@ Ported tools:
 | `size` | `plan-approval/size.py` | `mintswarm-runner tool size` | `rust-test` |
 | `new-packages` | `dependencies/new-packages.py` | `mintswarm-runner tool new-packages` | `dependencies-selftest-rust` |
 | `address` | the session's address wrapper | `mintswarm-runner tool address` | `rust-test` |
+| `readiness` | `readiness/check.py` | `mintswarm-runner tool readiness` | `rust-test` |
 
 ## Plane-side scripts
 
