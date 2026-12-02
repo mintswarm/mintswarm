@@ -32,6 +32,7 @@ plan_decide() {
     harness="${MSW_ASSESS_HARNESS:-$(yq '.pipeline.assess.agent.harness // .pipeline.agent.harness // ""' <<<"$config")}"
     model="${MSW_ASSESS_MODEL:-$(yq '.pipeline.assess.agent.model // .pipeline.agent.model // ""' <<<"$config")}"
     [ -n "$harness" ] && [ -n "$model" ] || msw_fail "no assess harness or model; set MSW_ASSESS_HARNESS and MSW_ASSESS_MODEL"
+    rm -f "$job/outputs/decision.json" "$job/outputs/decision.out"
     (cd "$worktree" && msw_tool plan-decision --issue "$issue" --components "$components" \
         --plan .mintswarm/job/inputs/artefacts/plan.md --issue-document .mintswarm/job/inputs/issue.md \
         --analysis .mintswarm/job/inputs/artefacts/analysis.md --assessment .mintswarm/job/outputs/assessment.md \
