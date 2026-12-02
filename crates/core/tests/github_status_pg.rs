@@ -685,6 +685,90 @@ async fn an_unreachable_or_unreadable_page_flags_and_keeps_status_since_and_outa
 }
 
 #[tokio::test]
+async fn an_unreachable_write_that_waits_on_a_lock_stamps_after_it() {
+    let (db, mut admin) = setup().await;
+    let store = store_on(&db);
+    store.record(&readings("operational")).await.unwrap();
+    let tx = admin.transaction().await.unwrap();
+    tx.execute(
+        "SELECT 1 FROM mintswarm.github_status_components ORDER BY component COLLATE \"C\" \
+         FOR UPDATE",
+        &[],
+    )
+    .await
+    .unwrap();
+    let waiting = tokio::spawn({
+        let store = store.clone();
+        async move { store.mark_unreachable().await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "the flag waits on the row locks");
+    let held: SystemTime = tx
+        .query(
+            "UPDATE mintswarm.github_status_components \
+             SET last_polled_at = statement_timestamp() \
+             RETURNING last_polled_at",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .max()
+        .expect("four rows");
+    tx.commit().await.unwrap();
+    waiting.await.unwrap().unwrap();
+    for state in components(&db).await {
+        assert!(state.last_polled_at > held, "{}", state.component);
+        assert_eq!(state.unreachable_since, Some(state.last_polled_at));
+        assert!(!state.last_poll_ok);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_good_and_unreachable_writes_never_move_last_polled_at_back() {
+    let (db, _admin) = setup().await;
+    let (one, two, reader) = (store_on(&db), store_on(&db), store_on(&db));
+    one.record(&readings("operational")).await.unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch = tokio::spawn({
+        let done = Arc::clone(&done);
+        async move {
+            let mut last: Vec<SystemTime> = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let stamps: Vec<SystemTime> = reader
+                    .components()
+                    .await
+                    .expect("the store answers")
+                    .iter()
+                    .map(|state| state.last_polled_at)
+                    .collect();
+                for (before, after) in last.iter().zip(&stamps) {
+                    assert!(after >= before, "last_polled_at went back");
+                }
+                last = stamps;
+            }
+        }
+    });
+    let good = async {
+        for _ in 0..30 {
+            one.record(&readings("operational"))
+                .await
+                .expect("recorded");
+        }
+    };
+    let flagged = async {
+        for _ in 0..30 {
+            two.mark_unreachable().await.expect("flagged");
+        }
+    };
+    tokio::join!(good, flagged);
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    watch.await.expect("last_polled_at never went back");
+    assert!(outages(&db).await.is_empty());
+}
+
+#[tokio::test]
 async fn an_unreadable_first_poll_seeds_flagged_rows_and_no_outage() {
     let (db, _admin) = setup().await;
     let responder = Responder::start().await;

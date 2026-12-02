@@ -2,18 +2,19 @@
 //! and the outages found when a reading changes, in the `github_status_components` and
 //! `github_outages` tables the embedded migration tree creates.
 //!
-//! [`PgGithubStatus::record`] writes one good read of the status page in one transaction: it
-//! seeds the missing component rows, locks the watched rows `FOR UPDATE` in one bytewise order,
-//! then reads the clock once as `statement_timestamp()` and stamps every write with that one
-//! reading, so a poll that waited on another's lock stamps later than it. A reading is compared
-//! with the stored last known status under the lock, so of two instances polling one change
-//! exactly one sees the edge: leaving `operational` opens an outage, returning to it closes the
-//! open one. A partial unique index keeps a second open outage of one component out.
+//! Every write, [`PgGithubStatus::record`] of a good read of the status page and
+//! [`PgGithubStatus::mark_unreachable`] alike, is one transaction: it seeds the missing component
+//! rows, locks the watched rows `FOR UPDATE` in one bytewise order, then reads the clock once as
+//! `statement_timestamp()` and stamps every write with that one reading, so a poll that waited
+//! on another's lock stamps later than it and `last_polled_at` never goes back. A reading is
+//! compared with the stored last known status under the lock, so of two instances polling one
+//! change exactly one sees the edge: leaving `operational` opens an outage, returning to it
+//! closes the open one. A partial unique index keeps a second open outage of one component out.
 //!
-//! A component the read could not give, and every component after [`PgGithubStatus::mark_unreachable`],
-//! is flagged unreachable: `last_poll_ok` false and `unreachable_since` set. The flag never moves
-//! `status` or `since` and never opens or closes an outage; the next good reading clears it.
-//! Readers treat a flagged component as unknown.
+//! A component the read could not give, and every component after
+//! [`PgGithubStatus::mark_unreachable`], is flagged unreachable: `last_poll_ok` false and
+//! `unreachable_since` set. The flag never moves `status` or `since` and never opens or closes
+//! an outage; the next good reading clears it. Readers treat a flagged component as unknown.
 
 use std::time::SystemTime;
 
@@ -62,19 +63,6 @@ const OPEN: &str = "INSERT INTO mintswarm.github_outages (component, began_at) V
 /// Closes the open outage of component `$1` at `$2`.
 const CLOSE: &str = "UPDATE mintswarm.github_outages SET ended_at = $2 \
      WHERE component = $1 AND ended_at IS NULL";
-
-/// Flags every component in `$1`, in the array's order, as unreachable at this statement's
-/// clock, seeding a missing row, keeping an earlier `unreachable_since`, and leaving the status,
-/// `since` and outages alone.
-const MARK_UNREACHABLE: &str = "INSERT INTO mintswarm.github_status_components \
-     (component, status, since, last_polled_at, last_poll_ok, unreachable_since) \
-     SELECT component, NULL, NULL, statement_timestamp(), false, statement_timestamp() \
-     FROM unnest($1::text[]) WITH ORDINALITY AS watched (component, position) \
-     ORDER BY position \
-     ON CONFLICT (component) DO UPDATE \
-     SET last_polled_at = EXCLUDED.last_polled_at, last_poll_ok = false, \
-         unreachable_since = coalesce(mintswarm.github_status_components.unreachable_since, \
-                                      EXCLUDED.unreachable_since)";
 
 /// Every component row, in bytewise order of the name.
 const COMPONENTS: &str = "SELECT component, status, since, last_polled_at, last_poll_ok, \
@@ -151,7 +139,8 @@ impl PgGithubStatus {
     }
 
     /// Records one good read of the status page, one reading per watched component, in one
-    /// transaction stamped by one clock reading taken after the rows are locked.
+    /// transaction stamped by one clock reading taken after the rows are locked. A watched
+    /// component without a reading in `readings` is flagged unreachable.
     pub async fn record(&self, readings: &[ComponentReading]) -> Result<(), PgGithubStatusError> {
         let names = watched_names();
         let mut client = self.pool.get().await.map_err(PgGithubStatusError::Pool)?;
@@ -212,16 +201,11 @@ impl PgGithubStatus {
     }
 
     /// Flags every watched component as unreachable: the status page could not be read, or its
-    /// body was unreadable. One statement, stamped by its own clock; no status, `since` or
-    /// outage changes.
+    /// body was unreadable. The same transaction as [`PgGithubStatus::record`] with no
+    /// readings, so its stamp is read after the rows are locked; no status, `since` or outage
+    /// changes.
     pub async fn mark_unreachable(&self) -> Result<(), PgGithubStatusError> {
-        let names = watched_names();
-        let client = self.pool.get().await.map_err(PgGithubStatusError::Pool)?;
-        client
-            .execute(MARK_UNREACHABLE, &[&names])
-            .await
-            .map_err(PgGithubStatusError::Query)?;
-        Ok(())
+        self.record(&[]).await
     }
 
     /// Every stored component row, in bytewise order of the name.
@@ -266,8 +250,8 @@ impl PgGithubStatus {
 #[cfg(test)]
 mod tests {
     use super::{
-        CLOCK, CLOSE, COMPONENTS, LOCK, MARK_UNREACHABLE, OPEN, OUTAGES, READ_MISSING, READ_OK,
-        SEED, is_outage, watched_names,
+        CLOCK, CLOSE, COMPONENTS, LOCK, OPEN, OUTAGES, READ_MISSING, READ_OK, SEED, is_outage,
+        watched_names,
     };
 
     #[test]
@@ -297,7 +281,6 @@ mod tests {
             READ_MISSING,
             OPEN,
             CLOSE,
-            MARK_UNREACHABLE,
             COMPONENTS,
             OUTAGES,
         ] {
