@@ -110,7 +110,7 @@ use super::report_gates::{self, ConverterOutput};
 use super::run_gates::{self, Env};
 use super::save_output;
 use super::step_record::{self, STEPS_DIR, Step, StepKey};
-use super::tracker::{self, read_token, reads, split_repo};
+use super::tracker::{self, TOKEN_VAR, read_token, reads, split_repo};
 use crate::exec::gate_slots::SLOT_ROOT;
 use crate::exec::git::{Checkout, GitError, GitStore};
 
@@ -143,9 +143,6 @@ const REQUIRED: [&str; 7] = [
     "--body-file",
     "--handoff",
 ];
-
-/// The variable the token is read from.
-const TOKEN_VAR: &str = "MSW_TOKEN";
 
 /// The repository config, as the work branch holds it.
 const CONFIG: &str = ".mintswarm/config.yaml";
