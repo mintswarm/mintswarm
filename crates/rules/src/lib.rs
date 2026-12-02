@@ -17,6 +17,8 @@
 //!   bundle.
 //! - [`decomposition_floor`]: the decomposition floor, `decomposition-approval/floor.py`'s
 //!   structure rules over a sha256-bound decomposition, issue document and base config.
+//! - [`landing_floor`]: the landing floor, `landing/floor.py`'s rules over a sha256-bound input
+//!   bundle, with the line-limit evidence.
 //! - [`plan_decision`]: the plan-approval decision, `plan-approval/decision.py`'s two layers and
 //!   mode over the same bundle, with the `decision.json` record.
 //! - [`landing_judgement`]: the landing decision's judgement layer, the landing document's
@@ -55,6 +57,7 @@ pub mod gate_select;
 pub mod glob;
 pub mod io_phrase;
 pub mod json;
+pub mod landing_floor;
 pub mod landing_judgement;
 pub mod markdown;
 pub mod output;
