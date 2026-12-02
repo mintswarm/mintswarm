@@ -4,7 +4,11 @@
 //! adds or upgrades, from the lockfiles at the base and the head, for the review stage's
 //! dependency verdict.
 //!
-//! [`archive`] is the bounded in-memory reader for crate and npm tarballs that prefetch reads
+//! [`prefetch`] is the port of `dependencies/prefetch.py`: it fetches the registry metadata and
+//! the build or install code of those packages over the transport, narrowed to the registry
+//! hosts, for the same verdict.
+//!
+//! [`archive`] is the bounded in-memory reader for crate and npm tarballs that [`prefetch`] reads
 //! packages through.
 //!
 //! [`transport`] is the dependency transport, the only HTTP client of every module in this tree:
@@ -18,5 +22,6 @@
 pub mod advisories;
 pub mod archive;
 pub mod new_packages;
+pub mod prefetch;
 pub mod transport;
 pub mod typosquat;

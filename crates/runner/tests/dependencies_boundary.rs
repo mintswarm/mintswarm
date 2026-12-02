@@ -18,8 +18,11 @@
 //! the root `Cargo.toml`. So is a dependency that sets its own `[lib] name`. `new_packages.rs`,
 //! which reads lockfiles from git and writes a report, has its own further allowlist of crates,
 //! std modules and runner modules, none of them an HTTP client, and so do `archive.rs` and its
-//! tests. The archive tests' own scan names processes and the dogfood tree as string data, so
-//! their needles run on their comment- and string-free copy. Exactly one
+//! tests, and so do the prefetch sources (`prefetch.rs`, `prefetch/registry.rs` and
+//! `prefetch/select.rs`), whose needles run on their raw text as every other file's do, and
+//! their tests. The archive tests' own scan names processes and the dogfood tree as string data,
+//! so their needles run on their comment- and string-free copy; so do the prefetch tests', whose
+//! strings hold sample Rust and JS text, with no include exempt. Exactly one
 //! `include_str!("../../archive.rs")` is exempt, and only when the lexed text, strings kept,
 //! holds it once as code; `dependencies.rs` may name the dogfood tree in its doc. Only the
 //! transport may name `reqwest` and `tokio`; its own test module is exempt from the path rules
@@ -124,6 +127,26 @@ const ARCHIVE_TESTS_CRATES: [&str; 3] = ["base64", "flate2", "sha2"];
 /// writers.
 const ARCHIVE_STD_MODULES: [&str; 1] = ["io"];
 
+/// The further crates the prefetch sources may name: the rules' exit and JSON helpers, TOML for
+/// `Cargo.toml`, the digests for the copied files and the combining marks for Python's word
+/// characters. None is an HTTP client.
+const PREFETCH_CRATES: [&str; 4] = ["mintswarm_rules", "toml", "sha2", "unicode_normalization"];
+
+/// The further std modules the prefetch sources may name, for the output directory, its modes
+/// and the arguments.
+const PREFETCH_STD_MODULES: [&str; 5] = ["ffi", "fs", "io", "path", "os"];
+
+/// The further runner modules the prefetch sources may name: the argument parser and the atomic
+/// writer.
+const PREFETCH_MODULES: [&str; 2] = ["plan_args", "atomic_write"];
+
+/// The `crate::` paths outside `crate::tool::dependencies::` that the prefetch sources may name.
+const PREFETCH_CRATE_PATHS: [&str; 2] = ["tool::atomic_write", "tool::plan_args::"];
+
+/// The further crates the prefetch tests may name, for their temporary directories and their
+/// sample archives.
+const PREFETCH_TESTS_CRATES: [&str; 5] = ["tempfile", "tar", "flate2", "sha2", "base64"];
+
 /// The `crate::` paths outside `crate::tool::dependencies::` that `new_packages.rs` may name.
 const NEW_PACKAGES_CRATE_PATHS: [&str; 3] =
     ["exec::git::", "tool::atomic_write", "tool::plan_args::"];
@@ -175,6 +198,14 @@ enum Kind {
     /// `dependencies/archive.rs`, the in-memory tarball reader, with an allowlist of its own for
     /// its decoding, digest and archive crates.
     Archive,
+    /// `dependencies/prefetch.rs`, `dependencies/prefetch/registry.rs` and
+    /// `dependencies/prefetch/select.rs`, the prefetch tool, with an allowlist of their own for
+    /// the output directory, `Cargo.toml` and the scanners. Their needles run on the raw text.
+    Prefetch,
+    /// `dependencies/prefetch/tests/mod.rs`, whose strings hold sample Rust and JS text. Its
+    /// needles and path rules run on its comment- and string-free copy, with no include exempt,
+    /// so the same text written as code still fails.
+    PrefetchTests,
     /// `dependencies/archive/tests/mod.rs`, whose own scan of `archive.rs` names processes, the
     /// file system and the dogfood tree as data. Its needles and path rules run on its comment-
     /// and string-free copy, so they lift only what its comments and string literals hold, and
@@ -502,6 +533,8 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     // code; it is replaced there by a space, and only then are the strings blanked.
     let lexed = if kind == Kind::ArchiveTests {
         exempt_archive_include(text).and_then(|code| strip_comments_and_strings(&code))
+    } else if kind == Kind::PrefetchTests {
+        strip_comments_and_strings(text)
     } else {
         strip_comments(text)
     };
@@ -511,9 +544,11 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     };
     for needle in NEEDLES {
         // `dependencies.rs` names the scripts its tools port in its doc, so its `dogfood` needle
-        // runs on the comment-free copy; the archive tests' needles run on the comment- and
-        // string-free copy.
-        let checked = if kind == Kind::ArchiveTests || (kind == Kind::Root && needle == "dogfood") {
+        // runs on the comment-free copy; the archive and prefetch tests' needles run on the
+        // comment- and string-free copy.
+        let checked = if matches!(kind, Kind::ArchiveTests | Kind::PrefetchTests)
+            || (kind == Kind::Root && needle == "dogfood")
+        {
             &code
         } else {
             text
@@ -527,11 +562,14 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     let new_packages = kind == Kind::NewPackages;
     let archive = kind == Kind::Archive;
     let archive_tests = kind == Kind::ArchiveTests;
+    let prefetch = kind == Kind::Prefetch;
+    let prefetch_tests = kind == Kind::PrefetchTests;
     let std_module = |name: &str| {
         STD_MODULES.contains(&name)
             || (transport && TRANSPORT_STD_MODULES.contains(&name))
             || (new_packages && NEW_PACKAGES_STD_MODULES.contains(&name))
             || ((archive || archive_tests) && ARCHIVE_STD_MODULES.contains(&name))
+            || ((prefetch || prefetch_tests) && PREFETCH_STD_MODULES.contains(&name))
     };
     let allowed_crate = |name: &str| {
         BASE_CRATES.contains(&name)
@@ -539,6 +577,8 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
             || (new_packages && NEW_PACKAGES_CRATES.contains(&name))
             || (archive && ARCHIVE_CRATES.contains(&name))
             || (archive_tests && ARCHIVE_TESTS_CRATES.contains(&name))
+            || (prefetch && PREFETCH_CRATES.contains(&name))
+            || (prefetch_tests && PREFETCH_TESTS_CRATES.contains(&name))
     };
     let root = |name: &str| {
         BASE_ROOTS.contains(&name)
@@ -547,6 +587,7 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
             || allowed_crate(name)
             || (new_packages && NEW_PACKAGES_MODULES.contains(&name))
             || (archive && ARCHIVE_MODULES.contains(&name))
+            || (prefetch && PREFETCH_MODULES.contains(&name))
     };
     for (at, before, name) in segments(&code) {
         let lower = name.to_lowercase();
@@ -571,6 +612,10 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
         let crate_path = rest.starts_with("tool::dependencies::")
             || (new_packages
                 && NEW_PACKAGES_CRATE_PATHS
+                    .iter()
+                    .any(|path| rest.starts_with(path)))
+            || (prefetch
+                && PREFETCH_CRATE_PATHS
                     .iter()
                     .any(|path| rest.starts_with(path)));
         if name == "crate" && !crate_path {
@@ -686,6 +731,17 @@ fn kind_of(relative: &Path) -> Kind {
         Kind::Archive
     } else if relative == Path::new("dependencies/archive/tests/mod.rs") {
         Kind::ArchiveTests
+    } else if [
+        "dependencies/prefetch.rs",
+        "dependencies/prefetch/registry.rs",
+        "dependencies/prefetch/select.rs",
+    ]
+    .iter()
+    .any(|path| relative == Path::new(path))
+    {
+        Kind::Prefetch
+    } else if relative == Path::new("dependencies/prefetch/tests/mod.rs") {
+        Kind::PrefetchTests
     } else {
         Kind::Other
     }
@@ -781,6 +837,10 @@ fn only_the_transport_builds_a_client() {
         "dependencies/new_packages.rs",
         "dependencies/archive.rs",
         "dependencies/archive/tests/mod.rs",
+        "dependencies/prefetch.rs",
+        "dependencies/prefetch/registry.rs",
+        "dependencies/prefetch/select.rs",
+        "dependencies/prefetch/tests/mod.rs",
     ] {
         assert!(
             relative.iter().any(|path| path == Path::new(expected)),
@@ -801,6 +861,9 @@ fn only_the_transport_builds_a_client() {
         .chain(&TRANSPORT_CRATES)
         .chain(&NEW_PACKAGES_CRATES)
         .chain(&ARCHIVE_CRATES)
+        .chain(&ARCHIVE_TESTS_CRATES)
+        .chain(&PREFETCH_CRATES)
+        .chain(&PREFETCH_TESTS_CRATES)
     {
         let name = (*name).to_owned();
         assert!(!renamed.contains(&name), "{name} renames its package");
@@ -1129,6 +1192,66 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             Violation::Forbidden(".default_headers("),
         ),
         (
+            "let c = reqwest::Client::new();",
+            Kind::Prefetch,
+            Violation::Root("reqwest".to_owned()),
+        ),
+        (
+            "let c = std::process::Command::new(\"yq\");",
+            Kind::Prefetch,
+            Violation::Needle("Command"),
+        ),
+        (
+            "let c = std::process::Command::new(\"yq\");",
+            Kind::Prefetch,
+            Violation::StdModule("process".to_owned()),
+        ),
+        (
+            "let v = std::env::var(\"X\");",
+            Kind::Prefetch,
+            Violation::StdModule("env".to_owned()),
+        ),
+        (
+            "let s = std::net::TcpStream::connect(a);",
+            Kind::Prefetch,
+            Violation::StdModule("net".to_owned()),
+        ),
+        (
+            "let p = \"../../dogfood/x.py\";",
+            Kind::Prefetch,
+            Violation::Needle("dogfood"),
+        ),
+        (
+            "/// Reads `include_str!(\"x\")`.\nfn f() {}",
+            Kind::Prefetch,
+            Violation::Needle("include_str"),
+        ),
+        (
+            "crate::tool::tracker::reads()",
+            Kind::Prefetch,
+            Violation::CratePath,
+        ),
+        (
+            "let l = std::net::TcpListener::bind(a);",
+            Kind::PrefetchTests,
+            Violation::StdModule("net".to_owned()),
+        ),
+        (
+            "let c = Command::new(\"sh\");",
+            Kind::PrefetchTests,
+            Violation::Needle("Command"),
+        ),
+        (
+            "include!(\"x.rs\");",
+            Kind::PrefetchTests,
+            Violation::Needle("include!"),
+        ),
+        (
+            "use reqwest::Client;",
+            Kind::PrefetchTests,
+            Violation::Root("reqwest".to_owned()),
+        ),
+        (
             "let s = \"never closed;",
             Kind::Other,
             Violation::Unterminated,
@@ -1224,5 +1347,19 @@ fn the_scanner_passes_what_stays_inside() {
                 concat!(\".mintswarm\", \"/dogfood\")]; use flate2::Compression; \
                 let sources = [include_str!(\"../../archive.rs\")];";
     let found = violations(data, Kind::ArchiveTests, &sample_dependencies());
+    assert!(found.is_empty(), "{found:?}");
+    let prefetch = "use std::os::unix::fs::PermissionsExt;\n\
+                    use crate::tool::atomic_write;\n\
+                    use crate::tool::plan_args::{self, Spec};\n\
+                    fn f(t: &str) -> Option<toml::Value> { toml::from_str(t).ok() }\n\
+                    fn g(c: char) -> bool { unicode_normalization::char::is_combining_mark(c) }\n\
+                    fn h(p: &std::path::Path) -> std::io::Result<()> { \
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)) }";
+    let found = violations(prefetch, Kind::Prefetch, &sample_dependencies());
+    assert!(found.is_empty(), "{found:?}");
+    let prefetch_tests = "let samples = [\"include!(\\\"x.rs\\\")\", \
+                          \"#[path = \\\"y.rs\\\"] mod y;\"]; \
+                          let dir = tempfile::tempdir().unwrap(); use flate2::Compression;";
+    let found = violations(prefetch_tests, Kind::PrefetchTests, &sample_dependencies());
     assert!(found.is_empty(), "{found:?}");
 }

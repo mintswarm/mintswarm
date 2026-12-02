@@ -59,15 +59,15 @@ already uses.
 
 ## review
 
-Run by the dispatching session after prefetch.py, on the same `--dir`, with
-network access to `api.osv.dev` only: it makes no registry request. It
-first removes a `<dir>/screen.json` left by an earlier run (a symlink is
-unlinked, never followed). With no `<dir>/packages.json` it prints `no
-packages.json` and exits 0.
+Run by the dispatching session after mintswarm-runner tool prefetch, on the
+same `--dir`, with network access to `api.osv.dev` only: it makes no
+registry request. It first removes a `<dir>/screen.json` left by an earlier
+run (a symlink is unlinked, never followed). With no `<dir>/packages.json`
+it prints `no packages.json` and exits 0.
 
 Otherwise it screens every package of `packages.json`, direct and
-transitive alike, at its locked version, from the registry metadata
-prefetch.py left in `<ecosystem>/<name>@<version>/metadata.json` and one
+transitive alike, at its locked version, from the registry metadata the
+prefetch left in `<ecosystem>/<name>@<version>/metadata.json` and one
 batched advisory query, and writes `<dir>/screen.json` with `"mode":
 "review"` and one record per `packages.json` entry: `name`, `ecosystem`
 (`cargo` as `crates.io`), `lockfile`, `version`, `direct`, `status`,

@@ -13,7 +13,7 @@ use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::ancestor_decisions;
-use mintswarm_runner::tool::dependencies::new_packages;
+use mintswarm_runner::tool::dependencies::{new_packages, prefetch};
 use mintswarm_runner::tool::field;
 use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::landing_facts;
@@ -220,6 +220,18 @@ enum Tool {
     )]
     NewPackages {
         /// The arguments of `new-packages.py`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Fetch the registry metadata and the build or install code of the packages new-packages
+    /// listed, for the review stage's dependency verdict: the port of `dependencies/prefetch.py`
+    #[command(
+        name = "prefetch",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool prefetch --dir DIR"
+    )]
+    Prefetch {
+        /// The arguments of `prefetch.py`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -594,6 +606,16 @@ fn main() -> ExitCode {
                 &cwd,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Prefetch { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            prefetch::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+                &*prefetch::live_transport(),
             )
         }
         Command::Tool(Tool::LandingFacts { .. }) => {
