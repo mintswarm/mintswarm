@@ -5,7 +5,9 @@
 //! another scheme, another host (look-alikes and IP literals included), an explicit port and
 //! userinfo, checked on the URL exactly as given, before any normalisation; and a `POST` to any
 //! other URL. Requests to the crates.io hosts start at least [`CRATES_PAUSE`] apart, timed by a
-//! [`Clock`]. After sending it refuses a redirect status and a body over the caller's cap.
+//! [`Clock`]. After sending it refuses a redirect status and a body over the caller's cap. The
+//! live client times each read, not the whole request, so a large body on a slow link arrives
+//! while a stalled response fails.
 //!
 //! The client uses no proxy, follows no redirect, keeps no cookies and sends no credential,
 //! whatever the environment holds: one private function, `request_headers`, builds every header
@@ -29,8 +31,10 @@ pub const CRATES_PAUSE: Duration = Duration::from_secs(1);
 /// How long opening a connection may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a whole request may take, from connecting to the end of its body.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the live client waits for each read: from sending the request to its headers, and
+/// then between the frames of its body. It bounds a stalled response, not a slow one: a body that
+/// keeps arriving may take longer as a whole, and only the caller's cap bounds its size.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A host the transport may reach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -230,7 +234,7 @@ impl HttpsTransport {
     /// [`TransportError::Setup`] when `user_agent` is not a valid header value, or the runtime
     /// or the client cannot be built.
     pub fn new(hosts: &[Host], user_agent: &str) -> Result<Self, TransportError> {
-        let sender = LiveSender::new(user_agent, client_builder())?;
+        let sender = LiveSender::new(user_agent, client_builder(READ_TIMEOUT))?;
         Ok(Self::assemble(
             hosts,
             Box::new(sender),
@@ -348,14 +352,16 @@ impl Transport for HttpsTransport {
     }
 }
 
-/// The live client's builder: no proxy, no redirect and the timeouts, and nothing else, so the
-/// client adds no header, cookie or credential of its own.
-fn client_builder() -> reqwest::ClientBuilder {
+/// The live client's builder: no proxy, no redirect, the connect timeout and `read` as the
+/// per-read timeout, and nothing else, so the client adds no header, cookie or credential of its
+/// own. The read timeout is armed when the request is executed and reset on each body frame, so a
+/// large body on a slow link still arrives while a stalled one fails.
+fn client_builder(read: Duration) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
+        .read_timeout(read)
 }
 
 /// Every header a request carries: the user agent, `Accept`, which replaces the client's
@@ -429,8 +435,7 @@ impl Sender for LiveSender {
         body: Option<&[u8]>,
     ) -> Result<Box<dyn Reply + 'a>, TransportError> {
         let request = build_request(&self.client, &self.user_agent, method, url, body)?;
-        // `execute` starts the request's timeout as it is called, so it is called inside the
-        // runtime.
+        // `execute` arms the read timeout as it is called, so it is called inside the runtime.
         let response = self
             .runtime
             .block_on(async { self.client.execute(request).await })
@@ -479,7 +484,10 @@ impl HttpsTransport {
         domain: &str,
         addr: std::net::SocketAddr,
     ) -> Result<Self, TransportError> {
-        let sender = LiveSender::new(user_agent, client_builder().resolve(domain, addr))?;
+        let sender = LiveSender::new(
+            user_agent,
+            client_builder(READ_TIMEOUT).resolve(domain, addr),
+        )?;
         Ok(Self::assemble(
             hosts,
             Box::new(sender),
@@ -496,7 +504,7 @@ fn inspect(
     url: &str,
     body: Option<&[u8]>,
 ) -> Result<reqwest::Request, TransportError> {
-    let sender = LiveSender::new(user_agent, client_builder())?;
+    let sender = LiveSender::new(user_agent, client_builder(READ_TIMEOUT))?;
     let url = reqwest::Url::parse(url).map_err(|error| TransportError::Send(error.to_string()))?;
     build_request(&sender.client, &sender.user_agent, method, url, body)
 }

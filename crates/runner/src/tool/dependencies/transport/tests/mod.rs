@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    CRATES_PAUSE, Clock, Host, HttpsTransport, Method, QUERYBATCH, Refusal, Reply, Sender,
-    Transport, TransportError, inspect,
+    CRATES_PAUSE, Clock, Host, HttpsTransport, LiveSender, Method, QUERYBATCH, Refusal, Reply,
+    Sender, Transport, TransportError, client_builder, inspect,
 };
 
 /// The user agent the tests' transports send.
@@ -535,4 +535,64 @@ fn proxied_child(done: &Path) {
         .expect("the target listener was reached");
     assert_exact_headers();
     std::fs::write(done, "done").unwrap();
+}
+
+/// The read timeout of the timing tests' clients.
+const SHORT_READ: Duration = Duration::from_millis(500);
+
+/// A local plain-HTTP server for one request: it reads the request head, sends the headers of a
+/// response of `length` bytes, then each of `chunks` after `gap`. Returns its URL.
+fn serve_slowly(length: usize, chunks: Vec<Vec<u8>>, gap: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+            head.push(byte[0]);
+        }
+        let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+        if stream.write_all(headers.as_bytes()).is_err() {
+            return;
+        }
+        for chunk in chunks {
+            std::thread::sleep(gap);
+            if stream.write_all(&chunk).is_err() || stream.flush().is_err() {
+                return;
+            }
+        }
+    });
+    url
+}
+
+/// The whole body of a `GET` of `url` through a live client with the read timeout `read`.
+fn read_through(read: Duration, url: &str) -> Result<Vec<u8>, TransportError> {
+    let sender = LiveSender::new(AGENT, client_builder(read))?;
+    let mut reply = sender.send(Method::Get, reqwest::Url::parse(url).unwrap(), None)?;
+    let mut body = Vec::new();
+    while let Some(chunk) = reply.chunk()? {
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+#[test]
+fn a_slow_body_within_the_read_timeout_arrives() {
+    // Eight chunks 100 ms apart take longer than the read timeout as a whole, but no single
+    // read waits longer than it.
+    let chunks: Vec<Vec<u8>> = (0..8u8).map(|n| vec![b'a' + n; 64]).collect();
+    let expected = chunks.concat();
+    let url = serve_slowly(expected.len(), chunks, Duration::from_millis(100));
+    let body = read_through(SHORT_READ, &url).unwrap();
+    assert_eq!(body, expected);
+}
+
+#[test]
+fn a_stall_over_the_read_timeout_fails() {
+    let url = serve_slowly(64, vec![vec![b'a'; 64]], Duration::from_secs(2));
+    let result = read_through(SHORT_READ, &url);
+    assert!(matches!(result, Err(TransportError::Body(_))), "{result:?}");
 }
