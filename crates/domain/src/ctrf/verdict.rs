@@ -3,7 +3,9 @@
 //!
 //! [`verdict`] applies `unmet_condition`'s conditions in its order and returns the first unmet one
 //! as [`Verdict::Failed`] with its [`Condition`], or [`Verdict::Unusable`] when the input cannot
-//! be used or a file time cannot be read. Reasons reuse `run-gates.py`'s texts; values in them
+//! be used or a file time cannot be read. [`kept_verdict`] applies the same conditions to a kept
+//! round's copies, `gates.ctrf.json` and `gates.input.json`, naming them so and skipping the
+//! staleness condition, which was checked when the round was kept. Reasons reuse `run-gates.py`'s texts; values in them
 //! follow Python's `repr` for the values `run-gates.py` writes (strings, integers, `None` and
 //! booleans). Object keys come out sorted, and float formatting and the escaping of non-printable
 //! characters may differ from Python's.
@@ -24,6 +26,35 @@ use crate::records::GateVerdict;
 
 /// Where a job's gates round reads its input, relative to the worktree root.
 pub const INPUT_PATH: &str = ".mintswarm/job/inputs/gates.json";
+
+/// The name a kept gates round keeps its report under.
+pub const KEPT_REPORT: &str = "gates.ctrf.json";
+/// The name a kept gates round keeps its input under.
+pub const KEPT_INPUT: &str = "gates.input.json";
+
+/// How the reasons name the report and its input, and what they say of a missing report.
+struct Names {
+    /// The report's name.
+    report: &'static str,
+    /// The input's name.
+    input: &'static str,
+    /// What follows the report's name in the reason for a missing report.
+    missing: &'static str,
+}
+
+/// The live round's files, as `run-gates.py --verdict` names them.
+const LIVE: Names = Names {
+    report: REPORT_PATH,
+    input: INPUT_PATH,
+    missing: "does not exist",
+};
+
+/// A kept round's copies, as `collect-facts.py`'s `ctrf_unmet` names them.
+const KEPT: Names = Names {
+    report: KEPT_REPORT,
+    input: KEPT_INPUT,
+    missing: "was not kept",
+};
 
 /// The `gates.json` input file as the caller found it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +143,13 @@ impl InputError {
         Self {
             detail: detail.into(),
         }
+    }
+}
+
+impl Names {
+    /// The reason for an input that cannot be used, for the `detail` [`InputError`] gives.
+    fn unusable(&self, detail: &str) -> String {
+        format!("unusable {}: {detail}", self.input)
     }
 }
 
@@ -220,7 +258,24 @@ impl Verdict {
 /// 9. as many tests have status `skipped` as `summary.skipped` counts.
 #[must_use]
 pub fn verdict(report: ReportFile<'_>, input: InputFile<'_>, freshness: Freshness<'_>) -> Verdict {
-    match unmet(report, input, freshness) {
+    from_unmet(unmet(report, input, Some(freshness), &LIVE))
+}
+
+/// The gates verdict of a kept gates round, by the same conditions as [`verdict`] over the kept
+/// `report`, `None` when the round kept none, and the kept `input`.
+///
+/// The reasons name the files [`KEPT_REPORT`] and [`KEPT_INPUT`], a missing report reads
+/// `no report: gates.ctrf.json was not kept`, and the staleness condition is skipped: the round
+/// was checked for it when it was kept. An unusable input is still [`Verdict::Unusable`], with
+/// the reason `unusable gates.input.json: …`.
+#[must_use]
+pub fn kept_verdict(report: Option<&[u8]>, input: &[u8]) -> Verdict {
+    let report = report.map_or(ReportFile::Missing, ReportFile::Bytes);
+    from_unmet(unmet(report, InputFile::Bytes(input), None, &KEPT))
+}
+
+fn from_unmet(unmet: Unmet) -> Verdict {
+    match unmet {
         Ok(None) => Verdict::Passed,
         Ok(Some((condition, reason))) => Verdict::Failed { condition, reason },
         Err(reason) => Verdict::Unusable { reason },
@@ -234,39 +289,46 @@ fn fail(condition: Condition, reason: impl Into<String>) -> Unmet {
 }
 
 /// Reads a report as `load_report` does: `Ok(None)` when missing, the condition and reason when
-/// it cannot be read or parsed.
+/// it cannot be read or parsed, naming the live report.
 pub(super) fn load_report(report: ReportFile<'_>) -> Result<Option<Value>, (Condition, String)> {
+    load_named(report, &LIVE)
+}
+
+/// [`load_report`], with the report named as `names` names it.
+fn load_named(report: ReportFile<'_>, names: &Names) -> Result<Option<Value>, (Condition, String)> {
+    let name = names.report;
     let bytes = match report {
         ReportFile::Missing => return Ok(None),
         ReportFile::Unreadable(reason) => {
             return Err((
                 Condition::Unreadable,
-                format!("cannot read {REPORT_PATH}: {reason}"),
+                format!("cannot read {name}: {reason}"),
             ));
         }
         ReportFile::Bytes(bytes) => bytes,
     };
-    let text = std::str::from_utf8(bytes).map_err(|e| {
-        (
-            Condition::Unreadable,
-            format!("cannot read {REPORT_PATH}: {e}"),
-        )
-    })?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| (Condition::Unreadable, format!("cannot read {name}: {e}")))?;
     serde_json::from_str(text).map(Some).map_err(|e| {
         (
             Condition::DoesNotParse,
-            format!("{REPORT_PATH} does not parse: {e}"),
+            format!("{name} does not parse: {e}"),
         )
     })
 }
 
-fn unmet(report: ReportFile<'_>, input: InputFile<'_>, freshness: Freshness<'_>) -> Unmet {
-    let report = match load_report(report) {
+fn unmet(
+    report: ReportFile<'_>,
+    input: InputFile<'_>,
+    freshness: Option<Freshness<'_>>,
+    names: &Names,
+) -> Unmet {
+    let report = match load_named(report, names) {
         Ok(Some(report)) => report,
         Ok(None) => {
             return fail(
                 Condition::NoReport,
-                format!("no report: {REPORT_PATH} does not exist"),
+                format!("no report: {} {}", names.report, names.missing),
             );
         }
         Err((condition, reason)) => return fail(condition, reason),
@@ -306,18 +368,26 @@ fn unmet(report: ReportFile<'_>, input: InputFile<'_>, freshness: Freshness<'_>)
     let [count, passed, failed, skipped, other] = counts;
 
     let gates = match input {
-        InputFile::Unreadable(reason) => return Err(InputError::new(reason).to_string()),
-        InputFile::Bytes(bytes) => GatesInput::parse(bytes).map_err(|e| e.to_string())?,
+        InputFile::Unreadable(reason) => return Err(names.unusable(reason)),
+        InputFile::Bytes(bytes) => {
+            GatesInput::parse(bytes).map_err(|e| names.unusable(&e.detail))?
+        }
     };
     match freshness {
-        Freshness::StatFailed(reason) => return Err(format!("cannot stat {INPUT_PATH}: {reason}")),
-        Freshness::Times { report, input } if report < input => {
+        Some(Freshness::StatFailed(reason)) => {
+            return Err(format!("cannot stat {}: {reason}", names.input));
+        }
+        Some(Freshness::Times { report, input }) if report < input => {
             return fail(
                 Condition::Stale,
-                format!("stale report: {REPORT_PATH} is older than {INPUT_PATH}"),
+                format!(
+                    "stale report: {} is older than {}",
+                    names.report, names.input
+                ),
             );
         }
-        Freshness::Times { .. } => {}
+        // a kept round was checked for staleness when it was kept
+        None | Some(Freshness::Times { .. }) => {}
     }
 
     let expected = gates.names();

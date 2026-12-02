@@ -19,7 +19,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use verdict::{Condition, Freshness, GatesInput, InputError, InputFile, Verdict, verdict};
+pub use verdict::{
+    Condition, Freshness, GatesInput, InputError, InputFile, Verdict, kept_verdict, verdict,
+};
 
 /// The report's `reportFormat`.
 pub const REPORT_FORMAT: &str = "CTRF";

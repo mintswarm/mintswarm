@@ -6,7 +6,7 @@
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::ctrf::{
-    Condition, Freshness, GatesInput, InputFile, ReportFile, Verdict, verdict,
+    Condition, Freshness, GatesInput, InputFile, ReportFile, Verdict, kept_verdict, verdict,
 };
 use mintswarm_domain::records::GateVerdict;
 use serde_json::{Value, json};
@@ -610,4 +610,82 @@ fn exit_codes_and_gate_verdict_follow_run_gates() {
             GateVerdict::Failed
         ]
     );
+}
+
+// --- a kept round's copies ---------------------------------------------------------------------
+
+#[track_caller]
+fn reason_of(got: &Verdict) -> &str {
+    match got {
+        Verdict::Failed { reason, .. } | Verdict::Unusable { reason } => reason,
+        Verdict::Passed => panic!("expected a reason, got {got:?}"),
+    }
+}
+
+#[test]
+fn kept_round_passes_on_the_same_conditions() {
+    let report = serde_json::to_vec(&passing()).unwrap();
+    assert_passed(&kept_verdict(Some(&report), &gates_input(&TWO)));
+}
+
+#[test]
+fn kept_round_names_the_kept_files() {
+    let got = kept_verdict(Some(b"{"), &gates_input(&TWO));
+    assert_failed(&got, Condition::DoesNotParse);
+    assert!(
+        reason_of(&got).starts_with("gates.ctrf.json does not parse: "),
+        "{got:?}"
+    );
+    let got = kept_verdict(Some(b"\xff"), &gates_input(&TWO));
+    assert_failed(&got, Condition::Unreadable);
+    assert!(
+        reason_of(&got).starts_with("cannot read gates.ctrf.json: "),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn kept_round_without_a_report_was_not_kept() {
+    let got = kept_verdict(None, &gates_input(&TWO));
+    assert_failed(&got, Condition::NoReport);
+    assert_eq!(reason_of(&got), "no report: gates.ctrf.json was not kept");
+}
+
+#[test]
+fn kept_round_with_an_unusable_input_is_unusable() {
+    let report = serde_json::to_vec(&passing()).unwrap();
+    let got = kept_verdict(Some(&report), &gates_input(&[]));
+    assert_unusable(&got);
+    assert_eq!(
+        reason_of(&got),
+        "unusable gates.input.json: no gates defined"
+    );
+}
+
+#[test]
+fn kept_round_skips_staleness() {
+    // the same report and input that the live verdict calls stale
+    let report = serde_json::to_vec(&passing()).unwrap();
+    let input = gates_input(&TWO);
+    let stale = Freshness::Times {
+        report: at(0),
+        input: at(10),
+    };
+    assert_failed(
+        &verdict(ReportFile::Bytes(&report), InputFile::Bytes(&input), stale),
+        Condition::Stale,
+    );
+    assert_passed(&kept_verdict(Some(&report), &input));
+}
+
+#[test]
+fn kept_round_reports_the_first_unmet_condition_with_run_gates_wording() {
+    let report = serde_json::to_vec(&ctrf(&[
+        ("whitespace", "failed"),
+        ("agents-drift", "passed"),
+    ]))
+    .unwrap();
+    let got = kept_verdict(Some(&report), &gates_input(&TWO));
+    assert_failed(&got, Condition::PassedCount);
+    assert_eq!(reason_of(&got), "summary.passed is 1 of 2");
 }
