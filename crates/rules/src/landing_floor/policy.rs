@@ -43,7 +43,7 @@ pub struct Settings<'c> {
 }
 
 /// `json.dumps(value, ensure_ascii=False)`, cut to 57 characters and `...` when over 60.
-fn brief(value: Option<&Json>) -> String {
+pub(crate) fn brief(value: Option<&Json>) -> String {
     let text = dumps(value.unwrap_or(&Json::Null), Style::LINE);
     if text.chars().count() <= 60 {
         text

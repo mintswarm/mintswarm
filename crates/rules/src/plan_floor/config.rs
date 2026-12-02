@@ -73,7 +73,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 /// `pipeline.assess.agent` over `pipeline.agent`: for each of the harness and the model, the
 /// stage's key when it has one, else the default's; `None` for a missing key or a value that is not
 /// a string. A section that is not a mapping counts as an empty one.
-fn expected_judge(value: &Value) -> ExpectedJudge {
+pub fn expected_judge(value: &Value) -> ExpectedJudge {
     let pipeline = value.get("pipeline").filter(|v| v.is_object());
     let default = pipeline
         .and_then(|p| p.get("agent"))
