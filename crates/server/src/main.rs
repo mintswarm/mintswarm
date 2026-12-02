@@ -48,10 +48,11 @@ enum Command {
     /// print it alone on stdout: exit 0 with the token, 2 when refused before GitHub is reached,
     /// 1 when reaching GitHub fails, GitHub refuses, or the token cannot be written to stdout
     Token(TokenArgs),
-    /// Post a UTF-8 body from a file as one comment as the keeper (MSW_KEEPER_CONFIG, refused
-    /// the bee's config), minting its token in process, and print the comment's URL: exit 0 with
-    /// the URL, 2 for a bad argument, an unusable body file or a refusal before GitHub is
-    /// reached, 1 for anything else
+    /// Post a UTF-8 body from a file as one comment as the keeper, with the config
+    /// MSW_KEEPER_CONFIG names (a missing config, one with no usable slug, and the bee's file,
+    /// slug, app id or client id are refused), minting its token in process, and print the
+    /// comment's URL: exit 0 with the URL, 2 for a bad argument, an unusable body file or a
+    /// refusal before GitHub is reached, 1 for anything else
     Comment(CommentArgs),
 }
 
