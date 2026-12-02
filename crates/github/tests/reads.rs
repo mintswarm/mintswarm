@@ -1695,6 +1695,78 @@ async fn raw_replies_of_the_wrong_shape_are_unexpected() {
     ));
 }
 
+#[tokio::test]
+async fn raw_reads_return_the_body_bytes_unparsed() {
+    let responder = Responder::start().await;
+    let object = "{ \"b\" :1,\n  \"a\":[ 2 ,3 ]  }\n";
+    let page = "[ {\"z\":true,  \"y\" : null} ]";
+    responder.reply(200, object);
+    responder.reply(200, page);
+    responder.reply(200, page);
+    let client = client(&responder);
+    assert_eq!(
+        client.read_raw_reply(&token(), "pulls/7").await,
+        Ok(object.as_bytes().to_vec())
+    );
+    assert_eq!(
+        client
+            .read_raw_page(&token(), "commits/abc/check-runs?filter=latest", 2)
+            .await,
+        Ok(page.as_bytes().to_vec())
+    );
+    assert_eq!(
+        client.read_raw_page(&token(), "pulls/7/reviews", 1).await,
+        Ok(page.as_bytes().to_vec())
+    );
+    let requests = responder.requests();
+    assert_eq!(
+        paths(&requests),
+        [
+            "/repos/acme/widgets/pulls/7",
+            "/repos/acme/widgets/commits/abc/check-runs?filter=latest&per_page=100&page=2",
+            "/repos/acme/widgets/pulls/7/reviews?per_page=100&page=1",
+        ]
+    );
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    assert_token_only_in_authorization(&requests);
+}
+
+#[tokio::test]
+async fn raw_reads_skip_the_etag_cache() {
+    let responder = Responder::start().await;
+    responder.reply_with(200, &[("etag", "\"v1\"")], "{}");
+    responder.reply(200, "{\"again\":1}");
+    let client = client(&responder);
+    client.read_raw_reply(&token(), "pulls/7").await.unwrap();
+    assert_eq!(
+        client.read_raw_reply(&token(), "pulls/7").await,
+        Ok(b"{\"again\":1}".to_vec())
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.header("if-none-match").is_none())
+    );
+}
+
+#[tokio::test]
+async fn raw_read_failures_are_read_errors() {
+    let responder = Responder::start().await;
+    responder.reply(404, PARENT_NONE);
+    responder.reply(422, r#"{"message":"refused"}"#);
+    let client = client(&responder);
+    assert!(matches!(
+        client.read_raw_reply(&token(), "pulls/7").await,
+        Err(ReadError::NotFound { .. })
+    ));
+    assert!(matches!(
+        client.read_raw_page(&token(), "pulls/7/comments", 1).await,
+        Err(ReadError::Status { status: 422, .. })
+    ));
+}
+
 /// The GraphQL reply for a body last edited at `when`, or never for `null`.
 fn edited(when: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "data": { "repository": { "issue": { "lastEditedAt": when } } } })

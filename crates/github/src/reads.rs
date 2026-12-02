@@ -4,7 +4,10 @@
 //! requests and gives GitHub's clock at its first reply. It also reads an issue's parent and a
 //! login's role on the repository. For callers that save GitHub's own replies, the raw-reply
 //! reads give an issue's parent, the issue, one page of its comments, a login's permission and
-//! the time of the body's last edit as the JSON GitHub sent, parsed. The reads are GETs, plus
+//! the time of the body's last edit as the JSON GitHub sent, parsed, and
+//! [`GitHubReads::read_raw_reply`] and [`GitHubReads::read_raw_page`] give the reply body of any
+//! path under the repository as the bytes GitHub sent, unparsed and outside the ETag cache. The
+//! reads are GETs, plus
 //! read-only GraphQL queries for what REST does not show, such as whether a review thread is
 //! resolved or when a body was last edited; a GraphQL reply with `errors` is
 //! [`ReadError::GraphQl`].
@@ -615,6 +618,50 @@ impl GitHubReads {
             Ok(Some(body))
         } else {
             Err(unexpected(&format!("GET {path}")))
+        }
+    }
+
+    /// The body of one GET of `path` under the repository (`pulls/7`, say), as the bytes GitHub
+    /// sent, unparsed. It neither reads nor fills the ETag cache. A 404 is
+    /// [`ReadError::NotFound`], any other refusal [`ReadError::Status`].
+    pub async fn read_raw_reply(&self, token: &Token, path: &str) -> Result<Vec<u8>, ReadError> {
+        let path = format!("{}/{path}", self.repo_path());
+        self.raw_get(token, &path).await
+    }
+
+    /// Page `page` of the list at `path` under the repository, [`PER_PAGE`] a page, as the bytes
+    /// GitHub sent, unparsed. The page query goes after `?`, or after `&` when `path` already
+    /// has a query. It follows no `Link` header, so the caller decides when the list ends, and
+    /// it neither reads nor fills the ETag cache. Errors are those of
+    /// [`GitHubReads::read_raw_reply`].
+    pub async fn read_raw_page(
+        &self,
+        token: &Token,
+        path: &str,
+        page: u32,
+    ) -> Result<Vec<u8>, ReadError> {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let path = format!(
+            "{}/{path}{separator}per_page={PER_PAGE}&page={page}",
+            self.repo_path()
+        );
+        self.raw_get(token, &path).await
+    }
+
+    /// The body of one GET of the full `path`, without `If-None-Match`.
+    async fn raw_get(&self, token: &Token, path: &str) -> Result<Vec<u8>, ReadError> {
+        let reply = self.rest.get(path, token, None).await?;
+        if reply.status.is_success() {
+            Ok(reply.body)
+        } else if reply.status == StatusCode::NOT_FOUND {
+            Err(ReadError::NotFound {
+                endpoint: reply.endpoint,
+            })
+        } else {
+            Err(ReadError::Status {
+                endpoint: reply.endpoint,
+                status: reply.status.as_u16(),
+            })
         }
     }
 
