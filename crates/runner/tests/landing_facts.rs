@@ -455,13 +455,10 @@ fn bad_arguments_exit_2_with_no_facts_file() {
 }
 
 #[test]
-fn another_command_exits_2() {
+fn another_command_or_none_exits_2_with_no_facts_file() {
     let fixture = Fixture::new();
-    let ran = fixture.run(&["fetch".into()]);
-    assert_eq!(ran.code, Some(2), "{ran:?}");
-    assert!(ran.stderr.starts_with("landing-facts: usage: "), "{ran:?}");
-    let ran = fixture.run(&[]);
-    assert_eq!(ran.code, Some(2), "{ran:?}");
+    fixture.refused(&["fetch".into()], "landing-facts: usage: ");
+    fixture.refused(&[], "landing-facts: usage: ");
 }
 
 #[test]

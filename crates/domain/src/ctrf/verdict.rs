@@ -5,10 +5,10 @@
 //! as [`Verdict::Failed`] with its [`Condition`], or [`Verdict::Unusable`] when the input cannot
 //! be used or a file time cannot be read. [`kept_verdict`] applies the same conditions to a kept
 //! round's copies, `gates.ctrf.json` and `gates.input.json`, naming them so and skipping the
-//! staleness condition, which was checked when the round was kept. Reasons reuse `run-gates.py`'s texts; values in them
-//! follow Python's `repr` for the values `run-gates.py` writes (strings, integers, `None` and
-//! booleans). Object keys come out sorted, and float formatting and the escaping of non-printable
-//! characters may differ from Python's.
+//! staleness condition, which was checked when the round was kept. Reasons reuse
+//! `run-gates.py`'s texts; values in them follow Python's `repr` for the values `run-gates.py`
+//! writes (strings, integers, `None` and booleans). Object keys come out sorted, and float
+//! formatting and the escaping of non-printable characters may differ from Python's.
 //!
 //! JSON is read by `serde_json`, which differs from Python's parser at three edges `run-gates.py`
 //! never writes: it rejects `NaN` and `Infinity`, reads an integer beyond 64 bits as a float, and

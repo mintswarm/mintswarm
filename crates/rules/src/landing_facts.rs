@@ -244,7 +244,7 @@ fn time_shaped(value: &str) -> bool {
         })
 }
 
-/// The seconds after the Unix epoch of the UTC time `value`, `where` naming it in a refusal.
+/// The seconds after the Unix epoch of the UTC time `value`, `place` naming it in a refusal.
 fn parse_time(value: &str, place: &str) -> Result<u64, Unusable> {
     if !time_shaped(value) {
         return Err(Unusable::new(format!(

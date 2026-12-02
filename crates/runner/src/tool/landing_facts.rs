@@ -77,14 +77,15 @@ pub fn run(
 
 /// Writes the facts; the line to print.
 fn facts(argv: &[OsString], cwd: &Path, env: Lookup<'_>) -> Result<String, Unusable> {
+    // a stale facts file goes first, whatever else is wrong with the command line
+    if !remove_stale(cwd, FACTS) {
+        return Err(Unusable::new(format!("cannot delete the stale {FACTS}")));
+    }
     let Some((command, rest)) = argv.split_first() else {
         return Err(Unusable::new(USAGE));
     };
     if command.as_os_str() != "assemble" {
         return Err(Unusable::new(USAGE));
-    }
-    if !remove_stale(cwd, FACTS) {
-        return Err(Unusable::new(format!("cannot delete the stale {FACTS}")));
     }
     let operands = rest
         .iter()
