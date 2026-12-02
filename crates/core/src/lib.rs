@@ -7,6 +7,7 @@ pub mod executor;
 pub mod item_dag;
 pub mod keeper;
 pub mod migrations;
+pub mod mint;
 pub mod plane;
 pub mod queue;
 pub mod state_sync;
