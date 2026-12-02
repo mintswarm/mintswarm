@@ -43,14 +43,14 @@ pub(crate) struct Binding<'a> {
     pub mode: &'a str,
 }
 
-fn get<'j>(value: &'j Json, key: &str) -> Option<&'j Json> {
+pub(crate) fn get<'j>(value: &'j Json, key: &str) -> Option<&'j Json> {
     match value {
         Json::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
         _ => None,
     }
 }
 
-fn is(value: Option<&Json>, s: &str) -> bool {
+pub(crate) fn is(value: Option<&Json>, s: &str) -> bool {
     matches!(value, Some(Json::String(v)) if v == s)
 }
 
@@ -61,7 +61,7 @@ fn bound(value: &Json, sha: &str) -> bool {
 
 /// `is_rule`: exactly `rule`, `result` and `reasons`, in order, with string reasons exactly
 /// when the result is `hit`.
-fn is_rule(item: &Json) -> bool {
+pub(crate) fn is_rule(item: &Json) -> bool {
     let Json::Object(entries) = item else {
         return false;
     };

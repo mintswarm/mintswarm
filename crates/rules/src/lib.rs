@@ -23,6 +23,8 @@
 //!   mode over the same bundle, with the `decision.json` record.
 //! - [`landing_judgement`]: the landing decision's judgement layer, the landing document's
 //!   envelope read with the landing triggers, and the judged decision on the landing threshold.
+//! - [`landing_decision`]: the landing decision, `landing/decision.py`'s floor verdict held to its
+//!   bindings, judgement layer and landing mode, with the `landing.json` record and its comment.
 //! - [`landing_facts`]: the landing facts, `landing/collect-facts.py assemble`'s rules over the
 //!   saved GitHub pages of a pull request, its kept rounds and the session's arguments.
 //! - [`pr_labels`]: the pull request labelling rule, the component and band labels a factory PR
@@ -59,6 +61,7 @@ pub mod gate_select;
 pub mod glob;
 pub mod io_phrase;
 pub mod json;
+pub mod landing_decision;
 pub mod landing_facts;
 pub mod landing_floor;
 pub mod landing_judgement;
