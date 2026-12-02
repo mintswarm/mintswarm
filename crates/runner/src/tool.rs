@@ -34,7 +34,8 @@
 //! documents under its round number in the job's runner state, at the commit the round judged.
 //!
 //! [`dependencies`] holds the dependency tools: [`dependencies::new_packages`] is the port of
-//! `dependencies/new-packages.py`, which lists the packages a change adds or upgrades.
+//! `dependencies/new-packages.py`, which lists the packages a change adds or upgrades, and
+//! [`dependencies::archive`] is the bounded in-memory reader for crate and npm tarballs.
 //!
 //! [`artefact`] and [`pr`] are the tracker writes, with no Python counterpart, over
 //! `mintswarm_github`: publishing a stage artefact on an issue, and opening a job's draft PR.
