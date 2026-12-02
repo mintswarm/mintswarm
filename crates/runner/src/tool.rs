@@ -73,6 +73,9 @@
 //! [`render_agents`] and [`step_record`] write through. [`step_record`] is the composites' driver
 //! over an ordered list of named steps, whose record of completed steps lets a rerun resume after
 //! the last of them.
+//!
+//! [`dependencies`] holds the dependency tools' shared parts: the dependency transport, their only
+//! HTTP client, and the advisory source over it, with OSV as its first implementation.
 
 pub mod address;
 pub mod ancestor_decisions;

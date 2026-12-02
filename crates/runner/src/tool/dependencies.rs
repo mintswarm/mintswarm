@@ -6,6 +6,13 @@
 //!
 //! [`archive`] is the bounded in-memory reader for crate and npm tarballs that prefetch reads
 //! packages through.
+//!
+//! [`transport`] is the dependency transport, the only HTTP client of every module in this tree:
+//! HTTPS to the package registries and `api.osv.dev`, with no proxy, redirect, cookie or
+//! credential. [`advisories`] is the advisory source the dependency screen reads advisories
+//! through, with OSV as its first implementation, over that transport.
 
+pub mod advisories;
 pub mod archive;
 pub mod new_packages;
+pub mod transport;
