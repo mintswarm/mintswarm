@@ -568,7 +568,15 @@ fn ref_checkout() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
     let linked_arg = linked.to_str().unwrap().to_owned();
     git(
         &main,
-        &["worktree", "add", "--quiet", "-b", "work", &linked_arg, "master"],
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "work",
+            &linked_arg,
+            "master",
+        ],
         b"",
     );
     (dir, linked, commit, tree)

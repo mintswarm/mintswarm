@@ -71,8 +71,9 @@ impl GitStore {
             "rev-parse",
         )?;
         match output.status.code() {
-            Some(0) => id_text(self, output.stdout.trim_ascii_end(), "rev-parse")
-                .map(|id| Some(RevId(id))),
+            Some(0) => {
+                id_text(self, output.stdout.trim_ascii_end(), "rev-parse").map(|id| Some(RevId(id)))
+            }
             Some(1) => Ok(None),
             _ => Err(failure("rev-parse", &output)),
         }
