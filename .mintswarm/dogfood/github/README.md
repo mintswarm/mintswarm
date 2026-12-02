@@ -14,7 +14,7 @@ Each of mintswarm's GitHub Apps plays one role, and a self-hosted setup chooses 
 
 | Role | What it does | Config file | Override | Our App |
 | --- | --- | --- | --- | --- |
-| bee | the runner: pushes `mintswarm/*` and `mintswarm-glossary/*` branches, opens PRs, writes issues, the comments and artifacts that are not evidence (approval packages, pipeline state, TL;DRs, shadow records), mints with `mint-token.sh` and `bot-gh.sh` | `~/.config/mintswarm/bee-app.json` | `MSW_APP_CONFIG` | `mintswarm-dev-bee`, id 5874301 |
+| bee | the runner: pushes `mintswarm/*` and `mintswarm-glossary/*` branches, opens PRs, writes issues, the comments and artifacts that are not evidence (approval packages, pipeline state, TL;DRs, shadow records), mints with `mintswarm-server token` (the session's minter) and `bot-gh.sh` | `~/.config/mintswarm/bee-app.json` | `MSW_APP_CONFIG` | `mintswarm-dev-bee`, id 5874301 |
 | keeper | the control plane: lands PRs (`land.py`), receives the webhook, and posts the approval records, steers and command answers (`keeper-gh.sh`) | `~/.config/mintswarm/keeper-app.json` | `MSW_KEEPER_CONFIG`, never derived from `MSW_APP_CONFIG` | `mintswarm-dev-keeper`, id 5934949 |
 | envoy | the user-facing sign-in App, acting on a user's behalf; the face name, without a suffix | none yet: a reserved name, and `msw_app_profile envoy` refuses | none | none yet |
 
@@ -41,7 +41,7 @@ From those, `common.sh` derives the bot login, `<slug>[bot]` (`msw_bot_login [CO
 | --- | --- | --- |
 | `common.sh` | Sourced by the others. Holds the repository (`MSW_REPO`, `owner/name`, default `mintswarm/mintswarm`; a malformed value is refused) and the config paths; `msw_app_profile ROLE`, the per-role table of config files; `msw_bot_login` and `msw_bot_email`, which derive the bot's login and e-mail from a role's config (see [Roles](#roles)); `msw_token`; `msw_recorded_key_store`; and `msw_git_net`, which runs git with only the repository's config and an inline credential helper fed from `$MSW_TOKEN` that answers only for `https://github.com`. | the token, from the environment |
 | `key-store.sh backend\|put\|get\|delete` | Keeps a value in a key store, with the value on stdin and stdout only (see [Key store](#key-store)). `backend` prints the store `put` would use; `put --confirm` makes every later read of a Keychain item ask for confirmation, a capability no App uses (see [Per-use confirmation](#per-use-confirmation)). `get` refuses to write to a terminal; never run `get` for the App's key in the session, not even into `cat` or a pager: it prints the private key into the transcript. | the key, on stdin or stdout, to and from the store |
-| `mint-token.sh` | `jwt` prints an App JWT; `token [PERMS_JSON]` prints an installation token for `$MSW_REPO`, optionally with narrower permissions. Reads the key only from the key store recorded in `bee-app.json`. Used by the other scripts; do not run `token` bare in the session. | the key (key store to `openssl` on a pipe), the JWT (to `curl` on stdin), the token (stdout) |
+| `mint-token.sh` | `jwt` prints an App JWT; `token [PERMS_JSON]` prints an installation token for `$MSW_REPO`, optionally with narrower permissions. Reads the key only from the key store recorded in `bee-app.json`. Used by the other scripts; the session's minter is `mintswarm-server token` (switched, #1092), run through `runner-at-base.sh --server --head origin/<work branch>` as in the Session procedure. Never run either minter bare. | the key (key store to `openssl` on a pipe), the JWT (to `curl` on stdin), the token (stdout) |
 | `push.sh BRANCH [--force-with-lease=SHA]` | Pushes a `mintswarm/*` branch to `https://github.com/$MSW_REPO.git` as the bot, after checking every commit in `origin/<work branch>..BRANCH` is the bot's; the work branch is read from `.mintswarm/dogfood/project-setup.yaml`, and the work branch itself is refused. | the token, unless `MSW_TOKEN` is set: minted with `contents: write`, plus `workflows: write` when `.github/workflows/` changes from the merge base with `origin/<work branch>` to `BRANCH` or, with a lease, from the lease commit to `BRANCH` (a rebase onto a work branch that gained a workflow change); with a lease, the lease commit must be present locally. A branch that differs from the work branch under `.github/workflows/` asks for it on every push, for as long as it differs |
 | `bot-gh.sh ARGS…` | Runs `gh` with a fresh installation token as `GH_TOKEN`, `GH_REPO=$MSW_REPO` and the maintainer's tokens removed from the environment; does not run `gh` at all if minting fails. | the token, as `GH_TOKEN` |
 | `keeper-gh.sh ARGS…` | Runs `bot-gh.sh` as the keeper: unsets any inherited `MSW_TOKEN`, refuses a keeper config that is missing, has no usable slug, is the bee's file or names the bee's slug, mints a keeper token from `keeper-app.json` with `issues` and `pull_requests` write and `metadata` read on every call, and passes it to `bot-gh.sh` as `MSW_TOKEN` in its environment only; does not run `gh` if minting fails. The session posts every approval record, steer and command answer with it. | the keeper's token, as `MSW_TOKEN` in `bot-gh.sh`'s environment only |
@@ -132,7 +132,7 @@ The App already exists and is installed on `mintswarm/mintswarm`. On another mac
    3. GitHub redirects to `http://127.0.0.1:8765/?code=…&state=…`, where `create` is listening. It accepts only a redirect with its own `state`, then converts the code, stores the key, writes `bee-app.json`, adds `bot_user_id` to it (or, when GitHub's bot user cannot be read, warns and prints the `bot-id` command to run next) and prints the key's fingerprint; compare it with the App's settings page. The client secret and webhook secret are discarded. With no matching redirect within `MSW_MANIFEST_TIMEOUT` seconds (default 600) it gives up; Ctrl-C stops it at once.
 2. **Install the App** on `mintswarm/mintswarm` only (organisation settings, GitHub Apps, `mintswarm-dev-bee`, Configure).
    1. **Workflows permission**, the maintainer's step on GitHub, for an App created before its manifest asked for `workflows`, such as App 5874301: in the App's settings (organisation settings, Developer settings, GitHub Apps, `mintswarm-dev-bee`, Edit, Permissions & events, Repository permissions), set *Workflows* to *Read and write* and save. Then an owner of the `mintswarm` organisation accepts the updated permissions on the installation (organisation settings, GitHub Apps, `mintswarm-dev-bee`, Configure: review and accept the requested permissions; owners are also emailed); until then the installation lacks the permission and minting a token that asks for it fails.
-   2. Check it, without printing the token: `mint-token.sh token '{"contents":"write","workflows":"write"}' >/dev/null && echo ok`. Do this before the first push that touches `.github/workflows/`; ordinary pushes ask only for `contents: write` and do not depend on it.
+   2. Check it, without printing the token, after `git fetch origin <work branch>`: `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo mintswarm/mintswarm --permissions '{"contents":"write","workflows":"write"}' >/dev/null && echo ok`. Do this before the first push that touches `.github/workflows/`; ordinary pushes ask only for `contents: write` and do not depend on it.
 3. **Bot commit identity:** from any worktree of the repository, `bot-identity.sh install`. It needs `bot_user_id` in `bee-app.json`; a copied file without it gets it with `store-credentials.sh bot-id`. Check with `bot-identity.sh status` on a `mintswarm/*` branch.
 4. **Check the token works:** `bot-gh.sh api repos/{owner}/{repo} --jq .full_name` prints `mintswarm/mintswarm`.
 5. **Run the self-test** after changing any script: `selftest.sh`.
@@ -163,7 +163,7 @@ key-store.sh delete msw-selftest t
 
 ## Keeper
 
-The keeper, `mintswarm-dev-keeper` (id 5934949) here, is the landing identity of #29, the App that merges pull requests into the work branch (`master` here), and the control plane's App: it receives the repository's webhook (`crates/server/README.md`). It is a separate App so that its key, the only one allowed to bypass the ruleset on the work branch, is never the runner's. `land.py` is the only script that acts as it (Session procedure, steps 13 and 18); `mint-token.sh` and `bot-gh.sh` can act as it with `MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json`.
+The keeper, `mintswarm-dev-keeper` (id 5934949) here, is the landing identity of #29, the App that merges pull requests into the work branch (`master` here), and the control plane's App: it receives the repository's webhook (`crates/server/README.md`). It is a separate App so that its key, the only one allowed to bypass the ruleset on the work branch, is never the runner's. `land.py` is the only script that acts as it (Session procedure, steps 13 and 18); `mintswarm-server token --role keeper`, the session's minter, acts as it with the config `MSW_KEEPER_CONFIG` names (default `~/.config/mintswarm/keeper-app.json`) and refuses the bee's; `mint-token.sh` and `bot-gh.sh` can act as it with `MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json`.
 
 | | |
 | --- | --- |
@@ -211,10 +211,13 @@ MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json store-credentials.sh rotate ~
 
 Every push, PR, issue and artifact the session makes as the runner goes through these scripts, or through the runner tools `mintswarm-runner tool ship`, `tool pr open` and `tool artefact publish` (`.mintswarm/dogfood/README.md`, "Ship" and "Artefacts and PRs"); plain `git push` and plain `gh` are never used for factory work.
 
+The session mints its bee tokens with `mintswarm-server token` (`crates/server/README.md`), run after `git fetch origin <work branch>` through the work-branch checkout's `runner-at-base.sh --server --head origin/<work branch>` (`.mintswarm/dogfood/README.md`, "Running a ported tool"), so the minter is built at the work branch's tip. Each mint captures the token into `msw_token` and chains its command with `&&`, so a failed mint runs nothing rather than the command with an empty token.
+
 **First push (ship):** a job's first push, draft PR, handoff artefact, Pipeline state and `in review` state are one `tool ship` run (`.mintswarm/dogfood/README.md`, "Ship"). After `git fetch origin <work branch>`, with the job worktree as the working directory and the staged work in its index, run it through the work-branch checkout's runner-at-base.sh, with one token:
 
 ```
-MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write","pull_requests":"write","issues":"write"}')" \
+msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+  --permissions '{"contents":"write","pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
   bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh ship --repo <repo> --issue <issue> \
   --branch mintswarm/<id>-<slug> --work-branch <work branch> --title 'feat(<components>): …' \
   --body-file <file> --handoff <saved document or transcript> [--round N] [--refs]
@@ -225,16 +228,18 @@ When the change touches `.github/workflows/`, add `"workflows":"write"` to the t
 1. **Push:** with the job worktree as the working directory, run `tool push` through the work-branch checkout's runner-at-base.sh:
 
    ```
-   MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write"}')" \
+   msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+     --permissions '{"contents":"write"}')" && MSW_TOKEN="$msw_token" \
      bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh push mintswarm/<id>-<slug> \
      --repo <repo> --work-branch <work branch>
    ```
 
-   `<repo>` and `<work branch>` come from `.mintswarm/dogfood/project-setup.yaml`, and the token is never printed. After a rebase, add `--force-with-lease=<sha the branch has on GitHub>`. On exit 2 with a `workflows: write` line, mint with `<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write","workflows":"write"}'` and add `--workflows-write`. No script runs from the job worktree's copy: the job branch is what is being pushed, and its scripts are not trusted. The token is minted before runner-at-base.sh may build the tool at the base, and a cold build can outlast it, so a push that fails for authentication is retried with a freshly minted token.
+   `<repo>` and `<work branch>` come from `.mintswarm/dogfood/project-setup.yaml`, and the token is never printed. After a rebase, add `--force-with-lease=<sha the branch has on GitHub>`. On exit 2 with a `workflows: write` line, mint with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> --permissions '{"contents":"write","workflows":"write"}'` and add `--workflows-write`. No script runs from the job worktree's copy: the job branch is what is being pushed, and its scripts are not trusted. The token is minted before runner-at-base.sh may build the tool at the base, and a cold build can outlast it, so a push that fails for authentication is retried with a freshly minted token.
 2. **Open the PR** as a draft with `tool pr open`, never with `gh pr create`, run through `runner-at-base.sh` (`.mintswarm/dogfood/README.md`, "Running a ported tool") with a bee token minted into `MSW_TOKEN` in the same shell:
 
    ```
-   MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"pull_requests":"write","issues":"write"}')" \
+   msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+     --permissions '{"pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
      bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh pr open --repo mintswarm/mintswarm \
      --head mintswarm/<id>-<slug> --base <work branch> --title 'feat(<components>): …' --body-file <file> [--labels NAMES]
    ```
@@ -271,7 +276,8 @@ When the change touches `.github/workflows/`, add `"workflows":"write"` to the t
 12. **`msw-state`:** the session writes an issue's `msw-state` value, and its short title, with `tool field` (`.mintswarm/dogfood/README.md`, "Ported tools"), run through `runner-at-base.sh` with a bee token minted with `'{"issues":"write"}'` into `MSW_TOKEN` in the same shell:
 
     ```
-    MSW_TOKEN="$(.mintswarm/dogfood/github/mint-token.sh token '{"issues":"write"}')" \
+    msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+      --permissions '{"issues":"write"}')" && MSW_TOKEN="$msw_token" \
       bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh field state set <value> \
       --issue <issue> --base <base commit> --repo mintswarm/mintswarm
     ```
@@ -348,7 +354,8 @@ When the change touches `.github/workflows/`, add `"workflows":"write"` to the t
     2. From the main checkout, after `git fetch origin`, mint a bee token into `MSW_TOKEN` and run the tool, in the same shell:
 
        ```
-       MSW_TOKEN="$(.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write","pull_requests":"write","issues":"write"}')" \
+       msw_token="$(bash .mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo mintswarm/mintswarm \
+         --permissions '{"contents":"write","pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
          mintswarm-runner tool glossary propose --changes-from <the approved artefact file> --base "$(git rev-parse origin/master)" \
          --into master --branch mintswarm-glossary/<slug> --repo mintswarm/mintswarm --source <URL of the approval record or the approving comment>
        ```
@@ -462,7 +469,7 @@ Field values are untrusted text, and items analysed before the field existed hav
 - **Never put a token in a remote URL** (`https://x-access-token:…@github.com/…`): it ends up in `.git/config` and the transcript.
 - **Never run `gh` without `GH_TOKEN`**, that is, never plain `gh`: it falls back to the maintainer's stored login. Use `bot-gh.sh`.
 - **Never let `gh pr create` push the branch:** it may push through `origin`. Push with `tool push`, open the PR with `mintswarm-runner tool pr open` (step 2).
-- **Never print a token or the key:** no bare `mint-token.sh token`, no `key-store.sh get "$(jq -r .keychain_service ~/.config/mintswarm/bee-app.json)" …` (it refuses a terminal, but not a pipe into `cat`, and the session's output is a pipe), no `set -x`, no `curl -v`, no `GIT_TRACE_REDACT=0`, no `GIT_CURL_VERBOSE`. The session transcript is kept on disk.
+- **Never print a token or the key:** no bare run of either minter, `mintswarm-server token` or `mint-token.sh` in either mode (`token` or `jwt`): capture the output into a variable or send it to `/dev/null`; no `key-store.sh get "$(jq -r .keychain_service ~/.config/mintswarm/bee-app.json)" …` (it refuses a terminal, but not a pipe into `cat`, and the session's output is a pipe), no `set -x`, no `curl -v`, no `GIT_TRACE_REDACT=0`, no `GIT_CURL_VERBOSE`. The session transcript is kept on disk.
 - **Never store a token** in a git or `gh` credential store; `tool push` uses an inline helper, which answers only for `https://github.com`, and `GIT_CONFIG_GLOBAL=/dev/null`, so `osxkeychain`, `libsecret` and `store` never see it. To check after a push: on macOS `security find-internet-password -s github.com -a x-access-token` finds nothing; on Linux with `git-credential-libsecret`, `secret-tool search protocol https server github.com user x-access-token` finds nothing; and `~/.git-credentials` has no `x-access-token` line.
 - **Do not set `url.*`, `credential.*`, `http.*` or `remote.<URL>.*` in the repository's git config;** `tool push` refuses to push while they are set. A remote section named after a URL, such as `remote.https://github.com/mintswarm/mintswarm.git.pushurl`, applies to a push to that URL and would redirect it. Independently, `tool push` lets git use only the https transport, so no redirect can reach ssh and the maintainer's key, its credential helper gives the token only to `github.com`, and it runs no hooks, so none sees the token. `GIT_CONFIG`, `GIT_SSL_NO_VERIFY`, `GIT_SSL_CAINFO` and `GIT_SSL_CAPATH` are removed from git's environment.
 - **Do not count on `~/.curlrc`:** `mint-token.sh` and `store-credentials.sh` run `curl -q`, so a curlrc with `--trace` or `-v` cannot record the JWT, the token or the private key. `GIT_AUTHOR_*` or `GIT_COMMITTER_*` in the environment override the bot identity; `tool push` refuses the resulting commits.

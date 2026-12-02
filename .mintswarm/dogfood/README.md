@@ -77,7 +77,7 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 | `linux-check.sh` | not a plane stand-in: a recorded manual check of the key stores | — |
 | `manifest-listener.py` | #675 and #750 | no |
 | `manifests/` | not a plane stand-in: App manifests, data for #675 | — |
-| `mint-token.sh token` | #1092 (token), with the key source moving to #246 | no |
+| `mint-token.sh token` | `mintswarm-server token` (#1092), with the key source moving to #246 | yes |
 | `mint-token.sh jwt` | retired under #246, with `key-store.sh` and the shell key-store checks that call it (`selftest.sh`, `linux/check.sh`) | no |
 | `msw-state.py set`, `short-title set` | `mintswarm-runner tool field` (#942, landed in #1059) | yes |
 | `msw-state.py get`, `short-title read\|get\|name` | #885's frontmatter reader and the runner tools of #839 | no |
@@ -147,6 +147,7 @@ The session runs a ported tool from a `mintswarm-runner` built at the work branc
 
 ```sh
 bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh [--base REF] [--head REF] [--checkout] <tool> [ARGS...]
+bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> <subcommand> [ARGS...]
 ```
 
 - It runs from the job worktree as its working directory, using the work-branch checkout's copy of `runner-at-base.sh`, never the job worktree's own copy.
@@ -156,5 +157,6 @@ bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh [--base REF] [-
 - Everything after the tool name goes to `mintswarm-runner tool <tool>` unchanged, and stdout belongs to the tool alone. The helper exits with the tool's own code, and with 2 and one `runner-at-base.sh: ` line on stderr for any failure of its own: usage, setup, merge base, lock, build or cap.
 - The helper's own commands run without git's repository-local variables, those `git rev-parse --local-env-vars` lists (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_PREFIX` and the rest); those that were set, even if empty, reach the tool unchanged. `hooks/pre-commit` runs the job worktree's own copy of the helper with `commit --hook`, so the tool works on the commit's index while the helper reads and builds its own worktrees.
 - With `--checkout`, the helper also makes sure `build/runner-at-base/<merge-base>/src` is a clean worktree of the merge base, with no modified tracked file and no untracked file that is not ignored, adding it again under the merge base's lock without rebuilding, and passes `--checkout <src>` to the tool after ARGS.
+- With `--server`, the helper builds and installs `mintswarm-server` in place of the runner, beside it under the same merge base, and runs `mintswarm-server <subcommand> ARGS` without the `tool` word; locks, caps, `MSW_TOKEN` and pruning are the same. The session mints its tokens this way, with `token` (`github/README.md`, Session procedure), and always passes `--head origin/<work branch>`, so the minter is built at the work branch's tip whatever the job branch's fork point. `--checkout` is refused with it.
 - `gate-select.sh` is a caller of the helper: it keeps its `--protocol` handshake, which speaks `1 2`. Protocol 1 runs `runner-at-base.sh --base B --head H gate-select ARGS`, and protocol 2 the same with `--checkout`, so the tool reads the merge base's crate graph there; `--cache DIR` and `--no-cache` reach the tool unchanged. `gate-select-selftest` covers both.
 - `tool gate-launch` is the local entry to gate selection: it copies the merge base's `gate-select.sh` with its siblings `runner-at-base.sh`, `project-setup.py` and `project-setup.yaml` into `build/runner-at-base/launch/<merge-base>/` and calls it there, at the highest protocol both speak, or selects every gate when the merge base has no compatible `gate-select.sh`. `run-gates.py`, whose local round carries no trust, calls the job worktree's own copy of `runner-at-base.sh` with `--checkout` to run it: `runner-at-base.sh --base B --head HEAD --checkout gate-launch --base B --head HEAD`, so `src` is clean before a protocol-2 `gate-select.sh` nested under it needs it. The copies under `launch/` are never pruned. The gates stage runs `tool run-gates`, which selects in-process with the gate selection rule on the job's base and `HEAD` and runs no script; `run-gates.py` keeps its own `gate-launch` call.
