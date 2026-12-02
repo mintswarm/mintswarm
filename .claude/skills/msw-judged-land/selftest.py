@@ -542,9 +542,12 @@ def python_relative(path: Path) -> list:
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "PROTECTED" for t in node.targets):
             protected |= {id(n) for n in ast.walk(node.value)}
+    # A constant joined onto a path with `/`, as in ROOT / ".mintswarm/...", is anchored.
+    joined = {id(n.right) for n in ast.walk(tree) if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div)}
     found = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings | protected:
+        skip = docstrings | protected | joined
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip:
             if node.value.startswith((".claude/skills", ".mintswarm/")):
                 found.append(node.value)
     return found

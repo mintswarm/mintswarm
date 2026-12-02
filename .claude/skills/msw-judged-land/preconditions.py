@@ -43,7 +43,10 @@ import re
 import sys
 from pathlib import Path
 
-GITHUB = Path(__file__).resolve().parents[3] / ".mintswarm" / "dogfood" / "github"
+ROOT = Path(__file__).resolve().parents[3]
+ASSIGN_APPROVERS = ROOT / ".mintswarm/dogfood/github/assign-approvers.py"
+WATCH_PLAN_APPROVALS = ROOT / ".mintswarm/dogfood/github/watch-plan-approvals.py"
+ANCESTOR_DECISIONS = ROOT / ".mintswarm/dogfood/github/ancestor-decisions.py"
 
 CODES = (
     # record and binding
@@ -358,17 +361,17 @@ def decomposition(args: dict) -> str:
     return ""
 
 
-def load(name: str, file: str):
-    spec = importlib.util.spec_from_file_location(name, GITHUB / file)
+def load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
 def identities(args: dict) -> str:
-    bee = load("msw_assign_approvers", "assign-approvers.py").bee_login()
-    keeper = load("msw_watch_plan_approvals", "watch-plan-approvals.py").keeper_login()
-    cutover = load("msw_ancestor_decisions", "ancestor-decisions.py").BEE_CUTOVER
+    bee = load("msw_assign_approvers", ASSIGN_APPROVERS).bee_login()
+    keeper = load("msw_watch_plan_approvals", WATCH_PLAN_APPROVALS).keeper_login()
+    cutover = load("msw_ancestor_decisions", ANCESTOR_DECISIONS).BEE_CUTOVER
     return f"{bee}\n{keeper}\n{cutover}\n"
 
 

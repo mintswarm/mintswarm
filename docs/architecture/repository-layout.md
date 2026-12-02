@@ -21,6 +21,8 @@ mintswarm/
 ├── .cargo/config.toml      # Cargo build settings
 │
 ├── .claude/agents/         # generated Claude Code agents
+├── .claude/skills/         # session skills
+├── .claude/settings.json   # project permissions
 ├── .mintswarm/             # this repository's own mintswarm config
 │   ├── config.yaml         # repository mintswarm config
 │   ├── stages.md           # conventions every stage agent follows
