@@ -3,7 +3,7 @@
 
     prefetch.py --dir <dir>
 
-Run by the dispatching session after new-packages.py, with network access to
+Run by the dispatching session after tool new-packages, with network access to
 the registry hosts only. It first removes `<dir>/prefetch.json`, `<dir>/cargo`
 and `<dir>/npm` left by an earlier run (a symlink is unlinked, never
 followed). With no `<dir>/packages.json` it prints `no packages.json` and

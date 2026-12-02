@@ -52,6 +52,7 @@ Ported tools:
 | `ancestor-decisions` | `github/ancestor-decisions.py assemble` | `mintswarm-runner tool ancestor-decisions assemble` | `rust-test` |
 | `render-agents` | `render-agents.py` | `mintswarm-runner tool render-agents` | `rust-test` |
 | `size` | `plan-approval/size.py` | `mintswarm-runner tool size` | `rust-test` |
+| `new-packages` | `dependencies/new-packages.py` | `mintswarm-runner tool new-packages` | `dependencies-selftest-rust` |
 
 ## Artefacts and PRs
 
