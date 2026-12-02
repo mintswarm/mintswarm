@@ -1,13 +1,13 @@
 //! Minting an installation token as one of the factory's Apps, the bee or the keeper, narrowed to
 //! one repository and the permissions asked for. The keeper's App config goes through
-//! [`keeper_config`], which refuses the bee's file or slug before any key is read or request
-//! sent.
+//! [`keeper_config`], which refuses the bee's file, slug, App id or client id, and a missing
+//! config or one with no usable slug, before any key is read or request sent.
 
 use std::ffi::OsString;
 
 use mintswarm_github::{
-    BotIdentity, Clock, KeyStoreEnv, KeyStoreError, Permissions, RetryPolicy, Token, TokenClient,
-    TokenError, Tools,
+    AppConfig, BotIdentity, Clock, KeyStoreEnv, KeyStoreError, Permissions, RetryPolicy, Token,
+    TokenClient, TokenError, Tools,
 };
 
 use crate::watch::{KeeperConfigError, keeper_config};
@@ -27,7 +27,7 @@ pub enum MintError {
     /// The key store's environment is unusable.
     #[error(transparent)]
     KeyEnv(#[from] KeyStoreError),
-    /// The keeper's App config is the bee's, or does not load.
+    /// The keeper's App config is refused by [`keeper_config`].
     #[error(transparent)]
     Keeper(#[from] KeeperConfigError),
     /// The token could not be minted.
@@ -73,8 +73,8 @@ pub struct MintSource {
 /// store's environment, whose home directory the default config paths are below.
 ///
 /// The bee's config is the one [`BotIdentity::config_path`] names. The keeper's is the one
-/// [`keeper_config`] gives, which is refused when it is the bee's file or has the bee's slug,
-/// before any key is read or request sent; the config it checked is the one minted with.
+/// [`keeper_config`] gives, through [`keeper_token_client`], refused before any key is read or
+/// request sent; the config it checked is the one minted with.
 pub async fn mint_token(
     role: Role,
     owner: &str,
@@ -92,22 +92,35 @@ pub async fn mint_token(
             source.tools.clone(),
             env,
             Clock::system(),
-        )?,
-        // The config keeper_config checked is the one the token is minted with; its file is not
-        // read again.
-        Role::Keeper => {
-            let (_, config) = keeper_config(&lookup, &env.home)?;
-            TokenClient::with_app_config(
-                source.api_base.clone(),
-                config,
-                source.tools.clone(),
-                env,
-                Clock::system(),
-            )?
-        }
-    }
-    .with_retry(source.retry);
+        )?
+        .with_retry(source.retry),
+        Role::Keeper => keeper_token_client(source, &lookup, Ok(env))?.0,
+    };
     Ok(client.token(owner, repo, permissions).await?)
+}
+
+/// The keeper's token client, with the source's retry, and the App config it was built from.
+///
+/// The config is the one [`keeper_config`] gives and checks, with `lookup` reading the
+/// environment and `key_env`'s home directory the default paths are below; the client is built
+/// from that same config, so its file is not read again, and no inherited token such as
+/// `MSW_TOKEN` is ever read. Every keeper mint goes through here.
+pub(crate) fn keeper_token_client(
+    source: &MintSource,
+    lookup: impl Fn(&str) -> Option<OsString>,
+    key_env: Result<KeyStoreEnv, KeyStoreError>,
+) -> Result<(TokenClient, AppConfig), MintError> {
+    let env = key_env?;
+    let (_, config) = keeper_config(&lookup, &env.home)?;
+    let client = TokenClient::with_app_config(
+        source.api_base.clone(),
+        config.clone(),
+        source.tools.clone(),
+        env,
+        Clock::system(),
+    )?
+    .with_retry(source.retry);
+    Ok((client, config))
 }
 
 #[cfg(test)]
@@ -130,6 +143,14 @@ mod tests {
             MintError::Keeper(KeeperConfigError::BeeSlug {
                 path: path.clone(),
                 slug: "acme-bee".to_owned(),
+            }),
+            MintError::Keeper(KeeperConfigError::Slug {
+                path: path.clone(),
+                slug: "bad slug!".to_owned(),
+            }),
+            MintError::Keeper(KeeperConfigError::BeeApp {
+                path: path.clone(),
+                what: "app id",
             }),
             MintError::Keeper(KeeperConfigError::Load {
                 path: path.clone(),

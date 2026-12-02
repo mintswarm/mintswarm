@@ -539,10 +539,10 @@ async fn a_close_before_the_store_opens_reports_the_queue_as_undrained() {
     assert_eq!(undrained(&reports), ["d-1"]);
 }
 
-/// An App config with `slug`, its key in the file store.
-fn app_config(slug: &str) -> String {
+/// An App config with `app_id` and `slug`, its key in the file store.
+fn app_config(app_id: u64, slug: &str) -> String {
     format!(
-        r#"{{"app_id": 1, "slug": "{slug}", "client_id": "Iv1{slug}", "keychain_service": "{slug}", "key_store": "file"}}"#
+        r#"{{"app_id": {app_id}, "slug": "{slug}", "client_id": "Iv1{slug}", "keychain_service": "{slug}", "key_store": "file"}}"#
     )
 }
 
@@ -616,9 +616,9 @@ async fn a_keeper_config_that_is_the_bees_is_refused_and_every_project_stays_sel
     let dir = tempfile::TempDir::new().expect("a temporary directory");
     let home = dir.path();
     let bee = home.join("bee.json");
-    std::fs::write(&bee, app_config("acme-bee")).expect("the bee config is written");
+    std::fs::write(&bee, app_config(1, "acme-bee")).expect("the bee config is written");
     let same_slug = home.join("keeper.json");
-    std::fs::write(&same_slug, app_config("acme-bee")).expect("the keeper config is written");
+    std::fs::write(&same_slug, app_config(1, "acme-bee")).expect("the keeper config is written");
     let absent = home.join("absent.json");
     let cases: [(&str, Vec<(&str, &std::path::Path)>); 3] = [
         (
@@ -655,9 +655,9 @@ async fn a_keeper_config_of_its_own_starts_one_loop_per_project() {
     let home = dir.path();
     let bee = AppConfig::default_path(home);
     std::fs::create_dir_all(bee.parent().expect("a parent")).expect("the directory is made");
-    std::fs::write(&bee, app_config("acme-bee")).expect("the bee config is written");
+    std::fs::write(&bee, app_config(1, "acme-bee")).expect("the bee config is written");
     let keeper = AppConfig::keeper_path(home);
-    std::fs::write(&keeper, app_config("acme-keeper")).expect("the keeper config is written");
+    std::fs::write(&keeper, app_config(2, "acme-keeper")).expect("the keeper config is written");
     let (mut loops, _senders, reports) = trust_with(home, &[]);
     assert_eq!(unavailable(&reports), 0, "{reports:?}");
     assert_eq!(loops.len(), 2);

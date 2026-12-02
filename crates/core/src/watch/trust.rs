@@ -34,6 +34,7 @@ use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     AppConfig, ClientError, ConfigError, GitHubReads, GitHubRepoReads, Kinds, TokenError,
+    valid_slug,
 };
 use mintswarm_rules::plan_floor::CONFIG;
 
@@ -432,15 +433,40 @@ pub enum KeeperConfigError {
         #[source]
         source: ConfigError,
     },
+    /// The keeper's slug is empty or holds a character other than an ASCII letter, a digit or
+    /// `-`, so its bot login cannot be derived.
+    #[error("the keeper App config {} has no usable slug '{slug}'", path.display())]
+    Slug {
+        /// The keeper's path.
+        path: PathBuf,
+        /// The slug.
+        slug: String,
+    },
+    /// The keeper's config has the bee's App id or client id.
+    #[error("the keeper App config {} has the bee's {what}", path.display())]
+    BeeApp {
+        /// The keeper's path.
+        path: PathBuf,
+        /// Which identifier both have: `app id` or `client id`.
+        what: &'static str,
+    },
 }
 
 /// The keeper App's configuration file and its contents.
 ///
 /// The path is [`KEEPER_CONFIG_VAR`]'s value, as `lookup` gives it, when set and not empty, and
-/// [`AppConfig::keeper_path`] below `home` otherwise. It is refused when it is the bee's: the
-/// same file as [`BEE_CONFIG_VAR`]'s or as [`AppConfig::default_path`] below `home`, compared
-/// canonically, or lexically for a path that does not resolve; or a config with the slug of a
-/// bee config that loads from either of those paths.
+/// [`AppConfig::keeper_path`] below `home` otherwise. The checks run in this order, and the
+/// first refusal wins:
+///
+/// 1. [`KeeperConfigError::BeePath`]: the path is the bee's, the same file as
+///    [`BEE_CONFIG_VAR`]'s or as [`AppConfig::default_path`] below `home`, compared canonically,
+///    or lexically for a path that does not resolve.
+/// 2. [`KeeperConfigError::Load`]: the config does not load, a missing file included.
+/// 3. [`KeeperConfigError::Slug`]: its slug fails [`valid_slug`].
+/// 4. [`KeeperConfigError::BeeSlug`]: a bee config that loads from either bee path has the same
+///    slug, compared ASCII case-insensitively.
+/// 5. [`KeeperConfigError::BeeApp`]: such a bee config has the same `app_id`, checked first, or
+///    the same `client_id`, checked second.
 pub fn keeper_config(
     lookup: impl Fn(&str) -> Option<OsString>,
     home: &Path,
@@ -459,13 +485,28 @@ pub fn keeper_config(
         Ok(config) => config,
         Err(source) => return Err(KeeperConfigError::Load { path, source }),
     };
-    let bee_slug = bee_paths
+    if !valid_slug(&config.slug) {
+        let slug = config.slug;
+        return Err(KeeperConfigError::Slug { path, slug });
+    }
+    let bees: Vec<AppConfig> = bee_paths
         .iter()
         .filter_map(|bee| AppConfig::load(bee).ok())
-        .any(|bee| bee.slug.eq_ignore_ascii_case(&config.slug));
-    if bee_slug {
+        .collect();
+    if bees
+        .iter()
+        .any(|bee| bee.slug.eq_ignore_ascii_case(&config.slug))
+    {
         let slug = config.slug;
         return Err(KeeperConfigError::BeeSlug { path, slug });
+    }
+    if bees.iter().any(|bee| bee.app_id == config.app_id) {
+        let what = "app id";
+        return Err(KeeperConfigError::BeeApp { path, what });
+    }
+    if bees.iter().any(|bee| bee.client_id == config.client_id) {
+        let what = "client id";
+        return Err(KeeperConfigError::BeeApp { path, what });
     }
     Ok((path, config))
 }

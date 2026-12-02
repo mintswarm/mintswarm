@@ -93,8 +93,9 @@ impl BotIdentity {
     }
 }
 
-/// Whether `slug` is non-empty and holds only ASCII letters, digits and `-`.
-fn valid_slug(slug: &str) -> bool {
+/// Whether `slug` is non-empty and holds only ASCII letters, digits and `-`: the rule an App's
+/// slug must meet before its bot login, `<slug>[bot]`, is used.
+pub fn valid_slug(slug: &str) -> bool {
     !slug.is_empty() && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
