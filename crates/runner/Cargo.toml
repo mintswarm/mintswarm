@@ -7,7 +7,9 @@ license.workspace = true
 default-run = "mintswarm-runner"
 
 [dependencies]
+base64 = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
+flate2 = { workspace = true }
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-github = { path = "../github" }
@@ -19,11 +21,14 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
+tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 toml = { workspace = true }
 tracing = { workspace = true }
+unicase = { workspace = true }
+unicode-normalization = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
