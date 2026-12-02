@@ -7,7 +7,7 @@ The harness-neutral source of every mintswarm stage agent: capabilities, model t
 - `<stage>.md` is the definition of one stage, the source of truth for its agent: `analyse`, `design`, `decompose`, `plan`, `assess`, `assess-decomposition`, `implement`, `gates`, `review` and `landing`.
 - `fragments/<name>.md` is a fragment: a section several stages share, written once and spliced into each stage that includes it.
 - `.mintswarm/stages.md`, next to this directory, is different: it holds the rules every stage follows, and the definitions refer to it.
-- `.claude/agents/msw-<stage>.md` is generated from these files by `.mintswarm/dogfood/render-agents.py`. Never edit it by hand.
+- `.claude/agents/msw-<stage>.md` is generated from these files by `mintswarm-runner tool render-agents`; its header still names `.mintswarm/dogfood/render-agents.py` as the generator. Never edit it by hand.
 
 ## Format
 
@@ -75,10 +75,10 @@ In `.mintswarm/config.yaml`, `pipeline.<stage>.agent` over `pipeline.agent`, key
 ## Changing a stage
 
 1. Edit `.mintswarm/stages/<stage>.md`, or the fragment in `.mintswarm/stages/fragments/`.
-2. Run `python3 .mintswarm/dogfood/render-agents.py`.
+2. Run `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh render-agents` from the worktree root.
 3. Commit both the source and the regenerated `.claude/agents/msw-<stage>.md`, every stage that includes the fragment.
 
-The `agents-drift` gate (`render-agents.py --check`) fails when the generated files differ from the sources, are missing or have no source, and on any source error. `.mintswarm/dogfood/render-agents-selftest.py` tests the renderer on fixture trees; `github/selftest.sh` runs it.
+The `agents-drift` gate runs `render-agents.py --check`, which fails when the generated files differ from the sources, are missing or have no source, and on any source error. `mintswarm-runner tool render-agents --check` reports the same drift, and the `sync-check` gate keeps the committed agents equal to the Rust rendering. `.mintswarm/dogfood/render-agents-selftest.py` tests the Python renderer on fixture trees; `github/selftest.sh` runs it. The Rust tests of `tool render-agents` run under the `rust-test` gate.
 
 ## Target system
 

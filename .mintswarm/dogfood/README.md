@@ -50,6 +50,8 @@ Ported tools:
 | `field` | `github/msw-state.py set`, `github/msw-state.py short-title set` | `mintswarm-runner tool field` | `rust-test` |
 | `ship` | the session's ship wrapper | `mintswarm-runner tool ship` | `rust-test` |
 | `ancestor-decisions` | `github/ancestor-decisions.py assemble` | `mintswarm-runner tool ancestor-decisions assemble` | `rust-test` |
+| `render-agents` | `render-agents.py` | `mintswarm-runner tool render-agents` | `rust-test` |
+| `size` | `plan-approval/size.py` | `mintswarm-runner tool size` | `rust-test` |
 
 ## Artefacts and PRs
 

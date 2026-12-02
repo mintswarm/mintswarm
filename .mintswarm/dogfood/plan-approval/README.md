@@ -1,6 +1,6 @@
 # Plan approval while dogfooding
 
-This directory stands in for the control plane's plan approval: the deterministic floor (`floor.py`) and the decision that combines it with the assess stage's judgement (`decision.py`). Until the control plane exists, the session runs them by hand for every implementation plan, as described here. `size.py` reads the size an analysis or a plan states (see Sizes below). `selftest.py` tests the three scripts offline; run it with `python3 -I .mintswarm/dogfood/plan-approval/selftest.py`. It runs as the `plan-approval-selftest` gate; under `MSW_IMPL=rust` it runs as the `plan-approval-selftest-rust` gate against `mintswarm-runner tool plan-floor` and `tool plan-decision`, while `size.py` stays on Python.
+This directory stands in for the control plane's plan approval: the deterministic floor (`floor.py`) and the decision that combines it with the assess stage's judgement (`decision.py`). Until the control plane exists, the session runs them by hand for every implementation plan, as described here. `mintswarm-runner tool size`, the port of `size.py`, reads the size an analysis or a plan states (see Sizes below); its Rust tests check it under the `rust-test` gate. `selftest.py` tests the three scripts offline; run it with `python3 -I .mintswarm/dogfood/plan-approval/selftest.py`. It runs as the `plan-approval-selftest` gate; under `MSW_IMPL=rust` it runs as the `plan-approval-selftest-rust` gate against `mintswarm-runner tool plan-floor` and `tool plan-decision` only, while its `size.py` cases stay on Python.
 
 The mode is `pipeline.plan.approval.mode` in `.mintswarm/config.yaml` at the job's base commit, never the worktree's copy:
 
@@ -71,16 +71,16 @@ After the plan stage returns a plan, in this order:
 
 ## Sizes
 
-The analyse and plan stages state a size in a `## Size` section (`.mintswarm/stages/analyse.md` and rule 12 of `.mintswarm/stages/plan.md`). `size.py` reads it:
+The analyse and plan stages state a size in a `## Size` section (`.mintswarm/stages/analyse.md` and rule 12 of `.mintswarm/stages/plan.md`). `tool size` reads it, run through `runner-at-base.sh` as [Running a ported tool](../README.md#running-a-ported-tool) describes:
 
 - After every analyse job, of any kind, the session saves the analysis in one sequence:
-  1. when the base includes `size.py`, `python3 -I .mintswarm/dogfood/plan-approval/size.py analysis <analysis>`. Exit 0 prints `size: <value>`. Exit 1 means the section is missing or malformed: the analysis is unusable, and the analyse stage reruns. Exit 2 stops the job until the cause is fixed;
+  1. `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh size analysis <analysis>`, from the analyse job's worktree. Exit 0 prints `size: <value>`. Exit 1 means the section is missing or malformed: the analysis is unusable, and the analyse stage reruns. Exit 2 stops the job until the cause is fixed;
   2. when the base's `.mintswarm/stages/analyse.md` asks for `## Short title`, `python3 -I .mintswarm/dogfood/github/msw-state.py short-title read <analysis>`, which prints `short title: <name>`. Exit 1 makes the analysis unusable, and the analyse stage reruns; exit 2 stops the job;
   3. publish the analysis;
   4. straight after publishing, under the same condition as step 2 and before `reclassify.py`, `field short-title set "<name>" --issue <issue> --base <base commit> --repo mintswarm/mintswarm`, with the token and the `runner-at-base.sh` call that [step 12](../github/README.md#session-procedure) of the github README defines for the write, and `<name>` only the name from step 2's `short title: <name>` line. It writes the name to the issue's `msw-short-title` field, or label, only when the issue holds none. A base that predates `tracker.short_title` in `.mintswarm/config.yaml` exits 2: run `git fetch origin <work branch>` and pass `--base "$(git rev-parse origin/<work branch>)"` instead. An exit 1 that names `fields resolve` is reported to the operator, and the job goes on.
 
   See [Short titles](../github/README.md#short-titles) for the field and the display rule.
-- For every plan that goes to the maintainer, the session runs `python3 -I .mintswarm/dogfood/plan-approval/size.py plan .mintswarm/job/inputs/artefacts/plan.md` in the assess job's worktree. It prints the size, raised to the lines floor of the footprint's `production_lines` when the judged size is below it, with the line `size raised from <judged> to <floor> by planned lines`, or the lines floor and a line saying the plan states no usable size. A missing or malformed section in a plan is also an assessment finding.
+- For every plan that goes to the maintainer, the session runs `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh size plan .mintswarm/job/inputs/artefacts/plan.md` from the assess job's worktree. It prints the size, raised to the lines floor of the footprint's `production_lines` when the judged size is below it, with the line `size raised from <judged> to <floor> by planned lines`, or the lines floor and a line saying the plan states no usable size. A missing or malformed section in a plan is also an assessment finding.
 
 ## The plan's dependency screen
 
@@ -115,7 +115,7 @@ For every plan that goes to the maintainer, the session posts the approval packa
 
 - the plan artifact, with its approach and footprint in brief;
 - the glossary changes the approval commits (see "Glossary changes in a package");
-- the size: the lines `size.py plan` printed, unchanged, or, when it exits 2, a line saying the size could not be read;
+- the size: the lines `tool size plan` printed, unchanged, or, when it exits 2, a line saying the size could not be read;
 - the floor verdict: hit rules with their reasons, or clean;
 - the dependency screen of every declared package: the `Package` rows that `decision.py` prints (in `shadow` mode, copied from the shadow-record comment), or in other modes the same fields read from `screen.json`: the name and manifest, the version, the status and its reason, the disqualifiers with the advisory ids and the name a typosquat imitates, the direct and transitive dependencies, the publisher and whether it changed, and the age and number of releases;
 - the band and confidence, then "requires the maintainer" and the authority triggers listed (for example `Needs review · 62` · requires the maintainer: `weakens-safeguard`), with the threshold, the unusable hard triggers, the reason and the doubts, and the `Plan assessment` artifact;
