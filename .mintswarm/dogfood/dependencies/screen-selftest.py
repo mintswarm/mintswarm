@@ -1434,7 +1434,7 @@ def review_mode(fx: Fixture, tmp: Path):
 
 
 def names_list():
-    data = json.loads((HERE / "popular-names.json").read_text(encoding="utf-8"))
+    data = json.loads(S.NAMES.read_text(encoding="utf-8"))
     T.check("names: note, popular and exempt only", set(data) == {"note", "popular", "exempt"}, str(sorted(data)))
     T.check("names: the note says how it was built", isinstance(data.get("note"), str) and "lock" in data["note"])
     for kind, least in (("popular", 300), ("exempt", 1)):
