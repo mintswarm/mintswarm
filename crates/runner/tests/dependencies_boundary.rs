@@ -372,7 +372,7 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     };
     for (at, before, name) in segments(&code) {
         let lower = name.to_lowercase();
-        if dependencies.contains(&lower) && !root(&lower) {
+        if dependencies.contains(&lower) && !root(&name) {
             found.push(Violation::Dependency(name.clone()));
         }
         let first = starts_path(before) && name.starts_with(|c: char| c.is_lowercase() || c == '_');
@@ -407,10 +407,12 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     }
     let chars: Vec<char> = code.chars().collect();
     for (index, window) in chars.windows(2).enumerate() {
-        if window != [':', ':'] || chars.get(index + 2) == Some(&':') {
+        if window != [':', ':'] || (index > 0 && chars[index - 1] == ':') {
             continue;
         }
-        if index > 0 && chars[index - 1] == ':' {
+        if chars.get(index + 2) == Some(&':') {
+            // A run of three or more, such as `x: ::std` once its whitespace is gone.
+            found.push(Violation::LeadingColons);
             continue;
         }
         let before = index.checked_sub(1).map(|at| chars[at]);
@@ -499,29 +501,44 @@ fn kind_of(relative: &Path) -> Kind {
     }
 }
 
-/// The dependency keys of the manifest `text`, in every dependency table, with `-` mapped to
-/// `_` and lower-cased.
+/// The dependency keys of the manifest `text`, in every dependency table, the `[target.*]`
+/// ones included, with `-` mapped to `_` and lower-cased.
 fn dependency_keys(text: &str) -> Vec<String> {
     let manifest: toml::Table = text.parse().unwrap();
+    let mut scopes = vec![&manifest];
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        scopes.extend(targets.values().filter_map(toml::Value::as_table));
+    }
     let mut keys = Vec::new();
-    for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(entries) = manifest.get(table).and_then(toml::Value::as_table) {
-            keys.extend(
-                entries
-                    .keys()
-                    .map(|key| key.replace('-', "_").to_lowercase()),
-            );
+    for scope in scopes {
+        for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(entries) = scope.get(table).and_then(toml::Value::as_table) {
+                keys.extend(
+                    entries
+                        .keys()
+                        .map(|key| key.replace('-', "_").to_lowercase()),
+                );
+            }
         }
     }
+    keys.sort();
+    keys.dedup();
     keys
 }
 
 /// The dependency keys the samples are checked against.
 fn sample_dependencies() -> Vec<String> {
-    ["http", "reqwest", "tokio", "mintswarm_github", "serde_json"]
-        .iter()
-        .map(|key| (*key).to_owned())
-        .collect()
+    [
+        "http",
+        "reqwest",
+        "tokio",
+        "mintswarm_github",
+        "serde_json",
+        "transport",
+    ]
+    .iter()
+    .map(|key| (*key).to_owned())
+    .collect()
 }
 
 #[test]
@@ -601,6 +618,16 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             "use Http::Client; let c = Http::Client::new();",
             Kind::Other,
             Violation::Dependency("Http".to_owned()),
+        ),
+        (
+            "let c = Transport::Client::new();",
+            Kind::Other,
+            Violation::Dependency("Transport".to_owned()),
+        ),
+        (
+            "let P: ::std::path::PathBuf = x;",
+            Kind::Other,
+            Violation::LeadingColons,
         ),
         (
             "use tokio::{net::TcpSocket};",
@@ -720,6 +747,43 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             assert!(!found.contains(&Violation::Unterminated), "{sample:?}");
         }
     }
+}
+
+#[test]
+fn dependency_keys_cover_every_table() {
+    let manifest = r#"
+[package]
+name = "sample"
+
+[dependencies]
+plain-dep = "1"
+
+[dev-dependencies]
+Dev_Dep = "1"
+
+[build-dependencies]
+build-dep = "1"
+
+[target.'cfg(unix)'.dependencies]
+unix-dep = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+WinDev = "1"
+
+[target.x86_64-unknown-linux-gnu.build-dependencies]
+linux-build = "1"
+"#;
+    assert_eq!(
+        dependency_keys(manifest),
+        vec![
+            "build_dep",
+            "dev_dep",
+            "linux_build",
+            "plain_dep",
+            "unix_dep",
+            "windev"
+        ]
+    );
 }
 
 #[test]
