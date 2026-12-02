@@ -1,5 +1,9 @@
-//! The judgement layer: the assessment's envelope as `envelope_problems`, `envelope_fields` and
-//! `judgement_layer` in `.mintswarm/dogfood/plan-approval/decision.py` read it.
+//! The envelope check and the plan's judgement layer, as `envelope_problems`, `envelope_fields`
+//! and `judgement_layer` in `.mintswarm/dogfood/plan-approval/decision.py` read them.
+//!
+//! The envelope check reads a document's envelope against an [`EnvelopeRules`] value: [`PLAN`]
+//! for the assessment, and [`crate::landing_judgement::RULES`] for the landing document.
+//! `judgement_layer` is the plan's layer, built on the check with [`PLAN`].
 
 use mintswarm_domain::records::{Band, Doubt, ExpectedJudge, Json, JudgementLayer, LayerStatus};
 
