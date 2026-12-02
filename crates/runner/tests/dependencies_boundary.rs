@@ -17,8 +17,10 @@
 //! the root `Cargo.toml`. So is a dependency that sets its own `[lib] name`. `new_packages.rs`,
 //! which reads lockfiles from git and writes a report, has its own further allowlist of crates,
 //! std modules and runner modules, none of them an HTTP client, and so do `archive.rs` and its
-//! tests, whose own scan names processes and the dogfood tree as string data that this scan
-//! leaves out; `dependencies.rs` may name the dogfood tree in its doc. Only the transport may
+//! tests. The archive tests' own scan names processes and the dogfood tree as string data, so
+//! their needles run on their comment- and string-free copy, with exactly one
+//! `include_str!("../../archive.rs")` exempt; `dependencies.rs` may name the dogfood tree in its
+//! doc. Only the transport may
 //! name `reqwest` and `tokio`; its own test module is exempt from the path rules and the
 //! needles, because its child-process test needs the process, environment and network modules.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
@@ -110,6 +112,9 @@ const ARCHIVE_MODULES: [&str; 1] = ["alphabet"];
 /// The types `archive.rs` names whose names equal one of its crates' keys in another case.
 const ARCHIVE_TYPES: [&str; 1] = ["UniCase"];
 
+/// The one source read `archive/tests/mod.rs` may make: the module it tests.
+const ARCHIVE_TESTS_INCLUDE: &str = "include_str!(\"../../archive.rs\")";
+
 /// The further crates `archive/tests/mod.rs` may name, to build and digest its sample archives.
 const ARCHIVE_TESTS_CRATES: [&str; 3] = ["base64", "flate2", "sha2"];
 
@@ -122,7 +127,9 @@ const NEW_PACKAGES_CRATE_PATHS: [&str; 3] =
     ["exec::git::", "tool::atomic_write", "tool::plan_args::"];
 
 /// The text no scanned file but the transport's tests may hold: a process, the dogfood tree, or
-/// source pulled in from outside the tree.
+/// source pulled in from outside the tree. The archive tests are checked on their comment- and
+/// string-free copy, so only their comments and string data are lifted, and one
+/// `include_str!("../../archive.rs")`, of the module they test, is exempt.
 const NEEDLES: [&str; 7] = [
     "dogfood",
     "process::",
@@ -166,8 +173,11 @@ enum Kind {
     /// its decoding, digest and archive crates.
     Archive,
     /// `dependencies/archive/tests/mod.rs`, whose own scan of `archive.rs` names processes, the
-    /// file system and the dogfood tree as data: it is exempt from the needles, and its path
-    /// rules run with its string literals left empty.
+    /// file system and the dogfood tree as data. Its needles and path rules run on its comment-
+    /// and string-free copy, so they lift only what its comments and string literals hold, and
+    /// exactly one `include_str!("../../archive.rs")` is exempt; every other `include_str!`,
+    /// `include!`, `include_bytes!`, `#[path`, `Command`, `process::` or `dogfood` in its code
+    /// still fails.
     ArchiveTests,
     /// Any other file of the tree.
     Other,
@@ -441,6 +451,12 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     if kind == Kind::TransportTests {
         return found;
     }
+    // The archive tests read the module they test once, in exactly this form.
+    let text = if kind == Kind::ArchiveTests {
+        &text.replacen(ARCHIVE_TESTS_INCLUDE, "", 1)
+    } else {
+        text
+    };
     let lexed = if kind == Kind::ArchiveTests {
         strip_comments_and_strings(text)
     } else {
@@ -451,12 +467,10 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
         return found;
     };
     for needle in NEEDLES {
-        if kind == Kind::ArchiveTests {
-            break;
-        }
         // `dependencies.rs` names the scripts its tools port in its doc, so its `dogfood` needle
-        // runs on the comment-free copy.
-        let checked = if kind == Kind::Root && needle == "dogfood" {
+        // runs on the comment-free copy; the archive tests' needles run on the comment- and
+        // string-free copy.
+        let checked = if kind == Kind::ArchiveTests || (kind == Kind::Root && needle == "dogfood") {
             &code
         } else {
             text
@@ -858,6 +872,37 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             Violation::Root("tar".to_owned()),
         ),
         (
+            "include!(\"../tracker.rs\");",
+            Kind::ArchiveTests,
+            Violation::Needle("include!"),
+        ),
+        (
+            "#[path = \"../tracker.rs\"] mod x;",
+            Kind::ArchiveTests,
+            Violation::Needle("#[path"),
+        ),
+        (
+            "let a = include_bytes!(\"../x\");",
+            Kind::ArchiveTests,
+            Violation::Needle("include_bytes"),
+        ),
+        (
+            "let a = include_str!(\"../../archive.rs\"); \
+             let b = include_str!(\"../../archive.rs\");",
+            Kind::ArchiveTests,
+            Violation::Needle("include_str"),
+        ),
+        (
+            "let a = include_str!(\"../../transport.rs\");",
+            Kind::ArchiveTests,
+            Violation::Needle("include_str"),
+        ),
+        (
+            "let c = Command::new(\"git\");",
+            Kind::ArchiveTests,
+            Violation::Needle("Command"),
+        ),
+        (
             "let s = std::process::id();",
             Kind::ArchiveTests,
             Violation::StdModule("process".to_owned()),
@@ -1064,7 +1109,8 @@ fn the_scanner_passes_what_stays_inside() {
         assert!(found.is_empty(), "{sample:?}: {found:?}");
     }
     let data = "let needles = [\"std::process\", \"Command\", \
-                concat!(\".mintswarm\", \"/dogfood\")]; use flate2::Compression;";
+                concat!(\".mintswarm\", \"/dogfood\")]; use flate2::Compression; \
+                let sources = [include_str!(\"../../archive.rs\")];";
     let found = violations(data, Kind::ArchiveTests, &sample_dependencies());
     assert!(found.is_empty(), "{found:?}");
 }
