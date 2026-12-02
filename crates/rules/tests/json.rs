@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use mintswarm_domain::records::{
-    DecisionRecord, FactsRecord, FloorRecord, Json, LandingFloorRecord, RoundRecord,
+    DecisionRecord, FactsRecord, FloorRecord, Json, LandingDecisionRecord, LandingFloorRecord,
+    RoundRecord,
 };
 use mintswarm_rules::json::{
     MAX_DEPTH, ReadError, ReadErrorKind, Style, dumps, read, to_file_text, to_json,
@@ -357,6 +358,7 @@ fn every_record_type_is_written_as_the_python_tools_write_it() {
             RoundRecord::TOOL => through::<RoundRecord>(line),
             FactsRecord::TOOL => through::<FactsRecord>(line),
             LandingFloorRecord::TOOL => through::<LandingFloorRecord>(line),
+            LandingDecisionRecord::TOOL => through::<LandingDecisionRecord>(line),
             other => panic!("line {number}: unknown tool {other}"),
         };
         let disk = if tool == RoundRecord::TOOL {
@@ -388,6 +390,7 @@ fn every_record_type_is_written_as_the_python_tools_write_it() {
         RoundRecord::TOOL,
         FactsRecord::TOOL,
         LandingFloorRecord::TOOL,
+        LandingDecisionRecord::TOOL,
     ] {
         assert!(seen.iter().any(|t| t == tool), "no fixture for {tool}");
     }

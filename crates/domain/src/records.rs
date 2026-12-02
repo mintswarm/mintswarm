@@ -612,3 +612,162 @@ impl LandingFloorRecord {
     pub const TOOL: &'static str = "mintswarm-landing-floor";
     pub const VERSION: u32 = 3;
 }
+
+/// The config a landing decision read: its path and the base commit it was read at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigRef {
+    pub path: String,
+    pub commit: RevId,
+}
+
+/// What a landing decision decides about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandingSubject {
+    pub pr: PrNumber,
+    /// The facts' issue, `None` when the facts are unusable.
+    pub issue: Option<IssueNumber>,
+    /// The issue's components, in the issue's order.
+    pub components: Vec<String>,
+    pub plan: Bound,
+    pub base: BaseRef,
+    pub head: BaseRef,
+    pub config: ConfigRef,
+}
+
+/// The landing floor's verdict as the landing decision read it: held to its bindings, never
+/// recomputed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandingFloorLayer {
+    pub status: LayerStatus,
+    pub problems: Vec<String>,
+    pub path: String,
+    pub sha256: Option<String>,
+    pub verdict: Option<Verdict>,
+    pub rules: Vec<RuleResult>,
+    pub not_evaluated: Vec<String>,
+    /// The verdict's line-limit evidence; never a hit.
+    pub evidence: Vec<String>,
+}
+
+/// The landing document as the landing decision read it; `not-run` under `dangerously-auto`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandingJudgementLayer {
+    pub status: LayerStatus,
+    pub problems: Vec<String>,
+    pub stage: String,
+    pub path: String,
+    pub sha256: Option<String>,
+    pub confidence: Option<u32>,
+    pub band: Option<Band>,
+    pub hard_triggers: Vec<String>,
+    pub doubts: Vec<Doubt>,
+    pub reasons: Vec<String>,
+}
+
+/// The two layers of a landing decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandingLayers {
+    pub floor: LandingFloorLayer,
+    pub judgement: LandingJudgementLayer,
+}
+
+/// The facts file a landing decision read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FactsInput {
+    pub path: String,
+    /// `None` when the file is missing or cannot be read.
+    pub sha256: Option<String>,
+}
+
+/// The plan approval's reference as the facts give it: a string or an integer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ApprovalRef {
+    Int(i64),
+    UInt(u64),
+    Text(String),
+}
+
+/// A kickoff record the facts bind, as an input of the landing decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KickoffRecord {
+    /// `decision`, `kickoff_floor` or `assessment`.
+    pub kind: String,
+    pub path: Option<String>,
+    pub sha256: Option<String>,
+}
+
+/// The plan approval the facts record, an input that no branch of the landing decision reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalInputs {
+    pub approver: Option<String>,
+    pub approved_at: Option<String>,
+    pub approval_ref: Option<ApprovalRef>,
+    pub kickoff_records: Vec<KickoffRecord>,
+}
+
+/// The inputs a landing decision records without deciding on them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandingInputs {
+    pub facts: FactsInput,
+    pub approval: ApprovalInputs,
+}
+
+/// One stage's agent: the harness, model and effort the base config names, and the model that
+/// ran.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentEntry {
+    pub harness: Option<String>,
+    /// The model that ran: the stated one when given, else the configured one.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub configured_model: Option<String>,
+    /// Whether the caller stated the model that ran.
+    pub model_given: bool,
+    /// Whether a stated model is not the configured one.
+    pub model_differs: bool,
+}
+
+/// The agents of the stages a change went through.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandingAgents {
+    pub implement: AgentEntry,
+    pub review: AgentEntry,
+    pub landing: AgentEntry,
+}
+
+/// The landing decision, `landing/decision.py`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandingDecisionRecord {
+    pub tool: String,
+    pub version: u32,
+    pub approval: String,
+    pub subject: LandingSubject,
+    pub mode: Mode,
+    pub min_confidence: u32,
+    pub layers: LandingLayers,
+    pub would_be: Decision,
+    pub effective: Decision,
+    pub reasons: Vec<String>,
+    /// Always false: nothing merges on the decision yet.
+    pub acts: bool,
+    pub inputs: LandingInputs,
+    pub agents: LandingAgents,
+}
+
+impl LandingDecisionRecord {
+    pub const TOOL: &'static str = "mintswarm-landing-decision";
+    pub const VERSION: u32 = 5;
+}

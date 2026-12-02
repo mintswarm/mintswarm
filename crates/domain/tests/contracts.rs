@@ -10,7 +10,8 @@ use std::task::{Context, Poll, Waker};
 
 use mintswarm_domain::facts::catalogue::Tokens;
 use mintswarm_domain::ids::{
-    AttemptId, DirectiveId, IssueNumber, JobId, LeaseEpoch, RevId, RunnerId, Seq, WorkerId,
+    AttemptId, DirectiveId, IssueNumber, JobId, LeaseEpoch, PrNumber, RevId, RunnerId, Seq,
+    WorkerId,
 };
 use mintswarm_domain::plane::{
     Assignment, AttemptPhase, Credential, CredentialBinding, CredentialPurpose, CredentialRequest,
@@ -19,7 +20,10 @@ use mintswarm_domain::plane::{
     RecordKind, RunnerInfo, RunnerMode, StepStatus, Work,
 };
 use mintswarm_domain::records::{
-    Bound, DecisionRecord, FactsRecord, FloorRecord, Json, LandingFloorRecord, RoundRecord, Ruling,
+    AgentEntry, ApprovalInputs, ApprovalRef, BaseRef, Bound, ConfigRef, Decision, DecisionRecord,
+    FactsInput, FactsRecord, FloorRecord, Json, KickoffRecord, LandingAgents,
+    LandingDecisionRecord, LandingFloorLayer, LandingFloorRecord, LandingInputs,
+    LandingJudgementLayer, LandingLayers, LandingSubject, LayerStatus, Mode, RoundRecord, Ruling,
 };
 use mintswarm_domain::work::{
     Cost, InputFile, Limit, OutcomeStatus, StageJob, StageOutcome, StageOutput, StepJob, StepKind,
@@ -32,12 +36,13 @@ use mintswarm_domain::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-const TOOLS: [&str; 5] = [
+const TOOLS: [&str; 6] = [
     FloorRecord::TOOL,
     DecisionRecord::TOOL,
     RoundRecord::TOOL,
     FactsRecord::TOOL,
     LandingFloorRecord::TOOL,
+    LandingDecisionRecord::TOOL,
 ];
 
 /// The line re-serialised through `T`, as an order-preserving tree.
@@ -87,6 +92,9 @@ fn records_round_trip_the_committed_fixtures() {
             FactsRecord::TOOL => through::<FactsRecord>(line, version, FactsRecord::VERSION),
             LandingFloorRecord::TOOL => {
                 through::<LandingFloorRecord>(line, version, LandingFloorRecord::VERSION)
+            }
+            LandingDecisionRecord::TOOL => {
+                through::<LandingDecisionRecord>(line, version, LandingDecisionRecord::VERSION)
             }
             other => panic!("line {}: unknown tool {other}", number + 1),
         };
@@ -160,6 +168,205 @@ fn an_unknown_key_in_the_maintainer_is_rejected() {
     let tree = with_key(decision_fixture(), "maintainer", maintainer(extra));
     let line = serde_json::to_string(&tree).expect("the tree serialises");
     assert!(serde_json::from_str::<DecisionRecord>(&line).is_err());
+}
+
+/// The keys of `tree`, in order.
+fn keys(tree: &Json) -> Vec<&str> {
+    match tree {
+        Json::Object(entries) => entries.iter().map(|(k, _)| k.as_str()).collect(),
+        _ => panic!("not an object"),
+    }
+}
+
+fn agent(model: &str) -> AgentEntry {
+    AgentEntry {
+        harness: Some("claude".into()),
+        model: Some(model.into()),
+        effort: None,
+        configured_model: Some("opus".into()),
+        model_given: model != "opus",
+        model_differs: model != "opus",
+    }
+}
+
+#[test]
+fn a_landing_decision_record_keeps_the_docstring_key_order() {
+    let base = BaseRef {
+        reference: "origin/master".into(),
+        commit: rev('a'),
+    };
+    let record = LandingDecisionRecord {
+        tool: LandingDecisionRecord::TOOL.into(),
+        version: LandingDecisionRecord::VERSION,
+        approval: "landing".into(),
+        subject: LandingSubject {
+            pr: PrNumber(7),
+            issue: None,
+            components: vec!["domain".into()],
+            plan: Bound {
+                path: "plan.md".into(),
+                sha256: "0".repeat(64),
+            },
+            base,
+            head: BaseRef {
+                reference: "HEAD".into(),
+                commit: rev('b'),
+            },
+            config: ConfigRef {
+                path: ".mintswarm/config.yaml".into(),
+                commit: rev('a'),
+            },
+        },
+        mode: Mode::Judged,
+        min_confidence: 95,
+        layers: LandingLayers {
+            floor: LandingFloorLayer {
+                status: LayerStatus::Unusable,
+                problems: vec!["the floor verdict is missing".into()],
+                path: ".mintswarm/job/outputs/landing-floor.json".into(),
+                sha256: None,
+                verdict: None,
+                rules: Vec::new(),
+                not_evaluated: Vec::new(),
+                evidence: Vec::new(),
+            },
+            judgement: LandingJudgementLayer {
+                status: LayerStatus::NotRun,
+                problems: Vec::new(),
+                stage: "landing".into(),
+                path: String::new(),
+                sha256: None,
+                confidence: None,
+                band: None,
+                hard_triggers: Vec::new(),
+                doubts: Vec::new(),
+                reasons: Vec::new(),
+            },
+        },
+        would_be: Decision::Human,
+        effective: Decision::Human,
+        reasons: vec!["floor: unusable".into()],
+        acts: false,
+        inputs: LandingInputs {
+            facts: FactsInput {
+                path: "facts.json".into(),
+                sha256: None,
+            },
+            approval: ApprovalInputs {
+                approver: Some("maintainer".into()),
+                approved_at: None,
+                approval_ref: Some(ApprovalRef::Int(12)),
+                kickoff_records: vec![KickoffRecord {
+                    kind: "decision".into(),
+                    path: Some("decision.json".into()),
+                    sha256: None,
+                }],
+            },
+        },
+        agents: LandingAgents {
+            implement: agent("opus"),
+            review: agent("opus"),
+            landing: agent("sonnet"),
+        },
+    };
+    let text = serde_json::to_string(&record).expect("the record serialises");
+    let tree: Json = serde_json::from_str(&text).expect("the record is JSON");
+    assert_eq!(
+        *field(&tree, "tool"),
+        Json::String("mintswarm-landing-decision".into())
+    );
+    assert_eq!(*field(&tree, "version"), Json::Int(5));
+    assert_eq!(
+        keys(&tree),
+        [
+            "tool",
+            "version",
+            "approval",
+            "subject",
+            "mode",
+            "min_confidence",
+            "layers",
+            "would_be",
+            "effective",
+            "reasons",
+            "acts",
+            "inputs",
+            "agents",
+        ]
+    );
+    assert_eq!(
+        keys(field(&tree, "subject")),
+        [
+            "pr",
+            "issue",
+            "components",
+            "plan",
+            "base",
+            "head",
+            "config"
+        ]
+    );
+    assert_eq!(
+        keys(field(field(&tree, "subject"), "config")),
+        ["path", "commit"]
+    );
+    let layers = field(&tree, "layers");
+    assert_eq!(keys(layers), ["floor", "judgement"]);
+    assert_eq!(
+        keys(field(layers, "floor")),
+        [
+            "status",
+            "problems",
+            "path",
+            "sha256",
+            "verdict",
+            "rules",
+            "not_evaluated",
+            "evidence",
+        ]
+    );
+    assert_eq!(
+        keys(field(layers, "judgement")),
+        [
+            "status",
+            "problems",
+            "stage",
+            "path",
+            "sha256",
+            "confidence",
+            "band",
+            "hard_triggers",
+            "doubts",
+            "reasons",
+        ]
+    );
+    let inputs = field(&tree, "inputs");
+    assert_eq!(keys(inputs), ["facts", "approval"]);
+    assert_eq!(keys(field(inputs, "facts")), ["path", "sha256"]);
+    let approval = field(inputs, "approval");
+    assert_eq!(
+        keys(approval),
+        ["approver", "approved_at", "approval_ref", "kickoff_records"]
+    );
+    assert_eq!(*field(approval, "approval_ref"), Json::Int(12));
+    let Json::Array(kickoff) = field(approval, "kickoff_records") else {
+        panic!("kickoff_records is not a list");
+    };
+    assert_eq!(keys(&kickoff[0]), ["kind", "path", "sha256"]);
+    let agents = field(&tree, "agents");
+    assert_eq!(keys(agents), ["implement", "review", "landing"]);
+    assert_eq!(
+        keys(field(agents, "landing")),
+        [
+            "harness",
+            "model",
+            "effort",
+            "configured_model",
+            "model_given",
+            "model_differs",
+        ]
+    );
+    round_trip(record);
 }
 
 fn round_trip<T>(value: T)

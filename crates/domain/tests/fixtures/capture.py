@@ -6,7 +6,7 @@ Usage: capture.py OUT [--all]
 Runs the plan-approval and landing self-tests unchanged, in this process, with TMPDIR under the
 git-ignored `build/fixture-capture/tmp`. After each call of a record tool (`floor.py`, `decision.py`,
 `keep-round.py`, `collect-facts.py`) it collects every JSON file under TMPDIR whose bytes changed
-during the call and whose `tool` and `version` name one of the five records. It keeps the first
+during the call and whose `tool` and `version` name one of the six records. It keeps the first
 record of each (tool, structural shape), or every record with `--all`, and writes one per line to OUT.
 Absolute paths under the scratch directory are written relative to the self-test's own temporary
 directory, and timestamps taken during the capture are written as CAPTURED_AT, so a capture does not
@@ -44,6 +44,7 @@ RECORDS = {
     ("mintswarm-keep-round", 2),
     ("mintswarm-landing-facts", 3),
     ("mintswarm-landing-floor", 3),
+    ("mintswarm-landing-decision", 5),
 }
 SCRATCH = ROOT / "build" / "fixture-capture" / "tmp"
 CAPTURED_AT = "2000-01-01T00:00:00Z"
@@ -108,7 +109,7 @@ def scan(top: Path) -> dict:
 
 
 def record_of(path: str):
-    """The record in path when it is one of the five, else None."""
+    """The record in path when it is one of the six, else None."""
     try:
         with open(path, "rb") as f:
             value = json.loads(f.read().decode("utf-8"))
