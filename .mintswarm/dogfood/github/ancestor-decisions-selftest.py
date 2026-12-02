@@ -68,7 +68,7 @@ Checks, by exit code and error class only, never gh's wording:
   the plan-approval README's "Decisions while a job is in flight" applies a
   decision to the issue it is recorded on, never to its children; the
   landing decision.py docstring step 2 and the landing README name
-  ancestor-decisions.py;
+  `tool ancestor-decisions`;
 - static: the script and this self-test import only standard-library
   modules.
 
@@ -805,12 +805,12 @@ def stage_text_tests() -> None:
     doc = ast.get_docstring(ast.parse(decision)) or ""
     step2 = re.search(r"^2\. (.*?)(?=^3\. )", doc, re.M | re.S)
     T.check(
-        "docs: decision.py's step 2 names ancestor-decisions.py",
-        bool(step2) and "ancestor-decisions.py" in step2.group(1),
+        "docs: decision.py's step 2 names tool ancestor-decisions",
+        bool(step2) and "tool ancestor-decisions" in step2.group(1),
     )
     T.check(
-        "docs: the landing README names ancestor-decisions.py",
-        "ancestor-decisions.py" in read(ROOT / ".mintswarm" / "dogfood" / "landing" / "README.md"),
+        "docs: the landing README names tool ancestor-decisions",
+        "tool ancestor-decisions" in read(ROOT / ".mintswarm" / "dogfood" / "landing" / "README.md"),
     )
 
 

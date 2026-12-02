@@ -49,7 +49,7 @@ Ported tools:
 | `push` | `github/push.sh` | `mintswarm-runner tool push` | `rust-test` |
 | `field` | `github/msw-state.py set`, `github/msw-state.py short-title set` | `mintswarm-runner tool field` | `rust-test` |
 | `ship` | the session's ship wrapper | `mintswarm-runner tool ship` | `rust-test` |
-| `ancestor-decisions` | `github/ancestor-decisions.py assemble` | `mintswarm-runner tool ancestor-decisions assemble` | `rust-test` |
+| `ancestor-decisions` | `github/ancestor-decisions.py fetch`, `github/ancestor-decisions.py assemble` | `mintswarm-runner tool ancestor-decisions fetch`, `mintswarm-runner tool ancestor-decisions assemble` | `rust-test` |
 | `render-agents` | `render-agents.py` | `mintswarm-runner tool render-agents` | `rust-test` |
 | `size` | `plan-approval/size.py` | `mintswarm-runner tool size` | `rust-test` |
 
@@ -112,7 +112,7 @@ bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh [--base REF] [-
 ```
 
 - It runs from the job worktree as its working directory, using the work-branch checkout's copy of `runner-at-base.sh`, never the job worktree's own copy.
-- The gates stage is the exception: it runs the job worktree's own copy with `--head origin/<work branch>`, so the merge base is the work branch's tip and the binary is still built at the work branch, never at the job's own branch.
+- Two exceptions pass `--head origin/<work branch>`, so the merge base is the work branch's tip and the binary is still built at the work branch, never at the job's own branch. The ancestor decisions (step 17 of the [GitHub README](github/README.md)) and landing step 2 run the work-branch checkout's copy that way, so a job cut before a tool landed still has it. The gates stage runs the job worktree's own copy the same way.
 - `--base` defaults to `origin/<work branch>`, read by `project-setup.py`, and `--head` to `HEAD`. The helper never fetches, so callers fetch `origin/<work branch>` first; a stale ref gives an older merge base, and a missing one a refusal, never a build from `HEAD`.
 - The binary is built at the one merge base of `--base` and `--head`, under `build/runner-at-base/<merge-base>/` of the working directory's repository, with a shared cargo target and `flock` locks under `build/runner-at-base/`; the three most recently used merge bases are kept. `MSW_RUNNER_AT_BASE_BACKSTOP`, `MSW_RUNNER_AT_BASE_RUSTUP_CAP` and `MSW_RUNNER_AT_BASE_BUILD_CAP` bound the lock waits, `rustup` and `cargo`.
 - Everything after the tool name goes to `mintswarm-runner tool <tool>` unchanged, and stdout belongs to the tool alone. The helper exits with the tool's own code, and with 2 and one `runner-at-base.sh: ` line on stderr for any failure of its own: usage, setup, merge base, lock, build or cap.

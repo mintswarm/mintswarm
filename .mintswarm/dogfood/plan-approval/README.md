@@ -39,7 +39,7 @@ After the plan stage returns a plan, in this order:
    - no line holds a URL (`://` or `www.`), inside a code span or not.
 
    Otherwise the comment says instead that the plan has no usable TL;DR and links only the plan artifact; the plan's text is then not posted.
-2. **Lay out the assess job.** Put the plan at the assess job's `.mintswarm/job/inputs/artefacts/plan.md`, beside `.mintswarm/job/inputs/issue.md`, `.mintswarm/job/inputs/artefacts/analysis.md` and `.mintswarm/job/inputs/ancestors.md`, which `ancestor-decisions.py assemble` writes. Beside them go `analysis.result.json` and `plan.result.json`, the result records `save-output.py` wrote with each document, each copied from the job that saved its document and only when that job wrote one. Nothing else goes under `inputs/`: no parent artefacts, no floor verdict, no planner transcript.
+2. **Lay out the assess job.** Put the plan at the assess job's `.mintswarm/job/inputs/artefacts/plan.md`, beside `.mintswarm/job/inputs/issue.md`, `.mintswarm/job/inputs/artefacts/analysis.md` and `.mintswarm/job/inputs/ancestors.md`, which `tool ancestor-decisions assemble` writes. Beside them go `analysis.result.json` and `plan.result.json`, the result records `save-output.py` wrote with each document, each copied from the job that saved its document and only when that job wrote one. Nothing else goes under `inputs/`: no parent artefacts, no floor verdict, no planner transcript.
 3. **Run the floor** in that job's worktree, on that file, the job's issue document and analysis, and the plan's screen record, with `--base` at the job's base commit:
 
    ```
@@ -184,9 +184,9 @@ A change of mind after an approval has been recorded, from the tracker or in the
 
 A maintainer decision taken while a job is in flight, for example one that changes what a criterion asks, is not left only in a comment, because later stages read the job's inputs, not the comments:
 
-1. Apply it to the issue it is recorded on, never to its children or other descendants: amend that issue's acceptance criteria or body, with a note that points to the decision. A descendant's stages read it from `.mintswarm/job/inputs/ancestors.md`, which `.mintswarm/dogfood/github/ancestor-decisions.py` gathers (Session procedure, step 17, in `.mintswarm/dogfood/github/README.md`).
+1. Apply it to the issue it is recorded on, never to its children or other descendants: amend that issue's acceptance criteria or body, with a note that points to the decision. A descendant's stages read it from `.mintswarm/job/inputs/ancestors.md`, which `mintswarm-runner tool ancestor-decisions` gathers (Session procedure, step 17, in `.mintswarm/dogfood/github/README.md`).
 2. The decision comment carries the line `<!-- mintswarm: steer -->` and is posted as the keeper, with `.mintswarm/dogfood/github/keeper-gh.sh` (`-F body=@<file>`): a marker comment by the bee does not count as a decision.
-3. Refresh the job's `.mintswarm/job/inputs/issue.md` from the issue, and rerun `ancestor-decisions.py fetch` and `assemble`, before the next stage runs.
+3. Refresh the job's `.mintswarm/job/inputs/issue.md` from the issue, and rerun `tool ancestor-decisions fetch` and `assemble`, before the next stage runs.
 4. If the plan was already through the floor, rerun the floor (step 3) and the decision (step 7) on the refreshed `issue.md`, with the same `screen.json`, or after a fresh screen: both bind the documents and the record they read, so a verdict from before the refresh, or from another record, no longer counts. A `floor.json` of version 1 or 2, from before the floor read the issue document and the analysis or the screen record, also counts as `human` until the floor reruns.
 
 ## The review job's mechanical check
