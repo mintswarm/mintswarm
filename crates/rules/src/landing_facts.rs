@@ -35,8 +35,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::records::{
-    Approval, AssessmentRef, BoundRecord, Check, CheckSource, FactsRecord, Json, Steer, SteerKind,
-    SteerVia,
+    Approval, AssessmentRef, BoundRecord, Check, CheckSource, DecisionRecord, FactsRecord,
+    FloorRecord, Json, Steer, SteerKind, SteerVia,
 };
 use mintswarm_domain::time::parse_utc_seconds;
 
@@ -68,10 +68,8 @@ const PER_PAGE: usize = 100;
 /// The review states a re-request makes not current.
 const REVIEWED: [&str; 2] = ["APPROVED", "CHANGES_REQUESTED"];
 
-/// The decision record's tool.
-const DECISION_TOOL: &str = "mintswarm-approval-decision";
-/// The kickoff floor record's tool.
-const FLOOR_TOOL: &str = "mintswarm-plan-floor";
+/// What an App's bot login ends in.
+pub(crate) const BOT_SUFFIX: &str = "[bot]";
 
 /// The options, each with whether it is required, in `collect-facts.py`'s order.
 const OPTIONS: [(&str, bool); 13] = [
@@ -165,7 +163,7 @@ impl Args {
         let issue = positive(values["--issue"], "--issue")?;
         let approved_secs = parse_time(values["--approved-at"], "--approved-at")?;
         let approver = required("--approver");
-        if !login(&approver) {
+        if !approver_login(&approver) {
             return Err(Unusable::new(format!(
                 "--approver is not a GitHub login or an App's bot login: {}",
                 repr_str(&approver)
@@ -226,9 +224,11 @@ fn positive(value: &str, name: &str) -> Result<u64, Unusable> {
     value.parse().map_err(|_| refused())
 }
 
-/// Whether `value` is `[A-Za-z0-9-]+` with an optional `[bot]`.
-fn login(value: &str) -> bool {
-    let name = value.strip_suffix("[bot]").unwrap_or(value);
+/// Whether `value` is an approver login as the facts record it: a GitHub login,
+/// `[A-Za-z0-9-]+`, or an App's bot login, the same followed by [`BOT_SUFFIX`]. The landing
+/// floor reads `approval.approver` by the same predicate.
+pub(crate) fn approver_login(value: &str) -> bool {
+    let name = value.strip_suffix(BOT_SUFFIX).unwrap_or(value);
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
@@ -864,13 +864,13 @@ fn build_approval(inputs: &Inputs<'_>) -> Result<Approval, Unusable> {
     let decision = bound(
         &args.decision,
         inputs.decision,
-        DECISION_TOOL,
+        DecisionRecord::TOOL,
         "decision.py",
     )?;
     let kickoff_floor = bound(
         &args.kickoff_floor,
         inputs.kickoff_floor,
-        FLOOR_TOOL,
+        FloorRecord::TOOL,
         "floor.py",
     )?;
     let assessment = match (&args.assessment, inputs.assessment) {

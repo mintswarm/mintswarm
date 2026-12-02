@@ -9,12 +9,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mintswarm_domain::records::{Json, RuleResult};
+use mintswarm_domain::records::{DecisionRecord, Json, RuleResult};
 
 use super::facts::{get, is_hash};
 use super::{Bundle, CONFIG};
 use crate::glob::matching;
 use crate::json::{Style, dumps};
+use crate::landing_facts::{BOT_SUFFIX, approver_login};
 use crate::markdown::py_strip;
 use crate::plan_floor::config::View;
 use crate::plan_floor::footprint::Footprint;
@@ -29,12 +30,6 @@ pub const PROTECTED_DIR: &str = ".github/workflows";
 
 /// The globs of what is under the protected directory.
 pub const PROTECTED_GLOBS: [&str; 1] = [".github/workflows/**"];
-
-/// The decision record's tool: the plan-approval decision's.
-pub const DECISION_TOOL: &str = "mintswarm-approval-decision";
-
-/// What an approver login ending in this is: no human.
-const BOT_SUFFIX: &str = "[bot]";
 
 /// The settings the three rules read: `pipeline.landing.require_human` and the plan floor's
 /// view of the config, for the component paths and the gate words.
@@ -59,13 +54,6 @@ fn brief(value: Option<&Json>) -> String {
     }
 }
 
-/// Whether `s` is a login by `collect-facts.py`'s pattern: `[A-Za-z0-9-]+`, optionally followed
-/// by `[bot]`.
-fn is_login(s: &str) -> bool {
-    let name = s.strip_suffix(BOT_SUFFIX).unwrap_or(s);
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
 /// `None` when `approval`, the facts' `approval` (`None` when absent), shows a human approval
 /// of the plan whose sha256 is `plan_sha`; otherwise a short cause.
 pub fn plan_approval(approval: Option<&Json>, plan_sha: &str) -> Option<String> {
@@ -76,7 +64,7 @@ pub fn plan_approval(approval: Option<&Json>, plan_sha: &str) -> Option<String> 
         return Some("the approval is not an object".into());
     }
     let approver = match get(approval, "approver") {
-        Some(Json::String(approver)) if is_login(approver) => approver,
+        Some(Json::String(approver)) if approver_login(approver) => approver,
         _ => return Some("the approver is not a login".into()),
     };
     if approver.ends_with(BOT_SUFFIX) {
@@ -90,10 +78,11 @@ pub fn plan_approval(approval: Option<&Json>, plan_sha: &str) -> Option<String> 
         _ => return Some("the decision record is malformed".into()),
     };
     let tool = get(record, "tool");
-    if tool != Some(&Json::String(DECISION_TOOL.into())) {
+    if tool != Some(&Json::String(DecisionRecord::TOOL.into())) {
         return Some(format!(
-            "the decision record's tool is {}, not '{DECISION_TOOL}'",
-            brief(tool)
+            "the decision record's tool is {}, not '{}'",
+            brief(tool),
+            DecisionRecord::TOOL
         ));
     }
     let kind = get(record, "approval");
