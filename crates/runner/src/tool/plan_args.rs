@@ -1,8 +1,12 @@
-//! The argument rules `plan-approval/floor.py` and `decision.py` share, for
-//! [`super::plan_floor`] and [`super::plan_decision`]: each flag at most once, as `--name value`;
-//! no unknown flag, empty value or value that is a flag name; every required flag given; a
-//! `--base` that does not start with `-`; and, where the tool asks for it, an `--issue` that is a
-//! positive decimal integer. The messages are the scripts', with the tool's usage line.
+//! The argument rules `plan-approval/floor.py` and `decision.py` share: each flag at most once,
+//! as `--name value`; no unknown flag, empty value or value that is a flag name; every required
+//! flag given; where the spec names `--base`, a `--base` that does not start with `-`; and, where
+//! the tool asks for it, an `--issue` that is a positive decimal integer. The messages are the
+//! scripts', with the tool's usage line.
+//!
+//! Its users are [`super::plan_floor`], [`super::plan_decision`], [`super::pr_labels`],
+//! [`super::gate_select`], [`super::gate_launch`], [`super::field`], [`super::pr`] and
+//! [`super::artefact`].
 //!
 //! One intended difference from `parse_args`: an argument that is not UTF-8 is refused, exit 2
 //! with `arguments must be UTF-8; <usage>`, where Python on POSIX takes it through
@@ -114,8 +118,10 @@ pub fn parse(argv: &[OsString], spec: &Spec) -> Result<Args, Unusable> {
             repr_str(args.required("--issue"))
         )));
     }
-    let base = args.required("--base");
-    if base.starts_with('-') {
+    // a spec that does not name --base refuses it as unknown, so a value means the spec names it
+    if let Some(base) = args.get("--base")
+        && base.starts_with('-')
+    {
         return Err(Unusable::new(format!(
             "--base must not start with '-': {}",
             repr_str(base)
@@ -263,6 +269,36 @@ mod tests {
             .expect_err("refused")
             .message(),
             "--issue must be a positive decimal integer: '0'"
+        );
+    }
+
+    #[test]
+    fn base_is_checked_only_where_the_spec_names_it() {
+        const NO_BASE: Spec = Spec {
+            required: &["--repo", "--issue", "--name", "--file"],
+            optional: &[],
+            usage: "usage: artefact",
+            issue: true,
+        };
+        let args = parse(
+            &argv(&[
+                "--repo", "a/b", "--issue", "3", "--name", "-plan", "--file", "p.md",
+            ]),
+            &NO_BASE,
+        )
+        .expect("usable arguments");
+        assert_eq!(args.get("--name"), Some("-plan"));
+        assert_eq!(args.get("--base"), None);
+        assert_eq!(
+            refusal(&["--base", "HEAD"], &NO_BASE),
+            "unknown argument '--base'; usage: artefact"
+        );
+        assert_eq!(
+            refusal(
+                &["--plan", "p", "--components", "d", "--base", "-HEAD"],
+                &FLOOR
+            ),
+            "--base must not start with '-': '-HEAD'"
         );
     }
 
