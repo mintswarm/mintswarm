@@ -8,6 +8,8 @@
 //! facts file and writing the verdict belong to the caller, which learns from [`probe_blobs`]
 //! and [`github_trees`] which blob probes and tree listings the bundle must carry.
 //!
+//! - [`comments`]: which lines of a file hold only a comment, by the comment rule of its
+//!   language, which the production line count leaves out;
 //! - [`facts`]: the landing facts, checked from the strict JSON tree;
 //! - [`rules`]: the diff rules, the line-limit evidence and the facts rules;
 //! - [`policy`]: the plan approval, the coverage of an approved footprint and the require-human
@@ -16,6 +18,7 @@
 //! The footprint parser, the glob matching and the config checks are the plan floor's
 //! ([`crate::plan_floor`]), never copied.
 
+pub mod comments;
 pub mod facts;
 pub mod policy;
 pub mod rules;
