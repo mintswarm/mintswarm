@@ -35,37 +35,11 @@ pub const INTERPRETERS: [&str; 11] = [
 /// The prefixes that take options and then run another word, which the reader does not read.
 pub const PREFIXES: [&str; 4] = ["env", "exec", "time", "command"];
 
-/// The interpreters the reader does not model.
-pub const UNMODELLED: [&str; 28] = [
-    "awk",
-    "gawk",
-    "mawk",
-    "nawk",
-    "ksh",
-    "mksh",
-    "ash",
-    "fish",
-    "csh",
-    "tcsh",
-    "busybox",
-    "pypy",
-    "pypy3",
-    "python2",
-    "nodejs",
-    "deno",
-    "bun",
-    "php",
-    "lua",
-    "luajit",
-    "tclsh",
-    "wish",
-    "Rscript",
-    "osascript",
-    "expect",
-    "pwsh",
-    "ts-node",
-    "tsx",
-];
+/// The interpreters the reader does not model, separated by spaces.
+pub const UNMODELLED: &str = concat!(
+    "awk gawk mawk nawk ksh mksh ash fish csh tcsh busybox pypy pypy3 python2 nodejs deno bun ",
+    "php lua luajit tclsh wish Rscript osascript expect pwsh ts-node tsx"
+);
 
 /// The names whose versioned forms, such as `python3.12`, are interpreters the reader does not
 /// model: a name, a digit, then digits and dots.
@@ -73,31 +47,11 @@ pub const VERSIONED: [&str; 11] = [
     "python", "pypy", "perl", "ruby", "node", "php", "lua", "bash", "zsh", "ksh", "tclsh",
 ];
 
-/// The wrappers that run another command.
-pub const WRAPPERS: [&str; 22] = [
-    "timeout",
-    "nice",
-    "nohup",
-    "stdbuf",
-    "xargs",
-    "sudo",
-    "doas",
-    "su",
-    "setsid",
-    "flock",
-    "watch",
-    "parallel",
-    "chroot",
-    "ionice",
-    "taskset",
-    "caffeinate",
-    "unbuffer",
-    "script",
-    "nsenter",
-    "unshare",
-    "npx",
-    "bunx",
-];
+/// The wrappers that run another command, separated by spaces.
+pub const WRAPPERS: &str = concat!(
+    "timeout nice nohup stdbuf xargs sudo doas su setsid flock watch parallel chroot ionice ",
+    "taskset caffeinate unbuffer script nsenter unshare npx bunx"
+);
 
 /// The `find` actions that run another command.
 pub const FIND_EXEC: [&str; 4] = ["-exec", "-execdir", "-ok", "-okdir"];
@@ -107,29 +61,16 @@ pub const TASK_RUNNERS: [&str; 9] = [
     "make", "gmake", "just", "yarn", "pnpm", "rake", "tox", "nox", "invoke",
 ];
 
-/// The programs whose listed subcommands run what an untracked recipe says.
-pub const SUBCOMMAND_RUNNERS: [(&str, &[&str]); 8] = [
-    (
-        "npm",
-        &[
-            "run",
-            "run-script",
-            "exec",
-            "x",
-            "test",
-            "t",
-            "start",
-            "restart",
-            "stop",
-        ],
-    ),
-    ("bun", &["run", "x"]),
-    ("uv", &["run"]),
-    ("poetry", &["run"]),
-    ("pdm", &["run"]),
-    ("hatch", &["run"]),
-    ("pipenv", &["run"]),
-    ("bundle", &["exec"]),
+/// The programs whose subcommands, separated by spaces, run what an untracked recipe says.
+pub const SUBCOMMAND_RUNNERS: [(&str, &str); 8] = [
+    ("npm", "run run-script exec x test t start restart stop"),
+    ("bun", "run x"),
+    ("uv", "run"),
+    ("poetry", "run"),
+    ("pdm", "run"),
+    ("hatch", "run"),
+    ("pipenv", "run"),
+    ("bundle", "exec"),
 ];
 
 /// The characters of a word, besides ASCII letters and digits.
@@ -276,6 +217,11 @@ impl fmt::Display for CommandError {
 }
 
 impl std::error::Error for CommandError {}
+
+/// Whether `word` is one of the space-separated `words`.
+pub fn listed(words: &str, word: &str) -> bool {
+    words.split_whitespace().any(|listed| listed == word)
+}
 
 /// Whether `word` is a bash builtin or keyword.
 pub fn is_builtin(word: &str) -> bool {
@@ -670,7 +616,7 @@ pub fn script_problem(
     if ALLOWED_BUILTINS.contains(&first) {
         return None;
     }
-    if WRAPPERS.contains(&first)
+    if listed(WRAPPERS, first)
         || (first == "find" && words[1..].iter().any(|w| FIND_EXEC.contains(&w.as_str())))
     {
         return Some(format!(
@@ -680,13 +626,13 @@ pub fn script_problem(
     let subcommand = SUBCOMMAND_RUNNERS
         .iter()
         .find(|(name, _)| *name == first)
-        .is_some_and(|(_, subs)| words.get(1).is_some_and(|w| subs.contains(&w.as_str())));
+        .is_some_and(|(_, subs)| words.get(1).is_some_and(|w| listed(subs, w)));
     if TASK_RUNNERS.contains(&first) || subcommand {
         return Some(format!(
             "it runs {first}, which runs what an untracked recipe says"
         ));
     }
-    if UNMODELLED.contains(&first) || is_versioned(first) {
+    if listed(UNMODELLED, first) || is_versioned(first) {
         return Some(format!(
             "it runs {first}, an interpreter the check does not read"
         ));
