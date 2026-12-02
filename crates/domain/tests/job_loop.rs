@@ -891,9 +891,24 @@ fn superseding_an_escalation_drops_the_blocked_job() {
     case.blocked = None;
     assert_eq!(plan_case(row, &case).blocked, None);
 
-    // The release job is never dropped.
+    // The release job is never dropped: after `exhausted(release)` and `replan`, it is re-opened
+    // with its attempts reset, and the new `plan` job blocks it.
     case.blocked = Some(Kind::Job(JobKind::Release));
-    assert_eq!(plan_case(row, &case).blocked, None);
+    case.escalation = Some(EscalationPayload {
+        cause: EscalationCause::AttemptsExhausted,
+        resume: Kind::Job(JobKind::Release),
+    });
+    let planned = plan_case(row, &case);
+    assert_eq!(planned.blocked, Some(BlockedFate::Reopen));
+    let resume = planned.resume.clone().expect("release re-opened");
+    assert_eq!(resume.job, ResumeTarget::Blocked);
+    assert_eq!(resume.counters.attempts, CounterWrite::Reset);
+    assert_eq!(planned.jobs[0].kind, Kind::Job(JobKind::Plan));
+    assert!(planned.edges.contains(&edge(
+        PlanEnd::Release,
+        PlanEnd::Job(0),
+        BlockReason::Pipeline
+    )));
 
     // A resume re-opens it, and cancel leaves it to the lifecycle work.
     let resume = the_row(
