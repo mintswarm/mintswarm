@@ -1,6 +1,7 @@
-//! Note and keyed-comment creates against a scripted local server answering with hand-written
+//! Note, keyed and unkeyed comment creates against a scripted local server answering with hand-written
 //! fixtures in the shape of GitHub's issue comments API: the probe after an ambiguous attempt,
-//! whatever the comment's mark, and the content limiter's budget.
+//! whatever the comment's mark, the unkeyed probe on a normalised body, and the content
+//! limiter's budget.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -415,6 +416,159 @@ async fn a_key_that_is_no_marker_line_is_refused() {
                 .await,
             Err(CommentError::Unmarked),
             "{key:?}"
+        );
+    }
+    assert!(responder.requests().is_empty());
+}
+
+/// A plain steer with no key line, as the session posts one.
+fn steer() -> String {
+    format!("{STEER_MARKER}\nThe maintainer asked for the smaller footprint.\n")
+}
+
+/// GitHub's JSON for comment `id` by `login` with `body`, created at `created_at`.
+fn comment_json(id: u64, login: &str, body: &str, created_at: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "node_id": format!("IC_kwDOAcme{id}"),
+        "html_url": format!("https://github.com/acme/widgets/issues/7#issuecomment-{id}"),
+        "user": { "login": login, "id": 359_856_778, "type": "Bot" },
+        "body": body,
+        "created_at": created_at,
+        "updated_at": created_at,
+    })
+}
+
+fn steer_comment(id: u64, body: &str, created_at: &str) -> Comment {
+    Comment {
+        body: body.to_owned(),
+        ..comment(id, created_at)
+    }
+}
+
+#[tokio::test]
+async fn an_unkeyed_body_is_posted_once() {
+    let responder = Responder::start().await;
+    responder.reply(
+        201,
+        comment_json(9201, BOT, &steer(), "2026-11-26T12:00:02Z").to_string(),
+    );
+    let (client, _) = client(&responder, two_attempts());
+    let posted = client
+        .post_unkeyed(&token(), IssueNumber(7), &steer())
+        .await;
+    assert_eq!(
+        posted,
+        Ok(steer_comment(9201, &steer(), "2026-11-26T12:00:02Z"))
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, COMMENTS_PATH);
+    let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(body, serde_json::json!({ "body": steer() }));
+}
+
+#[tokio::test]
+async fn an_ambiguous_unkeyed_create_is_answered_by_the_probe() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    let landed = comment_json(9202, BOT, &steer(), "2026-11-26T12:00:01Z");
+    let older = comment_json(9200, BOT, &steer(), "2026-11-26T11:59:00Z");
+    responder.reply(200, serde_json::json!([older, landed]).to_string());
+    let (client, _) = client(&responder, two_attempts());
+    let posted = client
+        .post_unkeyed(&token(), IssueNumber(7), &steer())
+        .await;
+    assert_eq!(
+        posted,
+        Ok(steer_comment(9202, &steer(), "2026-11-26T12:00:01Z"))
+    );
+    let requests = responder.requests();
+    assert_eq!(posts(&requests), 1);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "GET");
+    assert_eq!(requests[1].path, PROBE_PATH);
+}
+
+#[tokio::test]
+async fn the_unkeyed_probe_ignores_line_ends_and_trailing_whitespace() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    // The sent body ends in LF; GitHub stored it with CRLF and without the trailing LF.
+    let stored = steer().replace('\n', "\r\n").trim_end().to_owned();
+    responder.reply(
+        200,
+        serde_json::json!([comment_json(9203, BOT, &stored, "2026-11-26T12:00:01Z")]).to_string(),
+    );
+    let (client, _) = client(&responder, two_attempts());
+    let posted = client
+        .post_unkeyed(&token(), IssueNumber(7), &steer())
+        .await;
+    assert_eq!(
+        posted,
+        Ok(steer_comment(9203, &stored, "2026-11-26T12:00:01Z"))
+    );
+    assert_eq!(posts(&responder.requests()), 1);
+}
+
+#[tokio::test]
+async fn an_unkeyed_probe_that_finds_another_body_or_author_sends_again() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    let other_body = comment_json(
+        9204,
+        BOT,
+        &format!("{STEER_MARKER}\nAnother steer."),
+        "2026-11-26T12:00:01Z",
+    );
+    let other_author = comment_json(9205, "zmij", &steer(), "2026-11-26T12:00:01Z");
+    responder.reply(
+        200,
+        serde_json::json!([other_body, other_author]).to_string(),
+    );
+    responder.reply(
+        201,
+        comment_json(9206, BOT, &steer(), "2026-11-26T12:00:02Z").to_string(),
+    );
+    let (client, _) = client(&responder, two_attempts());
+    let posted = client
+        .post_unkeyed(&token(), IssueNumber(7), &steer())
+        .await;
+    assert_eq!(
+        posted,
+        Ok(steer_comment(9206, &steer(), "2026-11-26T12:00:02Z"))
+    );
+    let requests = responder.requests();
+    assert_eq!(posts(&requests), 2);
+    assert_eq!(requests.len(), 3);
+}
+
+#[tokio::test]
+async fn a_failed_unkeyed_probe_ends_the_call() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    responder.reply(500, r#"{"message":"Server Error"}"#);
+    let (client, _) = client(&responder, two_attempts());
+    let posted = client
+        .post_unkeyed(&token(), IssueNumber(7), &steer())
+        .await;
+    assert!(matches!(
+        posted,
+        Err(CommentError::Exhausted(Exhausted { attempts: 1, .. }))
+    ));
+    assert_eq!(posts(&responder.requests()), 1);
+}
+
+#[tokio::test]
+async fn a_blank_unkeyed_body_is_refused_before_any_request() {
+    let responder = Responder::start().await;
+    let (client, _) = client(&responder, two_attempts());
+    for body in ["", " \n\r\n\t"] {
+        assert_eq!(
+            client.post_unkeyed(&token(), IssueNumber(7), body).await,
+            Err(CommentError::Unmarked),
+            "{body:?}"
         );
     }
     assert!(responder.requests().is_empty());

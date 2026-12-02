@@ -10,6 +10,10 @@
 //! the newest comment by the client's own login created since then that carries the key, whatever
 //! its mark, as the landed attempt. A probe that cannot read the comments ends the call rather
 //! than risk a duplicate.
+//!
+//! [`CommentClient::post_unkeyed`] posts a body with no key line, such as a plain steer: its
+//! probe takes the newest comment by the client's own login since the call started whose body
+//! equals the one sent, both with CRLF read as LF and trailing whitespace trimmed.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,7 +73,7 @@ pub enum CommentError {
     },
 }
 
-/// Posts keyed comments, notes among them, on the issues of one repository as `bot`.
+/// Posts comments, keyed ones and notes among them, on the issues of one repository as `bot`.
 #[derive(Debug)]
 pub struct CommentClient {
     rest: Rest,
@@ -157,11 +161,52 @@ impl CommentClient {
         if !is_key(key) || !has_line(body, key) {
             return Err(CommentError::Unmarked);
         }
+        self.post(token, issue, body, &|comment: &Comment| {
+            has_line(&comment.body, key)
+        })
+        .await
+    }
+
+    /// Posts `body`, which needs no key line, as a comment on `issue` with `token`, once.
+    ///
+    /// A body that is empty after trimming is [`CommentError::Unmarked`] before any request.
+    /// Each attempt is granted and paused as [`post_keyed`](CommentClient::post_keyed)'s are.
+    /// After an attempt that may have landed, the probe's find is returned in place of a second
+    /// post: the newest comment by `bot` since the call started whose body equals `body`, both
+    /// with CRLF read as LF and trailing whitespace trimmed. Any other change GitHub made to a
+    /// stored body would let the create be sent again.
+    pub async fn post_unkeyed(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+        body: &str,
+    ) -> Result<Comment, CommentError> {
+        let sent = normalised(body);
+        if sent.is_empty() {
+            return Err(CommentError::Unmarked);
+        }
+        let sent = sent.as_str();
+        self.post(token, issue, body, &|comment: &Comment| {
+            normalised(&comment.body) == sent
+        })
+        .await
+    }
+
+    /// Posts `body` on `issue` with `token` as a create whose probe takes the newest of the
+    /// bot's comments since the call started that `matches`.
+    async fn post(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+        body: &str,
+        matches: &(dyn Fn(&Comment) -> bool + Sync),
+    ) -> Result<Comment, CommentError> {
         self.grant().await;
         let since = format_utc_seconds(self.clock.now().saturating_sub(PROBE_MARGIN.as_secs()));
         let path = format!("{}/comments", self.issue_path(issue.0));
         let since = since.as_str();
-        let probe: Probe<'_> = Box::new(move || Box::pin(self.probe(token, issue.0, key, since)));
+        let probe: Probe<'_> =
+            Box::new(move || Box::pin(self.probe(token, issue.0, matches, since)));
         // Every attempt is a content-creating request, so each takes a grant of its own.
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let created = self
@@ -209,10 +254,16 @@ impl CommentClient {
         }
     }
 
-    /// Whether an earlier attempt to post the comment keyed `key` on `issue` landed: the newest
-    /// of the bot's comments created at or after `since` that carry the key line, whatever their
-    /// mark, by creation time and then id. Any failed read is [`Landing::Unknown`].
-    async fn probe(&self, token: &Token, issue: u64, key: &str, since: &str) -> Landing {
+    /// Whether an earlier attempt to post a comment on `issue` landed: the newest of the bot's
+    /// comments created at or after `since` that `matches`, by creation time and then id. Any
+    /// failed read is [`Landing::Unknown`].
+    async fn probe(
+        &self,
+        token: &Token,
+        issue: u64,
+        matches: &(dyn Fn(&Comment) -> bool + Sync),
+        since: &str,
+    ) -> Landing {
         let base = format!(
             "{}/comments?since={}",
             self.issue_path(issue),
@@ -234,13 +285,13 @@ impl CommentClient {
                 let Ok(comment) = map_comment(item, &reply.endpoint) else {
                     return Landing::Unknown;
                 };
-                let matches = comment.author.0.eq_ignore_ascii_case(&self.bot.0)
+                let found = comment.author.0.eq_ignore_ascii_case(&self.bot.0)
                     && comment.created_at.as_str() >= since
-                    && has_line(&comment.body, key);
+                    && matches(&comment);
                 let newer = newest.as_ref().is_none_or(|(best, _, _)| {
                     (comment.created_at.as_str(), comment.id) > (best.created_at.as_str(), best.id)
                 });
-                if matches && newer {
+                if found && newer {
                     newest = Some((comment, item.clone(), reply.clone()));
                 }
             }
@@ -276,4 +327,10 @@ fn is_key(key: &str) -> bool {
 /// [`comment_mark`](crate::comment_mark) reads markers.
 fn has_line(body: &str, line: &str) -> bool {
     body.split('\n').any(|candidate| candidate.trim() == line)
+}
+
+/// `body` with CRLF read as LF and trailing whitespace trimmed, as the unkeyed probe compares
+/// bodies.
+fn normalised(body: &str) -> String {
+    body.replace("\r\n", "\n").trim_end().to_owned()
 }
