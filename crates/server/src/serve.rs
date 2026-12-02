@@ -11,7 +11,8 @@
 //! Beside them, [`spawn_trust`] starts one trust loop per project, which reads the project's
 //! trusted authors from its work branch through the keeper App; until a project's read
 //! succeeds, its senders are SELF-only. [`spawn_executor`] waits for the job queue and then
-//! runs the instance's plane executor, on standbys and the leader alike.
+//! runs the instance's plane executor, on standbys and the leader alike, which prunes the
+//! attempt log and polls GitHub's status page.
 //!
 //! A stop shuts the health and webhook server down within [`Limits::stop_deadline`], closes
 //! the receiver's queue, and gives the host task one more [`Limits::stop_deadline`], plus
@@ -31,9 +32,11 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
-use mintswarm_config::{PlaneConfig, ProjectEntry, Trust};
+use mintswarm_config::{GithubStatusSettings, PlaneConfig, ProjectEntry, Trust};
+use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::prune::PruneAttempts;
-use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, Timings};
+use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
+use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::watch::{
@@ -44,7 +47,10 @@ use mintswarm_core::watch::{
 use mintswarm_domain::job::JobKind;
 use mintswarm_domain::queue::{Kind, RetrySettings};
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{Clock, GITHUB_API, KeyStoreEnv, KeyStoreError, TokenClient, Tools};
+use mintswarm_github::status_page::StatusPageClient;
+use mintswarm_github::{
+    ClientError, Clock, GITHUB_API, KeyStoreEnv, KeyStoreError, TokenClient, Tools,
+};
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
@@ -84,6 +90,9 @@ pub enum ServeError {
     /// The webhook secret could not be loaded.
     #[error(transparent)]
     Secret(webhooks::SecretError),
+    /// The client of GitHub's status page could not be built.
+    #[error("cannot build the GitHub status page client")]
+    StatusPage(#[source] ClientError),
     /// An address could not be bound.
     #[error(transparent)]
     Listen(webhooks::ServeError),
@@ -728,12 +737,16 @@ pub fn spawn_trust(
 }
 
 /// Spawns the task that waits for `open`, the job queue, and then runs the instance's
-/// [`PlaneExecutor`] with the `prune_attempts` handler, the default retry settings and the
-/// default timings, listening on `database`. Dropping the returned set aborts the task and,
+/// [`PlaneExecutor`] with the `prune_attempts` handler and the `github_status_poll` handler,
+/// which reads the status page with `status_page` into the queue's database every
+/// `github_status.interval`, plans both repeating jobs, and uses the default retry settings and
+/// the default timings, listening on `database`. Dropping the returned set aborts the task and,
 /// with it, the executor.
 pub fn spawn_executor(
     open: impl Future<Output = PgJobQueue> + Send + 'static,
     database: plane::Config,
+    github_status: GithubStatusSettings,
+    status_page: StatusPageClient,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> JoinSet<()> {
     let mut task = JoinSet::new();
@@ -744,10 +757,22 @@ pub fn spawn_executor(
             Kind::Job(JobKind::PruneAttempts),
             Arc::new(PruneAttempts::new(queue.clone())),
         );
+        handlers.insert(
+            Kind::Job(JobKind::GithubStatusPoll),
+            Arc::new(GithubStatusPoll::new(
+                status_page,
+                PgGithubStatus::new(queue.pool().clone()),
+                github_status.interval,
+            )),
+        );
         let _executor = PlaneExecutor::start(
             queue,
             database,
             handlers,
+            vec![
+                RepeatingJob::prune_attempts(),
+                RepeatingJob::github_status_poll(github_status.interval),
+            ],
             RetrySettings::default(),
             Timings::default(),
             move |event: &ExecutorReport<'_>| report(&Report::executor(event)),
@@ -759,16 +784,16 @@ pub fn spawn_executor(
 
 /// Runs the plane of `config` with the watch of `settings` until `stop` resolves.
 ///
-/// In order, it checks the listen and watch addresses before anything connects, loads the
-/// webhook secret, binds both addresses and prints them on stderr, serves [`routes`] on the
+/// In order, it checks the listen and watch addresses before anything connects, builds the
+/// client of GitHub's status page from `config.github_status`, loads the webhook secret, binds both addresses and prints them on stderr, serves [`routes`] on the
 /// listen address, spawns the host task, which waits for the watch log and then runs
 /// [`host`], and only then starts the plane as [`plane::start`] does: while it waits for the
 /// leader lock it is a standby, whose `/readyz` answers `503`, but it receives and serves the
 /// watch all the same.
 ///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
-/// [`GITHUB_API`], and the plane executor with [`spawn_executor`] once the job queue opens, and
-/// holds both until it returns.
+/// [`GITHUB_API`], and the plane executor with [`spawn_executor`] once the job queue opens, which
+/// prunes the attempt log and polls GitHub's status page, and holds both until it returns.
 ///
 /// A stop at any point returns `Ok` once the servers and the host task have stopped, within
 /// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`]. An error from the start, the server or
@@ -780,6 +805,8 @@ pub async fn run(
 ) -> Result<(), ServeError> {
     check_listen(config.listen)?;
     check_watch_listen(settings.watch_listen)?;
+    let status_page = StatusPageClient::new(config.github_status.endpoint.clone())
+        .map_err(ServeError::StatusPage)?;
     let database = plane::database_config(&config.database)?;
     let secret = webhooks::load_secret(&settings.secret, |var| std::env::var_os(var))
         .await
@@ -824,7 +851,13 @@ pub async fn run(
         write_report,
     );
     // Held until `run` returns, which aborts the executor and its running jobs.
-    let _executor = spawn_executor(open_queue, database.clone(), write_report);
+    let _executor = spawn_executor(
+        open_queue,
+        database.clone(),
+        config.github_status.clone(),
+        status_page,
+        write_report,
+    );
     let mut host = tokio::spawn(host_when_open(
         open,
         senders,
