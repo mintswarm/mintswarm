@@ -5,13 +5,14 @@ The job queue is a live-only DAG of jobs: what the control plane does itself, wh
 ## Where it lives
 
 - [`crates/domain/src/job.rs`](../../crates/domain/src/job.rs): the vocabulary, `WorkItemKind`, `JobKind`, `InteractionKind`, `Executor`, `JobStatus` and `BlockReason`.
+- [`crates/domain/src/job/table.rs`](../../crates/domain/src/job/table.rs) and [`crates/domain/src/job/planner.rs`](../../crates/domain/src/job/planner.rs): the pipeline table and the planner, which decide what a work item's next jobs are (see [The pipeline table and the planner](#the-pipeline-table-and-the-planner)).
 - [`crates/domain/src/queue.rs`](../../crates/domain/src/queue.rs): the queued job (`Job`), the pure rules on it, the retry settings, and the `JobQueue` trait with its value types.
 - [`api/proto/mintswarm/job/v1/job.proto`](../../api/proto/mintswarm/job/v1/job.proto): the same vocabulary in `job/v1`, the one both stores share. `crates/proto/tests/job_v1.rs` checks that every domain value has its counterpart.
 - [`crates/core/src/queue/`](../../crates/core/src/queue/): `PgJobQueue`, the plane's store in Postgres, with every SQL text it sends in `sql.rs`; its tables come from the migration `crates/core/migrations/mintswarm/migrations/20261201000000_job_queue.up.sql`, widened for plane-wide jobs by `20261203000000_plane_jobs.up.sql`.
 - [`crates/core/src/executor.rs`](../../crates/core/src/executor.rs): `PlaneExecutor`, the per-instance loop that runs `plane` jobs, with the `LISTEN` connection in `executor/listen.rs` and the `prune_attempts` handler in `executor/prune.rs`.
 - [`crates/config/src/schema.rs`](../../crates/config/src/schema.rs): `pipeline.retries`, parsed and resolved into `Retries` and `RetrySettings`.
 
-`JobState` in `job.rs` is the older job loop's vocabulary, where one value says where a whole work item stands. It sits beside the job DAG's vocabulary until the loop moves onto the queue.
+`JobState` in `job.rs` is the `job/v1` vocabulary the pipeline table's base rows were written in, where one value says where a whole work item stands. The table is keyed by job and interaction kinds instead; `JobState` stays as vocabulary.
 
 ## Work items and jobs
 
@@ -35,7 +36,7 @@ A blocking edge says that one job (the blocked) waits on another (the blocker). 
 
 | `reason` | Meaning |
 | --- | --- |
-| `pipeline` | Order inside one work item, including a work item's `release` waiting on every other job of its own, and an `evaluate` waiting on the `interpret` jobs of its number |
+| `pipeline` | Order inside one work item, including a work item's `release` waiting on every other job of its own, except the post-release jobs planned as it completes, and an `evaluate` waiting on the `interpret` jobs of its number. When the finished job that stays, and is blocked, is the release job itself, its interaction blocks it with an `interaction` edge instead; an interaction whose blocked job does not remain keeps its `pipeline` edge |
 | `blocked_by` | A tracker dependency: this item's entry job waits on the blocker item's `release` |
 | `children` | A decomposed parent's `release` waits on each child's `release` |
 | `landing_order` | A PR's `land` waits on the `land` ranked before it on the same work branch |
@@ -43,6 +44,40 @@ A blocking edge says that one job (the blocked) waits on another (the blocker). 
 | `capacity` | A runner job waits on the empty-pool interaction job raised for it |
 
 Edges never form a cycle: a store refuses an edge that would close one.
+
+## The pipeline table and the planner
+
+The pipeline table (`crates/domain/src/job/table.rs`) decides what comes next for a work item, and the planner (`crates/domain/src/job/planner.rs`) turns its decision into jobs and edges. The planner is pure: `planner::plan` reads a `PlanInput` and returns a `Planned` value, which a store writes in the locked transaction that completes the finished job, so `release` is never unblocked early. The store does not call the planner yet.
+
+- **The key.** Each row is keyed by the finished job's `queue::Kind` (a job kind or an interaction kind), `running`, an `Event` and a `Guard`. `running` is true for an outcome of a running stage or step, and false for an event that finds the job waiting: a waiting `prepare` is taken on `dispatch`, a waiting `release` completes on `children_done`, and both have `cancel` rows of their own. The base rows were written in `JobState`; each state maps to one (kind, `running`) pair, and `crates/domain/tests/fixtures/job-table/base-rows.tsv` holds them as they were, which `crates/domain/tests/job_loop.rs` checks the table against.
+- **The targets.** A row's `Target` is one of:
+  - `Job(kind)` or `CurrentStep` (`implement` or `address`, the step that produced the change): a new job, with a `pipeline` edge into `release`;
+  - `Interaction(kind)`: a new interaction job, with a `pipeline` edge into `release`. An `answer` also blocks the asking stage job, which stays, with an `interaction` edge, and records its kind in `ItemCounters.resume`. An `escalation`, whose payload holds the cause and the kind to resume, blocks the finished job with an `interaction` edge when the job stays (an attempt outcome or `input_unusable`). When that job is `release` itself, the interaction edge is its only edge into `release`;
+  - `Start`: nothing new; the waiting job of the row's own kind is taken. A start row carries no effect;
+  - `Retry`: nothing new; the finished job stays, for another attempt or for a decision applied outside a completion, such as a throttle's pause;
+  - `Resume`: the job the completed interaction blocked is re-opened. When none remains, a new job of the fallback kind is planned with a `pipeline` edge into `release`: the recorded `ItemCounters.resume` for an `answer`, and the escalation's resume kind for an `escalation`. A resume kind of `release` plans nothing, since the item's release job always remains;
+  - `Release`: nothing new; the item's `release` is left to run. `End`: the item's work is done;
+  - `Lifecycle(cancel)` or `Lifecycle(restart)`: named only; the lifecycle work carries them out.
+
+  No row targets its own kind: progress within one kind goes only through `Start`, `Retry` or `Resume`. `merging` became the `await_merged` job, run by an observed fact.
+- **The action classes.** `Action::class` sorts the row's actions:
+  - job counters (`count_attempt`, `reset_attempts`, `count_gate_round`, `reset_gate_rounds`), written as a `JobCounterWrite` of `Keep`, `Reset` or `Count` per counter;
+  - item counters (`start_review_round`, `reset_review_rounds`, `raise_review_cap`, `set_step`, `set_human_round`, `clear_human_round`, `force_plan_approval`, `clear_forced_plan_approval`) and item writes (`pause`, `set_kind_plan`), applied to the work item in `Planned.item`, whose counters are stored in `work_items.counters`;
+  - structural (`escalate`, `clear_escalation`, `record_resume`, `clear_resume`), which shape the plan;
+  - every other action, which is I/O: one idempotent `effect` plane job each, with payload `{"action": <name>, "args": …}` holding only the action's own inputs, run outside the transaction with the action's record as its commit point. No effect writes an `msw-state` value.
+- **The job-counter output.** Each planned job carries its own `JobCounters`: a new job starts with `attempts` 0 and inherits the finished job's `gate_rounds` under the row's write. When the finished job stays, `Planned.kept` holds its counter write; `Planned.resume` names the job to re-open with its write. `continue` and `steer` on an escalation reset both counters of the resumed job.
+- **The release job's completion.** An ordinary release job is leased and run, and completes on `released`. The `file_children` row plans `Planned.release_write = CompletesOnUnblock` for a decomposed parent, which the store keeps as the flag `completes_on_unblock` in the payload of the parent's release job. When a release job with the flag becomes ready, the store completes it in the same transaction without an attempt and reports `children_done` for the waiting `release`; it never runs the release step.
+- **Post-release jobs.** The rows that fire as `release` completes (the release step's `released` rows, the waiting release's `children_done` row and the `external_steps` interaction's rows) plan post-release jobs: the `external_steps` interaction and the rows' effects. They get no edge into `release`, which is finishing; the item lives until they finish, under the store's rule that a job is deleted with its work item when it was the item's last.
+- **The effect edges.** One end of each effect's edges is the item's `release`, the other the row's target job, by the row's target class, in this order:
+  - a lifecycle target, which wins over every other class, post-release included: no edges, and `Planned.lifecycle` names the target;
+  - a post-release row: no `release` edge; each effect blocks the row's interaction when there is one, and otherwise nothing;
+  - `Job`, `CurrentStep`, `Interaction` and `Resume`: each effect blocks `release` and the target job (for `Resume`, the re-opened or newly planned job);
+  - `Retry`: each effect blocks `release` and the kept job;
+  - `Release` and `End`: each effect blocks only `release`.
+- **Entering work.** `planner::enter` plans a work item's entry job `prepare` and its release job, with `release` blocked by `prepare` through a `pipeline` edge.
+- **Filing children.** The `file_children` row plans each filed child with its `prepare` and `release`, a `children` edge from the parent's `release` to each child's `release`, and one `blocked_by` edge on each child's `prepare` per filed dependency: a sibling's `release`, or an issue number the store resolves to its work item's `release`.
+- **Exhaustion.** `planner::exhausted` plans the escalation of a job whose retries ran out, as `fail` or `expire` reports it: the `attempts_exhausted` row's escalation and effects, or the same actions for a kind with no such row, `release` among them. The escalation blocks the failed job, which stays.
+- **Admission.** A work item that is not admitted gets an empty plan.
 
 ## Derived predicates
 
