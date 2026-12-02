@@ -61,8 +61,9 @@
 //! a self-test.
 //!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output`,
-//! [`render_agents`] and [`step_record`] write through. [`step_record`] is the composites' driver over an ordered list
-//! of named steps, whose record of completed steps lets a rerun resume after the last of them.
+//! [`render_agents`] and [`step_record`] write through. [`step_record`] is the composites' driver
+//! over an ordered list of named steps, whose record of completed steps lets a rerun resume after
+//! the last of them.
 
 pub mod ancestor_decisions;
 pub mod artefact;

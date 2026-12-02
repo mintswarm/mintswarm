@@ -1,4 +1,5 @@
-//! `mintswarm-runner tool render-agents [--check]`, the port of `.mintswarm/dogfood/render-agents.py`.
+//! `mintswarm-runner tool render-agents [--check]`, the port of
+//! `.mintswarm/dogfood/render-agents.py`.
 //!
 //! It renders every stage under `.mintswarm/stages/` of the working directory (`README.md`
 //! aside), with the fragments it includes from `.mintswarm/stages/fragments/`, as the Claude
