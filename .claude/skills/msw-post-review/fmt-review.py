@@ -150,7 +150,7 @@ def main(argv: list) -> int:
         md_path, issue, rnd, url, out = argv[1:]
         review = payload(Path(md_path).read_text(), issue, rnd, url)
         Path(out).write_text(json.dumps(review))
-        print(f"findings={len(review['comments'])} inline")
+        print(f"inline comments: {len(review['comments'])}")
         return 0
     if argv[:1] == ["post"] and len(argv) == 3:
         return post(json.loads(Path(argv[1]).read_text()), argv[2])
