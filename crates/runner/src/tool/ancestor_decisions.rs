@@ -1,0 +1,929 @@
+//! `mintswarm-runner tool ancestor-decisions assemble`: the maintainer decisions recorded on an
+//! issue's ancestors, written to `.mintswarm/job/inputs/ancestors.md` for the stages that judge
+//! its criteria, from GitHub responses already saved. It is the port of
+//! `github/ancestor-decisions.py assemble`, and is checked by `rust-test`. `fetch`, which saves
+//! the responses, is not ported yet and exits 2.
+//!
+//! `assemble --responses DIR --issue N --base COMMIT` first removes any stale output, before it
+//! reads its arguments, then reads, in this order: `request.json` in DIR, whose `issue` must be N
+//! and whose `ancestors` must be at most 10 distinct positive integers without N; the trusted
+//! authors, `tracker.ingest.trusted.authors` of `.mintswarm/config.yaml` at the base commit
+//! (none when the block is absent), through the typed config; and, per ancestor, nearest first,
+//! `issue-<a>.json`, `permission-<login>.json` of its owner when it is needed, `edited-<a>.json`
+//! when its body has a decision section, and its comment pages `comments-<a>.<K>.json`, numbered
+//! 1 to k, each but the last holding exactly 100 comments and the last fewer. Every response is
+//! strict JSON in UTF-8, and neither DIR nor a response may be a symbolic link.
+//!
+//! An ancestor's owner is the nearest person, from that ancestor up the chain, who filed one: a
+//! user that is not of type `Bot` and whose login does not end in `[bot]`. The owner is trusted
+//! when the login is a trusted author, compared in lower case, or the saved permission is `admin`
+//! or `write` or its `role_name` is `admin`, `maintain` or `write`; a saved `null` is no
+//! permission. A decision is a comment holding the marker line `<!-- mintswarm: steer -->`
+//! written by the keeper, or by the bee before the cut-over, 2026-12-01T00:00:00Z
+//! (`via: marker`); a person's comment when that person is a trusted author or the trusted owner
+//! (`via: account`); or, when the owner is trusted, a section of the body under an ATX heading
+//! whose text starts with `Decision`, outside fenced blocks (`via: issue body`). The keeper's and
+//! the bee's logins, `<slug>[bot]`, come from their App configs, the first of `MSW_KEEPER_CONFIG`
+//! and `$HOME/.config/mintswarm/keeper-app.json` for the keeper, and of `MSW_APP_CONFIG` and
+//! `$HOME/.config/mintswarm/bee-app.json` for the bee; each is read only when a marker comment
+//! needs it.
+//!
+//! The file is written atomically with mode 0644 and the run prints
+//! `ancestor decisions of #N from K ancestors in .mintswarm/job/inputs/ancestors.md`, exit 0.
+//! Any refusal exits 2 with one `ancestor-decisions: ` line on stderr and leaves no file.
+//!
+//! Intended differences from the Python, whose own Rust tests are the reference here:
+//! - `--base` must be a full commit id of the repository, where the Python takes any revision;
+//! - a marker comment's time must be in GitHub's form `YYYY-MM-DDTHH:MM:SSZ`, zero-padded with an
+//!   upper-case `T` and `Z`, where `strptime` also takes unpadded fields and a lower-case `t` and
+//!   `z`;
+//! - a body section's author is `ghost` when the issue's `user` has no string login, where the
+//!   Python prints `None` for a missing one;
+//! - issue numbers compare as JSON integers only, so `true` or `1.0` never matches issue 1;
+//! - the App configs are read through `mintswarm_github`'s [`AppConfig`], which needs every
+//!   field of a real config, not only `slug`.
+//!
+//! The environment is read only through the closure the caller passes in, and the tool starts no
+//! process other than git, through [`GitStore`].
+
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use mintswarm_config::load_repo_config;
+use mintswarm_domain::records::Json;
+use mintswarm_domain::vcs::{RepoPath, Vcs};
+use mintswarm_github::AppConfig;
+use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
+use mintswarm_rules::json;
+use mintswarm_rules::markdown::{is_py_space, py_rstrip, py_strip};
+use mintswarm_rules::py::{lower, repr_str};
+
+use super::atomic_write;
+use super::changed::{failure, setup_error};
+use super::msw_vcs::checked_base;
+use super::plan_args::{self, Spec};
+use super::pr_labels::CONFIG;
+use super::run_gates::Env;
+use crate::exec::git::{GitError, GitStore};
+
+/// The usage line.
+pub const USAGE: &str =
+    "usage: mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base REF";
+
+/// The output, relative to the working directory.
+pub const OUTPUT: &str = ".mintswarm/job/inputs/ancestors.md";
+
+/// The comments on one full page.
+const PER_PAGE: usize = 100;
+
+/// The most ancestors a chain may hold.
+const MAX_ANCESTORS: usize = 10;
+
+/// The line that marks a relayed steer.
+const MARKER: &str = "<!-- mintswarm: steer -->";
+
+/// Bee marker comments created before this still count: the bee relayed decisions until the
+/// keeper took it over. In GitHub's form, so it compares as text with a checked time.
+const BEE_CUTOVER: &str = "2026-12-01T00:00:00Z";
+
+const SPEC: Spec = Spec {
+    required: &["--responses", "--issue", "--base"],
+    optional: &[],
+    usage: USAGE,
+    issue: true,
+};
+
+type Result<T> = std::result::Result<T, Unusable>;
+
+fn unusable(message: impl Into<String>) -> Unusable {
+    Unusable::new(message)
+}
+
+/// Runs `tool ancestor-decisions` with the arguments after it, in the working directory `cwd`,
+/// reading the environment through `env`.
+pub fn run(
+    argv: &[OsString],
+    cwd: &Path,
+    env: Env<'_>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Outcome {
+    let output = cwd.join(OUTPUT);
+    match remove(&output).and_then(|()| assemble(argv, cwd, env, &output)) {
+        Ok((issue, count)) => {
+            let _ = writeln!(
+                stdout,
+                "ancestor decisions of #{issue} from {count} ancestors in {OUTPUT}"
+            );
+            Ok(Verdict::Clean)
+        }
+        Err(stop) => {
+            let stop = match remove(&output) {
+                Ok(()) => stop,
+                Err(removal) => unusable(format!("{stop}; {removal}")),
+            };
+            let _ = writeln!(stderr, "ancestor-decisions: {stop}");
+            Err(stop)
+        }
+    }
+}
+
+/// Removes `path`; a missing file is fine.
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(unusable(format!("cannot remove {OUTPUT}: {error}"))),
+    }
+}
+
+/// `assemble` with its arguments: the issue and the number of its ancestors once written.
+fn assemble(argv: &[OsString], cwd: &Path, env: Env<'_>, output: &Path) -> Result<(u64, usize)> {
+    let rest = match argv.split_first() {
+        Some((command, rest)) if command == "assemble" => rest,
+        _ => return Err(unusable(USAGE)),
+    };
+    let flags = plan_args::parse(rest, &SPEC)?;
+    let issue = flags
+        .required("--issue")
+        .parse::<u64>()
+        .map_err(|_| unusable(format!("--issue is out of range; {USAGE}")))?;
+    let responses = Responses::open(&cwd.join(flags.required("--responses")))?;
+    let chain = checked_chain(&responses.load("request.json")?, issue)?;
+    let authors = trusted_authors(cwd, flags.required("--base"))?;
+    let mut apps = Apps {
+        env,
+        keeper: None,
+        bee: None,
+    };
+    let text = render(issue, &chain, &responses, &authors, &mut apps)?;
+    write_output(output, &text)?;
+    Ok((issue, chain.len()))
+}
+
+/// The ancestors `request` names for `issue`, nearest first.
+fn checked_chain(request: &Json, issue: u64) -> Result<Vec<u64>> {
+    if positive(get(request, "issue")) != Some(issue) {
+        return Err(unusable(format!("request.json is not for #{issue}")));
+    }
+    let not_numbers =
+        || unusable("request.json's ancestors are not a list of distinct issue numbers");
+    let Some(Json::Array(items)) = get(request, "ancestors") else {
+        return Err(not_numbers());
+    };
+    let chain: Vec<u64> = items
+        .iter()
+        .map(|item| positive(Some(item)))
+        .collect::<Option<_>>()
+        .ok_or_else(not_numbers)?;
+    if chain.iter().collect::<HashSet<_>>().len() != chain.len() {
+        return Err(not_numbers());
+    }
+    if chain.contains(&issue) || chain.len() > MAX_ANCESTORS {
+        return Err(unusable("request.json's ancestors loop or are too many"));
+    }
+    Ok(chain)
+}
+
+// --- JSON -------------------------------------------------------------------
+
+/// The value of `key` in `value`, when `value` is an object holding it.
+fn get<'a>(value: &'a Json, key: &str) -> Option<&'a Json> {
+    match value {
+        Json::Object(pairs) => pairs
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, item)| item),
+        _ => None,
+    }
+}
+
+/// `get` on an optional value.
+fn field<'a>(value: Option<&'a Json>, key: &str) -> Option<&'a Json> {
+    value.and_then(|value| get(value, key))
+}
+
+fn as_str(value: Option<&Json>) -> Option<&str> {
+    match value {
+        Some(Json::String(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// `value` when it is a positive JSON integer; a boolean or a float never is.
+fn positive(value: Option<&Json>) -> Option<u64> {
+    match value {
+        Some(Json::Int(number)) if *number > 0 => u64::try_from(*number).ok(),
+        Some(Json::UInt(number)) if *number > 0 => Some(*number),
+        _ => None,
+    }
+}
+
+/// `value` as text with CRLF and CR read as LF; absent or `null` is empty.
+fn text_of(value: Option<&Json>, place: &str) -> Result<String> {
+    match value {
+        None | Some(Json::Null) => Ok(String::new()),
+        Some(Json::String(text)) => Ok(text.replace("\r\n", "\n").replace('\r', "\n")),
+        Some(_) => Err(unusable(format!("{place} is not a string"))),
+    }
+}
+
+// --- responses --------------------------------------------------------------
+
+/// The saved responses: a directory, listed once.
+struct Responses {
+    dir: PathBuf,
+    entries: HashSet<OsString>,
+}
+
+impl Responses {
+    fn open(path: &Path) -> Result<Responses> {
+        // without a trailing slash, so a symbolic link is seen as one
+        let dir: PathBuf = path.components().collect();
+        let is_dir = fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir());
+        if !is_dir {
+            return Err(unusable(format!(
+                "the responses {} are not a directory",
+                dir.display()
+            )));
+        }
+        let entries = fs::read_dir(&dir)
+            .and_then(|listing| {
+                listing
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<std::io::Result<HashSet<_>>>()
+            })
+            .map_err(|error| {
+                unusable(format!(
+                    "cannot list the responses {}: {error}",
+                    dir.display()
+                ))
+            })?;
+        Ok(Responses { dir, entries })
+    }
+
+    /// The strict JSON of the response `name`.
+    fn load(&self, name: &str) -> Result<Json> {
+        let path = self.dir.join(name);
+        let linked = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !self.entries.contains(OsStr::new(name)) || linked {
+            return Err(unusable(format!(
+                "{} is missing or a symbolic link",
+                path.display()
+            )));
+        }
+        let bytes = fs::read(&path)
+            .map_err(|error| unusable(format!("cannot read {}: {error}", path.display())))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| unusable(format!("{} is not JSON: not UTF-8", path.display())))?;
+        json::read(&text)
+            .map_err(|error| unusable(format!("{} is not JSON: {error}", path.display())))
+    }
+
+    /// The comments of `number`, from its pages numbered 1 to k.
+    fn comments(&self, number: u64) -> Result<Vec<Json>> {
+        let prefix = format!("comments-{number}.");
+        let mut pages: Vec<Option<usize>> = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.to_str())
+            .filter_map(|name| name.strip_prefix(&prefix)?.strip_suffix(".json"))
+            .filter(|page| is_page(page))
+            .map(|page| page.parse::<usize>().ok())
+            .collect();
+        pages.sort_unstable();
+        let numbered = !pages.is_empty()
+            && pages
+                .iter()
+                .enumerate()
+                .all(|(index, page)| *page == Some(index + 1));
+        if !numbered {
+            let shown: Vec<String> = pages
+                .iter()
+                .map(|page| page.map_or_else(|| "?".to_owned(), |page| page.to_string()))
+                .collect();
+            return Err(unusable(format!(
+                "the comment pages of #{number} are not numbered 1 to k: [{}]",
+                shown.join(", ")
+            )));
+        }
+        let mut items = Vec::new();
+        for page in 1..=pages.len() {
+            let Json::Array(data) = self.load(&format!("comments-{number}.{page}.json"))? else {
+                return Err(unusable(format!(
+                    "comments of #{number} page {page} is not a list"
+                )));
+            };
+            let last = page == pages.len();
+            if (!last && data.len() != PER_PAGE) || (last && data.len() >= PER_PAGE) {
+                return Err(unusable(format!(
+                    "comments of #{number} page {page} has {} items: the listing is cut",
+                    data.len()
+                )));
+            }
+            items.extend(data);
+        }
+        Ok(items)
+    }
+}
+
+/// Whether `text` matches `[1-9][0-9]*`.
+fn is_page(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    matches!(bytes.next(), Some(b'1'..=b'9')) && bytes.all(|byte| byte.is_ascii_digit())
+}
+
+// --- trust --------------------------------------------------------------------
+
+/// `tracker.ingest.trusted.authors` at the base commit, in lower case.
+fn trusted_authors(cwd: &Path, base: &str) -> Result<HashSet<String>> {
+    let checkout = match GitStore::open_checkout(cwd) {
+        Ok(checkout) => checkout,
+        Err(GitError::NotInRepository(_)) => return Err(unusable("not in a repository")),
+        Err(error) => return Err(failure(&error)),
+    };
+    let store = checkout.store;
+    let base = checked_base(&store, base).map_err(|setup| setup_error(&setup, "--base"))?;
+    let bytes = store
+        .read_blob(&base, &RepoPath(CONFIG.as_bytes().to_vec()))
+        .map_err(|error| failure(&error))?
+        .ok_or_else(|| unusable(format!("no {CONFIG} at the base")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| unusable(format!("{CONFIG} at the base is not UTF-8")))?;
+    let config = load_repo_config(&text)
+        .map_err(|error| unusable(format!("{CONFIG} at the base: {error}")))?;
+    Ok(config
+        .trust()
+        .authors
+        .iter()
+        .map(|login| lower(&login.0))
+        .collect())
+}
+
+/// `user`'s login when a person: not of type `Bot` and no login ending in `[bot]`.
+fn person(user: Option<&Json>) -> Option<&str> {
+    let login = as_str(field(user, "login"))?;
+    let bot = as_str(field(user, "type")) == Some("Bot") || lower(login).ends_with("[bot]");
+    (!bot).then_some(login)
+}
+
+/// The owner of the first of `issues`: the nearest person, up the chain, who filed one.
+fn owner_of(issues: &[Json]) -> Option<&str> {
+    issues.iter().find_map(|data| person(get(data, "user")))
+}
+
+/// Whether `value`, as Python's `in` on a set of strings sees it, is one of `names`: an array
+/// or an object cannot be hashed, which is unusable input.
+fn one_of(value: Option<&Json>, names: &[&str], place: &str) -> Result<bool> {
+    match value {
+        Some(Json::String(text)) => Ok(names.contains(&text.as_str())),
+        Some(Json::Array(_) | Json::Object(_)) => Err(unusable(format!("{place} is not a name"))),
+        _ => Ok(false),
+    }
+}
+
+/// Whether the owner `login` is trusted, and why.
+fn owner_trust(
+    login: Option<&str>,
+    authors: &HashSet<String>,
+    responses: &Responses,
+) -> Result<(bool, &'static str)> {
+    let Some(login) = login else {
+        return Ok((false, "no person filed this issue or an ancestor above it"));
+    };
+    let folded = lower(login);
+    if authors.contains(&folded) {
+        return Ok((true, "in tracker.ingest.trusted.authors"));
+    }
+    let saved = responses.load(&format!("permission-{folded}.json"))?;
+    if saved == Json::Null {
+        return Ok((false, "no permission on the repository"));
+    }
+    if !matches!(saved, Json::Object(_)) {
+        return Err(unusable(format!(
+            "the saved permission of {login} is not an object"
+        )));
+    }
+    let place = format!("the saved permission of {login}");
+    let write = one_of(get(&saved, "permission"), &["admin", "write"], &place)?
+        || one_of(
+            get(&saved, "role_name"),
+            &["admin", "maintain", "write"],
+            &place,
+        )?;
+    Ok(if write {
+        (true, "write access or higher")
+    } else {
+        (false, "no write access")
+    })
+}
+
+// --- App logins ---------------------------------------------------------------
+
+/// The keeper's and the bee's logins, each read at the first comparison that needs it.
+struct Apps<'a> {
+    env: Env<'a>,
+    keeper: Option<String>,
+    bee: Option<String>,
+}
+
+impl Apps<'_> {
+    fn keeper(&mut self) -> Result<&str> {
+        if self.keeper.is_none() {
+            self.keeper = Some(app_login(
+                self.env,
+                "keeper",
+                "MSW_KEEPER_CONFIG",
+                AppConfig::keeper_path,
+            )?);
+        }
+        Ok(self.keeper.as_deref().unwrap_or_default())
+    }
+
+    fn bee(&mut self) -> Result<&str> {
+        if self.bee.is_none() {
+            self.bee = Some(app_login(
+                self.env,
+                "bee",
+                "MSW_APP_CONFIG",
+                AppConfig::default_path,
+            )?);
+        }
+        Ok(self.bee.as_deref().unwrap_or_default())
+    }
+}
+
+/// The `role`'s bot login, `<slug>[bot]`, from its config at `$variable` when set and non-empty,
+/// else at `under_home` of `$HOME`.
+fn app_login(
+    env: Env<'_>,
+    role: &str,
+    variable: &str,
+    under_home: fn(&Path) -> PathBuf,
+) -> Result<String> {
+    let set = |name: &str| env(name).filter(|value| !value.is_empty());
+    let path = match (set(variable), set("HOME")) {
+        (Some(path), _) => PathBuf::from(path),
+        (None, Some(home)) => under_home(Path::new(&home)),
+        (None, None) => {
+            return Err(unusable(format!(
+                "cannot find the {role}'s config: neither {variable} nor HOME is set"
+            )));
+        }
+    };
+    let config = AppConfig::load(&path).map_err(|error| {
+        unusable(format!(
+            "the {role}'s config: {error} (see README.md, Roles)"
+        ))
+    })?;
+    let usable = !config.slug.is_empty()
+        && config
+            .slug
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    if !usable {
+        return Err(unusable(format!(
+            "the {role}'s config {} has no usable slug ({}; see README.md, Roles)",
+            path.display(),
+            repr_str(&config.slug)
+        )));
+    }
+    Ok(config.bot_login().0)
+}
+
+/// Whether `created`, a time in GitHub's form, is before [`BEE_CUTOVER`].
+fn before_cutover(created: &str, url: &str) -> Result<bool> {
+    if !is_github_time(created) {
+        return Err(unusable(format!(
+            "the created_at of {url} is not a UTC time: {}",
+            repr_str(created)
+        )));
+    }
+    // two checked times in one fixed-width form order as their texts do
+    Ok(created < BEE_CUTOVER)
+}
+
+/// Whether `text` is `YYYY-MM-DDTHH:MM:SSZ`, zero-padded, naming a real second of a real day.
+fn is_github_time(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let shape = bytes.len() == 20
+        && bytes.iter().enumerate().all(|(at, byte)| match at {
+            4 | 7 => *byte == b'-',
+            10 => *byte == b'T',
+            13 | 16 => *byte == b':',
+            19 => *byte == b'Z',
+            _ => byte.is_ascii_digit(),
+        });
+    if !shape {
+        return false;
+    }
+    let number = |from: usize, to: usize| -> u32 {
+        bytes[from..to]
+            .iter()
+            .fold(0, |sum, byte| sum * 10 + u32::from(byte - b'0'))
+    };
+    let (year, month, day) = (number(0, 4), number(5, 7), number(8, 10));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year >= 1
+        && (1..=days).contains(&day)
+        && number(11, 13) <= 23
+        && number(14, 16) <= 59
+        && number(17, 19) <= 59
+}
+
+// --- bodies ---------------------------------------------------------------------
+
+/// Whether `body` holds the marker as a line of its own, trimmed of whitespace.
+fn has_marker(body: &str) -> bool {
+    body.split('\n').any(|line| py_strip(line) == MARKER)
+}
+
+/// The character and length of the fence run `line` opens with after at most three spaces.
+fn fence_run(line: &str) -> Option<(char, usize)> {
+    let indent = line.bytes().take_while(|byte| *byte == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let mark = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = rest.chars().take_while(|c| *c == mark).count();
+    (run >= 3).then_some((mark, run))
+}
+
+/// The level and text of the ATX heading `line` is, after at most three spaces: one to six `#`,
+/// then the end of the line or spaces and tabs and the text, without trailing spaces and tabs.
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let indent = line.bytes().take_while(|byte| *byte == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let level = rest.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let after = &rest[level..];
+    let blank = |c: char| c == ' ' || c == '\t';
+    if !after.is_empty() && !after.starts_with(blank) {
+        return None;
+    }
+    Some((level, after.trim_matches(blank)))
+}
+
+/// The sections of `body` under a heading starting with `Decision`, outside fences, in order,
+/// each running to the next heading of the same or a higher level.
+fn decision_sections(body: &str) -> Vec<String> {
+    let mut sections: Vec<Vec<&str>> = Vec::new();
+    let mut current: Option<Vec<&str>> = None;
+    let mut level = 0;
+    let mut fence: Option<(char, usize)> = None;
+    for line in body.split('\n') {
+        let opened = fence_run(line);
+        if let Some((mark, length)) = fence {
+            if let Some((closing, run)) = opened
+                && closing == mark
+                && run >= length
+                && py_strip(line).trim_start_matches(mark).is_empty()
+            {
+                fence = None;
+            }
+            if let Some(section) = current.as_mut() {
+                section.push(line);
+            }
+            continue;
+        }
+        if opened.is_some() {
+            fence = opened;
+            if let Some(section) = current.as_mut() {
+                section.push(line);
+            }
+            continue;
+        }
+        if let Some((depth, text)) = heading(line) {
+            if current.is_some() && depth <= level {
+                sections.extend(current.take());
+            }
+            if current.is_none() && text.starts_with("Decision") {
+                current = Some(vec![line]);
+                level = depth;
+                continue;
+            }
+        }
+        if let Some(section) = current.as_mut() {
+            section.push(line);
+        }
+    }
+    sections.extend(current);
+    sections
+        .iter()
+        .map(|lines| lines.join("\n").trim_matches('\n').to_owned())
+        .collect()
+}
+
+/// `text`'s lines, each after `> ` without trailing whitespace, or a lone `>` when blank.
+fn quoted(text: &str) -> Vec<String> {
+    text.split('\n')
+        .map(|line| {
+            if py_strip(line).is_empty() {
+                ">".to_owned()
+            } else {
+                format!("> {}", py_rstrip(line))
+            }
+        })
+        .collect()
+}
+
+/// The words of `text`, split on Python's whitespace, joined by single spaces.
+fn one_line(text: &str) -> String {
+    text.split(is_py_space)
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The saved `lastEditedAt` of `number`'s body, or `none`.
+fn body_edited(responses: &Responses, number: u64) -> Result<String> {
+    let name = format!("edited-{number}.json");
+    let data = responses.load(&name)?;
+    let edited = field(
+        field(field(get(&data, "data"), "repository"), "issue"),
+        "lastEditedAt",
+    )
+    .ok_or_else(|| unusable(format!("{name} is not a lastEditedAt response")))?;
+    match edited {
+        Json::Null => Ok("none".to_owned()),
+        Json::String(time)
+            if !time.is_empty()
+                && time
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || b"T:Z.+-".contains(&byte)) =>
+        {
+            Ok(time.clone())
+        }
+        _ => Err(unusable(format!("{name} holds no time"))),
+    }
+}
+
+// --- decisions ------------------------------------------------------------------
+
+/// A comment that counts as a decision.
+struct Comment {
+    created: String,
+    id: u64,
+    login: String,
+    via: &'static str,
+    edited: String,
+    url: String,
+    body: String,
+}
+
+/// The decisions among `number`'s `comments`, by created_at and id.
+fn comment_decisions(
+    number: u64,
+    comments: &[Json],
+    owner: Option<&str>,
+    trusted: bool,
+    authors: &HashSet<String>,
+    apps: &mut Apps<'_>,
+) -> Result<Vec<Comment>> {
+    let mut found = Vec::new();
+    for item in comments {
+        if !matches!(item, Json::Object(_)) {
+            return Err(unusable(format!("a comment of #{number} is not an object")));
+        }
+        let (Some(url), Some(created), Some(id)) = (
+            as_str(get(item, "html_url")),
+            as_str(get(item, "created_at")),
+            positive(get(item, "id")),
+        ) else {
+            return Err(unusable(format!(
+                "a comment of #{number} has no html_url, created_at or id"
+            )));
+        };
+        let updated = match get(item, "updated_at") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(time)) => Some(time.as_str()),
+            Some(_) => return Err(unusable(format!("the updated_at of {url} is not a string"))),
+        };
+        let user = get(item, "user");
+        let body = text_of(get(item, "body"), &format!("the body of {url}"))?;
+        let login = match user
+            .filter(|user| matches!(user, Json::Object(_)))
+            .and_then(|user| get(user, "login"))
+        {
+            None | Some(Json::Null) => continue,
+            Some(Json::String(login)) => login.as_str(),
+            Some(_) => return Err(unusable(format!("{url} has an unreadable author"))),
+        };
+        let via = if has_marker(&body) && marker_steer(apps, login, created, url)? {
+            "marker"
+        } else if person(user).is_none() {
+            continue;
+        } else if authors.contains(&lower(login))
+            || (trusted && owner.is_some_and(|owner| lower(owner) == lower(login)))
+        {
+            "account"
+        } else {
+            continue;
+        };
+        let edited = match updated {
+            Some(time) if time != created => time.to_owned(),
+            _ => "none".to_owned(),
+        };
+        found.push(Comment {
+            created: created.to_owned(),
+            id,
+            login: login.to_owned(),
+            via,
+            edited,
+            url: url.to_owned(),
+            body,
+        });
+    }
+    found.sort_by(|a, b| (a.created.as_str(), a.id).cmp(&(b.created.as_str(), b.id)));
+    Ok(found)
+}
+
+/// Whether a marker comment by `login` counts: the keeper's, or the bee's before the cut-over.
+fn marker_steer(apps: &mut Apps<'_>, login: &str, created: &str, url: &str) -> Result<bool> {
+    if login == apps.keeper()? {
+        return Ok(true);
+    }
+    Ok(before_cutover(created, url)? && login == apps.bee()?)
+}
+
+// --- render -----------------------------------------------------------------------
+
+/// The ancestors' issues, each checked.
+fn load_issues(chain: &[u64], responses: &Responses) -> Result<Vec<Json>> {
+    chain
+        .iter()
+        .map(|&number| {
+            let data = responses.load(&format!("issue-{number}.json"))?;
+            if !matches!(data, Json::Object(_)) || positive(get(&data, "number")) != Some(number) {
+                return Err(unusable(format!(
+                    "issue-{number}.json is not issue #{number}"
+                )));
+            }
+            let named = ["title", "html_url", "created_at"]
+                .iter()
+                .all(|key| as_str(get(&data, key)).is_some());
+            if !named {
+                return Err(unusable(format!(
+                    "issue #{number} has no title, html_url or created_at"
+                )));
+            }
+            Ok(data)
+        })
+        .collect()
+}
+
+/// The text of `ancestors.md` for `issue` and its `chain`.
+fn render(
+    issue: u64,
+    chain: &[u64],
+    responses: &Responses,
+    authors: &HashSet<String>,
+    apps: &mut Apps<'_>,
+) -> Result<String> {
+    let issues = load_issues(chain, responses)?;
+    let mut lines: Vec<String> = vec![format!("# Ancestor decisions: #{issue}"), String::new()];
+    if chain.is_empty() {
+        lines.push(format!("#{issue} has no ancestors."));
+        return Ok(lines.join("\n") + "\n");
+    }
+    let names: Vec<String> = chain.iter().map(|number| format!("#{number}")).collect();
+    lines.push(format!(
+        "The ancestors of #{issue}, nearest first: {}.",
+        names.join(", then ")
+    ));
+    lines.push(String::new());
+    for (index, (&number, data)) in chain.iter().zip(&issues).enumerate() {
+        let owner = owner_of(&issues[index..]);
+        let (trusted, why) = owner_trust(owner, authors, responses)?;
+        let text = |key: &str| as_str(get(data, key)).unwrap_or_default();
+        let url = text("html_url");
+        let author = as_str(field(get(data, "user"), "login")).unwrap_or("ghost");
+        lines.extend([
+            format!("## #{number} {}", one_line(text("title"))),
+            String::new(),
+            format!("- URL: {url}"),
+            format!(
+                "- Owner: {}, {} ({why})",
+                owner.filter(|owner| !owner.is_empty()).unwrap_or("none"),
+                if trusted { "trusted" } else { "not trusted" }
+            ),
+            String::new(),
+        ]);
+        let mut count = 0;
+        if trusted {
+            let body = text_of(get(data, "body"), &format!("the body of #{number}"))?;
+            for section in decision_sections(&body) {
+                count += 1;
+                let edited = body_edited(responses, number)?;
+                lines.extend([
+                    format!("### Decision {count}"),
+                    String::new(),
+                    format!("- Kind: issue body section; author: {author}; via: issue body"),
+                    format!(
+                        "- Time: {} (the issue's created_at); edited: {edited} (the body's lastEditedAt)",
+                        text("created_at")
+                    ),
+                    format!("- URL: {url}"),
+                    String::new(),
+                ]);
+                lines.extend(quoted(&section));
+                lines.push(String::new());
+            }
+        }
+        let comments = responses.comments(number)?;
+        for comment in comment_decisions(number, &comments, owner, trusted, authors, apps)? {
+            count += 1;
+            lines.extend([
+                format!("### Decision {count}"),
+                String::new(),
+                format!(
+                    "- Kind: comment; author: {}; via: {}",
+                    comment.login, comment.via
+                ),
+                format!("- Time: {}; edited: {}", comment.created, comment.edited),
+                format!("- URL: {}", comment.url),
+                String::new(),
+            ]);
+            lines.extend(quoted(comment.body.trim_matches('\n')));
+            lines.push(String::new());
+        }
+        if count == 0 {
+            lines.push("No decisions.".to_owned());
+            lines.push(String::new());
+        }
+    }
+    Ok(lines.join("\n").trim_end_matches('\n').to_owned() + "\n")
+}
+
+/// Writes `text` to `path` atomically, with mode 0644.
+fn write_output(path: &Path, text: &str) -> Result<()> {
+    atomic_write::write(path, text.as_bytes())
+        .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(0o644)))
+        .map_err(|error| unusable(format!("cannot write {OUTPUT}: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headings_follow_the_scripts_pattern() {
+        assert_eq!(heading("## Decision"), Some((2, "Decision")));
+        assert_eq!(heading("   #\tDecision 2 \t"), Some((1, "Decision 2")));
+        assert_eq!(heading("#"), Some((1, "")));
+        assert_eq!(heading("###   "), Some((3, "")));
+        assert_eq!(heading("    # Decision"), None);
+        assert_eq!(heading("####### Decision"), None);
+        assert_eq!(heading("#Decision"), None);
+    }
+
+    #[test]
+    fn fences_open_after_at_most_three_spaces() {
+        assert_eq!(fence_run("```json"), Some(('`', 3)));
+        assert_eq!(fence_run("   ~~~~"), Some(('~', 4)));
+        assert_eq!(fence_run("    ```"), None);
+        assert_eq!(fence_run("``"), None);
+    }
+
+    #[test]
+    fn github_times_only() {
+        assert!(is_github_time("2026-11-30T23:59:59Z"));
+        assert!(is_github_time("2024-02-29T00:00:00Z"));
+        for bad in [
+            "2026-1-30T23:59:59Z",
+            "2026-11-30t23:59:59Z",
+            "2026-11-30T23:59:59z",
+            "2026-11-30T23:59:60Z",
+            "2026-11-31T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "0000-01-01T00:00:00Z",
+            "2026-11-30T24:00:00Z",
+            "2026-11-30 23:59:59Z",
+        ] {
+            assert!(!is_github_time(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn one_line_and_quotes_use_python_whitespace() {
+        assert_eq!(one_line(" a\u{1c}b\t c "), "a b c");
+        assert_eq!(quoted("x \u{1f}\n\u{1d}\n y"), ["> x", ">", ">  y"]);
+    }
+}

@@ -12,6 +12,7 @@ use mintswarm_github::GITHUB_API;
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
+use mintswarm_runner::tool::ancestor_decisions;
 use mintswarm_runner::tool::field;
 use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::report_gates;
@@ -263,6 +264,18 @@ enum Tool {
         override_usage = "mintswarm-runner tool ship --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]"
     )]
     Ship {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Write the decisions recorded on an issue's ancestors to .mintswarm/job/inputs/ancestors.md
+    /// from saved GitHub responses: the port of `github/ancestor-decisions.py assemble`
+    #[command(
+        name = "ancestor-decisions",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base REF"
+    )]
+    AncestorDecisions {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -552,6 +565,16 @@ fn main() -> ExitCode {
                 &cwd,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::AncestorDecisions { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            ancestor_decisions::run(
+                &argv,
+                &cwd,
+                &|name| std::env::var_os(name),
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
