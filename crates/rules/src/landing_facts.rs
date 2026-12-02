@@ -44,7 +44,7 @@ use crate::binding::digest;
 use crate::exit::Unusable;
 use crate::json::{self, Style};
 use crate::markdown::py_strip;
-use crate::plan_decision::envelope::envelope_problems;
+use crate::plan_decision::envelope::{self, envelope_problems};
 use crate::py::{repr, repr_str};
 
 pub use rounds::{KeptRounds, RoundEntry};
@@ -875,14 +875,14 @@ fn build_approval(inputs: &Inputs<'_>) -> Result<Approval, Unusable> {
     )?;
     let assessment = match (&args.assessment, inputs.assessment) {
         (Some(path), Some(bytes)) => {
-            let envelope = std::str::from_utf8(bytes)
+            let read = std::str::from_utf8(bytes)
                 .ok()
-                .and_then(|text| envelope_problems(text).ok());
+                .and_then(|text| envelope_problems(text, &envelope::PLAN).ok());
             Some(AssessmentRef {
                 path: path.clone(),
                 sha256: digest(bytes),
-                confidence: envelope.as_ref().map(|e| e.confidence),
-                band: envelope.as_ref().map(|e| e.band),
+                confidence: read.as_ref().map(|e| e.confidence),
+                band: read.as_ref().map(|e| e.band),
             })
         }
         _ => None,
