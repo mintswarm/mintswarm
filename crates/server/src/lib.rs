@@ -4,9 +4,11 @@
 //! file, one JSON line per delivery. [`check`] holds the live checks of the plane's own files,
 //! which the `check` subcommand runs on the files given as arguments. [`token`] mints an
 //! installation token for one repository as the bee or the keeper, which the `token` subcommand
-//! prints alone on stdout.
+//! prints alone on stdout. [`comment`] posts a body from a file as one comment as the keeper,
+//! which the `comment` subcommand does, printing the comment's URL.
 
 pub mod check;
+pub mod comment;
 pub mod serve;
 pub mod token;
 pub mod webhooks;

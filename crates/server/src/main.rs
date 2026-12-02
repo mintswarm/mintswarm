@@ -14,6 +14,7 @@ use mintswarm_core::{migrations, plane};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{GITHUB_API, KeyStore, KeyStoreEnv, RetryPolicy, Tools};
 use mintswarm_server::check;
+use mintswarm_server::comment;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::token;
 use mintswarm_server::webhooks::{
@@ -47,6 +48,11 @@ enum Command {
     /// print it alone on stdout: exit 0 with the token, 2 when refused before GitHub is reached,
     /// 1 when reaching GitHub fails, GitHub refuses, or the token cannot be written to stdout
     Token(TokenArgs),
+    /// Post a UTF-8 body from a file as one comment as the keeper (MSW_KEEPER_CONFIG, refused
+    /// the bee's config), minting its token in process, and print the comment's URL: exit 0 with
+    /// the URL, 2 for a bad argument, an unusable body file or a refusal before GitHub is
+    /// reached, 1 for anything else
+    Comment(CommentArgs),
 }
 
 /// The default path of the plane's settings, in the current directory.
@@ -174,6 +180,37 @@ struct TokenArgs {
     /// '{"contents":"write","issues":"read"}'
     #[arg(long, value_name = "JSON")]
     permissions: String,
+}
+
+/// The `comment` options.
+#[derive(Debug, Args)]
+struct CommentArgs {
+    /// The repository the issue or pull request is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The issue or pull request number
+    #[arg(long, value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    issue: u64,
+    /// The file holding the comment's body, UTF-8 and not blank
+    #[arg(long, value_name = "PATH")]
+    body_file: PathBuf,
+    /// The marker line that opens the body, unless its first line already is it
+    #[arg(long, value_enum)]
+    marker: Option<MarkerArg>,
+}
+
+/// The markers `comment` can open a body with.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum MarkerArg {
+    Steer,
+}
+
+impl From<MarkerArg> for comment::Marker {
+    fn from(marker: MarkerArg) -> Self {
+        match marker {
+            MarkerArg::Steer => Self::Steer,
+        }
+    }
 }
 
 /// The Apps a token can be minted as.
@@ -308,7 +345,38 @@ fn main() -> ExitCode {
         Command::Webhooks(args) => exit_code("webhooks", run_webhooks(&args)),
         Command::Check(args) => run_check(args),
         Command::Token(args) => run_token(args),
+        Command::Comment(args) => run_comment(args),
     }
+}
+
+/// Runs `comment` against GitHub's API with the process's environment: the comment's URL on
+/// stdout and exit 0, or one line on stderr and exit 2 for a refusal before GitHub is reached, 1
+/// for anything else.
+fn run_comment(args: CommentArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server comment: cannot start the runtime");
+        return ExitCode::from(comment::REFUSED);
+    };
+    let request = comment::Request {
+        repo: args.repo,
+        issue: args.issue,
+        body_file: args.body_file,
+        marker: args.marker.map(Into::into),
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(comment::run(
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
 }
 
 /// Runs `token` against GitHub's API with the process's environment: the token alone on stdout

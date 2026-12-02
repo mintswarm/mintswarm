@@ -66,7 +66,7 @@ pub async fn run(
         Ok(()) => 0,
         Err(error) => {
             // Nothing more can be done when stderr fails too; the exit code still says it.
-            let _ = writeln!(stderr, "{}", error_line(&error));
+            let _ = writeln!(stderr, "{}", error_line("token", &error));
             error.exit_code()
         }
     }
@@ -100,15 +100,15 @@ async fn mint(
 }
 
 /// `OWNER/NAME` split in two, each part non-empty; `None` for anything else.
-fn split_repo(repo: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_repo(repo: &str) -> Option<(&str, &str)> {
     let (owner, name) = repo.split_once('/')?;
     (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then_some((owner, name))
 }
 
-/// `mintswarm-server token: ` and the error's text, each source in its chain appended after
+/// `mintswarm-server <command>: ` and the error's text, each source in its chain appended after
 /// `: ` unless its text already ends the line, on one line.
-fn error_line(error: &(dyn Error + 'static)) -> String {
-    let mut line = format!("mintswarm-server token: {error}");
+pub(crate) fn error_line(command: &str, error: &(dyn Error + 'static)) -> String {
+    let mut line = format!("mintswarm-server {command}: {error}");
     let mut source = error.source();
     while let Some(cause) = source {
         let text = cause.to_string();
