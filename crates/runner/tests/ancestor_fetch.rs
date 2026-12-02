@@ -29,7 +29,8 @@
 //! names. Beyond the self-test, `without_token_exits_2_and_sends_nothing`,
 //! `fetch_runs_no_dogfood_script` and `fetch_leaves_ancestors_md_alone` check the token rule,
 //! that no script under `.mintswarm/dogfood/` runs, and that fetch never touches
-//! `.mintswarm/job/inputs/ancestors.md`.
+//! `.mintswarm/job/inputs/ancestors.md`; `assemble_reads_what_fetch_saves` runs assemble on
+//! what fetch saved, as the self-test's assemble cases do, with a trailing empty comment page.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -305,18 +306,24 @@ impl Fixture {
     /// Runs `tool ancestor-decisions` with `args`, with `token` as `MSW_TOKEN` and nothing else
     /// in the environment.
     async fn run(&self, args: &[&str], token: Option<&str>) -> Ran {
+        let vars: Vec<(&str, OsString)> = token
+            .map(|token| ("MSW_TOKEN", OsString::from(token)))
+            .into_iter()
+            .collect();
+        self.run_with(args, &vars).await
+    }
+
+    /// Runs `tool ancestor-decisions` with `args` and `vars` as the only environment.
+    async fn run_with(&self, args: &[&str], vars: &[(&str, OsString)]) -> Ran {
         let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let token = token.map(OsString::from);
+        let vars: BTreeMap<String, OsString> = vars
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect();
         let cwd = self.cwd();
         let base = self.responder.base.clone();
         tokio::task::spawn_blocking(move || {
-            let env = |name: &str| {
-                if name == "MSW_TOKEN" {
-                    token.clone()
-                } else {
-                    None
-                }
-            };
+            let env = |name: &str| vars.get(name).cloned();
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let outcome = ancestor_decisions::run(&argv, &cwd, &env, &base, &mut out, &mut err);
             Ran {
@@ -761,4 +768,125 @@ fn every_fetch_case_has_a_test() {
             "the self-test case mapped to {name} has no test"
         );
     }
+}
+
+/// Runs git in `dir` with a fixed identity and none of the caller's configuration.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// The repository config assemble reads at the base: `zmij` a trusted author.
+const CONFIG: &str = "tracker:
+  ingest:
+    trusted:
+      labels: [mintswarm]
+      authors: [zmij]
+    match: any
+components:
+  runner:
+    paths: [\"crates/runner/**\"]
+pipeline:
+  plan:
+    approval:
+      mode: human
+      limits: { files: 10, lines: 500, new_files: 3 }
+  landing:
+    mode: human
+    footprint: { lines_factor: 1.5 }
+";
+
+/// An App config with `slug`, every field a real one has.
+fn app_config(slug: &str) -> String {
+    json!({
+        "app_id": 1,
+        "slug": slug,
+        "client_id": "Iv1.fixture",
+        "keychain_service": "mintswarm-fixture",
+        "bot_user_id": 7,
+    })
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn assemble_reads_what_fetch_saves() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.cwd();
+    git(&cwd, &["-c", "init.defaultBranch=master", "init", "-q"]);
+    let config = cwd.join(".mintswarm/config.yaml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, CONFIG).unwrap();
+    git(&cwd, &["add", ".mintswarm/config.yaml"]);
+    git(&cwd, &["commit", "-q", "-m", "config"]);
+    let base = git(&cwd, &["rev-parse", "HEAD"]);
+    let apps = fixture.dir.path().join("apps");
+    fs::create_dir_all(&apps).unwrap();
+    fs::write(apps.join("keeper.json"), app_config("acme-keeper")).unwrap();
+    fs::write(apps.join("bee.json"), app_config("acme-bee")).unwrap();
+    // #548 holds exactly 100 comments, so its listing ends with an empty second page
+    let steps = world(94, step(permission_path("dana"), &permission("write")));
+    assert!(expected_paths(&steps).contains(&page_path(548, 2).as_str()));
+    fixture.fetched(&steps).await;
+    let page2 = fs::read_to_string(fixture.responses().join("comments-548.2.json")).unwrap();
+    assert_eq!(page2, "[]\n");
+    let ran = fixture
+        .run_with(
+            &[
+                "assemble",
+                "--responses",
+                RESPONSES,
+                "--issue",
+                "568",
+                "--base",
+                &base,
+            ],
+            &[
+                ("MSW_KEEPER_CONFIG", apps.join("keeper.json").into()),
+                ("MSW_APP_CONFIG", apps.join("bee.json").into()),
+                ("HOME", fixture.dir.path().join("home").into()),
+            ],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let text = fs::read_to_string(cwd.join(OUTPUT)).unwrap();
+    assert!(text.starts_with("# Ancestor decisions: #568\n"), "{text}");
+    assert!(
+        text.contains("The ancestors of #568, nearest first: #548, then #3."),
+        "{text}"
+    );
+    assert!(text.contains("\n## #548 Approvals\n"), "{text}");
+    assert!(text.contains("\n## #3 Design\n"), "{text}");
+    // the owners' trust comes from the trusted authors and from #3's saved permission
+    assert!(
+        text.contains("- Owner: zmij, trusted (in tracker.ingest.trusted.authors)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- Owner: dana, trusted (write access or higher)"),
+        "{text}"
+    );
+    // #3's body section carries the lastEditedAt fetch saved
+    assert!(
+        text.contains("edited: 2026-11-28T09:00:00Z (the body's lastEditedAt)"),
+        "{text}"
+    );
+    assert!(text.contains("> An approval stands."), "{text}");
 }
