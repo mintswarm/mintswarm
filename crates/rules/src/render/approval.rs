@@ -327,7 +327,7 @@ fn assessed_rows(out: &mut String, packages: &[String], assessed: &Assessed<'_>)
         (LayerStatus::Usable, Some(band), Some(confidence)) => format!(
             "- **Confidence: {} · {confidence}**{}{link}: {}",
             band_name(band),
-            requires_maintainer(judgement, &AUTHORITY_TRIGGERS),
+            requires_maintainer(judgement.into(), &AUTHORITY_TRIGGERS),
             reason_text(judgement.reasons.first().map_or("", String::as_str))
         ),
         _ => format!("- **Confidence: unusable**{link}"),

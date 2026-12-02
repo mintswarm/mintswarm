@@ -2,7 +2,8 @@
 //! their rows, as `comment`, `shadow_comment` and their helpers write them.
 
 use mintswarm_domain::records::{
-    Decision, DecisionRecord, FloorLayer, Json, JudgementLayer, LayerStatus, Verdict,
+    Band, Decision, DecisionRecord, Doubt, FloorLayer, Json, JudgementLayer, LandingJudgementLayer,
+    LayerStatus, Verdict,
 };
 
 use super::decision::PENDING_DECISION;
@@ -30,9 +31,53 @@ pub fn floor_line(layer: &FloorLayer) -> String {
     }
 }
 
+/// The fields of a judgement layer the Confidence, Hard triggers and Doubt rows read, borrowed
+/// from the plan decision's layer or the landing decision's, so both comments render them alike.
+#[derive(Clone, Copy, Debug)]
+pub struct JudgementView<'a> {
+    /// `usable`, `unusable` or `not-run`.
+    pub status: LayerStatus,
+    /// The envelope's band.
+    pub band: Option<Band>,
+    /// The envelope's confidence.
+    pub confidence: Option<u32>,
+    /// The envelope's hard triggers, of either kind.
+    pub hard_triggers: &'a [String],
+    /// The envelope's doubts.
+    pub doubts: &'a [Doubt],
+    /// The envelope's reason as its only entry.
+    pub reasons: &'a [String],
+}
+
+impl<'a> From<&'a JudgementLayer> for JudgementView<'a> {
+    fn from(layer: &'a JudgementLayer) -> Self {
+        Self {
+            status: layer.status,
+            band: layer.band,
+            confidence: layer.confidence,
+            hard_triggers: &layer.hard_triggers,
+            doubts: &layer.doubts,
+            reasons: &layer.reasons,
+        }
+    }
+}
+
+impl<'a> From<&'a LandingJudgementLayer> for JudgementView<'a> {
+    fn from(layer: &'a LandingJudgementLayer) -> Self {
+        Self {
+            status: layer.status,
+            band: layer.band,
+            confidence: layer.confidence,
+            hard_triggers: &layer.hard_triggers,
+            doubts: &layer.doubts,
+            reasons: &layer.reasons,
+        }
+    }
+}
+
 /// ` · requires the maintainer: ` and the triggers of the `authority` set the layer lists, in code
 /// spans; empty when it lists none.
-pub(crate) fn requires_maintainer(layer: &JudgementLayer, authority: &[&str]) -> String {
+pub(crate) fn requires_maintainer(layer: JudgementView<'_>, authority: &[&str]) -> String {
     let listed = code_list(
         layer
             .hard_triggers
@@ -49,7 +94,11 @@ pub(crate) fn requires_maintainer(layer: &JudgementLayer, authority: &[&str]) ->
 
 /// The band and score, then ` · requires the maintainer: …` for the triggers of the `authority`
 /// set listed, the threshold and the reason; or `unusable` with the threshold.
-pub fn confidence_line(layer: &JudgementLayer, min_confidence: u32, authority: &[&str]) -> String {
+pub fn confidence_line(
+    layer: JudgementView<'_>,
+    min_confidence: u32,
+    authority: &[&str],
+) -> String {
     let (LayerStatus::Usable, Some(band), Some(confidence)) =
         (layer.status, layer.band, layer.confidence)
     else {
@@ -67,7 +116,7 @@ pub fn confidence_line(layer: &JudgementLayer, min_confidence: u32, authority: &
 /// The Confidence, Hard triggers and Doubt rows; `suffix` follows the Confidence row. The
 /// Hard triggers row lists the triggers outside the `authority` set.
 pub fn judgement_rows(
-    layer: &JudgementLayer,
+    layer: JudgementView<'_>,
     min_confidence: u32,
     suffix: &str,
     authority: &[&str],
@@ -92,7 +141,7 @@ pub fn judgement_rows(
         triggers
     };
     rows.push(format!("- **Hard triggers:** {triggers}"));
-    for doubt in &layer.doubts {
+    for doubt in layer.doubts {
         rows.push(format!(
             "- **Doubt:** {}; if wrong: {}; resolved by: {}",
             span(&doubt.statement),
@@ -272,7 +321,7 @@ pub fn comment(record: &DecisionRecord, packages: &[String], glossary: &[String]
         ));
     } else {
         lines.extend(judgement_rows(
-            judgement,
+            judgement.into(),
             record.min_confidence,
             "",
             &AUTHORITY_TRIGGERS,
@@ -392,7 +441,7 @@ pub fn shadow_comment(
         format!("- **Assess:** stage `assess`, {assess}"),
     ];
     lines.extend(judgement_rows(
-        judgement,
+        judgement.into(),
         record.min_confidence,
         &suffix,
         &AUTHORITY_TRIGGERS,
