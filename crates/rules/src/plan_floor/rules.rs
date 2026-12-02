@@ -252,10 +252,13 @@ pub fn evaluate(
         .files
         .iter()
         .any(|path| !matching(&view.non_production, path, false).is_empty());
-    let (lines_label, lines) = if split {
-        ("production_lines", footprint.production_lines)
+    // The limit counts production_lines, which a footprint without them sets to estimated_lines;
+    // the reason names them so when they differ or a declared path is non-production.
+    let lines = footprint.production_lines;
+    let lines_label = if split || lines < footprint.estimated_lines {
+        "production_lines"
     } else {
-        ("lines", footprint.estimated_lines)
+        "lines"
     };
     for (name, key, label, value) in [
         (

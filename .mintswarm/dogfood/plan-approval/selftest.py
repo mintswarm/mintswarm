@@ -117,11 +117,13 @@ Checks:
   --issue-document; `cli` at `dropped`, `api` (`feat(api)!:`), `docs`,
   `core` and `core,web` (both scoped by `feat(core,web):`) and `docs,web`
   with the header in another order are clean;
-- production lines: an eight-key footprint with a fixture among its files
-  is measured by production_lines, clean at the lines limit and a hit one
-  over, whatever estimated_lines; without a non-production file it is
-  measured by estimated_lines; production_lines above estimated_lines,
-  negative or `true` is a `footprint` hit;
+- production lines: an eight-key footprint is measured by production_lines,
+  clean at the lines limit and a hit one over, whatever estimated_lines,
+  with a fixture among its files or without a non-production file; the hit
+  names production_lines when they are below estimated_lines or a file is
+  non-production, and lines when they equal estimated_lines without one;
+  production_lines above estimated_lines, negative or `true` is a
+  `footprint` hit;
 - dependency screen, with records shaped as dependencies/screen.py writes
   them: no packages with no record or with an empty one, and a package
   screened without a disqualifier but with alarming evidence (a large size,
@@ -1268,10 +1270,24 @@ def check_production_lines(r: Runner, limits: dict) -> None:
         only=True,
         reasons=[f"production_lines is {n + 1}, over the limit of {n}"],
     )
+    expect_clean(
+        r,
+        "no non-production file, production lines at the limit",
+        eight_keys(n, estimated_lines=2000),
+        ["limit-lines"],
+    )
     expect_hit(
         r,
-        "no non-production file",
-        eight_keys(1, estimated_lines=n + 1),
+        "no non-production file, production lines one over",
+        eight_keys(n + 1, estimated_lines=2000),
+        "limit-lines",
+        only=True,
+        reasons=[f"production_lines is {n + 1}, over the limit of {n}"],
+    )
+    expect_hit(
+        r,
+        "no non-production file, production lines equal to estimated_lines",
+        eight_keys(n + 1, estimated_lines=n + 1),
         "limit-lines",
         only=True,
         reasons=[f"lines is {n + 1}, over the limit of {n}"],

@@ -208,6 +208,55 @@ fn given<'r>(runs: &'r [Run], names: &[&str]) -> Vec<&'r Run> {
         .collect()
 }
 
+/// `bundle` with its plan's footprint replaced by one that declares only `docs/guide.md`, with
+/// `estimated_lines` and `production_lines`.
+fn with_lines(bundle: &Bundle, estimated: u64, production: u64) -> Bundle {
+    let text = String::from_utf8(bundle.plan.bytes.clone()).expect("a UTF-8 plan");
+    let (head, rest) = text.split_once("```json\n").expect("a footprint block");
+    let (_, tail) = rest
+        .split_once("\n```\n")
+        .expect("a closed footprint block");
+    let footprint = format!(
+        "{{\n  \"footprint\": {{\n    \"files\": [\"docs/guide.md\"],\n    \"new_files\": [],\n    \
+         \"estimated_lines\": {estimated},\n    \"production_lines\": {production},\n    \
+         \"new_dependencies\": [],\n    \"external_steps\": [],\n    \"gate_changes\": [],\n    \
+         \"overridden_assumptions\": []\n  }}\n}}"
+    );
+    Bundle {
+        plan: Item::new(
+            &bundle.plan.path,
+            format!("{head}```json\n{footprint}\n```\n{tail}").into_bytes(),
+        ),
+        ..bundle.clone()
+    }
+}
+
+#[test]
+fn limit_lines_reads_production_lines_without_a_non_production_path() {
+    let runs = runs();
+    let clean = runs
+        .iter()
+        .find(|run| {
+            run.exit == 0
+                && run.bundle.components == ["docs"]
+                && run.bundle.plan_record.is_none()
+                && run.bundle.analysis_record.is_none()
+        })
+        .expect("a captured clean docs run");
+    assert_eq!(
+        reasons(&with_lines(&clean.bundle, 2000, 300), "limit-lines"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        reasons(&with_lines(&clean.bundle, 2000, 301), "limit-lines"),
+        ["production_lines is 301, over the limit of 300"]
+    );
+    assert_eq!(
+        reasons(&with_lines(&clean.bundle, 301, 301), "limit-lines"),
+        ["lines is 301, over the limit of 300"]
+    );
+}
+
 #[test]
 fn component_scope_names_the_components() {
     let runs = runs();

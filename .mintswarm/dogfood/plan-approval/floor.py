@@ -147,9 +147,11 @@ new dependency's `manifest`.
   no-component               a declared path is in no component's paths and
                              not in `shared`
   limit-files                len(files) is over limits.files
-  limit-lines                production_lines, when a path in `files`
-                             matches `non_production`, or else
-                             estimated_lines is over limits.lines
+  limit-lines                production_lines (which leave out comment-only
+                             lines) is over limits.lines; the reason names
+                             them production_lines when they are below
+                             estimated_lines or a path in `files` matches
+                             `non_production`, and lines otherwise
   limit-new-files            len(new_files) is over limits.new_files
   dependency-screen          new_dependencies is not empty and no --screen
                              is given; or the screen record is not usable
@@ -1330,7 +1332,8 @@ def evaluate(footprint: dict, components: list, cfg: dict, screen=None) -> list:
     limits = cfg["limits"]
     sources = cfg.get("limit_sources", {})
     split = any(matching(cfg["non_production"], path) for path in footprint["files"])
-    lines = ("production_lines", footprint["production_lines"]) if split else ("lines", footprint["estimated_lines"])
+    production = footprint["production_lines"]
+    lines = ("production_lines" if split or production < footprint["estimated_lines"] else "lines", production)
     for name, key, label, value in (
         ("limit-files", "files", "files", len(footprint["files"])),
         ("limit-lines", "lines", lines[0], lines[1]),
