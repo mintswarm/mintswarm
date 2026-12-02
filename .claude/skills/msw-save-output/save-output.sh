@@ -29,7 +29,9 @@ msw_fetch
 case "$kind" in
 analysis)
     msw_publish "$issue" "Analysis" "$job/outputs/analysis.md"
-    if name="$(python3 -I "$MSW_GITHUB/msw-state.py" short-title read "$job/outputs/analysis.md")"; then
+    # short-title read prints `short title: NAME`; the field takes the bare NAME.
+    if name="$(python3 -I "$MSW_GITHUB/msw-state.py" short-title read "$job/outputs/analysis.md")" &&
+        name="${name#short title: }" && [ -n "$name" ]; then
         msw_short_title "$issue" "$name"
     else
         echo "#$issue: the analysis has no usable short title; none written"
