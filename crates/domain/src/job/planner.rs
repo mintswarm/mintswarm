@@ -192,7 +192,8 @@ pub struct Planned {
     pub effects: Vec<PlannedJob>,
     /// The counter write for the finished job, when it stays.
     pub kept: Option<JobCounterWrite>,
-    /// The job to re-open, on a `Resume` row.
+    /// The job to re-open with its counter write: on a `Resume` row, or the item's release job
+    /// on a row that supersedes the interaction.
     pub resume: Option<Resume>,
     /// A write to the item's release job.
     pub release_write: Option<ReleaseWrite>,
@@ -203,7 +204,8 @@ pub struct Planned {
     /// The lifecycle target the row names, which the lifecycle work carries out.
     pub lifecycle: Option<Lifecycle>,
     /// What becomes of the job the completed interaction blocked, when one remains and the row
-    /// decides it: re-opened by a `Resume` row, or dropped when another row supersedes it.
+    /// decides it: re-opened by a `Resume` row (or, for the release job, by any row that
+    /// supersedes it), or dropped when another row supersedes it.
     pub blocked: Option<BlockedFate>,
 }
 
