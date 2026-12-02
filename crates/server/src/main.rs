@@ -13,6 +13,7 @@ use mintswarm_core::watch::{Retention, WatchError};
 use mintswarm_core::{migrations, plane};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{GITHUB_API, KeyStore, KeyStoreEnv, RetryPolicy, Tools};
+use mintswarm_server::assign::{self, ReasonArg};
 use mintswarm_server::check;
 use mintswarm_server::comment;
 use mintswarm_server::serve::{self, ServeSettings};
@@ -54,6 +55,17 @@ enum Command {
     /// comment's URL: exit 0 with the URL, 2 for a bad argument, an unusable body file or a
     /// refusal before GitHub is reached, 1 for anything else
     Comment(CommentArgs),
+    /// Assign an issue to its owner for a wait of REASON as the keeper, with the config
+    /// MSW_KEEPER_CONFIG names, and print the owner's login: the issue's author, or for a
+    /// bot-filed issue the author of the nearest person-filed ancestor. Exit 0 with the login, 2
+    /// for a bad argument, a pr or merge reason (they assign the code owners #358 chooses, which
+    /// does not exist yet), or a refusal before GitHub is reached, 1 for anything else, an issue
+    /// with no owner and an assignee GitHub leaves unchanged among them
+    Assign(AssignArgs),
+    /// Release an issue's assignments that the keeper's or a bee's bot login or App made, keeping
+    /// those a person made, whatever REASON, as the keeper: exit 0 when done, 2 for a bad
+    /// argument or a refusal before GitHub is reached, 1 for anything else
+    Release(AssignArgs),
 }
 
 /// The default path of the plane's settings, in the current directory.
@@ -198,6 +210,20 @@ struct CommentArgs {
     /// The marker line that opens the body, unless its first line already is it
     #[arg(long, value_enum)]
     marker: Option<MarkerArg>,
+}
+
+/// The `assign` and `release` options.
+#[derive(Debug, Args)]
+struct AssignArgs {
+    /// The repository the issue is in
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The issue number
+    #[arg(value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    issue: u64,
+    /// Why the issue is assigned or released
+    #[arg(value_name = "REASON", value_enum)]
+    reason: ReasonArg,
 }
 
 /// The markers `comment` can open a body with.
@@ -347,7 +373,43 @@ fn main() -> ExitCode {
         Command::Check(args) => run_check(args),
         Command::Token(args) => run_token(args),
         Command::Comment(args) => run_comment(args),
+        Command::Assign(args) => run_assign(assign::Action::Assign, args),
+        Command::Release(args) => run_assign(assign::Action::Release, args),
     }
+}
+
+/// Runs `assign` or `release` against GitHub's API with the process's environment: exit 0 when
+/// done, with the owner's login on stdout for `assign`, or one line on stderr and exit 2 for a
+/// refusal before GitHub is reached, 1 for anything else.
+fn run_assign(action: assign::Action, args: AssignArgs) -> ExitCode {
+    let name = match action {
+        assign::Action::Assign => "assign",
+        assign::Action::Release => "release",
+    };
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server {name}: cannot start the runtime");
+        return ExitCode::from(assign::REFUSED);
+    };
+    let request = assign::Request {
+        repo: args.repo,
+        issue: args.issue,
+        reason: args.reason.into(),
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(assign::run(
+        action,
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
 }
 
 /// Runs `comment` against GitHub's API with the process's environment: the comment's URL on

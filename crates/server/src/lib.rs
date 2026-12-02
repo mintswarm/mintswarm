@@ -5,8 +5,11 @@
 //! which the `check` subcommand runs on the files given as arguments. [`token`] mints an
 //! installation token for one repository as the bee or the keeper, which the `token` subcommand
 //! prints alone on stdout. [`comment`] posts a body from a file as one comment as the keeper,
-//! which the `comment` subcommand does, printing the comment's URL.
+//! which the `comment` subcommand does, printing the comment's URL. [`assign`] assigns an
+//! issue to its owner, or releases the plane's assignments, as the keeper, which the `assign`
+//! and `release` subcommands do.
 
+pub mod assign;
 pub mod check;
 pub mod comment;
 pub mod serve;
