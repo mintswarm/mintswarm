@@ -48,9 +48,8 @@
 //! file or directory it cannot read, is one `check sync: ` line on stderr, exit 2 and nothing on
 //! stdout.
 //!
-//! The agent format is the dogfood renderer's Claude format: frontmatter with the header line,
-//! `name`, the quoted `description`, the `tools` the capabilities give in a fixed order and the
-//! tier's Claude `model`, then the body with its fragments spliced in.
+//! The agent format is the Claude format of [`crate::harness::claude`], which `tool
+//! render-agents` writes the agents with.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -61,9 +60,11 @@ use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::output::{CONTENT_RULE, EXPECTED_RULE, RULES};
 
 use super::{file_flags, read};
-use crate::harness::render::{
-    Capability, Frontmatter, body_line, fragment_text, parse, splice, tier_model,
+use crate::harness::claude::{
+    AGENT_PREFIX, FRAGMENTS, HEADER_BY, HEADER_END, HEADER_START, STAGE_README, claude_agent,
+    first_difference, markdown_files, sources, spliced,
 };
+use crate::harness::render::{Frontmatter, parse};
 
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool check sync --stages FILE --stage-dir DIR \
@@ -81,20 +82,6 @@ const FLAGS: [&str; 7] = [
     "--dockerignore",
 ];
 
-/// The file in a stage directory that is not a stage.
-const STAGE_README: &str = "README.md";
-
-/// The subdirectory of a stage directory that holds the fragments.
-const FRAGMENTS: &str = "fragments";
-
-/// The prefix of an agent file's name, before the stage.
-const AGENT_PREFIX: &str = "msw-";
-
-/// The header line of an agent, around its sources and generator.
-const HEADER_START: &str = "# Generated from ";
-const HEADER_BY: &str = " by ";
-const HEADER_END: &str = "; do not edit.";
-
 /// Each tracker trait the runner never implements, and its implementation phrase, built from
 /// two halves so that this file does not hold it.
 const NEEDLES: [(&str, &str); 3] = [
@@ -102,9 +89,6 @@ const NEEDLES: [(&str, &str); 3] = [
     ("Collaborators", concat!("Collaborators", " for")),
     ("Merges", concat!("Merges", " for")),
 ];
-
-/// The Claude tools in the order an agent lists them.
-const TOOL_ORDER: [&str; 6] = ["Read", "Grep", "Glob", "Bash", "Edit", "Write"];
 
 /// What the check found, by condition, and resolved.
 #[derive(Debug, Default)]
@@ -212,30 +196,6 @@ fn quoted_rules(bytes: &[u8], path: &Path, report: &mut Report) {
     }
 }
 
-/// The files directly in `dir` whose names end in `.md`, by name, sorted; an absent directory
-/// holds none when `absent_is_empty`.
-fn markdown_files(dir: &Path, absent_is_empty: bool) -> Result<Vec<String>, Unusable> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if absent_is_empty && error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
-        }
-        Err(error) => return Err(cannot_read(dir, &error)),
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| cannot_read(dir, &error))?;
-        if !entry.path().is_file() {
-            continue;
-        }
-        if let Some(name) = entry.file_name().to_str().filter(|n| n.ends_with(".md")) {
-            names.push(name.to_owned());
-        }
-    }
-    names.sort();
-    Ok(names)
-}
-
 fn cannot_read(path: &Path, error: &std::io::Error) -> Unusable {
     Unusable::new(format!("cannot read {}: {error}", path.display()))
 }
@@ -248,7 +208,8 @@ fn rendering(
     agents_dir: &Path,
     report: &mut Report,
 ) -> Result<(), Unusable> {
-    let stage_files: Vec<String> = markdown_files(stage_dir, false)?
+    let stage_files: Vec<String> = markdown_files(stage_dir, false)
+        .map_err(|error| cannot_read(stage_dir, &error))?
         .into_iter()
         .filter(|file| file != STAGE_README)
         .collect();
@@ -267,7 +228,7 @@ fn rendering(
         let body = match parse(&stage, &bytes) {
             Ok((frontmatter, body)) => {
                 included.extend(frontmatter.includes.iter().cloned());
-                spliced(&fragments_dir, &bytes, frontmatter, &body)
+                spliced(Path::new(""), &fragments_dir, &bytes, frontmatter, &body)
                     .map_err(|error| format!("stages: {}: {error}", path.display()))
             }
             Err(error) => Err(format!("stages: {}: {error}", path.display())),
@@ -280,7 +241,9 @@ fn rendering(
             }
         }
     }
-    for file in markdown_files(&fragments_dir, true)? {
+    for file in
+        markdown_files(&fragments_dir, true).map_err(|error| cannot_read(&fragments_dir, &error))?
+    {
         let name = file.strip_suffix(".md").unwrap_or(&file);
         if !included.contains(name) {
             report.stages.push(format!(
@@ -290,7 +253,8 @@ fn rendering(
         }
     }
 
-    let agent_files = markdown_files(agents_dir, false)?;
+    let agent_files =
+        markdown_files(agents_dir, false).map_err(|error| cannot_read(agents_dir, &error))?;
     let agent_stages: BTreeSet<&str> = agent_files
         .iter()
         .filter_map(|file| file.strip_prefix(AGENT_PREFIX)?.strip_suffix(".md"))
@@ -356,104 +320,6 @@ fn rendering(
         )),
     }
     Ok(())
-}
-
-/// The stage's `body`, from its source `bytes`, with the fragments it includes spliced in, read
-/// from `fragments_dir`.
-fn spliced(
-    fragments_dir: &Path,
-    bytes: &[u8],
-    frontmatter: Frontmatter,
-    body: &str,
-) -> Result<(Frontmatter, String), String> {
-    let mut texts = Vec::new();
-    for name in &frontmatter.includes {
-        let path = fragments_dir.join(format!("{name}.md"));
-        let shown = path.display().to_string();
-        let bytes = std::fs::read(&path)
-            .map_err(|error| format!("fragment `{name}` cannot be read from {shown}: {error}"))?;
-        texts.push(fragment_text(&shown, &bytes).map_err(|error| error.to_string())?);
-    }
-    // `parse` accepted the bytes as UTF-8 and `body` is a suffix of them.
-    let source = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
-    let body = splice(body, body_line(source, body), &frontmatter.includes, &texts)
-        .map_err(|error| error.to_string())?;
-    Ok((frontmatter, body))
-}
-
-/// The sources an agent's header names: the stage file in `given`, then its fragments.
-fn sources(given: &Path, frontmatter: &Frontmatter) -> String {
-    let dir = given.display().to_string();
-    let dir = dir.trim_end_matches('/');
-    std::iter::once(format!("{dir}/{}.md", frontmatter.name))
-        .chain(
-            frontmatter
-                .includes
-                .iter()
-                .map(|name| format!("{dir}/{FRAGMENTS}/{name}.md")),
-        )
-        .collect::<Vec<_>>()
-        .join(" and ")
-}
-
-/// The line, counted from 1, at which `committed` first differs from `expected`, or `None` when
-/// they are equal.
-fn first_difference(committed: &str, expected: &str) -> Option<usize> {
-    if committed == expected {
-        return None;
-    }
-    let mut left = committed.split('\n');
-    let mut right = expected.split('\n');
-    let mut line = 1;
-    loop {
-        match (left.next(), right.next()) {
-            (Some(a), Some(b)) if a == b => line += 1,
-            _ => return Some(line),
-        }
-    }
-}
-
-/// The Claude tools for a capability.
-fn tools(capability: Capability) -> &'static [&'static str] {
-    match capability {
-        Capability::Read => &["Read"],
-        Capability::Search => &["Grep", "Glob"],
-        Capability::Shell => &["Bash"],
-        Capability::Edit => &["Edit", "Write"],
-    }
-}
-
-/// `value` as a double-quoted scalar.
-fn quote(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// The Claude agent of a parsed stage with the spliced `body`, its header naming `sources` and
-/// `generator`.
-fn claude_agent(frontmatter: &Frontmatter, body: &str, sources: &str, generator: &str) -> String {
-    let wanted: Vec<&str> = frontmatter
-        .capabilities
-        .iter()
-        .flat_map(|capability| tools(*capability).iter().copied())
-        .collect();
-    let ordered: Vec<&str> = TOOL_ORDER
-        .into_iter()
-        .filter(|tool| wanted.contains(tool))
-        .collect();
-    let model = tier_model("claude", frontmatter.tier).unwrap_or_default();
-    format!(
-        "---\n\
-         {HEADER_START}{sources}{HEADER_BY}{generator}{HEADER_END}\n\
-         name: {AGENT_PREFIX}{}\n\
-         description: {}\n\
-         tools: {}\n\
-         model: {model}\n\
-         ---\n\
-         {body}",
-        frontmatter.name,
-        quote(&frontmatter.description),
-        ordered.join(", "),
-    )
 }
 
 /// Every file under `dir`, at any depth, appended to `out`.
