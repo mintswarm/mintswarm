@@ -44,10 +44,10 @@ use mintswarm_rules::landing_facts::{
 use mintswarm_rules::py::repr_str;
 
 use super::atomic_write;
-use super::keep_round::check_rounds_location;
+use super::keep_round::{check_rounds_location, git_failure};
 use super::plan_floor::remove_stale;
 use super::push::Lookup;
-use crate::exec::git::{Checkout, GitError, GitStore};
+use crate::exec::git::{Checkout, GitStore};
 
 /// The variable that names the keeper's config.
 pub const KEEPER_CONFIG_VAR: &str = "MSW_KEEPER_CONFIG";
@@ -141,14 +141,6 @@ fn facts(argv: &[OsString], cwd: &Path, env: Lookup<'_>) -> Result<String, Unusa
         ))
     })?;
     Ok(summary(&record, FACTS))
-}
-
-/// The message of a failing git or repository.
-fn git_failure(error: &GitError) -> Unusable {
-    match error {
-        GitError::NotInRepository(_) => Unusable::new("not in a repository"),
-        error => Unusable::new(format!("git failed: {error}")),
-    }
 }
 
 /// The full commit id `reference` names, `name` being its option.

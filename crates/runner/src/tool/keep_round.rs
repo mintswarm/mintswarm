@@ -343,7 +343,7 @@ pub fn keep_round(request: &Request, cwd: &Path, now: SystemTime) -> Result<Kept
 }
 
 /// The message of a failing git or repository.
-fn git_failure(error: &GitError) -> Unusable {
+pub(crate) fn git_failure(error: &GitError) -> Unusable {
     match error {
         GitError::NotInRepository(_) => Unusable::new("not in a repository"),
         error => Unusable::new(format!("git failed: {error}")),
