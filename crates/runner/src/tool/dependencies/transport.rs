@@ -9,8 +9,8 @@
 //!
 //! The client uses no proxy, follows no redirect, keeps no cookies and sends no credential,
 //! whatever the environment holds: one private function, `request_headers`, builds every header
-//! a request carries. Every failure is a [`TransportError`], whose [`TransportError::Refused`] class holds the
-//! refusals of this policy apart from send, status and body failures.
+//! a request carries. Every failure is a [`TransportError`], whose [`TransportError::Refused`]
+//! class holds the refusals of this policy apart from send, status and body failures.
 
 use std::fmt;
 use std::sync::{Mutex, PoisonError};

@@ -655,7 +655,8 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
 fn the_scanner_passes_what_stays_inside() {
     let passed = [
         "use std::collections::BTreeMap;\nuse serde_json::Value;\n\
-         use super::transport::Transport;\nfn f(x: Vec<u8>) -> Vec<u8> { x.into_iter().collect::<Vec<_>>() }",
+         use super::transport::Transport;\n\
+         fn f(x: Vec<u8>) -> Vec<u8> { x.into_iter().collect::<Vec<_>>() }",
         "let u = \"https://api.osv.dev/v1/querybatch\"; super::transport::Method::Get",
         "let a = '\"'; let b = '/'; let c = super::transport::QUERYBATCH;",
         "fn f<'a>(x: &'a str) -> &'static str { 'outer: loop { break 'outer; } \
