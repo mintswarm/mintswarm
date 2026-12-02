@@ -4,9 +4,9 @@
 //! the tool asks for it, an `--issue` that is a positive decimal integer. The messages are the
 //! scripts', with the tool's usage line.
 //!
-//! Its users are [`super::plan_floor`], [`super::plan_decision`], [`super::pr_labels`],
-//! [`super::gate_select`], [`super::gate_launch`], [`super::field`], [`super::pr`] and
-//! [`super::artefact`].
+//! Its users are [`super::plan_floor`], [`super::plan_decision`], [`super::decomposition_floor`],
+//! [`super::pr_labels`], [`super::gate_select`], [`super::gate_launch`], [`super::field`],
+//! [`super::pr`] and [`super::artefact`].
 //!
 //! One intended difference from `parse_args`: an argument that is not UTF-8 is refused, exit 2
 //! with `arguments must be UTF-8; <usage>`, where Python on POSIX takes it through

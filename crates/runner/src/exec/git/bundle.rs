@@ -1,12 +1,14 @@
-//! The plan floor's input bundle: what `plan-approval/floor.py` reads from git and from files,
-//! extracted from the trusted store at the pinned base commit and from the job's documents, each
-//! item bound to its sha256.
+//! The floors' input bundles, extracted from the trusted store at the pinned base commit and from
+//! the job's documents, each item bound to its sha256: the plan floor's, what
+//! `plan-approval/floor.py` reads from git and from files, and the decomposition floor's, what
+//! `decomposition-approval/floor.py` reads.
 
 use std::path::{Path, PathBuf};
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::BaseRef;
 use mintswarm_domain::vcs::{RepoPath, Vcs};
+use mintswarm_rules::decomposition_floor;
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::io_phrase;
 use mintswarm_rules::plan_floor::{Bundle, CONFIG, Item, Subjects};
@@ -142,6 +144,43 @@ pub fn plan_floor_bundle(
         screen,
         analysis_record,
         plan_record,
+    })
+}
+
+/// The decomposition floor's bundle for the decomposition and the issue document at `base`: the
+/// raw config from `store` at `base.commit`, and both documents read under `root`.
+pub fn decomposition_floor_bundle(
+    store: &GitStore,
+    base: BaseRef,
+    root: &Path,
+    decomposition: &str,
+    issue_document: &str,
+) -> Result<decomposition_floor::Bundle, BundleError> {
+    let commit = store
+        .resolve(&base.commit.0)
+        .map_err(|source| BundleError::Base {
+            reference: base.reference.clone(),
+            commit: base.commit.0.clone(),
+            source,
+        })?;
+    let config = store
+        .read_blob(&commit, &RepoPath(CONFIG.as_bytes().to_vec()))
+        .map_err(|source| BundleError::Store {
+            what: "config",
+            commit: commit.0.clone(),
+            source,
+        })?
+        .ok_or_else(|| BundleError::NoConfig(commit.0.clone()))?;
+    let decomposition = document(root, decomposition, "decomposition")?;
+    let issue_document = document(root, issue_document, "issue document")?;
+    Ok(decomposition_floor::Bundle {
+        decomposition,
+        issue_document,
+        base: BaseRef {
+            reference: base.reference,
+            commit,
+        },
+        config,
     })
 }
 

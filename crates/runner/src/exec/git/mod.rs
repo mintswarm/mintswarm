@@ -1,7 +1,7 @@
 //! The git VCS adapter, design §8: the trusted bare store, the neutral git environment, fetch,
 //! push and the checkout reads behind `tool push`'s refusals, the read operations and commit
-//! records, read-only snapshots and the plan floor's input bundle, and the plan floor's fresh
-//! object store, on the git command-line tool.
+//! records, read-only snapshots, the plan floor's and the decomposition floor's input bundles, and
+//! the floors' fresh object store, on the git command-line tool.
 //!
 //! Every git command runs through [`GitStore`]'s command builder, which applies the neutral
 //! environment; nothing else in this module starts git.
@@ -32,7 +32,9 @@ use mintswarm_domain::vcs::{
     Workspace,
 };
 
-pub use bundle::{BundleError, Documents, glossary_files, plan_floor_bundle};
+pub use bundle::{
+    BundleError, Documents, decomposition_floor_bundle, glossary_files, plan_floor_bundle,
+};
 pub use commit_files::FileChange;
 pub use diff::{DIFF_OPTIONS, PATCH_OPTIONS, PINNED_OPTIONS};
 pub(crate) use env::remove_dropped_env;

@@ -16,8 +16,8 @@ use mintswarm_runner::tool::field;
 use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
-    artefact, check, commit, gate_launch, gate_paths, gate_select, glossary, msw_vcs,
-    plan_decision, plan_floor, pr, pr_labels, push, run_gates, save_output, ship,
+    artefact, check, commit, decomposition_floor, gate_launch, gate_paths, gate_select, glossary,
+    msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, run_gates, save_output, ship,
 };
 
 /// The mintswarm runner
@@ -71,6 +71,18 @@ enum Tool {
         override_usage = "mintswarm-runner tool plan-floor --plan PATH --components NAMES --base REF [--issue-document PATH] [--analysis PATH] [--screen PATH]"
     )]
     PlanFloor {
+        /// The arguments of `floor.py`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Apply the decomposition floor to a decomposition at a base commit: the port of
+    /// `decomposition-approval/floor.py`
+    #[command(
+        name = "decomposition-floor",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool decomposition-floor --decomposition PATH --issue-document PATH --base REF"
+    )]
+    DecompositionFloor {
         /// The arguments of `floor.py`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -374,6 +386,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::PlanFloor { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             plan_floor::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::DecompositionFloor { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            decomposition_floor::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),

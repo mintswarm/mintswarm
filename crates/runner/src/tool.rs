@@ -1,8 +1,10 @@
 //! The tools behind `mintswarm-runner tool <name>`. The ported dogfood tools keep the command
 //! line of the Python script each replaces: [`save_output`], the port of `save-output.py`,
 //! [`msw_vcs`], the port of the `msw-vcs` shim, and [`plan_floor`] and [`plan_decision`], the
-//! ports of `plan-approval/floor.py` and `decision.py`. [`plan_args`] holds the argument rules
-//! those two and several other tools share; its doc names them.
+//! ports of `plan-approval/floor.py` and `decision.py`. [`decomposition_floor`] is the port of
+//! `decomposition-approval/floor.py`, checked by `rust-test` rather than a self-test.
+//! [`plan_args`] holds the argument rules those tools and several others share; its doc names
+//! them.
 //! [`pr_labels`] and [`gate_select`] have no Python counterpart: they apply the PR labelling rule
 //! and the gate selection rule to git's history, and share [`changed`], the paths a change
 //! touches. [`gate_paths`] has none either: it enforces the gate paths rule, exiting 1 on the
@@ -57,6 +59,7 @@ pub mod atomic_write;
 pub mod changed;
 pub mod check;
 pub mod commit;
+pub mod decomposition_floor;
 pub mod field;
 pub mod gate_launch;
 pub mod gate_paths;
