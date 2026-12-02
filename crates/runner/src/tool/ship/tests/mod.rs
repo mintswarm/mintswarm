@@ -868,6 +868,26 @@ async fn a_rerun_resumes_at_the_failed_step() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn keep_gates_numbers_the_round_after_the_newest_when_kept_rounds_have_a_gap() {
+    let job = Job::new("true");
+    for number in [1, 3] {
+        let dir = job.rounds().join(format!("gates-{number}"));
+        std::fs::create_dir_all(&dir).expect("a kept round");
+        std::fs::write(dir.join("round.json"), "{\"head\": \"0000000\"}\n").expect("round.json");
+    }
+    let responder = Responder::start().await;
+    script_from_pr(&responder, true);
+    let ran = job.ship(&responder.base, &job.local_gates()).await;
+    assert_exit(&ran, 0);
+    let round: Value = serde_json::from_str(
+        &std::fs::read_to_string(job.rounds().join("gates-4/round.json")).expect("round.json"),
+    )
+    .expect("a round record");
+    assert_eq!(round["head"], job.head().as_str());
+    assert!(!job.rounds().join("gates-2").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rerun_after_a_failing_verdict_commits_the_staged_fix() {
     let job = Job::new("grep -q ok status.txt");
     let ran = job.ship("http://127.0.0.1:9", &job.local_gates()).await;

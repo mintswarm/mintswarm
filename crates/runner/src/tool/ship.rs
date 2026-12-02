@@ -892,7 +892,7 @@ impl Ship<'_> {
         }
         let request = keep_round::Request {
             kind: RoundKind::Gates,
-            round: u32::try_from(kept.len() + 1).unwrap_or(u32::MAX),
+            round: u32::try_from(kept.last().map_or(1, |newest| newest + 1)).unwrap_or(u32::MAX),
             head: head.0.clone(),
             rounds: rounds.clone(),
             no_address: false,
