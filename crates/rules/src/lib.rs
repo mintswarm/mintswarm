@@ -36,6 +36,8 @@
 //!   Rust sources that leave the crate.
 //! - [`readiness`]: the readiness check, `readiness/check.py`'s static signals over a commit's
 //!   tree and config, with its gate-command grammar, verdict and printed lines.
+//! - [`guideline_pack`]: the guideline pack rules of `defaults/packs/README.md` over a pack root's
+//!   entries, the version rule over each pack's history, and the single-pass render.
 //! - [`render`]: the plan-approval comment bodies, the Commands section, the decision records,
 //!   answers, set-backs, merge records and the shadow decision line, and the confinement of model,
 //!   session and user text in them.
@@ -61,6 +63,7 @@ pub mod field;
 pub mod gate_paths;
 pub mod gate_select;
 pub mod glob;
+pub mod guideline_pack;
 pub mod io_phrase;
 pub mod json;
 pub mod landing_decision;
