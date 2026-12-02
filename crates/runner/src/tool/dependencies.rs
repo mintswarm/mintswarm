@@ -12,8 +12,8 @@
 //! credential. [`advisories`] is the advisory source the dependency screen reads advisories
 //! through, with OSV as its first implementation, over that transport.
 //!
-//! [`typosquat`] is the typosquat rule both dependency screen modes apply, over the reference
-//! list `defaults/dependencies/popular-names.json` embedded at build time.
+//! [`typosquat`] is the typosquat rule both dependency screen modes apply, over a reference list
+//! given as text; `crate::popular_names` embeds the runner's copy.
 
 pub mod advisories;
 pub mod archive;

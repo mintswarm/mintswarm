@@ -8,8 +8,9 @@
 //! behind `mintswarm-runner tool <name>`: [`tool::save_output`], the port of `save-output.py`,
 //! [`tool::msw_vcs`], the port of the `msw-vcs` shim, and [`tool::plan_floor`] and
 //! [`tool::plan_decision`], the ports of `plan-approval/floor.py` and `decision.py`. It also
-//! embeds the default activity rules, [`activity`]. The runner directory, the directory the
-//! runner is started in, is joined, opened and given a service file by [`runner_dir`]. The gate
+//! embeds the default activity rules, [`activity`], and the typosquat reference list,
+//! [`popular_names`]. The runner directory, the directory the runner is started in, is joined,
+//! opened and given a service file by [`runner_dir`]. The gate
 //! result cache's store, which `tool gate-select` reads and `tool run-gates`, the gate runner,
 //! reads, records to and evicts, is [`gate_cache`].
 
@@ -26,6 +27,8 @@ pub mod activity;
 pub mod gate_cache;
 
 pub mod harness;
+
+pub mod popular_names;
 
 pub mod runner_dir;
 

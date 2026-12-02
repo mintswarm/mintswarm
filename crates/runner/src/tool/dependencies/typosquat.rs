@@ -1,6 +1,5 @@
 //! The typosquat rule both dependency screen modes apply, the port of `screen.py`'s
-//! `typosquat_of`, over the reference list `defaults/dependencies/popular-names.json` embedded at
-//! build time.
+//! `typosquat_of`, over a reference list of popular and exempt names.
 //!
 //! A name is a likely typosquat when, compared after lower-casing and (for crates.io, where the
 //! registry treats them alike) mapping `_` to `-`, it is within Damerau-Levenshtein distance 1 of
@@ -10,18 +9,15 @@
 //! distance 1. Only popular names are imitated; a name on either list is itself exempt, and so is
 //! a scope that either list already uses.
 //!
-//! The list comes from [`POPULAR_NAMES`] only: nothing here reads a file or runs a process.
+//! The list is given as text to [`PopularNames::parse`]; the runner's copy,
+//! `defaults/dependencies/popular-names.json`, is embedded at build time by
+//! `crate::popular_names`, outside this tree. Nothing here reads a file or runs a process.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
 
 use serde_json::Value;
 
 use super::advisories::Ecosystem;
-
-/// The text of `defaults/dependencies/popular-names.json`.
-pub const POPULAR_NAMES: &str =
-    include_str!("../../../../../defaults/dependencies/popular-names.json");
 
 /// The length under which a name is close to another only by a swap of two adjacent characters.
 pub const SHORT: usize = 5;
@@ -202,15 +198,6 @@ impl PopularNames {
             Ecosystem::Npm => &self.npm,
         }
     }
-}
-
-/// The embedded list, parsed on first use.
-static EMBEDDED: LazyLock<Result<PopularNames, NamesError>> =
-    LazyLock::new(|| PopularNames::parse(POPULAR_NAMES));
-
-/// The list embedded from [`POPULAR_NAMES`], or why it cannot be used.
-pub fn embedded() -> Result<&'static PopularNames, NamesError> {
-    EMBEDDED.as_ref().map_err(Clone::clone)
 }
 
 /// The `kind` list of `ecosystem` in `data`.
