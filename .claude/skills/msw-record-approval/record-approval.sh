@@ -89,8 +89,11 @@ echo "record $record"
 if [ "$kind" = plan ] && [ -f "$job/outputs/decision.json" ]; then
     line="$(python3 -I "$MSW_SKILLS/msw-record-approval/maintainer.py" "$job/outputs/decision.json" approved "$login" "$at" "$record")"
     msw_publish "$issue" "Plan approval decision" "$job/outputs/decision.json"
+    identities="$(msw_check python3 -I "$precondition" identities)"
+    bee="$(sed -n 1p <<<"$identities")"
+    [ -n "$bee" ] || msw_fail "preconditions.py identities printed no bee login"
     shadow="$(msw_gh api --paginate "repos/{owner}/{repo}/issues/$issue/comments?per_page=100" \
-        --jq ".[] | select(.user.login == \"$(msw_check python3 -I "$precondition" identities | sed -n 1p)\") | select(.body | contains(\"[Plan approval decision](\")) | .id" | tail -1)"
+        --jq ".[] | select(.user.login == \"$bee\") | select(.body | contains(\"[Plan approval decision](\")) | .id" | tail -1)"
     if [ -n "$shadow" ]; then
         msw_gh api "repos/{owner}/{repo}/issues/comments/$shadow" --jq .body >"$tmp/shadow.md"
         printf '\n%s\n' "$line" >>"$tmp/shadow.md"
