@@ -36,6 +36,9 @@
 //! pull request's GitHub pages byte for byte, and `assemble` builds its landing facts from those
 //! saved pages, those kept rounds and the session's arguments, over
 //! [`mintswarm_rules::landing_facts`], checking `--rounds` with `keep_round`'s check.
+//! [`landing_floor`] is the port of `landing/floor.py`: it checks a finished change against its
+//! approved plan over [`mintswarm_rules::landing_floor`], from one fresh object store holding the
+//! base and the head, and is checked by `rust-test` rather than a self-test.
 //!
 //! [`dependencies`] holds the dependency tools: [`dependencies::new_packages`] is the port of
 //! `dependencies/new-packages.py`, which lists the packages a change adds or upgrades,
@@ -111,6 +114,7 @@ pub mod glossary;
 pub mod guideline_pack;
 pub mod keep_round;
 pub mod landing_facts;
+pub mod landing_floor;
 pub mod msw_vcs;
 pub mod plan_args;
 pub mod plan_decision;

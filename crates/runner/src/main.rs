@@ -18,6 +18,7 @@ use mintswarm_runner::tool::dependencies::{new_packages, prefetch, screen};
 use mintswarm_runner::tool::field;
 use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::landing_facts;
+use mintswarm_runner::tool::landing_floor;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     address, artefact, check, commit, decomposition_floor, gate_launch, gate_paths, gate_select,
@@ -263,6 +264,17 @@ enum Tool {
     )]
     LandingFacts {
         /// `fetch` or `assemble` and its arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Check a finished change against its approved plan: the port of `landing/floor.py`
+    #[command(
+        name = "landing-floor",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool landing-floor --plan PATH --components NAMES --base REF --head REF --facts PATH"
+    )]
+    LandingFloor {
+        /// The arguments of `floor.py`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -675,6 +687,15 @@ fn main() -> ExitCode {
                 &cwd,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::LandingFloor { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            landing_floor::run(
+                &argv,
+                &cwd,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )

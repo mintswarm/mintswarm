@@ -42,16 +42,18 @@ as they are:
    `tool ancestor-decisions fetch`, then `assemble`, through
    `runner-at-base.sh --head origin/<work branch>`, which writes
    .mintswarm/job/inputs/ancestors.md;
-3. extract a base-ref copy of .mintswarm/dogfood/ to a temporary directory
-   outside the worktree (`git archive` of the base commit), and run
-   landing/floor.py from that copy, in the worktree, with the same --plan,
-   --components, --base, --head and --facts as below;
+3. run the landing floor as `bash <work-branch checkout>/.mintswarm/dogfood/
+   runner-at-base.sh --head origin/<work branch> landing-floor`, in the
+   worktree, with the same --plan, --components, --base, --head and --facts
+   as below;
 4. delete any earlier landing.md, then run the landing stage
    (.mintswarm/stages/landing.md), which writes a fresh landing.md; except
    under `dangerously-auto`, which runs no landing stage;
-5. run this script from the same base-ref copy, in the worktree, with
-   --landing and --landing-model set to the model the landing stage was
-   dispatched with; under `dangerously-auto`, without either;
+5. extract a base-ref copy of .mintswarm/dogfood/ to a temporary directory
+   outside the worktree (`git archive` of the base commit), and run this
+   script from that copy, in the worktree, with --landing and
+   --landing-model set to the model the landing stage was dispatched with;
+   under `dangerously-auto`, without either;
 6. publish landing.md and .mintswarm/job/outputs/landing.json as issue
    artifacts, and post this script's stdout on the PR as the bee (the runner App)
    through .mintswarm/dogfood/github/bot-gh.sh (`-F body=@<file>`), with
@@ -67,8 +69,9 @@ Each mode runs the steps as follows:
   shadow, judged    every step
   dangerously-auto  every step but 4, the landing stage
 
-Running from the base-ref copy matters: run from the worktree, both this
-script and the floor are the branch's own versions.
+Running from the base-ref copy matters: run from the worktree, this script
+is the branch's own version. Only this script needs the copy, because
+runner-at-base.sh builds the floor from the work branch.
 
 Inputs
 ------

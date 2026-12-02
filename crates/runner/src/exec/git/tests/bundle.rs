@@ -355,6 +355,9 @@ fn extraction_failures_are_unusable() {
                     BundleError::NoConfig(_) => "no config",
                     BundleError::Document { .. } => "document",
                     BundleError::Store { .. } => "store",
+                    BundleError::NoMergeBase { .. }
+                    | BundleError::Path { .. }
+                    | BundleError::Facts(_) => "landing",
                 }
             }
             Ok(_) => panic!("{name}: a bundle"),

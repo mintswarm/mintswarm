@@ -5,6 +5,7 @@ mod bundle;
 mod commit_files;
 mod fresh_store;
 mod history;
+mod landing_bundle;
 mod push;
 mod read;
 mod retry;

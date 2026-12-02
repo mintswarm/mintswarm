@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # landing-pre.sh ISSUE SLUG : steps 2 and 3 of the landing sequence (landing/decision.py): the
-#   landing facts, the ancestor decisions and the landing floor from a base-ref copy, then the
+#   landing facts, the ancestor decisions and the landing floor through runner-at-base.sh, then the
 #   landing stage's inputs (rounds, plan, diff, vcs.json). Keep the last review round first
 #   (msw-post-review with --no-address). Records the head in .mintswarm/job/landing-head.
 # Exits 3 while a CI check is pending: a wait, not a refusal; run it again after CI completes.
@@ -40,8 +40,7 @@ approver="$(cut -f2 <<<"$approval")"
 
 rounds="$(msw_rounds_dir "$issue" "$slug")"
 responses="$(mktemp -d)"
-copy="$(mktemp -d)"
-trap 'rm -rf "$responses" "$copy"' EXIT
+trap 'rm -rf "$responses"' EXIT
 python3 -I "$MSW_DOGFOOD/landing/collect-facts.py" fetch --pr "$pr" --issue "$issue" --head "$head" --out "$responses" >/dev/null
 extra=()
 for pair in decision:decision.json kickoff-floor:floor.json assessment:assessment.md; do
@@ -54,11 +53,10 @@ msw_tool --head "origin/$MSW_WORK_BRANCH" landing-facts assemble --responses "$r
     ${extra[@]+"${extra[@]}"} --rounds "$rounds"
 msw_ancestors "$issue" "$worktree"
 
-git archive "$base" .mintswarm/dogfood | tar -x -C "$copy"
 plan=.mintswarm/job/held/artefacts/plan.md
 [ -f "$plan" ] || plan=.mintswarm/job/inputs/artefacts/plan.md
 floor=0
-python3 -I "$copy/.mintswarm/dogfood/landing/floor.py" --plan "$plan" --components "$components" --base "$base" \
+msw_tool --head "origin/$MSW_WORK_BRANCH" landing-floor --plan "$plan" --components "$components" --base "$base" \
     --head "$head" --facts .mintswarm/job/inputs/landing/facts.json || floor=$?
 echo "landing floor exit $floor"
 if [ -d .mintswarm/job/inputs/rounds ]; then

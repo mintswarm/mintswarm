@@ -330,6 +330,55 @@ pub(super) fn merge_bases(store: &GitStore, a: &RevId, b: &RevId) -> Result<Vec<
         .collect()
 }
 
+/// The one merge base of two commits that plain `git merge-base a b` gives, as `landing/floor.py`
+/// takes it; `None` when they share no history.
+pub(super) fn merge_base(
+    store: &GitStore,
+    a: &RevId,
+    b: &RevId,
+) -> Result<Option<RevId>, GitError> {
+    let a = commit(store, a)?;
+    let b = commit(store, b)?;
+    let output = store.output(store.command(["merge-base", a, b]), "merge-base")?;
+    if output.status.code() == Some(1) && output.stdout.is_empty() {
+        return Ok(None);
+    }
+    let out = success("merge-base", output)?;
+    let line = out.strip_suffix(b"\n").unwrap_or(&out);
+    id_text(store, line, "merge-base").map(|id| Some(RevId(id)))
+}
+
+/// One entry of a tree as `git ls-tree` lists it, without recursing: its object type (`blob`,
+/// `tree` or `commit`), its name as raw bytes and its id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TreeItem {
+    /// The object type.
+    pub kind: String,
+    /// The name, as git stores it.
+    pub name: Vec<u8>,
+    /// The object id.
+    pub id: String,
+}
+
+/// The entries of the tree `id` names, or of a commit's root tree, as `git ls-tree -z <id>`
+/// lists them, in git's order; `id` must be a full id.
+pub(super) fn tree_entries(store: &GitStore, id: &str) -> Result<Vec<TreeItem>, GitError> {
+    if !store.is_full_id(id) {
+        return Err(GitError::RevisionSyntax(id.to_owned()));
+    }
+    let out = store.git(["ls-tree", "-z", id])?;
+    ls_tree_entries(&out)?
+        .into_iter()
+        .map(|entry| {
+            Ok(TreeItem {
+                kind: String::from_utf8_lossy(entry.kind).into_owned(),
+                name: entry.path.to_vec(),
+                id: id_text(store, entry.id, "ls-tree")?,
+            })
+        })
+        .collect()
+}
+
 /// Whether `a` is reachable from `b`, `a == b` included.
 pub(super) fn is_ancestor(store: &GitStore, a: &RevId, b: &RevId) -> Result<bool, GitError> {
     let a = commit(store, a)?;
