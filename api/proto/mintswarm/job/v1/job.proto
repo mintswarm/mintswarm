@@ -332,6 +332,9 @@ enum JobKind {
   // A plane-wide service job, which has neither a work item nor a project:
   // deletes the attempt log's old rows, then plans itself again.
   JOB_KIND_PRUNE_ATTEMPTS = 34;
+  // A plane-wide service job, which has neither a work item nor a project:
+  // reads GitHub's status page into the store, then plans itself again.
+  JOB_KIND_GITHUB_STATUS_POLL = 35;
 }
 
 // The kind of an interaction job: a job that waits for a person, completed by

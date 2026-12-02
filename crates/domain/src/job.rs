@@ -167,6 +167,9 @@ named_enum! {
         /// A plane-wide service job, which has neither a work item nor a project: deletes the
         /// attempt log's old rows, then plans itself again.
         PruneAttempts => "prune_attempts",
+        /// A plane-wide service job, which has neither a work item nor a project: reads
+        /// GitHub's status page into the store, then plans itself again.
+        GithubStatusPoll => "github_status_poll",
     }
 }
 

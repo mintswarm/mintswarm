@@ -50,15 +50,23 @@ impl Kind {
         matches!(
             self,
             Self::Job(
-                JobKind::Reconcile | JobKind::Replan | JobKind::Sweep | JobKind::PruneAttempts
+                JobKind::Reconcile
+                    | JobKind::Replan
+                    | JobKind::Sweep
+                    | JobKind::PruneAttempts
+                    | JobKind::GithubStatusPoll
             )
         )
     }
 
     /// Whether a job of this kind is a plane-wide service job, with neither a work item nor a
-    /// project: true for `prune_attempts` alone. Its scope is always [`JobScope::Plane`].
+    /// project: true for `prune_attempts` and `github_status_poll` alone. Its scope is always
+    /// [`JobScope::Plane`].
     pub const fn plane_wide(self) -> bool {
-        matches!(self, Self::Job(JobKind::PruneAttempts))
+        matches!(
+            self,
+            Self::Job(JobKind::PruneAttempts | JobKind::GithubStatusPoll)
+        )
     }
 
     /// The kind named `name`, or `None` when no job or interaction kind has that name.

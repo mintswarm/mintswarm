@@ -541,12 +541,13 @@ fn only_the_service_jobs_may_lack_a_work_item() {
             Kind::Job(JobKind::Reconcile),
             Kind::Job(JobKind::Replan),
             Kind::Job(JobKind::PruneAttempts),
+            Kind::Job(JobKind::GithubStatusPoll),
         ]
     );
 }
 
 #[test]
-fn only_prune_attempts_is_plane_wide() {
+fn only_the_prune_and_the_status_poll_are_plane_wide() {
     let plane_wide: Vec<_> = JobKind::ALL
         .iter()
         .map(|kind| Kind::Job(*kind))
@@ -557,7 +558,13 @@ fn only_prune_attempts_is_plane_wide() {
         )
         .filter(|kind| kind.plane_wide())
         .collect();
-    assert_eq!(plane_wide, [Kind::Job(JobKind::PruneAttempts)]);
+    assert_eq!(
+        plane_wide,
+        [
+            Kind::Job(JobKind::PruneAttempts),
+            Kind::Job(JobKind::GithubStatusPoll),
+        ]
+    );
     assert!(plane_wide.iter().all(|kind| kind.may_lack_work_item()));
 }
 
