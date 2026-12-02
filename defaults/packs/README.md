@@ -68,7 +68,7 @@ Parameters are not allowed in `detect`.
 | `default` | a value of `type` | yes | none |
 | `description` | string, what the setup session asks the maintainer | yes | none |
 | `choices` | non-empty list of values of `type`, with no repeats, containing `default`; not allowed for `boolean` | no | absent (any value of the type) |
-| `pattern` | string, a Python regular expression that every value must fully match (`re.fullmatch`); only for `"string"` | no | absent |
+| `pattern` | string, a regular expression (Rust `regex` syntax, full match) that every value must fully match; only for `"string"` | no | absent |
 
 - The values of a parameter are its `default`, its `choices` and any value chosen at adoption. Every string value obeys these rules:
   - it is one line with no control characters: none of Unicode categories Cc and Cf, nor U+2028 or U+2029;

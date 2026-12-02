@@ -57,6 +57,7 @@ Ported tools:
 | `prefetch` | `dependencies/prefetch.py` | `mintswarm-runner tool prefetch` | `rust-test` |
 | `address` | the session's address wrapper | `mintswarm-runner tool address` | `rust-test` |
 | `readiness` | `readiness/check.py` | `mintswarm-runner tool readiness` | `rust-test` |
+| `guideline-pack` | `packs/pack.py check`, `packs/pack.py render` | `mintswarm-runner tool guideline-pack check`, `mintswarm-runner tool guideline-pack render` | `rust-test` |
 
 ## Plane-side scripts
 

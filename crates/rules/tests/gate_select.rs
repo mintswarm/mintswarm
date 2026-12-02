@@ -364,7 +364,7 @@ const GATES: &str = include_str!("fixtures/gate_select/gates.yaml");
 const WORKSPACE_METADATA: &[u8] = include_bytes!("fixtures/gate_select/coarse-metadata.json");
 
 /// The gates whose command builds Rust.
-const RUST_GATES: [&str; 18] = [
+const RUST_GATES: [&str; 19] = [
     "rust-format",
     "rust-lint",
     "rust-test",
@@ -383,6 +383,7 @@ const RUST_GATES: [&str; 18] = [
     "sync-check",
     "plane-check",
     "gate-paths",
+    "packs-check",
 ];
 
 /// The TypeScript gates.
@@ -561,7 +562,8 @@ fn the_rust_gates_declare_their_crates() {
         ("otlp-boundary", runner.clone()),
         ("sync-check", runner.clone()),
         ("plane-check", server),
-        ("gate-paths", runner),
+        ("gate-paths", runner.clone()),
+        ("packs-check", runner),
     ];
     for (name, crates) in &expected {
         assert_eq!(
@@ -785,6 +787,7 @@ fn crate_inputs_hold_the_build_inputs() {
                 "mintswarm-runner",
                 &strings(&[
                     "defaults/activity/rules.yaml",
+                    "defaults/packs/**",
                     "packaging/systemd/mintswarm-runner.service",
                     "packaging/launchd/mintswarm-runner.plist",
                 ])[..]
@@ -868,9 +871,8 @@ fn every_run_all_entry_selects_every_gate() {
 
 /// The Python gates whose paths come from the audit of their scripts' load closures; none of them
 /// lists a path under `crates/github/`.
-const AUDITED_PYTHON_GATES: [&str; 19] = [
+const AUDITED_PYTHON_GATES: [&str; 18] = [
     "agents-drift",
-    "packs-check",
     "packs-selftest",
     "save-output-selftest",
     "msw-vcs-selftest",

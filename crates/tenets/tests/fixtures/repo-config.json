@@ -217,12 +217,13 @@
       }
     },
     "runner": {
-      "description": "runner daemon: stream client, worktrees, harness adapters, job MCP, gates, pusher; built-in probes, language-server definitions and default activity rules",
+      "description": "runner daemon: stream client, worktrees, harness adapters, job MCP, gates, pusher; built-in probes, language-server definitions and default activity rules, and the typosquat reference list",
       "paths": [
         "crates/runner/**",
         "defaults/probes/**",
         "defaults/lsp/**",
-        "defaults/activity/**"
+        "defaults/activity/**",
+        "defaults/dependencies/**"
       ],
       "system": {
         "lang": [
@@ -402,12 +403,31 @@
         "Cargo.lock",
         "rust-toolchain.toml",
         ".cargo/config.toml",
-        ".github/workflows/gates.yml",
-        ".gitignore",
-        ".editorconfig",
-        ".mintswarm/dogfood/gate-match.py",
-        ".mintswarm/config.yaml"
+        ".github/workflows/gates.yml"
       ],
+      "toolchain": [
+        "rustc -vV",
+        "python3 -V",
+        "node --version"
+      ],
+      "crate_inputs": {
+        "mintswarm-proto": [
+          "api/proto/**"
+        ],
+        "mintswarm-domain": [
+          "api/proto/**"
+        ],
+        "mintswarm-runner": [
+          "defaults/activity/rules.yaml",
+          "defaults/dependencies/popular-names.json",
+          "defaults/packs/**",
+          "packaging/systemd/mintswarm-runner.service",
+          "packaging/launchd/mintswarm-runner.plist"
+        ],
+        "mintswarm-rules": [
+          ".mintswarm/stages/landing.md"
+        ]
+      },
       "run": [
         {
           "name": "whitespace",
@@ -424,11 +444,13 @@
         },
         {
           "name": "packs-check",
-          "command": "python3 -I .mintswarm/dogfood/project-setup.py packs-check",
+          "command": "cargo build --locked -p mintswarm-runner && python3 -I .mintswarm/dogfood/project-setup.py packs-check",
+          "crates": [
+            "mintswarm-runner"
+          ],
           "paths": [
             ".mintswarm/dogfood/project-setup.py",
             ".mintswarm/dogfood/project-setup.yaml",
-            ".mintswarm/dogfood/packs/**",
             "defaults/packs/**"
           ]
         },
@@ -446,9 +468,11 @@
           "paths": [
             "**/*.py",
             "pyproject.toml",
+            ".gitignore",
             ".mintswarm/dogfood/github/linux/yq",
             ".mintswarm/dogfood/msw-vcs",
-            ".mintswarm/dogfood/hooks/pre-commit"
+            ".mintswarm/dogfood/hooks/pre-commit",
+            ".mintswarm/dogfood/runner-at-base.sh"
           ]
         },
         {
@@ -476,21 +500,17 @@
         {
           "name": "save-output-selftest-rust",
           "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/save-output-selftest.py",
+          "crates": [
+            "mintswarm-runner"
+          ],
           "paths": [
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "packaging/**",
-            "tests/**",
-            ".mintswarm/**",
-            ".claude/**",
-            ".github/**",
-            "*.toml",
-            "Makefile",
-            ".dockerignore",
-            "docs/architecture/metrics.md",
-            "docs/architecture/authentication.md"
+            ".mintswarm/dogfood/save-output-selftest.py",
+            ".mintswarm/dogfood/save-output.py",
+            ".mintswarm/dogfood/errors.py",
+            ".mintswarm/stages.md",
+            ".mintswarm/stages/**",
+            "crates/domain/tests/fixtures/result-blocks/**",
+            "api/proto/mintswarm/runner/v1/artefact.proto"
           ]
         },
         {
@@ -507,21 +527,15 @@
         {
           "name": "msw-vcs-selftest-rust",
           "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/msw-vcs-selftest.py",
+          "crates": [
+            "mintswarm-runner"
+          ],
           "paths": [
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "packaging/**",
-            "tests/**",
-            ".mintswarm/**",
-            ".claude/**",
-            ".github/**",
-            "*.toml",
-            "Makefile",
-            ".dockerignore",
-            "docs/architecture/metrics.md",
-            "docs/architecture/authentication.md"
+            ".mintswarm/dogfood/msw-vcs-selftest.py",
+            ".mintswarm/dogfood/msw-vcs",
+            ".mintswarm/dogfood/landing/floor.py",
+            ".mintswarm/dogfood/plan-approval/floor.py",
+            ".mintswarm/dogfood/errors.py"
           ]
         },
         {
@@ -537,21 +551,14 @@
         {
           "name": "plan-approval-selftest-rust",
           "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/plan-approval/selftest.py",
+          "crates": [
+            "mintswarm-runner"
+          ],
           "paths": [
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "packaging/**",
-            "tests/**",
-            ".mintswarm/**",
-            ".claude/**",
-            ".github/**",
-            "*.toml",
-            "Makefile",
-            ".dockerignore",
-            "docs/architecture/metrics.md",
-            "docs/architecture/authentication.md"
+            ".mintswarm/dogfood/plan-approval/**",
+            ".mintswarm/dogfood/errors.py",
+            ".mintswarm/config.yaml",
+            "crates/domain/tests/fixtures/result-blocks/needs-input/result.json"
           ]
         },
         {
@@ -630,113 +637,72 @@
           "command": "cargo fmt --all --check",
           "paths": [
             "**/*.rs",
-            "**/Cargo.toml",
             "rustfmt.toml"
           ]
         },
         {
           "name": "rust-lint",
-          "command": "cargo clippy --workspace --all-targets -- -D warnings",
+          "command": "cargo clippy {packages} --all-targets -- -D warnings",
+          "crates": "workspace",
           "paths": [
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "packaging/**",
-            "tests/**",
-            ".mintswarm/**",
-            ".claude/**",
-            ".github/**",
-            "*.toml",
-            "Makefile",
-            ".dockerignore",
-            "docs/architecture/metrics.md",
-            "docs/architecture/authentication.md"
+            "clippy.toml"
           ]
         },
         {
           "name": "rust-test",
-          "command": "cargo nextest run --workspace && cargo test --doc --workspace",
-          "paths": [
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "packaging/**",
-            "tests/**",
-            ".mintswarm/**",
-            ".claude/**",
-            ".github/**",
-            "*.toml",
-            "Makefile",
-            ".dockerignore",
-            "docs/architecture/metrics.md",
-            "docs/architecture/authentication.md"
-          ]
+          "command": "cargo nextest run --no-tests=pass {packages}",
+          "crates": "workspace"
+        },
+        {
+          "name": "rust-doctest",
+          "command": "cargo test --doc {lib_packages}",
+          "crates": "workspace"
         },
         {
           "name": "rust-test-postgres",
           "command": "cargo nextest run -p mintswarm-core --features pg-tests",
-          "paths": [
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "packaging/**",
-            "tests/**",
-            ".mintswarm/**",
-            ".claude/**",
-            ".github/**",
-            "*.toml",
-            "Makefile",
-            ".dockerignore",
-            "docs/architecture/metrics.md",
-            "docs/architecture/authentication.md"
-          ]
+          "crates": [
+            "mintswarm-core"
+          ],
+          "cache": false
         },
         {
           "name": "schemas-drift",
-          "command": "cargo xtask schemas --check",
+          "command": "cargo xtask schemas --check --api api --attributes .gitattributes --vendor-script api/proto/opentelemetry/vendor.py",
+          "crates": [
+            "mintswarm-xtask"
+          ],
           "paths": [
-            "crates/**",
-            "xtask/**",
             "api/**",
-            "defaults/**",
-            "packaging/**",
-            "tests/**",
-            ".mintswarm/**",
-            ".claude/**",
-            ".github/**",
-            "*.toml",
-            "Makefile",
-            ".dockerignore",
-            "docs/architecture/metrics.md",
-            "docs/architecture/authentication.md"
+            ".gitattributes"
           ]
         },
         {
           "name": "tenet-imports",
-          "command": "cargo xtask tenet-imports",
+          "command": "cargo xtask tenet-imports --config .mintswarm/config.yaml --clones build/tenet-imports",
+          "crates": [
+            "mintswarm-xtask"
+          ],
           "paths": [
-            "crates/**",
-            "xtask/**",
-            "api/**",
-            "defaults/**",
-            "packaging/**",
-            "tests/**",
-            ".mintswarm/**",
-            ".claude/**",
-            ".github/**",
-            "*.toml",
-            "Makefile",
-            ".dockerignore",
-            "docs/architecture/metrics.md",
-            "docs/architecture/authentication.md"
+            ".mintswarm/config.yaml"
+          ],
+          "cache": false
+        },
+        {
+          "name": "tenets-check",
+          "command": "cargo build --locked -p mintswarm-tenets && build/target/debug/mintswarm-tenets check --config .mintswarm/config.yaml --manifest .mintswarm/tenets.yaml --packs .mintswarm/tenets",
+          "crates": [
+            "mintswarm-tenets"
+          ],
+          "paths": [
+            ".mintswarm/config.yaml",
+            ".mintswarm/tenets.yaml",
+            ".mintswarm/tenets/**"
           ]
         },
         {
           "name": "glossary-check",
-          "command": "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check",
+          "command": "cargo build --locked -p mintswarm-glossary && build/target/debug/mintswarm-glossary check --glossary .mintswarm/glossary.yaml --glossary .mintswarm/glossary --root .",
           "paths": [
             ".mintswarm/glossary.yaml",
             ".mintswarm/glossary/**",
@@ -781,10 +747,22 @@
           ]
         },
         {
+          "name": "dependencies-selftest-rust",
+          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/dependencies/selftest.py",
+          "crates": [
+            "mintswarm-runner"
+          ],
+          "paths": [
+            ".mintswarm/dogfood/dependencies/**",
+            ".mintswarm/config.yaml"
+          ]
+        },
+        {
           "name": "dependencies-prefetch-selftest",
           "command": "python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py",
           "paths": [
-            ".mintswarm/dogfood/dependencies/**"
+            ".mintswarm/dogfood/dependencies/**",
+            "defaults/dependencies/popular-names.json"
           ]
         },
         {
@@ -829,7 +807,6 @@
           "paths": [
             ".mintswarm/dogfood/commit-selftest.py",
             ".mintswarm/dogfood/commit.py",
-            ".mintswarm/dogfood/hooks/**",
             ".mintswarm/dogfood/plan-approval/floor.py",
             ".mintswarm/dogfood/errors.py",
             ".mintswarm/config.yaml"
@@ -844,28 +821,85 @@
             ".mintswarm/dogfood/runner-at-base.sh",
             ".mintswarm/dogfood/project-setup.py",
             ".mintswarm/dogfood/project-setup.yaml",
-            ".mintswarm/dogfood/packs/pack.py",
             ".mintswarm/dogfood/errors.py"
           ]
         },
         {
           "name": "gate-match-selftest",
-          "command": "cargo build --locked -p mintswarm-runner && python3 .mintswarm/dogfood/gate-match-selftest.py --runner build/target/debug/mintswarm-runner --cases .mintswarm/dogfood/gate-match/fixtures/cases.json --coarse crates/rules/tests/fixtures/gate_select/coarse-gates.yaml --config .mintswarm/config.yaml",
+          "command": "cargo build --locked -p mintswarm-runner && python3 .mintswarm/dogfood/gate-match-selftest.py --runner build/target/debug/mintswarm-runner --cases .mintswarm/dogfood/gate-match/fixtures/cases.json",
+          "crates": [
+            "mintswarm-runner"
+          ],
+          "paths": [
+            ".mintswarm/dogfood/gate-match-selftest.py",
+            ".mintswarm/dogfood/gate-match.py",
+            ".mintswarm/dogfood/gate-match/**"
+          ]
+        },
+        {
+          "name": "config-check",
+          "command": "cargo build --locked -p mintswarm-runner && printf '%s\\n' 'action approve_plan people issue_owner apps -' 'action approve_design people issue_owner apps -' 'action approve_decomposition people issue_owner apps -' 'action approve_pr people codeowners apps -' 'action merge people none apps mintswarm-dev-keeper' 'work_branch mintswarm--mintswarm master' 'definitions_in_tree yes' 'decision_tracker mintswarm--mintswarm' 'memories_branch mintswarm-memories' > build/config-check.expected && set -o pipefail && build/target/debug/mintswarm-runner tool check config --config .mintswarm/config.yaml --setup .mintswarm/dogfood/project-setup.yaml | diff -u build/config-check.expected -",
+          "crates": [
+            "mintswarm-runner"
+          ],
+          "paths": [
+            ".mintswarm/config.yaml",
+            ".mintswarm/dogfood/project-setup.yaml"
+          ]
+        },
+        {
+          "name": "otlp-boundary",
+          "command": "cargo build --locked -p mintswarm-runner && build/target/debug/mintswarm-runner tool check otlp-boundary --manifests Cargo.toml --manifests crates --manifests xtask --sources crates --sources xtask --sources tests --except crates/proto --except crates/runner/src/tool/check/otlp_boundary.rs --except crates/runner/tests/fixtures/otlp-boundary",
+          "crates": [
+            "mintswarm-runner"
+          ],
           "paths": [
             "crates/**",
             "xtask/**",
-            "api/**",
-            "defaults/**",
-            "packaging/**",
-            "tests/**",
-            ".mintswarm/**",
-            ".claude/**",
-            ".github/**",
-            "*.toml",
-            "Makefile",
-            ".dockerignore",
+            "tests/**"
+          ]
+        },
+        {
+          "name": "sync-check",
+          "command": "cargo build --locked -p mintswarm-runner && printf '%s\\n' 'agents generator .mintswarm/dogfood/render-agents.py' 'dockerignore includes Cargo.toml' 'dockerignore includes Cargo.lock' 'dockerignore includes rust-toolchain.toml' 'dockerignore includes .cargo/config.toml' 'dockerignore includes crates' 'dockerignore includes xtask' 'dockerignore includes api/proto' > build/sync-check.expected && set -o pipefail && build/target/debug/mintswarm-runner tool check sync --stages .mintswarm/stages.md --stage-dir .mintswarm/stages --agents .claude/agents --runner-sources crates/runner --cargo-toml Cargo.toml --toolchain rust-toolchain.toml --dockerignore .dockerignore | diff -u build/sync-check.expected -",
+          "crates": [
+            "mintswarm-runner"
+          ],
+          "paths": [
+            ".mintswarm/stages.md",
+            ".mintswarm/stages/**",
+            ".claude/agents/**",
+            "crates/runner/**",
+            ".dockerignore"
+          ]
+        },
+        {
+          "name": "plane-check",
+          "command": "cargo build --locked -p mintswarm-server && build/target/debug/mintswarm-server check --config .mintswarm/config.yaml --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md --stage-result-schema api/schemas/runner/v1/stage_result.schema.json",
+          "crates": [
+            "mintswarm-server"
+          ],
+          "paths": [
+            ".mintswarm/config.yaml",
+            ".mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json",
+            "docs/architecture/authentication.md",
             "docs/architecture/metrics.md",
-            "docs/architecture/authentication.md"
+            "api/schemas/runner/v1/stage_result.schema.json"
+          ]
+        },
+        {
+          "name": "gate-paths",
+          "command": "cargo build --locked -p mintswarm-runner && build/target/debug/mintswarm-runner tool gate-paths --config .mintswarm/config.yaml",
+          "crates": [
+            "mintswarm-runner"
+          ],
+          "paths": [
+            "**/*.py",
+            "**/*.sh",
+            "crates/**",
+            "xtask/**",
+            ".mintswarm/dogfood/**",
+            ".mintswarm/config.yaml"
           ]
         },
         {

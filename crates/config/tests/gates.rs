@@ -83,7 +83,7 @@ fn snapshot_gates() -> Vec<RunGate> {
                 ),
                 other => panic!("crates is workspace or a list, not {other}"),
             }),
-            cache: true,
+            cache: entry.get("cache").and_then(Value::as_bool).unwrap_or(true),
         })
         .collect()
 }
@@ -505,7 +505,15 @@ fn run_all_must_be_a_list_of_non_empty_strings() {
 #[test]
 fn cache_loads_as_a_boolean_true_by_default() {
     let loaded = load(real()).expect("the snapshot loads");
-    assert!(loaded.gates().iter().all(|gate| gate.cache));
+    // a gate without `cache` is cached; one with it takes its value
+    let caches = |gates: &[RunGate]| -> Vec<(String, bool)> {
+        gates
+            .iter()
+            .map(|gate| (gate.name.clone(), gate.cache))
+            .collect()
+    };
+    assert_eq!(caches(loaded.gates()), caches(&snapshot_gates()));
+    assert!(loaded.gates().iter().any(|gate| gate.cache));
     for value in [true, false] {
         let config = with_entry(1, |entry| {
             entry.insert("cache".to_owned(), json!(value));

@@ -197,7 +197,7 @@ pipeline:
     crate_inputs:
       mintswarm-proto: ["api/proto/**"]
       mintswarm-domain: ["api/proto/**"]
-      mintswarm-runner: ["defaults/activity/rules.yaml", "defaults/dependencies/popular-names.json", "packaging/systemd/mintswarm-runner.service", "packaging/launchd/mintswarm-runner.plist"]
+      mintswarm-runner: ["defaults/activity/rules.yaml", "defaults/dependencies/popular-names.json", "defaults/packs/**", "packaging/systemd/mintswarm-runner.service", "packaging/launchd/mintswarm-runner.plist"]
       mintswarm-rules: [".mintswarm/stages/landing.md"]
     # Each gate's paths: the globs whose change selects it, covering what its command reads that
     # Cargo cannot see; whitespace declares neither paths nor crates and runs on every change, and
@@ -216,8 +216,9 @@ pipeline:
         command: "python3 .mintswarm/dogfood/render-agents.py --check"
         paths: [".mintswarm/dogfood/render-agents.py", ".mintswarm/stages/**", ".claude/agents/**"]
       - name: packs-check
-        command: "python3 -I .mintswarm/dogfood/project-setup.py packs-check"
-        paths: [".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", ".mintswarm/dogfood/packs/**", "defaults/packs/**"]
+        command: "cargo build --locked -p mintswarm-runner && python3 -I .mintswarm/dogfood/project-setup.py packs-check"
+        crates: [mintswarm-runner]
+        paths: [".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", "defaults/packs/**"]
       - name: packs-selftest
         command: "python3 .mintswarm/dogfood/packs/selftest.py"
         paths: [".mintswarm/dogfood/packs/**", "defaults/packs/README.md"]
@@ -338,7 +339,7 @@ pipeline:
         paths: [".mintswarm/dogfood/commit-selftest.py", ".mintswarm/dogfood/commit.py", ".mintswarm/dogfood/plan-approval/floor.py", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml"]
       - name: gate-select-selftest
         command: "python3 .mintswarm/dogfood/gate-select-selftest.py"
-        paths: [".mintswarm/dogfood/gate-select-selftest.py", ".mintswarm/dogfood/gate-select.sh", ".mintswarm/dogfood/runner-at-base.sh", ".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", ".mintswarm/dogfood/packs/pack.py", ".mintswarm/dogfood/errors.py"]
+        paths: [".mintswarm/dogfood/gate-select-selftest.py", ".mintswarm/dogfood/gate-select.sh", ".mintswarm/dogfood/runner-at-base.sh", ".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", ".mintswarm/dogfood/errors.py"]
       - name: gate-match-selftest
         command: "cargo build --locked -p mintswarm-runner && python3 .mintswarm/dogfood/gate-match-selftest.py --runner build/target/debug/mintswarm-runner --cases .mintswarm/dogfood/gate-match/fixtures/cases.json"
         crates: [mintswarm-runner]

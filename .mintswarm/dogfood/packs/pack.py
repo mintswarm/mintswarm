@@ -112,7 +112,8 @@ Limits: render checks the uniqueness of a derived pack's own settings only; the 
 derived list with the values chosen at adoption is the setup session's to check. yq and git are found
 on PATH, and the probe catches only a yq that answers its fixed text wrongly, not one that lies about
 pack.yaml alone. A parameter `pattern` runs with no time bound, so a catastrophic pattern stalls check
-until the gate's timeout, which fails closed.
+until the gate's timeout, which fails closed. It checks `pattern` with Python's `re`, while the README's
+reference is Rust `regex` syntax (`mintswarm-runner tool guideline-pack`).
 
 Output: check prints one line per violation, `<pack id>: <rule>: <detail>`, the detail naming the
 file and, for pack.yaml, `line:column` where yq gives one; without --base it then prints `check:
