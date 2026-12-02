@@ -3169,7 +3169,7 @@ printf '%s\n' '{"777": {"id": 777, "user": {"login": "zmij", "type": "User"}, "a
  "781": {"id": 781, "user": {"login": "gone", "type": "User"}, "author_association": "OWNER",
   "created_at": "2026-11-23T11:00:00Z", "body": "add the term"}}' > "$MSW_STUB_STATE/issue-comments.json"
 printf '%s\n' '{"zmij": "admin", "keeper-of-terms": "maintain", "gone": "404"}' > "$MSW_STUB_STATE/permissions.json"
-# Approval records as the session posts them with keeper-gh.sh (README.md, step 14), and their near misses.
+# Approval records as the session posts them with mintswarm-server comment (README.md, step 14), and their near misses.
 gl_hex="$(printf '%064d' 0 | tr 0 b)"
 gl_record() {  # gl_record KIND MARKER_KIND DIGEST_KIND: an approval record's body
   printf '<!-- mintswarm: %s approved -->\n<!-- mintswarm: steer -->\n**%s approved** by `zmij` at `2026-11-23T10:59:00Z`.\n\n- Package: https://github.com/mintswarm/mintswarm/issues/7#issuecomment-700\n%s\n\nApproved in the session.\n' \

@@ -71,7 +71,7 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 | `bot-gh.sh` | retired with no port, once its last caller is Rust (#839 and #840) | no |
 | `bot-identity.sh` | retired with no port, once no commit on a `mintswarm/*` branch is made outside `tool commit` (#936 already commits as the bee) | no |
 | `common.sh` | retired with the last shell tool that sources it | no |
-| `keeper-gh.sh` comments | #1093 (keeper comments) | no |
+| `keeper-gh.sh` comments | `mintswarm-server comment` (#1093) | yes |
 | `keeper-gh.sh` +1 reaction on command comments (session step 14) | #570 | no |
 | `key-store.sh` | #246 | no |
 | `land.py` | `mintswarm-server land` (#876), with #569 and #570 | no |

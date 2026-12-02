@@ -31,7 +31,7 @@ ghs_. It is held in a variable and passed to every bot-gh.sh call as MSW_TOKEN
 in the child's environment only; it is never printed and never in any argv.
 
 The approval steer is a comment on the PR by the keeper, posted by the
-session with keeper-gh.sh right before this script runs, that opens with
+session with mintswarm-server comment right before this script runs, that opens with
 exactly these three lines, the maintainer's quoted words and the time following them:
 
     <!-- mintswarm: steer -->

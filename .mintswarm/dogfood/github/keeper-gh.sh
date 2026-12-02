@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Run gh as the keeper, the control plane's App, against $MSW_REPO (owner/name, mintswarm/mintswarm by default).
 #
-#   keeper-gh.sh ARGS...   for example: keeper-gh.sh api repos/{owner}/{repo}/issues/7/comments --input -
+#   keeper-gh.sh ARGS...   for example: keeper-gh.sh api repos/{owner}/{repo}/issues/comments/ID/reactions -f content=+1
 #
-# The session posts with it every comment that is evidence: approval records,
-# steers (the approval steer land.py reads included), in-flight decisions, Q&A
-# records and the answers to commands (README.md, Roles). Everything else stays
-# the bee's, with bot-gh.sh.
+# Its one use is the +1 reaction the session adds to a command comment
+# (README.md, Session procedure step 14), until #570. Every comment that is
+# evidence is posted as the keeper with mintswarm-server comment instead
+# (README.md, Roles). Everything else stays the bee's, with bot-gh.sh.
 #
 # The keeper's config is $MSW_KEEPER_CONFIG, or ~/.config/mintswarm/keeper-app.json
 # when that is unset (common.sh, msw_app_profile keeper). It is refused, and gh is
