@@ -623,3 +623,41 @@ async fn the_reader_returns_the_file_at_the_given_commit() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_steer_quoting_a_record_marker_is_not_taken_for_the_record() {
+    let record_marker = "<!-- mintswarm: plan approved -->";
+    let record = format!("{record_marker}\n{STEER_MARKER}\n**Plan approved** by `zmij`.\n");
+    // The steer quotes the record's marker line in a fenced block, so it is keyed by that line.
+    let steer = format!(
+        "{STEER_MARKER}\nThe maintainer pointed at the record:\n\n```\n{record_marker}\n```\n"
+    );
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    script_mint(&server, KEEPER_TOKEN);
+    server.drop_connection();
+    // The probe finds only the real record the keeper posted just before, with the same line.
+    server.reply(
+        200,
+        serde_json::json!([comment_json(9310, &keeper_login(), &record)]).to_string(),
+    );
+    server.reply(201, comment_json(9311, &keeper_login(), &steer).to_string());
+    let case = Case {
+        body: steer.clone(),
+        attempts: 2,
+        ..Case::default()
+    };
+    let outcome = run(&home, &server, &case).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, format!("{}\n", url(9311)));
+    let posted = creates(&outcome.requests);
+    assert_eq!(
+        posted.len(),
+        2,
+        "the steer is sent again, not matched to the record"
+    );
+    for create in posted {
+        assert_eq!(json(&create.body), serde_json::json!({ "body": steer }));
+    }
+}
