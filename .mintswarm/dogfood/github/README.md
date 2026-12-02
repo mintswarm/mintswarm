@@ -209,6 +209,84 @@ MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json store-credentials.sh rotate ~
 
 ## Session procedure
 
+The session runs these procedures through its session skills under `.claude/skills/`, one Claude Code skill per procedure, each user- and model-invoked (`/msw-<procedure>`), with an `allowed-tools` entry naming exactly the one script it runs:
+
+| Skill | Steps it runs | Entry script |
+| --- | --- | --- |
+| `msw-new-job` | a job's worktree, `inputs/issue.md` (and `--refresh`), Pipeline state, steps 5, 12 and 17 | `new-job.sh` |
+| `msw-save-output` | saving an analysis, plan, design or decomposition; the plan floor's first run; step 12 | `save-output.sh` |
+| `msw-commit` | step 15 | `commit.sh` |
+| `msw-plan-package` | the plan decision, shadow record, TL;DR and approval package (`.mintswarm/dogfood/plan-approval/README.md`), steps 9 and 16 | `plan-package.sh` |
+| `msw-judged-plan` | a judged-80 plan approval, steps 14 and 16 | `judged-plan.sh` |
+| `msw-record-approval` | step 14, for plans, designs and decompositions | `record-approval.sh` |
+| `msw-ship` | **First push (ship)**, then the dependency inputs | `ship.sh` |
+| `msw-address` | **Address round (address)**, then the dependency inputs | `address.sh` |
+| `msw-post-review` | a review round's artefact, PR review and inline findings, and keeping the round | `post-review.sh` |
+| `msw-pr-ready` | steps 3 and 4 | `pr-ready.sh` |
+| `msw-landing-pre` | landing steps 2 and 3 (`.mintswarm/dogfood/landing/decision.py`) | `landing-pre.sh` |
+| `msw-landing-post` | landing steps 5 and 6, step 16 | `landing-post.sh` |
+| `msw-judged-land` | a judged-80 landing, steps 6 and 13 | `judged-land.sh` |
+| `msw-land` | step 13 for a PR the maintainer approved, step 18's landing with `--glossary`, and step 6 | `land.sh` |
+| `msw-judged-decomposition` | a judged-80 decomposition approval and the children, step 11 | `judged-decomposition.sh` |
+
+A helper several skills share lives in the directory of one owner skill, listed once in `MSW_HELPERS` of `msw-new-job/common.sh`; the others reach it through `msw_helper`:
+
+| Helper | Owner skill | Callers |
+| --- | --- | --- |
+| `common.sh` | `msw-new-job` | every skill script, sourced first |
+| `pipeline-state.py` | `msw-new-job` | new-job, and through `msw_pipeline_state` save-output, plan-package, judged-plan, record-approval, pr-ready, judged-decomposition, finish |
+| `deps.sh` | `msw-ship` | ship, address |
+| `keep.sh` | `msw-post-review` | post-review |
+| `plan-record.sh` | `msw-plan-package` | plan-package, judged-plan |
+| `package.py` | `msw-plan-package` | plan-record, plan-package, judged-plan, judged-decomposition |
+| `finish.sh` | `msw-land` | land, judged-land |
+| `resolve-threads.sh` | `msw-land` | judged-land |
+| `preconditions.py` | `msw-judged-land` | judged-plan, judged-land, judged-decomposition, record-approval, resolve-threads, landing-pre |
+
+Every refusal prints a `refused: <code>` line to stderr, then a human message, and exits 1. The code is the contract: callers and tests match only the code, and the wording beside it may change. Any other failure exits 2; `landing-pre.sh` exits 3 while a CI check is pending, a wait rather than a refusal.
+
+| Code | Meaning | Printed by |
+| --- | --- | --- |
+| `factory-branch` | the script's checkout is on a `mintswarm/*` or `mintswarm-glossary/*` branch, or its branch cannot be read | `common.sh`, for the five merge and approval scripts |
+| `no-job-dir` | the job has no `.mintswarm/job/` under the main checkout's `.mintswarm/worktrees/` | `common.sh` |
+| `unknown-helper` | a helper name not in `MSW_HELPERS` | `common.sh` |
+| `document-invalid` | a document is neither a saved stage document nor a transcript `tool save-output` accepts | `common.sh`, for save-output, plan-package, judged-plan and judged-decomposition |
+| `job-exists` | the job's worktree is there already | new-job |
+| `round-mismatch` | `outputs/review.md` is not the round given | post-review |
+| `pr-not-found` | no PR has the job's head branch | pr-ready, post-review, landing-pre, landing-post, judged-land |
+| `no-plan-approval` | the issue has no keeper `plan approved` record naming its approver | landing-pre |
+| `not-mergeable` | the PR did not become mergeable | judged-land |
+| `head-mismatch` | the landing record, the PR head and the pushed branch differ | judged-land, and `preconditions.py` |
+| `pr-not-approved` | the PR is not `APPROVED` and `CLEAN`, or is a draft | land |
+| `checks-not-green` | a check is pending, failing or missing | land `--glossary`, and `preconditions.py` |
+| `digest-mismatch` | the approved file is not the package's or the record's digest | record-approval, and `preconditions.py` |
+| `record-tool` | the decision record is not the expected tool and version | `preconditions.py` |
+| `base-mismatch` | the plan decision read another base than the job's | `preconditions.py` |
+| `floor-hit` | a floor rule outside the waived ones hit, or the floor layer is unusable | `preconditions.py` |
+| `floor-failed` | the decomposition floor did not exit 0 | `preconditions.py` |
+| `low-confidence` | the judgement is unusable, or its confidence is not an integer of at least 80 | `preconditions.py` |
+| `hard-trigger` | a hard trigger other than `credentials` | `preconditions.py` |
+| `no-changes` | the change lists no changed path | `preconditions.py` |
+| `protected-path` | the change or the plan's footprint touches a protected path, renames included | `preconditions.py` |
+| `unanswered-question` | a `blocking-questions` hit no keeper Q&A record answers word for word | `preconditions.py` |
+| `watcher-failed` | `watch-plan-approvals.py` exited non-zero | `preconditions.py` |
+| `no-approval-line` | `watch-plan-approvals.py` printed no matching `approve` or `hand-set` line | `preconditions.py` |
+| `approver-not-owner` | the approving comment is not by the issue's owner | `preconditions.py` |
+| `approver-bot` | the approving comment is by a bot | `preconditions.py` |
+| `approver-no-write` | the owner has no write, maintain or admin permission | `preconditions.py` |
+| `comment-edited` | the approving comment was edited | `preconditions.py` |
+| `comment-before-package` | the approving comment predates the latest package | `preconditions.py` |
+| `not-approve` | the approving comment's first line is not `approve` | `preconditions.py` |
+| `unreadable-input` | an input the check cannot read; every check fails closed on it | `preconditions.py`, and `msw_check` when a check printed no code |
+| `usage` | the check's arguments are wrong | `preconditions.py` |
+
+- **Which copy runs.** A session uses the skills of the checkout or worktree it runs in, as the maintainer decided (https://github.com/mintswarm/mintswarm/issues/1113#issuecomment-7351833985), so skills can be tried out in a worktree. Every script resolves its root from its own location (`git -C <its directory> rev-parse --show-toplevel`) and reaches its helpers and the dogfood scripts by absolute path from there, never from the shell's directory. The ten non-merging skills run `bash .claude/skills/<skill>/<script>` from the checkout's root.
+- **The five merge and approval skills** (judged-land, land, record-approval, judged-plan and judged-decomposition) name their script through `${CLAUDE_SKILL_DIR}`, so the copy beside the skill Claude Code loaded runs, whatever the shell's directory. If a Claude Code version does not substitute it, they fall back together to the relative form, with an instruction to `cd` first to the checkout the skill was loaded from. Their scripts refuse with `factory-branch` before any write when their checkout is on a factory branch, which catches an accidental run of a job's copy but not an edited copy.
+- **Residual risk.** No check proves a copy is unedited: if Claude Code loads a job worktree's skills, an edited merge or approval script there runs under its skill's one-turn grant, and a person's own worktree or the main checkout runs whatever it holds. Stage subagents have no `Skill` tool and there is no standing `Bash` rule, so no subagent gets a pre-approved script. The remaining guard is review: every change to `.claude/skills/` and `.claude/settings.json` is a `PROTECTED` path and a require-human landing path, so it goes to the maintainer.
+- **Settings.** `.claude/settings.json` holds only `Skill(<name>)` and `Skill(<name> *)` rules for the fifteen skills. A skill's `allowed-tools` lets its script run during the turn that invokes it, and no script's steps cross turns: each finishes within its invoking call, and a resume re-invokes the skill. A standing relative `Bash` rule would pre-approve whatever a job worktree holds at that path for every agent with `Bash`, so none is written, and the five merge and approval scripts never get one.
+- **The judged checks.** The judged-80 policy (threshold 80, the waived `credentials` trigger, the waived floor rules `require-human-paths` and `require-human-components`, and a plan's blocking questions answered by a keeper Q&A record) and the full `PROTECTED` list, the files the judged paths run or trust, are constants of `.claude/skills/msw-judged-land/preconditions.py`. Its `selftest.py` is the `session-skills-selftest` gate.
+- **Glossary PRs.** Proposing a glossary PR stays the documented `tool glossary propose` command of step 18; `msw-land --glossary` lands it.
+
 Every push, PR, issue and artifact the session makes as the runner goes through these scripts, or through the runner tools `mintswarm-runner tool ship`, `tool address`, `tool pr open` and `tool artefact publish` (`.mintswarm/dogfood/README.md`, "Ship", "Address" and "Artefacts and PRs"); plain `git push` and plain `gh` are never used for factory work.
 
 The session mints its bee tokens with `mintswarm-server token` (`crates/server/README.md`), run after `git fetch origin <work branch>` through the work-branch checkout's `runner-at-base.sh --server --head origin/<work branch>` (`.mintswarm/dogfood/README.md`, "Running a ported tool"), so the minter is built at the work branch's tip. Each mint captures the token into `msw_token` and chains its command with `&&`, so a failed mint runs nothing rather than the command with an empty token.
