@@ -17,7 +17,7 @@ It checks, with no network and no credential:
   from a decoy directory B whose helpers print a marker, refuses with A's code and never runs B's;
 - the coverage of the session procedures and the scripts the skills replace;
 - `.claude/settings.json`'s allow list;
-- a scan of every file under `.claude/` but this one for home and scratch paths, personal
+- a scan of every tracked file under `.claude/` but this one for home and scratch paths, personal
   tokens, digit runs, GitHub node ids and CODEOWNERS logins.
 
 Prints one `ok` or `FAIL` line per check, and exits 1 when any check fails.
@@ -456,6 +456,7 @@ def test_structure():
     check("15 msw-* skills", skills == sorted(MERGING + NON_MERGING), str(skills))
     check("no .claude/skills/lib/", not (SKILLS / "lib").exists())
     owners = helpers()
+    forms = {}
     for skill in skills:
         path = SKILLS / skill / "SKILL.md"
         text = path.read_text() if path.exists() else ""
@@ -465,10 +466,19 @@ def test_structure():
         check(f"{skill} is user- and model-invoked", invocable)
         scripts = entry_scripts(skill)
         if skill in MERGING:
+            body = re.sub(r"^---\n.*?\n---\n", "", text, count=1, flags=re.S)
             wanted = [f"Bash(bash ${{CLAUDE_SKILL_DIR}}/{s} *)" for s in scripts]
             fallback = [f"Bash(bash .claude/skills/{skill}/{s} *)" for s in scripts]
-            body_ok = all(f"bash ${{CLAUDE_SKILL_DIR}}/{s}" in text for s in scripts)
-            ok = fields.get("allowed-tools") in (", ".join(wanted), ", ".join(fallback)) and (body_ok or "cd " in text)
+            allowed = fields.get("allowed-tools")
+            if allowed == ", ".join(wanted):
+                form = "skill-dir"
+                ok = all(f"bash ${{CLAUDE_SKILL_DIR}}/{s}" in body for s in scripts)
+            elif allowed == ", ".join(fallback):
+                form = "relative"
+                ok = "cd " in body and all(f"bash .claude/skills/{skill}/{s}" in body for s in scripts)
+            else:
+                form, ok = "none", False
+            forms[skill] = form
         else:
             wanted = [f"Bash(bash .claude/skills/{skill}/{s} *)" for s in scripts]
             ok = fields.get("allowed-tools") == ", ".join(wanted)
@@ -479,6 +489,7 @@ def test_structure():
         )
         named = [h for h in owners if h in (fields.get("allowed-tools") or "")]
         check(f"{skill} allowed-tools names no helper", not named, str(named))
+    check("the five merge and approval skills use one form", len(set(forms.values())) == 1, str(forms))
     for helper, owner in owners.items():
         homes = sorted(p.parent.name for p in SKILLS.glob(f"*/{helper}"))
         check(f"helper {helper} lives only in {owner}", homes == [owner], str(homes))
@@ -634,8 +645,12 @@ def test_scan():
     found = patterns()
     for name in ("MSW_JOB_BACKUP", "XDG_STATE_HOME", "MSW_APP_CONFIG"):
         check(f"scan does not flag {name}", not any(p.search(name) for p in found))
-    for path in sorted((ROOT / ".claude").rglob("*")):
-        if not path.is_file() or path.resolve() == SELF or "__pycache__" in path.parts:
+    tracked = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "-z", "--", ".claude"], capture_output=True, check=True
+    ).stdout.decode()
+    check("scan finds tracked files under .claude/", bool(tracked))
+    for path in sorted(ROOT / name for name in tracked.split("\0") if name):
+        if not path.is_file() or path.resolve() == SELF:
             continue
         text = path.read_text(errors="replace")
         hits = sorted({m.group(0) for p in found for m in p.finditer(text)})
