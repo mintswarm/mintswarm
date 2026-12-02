@@ -52,8 +52,8 @@
 //!   nothing inside a fenced block (```` ``` ```` or `~~~`, indented up to three spaces beyond
 //!   the content column of the list item it sits in), an indented code block (four spaces or a
 //!   tab beyond that column, after a blank line or at the start) or a code span. An unclosed
-//!   code span runs on to the next lines until its closing backticks or a blank line, so a stray
-//!   backtick makes the rest of its paragraph content.
+//!   code span runs on to the next lines until its closing backticks, a blank line or a fence
+//!   opener, so a stray backtick makes the rest of its paragraph content.
 //! - Every other file, JSON included, has no comments: [`comment_only`] gives `None`.
 
 use std::collections::VecDeque;
@@ -1009,10 +1009,10 @@ impl Markup {
             |base: usize| fence(s, base).filter(|(c, _, rest)| *c == '~' || !rest.contains(&'`'));
         let nested = opener(base).map(|(c, run, _)| (c, run, base));
         let top = || opener(0).map(|(c, run, _)| (c, run, 0));
-        if self.span.is_none()
-            && let Some((c, run, base)) = nested.or_else(top)
-        {
+        // A fence opener interrupts the paragraph, and ends a code span left open in it.
+        if let Some((c, run, base)) = nested.or_else(top) {
             m.codes(s);
+            self.span = None;
             if base == 0 {
                 self.list = None;
             }

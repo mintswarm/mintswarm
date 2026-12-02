@@ -643,6 +643,12 @@ fn a_code_span_runs_across_lines_until_it_closes_or_the_paragraph_ends() {
             (N, "<!-- in the open span"),
             (N, ""),
             (C, "<!-- a comment after the paragraph -->"),
+            (N, "see `a"),
+            (N, "```sh"),
+            (N, "echo `"),
+            (N, "<!-- x -->"),
+            (N, "```"),
+            (C, "<!-- a comment after the fence -->"),
         ],
     );
 }
