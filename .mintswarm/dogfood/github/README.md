@@ -209,7 +209,7 @@ MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json store-credentials.sh rotate ~
 
 ## Session procedure
 
-Every push, PR, issue and artifact the session makes as the runner goes through these scripts, or through the runner tools `mintswarm-runner tool ship`, `tool pr open` and `tool artefact publish` (`.mintswarm/dogfood/README.md`, "Ship" and "Artefacts and PRs"); plain `git push` and plain `gh` are never used for factory work.
+Every push, PR, issue and artifact the session makes as the runner goes through these scripts, or through the runner tools `mintswarm-runner tool ship`, `tool address`, `tool pr open` and `tool artefact publish` (`.mintswarm/dogfood/README.md`, "Ship", "Address" and "Artefacts and PRs"); plain `git push` and plain `gh` are never used for factory work.
 
 **First push (ship):** a job's first push, draft PR, handoff artefact, Pipeline state and `in review` state are one `tool ship` run (`.mintswarm/dogfood/README.md`, "Ship"). After `git fetch origin <work branch>`, with the job worktree as the working directory and the staged work in its index, run it through the work-branch checkout's runner-at-base.sh, with one token:
 
@@ -220,7 +220,19 @@ MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh toke
   --body-file <file> --handoff <saved document or transcript> [--round N] [--refs]
 ```
 
-When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`; with external steps (step 8), add `--refs`. Then run the dependency-inputs step, which ship neither produces nor reads. Steps 1, 2 and 12 stay the forms for later pushes, PRs and state writes. A ship that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
+When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`; with external steps (step 8), add `--refs`. Then run the dependency-inputs step, which ship neither produces nor reads. Steps 1, 2 and 12 stay the forms for pushes, PRs and state writes outside ship and address. A ship that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
+
+**Address round (address):** each address round's commit, review inputs, push, `Address round N` artefact and `in review` state are one `tool address N` run (`.mintswarm/dogfood/README.md`, "Address"). After `git fetch origin <work branch>`, with the job worktree as the working directory and the round's staged work in its index, run it through the work-branch checkout's runner-at-base.sh, with one token:
+
+```
+MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write","pull_requests":"write","issues":"write"}')" \
+  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh address N --repo <repo> --issue <issue> \
+  --branch mintswarm/<id>-<slug> --work-branch <work branch> --title 'feat(<components>): …' \
+  --address <saved document or transcript>
+```
+
+After a rebase round, fetch the branch's old tip and add `--force-with-lease=<sha the branch has on GitHub>`; without it address never forces (`.mintswarm/dogfood/README.md`, "Address", **Force**). When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`. Then run the dependency-inputs step, which address neither produces nor reads. An address round that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
+
 
 1. **Push:** with the job worktree as the working directory, run `tool push` through the work-branch checkout's runner-at-base.sh:
 
@@ -249,7 +261,7 @@ When the change touches `.github/workflows/`, add `"workflows":"write"` to the t
 7. **`needs_input`:** post one comment on the issue with the blocking questions and the full URL of the artefact that raised them, then `assign-approvers.py assign <issue> needs_input`, which assigns the issue's owner: its author, or the author of the nearest ancestor a person filed when a bot filed it. When the maintainer has answered and the session resumes the job, run `assign-approvers.py release <issue> needs_input`.
 8. **External steps:** when the plan's footprint has a non-empty `external_steps`, the PR body links the issue with `Refs #<issue>` instead of `Closes #<issue>`, so the merge leaves the issue open and it shows under "Assigned to me". After the merge, post one comment on the issue listing the steps, with the full URLs of the merged PR and the plan artifact, then `assign-approvers.py assign <issue> external_steps`, which assigns the issue's owner, as in step 7. When the maintainer reports the steps done, run `assign-approvers.py release <issue> external_steps`, then `bot-gh.sh issue close <issue>`.
 9. **Plan approval:** the issue's owner, as in step 7, is assigned when the plan is published and released when the maintainer decides, as `.mintswarm/dogfood/plan-approval/README.md` describes. The maintainer may decide in the session or on the issue; approvals on the issue are picked up as step 14 describes.
-10. **Address round answering a human review:** when an address round that answers a human reviewer's `CHANGES_REQUESTED` review has been pushed with `tool push`, re-request review from that reviewer: `request-review.py <number> --branch mintswarm/<id>-<slug> --base <base commit>`, and check that the printed logins include them. `request-review.py` never skips a reviewer who has already reviewed. For a reviewer it did not choose, such as one who is not a code owner, use instead:
+10. **Address round answering a human review:** when an address round that answers a human reviewer's `CHANGES_REQUESTED` review has been pushed with `tool address`, re-request review from that reviewer: `request-review.py <number> --branch mintswarm/<id>-<slug> --base <base commit>`, and check that the printed logins include them. `request-review.py` never skips a reviewer who has already reviewed. For a reviewer it did not choose, such as one who is not a code owner, use instead:
 
     ```
     bot-gh.sh api --method POST repos/{owner}/{repo}/pulls/<number>/requested_reviewers -f 'reviewers[]=<login>'

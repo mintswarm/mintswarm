@@ -53,6 +53,7 @@ Ported tools:
 | `render-agents` | `render-agents.py` | `mintswarm-runner tool render-agents` | `rust-test` |
 | `size` | `plan-approval/size.py` | `mintswarm-runner tool size` | `rust-test` |
 | `new-packages` | `dependencies/new-packages.py` | `mintswarm-runner tool new-packages` | `dependencies-selftest-rust` |
+| `address` | the session's address wrapper | `mintswarm-runner tool address` | `rust-test` |
 
 ## Artefacts and PRs
 
@@ -103,6 +104,46 @@ Steps 7 and 8 run only with `--local-gates`; without it they complete at once an
 The tool's own logic runs no script under `.mintswarm/dogfood/`. The configured commands it runs through the tools it calls, the `pipeline.gates.format` commands `commit` runs, the gate commands and the report converters, are configuration, not its own logic.
 
 Dependency inputs are a session step after `tool ship` finishes: ship neither produces nor reads them.
+
+## Address
+
+`tool address N` is one address round of a job whose branch ship has already pushed, in one process: it runs the single-step tools in order under the step record `.mintswarm/job/steps/address-N.json`, and replaces the session's address wrapper. Run it from the job worktree through `runner-at-base.sh` (`github/README.md`, "Session procedure", **Address round (address)**):
+
+```sh
+mintswarm-runner tool address N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --address PATH [--local-gates --rounds DIR] [--force-with-lease=SHA] [--workflows-write]
+```
+
+- N, the round, is a positive integer. Each flag is given at most once. `--address` is a saved address document, copied when its first byte is `#`, or a harness transcript, saved with `save-output --round N`. `--rounds DIR` goes with `--local-gates`, and only with it. `--force-with-lease` takes its commit only as `--force-with-lease=SHA`; a bare flag, an empty SHA or a repeat is a usage error.
+- The commit message is the title, a blank line and `Refs #<issue>`.
+- Before any step it checks the arguments, the token, and that HEAD is the symbolic ref `refs/heads/<branch>`.
+
+The steps, in order, with the names the record and the `step <name>: ` lines on stdout give them:
+
+1. `worktree`: the same refusal as ship's.
+2. `commit`: commits the staged work as the bot with `tool commit`, the title and the Refs line; with nothing staged it does nothing.
+3. `address`: saves the address document to `outputs/address.md`.
+4. `base-config`: writes the work branch's `.mintswarm/config.yaml` to `inputs/base-config.yaml`, and its `pipeline.gates.run` to `inputs/gates.json`.
+5. `gates`: `report-gates --clean`, `run-gates`, the verdict, and `report-gates --config` with the base config.
+6. `keep-gates`: writes `outputs/gates.md` from the CTRF report and keeps the round under `--rounds` as the next `gates-K` at HEAD.
+7. `vcs-json`: writes `inputs/vcs.json` with the merge base of HEAD and `origin/<work branch>`.
+8. `push`: `tool push` of the branch, with `--force-with-lease=SHA` when it is given, and no force otherwise.
+9. `address-artefact`: publishes the address document as the `Address round N` artefact.
+10. `review-inputs`: writes `inputs/diff.patch` from `msw-vcs diff --job`, and copies the address document to `inputs/address.md`.
+11. `state`: `tool field state set "in review"`.
+
+Steps 5 and 6 run only with `--local-gates`; without it they complete at once and the gates are left to CI. Address never fetches: steps 4 and 7 read the local `origin/<work branch>`, which the caller fetches first. It never rebases either; a rebase is a separate round.
+
+**Exits.** 0 when every step completed; 1 only for a failing verdict, which stops the run before the push; 2 for any other failure, the composed tools' refusals included. The failing step is named on stderr as `address-N: stopped at step <name> (exit N)`.
+
+**Resume.** Each round has its own record, independent of ship's and of other rounds'. A rerun of round N with HEAD unchanged and nothing staged resumes at the failed step, so a round that failed on authentication is rerun with a freshly minted token and picks up there. A rerun with staged work, for example a fix after a failing verdict, drops `address-N.json` and starts from `worktree`, committing the fix. A completed round leaves no record. Every step is safe to repeat.
+
+**Token.** One `MSW_TOKEN`, a bee installation token with `contents`, `pull_requests` and `issues` write, plus `workflows` with `--workflows-write`, serves every network step. Address never mints one.
+
+**Force.** After a separate rebase round the caller gives `--force-with-lease=<sha the branch has on GitHub>`, and the push succeeds only while the branch on GitHub is still at that commit; without it, address never forces. This is a recorded departure from #152 §8, which never force-pushes a job branch after its first push, for the dogfood tools only: the maintainer's Q&A record "force-pushes on job branches" on #839 selected "Allow force-with-lease" (https://github.com/mintswarm/mintswarm/issues/839#issuecomment-7288237262).
+
+The tool's own logic runs no script under `.mintswarm/dogfood/`. The configured commands it runs through the tools it calls, the `pipeline.gates.format` commands `commit` runs, the gate commands and the report converters, are configuration, not its own logic.
+
+Dependency inputs are a session step after `tool address` finishes: address neither produces nor reads them.
 
 ## Running a ported tool
 
