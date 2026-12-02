@@ -295,7 +295,7 @@ pub struct Component {
 }
 
 /// The lowest, and default, `pipeline.plan.approval.min_confidence`, and the lowest landing one.
-const MIN_CONFIDENCE: u64 = 90;
+pub const MIN_CONFIDENCE: u64 = 90;
 /// The default `pipeline.landing.min_confidence`.
 const LANDING_MIN_CONFIDENCE: u64 = 95;
 /// The limit names, in the floor's order.
