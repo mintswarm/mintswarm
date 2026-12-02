@@ -68,10 +68,10 @@
 //!
 //! **Resume.** The record is `.mintswarm/job/steps/ship.json`
 //! ([`step_record`](super::step_record)): a rerun with HEAD unchanged resumes at the failed step,
-//! so a fresh token after an authentication failure picks up there. When something is staged, ship removes the record before the first step, so a rerun
-//! after a fix (above all after a failing verdict) starts from `worktree` and commits it. Every
-//! step reads its inputs again from the repository, the job files and GitHub, and is safe to
-//! repeat.
+//! so a fresh token after an authentication failure picks up there. When something is staged,
+//! ship removes the record before the first step, so a rerun after a fix (above all after a
+//! failing verdict) starts from `worktree` and commits it. Every step reads its inputs again from
+//! the repository, the job files and GitHub, and is safe to repeat.
 //!
 //! **Criterion 9.** The tool's own logic runs no script under `.mintswarm/dogfood/`. The
 //! configured commands it runs through the composed tools, the `pipeline.gates.format` commands

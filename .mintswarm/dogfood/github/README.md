@@ -233,7 +233,6 @@ MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh toke
 
 After a rebase round, fetch the branch's old tip and add `--force-with-lease=<sha the branch has on GitHub>`; without it address never forces (`.mintswarm/dogfood/README.md`, "Address", **Force**). When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`. Then run the dependency-inputs step, which address neither produces nor reads. An address round that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
 
-
 1. **Push:** with the job worktree as the working directory, run `tool push` through the work-branch checkout's runner-at-base.sh:
 
    ```
