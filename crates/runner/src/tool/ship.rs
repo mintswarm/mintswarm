@@ -530,4 +530,4 @@ fn pipeline_state(text: &str, pr: u64, date: &str, gates: &str) -> Option<String
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

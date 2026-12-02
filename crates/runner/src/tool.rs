@@ -51,7 +51,12 @@
 //! it commits the staged work as the bot, writes the review inputs, runs the local gates round
 //! when asked, pushes the job branch, opens its draft PR, publishes the handoff, updates the
 //! Pipeline state and sets the issue's state to `in review`, and replaces the session's ship
-//! wrapper.
+//! wrapper. [`address`] is the second composite, under the `address-N` step record, and replaces
+//! the session's address wrapper: each address round commits the staged work, writes the next
+//! review's inputs, runs the local gates round when asked, pushes the job branch, with a lease
+//! only after a rebase round, publishes the address document and sets the state to `in review`.
+//! [`composite`] holds what the two share: their settings, step context, driver and the steps both
+//! run.
 //!
 //! [`ancestor_decisions`] is the port of `github/ancestor-decisions.py assemble`: it writes the
 //! decisions recorded on an issue's ancestors from GitHub responses already saved, and is checked
@@ -68,6 +73,7 @@
 //! over an ordered list of named steps, whose record of completed steps lets a rerun resume after
 //! the last of them.
 
+pub mod address;
 pub mod ancestor_decisions;
 pub mod artefact;
 pub mod atomic_write;

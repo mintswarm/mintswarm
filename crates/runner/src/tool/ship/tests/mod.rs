@@ -80,7 +80,7 @@ impl Job {
     }
 
     /// Runs ship in the checkout with `extra`, against the API at `api`.
-    async fn ship(&self, api: &str, extra: &[String]) -> Ran {
+    pub(crate) async fn ship(&self, api: &str, extra: &[String]) -> Ran {
         let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
         let argv = self.argv(&extra);
         self.run_tool(api, run_with, argv).await
@@ -103,7 +103,7 @@ fn open_pull() -> String {
 }
 
 /// Scripts the replies of a run from the `pr` step to the end, the PR opened when `opened`.
-fn script_from_pr(responder: &Responder, opened: bool) {
+pub(crate) fn script_from_pr(responder: &Responder, opened: bool) {
     let both = artefacts(&["Pipeline state", "Handoff"]);
     if opened {
         responder.reply(200, "[]");

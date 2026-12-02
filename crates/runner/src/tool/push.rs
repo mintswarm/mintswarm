@@ -88,7 +88,8 @@ pub fn run(
 }
 
 /// [`run`], pushing to `url` in place of GitHub when given: for in-crate callers that push to a
-/// `file://` remote in tests, this module's and `tool ship`'s. The binary calls [`run`] only.
+/// `file://` remote in tests, this module's and the composites', `tool ship` and `tool address`.
+/// The binary calls [`run`] only.
 pub(crate) fn run_with(
     argv: &[OsString],
     cwd: &Path,

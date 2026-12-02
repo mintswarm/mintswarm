@@ -18,9 +18,9 @@ use mintswarm_runner::tool::field;
 use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
-    artefact, check, commit, decomposition_floor, gate_launch, gate_paths, gate_select, glossary,
-    msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, render_agents, run_gates, save_output,
-    ship, size,
+    address, artefact, check, commit, decomposition_floor, gate_launch, gate_paths, gate_select,
+    glossary, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, render_agents, run_gates,
+    save_output, ship, size,
 };
 
 /// The mintswarm runner
@@ -290,6 +290,20 @@ enum Tool {
         override_usage = "mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base COMMIT"
     )]
     AncestorDecisions {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// One address round: commit the staged work as the bot, write the next review's inputs, run
+    /// the local gates with --local-gates, push (with a lease only after a rebase round), publish
+    /// the address document and set the state to in review, resuming after the last completed
+    /// step
+    #[command(
+        name = "address",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool address N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --address PATH [--local-gates --rounds DIR] [--force-with-lease=SHA] [--workflows-write]"
+    )]
+    Address {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -640,6 +654,18 @@ fn main() -> ExitCode {
             size::run(
                 &argv,
                 &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Address { .. }) => {
+            // 0 addressed, 1 the gates verdict failed, 2 any other step stopped the run
+            let (argv, cwd) = operands_and_cwd();
+            address::run(
+                &argv,
+                &cwd,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )

@@ -1,0 +1,567 @@
+//! `tool address`, called in-process through `run_with` on the composites' shared fixture: a job
+//! checkout whose branch is already pushed to a bare `file://` remote standing for GitHub, a bee
+//! config and `HOME` of their own, gate slots and kept rounds in directories of their own, and the
+//! scripted responder standing for the API. Failures are checked by exit class, address's own
+//! wording, the remote's refs and the requests sent, never by git's text.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use mintswarm_github::test_fixtures::responder::{Request, Responder};
+use mintswarm_github::test_fixtures::writes::{ARTIFACT_CREATED, REFUSED};
+use serde_json::{Value, json};
+
+use super::{run_with, steps};
+use crate::tool::composite::tests::{
+    ADA, BOT, BRANCH, Job, Ran, TITLE, artefacts, assert_exit, body, issue, methods_and_paths, run,
+};
+use crate::tool::ship::tests::script_from_pr;
+
+const LIST_PATH: &str = "/repos/acme/widgets/issues/1/artifacts?per_page=100&page=1";
+const ARTIFACTS_PATH: &str = "/repos/acme/widgets/issues/1/artifacts";
+const ISSUE_PATH: &str = "/repos/acme/widgets/issues/1";
+const LABELS_PATH: &str = "/repos/acme/widgets/issues/1/labels";
+
+/// The saved address document, relative to the checkout.
+const SAVED: &str = ".mintswarm/job/saved/address.md";
+
+/// The steps the issue documents, in order.
+const DOCUMENTED: [&str; 11] = [
+    "worktree",
+    "commit",
+    "address",
+    "base-config",
+    "gates",
+    "keep-gates",
+    "vcs-json",
+    "push",
+    "address-artefact",
+    "review-inputs",
+    "state",
+];
+
+/// Set in the child process the tripwire test starts: the file a stub writes when it runs.
+const TRIPWIRE_MARKER: &str = "MSW_TEST_ADDRESS_TRIPWIRE";
+/// Set with it: the file the child writes `done` to, so a filter that matched nothing cannot
+/// pass.
+const TRIPWIRE_DONE: &str = "MSW_TEST_ADDRESS_TRIPWIRE_DONE";
+
+/// The address document of round `round`.
+fn document(round: u32) -> String {
+    format!("# Address round {round}: the job\n\nOne finding fixed.\n")
+}
+
+/// A job as ship leaves it: the staged work committed as the bot and pushed, the local
+/// `origin/master` at the fork, nothing staged, and round 1's address document saved.
+fn pushed(gate: &str) -> Job {
+    let job = Job::new(gate);
+    run(&job.work(), &["commit", "--quiet", "-m", TITLE], BOT);
+    job.git(&[
+        "push",
+        "--quiet",
+        &job.remote_url(),
+        &format!("HEAD:refs/heads/{BRANCH}"),
+    ]);
+    job.git(&["update-ref", "refs/remotes/origin/master", &job.fork]);
+    job.write(SAVED, &document(1));
+    job
+}
+
+impl Job {
+    /// Address's command line for `round`, with `extra` after it.
+    fn address_argv(&self, round: u32, extra: &[&str]) -> Vec<OsString> {
+        let mut args: Vec<OsString> = [
+            &round.to_string(),
+            "--repo",
+            "acme/widgets",
+            "--issue",
+            "1",
+            "--branch",
+            BRANCH,
+            "--work-branch",
+            "master",
+            "--title",
+            TITLE,
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        args.extend(["--address".into(), self.path(SAVED).into()]);
+        args.extend(extra.iter().map(OsString::from));
+        args
+    }
+
+    /// Runs address round `round` in the checkout with `extra`, against the API at `api`.
+    async fn address(&self, api: &str, round: u32, extra: &[String]) -> Ran {
+        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let argv = self.address_argv(round, &extra);
+        self.run_tool(api, run_with, argv).await
+    }
+}
+
+/// Scripts the replies of round `round` from the `address-artefact` step to the end: the
+/// artefact created, then the issue read without the `in review` label and the label written.
+fn script_from_artefact(responder: &Responder, round: u32) {
+    let name = format!("Address round {round}");
+    responder.reply(200, artefacts(&["Pipeline state", "Handoff"]));
+    responder.reply(201, ARTIFACT_CREATED);
+    responder.reply(200, artefacts(&["Pipeline state", "Handoff", &name]));
+    responder.reply(200, issue(&["mintswarm"]));
+    responder.reply(200, "[]");
+}
+
+/// The requests of one round from the `address-artefact` step to the end.
+fn requests_from_artefact() -> Vec<(String, String)> {
+    [
+        ("GET", LIST_PATH),
+        ("POST", ARTIFACTS_PATH),
+        ("GET", LIST_PATH),
+        ("GET", ISSUE_PATH),
+        ("POST", LABELS_PATH),
+    ]
+    .into_iter()
+    .map(|(method, path)| (method.to_owned(), path.to_owned()))
+    .collect()
+}
+
+/// Whether `requests` hold an issue read or a label write.
+fn writes_state(requests: &[Request]) -> bool {
+    requests
+        .iter()
+        .any(|request| request.path == ISSUE_PATH || request.path == LABELS_PATH)
+}
+
+/// Assert that a run of round `round` stopped at `step` with exit `code`, as the driver's line
+/// says.
+fn assert_stopped(ran: &Ran, round: u32, step: &str, code: u8) {
+    crate::tool::composite::tests::assert_stopped(ran, &format!("address-{round}"), step, code);
+}
+
+/// The names of the steps the record of round `round` holds.
+fn recorded(job: &Job, round: u32) -> Vec<String> {
+    let record: Value =
+        serde_json::from_str(&job.read(&format!(".mintswarm/job/steps/address-{round}.json")))
+            .expect("the record");
+    record["steps"]
+        .as_array()
+        .expect("the steps")
+        .iter()
+        .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn the_steps_are_the_documented_eleven() {
+    let names: Vec<&str> = steps().iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, DOCUMENTED);
+    assert!(names.iter().all(|name| !name.contains("rebase")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_run_with_local_gates_takes_the_eleven_steps_in_order() {
+    let job = pushed("true");
+    job.stage("fix.txt", "fixed\n");
+    let before = job.head();
+    let responder = Responder::start().await;
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &job.local_gates()).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+
+    // commit: one bot commit with the title and the Refs line
+    let head = job.head();
+    assert_eq!(job.parent(&head), before);
+    assert_eq!(
+        job.git(&["log", "-1", "--format=%an|%ae|%cn|%ce"]),
+        format!("{0}|{1}|{0}|{1}", BOT.name, BOT.email)
+    );
+    assert_eq!(
+        job.git(&["log", "-1", "--format=%B"]),
+        format!("{TITLE}\n\nRefs #1")
+    );
+    // address, base-config, gates and keep-gates
+    assert_eq!(job.read(".mintswarm/job/outputs/address.md"), document(1));
+    assert!(
+        job.read(".mintswarm/job/inputs/base-config.yaml")
+            .contains("name: check")
+    );
+    let gates: Value =
+        serde_json::from_str(&job.read(".mintswarm/job/inputs/gates.json")).expect("gates.json");
+    assert_eq!(gates["gates"][0]["name"], "check");
+    assert!(job.path(".mintswarm/job/outputs/gates.ctrf.json").is_file());
+    assert!(job.path(".mintswarm/job/outputs/gates.md").is_file());
+    let round: Value = serde_json::from_str(
+        &std::fs::read_to_string(job.rounds().join("gates-1/round.json")).expect("round.json"),
+    )
+    .expect("a round record");
+    assert_eq!(round["head"], head.as_str());
+    // vcs-json and push
+    assert_eq!(
+        job.read(".mintswarm/job/inputs/vcs.json"),
+        format!("{{\"base\": \"{}\"}}\n", job.fork)
+    );
+    assert_eq!(job.remote_at(BRANCH).as_deref(), Some(head.as_str()));
+    // review-inputs
+    let patch = job.read(".mintswarm/job/inputs/diff.patch");
+    assert!(
+        patch.contains("fix.txt") && patch.contains("src.txt"),
+        "{patch}"
+    );
+    assert_eq!(job.read(".mintswarm/job/inputs/address.md"), document(1));
+    assert!(!job.path(".mintswarm/job/steps/address-1.json").exists());
+
+    // address-artefact and state, in that order, the label write last
+    let requests = responder.requests();
+    assert_eq!(methods_and_paths(&requests), requests_from_artefact());
+    assert_eq!(body(&requests[1])["name"], "Address round 1");
+    assert_eq!(body(&requests[1])["body"], document(1));
+    let last = requests.last().expect("a request");
+    assert_eq!(body(last), json!({ "labels": ["msw-state:in review"] }));
+    assert_eq!(
+        ran.stdout
+            .lines()
+            .filter(|line| line.starts_with("step "))
+            .next_back(),
+        Some("step state: in review")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_nothing_staged_no_commit_is_made() {
+    let job = pushed("true");
+    let (head, count) = (job.head(), job.count());
+    let responder = Responder::start().await;
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!((job.head(), job.count()), (head, count));
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| *line == "step commit: nothing staged")
+        .expect("the commit step's line");
+    assert!(
+        lines[at + 1].starts_with("step address: "),
+        "{}",
+        ran.stdout
+    );
+    assert_eq!(ran.steps(), DOCUMENTED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rerun_resumes_at_the_failed_step() {
+    let job = pushed("true");
+    job.stage("fix.txt", "fixed\n");
+    let responder = Responder::start().await;
+    responder.reply(403, REFUSED);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_stopped(&ran, 1, "address-artefact", 2);
+    assert_eq!(recorded(&job, 1), DOCUMENTED[..8]);
+    let (head, count) = (job.head(), job.count());
+
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!((job.head(), job.count()), (head, count));
+    assert_eq!(ran.steps(), DOCUMENTED[8..]);
+    assert!(!job.path(".mintswarm/job/steps/address-1.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rerun_after_a_failing_verdict_commits_the_staged_fix() {
+    let job = pushed("grep -q ok status.txt");
+    job.stage("first.txt", "first\n");
+    let ran = job
+        .address("http://127.0.0.1:9", 1, &job.local_gates())
+        .await;
+    assert_stopped(&ran, 1, "gates", 1);
+    let first = job.head();
+
+    job.stage("status.txt", "ok\n");
+    let responder = Responder::start().await;
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &job.local_gates()).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    let second = job.head();
+    assert_eq!(job.parent(&second), first);
+    assert_eq!(job.git(&["log", "-1", "--format=%an"]), BOT.name.to_owned());
+    assert!(ran.stdout.lines().any(|line| line == "step gates: passed"));
+    assert_eq!(job.remote_at(BRANCH), Some(second));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn address_1_after_a_completed_ship_runs_every_step() {
+    let job = Job::new("true");
+    let responder = Responder::start().await;
+    script_from_pr(&responder, true);
+    let ran = job.ship(&responder.base, &[]).await;
+    assert_exit(&ran, 0);
+    assert!(!job.path(".mintswarm/job/steps/ship.json").exists());
+    let shipped = responder.requests().len();
+    let head = job.head();
+    assert_eq!(job.remote_at(BRANCH).as_deref(), Some(head.as_str()));
+
+    job.write(SAVED, &document(1));
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    assert_eq!(job.head(), head);
+    assert_eq!(job.remote_at(BRANCH).as_deref(), Some(head.as_str()));
+    let requests = responder.requests();
+    assert_eq!(
+        methods_and_paths(&requests[shipped..]),
+        requests_from_artefact()
+    );
+    let last = requests.last().expect("a request");
+    assert_eq!(body(last), json!({ "labels": ["msw-state:in review"] }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_rounds_in_a_row_with_nothing_staged_each_run_every_step() {
+    let job = pushed("true");
+    let responder = Responder::start().await;
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+
+    job.write(SAVED, &document(2));
+    script_from_artefact(&responder, 2);
+    let ran = job.address(&responder.base, 2, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    assert_eq!(job.read(".mintswarm/job/inputs/address.md"), document(2));
+
+    let requests = responder.requests();
+    let mut both = requests_from_artefact();
+    both.extend(requests_from_artefact());
+    assert_eq!(methods_and_paths(&requests), both);
+    assert_eq!(body(&requests[1])["name"], "Address round 1");
+    assert_eq!(body(&requests[6])["name"], "Address round 2");
+    let labels = json!({ "labels": ["msw-state:in review"] });
+    assert_eq!(body(&requests[4]), labels);
+    assert_eq!(body(&requests[9]), labels);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_that_stops_early_sets_no_state() {
+    let job = pushed("true");
+    let responder = Responder::start().await;
+    responder.reply(403, REFUSED);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_stopped(&ran, 1, "address-artefact", 2);
+    assert!(!writes_state(&responder.requests()));
+    assert!(!ran.steps().contains(&"state"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_verdict_exits_1_before_push() {
+    let job = pushed("false");
+    job.stage("fix.txt", "fixed\n");
+    let remote = job.remote_at(BRANCH);
+    let responder = Responder::start().await;
+    let ran = job.address(&responder.base, 1, &job.local_gates()).await;
+    assert_stopped(&ran, 1, "gates", 1);
+    assert_eq!(job.remote_at(BRANCH), remote);
+    assert!(!ran.steps().contains(&"push"));
+    assert!(responder.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_push_exits_2_naming_it() {
+    let job = pushed("true");
+    job.commit(&[("ada.txt", Some("Ada's\n"))], ADA);
+    let remote = job.remote_at(BRANCH);
+    let ran = job.address("http://127.0.0.1:9", 1, &[]).await;
+    assert_stopped(&ran, 1, "push", 2);
+    assert!(ran.stderr.contains("push: "), "{}", ran.stderr);
+    assert_eq!(job.remote_at(BRANCH), remote);
+}
+
+/// Rewrites the job branch's tip as the bot, as a rebase round leaves it: the branch on the remote
+/// is no longer an ancestor of HEAD. The remote tip before.
+fn rewrite(job: &Job) -> String {
+    let tip = job.remote_at(BRANCH).expect("the pushed branch");
+    run(
+        &job.work(),
+        &["commit", "--amend", "--quiet", "-m", "rewritten"],
+        BOT,
+    );
+    assert_ne!(job.head(), tip);
+    tip
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_lease_a_rewritten_branch_is_pushed() {
+    let job = pushed("true");
+    let tip = rewrite(&job);
+    let responder = Responder::start().await;
+    script_from_artefact(&responder, 1);
+    let lease = format!("--force-with-lease={tip}");
+    let ran = job.address(&responder.base, 1, &[lease]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(job.remote_at(BRANCH), Some(job.head()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_lease_a_rewritten_branch_is_not_forced() {
+    let job = pushed("true");
+    let tip = rewrite(&job);
+    let ran = job.address("http://127.0.0.1:9", 1, &[]).await;
+    assert_stopped(&ran, 1, "push", 2);
+    assert_eq!(job.remote_at(BRANCH), Some(tip));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_lease_is_refused() {
+    let job = pushed("true");
+    let tip = rewrite(&job);
+    let lease = format!("--force-with-lease={}", job.fork);
+    let ran = job.address("http://127.0.0.1:9", 1, &[lease]).await;
+    assert_stopped(&ran, 1, "push", 2);
+    assert_eq!(job.remote_at(BRANCH), Some(tip));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_force_with_lease_is_a_usage_error() {
+    let job = pushed("true");
+    let tip = rewrite(&job);
+    for extra in [
+        vec!["--force-with-lease".to_owned()],
+        vec!["--force-with-lease=".to_owned()],
+        vec![
+            format!("--force-with-lease={tip}"),
+            format!("--force-with-lease={tip}"),
+        ],
+    ] {
+        let ran = job.address("http://127.0.0.1:9", 1, &extra).await;
+        assert_exit(&ran, 2);
+        assert!(ran.stderr.starts_with("address: "), "{}", ran.stderr);
+        assert!(ran.steps().is_empty(), "{}", ran.stdout);
+        assert!(!job.path(".mintswarm/job/steps/address-1.json").exists());
+    }
+    assert_eq!(job.remote_at(BRANCH), Some(tip));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_usage_error_exits_2_before_any_step() {
+    let job = pushed("true");
+    for argv in [
+        // no round
+        job.address_argv(1, &[]).split_off(1),
+        job.address_argv(0, &[]),
+        job.address_argv(1, &["--rounds", "r"]),
+        job.address_argv(1, &["--local-gates"]),
+        job.address_argv(1, &["--refs"]),
+    ] {
+        let ran = job.run_tool("http://127.0.0.1:9", run_with, argv).await;
+        assert_exit(&ran, 2);
+        assert!(ran.stderr.starts_with("address: "), "{}", ran.stderr);
+        assert!(ran.steps().is_empty(), "{}", ran.stdout);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_dependency_inputs_are_needed() {
+    let job = pushed("true");
+    let dependencies = job.path(".mintswarm/job/inputs/dependencies");
+    assert!(!dependencies.exists());
+    let responder = Responder::start().await;
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &job.local_gates()).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    assert!(!dependencies.exists());
+}
+
+/// The first `name` on the test process's `PATH`, with its links resolved.
+fn on_path(name: &str) -> PathBuf {
+    let path = std::env::var_os("PATH").expect("a PATH");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .and_then(|found| found.canonicalize().ok())
+        .unwrap_or_else(|| panic!("no {name} on PATH"))
+}
+
+/// Writes a stub `name` in `dir` that records its name and arguments in `marker` and exits 1.
+fn stub(dir: &Path, name: &str, marker: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\necho \"{name} $*\" >> '{}'\nexit 1\n",
+            marker.display()
+        ),
+    )
+    .expect("the stub");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+}
+
+/// Criterion 9's tripwire. A full round with `--local-gates` runs in a child process whose `PATH`
+/// is a directory holding only links to the real `git`, `bash` and `sh` and recording stubs for
+/// `python3`, `python`, `yq` and `gh`; the round needs no other program. `bash` and `sh` are real
+/// because they start only the configured gate commands (run-gates) and format commands
+/// (`tool commit`), which the criterion leaves out. The child is a re-run of this test binary,
+/// since the workspace forbids the unsafe code `std::env::set_var` needs.
+#[test]
+fn a_full_run_with_local_gates_runs_no_dogfood_script() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).expect("the stub directory");
+    for name in ["git", "bash", "sh"] {
+        std::os::unix::fs::symlink(on_path(name), bin.join(name)).expect("a link");
+    }
+    let marker = dir.path().join("stubs-ran");
+    for name in ["python3", "python", "yq", "gh"] {
+        stub(&bin, name, &marker);
+    }
+    let done = dir.path().join("child-done");
+    let output = Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "tool::address::tests::tripwire_run",
+            "--exact",
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PATH", &bin)
+        .env(TRIPWIRE_MARKER, &marker)
+        .env(TRIPWIRE_DONE, &done)
+        .output()
+        .expect("the child runs");
+    assert!(
+        output.status.success(),
+        "the child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&done).expect("done"), "done");
+    assert!(
+        !marker.exists(),
+        "a stub ran: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+}
+
+/// The tripwire's child: does nothing unless [`TRIPWIRE_DONE`] is set.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by a_full_run_with_local_gates_runs_no_dogfood_script in a child process"]
+async fn tripwire_run() {
+    let Some(done) = std::env::var_os(TRIPWIRE_DONE) else {
+        return;
+    };
+    let job = pushed("true");
+    job.stage("fix.txt", "fixed\n");
+    assert!(!job.path(".mintswarm/dogfood").exists());
+    let responder = Responder::start().await;
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &job.local_gates()).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    std::fs::write(done, "done").expect("the done file");
+}
