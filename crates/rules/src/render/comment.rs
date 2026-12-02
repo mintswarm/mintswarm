@@ -30,15 +30,15 @@ pub fn floor_line(layer: &FloorLayer) -> String {
     }
 }
 
-/// ` · requires the maintainer: ` and the authority triggers the layer lists, in code spans; empty
-/// when it lists none.
-pub(crate) fn requires_maintainer(layer: &JudgementLayer) -> String {
+/// ` · requires the maintainer: ` and the triggers of the `authority` set the layer lists, in code
+/// spans; empty when it lists none.
+pub(crate) fn requires_maintainer(layer: &JudgementLayer, authority: &[&str]) -> String {
     let listed = code_list(
         layer
             .hard_triggers
             .iter()
             .map(String::as_str)
-            .filter(|t| AUTHORITY_TRIGGERS.contains(t)),
+            .filter(|t| authority.contains(t)),
     );
     if listed.is_empty() {
         String::new()
@@ -47,15 +47,15 @@ pub(crate) fn requires_maintainer(layer: &JudgementLayer) -> String {
     }
 }
 
-/// The band and score, then ` · requires the maintainer: …` for the authority triggers listed,
-/// the threshold and the reason; or `unusable` with the threshold.
-pub fn confidence_line(layer: &JudgementLayer, min_confidence: u32) -> String {
+/// The band and score, then ` · requires the maintainer: …` for the triggers of the `authority`
+/// set listed, the threshold and the reason; or `unusable` with the threshold.
+pub fn confidence_line(layer: &JudgementLayer, min_confidence: u32, authority: &[&str]) -> String {
     let (LayerStatus::Usable, Some(band), Some(confidence)) =
         (layer.status, layer.band, layer.confidence)
     else {
         return format!("unusable (min_confidence {min_confidence})");
     };
-    let requires = requires_maintainer(layer);
+    let requires = requires_maintainer(layer, authority);
     let reason = layer.reasons.first().map_or("", String::as_str);
     format!(
         "`{} · {confidence}`{requires} (min_confidence {min_confidence}), {}",
@@ -64,11 +64,17 @@ pub fn confidence_line(layer: &JudgementLayer, min_confidence: u32) -> String {
     )
 }
 
-/// The Confidence, Hard triggers and Doubt rows; `suffix` follows the Confidence row.
-pub fn judgement_rows(layer: &JudgementLayer, min_confidence: u32, suffix: &str) -> Vec<String> {
+/// The Confidence, Hard triggers and Doubt rows; `suffix` follows the Confidence row. The
+/// Hard triggers row lists the triggers outside the `authority` set.
+pub fn judgement_rows(
+    layer: &JudgementLayer,
+    min_confidence: u32,
+    suffix: &str,
+    authority: &[&str],
+) -> Vec<String> {
     let mut rows = vec![format!(
         "- **Confidence:** {}{suffix}",
-        confidence_line(layer, min_confidence)
+        confidence_line(layer, min_confidence, authority)
     )];
     if layer.status != LayerStatus::Usable {
         return rows;
@@ -78,7 +84,7 @@ pub fn judgement_rows(layer: &JudgementLayer, min_confidence: u32, suffix: &str)
             .hard_triggers
             .iter()
             .map(String::as_str)
-            .filter(|t| !AUTHORITY_TRIGGERS.contains(t)),
+            .filter(|t| !authority.contains(t)),
     );
     let triggers = if triggers.is_empty() {
         "none".to_owned()
@@ -265,7 +271,12 @@ pub fn comment(record: &DecisionRecord, packages: &[String], glossary: &[String]
             record.mode.name()
         ));
     } else {
-        lines.extend(judgement_rows(judgement, record.min_confidence, ""));
+        lines.extend(judgement_rows(
+            judgement,
+            record.min_confidence,
+            "",
+            &AUTHORITY_TRIGGERS,
+        ));
         lines.push(format!(
             "- **Assessment:** {}, judged by {} with {}",
             span(&judgement.artifact),
@@ -380,7 +391,12 @@ pub fn shadow_comment(
         ),
         format!("- **Assess:** stage `assess`, {assess}"),
     ];
-    lines.extend(judgement_rows(judgement, record.min_confidence, &suffix));
+    lines.extend(judgement_rows(
+        judgement,
+        record.min_confidence,
+        &suffix,
+        &AUTHORITY_TRIGGERS,
+    ));
     lines.push(format!(
         "- **Floor:** at base commit `{}` (`--base` {}): {floor_detail}",
         subject.base.commit.0,

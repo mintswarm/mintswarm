@@ -22,7 +22,7 @@
 use mintswarm_domain::records::{Decision, DecisionRecord, FloorRecord, LayerStatus, Verdict};
 
 use super::comment::requires_maintainer;
-use super::{bounded, code_list};
+use super::{AUTHORITY_TRIGGERS, bounded, code_list};
 use crate::binding::digest;
 use crate::command::PackageKind;
 use crate::markdown::py_strip;
@@ -327,7 +327,7 @@ fn assessed_rows(out: &mut String, packages: &[String], assessed: &Assessed<'_>)
         (LayerStatus::Usable, Some(band), Some(confidence)) => format!(
             "- **Confidence: {} · {confidence}**{}{link}: {}",
             band_name(band),
-            requires_maintainer(judgement),
+            requires_maintainer(judgement, &AUTHORITY_TRIGGERS),
             reason_text(judgement.reasons.first().map_or("", String::as_str))
         ),
         _ => format!("- **Confidence: unusable**{link}"),
