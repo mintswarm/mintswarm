@@ -1,6 +1,7 @@
 //! The dependency tools' boundary: only the dependency transport, `src/tool/dependencies/
-//! transport.rs`, may build an HTTP client, and no module of the tree runs a process or reads a
-//! path under the dogfood tree.
+//! transport.rs`, may build an HTTP client, and no module of the tree names a process itself or
+//! a path under the dogfood tree; `new_packages.rs` reads git only through the runner's git
+//! store.
 //!
 //! The scan reads `src/tool/dependencies.rs` and every `.rs` file under `src/tool/dependencies/`.
 //! Its needle checks run on each file's raw text, comments included. Its path rules run on a
@@ -663,7 +664,11 @@ fn only_the_transport_builds_a_client() {
         "{dependencies:?}"
     );
     let renamed = renamed_keys(&manifest);
-    for name in BASE_CRATES.iter().chain(&TRANSPORT_CRATES) {
+    for name in BASE_CRATES
+        .iter()
+        .chain(&TRANSPORT_CRATES)
+        .chain(&NEW_PACKAGES_CRATES)
+    {
         let name = (*name).to_owned();
         assert!(!renamed.contains(&name), "{name} renames its package");
     }
