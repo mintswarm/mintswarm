@@ -32,6 +32,8 @@
 //! - [`gate_paths`]: the gate paths rule, the paths a gate's command loads that its `paths` do
 //!   not cover, the package names that name no workspace member, and the reads of each crate's
 //!   Rust sources that leave the crate.
+//! - [`readiness`]: the readiness check, `readiness/check.py`'s static signals over a commit's
+//!   tree and config, with its gate-command grammar, verdict and printed lines.
 //! - [`render`]: the plan-approval comment bodies, the Commands section, the decision records,
 //!   answers, set-backs, merge records and the shadow decision line, and the confinement of model,
 //!   session and user text in them.
@@ -68,6 +70,7 @@ pub mod plan_decision;
 pub mod plan_floor;
 pub mod pr_labels;
 pub mod py;
+pub mod readiness;
 pub mod render;
 pub mod size;
 #[cfg(feature = "test-fixtures")]
