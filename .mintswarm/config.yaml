@@ -157,7 +157,8 @@ pipeline:
   # clear is read from the base ref, never the worktree, by the review, implement (address rounds) and landing stages.
   clear: nit                         # blocker | major | minor | nit; findings at or above it must be cleared before the PR is ready; absent: major
   reviewers: [zmij]                  # default reviewers of a PR; see components above
-  non_production:                    # paths whose lines are not production lines: plan.approval.limits.lines counts production_lines when a declared file matches
+  non_production:                    # paths whose lines are not production lines; production lines are the lines of paths matching no glob, leaving out comment-only lines
+                                     # (crates/rules/src/landing_floor/comments.rs); plan.approval.limits.lines counts production_lines
     - "**/tests/**"
     - "**/*selftest*"
     - "**/test_*.py"
@@ -423,8 +424,9 @@ pipeline:
                                      # shadow: floor, landing stage and landing/decision.py run and are recorded on every PR, while a human decides
     require_human:                   # a matching changed path that the human-approved plan does not cover sends the change to a human
       paths: [".mintswarm/**", ".github/**", "AGENTS.md", "CLAUDE.md", ".claude/agents/**", ".claude/skills/**"]
-    footprint: { lines_factor: 1.5 } # rounded down: the diff's production lines (paths matching no pipeline.non_production glob)
-                                     # up to production_lines × lines_factor, and all its lines up to estimated_lines × lines_factor
+    footprint: { lines_factor: 1.5 } # rounded down: the diff's production lines (paths matching no pipeline.non_production glob,
+                                     # leaving out comment-only lines) up to production_lines × lines_factor, which
+                                     # plan.approval.limits.lines counts, and all its lines up to estimated_lines × lines_factor
 
 # Tenet packs this repository imports (#705): statements, facts and checks that steer the stages
 # producing an artefact and are the lenses of the stages reviewing it. Not read by any stage yet.
