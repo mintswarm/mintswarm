@@ -177,6 +177,11 @@ impl PgJobQueue {
         }
     }
 
+    /// The queue's pool, for the plane's other stores that share its database.
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
     /// The queue with a lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to
     /// whole milliseconds, at least 1 and at most `i32::MAX`.
     #[must_use]
@@ -194,8 +199,9 @@ impl PgJobQueue {
         get(&row, 0)
     }
 
-    /// Succeeds once the database holds the queue's schema, plane-wide jobs included, and
-    /// fails with [`PgJobQueueError::NotMigrated`] before that.
+    /// Succeeds once the database holds the queue's schema, plane-wide jobs and the
+    /// `20261204000000_github_status` migration's tables included, and fails with
+    /// [`PgJobQueueError::NotMigrated`] before that.
     pub async fn schema_ready(&self) -> Result<(), PgJobQueueError> {
         let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
         let row = object.query_one(sql::SCHEMA_READY, &[]).await.map_err(pg)?;
