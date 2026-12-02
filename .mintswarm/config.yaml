@@ -197,6 +197,7 @@ pipeline:
       mintswarm-proto: ["api/proto/**"]
       mintswarm-domain: ["api/proto/**"]
       mintswarm-runner: ["defaults/activity/rules.yaml", "packaging/systemd/mintswarm-runner.service", "packaging/launchd/mintswarm-runner.plist"]
+      mintswarm-rules: [".mintswarm/stages/landing.md"]
     # Each gate's paths: the globs whose change selects it, covering what its command reads that
     # Cargo cannot see; whitespace declares neither paths nor crates and runs on every change, and
     # glossary-check's include the repository paths the glossary's refs name. The Rust gates are
