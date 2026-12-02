@@ -16,9 +16,11 @@ test-fixtures = []
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-glossary = { path = "../glossary" }
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
+yaml-rust2 = { workspace = true }
 
 [dev-dependencies]
 # The repository config snapshot, for `tests/pr_labels.rs`.

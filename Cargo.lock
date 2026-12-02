@@ -1327,10 +1327,12 @@ dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
  "mintswarm-glossary",
+ "regex",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
+ "yaml-rust2",
 ]
 
 [[package]]
