@@ -106,7 +106,7 @@ pub use secret::{SecretBytes, Token};
 pub use signature::{Verdict, WebhookSecret, parse_signature, verify};
 pub use status::{StatusClient, StatusError, StatusPass};
 pub use token::{
-    Access, CONNECT_TIMEOUT, Clock, GITHUB_API, Permissions, REFRESH_MARGIN_SECS, REQUEST_TIMEOUT,
-    TokenClient, TokenError,
+    Access, CONNECT_TIMEOUT, Clock, GITHUB_API, Permissions, PermissionsError, REFRESH_MARGIN_SECS,
+    REQUEST_TIMEOUT, TokenClient, TokenError,
 };
 pub use writes::{IssueWrites, WriteError};

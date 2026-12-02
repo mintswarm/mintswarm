@@ -112,6 +112,31 @@ impl Permissions {
         Self::write(["contents", "pull_requests"]).and(Self::read(["metadata"]))
     }
 
+    /// The set a JSON object gives: each name once, at `"read"` or `"write"`, for example
+    /// `{"contents":"write","issues":"read"}`. Anything else is refused, a repeated name among
+    /// it, and no error echoes the input beyond the offending name. The names themselves are
+    /// checked where the set is used, by [`TokenClient::token`].
+    pub fn from_json(text: &str) -> Result<Self, PermissionsError> {
+        let Entries(entries) = serde_json::from_str(text).map_err(|_| PermissionsError::NotJson)?;
+        let entries = entries.ok_or(PermissionsError::NotObject)?;
+        if entries.is_empty() {
+            return Err(PermissionsError::Empty);
+        }
+        let mut permissions = BTreeMap::new();
+        for (name, level) in entries {
+            let access = match level.as_str() {
+                Some("read") => Access::Read,
+                Some("write") => Access::Write,
+                _ => return Err(PermissionsError::BadLevel { name }),
+            };
+            if permissions.contains_key(&name) {
+                return Err(PermissionsError::DuplicateName { name });
+            }
+            permissions.insert(name, access);
+        }
+        Ok(Self(permissions))
+    }
+
     /// Whether no permission is asked for.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -131,6 +156,90 @@ impl Permissions {
             .iter()
             .map(|(name, access)| (name.clone(), serde_json::Value::from(access.as_str())))
             .collect()
+    }
+}
+
+/// Why a JSON text is not a permission set, for [`Permissions::from_json`]. No variant carries
+/// the input beyond the name it is about.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PermissionsError {
+    /// The text is not JSON.
+    #[error("the permissions are not JSON")]
+    NotJson,
+    /// The text is JSON, but not an object.
+    #[error("the permissions are not a JSON object")]
+    NotObject,
+    /// The object names no permission; GitHub would grant the installation's full permissions.
+    #[error("the permissions name no permission")]
+    Empty,
+    /// A permission's level is not the string `read` or `write`.
+    #[error("the permission '{name}' is not \"read\" or \"write\"")]
+    BadLevel {
+        /// The permission's name.
+        name: String,
+    },
+    /// A permission is named more than once.
+    #[error("the permission '{name}' is named more than once")]
+    DuplicateName {
+        /// The permission's name.
+        name: String,
+    },
+}
+
+/// A JSON value read for [`Permissions::from_json`]: an object's entries in their order, a
+/// repeated name kept, or `None` for any other value.
+struct Entries(Option<Vec<(String, serde_json::Value)>>);
+
+impl<'de> Deserialize<'de> for Entries {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(EntriesVisitor)
+    }
+}
+
+struct EntriesVisitor;
+
+impl<'de> serde::de::Visitor<'de> for EntriesVisitor {
+    type Value = Entries;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Entries, A::Error> {
+        let mut entries = Vec::new();
+        while let Some(entry) = map.next_entry::<String, serde_json::Value>()? {
+            entries.push(entry);
+        }
+        Ok(Entries(Some(entries)))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Entries, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(Entries(None))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Entries, E> {
+        Ok(Entries(None))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Entries, E> {
+        Ok(Entries(None))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Entries, E> {
+        Ok(Entries(None))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Entries, E> {
+        Ok(Entries(None))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Entries, E> {
+        Ok(Entries(None))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Entries, E> {
+        Ok(Entries(None))
     }
 }
 
@@ -550,7 +659,7 @@ fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Permissions, http_date_to_rfc3339, parse_utc};
+    use super::{Permissions, PermissionsError, http_date_to_rfc3339, parse_utc};
 
     #[test]
     fn parses_utc_times() {
@@ -654,5 +763,101 @@ mod tests {
             Permissions::read(["issues"]),
             Permissions::write(["issues"])
         );
+    }
+
+    #[test]
+    fn permissions_from_json_round_trip_into_the_request_body() {
+        let permissions =
+            Permissions::from_json(r#"{"issues":"read","contents":"write"}"#).unwrap();
+        assert_eq!(
+            serde_json::Value::Object(permissions.body()),
+            serde_json::json!({"contents": "write", "issues": "read"})
+        );
+        assert_eq!(
+            permissions,
+            Permissions::write(["contents"]).and(Permissions::read(["issues"]))
+        );
+        // Whitespace around the object is JSON too.
+        assert_eq!(
+            Permissions::from_json(" {\"metadata\": \"read\"}\n").unwrap(),
+            Permissions::read(["metadata"])
+        );
+    }
+
+    #[test]
+    fn permissions_from_json_refuse_everything_else() {
+        let name = |name: &str| name.to_owned();
+        for (text, expected) in [
+            ("", PermissionsError::NotJson),
+            ("contents=write", PermissionsError::NotJson),
+            (r#"{"contents":"write""#, PermissionsError::NotJson),
+            (r#"{"contents":"write"} {}"#, PermissionsError::NotJson),
+            ("[]", PermissionsError::NotObject),
+            (r#"[{"contents":"write"}]"#, PermissionsError::NotObject),
+            (r#""contents""#, PermissionsError::NotObject),
+            ("null", PermissionsError::NotObject),
+            ("true", PermissionsError::NotObject),
+            ("7", PermissionsError::NotObject),
+            ("-7", PermissionsError::NotObject),
+            ("7.5", PermissionsError::NotObject),
+            ("{}", PermissionsError::Empty),
+            (
+                r#"{"contents":"admin"}"#,
+                PermissionsError::BadLevel {
+                    name: name("contents"),
+                },
+            ),
+            (
+                r#"{"contents":"WRITE"}"#,
+                PermissionsError::BadLevel {
+                    name: name("contents"),
+                },
+            ),
+            (
+                r#"{"contents":1}"#,
+                PermissionsError::BadLevel {
+                    name: name("contents"),
+                },
+            ),
+            (
+                r#"{"contents":null}"#,
+                PermissionsError::BadLevel {
+                    name: name("contents"),
+                },
+            ),
+            (
+                r#"{"contents":["write"]}"#,
+                PermissionsError::BadLevel {
+                    name: name("contents"),
+                },
+            ),
+            (
+                r#"{"contents":"write","contents":"read"}"#,
+                PermissionsError::DuplicateName {
+                    name: name("contents"),
+                },
+            ),
+            (
+                r#"{"issues":"read","contents":"write","issues":"read"}"#,
+                PermissionsError::DuplicateName {
+                    name: name("issues"),
+                },
+            ),
+        ] {
+            assert_eq!(Permissions::from_json(text), Err(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn permissions_errors_echo_no_more_than_the_name() {
+        let secret = "s3cr3t-value-never-echoed";
+        for text in [
+            format!(r#"{{"contents":"{secret}"}}"#),
+            secret.to_owned(),
+            format!(r#"["{secret}"]"#),
+        ] {
+            let error = Permissions::from_json(&text).unwrap_err();
+            assert!(!error.to_string().contains(secret), "{error}");
+        }
     }
 }
