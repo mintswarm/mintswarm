@@ -47,6 +47,7 @@ Ported tools:
 | `artefact`, `pr` | `bot-gh.sh api` (artefacts and PRs) | `mintswarm-runner tool artefact publish`, `mintswarm-runner tool pr open` | `rust-test` |
 | `push` | `github/push.sh` | `mintswarm-runner tool push` | `rust-test` |
 | `field` | `github/msw-state.py set`, `github/msw-state.py short-title set` | `mintswarm-runner tool field` | `rust-test` |
+| `ship` | the session's ship wrapper | `mintswarm-runner tool ship` | `rust-test` |
 
 ## Artefacts and PRs
 
@@ -56,6 +57,47 @@ Ported tools:
 - `mintswarm-runner tool pr open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH [--labels NAMES]` opens a draft PR from the head branch into the base, with the title and the UTF-8 text of PATH as its body, adds the comma-separated labels, each trimmed of surrounding whitespace, and prints the PR's number alone. When the head already has an open PR, it opens none: it labels that one and prints its number. Both branches must be valid branch names and differ, and no label may be empty once trimmed. `MSW_TOKEN` needs `pull_requests` and `issues` write.
 
 Both exit 0 on success, including a PR found open, and 2, with one `artefact: ` or `pr: ` line on stderr, on a usage error, an unreadable file, a missing token, an artefact name GitHub refuses (blank, or holding `:` or `,`) or that two artefacts carry, or any GitHub or transport failure. Neither has a verdict, so neither exits 1.
+
+## Ship
+
+`tool ship` is a job's first push in one process: it runs the single-step tools in order under the step record `.mintswarm/job/steps/ship.json`, and replaces the session's ship wrapper. Run it from the job worktree through `runner-at-base.sh` (`github/README.md`, "Session procedure", **First push (ship)**):
+
+```sh
+mintswarm-runner tool ship --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]
+```
+
+- Each flag is given at most once. `--handoff` is a saved stage document, copied when its first byte is `#`, or a harness transcript, saved with `save-output --round N` (`--round` is 1 when absent). `--rounds DIR` goes with `--local-gates`, and only with it.
+- Ship writes the closing line, `Closes #N`, or `Refs #N` with `--refs`, after the body in the commit message and the PR body, so a body file that already holds a `Closes`, `Fixes` or `Resolves #N` line is refused.
+- Before any step it checks the arguments, the token, that HEAD is the symbolic ref `refs/heads/<branch>`, and the body file.
+
+The steps, in order, with the names the record and the `step <name>: ` lines on stdout give them:
+
+1. `worktree`: refuses an unstaged change, an unmerged path, and an untracked file outside `.mintswarm/job/` with no `__pycache__` component. Global git config is not read, so only `.gitignore` files and `info/exclude` hide a path; a file hidden only by a global `core.excludesFile` is refused.
+2. `commit`: commits the staged work as the bot with `tool commit`, the title, the body and the closing line; with nothing staged it does nothing.
+3. `fetch`: fetches the work branch and sets `refs/remotes/origin/<work branch>` to it. Ship never rebases; a real conflict with the work branch goes to a separate rebase round.
+4. `vcs-json`: writes `inputs/vcs.json` with the merge base of HEAD and `origin/<work branch>`.
+5. `handoff`: saves the handoff to `outputs/handoff.md`.
+6. `base-config`: writes the work branch's `.mintswarm/config.yaml` to `inputs/base-config.yaml`, and its `pipeline.gates.run` to `inputs/gates.json`.
+7. `gates`: `report-gates --clean`, `run-gates`, the verdict, and `report-gates --config` with the base config.
+8. `keep-gates`: writes `outputs/gates.md` from the CTRF report and keeps the round under `--rounds` as the next `gates-K` at HEAD.
+9. `push`: `tool push` of the branch.
+10. `pr`: opens the draft PR, or finds the branch's open one.
+11. `handoff-artefact`: publishes the handoff as the `Handoff` artefact.
+12. `review-inputs`: moves `inputs/artefacts` to `held/`, and writes `inputs/diff.patch` from `msw-vcs diff --job`.
+13. `pipeline-state`: rewrites the first `**Status:** …;` of the `Pipeline state` artefact to `Reviewing, round 1 (PR #N);` and appends one history row dated today in UTC, unless it is there already.
+14. `state`: `tool field state set "in review"`.
+
+Steps 7 and 8 run only with `--local-gates`; without it they complete at once and the gates are left to CI.
+
+**Exits.** 0 when every step completed; 1 only for a failing verdict, which stops the run before the push; 2 for any other failure, the composed tools' refusals included. The failing step is named on stderr as `ship: stopped at step <name> (exit N)`.
+
+**Resume.** A rerun with HEAD unchanged and nothing staged resumes at the failed step, so a run that failed on authentication is rerun with a freshly minted token and picks up there. A rerun with staged work, for example a fix after a failing verdict, drops the record and starts from the first step, committing the fix. A completed run leaves no record. Every step is safe to repeat.
+
+**Token.** One `MSW_TOKEN`, a bee installation token with `contents`, `pull_requests` and `issues` write, plus `workflows` with `--workflows-write`, serves every network step. Ship never mints one.
+
+The tool's own logic runs no script under `.mintswarm/dogfood/`. The configured commands it runs through the tools it calls, the `pipeline.gates.format` commands `commit` runs, the gate commands and the report converters, are configuration, not its own logic.
+
+Dependency inputs are a session step after `tool ship` finishes: ship neither produces nor reads them.
 
 ## Running a ported tool
 

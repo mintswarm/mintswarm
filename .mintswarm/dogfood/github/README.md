@@ -209,7 +209,18 @@ MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json store-credentials.sh rotate ~
 
 ## Session procedure
 
-Every push, PR, issue and artifact the session makes as the runner goes through these scripts, or through the runner tools `mintswarm-runner tool pr open` and `tool artefact publish` (`.mintswarm/dogfood/README.md`, "Artefacts and PRs"); plain `git push` and plain `gh` are never used for factory work.
+Every push, PR, issue and artifact the session makes as the runner goes through these scripts, or through the runner tools `mintswarm-runner tool ship`, `tool pr open` and `tool artefact publish` (`.mintswarm/dogfood/README.md`, "Ship" and "Artefacts and PRs"); plain `git push` and plain `gh` are never used for factory work.
+
+**First push (ship):** a job's first push, draft PR, handoff artefact, Pipeline state and `in review` state are one `tool ship` run (`.mintswarm/dogfood/README.md`, "Ship"). After `git fetch origin <work branch>`, with the job worktree as the working directory and the staged work in its index, run it through the work-branch checkout's runner-at-base.sh, with one token:
+
+```
+MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write","pull_requests":"write","issues":"write"}')" \
+  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh ship --repo <repo> --issue <issue> \
+  --branch mintswarm/<id>-<slug> --work-branch <work branch> --title 'feat(<components>): …' \
+  --body-file <file> --handoff <saved document or transcript> [--round N] [--refs]
+```
+
+When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`; with external steps (step 8), add `--refs`. Then run the dependency-inputs step, which ship neither produces nor reads. Steps 1, 2 and 12 stay the forms for later pushes, PRs and state writes. A ship that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
 
 1. **Push:** with the job worktree as the working directory, run `tool push` through the work-branch checkout's runner-at-base.sh:
 
