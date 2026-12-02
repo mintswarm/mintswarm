@@ -12,10 +12,11 @@ tracker:
   components:
     source: labels                   # labels (per repository) | field (account-wide select or free text)
     label: "component:{name}"        # an issue carries one or more, one label per component
-  # state, plan_verdict, decomp_verdict and short_title are read from the base ref, never the worktree, by
-  # .mintswarm/dogfood/github/msw-state.py. Fields are named, never given by id: msw-state.py
-  # resolves the ids per account into its cache outside the repository (see "Field ids" in
-  # .mintswarm/dogfood/github/README.md).
+  # state, plan_verdict, decomp_verdict and short_title are read from the base ref, never the
+  # worktree: all four by .mintswarm/dogfood/github/msw-state.py, and state and short_title also
+  # by mintswarm-runner tool field. Fields are named, never given by id: both resolve the ids per
+  # account, and only msw-state.py writes them to its cache outside the repository, which tool
+  # field only reads (see "Field ids" in .mintswarm/dogfood/github/README.md).
   state:
     source: field                    # field (organisation issue field, single select) | labels
     field: msw-state                 # field mode only
