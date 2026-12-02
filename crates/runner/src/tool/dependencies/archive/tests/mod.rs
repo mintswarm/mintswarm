@@ -655,3 +655,62 @@ fn gnu_long_name_beside_a_different_pax_path_is_refused() {
     let result = open(&[dir("pkg/"), entry]);
     assert!(matches!(result, Err(ArchiveError::Unreadable(_))));
 }
+
+#[test]
+fn canonical_caseless_collision() {
+    // U+0390 folds to a sequence that is not NFC; only folding the NFD form meets U+03AA U+0301.
+    let result = open(&[
+        dir("pkg/"),
+        file("pkg/\u{390}.rs", b""),
+        file("pkg/\u{3aa}\u{301}.rs", b""),
+    ]);
+    assert!(matches!(result, Err(ArchiveError::Collision { .. })));
+    let archive = open(&[dir("pkg/"), file("pkg/\u{390}.rs", b"")]).unwrap();
+    assert!(matches!(
+        archive.has("\u{3aa}\u{301}.rs"),
+        Err(ArchiveError::CaseOnly { .. })
+    ));
+}
+
+#[test]
+fn lone_pax_global_header_is_refused() {
+    let result = open(&[pax(b'g', &[("comment", "c")])]);
+    assert_eq!(
+        result.err(),
+        Some(ArchiveError::Unreadable("empty file".to_owned()))
+    );
+}
+
+#[test]
+fn pax_record_before_global_header_is_refused() {
+    let mut entry = pax(b'x', &[("comment", "c")]);
+    entry.extend(pax(b'g', &[("comment", "c")]));
+    let result = open(&[entry, dir("pkg/"), file("pkg/a", b"")]);
+    assert_eq!(
+        result.err(),
+        Some(ArchiveError::Unreadable(
+            "a pax global header has extension headers".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn gnu_long_name_before_global_header_is_refused() {
+    let mut entry = long_name(b"pkg/long");
+    entry.extend(pax(b'g', &[("comment", "c")]));
+    let result = open(&[entry, dir("pkg/"), file("pkg/a", b"")]);
+    assert_eq!(
+        result.err(),
+        Some(ArchiveError::Unreadable(
+            "a pax global header has extension headers".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn gunzip_capacity_stays_within_the_bound() {
+    let total = 300_000;
+    let at_bound = super::gunzip(&gz(&vec![0u8; 300_000]), total).unwrap();
+    assert_eq!(at_bound.len(), 300_000);
+    assert!(at_bound.capacity() as u64 <= total + 1);
+}

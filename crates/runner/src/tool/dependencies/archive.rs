@@ -31,6 +31,8 @@ use unicode_normalization::UnicodeNormalization as _;
 
 /// One mebibyte.
 const MIB: u64 = 1024 * 1024;
+/// The most bytes one read from the gzip stream gives.
+const CHUNK: usize = 64 * 1024;
 /// The size of a tar block.
 const BLOCK: u64 = 512;
 /// The offset of the type byte in a tar header.
@@ -225,10 +227,14 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// `path` as a case-insensitive, normalisation-insensitive file system sees it: the full case
-/// folding of its NFC form.
+/// `path` as a case-insensitive, normalisation-insensitive file system sees it: its canonical
+/// caseless form, the full case folding of its NFD form, in NFC. Folding the NFD form, not the
+/// NFC one, matters: folding a precomposed character can give a sequence that is not normalised.
 fn fold(path: &str) -> String {
-    UniCase::unicode(path.nfc().collect::<String>()).to_folded_case()
+    UniCase::unicode(path.nfd().collect::<String>())
+        .to_folded_case()
+        .nfc()
+        .collect()
 }
 
 /// `data`, one gzip member and nothing after it, decompressed to at most `total` bytes.
@@ -237,19 +243,30 @@ fn gunzip(data: &[u8], total: u64) -> Result<Vec<u8>, ArchiveError> {
         return Err(ArchiveError::Truncated);
     }
     let mut decoder = flate2::bufread::GzDecoder::new(data);
-    let mut out = Vec::new();
-    match (&mut decoder)
-        .take(total.saturating_add(1))
-        .read_to_end(&mut out)
-    {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return Err(ArchiveError::Truncated);
+    // The buffer grows by doubling, but never past the bound, so its capacity stays within
+    // `total` however large the stream claims to be.
+    let cap = usize::try_from(total).unwrap_or(usize::MAX);
+    let mut out: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; CHUNK];
+    loop {
+        let read = match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(ArchiveError::Truncated);
+            }
+            Err(error) => return Err(ArchiveError::NotGzip(error.to_string())),
+        };
+        let needed = out.len() + read;
+        if needed > cap {
+            return Err(ArchiveError::OverTotal(total));
         }
-        Err(error) => return Err(ArchiveError::NotGzip(error.to_string())),
-    }
-    if out.len() as u64 > total {
-        return Err(ArchiveError::OverTotal(total));
+        if needed > out.capacity() {
+            let grown = out.capacity().saturating_mul(2).max(needed).min(cap);
+            out.reserve_exact(grown - out.len());
+        }
+        out.extend_from_slice(&chunk[..read]);
     }
     if !decoder.into_inner().is_empty() {
         return Err(ArchiveError::DataAfterGzip);
@@ -426,13 +443,11 @@ fn walk(raw: &[u8], top: Option<&str>, limit: usize) -> Result<Index, ArchiveErr
     let mut files = BTreeMap::new();
     let mut folded: HashMap<String, String> = HashMap::new();
     let mut count = 0usize;
-    let mut seen = false;
     // Where the next header lies when no extension header precedes it.
     let mut next_header = 0u64;
     let mut archive = tar::Archive::new(Cursor::new(raw));
     for entry in archive.entries_with_seek().map_err(unreadable)? {
         let mut entry = entry.map_err(unreadable)?;
-        seen = true;
         let extended = entry.raw_header_position() != next_header;
         next_header = entry
             .raw_file_position()
@@ -495,7 +510,8 @@ fn walk(raw: &[u8], top: Option<&str>, limit: usize) -> Result<Index, ArchiveErr
             files.insert(rest.to_owned(), Span { offset, size });
         }
     }
-    if !seen {
+    // An archive without a counted member, pax global headers aside, has nothing to read.
+    if count == 0 {
         return Err(ArchiveError::Unreadable("empty file".to_owned()));
     }
     let end = usize::try_from(archive.into_inner().position())
