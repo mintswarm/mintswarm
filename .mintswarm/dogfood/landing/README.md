@@ -1,6 +1,6 @@
 # Landing while dogfooding
 
-This directory stands in for the control plane's landing: the deterministic landing floor (`floor.py`, which the session now runs as `runner-at-base.sh landing-floor`, with `floor.py` kept as its reference), the landing stage's judgement (`judgement.py`, which reads the document `.mintswarm/stages/landing.md` asks for) and the decision that combines them (`decision.py`). The session runs them on a PR once review passes. Each script's docstring is the authority on its inputs, rules and outputs; `decision.py`'s gives the full landing sequence. The `*-selftest.py` scripts beside them test them offline.
+This directory stands in for the control plane's landing: the deterministic landing floor (`floor.py`, which the session runs as `runner-at-base.sh landing-floor`; `floor.py` is kept as its reference), the landing stage's judgement (`judgement.py`, which reads the document `.mintswarm/stages/landing.md` asks for) and the decision that combines them (`decision.py`). The session runs them on a PR once review passes. Each script's docstring is the authority on its inputs, rules and outputs; `decision.py`'s gives the full landing sequence. The `*-selftest.py` scripts beside them test them offline.
 
 ## The modes
 

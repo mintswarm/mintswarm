@@ -12,7 +12,7 @@ Run:
 bash .claude/skills/msw-landing-pre/landing-pre.sh ISSUE SLUG
 ```
 
-Steps 2 and 3 of the landing sequence in the docstring of `.mintswarm/dogfood/landing/decision.py`: exits 3, a wait and not a refusal, while a CI check is pending; writes `inputs/diff.patch` and `inputs/vcs.json` at the merge base; takes the approver and the approval time from the latest keeper `plan approved` record; runs `collect-facts.py fetch`, `tool landing-facts assemble` and the ancestor decisions; runs the landing floor as `tool landing-floor` through `runner-at-base.sh`, not from a base-ref copy; lays out the kept rounds and the approved plan; and records the head in `.mintswarm/job/landing-head`. Then run the landing stage and msw-landing-post.
+Steps 2 and 3 of the landing sequence in the docstring of `.mintswarm/dogfood/landing/decision.py`: exits 3, a wait and not a refusal, while a CI check is pending; writes `inputs/diff.patch` and `inputs/vcs.json` at the merge base; takes the approver and the approval time from the latest keeper `plan approved` record; runs `collect-facts.py fetch`, `tool landing-facts assemble` and the ancestor decisions; runs the landing floor as `tool landing-floor` through `runner-at-base.sh`; lays out the kept rounds and the approved plan; and records the head in `.mintswarm/job/landing-head`. Then run the landing stage and msw-landing-post.
 
 **Refusals:** `no-plan-approval`, `no-job-dir`, `pr-not-found`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
