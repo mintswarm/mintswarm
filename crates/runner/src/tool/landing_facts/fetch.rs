@@ -14,7 +14,8 @@
 //! saved byte for byte as GitHub sent it, as `DIR/<name>.<K>.json`, beside `DIR/request.json`
 //! with `pr`, `issue`, `head` and `fetched_at`. Everything is written into a `DIR.tmp-*`
 //! directory beside DIR, which replaces DIR only once every page is saved; on any failure DIR is
-//! left as it was and the temporary directory is removed.
+//! left as it was and the temporary directory is removed. Should DIR, once moved aside for the
+//! swap, fail to move back, it is kept in a `DIR.old-*` directory that the failure names.
 //!
 //! Exits 0 when saved, 2 on bad arguments or a missing or empty `MSW_TOKEN`, and 1 on any later
 //! failure: a GitHub or transport failure, a reply that is not JSON of the expected shape, too
@@ -319,13 +320,25 @@ fn request_text(request: &Request) -> String {
 /// Renames `tmp` onto `out`, named `name` and shown as `shown`. An existing `out` is moved into
 /// a `<name>.old-*` directory beside it first, restored if the rename fails, and removed once it
 /// succeeds; one that is a symbolic link or not a directory is refused. On a failure `tmp` is
-/// removed with its contents.
+/// removed with its contents, except that when the restore fails too, the `<name>.old-*`
+/// directory is kept, holding the previous `out` as `previous`, and the failure names it.
 fn replace_dir(tmp: tempfile::TempDir, out: &Path, name: &str, shown: &str) -> Result<()> {
+    replace_dir_with(tmp, out, name, shown, |from, to| fs::rename(from, to))
+}
+
+/// [`replace_dir`] with its renames done by `rename`.
+fn replace_dir_with(
+    tmp: tempfile::TempDir,
+    out: &Path,
+    name: &str,
+    shown: &str,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
     let moved =
         |error: std::io::Error| failed(format!("cannot move the responses onto {shown}: {error}"));
     match fs::symlink_metadata(out) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            fs::rename(tmp.path(), out).map_err(moved)?;
+            rename(tmp.path(), out).map_err(moved)?;
             let _ = tmp.keep();
             return Ok(());
         }
@@ -341,13 +354,19 @@ fn replace_dir(tmp: tempfile::TempDir, out: &Path, name: &str, shown: &str) -> R
         .tempdir_in(parent)
         .map_err(moved)?;
     let previous = old.path().join("previous");
-    fs::rename(out, &previous).map_err(moved)?;
-    if let Err(error) = fs::rename(tmp.path(), out) {
-        return Err(match fs::rename(&previous, out) {
+    rename(out, &previous).map_err(moved)?;
+    if let Err(error) = rename(tmp.path(), out) {
+        return Err(match rename(&previous, out) {
             Ok(()) => moved(error),
-            Err(restore) => failed(format!(
-                "cannot move the responses onto {shown}: {error}; cannot restore it: {restore}"
-            )),
+            Err(restore) => {
+                // the previous responses now live only here, so they are kept
+                let kept = old.keep();
+                failed(format!(
+                    "cannot move the responses onto {shown}: {error}; cannot restore it: \
+                     {restore}; the previous responses are kept in {}",
+                    kept.join("previous").display()
+                ))
+            }
         });
     }
     let _ = tmp.keep();
@@ -383,6 +402,83 @@ mod tests {
         for bad in ["HEAD", &"A".repeat(40), &"a".repeat(39), &"a".repeat(41)] {
             assert!(!is_full_hash(bad), "{bad}");
         }
+    }
+
+    /// A temporary directory to swap and a DIR beside it holding `saved.json`.
+    fn swap_fixture() -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("responses");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("saved.json"), "previous\n").unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("responses.tmp-")
+            .tempdir_in(root.path())
+            .unwrap();
+        fs::write(tmp.path().join("saved.json"), "new\n").unwrap();
+        (root, tmp, out)
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_previous_responses() {
+        let (root, tmp, out) = swap_fixture();
+        let calls = std::cell::Cell::new(0);
+        // the first rename moves DIR aside; the swap and the restore fail
+        let rename = |from: &Path, to: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                fs::rename(from, to)
+            } else {
+                Err(std::io::Error::other("refused"))
+            }
+        };
+        let Err(Stop::Failed(message)) = replace_dir_with(tmp, &out, "responses", "DIR", rename)
+        else {
+            panic!("the swap did not fail");
+        };
+        assert_eq!(calls.get(), 3);
+        let left = names(root.path());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with("responses.old-"), "{left:?}");
+        let previous = root.path().join(&left[0]).join("previous");
+        assert_eq!(
+            fs::read_to_string(previous.join("saved.json")).unwrap(),
+            "previous\n"
+        );
+        assert!(
+            message.contains(&previous.display().to_string()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_failed_swap_restores_dir() {
+        let (root, tmp, out) = swap_fixture();
+        let calls = std::cell::Cell::new(0);
+        let rename = |from: &Path, to: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                Err(std::io::Error::other("refused"))
+            } else {
+                fs::rename(from, to)
+            }
+        };
+        let result = replace_dir_with(tmp, &out, "responses", "DIR", rename);
+        assert!(matches!(result, Err(Stop::Failed(_))));
+        assert_eq!(names(root.path()), ["responses".to_owned()]);
+        assert_eq!(
+            fs::read_to_string(out.join("saved.json")).unwrap(),
+            "previous\n"
+        );
     }
 
     #[test]
