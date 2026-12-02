@@ -16,10 +16,11 @@
 //! allowed crate inherits is out of its reach, and the dependency review sees it as a change to
 //! the root `Cargo.toml`. So is a dependency that sets its own `[lib] name`. `new_packages.rs`,
 //! which reads lockfiles from git and writes a report, has its own further allowlist of crates,
-//! std modules and runner modules, none of them an HTTP client; `dependencies.rs` may name the
-//! dogfood tree in its doc. Only the transport may name `reqwest` and `tokio`; its own test
-//! module is exempt from the path rules and the needles, because its child-process test needs
-//! the process, environment and network modules.
+//! std modules and runner modules, none of them an HTTP client, and so do `archive.rs` and its
+//! tests, whose own scan names processes and the dogfood tree as string data that this scan
+//! leaves out; `dependencies.rs` may name the dogfood tree in its doc. Only the transport may
+//! name `reqwest` and `tokio`; its own test module is exempt from the path rules and the
+//! needles, because its child-process test needs the process, environment and network modules.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -91,6 +92,31 @@ const NEW_PACKAGES_STD_MODULES: [&str; 4] = ["ffi", "fs", "io", "path"];
 /// writer and the git store.
 const NEW_PACKAGES_MODULES: [&str; 2] = ["plan_args", "atomic_write"];
 
+/// The further crates `archive.rs` may name: base64 and the digests for integrity, Unicode case
+/// and normalisation for path collisions, and gzip and tar for the archives. None is an HTTP
+/// client.
+const ARCHIVE_CRATES: [&str; 6] = [
+    "base64",
+    "sha2",
+    "unicase",
+    "unicode_normalization",
+    "flate2",
+    "tar",
+];
+
+/// The further names `archive.rs` may use as a path root: the base64 module it imports.
+const ARCHIVE_MODULES: [&str; 1] = ["alphabet"];
+
+/// The types `archive.rs` names whose names equal one of its crates' keys in another case.
+const ARCHIVE_TYPES: [&str; 1] = ["UniCase"];
+
+/// The further crates `archive/tests/mod.rs` may name, to build and digest its sample archives.
+const ARCHIVE_TESTS_CRATES: [&str; 3] = ["base64", "flate2", "sha2"];
+
+/// The further std module the archive reader and its tests may name, for their readers and
+/// writers.
+const ARCHIVE_STD_MODULES: [&str; 1] = ["io"];
+
 /// The `crate::` paths outside `crate::tool::dependencies::` that `new_packages.rs` may name.
 const NEW_PACKAGES_CRATE_PATHS: [&str; 3] =
     ["exec::git::", "tool::atomic_write", "tool::plan_args::"];
@@ -136,6 +162,13 @@ enum Kind {
     /// `dependencies/new_packages.rs`, which reads lockfiles from git and writes its report, and
     /// has an allowlist of its own for that.
     NewPackages,
+    /// `dependencies/archive.rs`, the in-memory tarball reader, with an allowlist of its own for
+    /// its decoding, digest and archive crates.
+    Archive,
+    /// `dependencies/archive/tests/mod.rs`, whose own scan of `archive.rs` names processes, the
+    /// file system and the dogfood tree as data: it is exempt from the needles, and its path
+    /// rules run with its string literals left empty.
+    ArchiveTests,
     /// Any other file of the tree.
     Other,
 }
@@ -184,6 +217,19 @@ fn ident(c: char) -> bool {
 /// `text` with every comment removed, a block comment leaving one space, and literals copied
 /// unchanged; `None` when a literal or a block comment is unterminated.
 fn strip_comments(text: &str) -> Option<String> {
+    lex_code(text, true)
+}
+
+/// `text` as [`strip_comments`] gives it, but with every string literal, raw or not, left as
+/// `""`, so the text a test names as data is not read as paths.
+fn strip_comments_and_strings(text: &str) -> Option<String> {
+    lex_code(text, false)
+}
+
+/// `text` with every comment removed, a block comment leaving one space, and string literals
+/// copied when `strings` is set or left as `""` when not; `None` when a literal or a block
+/// comment is unterminated.
+fn lex_code(text: &str, strings: bool) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -216,7 +262,11 @@ fn strip_comments(text: &str) -> Option<String> {
             }
             out.push(' ');
         } else if let Some(end) = (!after_ident).then(|| raw_string(&chars, i)).flatten() {
-            out.extend(&chars[i..end?]);
+            if strings {
+                out.extend(&chars[i..end?]);
+            } else {
+                out.push_str("\"\"");
+            }
             i = end?;
         } else if c == '"' || (!after_ident && matches!(c, 'b' | 'c') && next == Some('"')) {
             let start = i;
@@ -230,7 +280,11 @@ fn strip_comments(text: &str) -> Option<String> {
                 }
             }
             i += 1;
-            out.extend(&chars[start..i]);
+            if strings {
+                out.extend(&chars[start..i]);
+            } else {
+                out.push_str("\"\"");
+            }
         } else if c == '\'' || (!after_ident && c == 'b' && next == Some('\'')) {
             let start = i;
             let quote = if c == 'b' { i + 1 } else { i };
@@ -387,11 +441,19 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     if kind == Kind::TransportTests {
         return found;
     }
-    let Some(code) = strip_comments(text) else {
+    let lexed = if kind == Kind::ArchiveTests {
+        strip_comments_and_strings(text)
+    } else {
+        strip_comments(text)
+    };
+    let Some(code) = lexed else {
         found.push(Violation::Unterminated);
         return found;
     };
     for needle in NEEDLES {
+        if kind == Kind::ArchiveTests {
+            break;
+        }
         // `dependencies.rs` names the scripts its tools port in its doc, so its `dogfood` needle
         // runs on the comment-free copy.
         let checked = if kind == Kind::Root && needle == "dogfood" {
@@ -406,15 +468,20 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     let code = join_paths(&code);
     let transport = kind == Kind::Transport;
     let new_packages = kind == Kind::NewPackages;
+    let archive = kind == Kind::Archive;
+    let archive_tests = kind == Kind::ArchiveTests;
     let std_module = |name: &str| {
         STD_MODULES.contains(&name)
             || (transport && TRANSPORT_STD_MODULES.contains(&name))
             || (new_packages && NEW_PACKAGES_STD_MODULES.contains(&name))
+            || ((archive || archive_tests) && ARCHIVE_STD_MODULES.contains(&name))
     };
     let allowed_crate = |name: &str| {
         BASE_CRATES.contains(&name)
             || (transport && TRANSPORT_CRATES.contains(&name))
             || (new_packages && NEW_PACKAGES_CRATES.contains(&name))
+            || (archive && ARCHIVE_CRATES.contains(&name))
+            || (archive_tests && ARCHIVE_TESTS_CRATES.contains(&name))
     };
     let root = |name: &str| {
         BASE_ROOTS.contains(&name)
@@ -422,10 +489,12 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
             || std_module(name)
             || allowed_crate(name)
             || (new_packages && NEW_PACKAGES_MODULES.contains(&name))
+            || (archive && ARCHIVE_MODULES.contains(&name))
     };
     for (at, before, name) in segments(&code) {
         let lower = name.to_lowercase();
-        if dependencies.contains(&lower) && !allowed_crate(&name) {
+        let allowed_type = archive && ARCHIVE_TYPES.contains(&name.as_str());
+        if dependencies.contains(&lower) && !allowed_crate(&name) && !allowed_type {
             found.push(Violation::Dependency(name.clone()));
         }
         let first = starts_path(before) && name.starts_with(|c: char| c.is_lowercase() || c == '_');
@@ -556,6 +625,10 @@ fn kind_of(relative: &Path) -> Kind {
         Kind::TransportTests
     } else if relative == Path::new("dependencies/new_packages.rs") {
         Kind::NewPackages
+    } else if relative == Path::new("dependencies/archive.rs") {
+        Kind::Archive
+    } else if relative == Path::new("dependencies/archive/tests/mod.rs") {
+        Kind::ArchiveTests
     } else {
         Kind::Other
     }
@@ -649,6 +722,8 @@ fn only_the_transport_builds_a_client() {
         "dependencies/transport.rs",
         "dependencies/advisories.rs",
         "dependencies/new_packages.rs",
+        "dependencies/archive.rs",
+        "dependencies/archive/tests/mod.rs",
     ] {
         assert!(
             relative.iter().any(|path| path == Path::new(expected)),
@@ -668,6 +743,7 @@ fn only_the_transport_builds_a_client() {
         .iter()
         .chain(&TRANSPORT_CRATES)
         .chain(&NEW_PACKAGES_CRATES)
+        .chain(&ARCHIVE_CRATES)
     {
         let name = (*name).to_owned();
         assert!(!renamed.contains(&name), "{name} renames its package");
@@ -755,6 +831,36 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             "let x = \"dogfood\";",
             Kind::Root,
             Violation::Needle("dogfood"),
+        ),
+        (
+            "use reqwest::Client;",
+            Kind::Archive,
+            Violation::Root("reqwest".to_owned()),
+        ),
+        (
+            "let f = std::fs::read(p);",
+            Kind::Archive,
+            Violation::StdModule("fs".to_owned()),
+        ),
+        (
+            "let c = std::process::Command::new(\"x\");",
+            Kind::Archive,
+            Violation::Needle("Command"),
+        ),
+        (
+            "use tar::Archive; use reqwest::Client;",
+            Kind::ArchiveTests,
+            Violation::Root("reqwest".to_owned()),
+        ),
+        (
+            "use tar::Archive;",
+            Kind::ArchiveTests,
+            Violation::Root("tar".to_owned()),
+        ),
+        (
+            "let s = std::process::id();",
+            Kind::ArchiveTests,
+            Violation::StdModule("process".to_owned()),
         ),
         (
             "let c = fmt::Client::new();",
@@ -957,4 +1063,8 @@ fn the_scanner_passes_what_stays_inside() {
         let found = violations(sample, Kind::Other, &keys);
         assert!(found.is_empty(), "{sample:?}: {found:?}");
     }
+    let data = "let needles = [\"std::process\", \"Command\", \
+                concat!(\".mintswarm\", \"/dogfood\")]; use flate2::Compression;";
+    let found = violations(data, Kind::ArchiveTests, &sample_dependencies());
+    assert!(found.is_empty(), "{found:?}");
 }
