@@ -74,3 +74,28 @@ fn the_common_calls_get_a_base_activity() {
         );
     }
 }
+
+#[test]
+fn the_helper_commit_call_is_committing() {
+    let rules = defaults();
+    for command in [
+        "bash /Users/x/repo/.mintswarm/dogfood/runner-at-base.sh commit -m msg -- a.rs",
+        "bash /Users/x/repo/.mintswarm/dogfood/runner-at-base.sh --head origin/master commit -m msg -- a.rs",
+        "bash /Users/x/repo/.mintswarm/dogfood/runner-at-base.sh commit",
+        "bash .mintswarm/dogfood/runner-at-base.sh commit -m msg -- a.rs",
+        "cd /Users/x/wt && bash /Users/x/repo/.mintswarm/dogfood/runner-at-base.sh commit -m msg -- a.rs",
+    ] {
+        assert_eq!(
+            assert_classified(&rules, &bash(command)),
+            "committing",
+            "{command}"
+        );
+    }
+    assert_eq!(
+        assert_classified(
+            &rules,
+            &bash("bash /Users/x/repo/.mintswarm/dogfood/runner-at-base.sh push")
+        ),
+        "running"
+    );
+}

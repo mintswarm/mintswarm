@@ -51,6 +51,8 @@ rules:
   - { command: bash, args: [".mintswarm/dogfood/**selftest*.sh"], activity: testing }
   - { command: bash, args: [".mintswarm/dogfood/shell-lint.sh"], activity: testing }
   - { command: bash, args: [".mintswarm/dogfood/runner-at-base.sh", "--head", "**", "run-gates"], activity: testing }
+  - { command: bash, args: ["**/.mintswarm/dogfood/runner-at-base.sh", "commit"], activity: committing }
+  - { command: bash, args: ["**/.mintswarm/dogfood/runner-at-base.sh", "--head", "**", "commit"], activity: committing }
 
   # Fetching.
   - { command: gh, activity: fetching }
