@@ -320,7 +320,8 @@ def test_approval(tmp: Path):
             "updated_at": edited or created,
             "body": body,
         }
-        package = {"created_at": "2026-12-01T10:00:00Z", "html_url": pkg, "body": f"x\n{of.capitalize()} sha256: {sha}\n"}
+        package = {"created_at": "2026-12-01T10:00:00Z", "html_url": pkg}
+        package["body"] = f"x\n{of.capitalize()} sha256: {sha}\n"
         argv = ["approval", "--kind", of, "--comment-json", write(tmp, "c.json", data)]
         argv += ["--package-json", write(tmp, "p.json", package), "--owner", "owner", "--permission", "admin"]
         code, out, refused = run(argv)
