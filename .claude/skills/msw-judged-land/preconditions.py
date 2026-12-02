@@ -3,8 +3,8 @@
 
     preconditions.py landing --record F [--record-only | --checks F --checks-exit N --changed F --head SHA]
     preconditions.py plan --record F --plan F --analysis F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME
-    preconditions.py approval --issue N (--comment ID | --hand-set) --sha SHA --watch F --watch-exit N
-    preconditions.py approval --kind design|decomposition --comment-json F --package-json F --owner LOGIN --permission P
+    preconditions.py approval --issue N --hand-set --sha SHA --watch F --watch-exit N
+    preconditions.py approval --kind plan|design|decomposition --comment-json F --package-json F --owner LOGIN --permission P
     preconditions.py decomposition --assessment F --floor-exit N
     preconditions.py identities
 
@@ -28,9 +28,10 @@ alone, offline. The full form also binds the record to the PR head and requires 
 (`bot-gh.sh pr checks --json bucket,name` and its exit status) and a non-empty changed-path list
 (`git diff --no-renames --name-only`) with no protected path. `plan` checks the plan approval
 decision record against the plan, the job base and the issue's comments. `approval` checks a
-tracker approval: for a plan, the line `watch-plan-approvals.py` printed; for a design or a
-decomposition, the cited comment against the issue owner and the latest package; it prints the
-approver's login, the package URL and, for `--kind`, the package digest. `decomposition` checks
+tracker approval: for a plan set by hand, the `hand-set` line `watch-plan-approvals.py` printed;
+for a plan, a design or a decomposition approved by comment, the cited comment against the issue
+owner and the latest package, with `approve` (or, for a plan, `/approve-plan`) as its first line;
+it prints the approver's login, the package URL and, for `--kind`, the package digest. `decomposition` checks
 the decomposition assessment's envelope and the decomposition floor's exit. `identities` prints
 the bee's login, the keeper's login and the bee cut-over, loaded from the github scripts of the
 checkout this file sits in.
@@ -307,13 +308,7 @@ def approval(args: dict) -> str:
     if args["--watch-exit"] != "0":
         refuse("watcher-failed", f"watch-plan-approvals.py exited {args['--watch-exit']}")
     issue, sha = args["--issue"], args["--sha"]
-    if "--hand-set" in args:
-        pattern = re.compile(rf"^hand-set #{re.escape(issue)} by (\S+) package (\S+) sha256 ([0-9a-f]{{64}})$")
-    else:
-        pattern = re.compile(
-            rf"^approve #{re.escape(issue)} comment {re.escape(args['--comment'])} by (\S+) package (\S+) "
-            r"sha256 ([0-9a-f]{64})$"
-        )
+    pattern = re.compile(rf"^hand-set #{re.escape(issue)} by (\S+) package (\S+) sha256 ([0-9a-f]{{64}})$")
     for line in Path(args["--watch"]).read_text(encoding="utf-8").splitlines():
         match = pattern.match(line.strip())
         if match:
@@ -325,7 +320,7 @@ def approval(args: dict) -> str:
 
 
 def approval_comment(args: dict) -> str:
-    if args["--kind"] not in ("design", "decomposition"):
+    if args["--kind"] not in ("plan", "design", "decomposition"):
         raise Usage()
     comment, package = strict_json(args["--comment-json"]), strict_json(args["--package-json"])
     user = comment.get("user") or {}
@@ -341,7 +336,8 @@ def approval_comment(args: dict) -> str:
     if not str(comment.get("created_at") or "") > str(package.get("created_at") or ""):
         refuse("comment-before-package", "the comment predates the latest package")
     first = str(comment.get("body") or "").replace("\r\n", "\n").split("\n", 1)[0].strip()
-    if first.lower() != "approve":
+    accepted = ("approve", "/approve-plan") if args["--kind"] == "plan" else ("approve",)
+    if first.lower() not in accepted:
         refuse("not-approve", f"the comment's first line is {first[:40]!r}, not approve")
     kind = args["--kind"].capitalize()
     digest = re.search(rf"^{kind} sha256: ([0-9a-f]{{64}})$", str(package.get("body") or ""), re.M)
@@ -389,7 +385,6 @@ FORMS = {
         (("--record", "--plan", "--analysis", "--base", "--qa", "--keeper", "--bee", "--cutover"), (), ()),
     ],
     "approval": [
-        (("--issue", "--comment", "--sha", "--watch", "--watch-exit"), (), ()),
         (("--issue", "--sha", "--watch", "--watch-exit"), (), ("--hand-set",)),
         (("--kind", "--comment-json", "--package-json", "--owner", "--permission"), (), ()),
     ],

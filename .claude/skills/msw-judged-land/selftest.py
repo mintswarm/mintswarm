@@ -289,42 +289,56 @@ def test_plan(tmp: Path):
 def test_approval(tmp: Path):
     sha, pkg = "d" * 64, "https://example.invalid/pkg"
 
-    def watch(name, lines, refusal=None, exit_="0", hand_set=False, digest=sha):
-        argv = ["approval", "--issue", "7"] + (["--hand-set"] if hand_set else ["--comment", "42"])
+    def watch(name, lines, refusal=None, exit_="0", digest=sha):
+        argv = ["approval", "--issue", "7", "--hand-set"]
         argv += ["--sha", digest, "--watch", write(tmp, "watch.txt", "\n".join(lines) + "\n"), "--watch-exit", exit_]
         expect(f"approval {name}", argv, refusal)
 
-    watch("approve line passes", [f"approve #7 comment 42 by owner package {pkg} sha256 {sha}"])
-    watch("hand-set line passes", [f"hand-set #7 by owner package {pkg} sha256 {sha}"], hand_set=True)
+    watch("hand-set line passes", [f"hand-set #7 by owner package {pkg} sha256 {sha}"])
     watch("no line refuses", [], "no-approval-line")
-    watch("a refuse line refuses", ["refuse #7 comment 42 by owner: stale package"], "no-approval-line")
-    watch("another issue refuses", [f"approve #8 comment 42 by owner package {pkg} sha256 {sha}"], "no-approval-line")
-    watch(
-        "another digest refuses", [f"approve #7 comment 42 by owner package {pkg} sha256 {'e' * 64}"], "digest-mismatch"
-    )
+    watch("an approve line is not a hand-set line", [f"approve #7 comment 42 by owner package {pkg} sha256 {sha}"],
+          "no-approval-line")  # fmt: skip
+    watch("another issue refuses", [f"hand-set #8 by owner package {pkg} sha256 {sha}"], "no-approval-line")
+    watch("another digest refuses", [f"hand-set #7 by owner package {pkg} sha256 {'e' * 64}"], "digest-mismatch")
     watch("a failed watcher refuses", [], "watcher-failed", exit_="1")
     code, out, _ = run(
-        ["approval", "--issue", "7", "--comment", "42", "--sha", sha, "--watch",
-         write(tmp, "w.txt", f"approve #7 comment 42 by owner package {pkg} sha256 {sha}\n"), "--watch-exit", "0"]
+        ["approval", "--issue", "7", "--hand-set", "--sha", sha, "--watch",
+         write(tmp, "w.txt", f"hand-set #7 by owner package {pkg} sha256 {sha}\n"), "--watch-exit", "0"]
     )  # fmt: skip
     check("approval prints the login and the package", code == 0 and out == f"owner\n{pkg}\n", repr(out))
-
-    package = {"created_at": "2026-12-01T10:00:00Z", "html_url": pkg, "body": f"x\nDecomposition sha256: {sha}\n"}
+    expect("approval the watcher --comment form is gone",
+           ["approval", "--issue", "7", "--comment", "42", "--sha", sha, "--watch", write(tmp, "w.txt", ""),
+            "--watch-exit", "0"], "usage")  # fmt: skip
 
     def comment(
-        name, refusal=None, login="Owner", kind="User", created="2026-12-02T10:00:00Z", edited=None, body="approve"
-    ):
+        name, refusal=None, login="Owner", kind="User", created="2026-12-02T10:00:00Z", edited=None, body="approve",
+        of="decomposition",
+    ):  # fmt: skip
         data = {
             "user": {"login": login, "type": kind},
             "created_at": created,
             "updated_at": edited or created,
             "body": body,
         }
-        argv = ["approval", "--kind", "decomposition", "--comment-json", write(tmp, "c.json", data)]
+        package = {"created_at": "2026-12-01T10:00:00Z", "html_url": pkg, "body": f"x\n{of.capitalize()} sha256: {sha}\n"}
+        argv = ["approval", "--kind", of, "--comment-json", write(tmp, "c.json", data)]
         argv += ["--package-json", write(tmp, "p.json", package), "--owner", "owner", "--permission", "admin"]
-        expect(f"approval --kind {name}", argv, refusal)
+        code, out, refused = run(argv)
+        if refusal is None:
+            check(f"approval --kind {of} {name}", code == 0 and out == f"{login}\n{pkg}\n{sha}\n", f"{code} {refused}")
+        else:
+            check(f"approval --kind {of} {name}", code == 1 and refused == refusal, f"exit {code}, refused {refused}")
 
     comment("approve by the owner passes")
+    comment("/approve-plan refuses", "not-approve", body="/approve-plan")
+    comment("approve by the owner passes", of="plan")
+    comment("Approve in any case passes", body="Approve\nlooks good", of="plan")
+    comment("/approve-plan passes", body="/approve-plan", of="plan")
+    comment("another first line refuses", "not-approve", body="changes\napprove", of="plan")
+    comment("an edited comment refuses", "comment-edited", edited="2026-12-02T11:00:00Z", of="plan")
+    comment("a comment before the package refuses", "comment-before-package", created="2026-11-30T10:00:00Z", of="plan")
+    comment("another author refuses", "approver-not-owner", login="someone", of="plan")
+    comment("/approve-plan refuses for a design", "not-approve", body="/approve-plan", of="design")
     comment("another author refuses", "approver-not-owner", login="someone")
     comment("a bot refuses", "approver-bot", login="owner[bot]", kind="Bot")
     comment("an edited comment refuses", "comment-edited", edited="2026-12-02T11:00:00Z")
@@ -332,6 +346,7 @@ def test_approval(tmp: Path):
     comment("another first line refuses", "not-approve", body="changes\napprove")
     data = {"user": {"login": "owner", "type": "User"}, "created_at": "2026-12-02T10:00:00Z", "body": "approve"}
     data["updated_at"] = data["created_at"]
+    package = {"created_at": "2026-12-01T10:00:00Z", "html_url": pkg, "body": f"x\nDecomposition sha256: {sha}\n"}
     argv = ["approval", "--kind", "decomposition", "--comment-json", write(tmp, "c.json", data)]
     argv += ["--package-json", write(tmp, "p.json", package), "--owner", "owner", "--permission", "read"]
     expect("approval --kind read permission refuses", argv, "approver-no-write")

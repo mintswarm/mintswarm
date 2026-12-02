@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # record-approval.sh ISSUE SLUG COMMENT_URL|--hand-set BAND [plan|design|decomposition] : records an
 #   approval given on the tracker (Session procedure, step 14), only when preconditions.py approval
-#   passes: for a plan, the `approve` or `hand-set` line watch-plan-approvals.py prints for the
-#   issue, with the package digest; for a design or a decomposition, the cited comment by the issue
-#   owner with write access, unedited, after the latest package, with `approve` as its first line.
+#   passes: for a plan set by hand (--hand-set), the `hand-set` line watch-plan-approvals.py prints
+#   for the issue, with the package digest; for a plan, a design or a decomposition approved by
+#   comment, the cited comment by the issue owner with write access, unedited, after the latest
+#   package, with `approve` (or, for a plan, `/approve-plan`) as its first line.
 #   Then the keeper's approval record, the maintainer object in the decision record and the shadow
 #   record (plans), the release and, for a plan, `plan approved` then `implementing`.
 # Refuses factory-branch first; digest-mismatch unless outputs/<kind>.md is the package digest; on
@@ -36,18 +37,12 @@ trap 'rm -rf "$tmp"' EXIT
 msw_setup
 cd "$MSW_ROOT"
 
-if [ "$kind" = plan ]; then
+if [ "$kind" = plan ] && [ -z "$comment" ]; then
     watch_exit=0
     python3 -I "$MSW_GITHUB/watch-plan-approvals.py" "$issue" --base "$base" >"$tmp/watch" || watch_exit=$?
-    if [ -z "$comment" ]; then
-        checked="$(msw_check python3 -I "$precondition" approval --issue "$issue" --hand-set --sha "$sha" \
-            --watch "$tmp/watch" --watch-exit "$watch_exit")"
-        at="$(date -u +%FT%TZ)"
-    else
-        checked="$(msw_check python3 -I "$precondition" approval --issue "$issue" --comment "$comment" --sha "$sha" \
-            --watch "$tmp/watch" --watch-exit "$watch_exit")"
-        at="$(msw_gh api "repos/{owner}/{repo}/issues/comments/$comment" --jq .created_at)"
-    fi
+    checked="$(msw_check python3 -I "$precondition" approval --issue "$issue" --hand-set --sha "$sha" \
+        --watch "$tmp/watch" --watch-exit "$watch_exit")"
+    at="$(date -u +%FT%TZ)"
 else
     [ -n "$comment" ] || msw_fail "a $kind approval cites the approving comment, not --hand-set"
     bee="$(msw_check python3 -I "$precondition" identities | sed -n 1p)"
