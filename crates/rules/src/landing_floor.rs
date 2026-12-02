@@ -449,7 +449,8 @@ fn check_diff<S: AsRef<str>>(bundle: &Bundle, non_production: &[S]) -> Result<()
 
 /// An entry's hunks are consistent when the entry has numstat counts, the hunks' deleted and
 /// added totals are those counts, the bundle holds the contents of each of its blobs `needed`
-/// names, and no hunk runs past its blob's lines.
+/// names, no hunk runs past its blob's lines, and the hunks are an edit script between its
+/// blobs ([`check_edit`]).
 fn check_hunks(
     bundle: &Bundle,
     entry: &DiffEntry,
@@ -500,6 +501,91 @@ fn check_hunks(
             return Err(Unusable::new(format!(
                 "a hunk of {path} runs past the end of blob {blob}"
             )));
+        }
+    }
+    check_edit(bundle, entry, hunks)
+}
+
+/// The lines of one side's blob, each with its `\n`: none for an absent side, `None` when the
+/// bundle does not carry the blob.
+fn side_lines<'b>(bundle: &'b Bundle, blob: &str) -> Option<Vec<&'b [u8]>> {
+    if is_zero(blob) {
+        return Some(Vec::new());
+    }
+    bundle
+        .contents
+        .get(blob)
+        .map(|bytes| bytes.split_inclusive(|b| *b == b'\n').collect())
+}
+
+/// The hunks are an edit script from the old blob to the new one: in strictly ascending order
+/// without overlap or empty hunks, the same number of unchanged lines before each hunk on both
+/// sides, and, where the bundle carries both blobs, those unchanged lines (and the ones after the
+/// last hunk) equal and in the same order.
+fn check_edit(bundle: &Bundle, entry: &DiffEntry, hunks: &[Hunk]) -> Result<(), Unusable> {
+    let path = &entry.path;
+    let disorder = || {
+        Unusable::new(format!(
+            "the hunks of {path} are not in ascending order without overlap"
+        ))
+    };
+    let mismatch = || {
+        Unusable::new(format!(
+            "the hunks of {path} do not turn its old blob into its new blob"
+        ))
+    };
+    let old = side_lines(bundle, &entry.old_blob);
+    let new = side_lines(bundle, &entry.new_blob);
+    let line = |lines: &[&[u8]], number: u64| -> Option<Vec<u8>> {
+        let index = usize::try_from(number.checked_sub(1)?).ok()?;
+        lines.get(index).map(|line| line.to_vec())
+    };
+    let same = |from_old: u64, from_new: u64, count: u64| match (&old, &new) {
+        (Some(old), Some(new)) => (0..count).all(|k| {
+            let left = line(old, from_old.saturating_add(k));
+            left.is_some() && left == line(new, from_new.saturating_add(k))
+        }),
+        _ => true,
+    };
+    let first = |start: u64, lines: u64| {
+        if lines == 0 {
+            start.saturating_add(1)
+        } else {
+            start
+        }
+    };
+    let (mut at_old, mut at_new) = (1u64, 1u64);
+    for hunk in hunks {
+        let old_first = first(hunk.old_start, hunk.old_lines);
+        let new_first = first(hunk.new_start, hunk.new_lines);
+        let empty = hunk.old_lines == 0 && hunk.new_lines == 0;
+        if empty || old_first < at_old || new_first < at_new {
+            return Err(disorder());
+        }
+        at_old = old_first.saturating_add(hunk.old_lines);
+        at_new = new_first.saturating_add(hunk.new_lines);
+    }
+    let (mut at_old, mut at_new) = (1u64, 1u64);
+    for hunk in hunks {
+        let old_first = first(hunk.old_start, hunk.old_lines);
+        let new_first = first(hunk.new_start, hunk.new_lines);
+        let gap = old_first - at_old;
+        if new_first - at_new != gap || !same(at_old, at_new, gap) {
+            return Err(mismatch());
+        }
+        at_old = old_first.saturating_add(hunk.old_lines);
+        at_new = new_first.saturating_add(hunk.new_lines);
+    }
+    if let (Some(old_lines), Some(new_lines)) = (&old, &new) {
+        let rest = |lines: &[&[u8]], at: u64| {
+            u64::try_from(lines.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1)
+                .checked_sub(at)
+        };
+        match (rest(old_lines, at_old), rest(new_lines, at_new)) {
+            (Some(left), Some(right)) if left == right && same(at_old, at_new, left) => {}
+            _ => return Err(mismatch()),
         }
     }
     Ok(())

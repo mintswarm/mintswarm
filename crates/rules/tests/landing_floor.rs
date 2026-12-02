@@ -682,6 +682,13 @@ fn declared_production_lines_bound_the_comment_free_count() {
 }
 
 #[test]
+fn only_regular_file_sides_are_read_for_comments() {
+    let mut case = Case::new().edit(LIB, Some("fn a() {}\n"), "// c\n", vec![hunk(1, 1, 1, 1)]);
+    case.diff[0].new_mode = "120000".into();
+    assert_eq!(production(case), 2);
+}
+
+#[test]
 fn no_hunks_count_in_full() {
     let mut case = Case::new().edit(
         LIB,
@@ -1479,6 +1486,62 @@ fn a_hunk_past_the_end_of_its_blob_is_unusable() {
     );
     Case::new()
         .edit(LIB, Some("a\nb\n"), "a\nb\nc\n", vec![hunk(2, 0, 3, 1)])
+        .run();
+}
+
+#[test]
+fn duplicated_or_overlapping_hunks_are_unusable() {
+    let disorder = format!("the hunks of {LIB} are not in ascending order without overlap");
+    // Twice the same added comment line: the totals match numstat (2, 0), the order does not.
+    let duplicated = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n"),
+        "// c\nfn x() {}\nfn a() {}\n",
+        vec![hunk(0, 0, 1, 1), hunk(0, 0, 1, 1)],
+    );
+    assert_eq!(duplicated.unusable(), disorder);
+    let overlapping = Case::new().edit(
+        LIB,
+        Some("a\nb\nc\n"),
+        "x\ny\nz\n",
+        vec![hunk(1, 2, 1, 2), hunk(2, 1, 3, 1)],
+    );
+    assert_eq!(overlapping.unusable(), disorder);
+    let descending = Case::new().edit(
+        LIB,
+        Some("a\nb\nc\n"),
+        "x\nb\nz\n",
+        vec![hunk(3, 1, 3, 1), hunk(1, 1, 1, 1)],
+    );
+    assert_eq!(descending.unusable(), disorder);
+    let empty = Case::new().edit(
+        LIB,
+        Some("a\nb\n"),
+        "a\nc\n",
+        vec![hunk(1, 0, 1, 0), hunk(2, 1, 2, 1)],
+    );
+    assert_eq!(empty.unusable(), disorder);
+}
+
+#[test]
+fn misplaced_hunks_are_unusable() {
+    let mismatch = format!("the hunks of {LIB} do not turn its old blob into its new blob");
+    // The change is to line 3, but the hunk points at the unchanged comment on line 2.
+    let misplaced = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n// c\nfn b() {}\n"),
+        "fn a() {}\n// c\nfn x() {}\n",
+        vec![hunk(2, 1, 2, 1)],
+    );
+    assert_eq!(misplaced.unusable(), mismatch);
+    // Unequal numbers of unchanged lines before the hunk.
+    let shifted = Case::new().edit(LIB, Some("a\nb\nc\n"), "a\nb\nx\n", vec![hunk(3, 1, 2, 1)]);
+    assert_eq!(shifted.unusable(), mismatch);
+    // A missing final newline is a change git puts in a hunk.
+    let newline = Case::new().edit(LIB, Some("a\nb"), "a\nb\nc\n", vec![hunk(2, 0, 3, 1)]);
+    assert_eq!(newline.unusable(), mismatch);
+    Case::new()
+        .edit(LIB, Some("a\nb"), "a\nb\nc\n", vec![hunk(2, 1, 2, 2)])
         .run();
 }
 

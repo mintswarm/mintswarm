@@ -9,7 +9,9 @@ use mintswarm_domain::records::RuleResult;
 use serde_json::Value;
 
 use super::facts::Facts;
-use super::{BINARY_PROBE, Bundle, DiffEntry, GITLINK, Hunk, comments, probe_blobs, source_name};
+use super::{
+    BINARY_PROBE, Bundle, DiffEntry, FILE_MODES, GITLINK, Hunk, comments, probe_blobs, source_name,
+};
 use crate::glob::matching;
 use crate::json::float_repr;
 use crate::plan_floor::config::View;
@@ -137,12 +139,16 @@ fn lines(entry: &DiffEntry, unmeasurable: &Unmeasurable) -> Option<u64> {
 
 /// The comment-only lines among `entry`'s deleted lines (in its old blob) and added lines (in
 /// its new blob), by [`comments::comment_only`]: none when the entry carries no hunks, or a
-/// side's content is missing, not UTF-8 or of no known language.
+/// side's mode is not one of [`FILE_MODES`] or its content is missing, not UTF-8 or of no known
+/// language.
 fn comment_lines(entry: &DiffEntry, bundle: &Bundle) -> u64 {
     let Some(hunks) = &entry.hunks else {
         return 0;
     };
-    let side = |blob: &str, range: fn(&Hunk) -> std::ops::Range<u64>| -> u64 {
+    let side = |mode: &str, blob: &str, range: fn(&Hunk) -> std::ops::Range<u64>| -> u64 {
+        if !FILE_MODES.contains(&mode) {
+            return 0;
+        }
         let flags = bundle
             .contents
             .get(blob)
@@ -164,7 +170,11 @@ fn comment_lines(entry: &DiffEntry, bundle: &Bundle) -> u64 {
             .count();
         u64::try_from(count).unwrap_or(u64::MAX)
     };
-    side(&entry.old_blob, Hunk::deleted).saturating_add(side(&entry.new_blob, Hunk::added))
+    side(&entry.old_mode, &entry.old_blob, Hunk::deleted).saturating_add(side(
+        &entry.new_mode,
+        &entry.new_blob,
+        Hunk::added,
+    ))
 }
 
 /// The line-limit overruns, total then production: evidence, never a hit. The total counts
