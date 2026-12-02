@@ -22,9 +22,9 @@
 //! **Families**, by the path's name or extension, then by the shebang of a file whose name has no
 //! extension (an interpreter named directly or through `env`, `env -S` included):
 //!
-//! - Rust `.rs`: `//`, nested `/* */`, strings across lines, raw strings `r#"…"#` and byte
-//!   strings; `r#type` opens nothing, and a `'` opens a char literal only when an escape, or one
-//!   character then `'`, follows it.
+//! - Rust `.rs`: `//`, nested `/* */`, strings across lines, raw strings `r#"…"#`, and byte
+//!   and C strings with their raw forms (`br#"…"#`, `cr#"…"#`); `r#type` opens nothing, and a
+//!   `'` opens a char literal only when an escape, or one character then `'`, follows it.
 //! - TypeScript and JavaScript `.ts .tsx .mts .cts .js .jsx .mjs .cjs`: `//`, `/* */`, `'` and
 //!   `"` strings ending on their line, and template literals across lines, each `${` opening an
 //!   expression lexed as code up to its matching `}`.
@@ -46,11 +46,14 @@
 //!   `*.mk`, `CODEOWNERS`, `VENDOR`, `.gitignore`, `.gitattributes`, `.dockerignore`,
 //!   `.prettierignore` and `.shellcheckrc`; and `.editorconfig`, `*.service`, `*.socket` and
 //!   `*.timer`, where `;` marks a comment too.
-//! - SQL `.sql`: `--`, nested `/* */`, `'…'` with `''`, `"…"` identifiers and `$tag$…$tag$`
-//!   dollar quotes.
+//! - SQL `.sql`: `--`, nested `/* */`, `'…'` with `''` (and backslash escapes after an `E` or
+//!   `e` prefix), `"…"` identifiers and `$tag$…$tag$` dollar quotes.
 //! - Markup `.md .html .htm .xml .plist .svg`: only `<!-- … -->`. In Markdown a `<!--` opens
-//!   nothing inside a fenced block (```` ``` ```` or `~~~`), an indented code block (four spaces
-//!   or a tab after a blank line or at the start) or an inline code span.
+//!   nothing inside a fenced block (```` ``` ```` or `~~~`, indented up to three spaces beyond
+//!   the content column of the list item it sits in), an indented code block (four spaces or a
+//!   tab beyond that column, after a blank line or at the start) or a code span. An unclosed
+//!   code span runs on to the next lines until its closing backticks or a blank line, so a stray
+//!   backtick makes the rest of its paragraph content.
 //! - Every other file, JSON included, has no comments: [`comment_only`] gives `None`.
 
 use std::collections::VecDeque;
@@ -318,7 +321,7 @@ impl CLike {
                 }
                 None => {}
             },
-            'r' | 'b' if rust && !is_ident(i.checked_sub(1).map(|p| s[p])) => {
+            'r' | 'b' | 'c' if rust && !is_ident(i.checked_sub(1).map(|p| s[p])) => {
                 return self.rust_raw(s, i, m);
             }
             _ => {}
@@ -326,10 +329,10 @@ impl CLike {
         i + 1
     }
 
-    /// Lexes a possible raw string opener `r#"` or `br#"` at `i`.
+    /// Lexes a possible raw string opener `r#"`, `br#"` or `cr#"` at `i`.
     fn rust_raw(&mut self, s: &[char], i: usize, m: &mut Marks) -> usize {
         let mut j = i;
-        if s[j] == 'b' {
+        if s[j] == 'b' || s[j] == 'c' {
             j += 1;
         }
         if s.get(j) != Some(&'r') {
@@ -807,7 +810,8 @@ enum SqlMode {
     #[default]
     Code,
     Block(u32),
-    Quoted(char),
+    /// A quoted string or identifier, and whether a backslash escapes in it (`E'…'`).
+    Quoted(char, bool),
     /// A dollar quote closed by this tag, `$` delimiters included.
     Dollar(Vec<char>),
 }
@@ -838,7 +842,12 @@ impl Lexer for Sql {
                     m.code(c);
                     let prev = i.checked_sub(1).map(|p| s[p]);
                     match c {
-                        '\'' | '"' => self.mode = SqlMode::Quoted(c),
+                        '"' => self.mode = SqlMode::Quoted(c, false),
+                        '\'' => {
+                            let before = i.checked_sub(2).map(|p| s[p]);
+                            let escapes = matches!(prev, Some('E' | 'e')) && !is_ident(before);
+                            self.mode = SqlMode::Quoted(c, escapes);
+                        }
                         '$' if !is_ident(prev) && prev != Some('$') => {
                             let tag = s[i + 1..]
                                 .iter()
@@ -876,9 +885,16 @@ impl Lexer for Sql {
                         i += 1;
                     }
                 }
-                SqlMode::Quoted(quote) => {
-                    let quote = *quote;
+                SqlMode::Quoted(quote, escapes) => {
+                    let (quote, escapes) = (*quote, *escapes);
                     m.code(c);
+                    if escapes && c == '\\' {
+                        if let Some(escaped) = next {
+                            m.code(escaped);
+                        }
+                        i += 2;
+                        continue;
+                    }
                     if c == quote {
                         if next == Some(quote) {
                             m.code(quote);
@@ -911,12 +927,16 @@ impl Lexer for Sql {
 struct Markup {
     markdown: bool,
     comment: bool,
-    /// The open fence's character and length.
-    fence: Option<(char, usize)>,
+    /// The open fence's character, length and the content column of its container.
+    fence: Option<(char, usize, usize)>,
     /// Whether the previous line was blank, or there was none.
     after_blank: bool,
     /// Whether the previous non-blank line was in an indented code block.
     indented: bool,
+    /// The backtick run of a code span left open at the end of the previous line.
+    span: Option<usize>,
+    /// The content column of the list item the current lines belong to.
+    list: Option<usize>,
 }
 
 impl Markup {
@@ -927,14 +947,26 @@ impl Markup {
             fence: None,
             after_blank: true,
             indented: false,
+            span: None,
+            list: None,
         }
     }
 
-    /// Lexes `s` for comments, and in Markdown for code spans, from the current comment state.
+    /// Lexes `s` for comments, and in Markdown for code spans, from the current comment and
+    /// code span state.
     fn inline(&mut self, s: &[char], m: &mut Marks) {
         let mut i = 0;
         while i < s.len() {
             let c = s[i];
+            if let Some(run) = self.span {
+                let end = closing(s, i, run).map_or(s.len(), |k| {
+                    self.span = None;
+                    k + run
+                });
+                m.codes(&s[i..end]);
+                i = end;
+                continue;
+            }
             if self.comment {
                 if holds(s, i, "-->") {
                     m.comments(&s[i..i + 3]);
@@ -954,26 +986,89 @@ impl Markup {
             }
             if self.markdown && c == '`' {
                 let run = s[i..].iter().take_while(|c| **c == '`').count();
-                let close = (i + run..s.len()).find(|k| {
-                    s[*k] == '`'
-                        && s[*k - 1] != '`'
-                        && s[*k..].iter().take_while(|c| **c == '`').count() == run
-                });
-                let end = close.map_or(i + run, |k| k + run);
-                m.codes(&s[i..end]);
-                i = end;
+                m.codes(&s[i..i + run]);
+                self.span = Some(run);
+                i += run;
                 continue;
             }
             m.code(c);
             i += 1;
         }
     }
+
+    /// A Markdown line outside a comment and a fence.
+    fn block(&mut self, s: &[char], m: &mut Marks) {
+        let indent = indentation(s);
+        if let Some(column) = list_item(s) {
+            self.list = Some(column);
+        } else if self.list.is_some_and(|column| indent < column) && self.after_blank {
+            self.list = None;
+        }
+        let base = self.list.unwrap_or(0);
+        let opener =
+            |base: usize| fence(s, base).filter(|(c, _, rest)| *c == '~' || !rest.contains(&'`'));
+        let nested = opener(base).map(|(c, run, _)| (c, run, base));
+        let top = || opener(0).map(|(c, run, _)| (c, run, 0));
+        if self.span.is_none()
+            && let Some((c, run, base)) = nested.or_else(top)
+        {
+            m.codes(s);
+            if base == 0 {
+                self.list = None;
+            }
+            self.fence = Some((c, run, base));
+            self.indented = false;
+        } else if (self.after_blank || self.indented)
+            && self.span.is_none()
+            && ((base == 0 && s.first() == Some(&'\t')) || indent >= base + 4)
+        {
+            m.codes(s);
+            self.indented = true;
+        } else {
+            self.indented = false;
+            self.inline(s, m);
+        }
+    }
 }
 
-/// The fence a line opens or closes: its character and length, after up to three spaces.
-fn fence(s: &[char]) -> Option<(char, usize, &[char])> {
+/// Where a closing run of exactly `run` backticks starts in `s`, at `from` or after it.
+fn closing(s: &[char], from: usize, run: usize) -> Option<usize> {
+    (from..s.len()).find(|k| {
+        s[*k] == '`'
+            && (*k == 0 || s[*k - 1] != '`')
+            && s[*k..].iter().take_while(|c| **c == '`').count() == run
+    })
+}
+
+/// The content column of a list item a line opens: after its indentation, a `-`, `*` or `+`
+/// bullet, or up to nine digits and `.` or `)`, followed by spaces or the line's end.
+fn list_item(s: &[char]) -> Option<usize> {
     let indent = indentation(s);
-    if indent > 3 {
+    let rest = &s[indent..];
+    let marker = match rest.first()? {
+        '-' | '*' | '+' => 1,
+        c if c.is_ascii_digit() => {
+            let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 9 || !matches!(rest.get(digits), Some('.' | ')')) {
+                return None;
+            }
+            digits + 1
+        }
+        _ => return None,
+    };
+    let spaces = rest[marker..].iter().take_while(|c| **c == ' ').count();
+    if spaces == 0 && marker < rest.len() {
+        return None;
+    }
+    let spaces = if spaces == 0 || spaces > 4 { 1 } else { spaces };
+    Some(indent + marker + spaces)
+}
+
+/// The fence a line opens or closes, after up to three spaces beyond the content column `base`
+/// of its container: its character, length and what follows it.
+fn fence(s: &[char], base: usize) -> Option<(char, usize, &[char])> {
+    let indent = indentation(s);
+    if indent < base || indent - base > 3 {
         return None;
     }
     let c = *s.get(indent)?;
@@ -986,37 +1081,35 @@ fn fence(s: &[char]) -> Option<(char, usize, &[char])> {
 
 impl Lexer for Markup {
     fn line(&mut self, s: &[char], m: &mut Marks) {
+        let blank = s.iter().all(|c| c.is_whitespace());
         if !self.markdown || self.comment {
             self.inline(s, m);
-            self.after_blank = s.iter().all(|c| c.is_whitespace());
+            self.after_blank = blank;
             return;
         }
-        let blank = s.iter().all(|c| c.is_whitespace());
-        if let Some((c, run)) = self.fence {
-            m.codes(s);
-            if let Some((close, length, rest)) = fence(s)
-                && close == c
-                && length >= run
-                && rest.iter().all(|c| c.is_whitespace())
-            {
-                self.fence = None;
+        if let Some((c, run, base)) = self.fence {
+            if blank || base == 0 || indentation(s) >= base {
+                m.codes(s);
+                if let Some((close, length, rest)) = fence(s, base)
+                    && close == c
+                    && length >= run
+                    && rest.iter().all(|c| c.is_whitespace())
+                {
+                    self.fence = None;
+                }
+                self.after_blank = blank;
+                return;
             }
-        } else if blank {
-            // A blank line holds nothing, and keeps an indented code block open.
-        } else if let Some((c, run, _)) =
-            fence(s).filter(|(c, _, rest)| *c == '~' || !rest.contains(&'`'))
-        {
-            m.codes(s);
-            self.fence = Some((c, run));
-            self.indented = false;
-        } else if (self.after_blank || self.indented)
-            && (s.first() == Some(&'\t') || indentation(s) >= 4)
-        {
-            m.codes(s);
-            self.indented = true;
+            // A line less indented than the list item ends the item, and the fence with it.
+            self.fence = None;
+            self.list = None;
+        }
+        if blank {
+            // A blank line ends a paragraph and its open code span, and keeps an indented code
+            // block open.
+            self.span = None;
         } else {
-            self.indented = false;
-            self.inline(s, m);
+            self.block(s, m);
         }
         self.after_blank = blank;
     }

@@ -629,3 +629,75 @@ fn extensionless_files_go_by_their_shebang() {
         );
     }
 }
+
+#[test]
+fn a_code_span_runs_across_lines_until_it_closes_or_the_paragraph_ends() {
+    assert_flags(
+        "a.md",
+        &[
+            (N, "Text `a"),
+            (N, "<!-- b` more"),
+            (N, "code line"),
+            (C, "<!-- a comment -->"),
+            (N, "A stray ` backtick"),
+            (N, "<!-- in the open span"),
+            (N, ""),
+            (C, "<!-- a comment after the paragraph -->"),
+        ],
+    );
+}
+
+#[test]
+fn a_fence_under_a_list_item_holds_no_comment() {
+    assert_flags(
+        "a.md",
+        &[
+            (N, "1. Step:"),
+            (N, "    ```html"),
+            (N, "    <!-- x -->"),
+            (N, "    ```"),
+            (C, "<!-- a comment -->"),
+            (N, "- Item:"),
+            (N, ""),
+            (N, "  ```"),
+            (N, "  <!-- y -->"),
+            (N, "Less indented: the item and its fence end."),
+            (C, "<!-- a comment -->"),
+            (N, "Prose."),
+            (N, "    ~~~ not a fence: a paragraph's continuation"),
+            (C, "<!-- a comment -->"),
+        ],
+    );
+}
+
+#[test]
+fn rust_raw_c_strings_are_content() {
+    assert_flags(
+        "a.rs",
+        &[
+            (N, "let a = cr#\"a\"b\"#;"),
+            (C, "// a comment"),
+            (N, "let b = c\"//\";"),
+            (C, "// a comment"),
+        ],
+    );
+}
+
+#[test]
+fn sql_escape_strings_take_backslashes() {
+    assert_flags(
+        "a.sql",
+        &[
+            (N, "select E'it\\'s';"),
+            (C, "-- a comment"),
+            (N, "select E'\\' -- not a comment';"),
+            (C, "-- a comment"),
+            (N, "select e'\\\\';"),
+            (C, "-- a comment"),
+            (N, "select 'a\\';"),
+            (C, "-- a comment"),
+            (N, "select fe'a\\';"),
+            (C, "-- a comment"),
+        ],
+    );
+}
