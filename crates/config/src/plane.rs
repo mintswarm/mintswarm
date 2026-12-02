@@ -1,5 +1,6 @@
 //! The control plane's settings, `mintswarm.yaml`: the address `mintswarm-server serve` listens
-//! on, the database it keeps its state in, and the projects it serves.
+//! on, the database it keeps its state in, the projects it serves, and how it polls GitHub's
+//! status page.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
 //! that names a file holding the value. The database URL and password are secrets: neither the
@@ -10,6 +11,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 pub use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::ProjectId;
@@ -27,6 +29,11 @@ pub const DATABASE_URL_ENV: &str = "MINTSWARM_DATABASE_URL";
 pub const DATABASE_PASSWORD_ENV: &str = "MINTSWARM_DATABASE_PASSWORD";
 /// The suffix of the form of an override variable that names a file holding the value.
 pub const FILE_SUFFIX: &str = "_FILE";
+/// `github_status.interval` when absent: one poll a minute.
+pub const DEFAULT_GITHUB_STATUS_INTERVAL: Duration = Duration::from_secs(60);
+/// `github_status.endpoint` when absent: GitHub's status page components.
+pub const DEFAULT_GITHUB_STATUS_ENDPOINT: &str =
+    "https://www.githubstatus.com/api/v2/components.json";
 
 /// A text that is never shown: its `Debug` gives `Secret(<redacted>)`, and it has no `Display`.
 #[derive(Clone, PartialEq, Eq)]
@@ -59,6 +66,28 @@ pub struct PlaneConfig {
     pub database: DatabaseSettings,
     /// `projects`: the projects the plane serves, in the file's order.
     pub projects: Vec<ProjectEntry>,
+    /// `github_status`: how the plane polls GitHub's status page, the defaults when absent.
+    pub github_status: GithubStatusSettings,
+}
+
+/// `github_status`: the poll of GitHub's status page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubStatusSettings {
+    /// `interval`: the time between two polls, whole seconds of 1 or more,
+    /// [`DEFAULT_GITHUB_STATUS_INTERVAL`] when absent.
+    pub interval: Duration,
+    /// `endpoint`: the components URL, an absolute `http` or `https` URL,
+    /// [`DEFAULT_GITHUB_STATUS_ENDPOINT`] when absent.
+    pub endpoint: String,
+}
+
+impl Default for GithubStatusSettings {
+    fn default() -> Self {
+        Self {
+            interval: DEFAULT_GITHUB_STATUS_INTERVAL,
+            endpoint: DEFAULT_GITHUB_STATUS_ENDPOINT.to_owned(),
+        }
+    }
 }
 
 /// `database`: the Postgres connection.
@@ -103,8 +132,10 @@ struct Override {
 /// `password` (a non-empty string, optional), and `projects`, a sequence of mappings of
 /// `project_id` (a non-empty string, unique), `repo` (`owner/name`), `host` (`github`, the
 /// default), `installation_id` (a positive integer), `weight` (a positive integer, default 1)
-/// and `work_branch` (a valid branch name, required). Any other key is rejected. An empty text
-/// holds no keys.
+/// and `work_branch` (a valid branch name, required), and `github_status`, a mapping of
+/// `interval` (whole seconds of 1 or more, default [`DEFAULT_GITHUB_STATUS_INTERVAL`]) and
+/// `endpoint` (an absolute `http` or `https` URL, default [`DEFAULT_GITHUB_STATUS_ENDPOINT`]).
+/// Any other key is rejected. An empty text holds no keys.
 ///
 /// [`LISTEN_ENV`], [`DATABASE_URL_ENV`] and [`DATABASE_PASSWORD_ENV`] override `listen`,
 /// `database.url` and `database.password`. Each may instead be given with [`FILE_SUFFIX`], as
@@ -138,7 +169,7 @@ pub fn load_plane_config(
     };
     if let Some(key) = map
         .keys()
-        .find(|key| !["listen", "database", "projects"].contains(&key.as_str()))
+        .find(|key| !["listen", "database", "projects", "github_status"].contains(&key.as_str()))
     {
         return Err(Error::schema(&root.key(key), "unknown key"));
     }
@@ -196,11 +227,72 @@ pub fn load_plane_config(
         None | Some(Value::Null) => Vec::new(),
         Some(value) => projects(value, &root.key("projects"))?,
     };
+    let github_status = match map.get("github_status") {
+        None | Some(Value::Null) => GithubStatusSettings::default(),
+        Some(value) => github_status(value, &root.key("github_status"))?,
+    };
     Ok(PlaneConfig {
         listen,
         database: DatabaseSettings { url, password },
         projects,
+        github_status,
     })
+}
+
+/// The `github_status` mapping at `path`.
+fn github_status(value: &Value, path: &Path) -> Result<GithubStatusSettings, Error> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| Error::schema(path, "must be a mapping"))?;
+    if let Some(key) = map
+        .keys()
+        .find(|key| !["interval", "endpoint"].contains(&key.as_str()))
+    {
+        return Err(Error::schema(&path.key(key), "unknown key"));
+    }
+    let mut settings = GithubStatusSettings::default();
+    if let Some(value) = map.get("interval") {
+        settings.interval = value
+            .as_u64()
+            .filter(|&seconds| seconds > 0)
+            .map(Duration::from_secs)
+            .ok_or_else(|| {
+                Error::schema(&path.key("interval"), "must be whole seconds of 1 or more")
+            })?;
+    }
+    if let Some(value) = map.get("endpoint") {
+        settings.endpoint = match value {
+            Value::String(url) if is_http_url(url) => url.clone(),
+            _ => {
+                return Err(Error::schema(
+                    &path.key("endpoint"),
+                    "must be an absolute http or https URL",
+                ));
+            }
+        };
+    }
+    Ok(settings)
+}
+
+/// Whether `url` is an absolute `http://` or `https://` URL with a non-empty host and no
+/// whitespace.
+fn is_http_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if url.contains(char::is_whitespace) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_and_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host_and_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host_and_port.split(':').next().unwrap_or_default(),
+    };
+    !host.is_empty()
 }
 
 /// A YAML error under `database` with its message replaced, since a message may quote the

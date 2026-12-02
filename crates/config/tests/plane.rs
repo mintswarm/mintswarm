@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use mintswarm_config::{
-    DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, Error, Host, LISTEN_ENV, PlaneConfig, ProjectEntry,
-    load_plane_config,
+    DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_GITHUB_STATUS_ENDPOINT,
+    DEFAULT_GITHUB_STATUS_INTERVAL, Error, GithubStatusSettings, Host, LISTEN_ENV, PlaneConfig,
+    ProjectEntry, load_plane_config,
 };
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::setup::SetupError;
@@ -119,6 +121,94 @@ fn minimal_document_has_no_password_and_no_projects() {
     let config = load(MINIMAL).expect("loads");
     assert_eq!(config.database.password, None);
     assert!(config.projects.is_empty());
+}
+
+#[test]
+fn without_the_github_status_block_the_plane_polls_githubstatus_every_minute() {
+    let config = load(MINIMAL).expect("loads");
+    assert_eq!(config.github_status, GithubStatusSettings::default());
+    assert_eq!(config.github_status.interval, Duration::from_secs(60));
+    assert_eq!(DEFAULT_GITHUB_STATUS_INTERVAL, Duration::from_secs(60));
+    assert_eq!(
+        config.github_status.endpoint,
+        "https://www.githubstatus.com/api/v2/components.json"
+    );
+    assert_eq!(
+        config.github_status.endpoint,
+        DEFAULT_GITHUB_STATUS_ENDPOINT
+    );
+    let empty = load(&format!("{MINIMAL}github_status:\n")).expect("loads");
+    assert_eq!(empty.github_status, GithubStatusSettings::default());
+}
+
+#[test]
+fn the_github_status_block_takes_an_interval_and_an_endpoint() {
+    let config = load(&format!(
+        "{MINIMAL}github_status:\n  interval: 15\n  endpoint: http://127.0.0.1:9/components.json\n"
+    ))
+    .expect("loads");
+    assert_eq!(
+        config.github_status,
+        GithubStatusSettings {
+            interval: Duration::from_secs(15),
+            endpoint: "http://127.0.0.1:9/components.json".to_owned(),
+        }
+    );
+    let interval_only =
+        load(&format!("{MINIMAL}github_status:\n  interval: 120\n")).expect("loads");
+    assert_eq!(
+        interval_only.github_status.interval,
+        Duration::from_secs(120)
+    );
+    assert_eq!(
+        interval_only.github_status.endpoint,
+        DEFAULT_GITHUB_STATUS_ENDPOINT
+    );
+}
+
+#[test]
+fn a_zero_or_unparsable_github_status_interval_is_refused() {
+    for interval in ["0", "-5", "1.5", "60s", "\"60\"", "true", "[60]"] {
+        schema_error_at(
+            load(&format!(
+                "{MINIMAL}github_status:\n  interval: {interval}\n"
+            )),
+            "github_status.interval",
+        );
+    }
+}
+
+#[test]
+fn a_github_status_endpoint_that_is_not_an_http_url_is_refused() {
+    for endpoint in [
+        "\"\"",
+        "www.githubstatus.com/api/v2/components.json",
+        "ftp://example.com/components.json",
+        "https://",
+        "https:///components.json",
+        "http://:8080/components.json",
+        "\"https://example.com/a b\"",
+        "42",
+    ] {
+        schema_error_at(
+            load(&format!(
+                "{MINIMAL}github_status:\n  endpoint: {endpoint}\n"
+            )),
+            "github_status.endpoint",
+        );
+    }
+}
+
+#[test]
+fn the_github_status_block_refuses_unknown_keys_and_non_mappings() {
+    schema_error_at(
+        load(&format!("{MINIMAL}github_status:\n  timeout: 5\n")),
+        "github_status.timeout",
+    );
+    schema_error_at(
+        load(&format!("{MINIMAL}github_status: 60\n")),
+        "github_status",
+    );
 }
 
 #[test]
