@@ -8,7 +8,11 @@
 //! an unterminated literal or comment, with all whitespace next to every `::` removed. Every
 //! path root must come from an allowlist, so any crate a later module adds, an HTTP client crate
 //! or `mintswarm_github` among them, fails there, as do `std::fs`, `std::path`, `std::env` and
-//! `std::process`. Only the transport may name `reqwest` and `tokio`; its own test module is
+//! `std::process`. The scan takes a crate's name in code to be its manifest key, renamed or not:
+//! a segment naming any dependency key, in any case, outside the file's crate allowlist fails,
+//! and the allowed crates may not rename their package, in the crate's manifest or in the
+//! workspace entry they inherit. A dependency that sets its own `[lib] name` is out of the
+//! scan's reach. Only the transport may name `reqwest` and `tokio`; its own test module is
 //! exempt from the path rules and the needles, because its child-process test needs the
 //! process, environment and network modules.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
@@ -508,49 +512,80 @@ fn kind_of(relative: &Path) -> Kind {
     }
 }
 
-/// The entries of every dependency table of the manifest `text`, the `[target.*]` ones
-/// included: each key, with `-` mapped to `_` and lower-cased, and whether it renames its
-/// package with `package = …`.
-fn dependency_entries(text: &str) -> Vec<(String, bool)> {
+/// One entry of a manifest's dependency table.
+struct Entry {
+    /// The key, with `-` mapped to `_` and lower-cased.
+    key: String,
+    /// Whether it renames its package with `package = …`.
+    renamed: bool,
+    /// Whether it inherits the workspace's entry with `workspace = true`.
+    inherited: bool,
+    /// Whether it is an entry of `[workspace.dependencies]`.
+    workspace: bool,
+}
+
+/// The entries of every dependency table of the manifest `text`: `[dependencies]`,
+/// `[dev-dependencies]` and `[build-dependencies]`, the `[target.*]` ones and
+/// `[workspace.dependencies]`.
+fn dependency_entries(text: &str) -> Vec<Entry> {
     let manifest: toml::Table = text.parse().unwrap();
+    let mut tables = Vec::new();
     let mut scopes = vec![&manifest];
     if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
         scopes.extend(targets.values().filter_map(toml::Value::as_table));
     }
-    let mut entries = Vec::new();
     for scope in scopes {
-        for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            if let Some(table) = scope.get(table).and_then(toml::Value::as_table) {
-                entries.extend(table.iter().map(|(key, value)| {
-                    let renamed = value.get("package").is_some();
-                    (key.replace('-', "_").to_lowercase(), renamed)
-                }));
+        for name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(table) = scope.get(name).and_then(toml::Value::as_table) {
+                tables.push((table, false));
             }
         }
+    }
+    if let Some(table) = manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(toml::Value::as_table)
+    {
+        tables.push((table, true));
+    }
+    let mut entries = Vec::new();
+    for (table, workspace) in tables {
+        entries.extend(table.iter().map(|(key, value)| Entry {
+            key: key.replace('-', "_").to_lowercase(),
+            renamed: value.get("package").is_some(),
+            inherited: value.get("workspace").and_then(toml::Value::as_bool) == Some(true),
+            workspace,
+        }));
     }
     entries
 }
 
-/// The dependency keys of the manifest `text`, sorted and without duplicates.
-fn dependency_keys(text: &str) -> Vec<String> {
+/// The keys of the entries of the manifest `text` that `keep` keeps, sorted and without
+/// duplicates.
+fn keys_where(text: &str, keep: impl Fn(&Entry) -> bool) -> Vec<String> {
     let mut keys: Vec<String> = dependency_entries(text)
         .into_iter()
-        .map(|(key, _)| key)
+        .filter(|entry| keep(entry))
+        .map(|entry| entry.key)
         .collect();
     keys.sort();
     keys.dedup();
     keys
 }
 
-/// The keys of the manifest `text` that rename their package, sorted and without duplicates.
+/// The crate's own dependency keys in the manifest `text`, `[workspace.dependencies]` aside.
+fn dependency_keys(text: &str) -> Vec<String> {
+    keys_where(text, |entry| !entry.workspace)
+}
+
+/// The keys of the manifest `text` that rename their package, in any table.
 fn renamed_keys(text: &str) -> Vec<String> {
-    let mut keys: Vec<String> = dependency_entries(text)
-        .into_iter()
-        .filter_map(|(key, renamed)| renamed.then_some(key))
-        .collect();
-    keys.sort();
-    keys.dedup();
-    keys
+    keys_where(text, |entry| entry.renamed)
+}
+
+/// The crate's own keys in the manifest `text` that inherit the workspace's entry.
+fn inherited_keys(text: &str) -> Vec<String> {
+    keys_where(text, |entry| !entry.workspace && entry.inherited)
 }
 
 /// The dependency keys the samples are checked against.
@@ -598,11 +633,22 @@ fn only_the_transport_builds_a_client() {
         dependencies.iter().any(|key| key == "reqwest"),
         "{dependencies:?}"
     );
+    // gate-inputs: Cargo.toml
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let root = std::fs::read_to_string(root).unwrap();
+    assert!(
+        !inherited_keys(&manifest).is_empty() && root.contains("[workspace.dependencies]"),
+        "the root manifest is the workspace's"
+    );
     let renamed = renamed_keys(&manifest);
+    let inherited = inherited_keys(&manifest);
+    let renamed_in_workspace = renamed_keys(&root);
     for name in BASE_CRATES.iter().chain(&TRANSPORT_CRATES) {
+        let name = (*name).to_owned();
+        assert!(!renamed.contains(&name), "{name} renames its package");
         assert!(
-            !renamed.iter().any(|key| key == name),
-            "{name} renames its package"
+            !(inherited.contains(&name) && renamed_in_workspace.contains(&name)),
+            "{name} inherits a workspace entry that renames its package"
         );
     }
     for (path, relative) in paths.iter().zip(&relative) {
@@ -835,8 +881,18 @@ serde = { package = "other", version = "1" }
 plain = "1"
 [target.'cfg(unix)'.dev-dependencies]
 Tokio = { package = "tokio-fork", version = "1" }
+[workspace.dependencies]
+thiserror = { package = "error-fork", version = "1" }
+reqwest = { version = "1" }
 "#;
-    assert_eq!(renamed_keys(manifest), vec!["serde", "tokio"]);
+    assert_eq!(renamed_keys(manifest), vec!["serde", "thiserror", "tokio"]);
+    let member = r#"
+[dependencies]
+thiserror = { workspace = true }
+plain = "1"
+"#;
+    assert_eq!(inherited_keys(member), vec!["thiserror"]);
+    assert_eq!(dependency_keys(manifest), vec!["plain", "serde", "tokio"]);
 }
 
 #[test]
