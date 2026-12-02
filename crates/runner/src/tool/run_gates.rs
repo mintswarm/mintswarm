@@ -712,11 +712,18 @@ pub(crate) fn wait_in_group(
         Leader::NotWaitable(e) => return Err(e.into()),
     };
     // The leader is still unreaped, so its pid still names its group.
+    kill_group(leader);
+    Ok((child.wait()?, exited))
+}
+
+/// Kills the whole process group `leader` leads with SIGKILL; a group that is gone already is
+/// no error, and any other failure is logged. The caller keeps `leader` unreaped until then, so
+/// its pid still names its group.
+pub(crate) fn kill_group(leader: Pid) {
     match rustix::process::kill_process_group(leader, Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => {}
         Err(e) => tracing::warn!(error = %e, "cannot kill a process group"),
     }
-    Ok((child.wait()?, exited))
 }
 
 /// What [`watch_leader`] saw of a gate's leader.

@@ -262,6 +262,34 @@ impl GitStore {
         Ok(first_promisor_key(&out))
     }
 
+    /// Add a detached worktree of the commit `rev` at `path`, which must not exist yet, with the
+    /// neutral command: hooks off, and no `GIT_WORK_TREE`, `GIT_INDEX_FILE` or `GIT_PREFIX` from
+    /// the environment.
+    pub fn add_detached_worktree(&self, path: &Path, rev: &RevId) -> Result<(), GitError> {
+        let command = self.command([
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("--detach"),
+            OsStr::new("--quiet"),
+            path.as_os_str(),
+            OsStr::new(rev.0.as_str()),
+        ]);
+        success("worktree", self.output(command, "worktree")?).map(drop)
+    }
+
+    /// Remove the worktree at `path` with `git worktree remove --force --force`, whatever it
+    /// holds and even when it is locked.
+    pub fn remove_worktree(&self, path: &Path) -> Result<(), GitError> {
+        let command = self.command([
+            OsStr::new("worktree"),
+            OsStr::new("remove"),
+            OsStr::new("--force"),
+            OsStr::new("--force"),
+            path.as_os_str(),
+        ]);
+        success("worktree", self.output(command, "worktree")?).map(drop)
+    }
+
     /// The repository's object format, `sha1` or `sha256`.
     pub fn object_format(&self) -> &'static str {
         if self.id_len == 64 { "sha256" } else { "sha1" }

@@ -85,7 +85,7 @@ fn cannot_read(path: &Path, error: &std::io::Error) -> Unusable {
 }
 
 /// The agent path, relative to the working directory, of each stage, and its rendered text.
-fn render(cwd: &Path) -> Result<Vec<(PathBuf, String)>, Unusable> {
+pub(crate) fn render(cwd: &Path) -> Result<Vec<(PathBuf, String)>, Unusable> {
     let stage_dir = Path::new(STAGES_DIR);
     let fragments_dir = stage_dir.join(FRAGMENTS);
     let stage_files: Vec<String> = markdown_files(&cwd.join(stage_dir), true)
@@ -174,12 +174,13 @@ fn write(
     Ok(Verdict::Clean)
 }
 
-/// Reports how the agents on disk differ from the rendered ones, writing nothing.
-fn drift(
+/// How the agents on disk differ from the rendered ones, as `--check` prints it before its last
+/// line: `missing: <path>`, `differs: <path>` followed by `line <N> differs from the rendered
+/// stage`, and `orphan: <path>`; empty when they do not differ.
+pub(crate) fn drift_lines(
     cwd: &Path,
     rendered: &[(PathBuf, String)],
-    stdout: &mut impl Write,
-) -> Result<Verdict, Unusable> {
+) -> Result<Vec<String>, Unusable> {
     let mut lines = Vec::new();
     for (path, text) in rendered {
         let bytes = match std::fs::read(cwd.join(path)) {
@@ -202,6 +203,16 @@ fn drift(
     for path in orphans(cwd, rendered)? {
         lines.push(format!("orphan: {}", path.display()));
     }
+    Ok(lines)
+}
+
+/// Reports how the agents on disk differ from the rendered ones, writing nothing.
+fn drift(
+    cwd: &Path,
+    rendered: &[(PathBuf, String)],
+    stdout: &mut impl Write,
+) -> Result<Verdict, Unusable> {
+    let mut lines = drift_lines(cwd, rendered)?;
     if lines.is_empty() {
         return Ok(Verdict::Clean);
     }
