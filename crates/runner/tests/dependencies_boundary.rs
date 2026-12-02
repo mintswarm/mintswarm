@@ -451,11 +451,23 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     if kind == Kind::TransportTests {
         return found;
     }
-    // The archive tests read the module they test once, in exactly this form.
-    let text = if kind == Kind::ArchiveTests {
-        &text.replacen(ARCHIVE_TESTS_INCLUDE, "", 1)
-    } else {
-        text
+    // The archive tests read the module they test once, in exactly this form. The include is
+    // replaced with a space, never deleted, so the text around it cannot join into a comment or
+    // a raw-string opener, and it must not follow an identifier character or `#`, as in the raw
+    // identifier spelling `r#include_str!`.
+    let exempted;
+    let text = match text.find(ARCHIVE_TESTS_INCLUDE) {
+        Some(at)
+            if kind == Kind::ArchiveTests
+                && !text[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| ident(c) || c == '#') =>
+        {
+            exempted = text.replacen(ARCHIVE_TESTS_INCLUDE, " ", 1);
+            &exempted
+        }
+        _ => text,
     };
     let lexed = if kind == Kind::ArchiveTests {
         strip_comments_and_strings(text)
@@ -891,6 +903,25 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
              let b = include_str!(\"../../archive.rs\");",
             Kind::ArchiveTests,
             Violation::Needle("include_str"),
+        ),
+        (
+            "macro_rules! keep { (/ $a:tt $b:tt $c:tt / $($rest:tt)*) => { $($rest)* }; } \
+             keep! { /include_str!(\"../../archive.rs\")/ include!(\"../../../exec/client.rs\"); }",
+            Kind::ArchiveTests,
+            Violation::Needle("include!"),
+        ),
+        (
+            "macro_rules! keep { (/ $a:tt $b:tt $c:tt * $($rest:tt)*) => { $($rest)* }; } \
+             keep! { /include_str!(\"../../archive.rs\")* include!(\"../../../exec/client.rs\"); }",
+            Kind::ArchiveTests,
+            Violation::Needle("include!"),
+        ),
+        (
+            "macro_rules! keep { ($a:tt $b:tt $c:tt $d:tt $($rest:tt)*) => { $($rest)* }; } \
+             keep! { r#include_str!(\"../../archive.rs\")\"x\" \
+             include!(\"../../../exec/client.rs\"); const _: &str = \"#\"; } // \"",
+            Kind::ArchiveTests,
+            Violation::Needle("include!"),
         ),
         (
             "let a = include_str!(\"../../transport.rs\");",
