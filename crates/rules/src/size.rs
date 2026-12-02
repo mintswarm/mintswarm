@@ -9,8 +9,7 @@ use crate::field::ReadValue;
 
 /// The lines floor bands: the largest production line count each size holds, in ascending order.
 ///
-/// Anything above the last band is 4XL. This table must agree with `BANDS` in
-/// `.mintswarm/dogfood/plan-approval/size.py`.
+/// Anything above the last band is 4XL. This table is the reference for the lines floor.
 pub const BANDS: [(u64, Size); 7] = [
     (25, Size::Xs),
     (75, Size::S),

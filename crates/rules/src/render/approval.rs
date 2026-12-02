@@ -221,7 +221,7 @@ pub struct Package<'a> {
     /// The session's note: the approach and footprint in brief and the open questions, in
     /// Markdown, each line ending in a newline; placed as it is.
     pub note: &'a str,
-    /// The lines `size.py plan` printed, or the line saying the size could not be read; none
+    /// The lines `tool size plan` printed, or the line saying the size could not be read; none
     /// when the session has no size.
     pub size: &'a [&'a str],
     /// The Package rows of the declared packages.
