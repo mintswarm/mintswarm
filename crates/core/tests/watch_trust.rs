@@ -1,7 +1,8 @@
-//! The trust read and the trust loop: a `GitHubTrustSource` reading `.mintswarm/config.yaml` at
-//! the work branch's head from a scripted GitHub, a trusted author classed MAINTAINER through
-//! `Ingest`, the loop's waits and reports under paused tokio time, and one project's failure
-//! leaving the others' deliveries ingested.
+//! The admission settings read and the trust loop: a `GitHubTrustSource` reading
+//! `.mintswarm/config.yaml` at the work branch's head from a scripted GitHub, the settings it
+//! loads and the tracker reads it builds from them, a trusted author classed MAINTAINER through
+//! `Ingest`, the loop's waits and reports under paused tokio time, one project's failure leaving
+//! the others' deliveries ingested, and the not-loaded lookup.
 
 #![cfg(test)]
 
@@ -12,12 +13,14 @@ use std::time::{Duration, SystemTime};
 use mintswarm_config::Trust;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
-    Filter, GitHubTrustSource, Ingest, LoadTrustError, MemoryWatchLog, PERMANENT_RETRY,
-    ProjectSenders, SenderClasses, Senders, TRANSIENT_RETRY_MIN, TrustError, TrustReport,
-    TrustSource, WEBHOOK_KIND, WatchLog, load_error, trust_loop,
+    AdmissionLookup, AdmissionSettings, Filter, GitHubTrustSource, Ingest, LoadTrustError,
+    MemoryWatchLog, PERMANENT_RETRY, ProjectAdmission, ProjectSenders, SenderClasses, Senders,
+    TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource, WEBHOOK_KIND, WatchLog, load_error,
+    trust_loop,
 };
 use mintswarm_domain::hosting::RepoReadError;
-use mintswarm_domain::tracker::Login;
+use mintswarm_domain::ids::{IssueNumber, RevId};
+use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{GitHubRepoReads, Permissions, Token, TokenError};
 use mintswarm_proto::watch::v1::{ActorClass, WatchFilter};
@@ -39,6 +42,30 @@ components:
   core:
     paths: [\"x/**\"]
 pipeline:
+  plan:
+    approval:
+      mode: human
+      limits: { files: 10, lines: 500, new_files: 3 }
+  landing:
+    mode: human
+    footprint: { lines_factor: 1.5 }
+";
+
+/// [`CONFIG`] with `tracker.kinds` and a 45-second de-admission grace.
+const ADMISSION_CONFIG: &str = "tracker:
+  kinds:
+    source: issue_types
+    design:         { issue_type: Design }
+    plan:           { issue_type: Plan }
+    implementation: { issue_type: Task }
+  ingest:
+    trusted:
+      authors: [alice]
+components:
+  core:
+    paths: [\"x/**\"]
+pipeline:
+  deadmission_grace_seconds: 45
   plan:
     approval:
       mode: human
@@ -196,40 +223,66 @@ async fn classes(store: &MemoryWatchLog) -> Vec<(String, ActorClass)> {
         .collect()
 }
 
-#[tokio::test]
-async fn a_trusted_author_on_the_work_branch_is_a_maintainer() {
+const BRANCH_REQUEST: &str = "GET /repos/acme/widgets/branches/trunk";
+const CONTENTS_REQUEST: &str = "GET /repos/acme/widgets/contents/.mintswarm/config.yaml?ref=0123456789abcdef0123456789abcdef01234567";
+
+/// The replies that serve `config` as `.mintswarm/config.yaml` at `HEAD`, the head of `trunk`.
+fn config_at_head(config: &str) -> HashMap<String, String> {
     let branch = json!({ "name": "trunk", "commit": { "sha": HEAD } }).to_string();
     let contents = json!({
         "type": "file",
         "encoding": "base64",
-        "size": CONFIG.len(),
-        "content": base64(CONFIG.as_bytes()),
+        "size": config.len(),
+        "content": base64(config.as_bytes()),
     })
     .to_string();
-    let branch_request = format!("GET /repos/{REPOSITORY}/branches/trunk");
-    let contents_request =
-        format!("GET /repos/{REPOSITORY}/contents/.mintswarm/config.yaml?ref={HEAD}");
-    let github = ScriptedGitHub::start(HashMap::from([
-        (branch_request.clone(), branch),
-        (contents_request.clone(), contents),
-    ]))
-    .await;
-    let tokens = Arc::new(FixedTokens::default());
-    let source = GitHubTrustSource::new(
+    HashMap::from([
+        (BRANCH_REQUEST.to_owned(), branch),
+        (CONTENTS_REQUEST.to_owned(), contents),
+    ])
+}
+
+/// A source for `REPOSITORY` at the head of `trunk` on `github`.
+fn trunk_source(
+    github: &ScriptedGitHub,
+    tokens: &Arc<FixedTokens>,
+) -> GitHubTrustSource<FixedTokens> {
+    GitHubTrustSource::new(
         &github.base,
-        Arc::clone(&tokens),
+        Arc::clone(tokens),
         REPOSITORY,
         BranchName("trunk".to_owned()),
         login(PLANE),
     )
-    .expect("the source builds");
+    .expect("the source builds")
+}
 
-    let trust = source.load().await.expect("the trust loads");
-    assert_eq!(trust.authors, [login("alice")]);
+fn kinds_of_this_repository() -> Kinds {
+    Kinds::issue_types([
+        (IssueType::Design, "Design".to_owned()),
+        (IssueType::Plan, "Plan".to_owned()),
+        (IssueType::Implementation, "Task".to_owned()),
+    ])
+}
+
+#[tokio::test]
+async fn a_trusted_author_on_the_work_branch_is_a_maintainer() {
+    let branch_request = BRANCH_REQUEST.to_owned();
+    let contents_request = CONTENTS_REQUEST.to_owned();
+    let github = ScriptedGitHub::start(config_at_head(CONFIG)).await;
+    let tokens = Arc::new(FixedTokens::default());
+    let source = trunk_source(&github, &tokens);
+
+    let settings = source.load().await.expect("the settings load");
+    assert_eq!(settings.trust.authors, [login("alice")]);
 
     let senders = ProjectSenders::new(base());
+    let admission = ProjectAdmission::default();
     let mut reports = Vec::new();
-    trust_loop(source, REPOSITORY, &senders, |report| reports.push(report)).await;
+    trust_loop(source, REPOSITORY, &senders, &admission, |report| {
+        reports.push(report);
+    })
+    .await;
     assert_eq!(reports, [TrustReport::Loaded { authors: 1 }]);
 
     let (store, ingest) = ingest(&senders);
@@ -275,15 +328,106 @@ async fn a_trusted_author_on_the_work_branch_is_a_maintainer() {
     assert_eq!(asked, [read.clone(), read]);
 }
 
+#[tokio::test]
+async fn the_settings_hold_trust_kinds_grace_and_the_commit_they_were_read_at() {
+    let github = ScriptedGitHub::start(config_at_head(ADMISSION_CONFIG)).await;
+    let tokens = Arc::new(FixedTokens::default());
+    let source = trunk_source(&github, &tokens);
+
+    let settings = source.load().await.expect("the settings load");
+    assert_eq!(settings.trust.authors, [login("alice")]);
+    assert_eq!(settings.kinds, kinds_of_this_repository());
+    assert_eq!(settings.grace, Duration::from_secs(45));
+    assert_eq!(settings.commit, RevId(HEAD.to_owned()));
+    // One read of the work branch's head and one of the config at that very commit.
+    assert_eq!(
+        github.requests(),
+        [BRANCH_REQUEST.to_owned(), CONTENTS_REQUEST.to_owned()]
+    );
+
+    let admission = ProjectAdmission::default();
+    let senders = ProjectSenders::new(base());
+    trust_loop(source, REPOSITORY, &senders, &admission, |_| {}).await;
+    assert_eq!(
+        admission.get(REPOSITORY),
+        AdmissionLookup::Loaded(Arc::new(settings.clone()))
+    );
+    // The lookup ignores ASCII case, as GitHub does.
+    assert_eq!(
+        admission.get("ACME/Widgets"),
+        AdmissionLookup::Loaded(Arc::new(settings))
+    );
+}
+
+/// An issue numbered `number` of GitHub type `type_name`, untyped when `None`.
+fn issue_json(number: u64, type_name: Option<&str>) -> String {
+    json!({
+        "number": number,
+        "title": format!("Issue {number}"),
+        "body": null,
+        "state": "open",
+        "labels": [],
+        "type": type_name.map(|name| json!({ "name": name })),
+        "user": { "login": "alice", "type": "User" },
+        "html_url": format!("https://github.com/{REPOSITORY}/issues/{number}"),
+        "created_at": "2026-12-01T10:00:00Z",
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn the_project_reads_resolve_kinds_through_the_loaded_settings() {
+    let issues = [
+        (1, Some("Design"), Some(IssueType::Design)),
+        (2, Some("Plan"), Some(IssueType::Plan)),
+        (3, Some("Task"), Some(IssueType::Implementation)),
+        (4, Some("Idea"), None),
+        (5, None, None),
+    ];
+    let mut replies = config_at_head(mintswarm_config::test_fixtures::REPO_CONFIG);
+    for (number, type_name, _) in issues {
+        let path = format!("/repos/{REPOSITORY}/issues/{number}");
+        replies.insert(format!("GET {path}"), issue_json(number, type_name));
+        replies.insert(
+            format!("GET {path}/comments?per_page=100&page=1"),
+            "[]".to_owned(),
+        );
+    }
+    let github = ScriptedGitHub::start(replies).await;
+    let tokens = Arc::new(FixedTokens::default());
+    let source = trunk_source(&github, &tokens);
+
+    let settings = source.load().await.expect("the snapshot's settings load");
+    assert_eq!(settings.kinds, kinds_of_this_repository());
+    let reads = source
+        .project_reads(&settings)
+        .expect("the project's reads build");
+    let token = Token::new("ghs_fixed".to_owned(), u64::MAX);
+    for (number, type_name, kind) in issues {
+        let read = reads
+            .read_issue(&token, IssueNumber(number), None)
+            .await
+            .expect("the issue reads");
+        assert_eq!(read.issue.issue_type, kind, "{type_name:?}");
+    }
+}
+
+#[test]
+fn an_unknown_repository_is_not_loaded() {
+    let admission = ProjectAdmission::default();
+    assert_eq!(admission.get("acme/unknown"), AdmissionLookup::NotLoaded);
+    assert_eq!(admission.get(""), AdmissionLookup::NotLoaded);
+}
+
 /// A source answering from a script, recording the instant of each call; once the script is
 /// used up it fails with a missing config.
 struct Scripted {
-    script: Mutex<VecDeque<Result<Trust, TrustError>>>,
+    script: Mutex<VecDeque<Result<AdmissionSettings, TrustError>>>,
     calls: Arc<Mutex<Vec<Instant>>>,
 }
 
 impl Scripted {
-    fn new(script: Vec<Result<Trust, TrustError>>) -> (Self, Arc<Mutex<Vec<Instant>>>) {
+    fn new(script: Vec<Result<AdmissionSettings, TrustError>>) -> (Self, Arc<Mutex<Vec<Instant>>>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let source = Self {
             script: Mutex::new(script.into()),
@@ -294,7 +438,7 @@ impl Scripted {
 }
 
 impl TrustSource for Scripted {
-    async fn load(&self) -> Result<Trust, TrustError> {
+    async fn load(&self) -> Result<AdmissionSettings, TrustError> {
         self.calls
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -321,10 +465,16 @@ fn missing() -> TrustError {
     load_error(&LoadTrustError::Missing)
 }
 
-fn trusting(name: &str) -> Trust {
-    Trust {
-        authors: vec![login(name)],
-        ..Trust::default()
+/// Settings that trust `name`, read at `HEAD`.
+fn trusting(name: &str) -> AdmissionSettings {
+    AdmissionSettings {
+        trust: Trust {
+            authors: vec![login(name)],
+            ..Trust::default()
+        },
+        kinds: kinds_of_this_repository(),
+        grace: Duration::from_secs(600),
+        commit: RevId(HEAD.to_owned()),
     }
 }
 
@@ -349,7 +499,14 @@ async fn a_transient_error_waits_the_larger_of_its_delay_and_the_floor() {
     for (error, wait) in cases {
         let (source, calls) = Scripted::new(vec![Err(error.clone()), Ok(trusting("alice"))]);
         let senders = ProjectSenders::new(base());
-        trust_loop(source, REPOSITORY, &senders, |_| {}).await;
+        trust_loop(
+            source,
+            REPOSITORY,
+            &senders,
+            &ProjectAdmission::default(),
+            |_| {},
+        )
+        .await;
         assert_eq!(gaps(&calls), [wait], "{error:?}");
     }
 }
@@ -359,7 +516,14 @@ async fn a_permanent_error_waits_ten_minutes() {
     assert_eq!(PERMANENT_RETRY, Duration::from_secs(600));
     let (source, calls) = Scripted::new(vec![Err(missing()), Ok(trusting("alice"))]);
     let senders = ProjectSenders::new(base());
-    trust_loop(source, REPOSITORY, &senders, |_| {}).await;
+    trust_loop(
+        source,
+        REPOSITORY,
+        &senders,
+        &ProjectAdmission::default(),
+        |_| {},
+    )
+    .await;
     assert_eq!(gaps(&calls), [PERMANENT_RETRY]);
 }
 
@@ -381,7 +545,14 @@ async fn each_change_of_class_is_reported_once_and_a_success_sets_the_senders() 
         ActorClass::Person
     );
     let mut reports = Vec::new();
-    trust_loop(source, REPOSITORY, &senders, |report| reports.push(report)).await;
+    trust_loop(
+        source,
+        REPOSITORY,
+        &senders,
+        &ProjectAdmission::default(),
+        |report| reports.push(report),
+    )
+    .await;
     let classes: Vec<&str> = reports
         .iter()
         .map(|report| match report {
@@ -422,15 +593,20 @@ async fn a_failing_project_stays_self_only_and_holds_back_no_other() {
     let failing = "acme/failing";
     let loaded = "acme/loaded";
     let senders = ProjectSenders::new(base());
+    let admission = ProjectAdmission::default();
+    assert_eq!(admission.get(failing), AdmissionLookup::NotLoaded);
+    assert_eq!(admission.get(loaded), AdmissionLookup::NotLoaded);
     let (failing_source, failing_calls) = Scripted::new(Vec::new());
     let (loaded_source, _) = Scripted::new(vec![Ok(trusting("alice"))]);
     let failing_loop = tokio::spawn({
         let senders = senders.clone();
-        async move { trust_loop(failing_source, failing, &senders, |_| {}).await }
+        let admission = admission.clone();
+        async move { trust_loop(failing_source, failing, &senders, &admission, |_| {}).await }
     });
     let loaded_loop = tokio::spawn({
         let senders = senders.clone();
-        async move { trust_loop(loaded_source, loaded, &senders, |_| {}).await }
+        let admission = admission.clone();
+        async move { trust_loop(loaded_source, loaded, &senders, &admission, |_| {}).await }
     });
     loaded_loop.await.expect("the loaded project's loop ends");
     // The failing loop has tried once and now waits ten minutes.
@@ -465,6 +641,11 @@ async fn a_failing_project_stays_self_only_and_holds_back_no_other() {
             .expect("the delivery is stored");
     }
     assert!(!failing_loop.is_finished(), "the failing loop still runs");
+    assert_eq!(admission.get(failing), AdmissionLookup::NotLoaded);
+    assert_eq!(
+        admission.get(loaded),
+        AdmissionLookup::Loaded(Arc::new(trusting("alice")))
+    );
     assert_eq!(
         classes(&store).await,
         [

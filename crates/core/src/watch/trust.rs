@@ -1,28 +1,35 @@
-//! Each project's trusted authors, read from `tracker.ingest.trusted.authors` in
-//! `.mintswarm/config.yaml` at the head of its work branch, through the keeper App (design 5.3).
+//! Each project's admission settings, read from `.mintswarm/config.yaml` at the head of its work
+//! branch, through the keeper App (design 5.3, 6.2): its trust (`tracker.ingest`), with the
+//! trusted authors its events' senders are classed by, its [`Kinds`] (`tracker.kinds`), its
+//! de-admission grace (`pipeline.deadmission_grace_seconds`) and the commit they were read at.
 //!
-//! [`load_trust`] reads the config at the work branch's head through any [`RepoReads`], and
+//! [`load_admission`] reads the config once, at the work branch's head, through any
+//! [`RepoReads`], and fills every [`AdmissionSettings`] field from that one read.
 //! [`GitHubTrustSource`] does so on GitHub with an installation token that reads contents and
-//! metadata only. [`trust_loop`] retries a [`TrustSource`] until it loads, waiting
-//! [`TRANSIENT_RETRY_MIN`] or the host's longer `retry_after` after a transient error and
-//! [`PERMANENT_RETRY`] after any other, and then sets the project's entry in a
-//! [`ProjectSenders`]. Until then the project's events are classed with the base senders, so one
-//! project's failure holds back no other.
+//! metadata only, and builds a project's tracker reads with the loaded [`Kinds`]
+//! ([`GitHubTrustSource::project_reads`]). [`trust_loop`] retries a [`TrustSource`] until it
+//! loads, waiting [`TRANSIENT_RETRY_MIN`] or the host's longer `retry_after` after a transient
+//! error and [`PERMANENT_RETRY`] after any other, and then sets the project's entries in a
+//! [`ProjectSenders`] and a [`ProjectAdmission`]. Until then the project's events are classed
+//! with the base senders, so one project's failure holds back no other, and its admission
+//! lookup is [`AdmissionLookup::NotLoaded`]: a project is never judged before its settings load.
 //!
 //! [`keeper_config`] finds the keeper App's configuration, through [`KEEPER_CONFIG_VAR`] or
 //! [`AppConfig::keeper_path`], and refuses the bee's. The work branch is never assumed to be the
 //! repository's default branch, and nothing here is persisted: every instance loads its own.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use mintswarm_config::{Trust, load_repo_config};
 use mintswarm_domain::hosting::{RepoReadError, RepoReads};
+use mintswarm_domain::ids::RevId;
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
@@ -45,7 +52,21 @@ pub const KEEPER_CONFIG_VAR: &str = "MSW_KEEPER_CONFIG";
 /// The variable naming the bee's (the runner App's) configuration file.
 pub const BEE_CONFIG_VAR: &str = "MSW_APP_CONFIG";
 
-/// Why [`load_trust`] could not load the trust.
+/// A project's admission settings, all read from `.mintswarm/config.yaml` at one work-branch
+/// commit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdmissionSettings {
+    /// `tracker.ingest`.
+    pub trust: Trust,
+    /// `tracker.kinds`.
+    pub kinds: Kinds,
+    /// `pipeline.deadmission_grace_seconds`.
+    pub grace: Duration,
+    /// The work-branch commit the config was read at.
+    pub commit: RevId,
+}
+
+/// Why [`load_admission`] could not load the admission settings.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadTrustError {
     /// The work branch's head or the config could not be read.
@@ -62,12 +83,13 @@ pub enum LoadTrustError {
     Config(mintswarm_config::Error),
 }
 
-/// The trust `.mintswarm/config.yaml` gives at the head of `work_branch`, read only through
-/// [`RepoReads::branch_head`] and [`RepoReads::read_file`] at that commit.
-pub async fn load_trust(
+/// The admission settings `.mintswarm/config.yaml` gives at the head of `work_branch`, read only
+/// through [`RepoReads::branch_head`] and one [`RepoReads::read_file`] at that commit, which they
+/// record.
+pub async fn load_admission(
     reads: &impl RepoReads,
     work_branch: &BranchName,
-) -> Result<Trust, LoadTrustError> {
+) -> Result<AdmissionSettings, LoadTrustError> {
     let head = reads
         .branch_head(work_branch)
         .await
@@ -80,7 +102,12 @@ pub async fn load_trust(
         .ok_or(LoadTrustError::Missing)?;
     let text = String::from_utf8(bytes).map_err(|_| LoadTrustError::NotText)?;
     let config = load_repo_config(&text).map_err(LoadTrustError::Config)?;
-    Ok(config.trust().clone())
+    Ok(AdmissionSettings {
+        trust: config.trust().clone(),
+        kinds: config.kinds().clone(),
+        grace: config.deadmission_grace(),
+        commit: head,
+    })
 }
 
 /// A failed trust load, classed: a transient one is retried after the larger of its
@@ -181,7 +208,7 @@ pub fn token_error(error: &TokenError) -> TrustError {
     }
 }
 
-/// A [`load_trust`] error, classed: [`RepoReadError::RateLimited`], with its `retry_after`, and
+/// A [`load_admission`] error, classed: [`RepoReadError::RateLimited`], with its `retry_after`, and
 /// [`RepoReadError::Transport`] are transient, every other is permanent.
 pub fn load_error(error: &LoadTrustError) -> TrustError {
     match error {
@@ -204,25 +231,27 @@ pub fn load_error(error: &LoadTrustError) -> TrustError {
     }
 }
 
-/// Where one project's trust comes from.
+/// Where one project's admission settings come from.
 pub trait TrustSource: Send + Sync {
-    /// The project's trust, or why it could not be had.
-    fn load(&self) -> impl Future<Output = Result<Trust, TrustError>> + Send;
+    /// The project's admission settings, or why they could not be had.
+    fn load(&self) -> impl Future<Output = Result<AdmissionSettings, TrustError>> + Send;
 }
 
-/// One GitHub project's trust, read as the App whose installation tokens `T` mints.
+/// One GitHub project's admission settings, read as the App whose installation tokens `T` mints.
 #[derive(Debug)]
 pub struct GitHubTrustSource<T> {
     tokens: Arc<T>,
+    api_base: String,
     owner: String,
     repo: String,
     work_branch: BranchName,
+    bot: Login,
     reads: GitHubReads,
 }
 
 impl<T: InstallationTokens> GitHubTrustSource<T> {
-    /// The trust of `repository` (`owner/name`) at the head of `work_branch`, read on the API at
-    /// `api_base` with tokens from `tokens`, as the App whose bot login is `bot`.
+    /// The admission settings of `repository` (`owner/name`) at the head of `work_branch`, read
+    /// on the API at `api_base` with tokens from `tokens`, as the App whose bot login is `bot`.
     pub fn new(
         api_base: &str,
         tokens: Arc<T>,
@@ -237,28 +266,85 @@ impl<T: InstallationTokens> GitHubTrustSource<T> {
             repo,
             Kinds::issue_types([]),
             Vec::new(),
-            bot,
+            bot.clone(),
         )?;
         Ok(Self {
             tokens,
+            api_base: api_base.to_owned(),
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             work_branch,
+            bot,
             reads,
         })
+    }
+
+    /// The project's tracker reads, built from loaded `settings`: issue kinds resolve through
+    /// their [`Kinds`], and their trusted authors' comments are steers.
+    pub fn project_reads(&self, settings: &AdmissionSettings) -> Result<GitHubReads, ClientError> {
+        GitHubReads::new(
+            &self.api_base,
+            &self.owner,
+            &self.repo,
+            settings.kinds.clone(),
+            settings.trust.authors.clone(),
+            self.bot.clone(),
+        )
     }
 }
 
 impl<T: InstallationTokens> TrustSource for GitHubTrustSource<T> {
-    async fn load(&self) -> Result<Trust, TrustError> {
+    async fn load(&self) -> Result<AdmissionSettings, TrustError> {
         let token = self
             .tokens
             .token(&self.owner, &self.repo, &GitHubRepoReads::permissions())
             .await
             .map_err(|error| token_error(&error))?;
-        load_trust(&self.reads.repo_reads(&token), &self.work_branch)
+        load_admission(&self.reads.repo_reads(&token), &self.work_branch)
             .await
             .map_err(|error| load_error(&error))
+    }
+}
+
+/// A project's admission settings as a [`ProjectAdmission`] lookup finds them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdmissionLookup {
+    /// The project's settings have not loaded on this instance, or it is no known project: it
+    /// is not judged.
+    NotLoaded,
+    /// The settings the project's trust loop loaded.
+    Loaded(Arc<AdmissionSettings>),
+}
+
+/// Each project's loaded admission settings, keyed by repository; shared by the trust loops
+/// that set them and whatever judges admission. A clone is a handle on the same table.
+///
+/// Unlike [`ProjectSenders`], it has no fallback: a project with no entry is
+/// [`AdmissionLookup::NotLoaded`].
+#[derive(Debug, Clone, Default)]
+pub struct ProjectAdmission {
+    projects: Arc<RwLock<HashMap<String, Arc<AdmissionSettings>>>>,
+}
+
+impl ProjectAdmission {
+    /// Sets the settings of `repository` (`owner/name`, in any case), replacing any earlier entry.
+    pub fn set(&self, repository: &str, settings: AdmissionSettings) {
+        // A writer only inserts one entry, so a poisoned table is still consistent.
+        self.projects
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(repository.to_ascii_lowercase(), Arc::new(settings));
+    }
+
+    /// The settings of `repository` (`owner/name`), compared ASCII case-insensitively.
+    pub fn get(&self, repository: &str) -> AdmissionLookup {
+        self.projects
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&repository.to_ascii_lowercase())
+            .map_or(AdmissionLookup::NotLoaded, |settings| {
+                AdmissionLookup::Loaded(Arc::clone(settings))
+            })
     }
 }
 
@@ -279,7 +365,8 @@ pub enum TrustReport {
     },
 }
 
-/// Loads `source` until it succeeds, then sets `repository`'s entry in `senders` and ends.
+/// Loads `source` until it succeeds, then sets `repository`'s entry in `senders` from the loaded
+/// trust and its entry in `admission` to the loaded settings, and ends.
 ///
 /// After a failed try it waits [`TrustError::wait`]. It reports [`TrustReport::Failing`] only
 /// when the error's class differs from the previous try's, and [`TrustReport::Loaded`] once, on
@@ -288,16 +375,17 @@ pub async fn trust_loop(
     source: impl TrustSource,
     repository: &str,
     senders: &ProjectSenders,
+    admission: &ProjectAdmission,
     mut report: impl FnMut(TrustReport),
 ) {
     let mut last: Option<&'static str> = None;
     loop {
         match source.load().await {
-            Ok(trust) => {
-                senders.set(repository, &trust);
-                report(TrustReport::Loaded {
-                    authors: trust.authors.len(),
-                });
+            Ok(settings) => {
+                senders.set(repository, &settings.trust);
+                let authors = settings.trust.authors.len();
+                admission.set(repository, settings);
+                report(TrustReport::Loaded { authors });
                 return;
             }
             Err(error) => {

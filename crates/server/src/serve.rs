@@ -37,8 +37,9 @@ use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, Timings}
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::watch::{
-    GitHubTrustSource, Ingest, IngestError, ProjectSenders, Retention, Senders, TrustReport,
-    WatchLog, WatchService, follow_head, keeper_config, prune_periodically, serve_grpc, trust_loop,
+    GitHubTrustSource, Ingest, IngestError, ProjectAdmission, ProjectSenders, Retention, Senders,
+    TrustReport, WatchLog, WatchService, follow_head, keeper_config, prune_periodically,
+    serve_grpc, trust_loop,
 };
 use mintswarm_domain::job::JobKind;
 use mintswarm_domain::queue::{Kind, RetrySettings};
@@ -633,8 +634,8 @@ async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
 }
 
 /// Starts one trust loop per entry of `projects`, each reading the project's trust from the
-/// head of its `work_branch` on the API at `api_base` as the keeper App, and setting its entry
-/// in `senders` once it loads. The loops run until the returned set is dropped.
+/// head of its `work_branch` on the API at `api_base` as the keeper App, and setting its entries
+/// in `senders` and `admission` once it loads. The loops run until the returned set is dropped.
 ///
 /// With no project it does nothing. The keeper's configuration is found with [`keeper_config`],
 /// through `lookup` and the home of `key_env`. When `key_env` failed, the configuration is
@@ -646,6 +647,7 @@ pub fn spawn_trust(
     api_base: &str,
     projects: &[ProjectEntry],
     senders: &ProjectSenders,
+    admission: &ProjectAdmission,
     lookup: impl Fn(&str) -> Option<OsString>,
     key_env: Result<KeyStoreEnv, KeyStoreError>,
     report: impl Fn(&Report) + Clone + Send + Sync + 'static,
@@ -703,9 +705,10 @@ pub fn spawn_trust(
         };
         let repository = project.repo.clone();
         let senders = senders.clone();
+        let admission = admission.clone();
         let report = report.clone();
         loops.spawn(async move {
-            trust_loop(source, &repository, &senders, |trust| {
+            trust_loop(source, &repository, &senders, &admission, |trust| {
                 report(&match trust {
                     TrustReport::Failing { class, error } => Report::TrustFailing {
                         project: id.clone(),
@@ -810,10 +813,12 @@ pub async fn run(
     );
     let senders = ProjectSenders::new(Senders::new(&Trust::default(), settings.self_logins));
     // Held until `run` returns, which aborts the loops still retrying.
+    let admission = ProjectAdmission::default();
     let _trust = spawn_trust(
         GITHUB_API,
         &config.projects,
         &senders,
+        &admission,
         |var| std::env::var_os(var),
         KeyStoreEnv::from_process(),
         write_report,

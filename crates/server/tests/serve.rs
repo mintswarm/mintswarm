@@ -14,8 +14,8 @@ use mintswarm_config::{Host, ProjectEntry, load_plane_config};
 use mintswarm_core::plane::Readiness;
 use mintswarm_core::watch::{
     AppendOutcome, BEE_CONFIG_VAR, Cursor, Filter, KEEPER_CONFIG_VAR, MemoryWatchLog, Page,
-    ProjectSenders, Pruned, Retention, SenderClasses, Senders, StoreFailure, WEBHOOK_KIND,
-    WatchLog,
+    ProjectAdmission, ProjectSenders, Pruned, Retention, SenderClasses, Senders, StoreFailure,
+    WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::tracker::Login;
@@ -584,6 +584,7 @@ fn trust_with(
         &closed_api_base(),
         &[project("widgets"), project("gadgets")],
         &senders,
+        &ProjectAdmission::default(),
         move |name| {
             vars.iter()
                 .find(|(var, _)| var == name)
