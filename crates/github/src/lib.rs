@@ -47,10 +47,13 @@
 //! assignees and its [`AssignedEvent`]s, and [`releasable`] names the assignments the plane's own
 //! logins, or the App one of them acts as, made, keeping those a person made.
 //!
+//! [`status_page`] reads GitHub's public status page, which is not its API: one GET with no token
+//! and no retry, giving the status of each GitHub component the plane depends on.
+//!
 //! [`verify`] checks a webhook delivery's `X-Hub-Signature-256` against the [`WebhookSecret`]
 //! in constant time, giving a [`Verdict`]; the `signature` module holds the check.
 //!
-//! Every request goes through one retry layer: a transient failure is retried within a
+//! Every request to GitHub's API goes through one retry layer: a transient failure is retried within a
 //! [`RetryPolicy`], with bounded, jittered backoff and the waits a rate limit names, and a call
 //! whose retries run out ends in [`Exhausted`].
 //!
@@ -78,6 +81,7 @@ mod retry;
 mod secret;
 mod signature;
 mod status;
+pub mod status_page;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
 mod token;
