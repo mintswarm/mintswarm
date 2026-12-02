@@ -2,14 +2,21 @@
 """Offline self-test of new-packages.py, the lockfile diff for the dependency review.
 
     selftest.py
+    MSW_IMPL=rust MSW_RUST_BIN=<path of mintswarm-runner> selftest.py
 
-Needs `git` and `yq` on PATH; nothing else, and no network. It works in a
+Unset, it runs new-packages.py and needs `git` and `yq` on PATH; with
+`MSW_IMPL=rust` and `MSW_RUST_BIN`, it runs `<bin> tool new-packages` and
+needs only `git`. Any other MSW_IMPL, or a MSW_RUST_BIN that is not an
+executable file, exits 2. Under Rust, the script's standard-library check is
+skipped, printing the Rust test that mirrors it, and a Rust-only check puts
+a marker-writing `yq` first on PATH and checks it never runs. No network. It
+works in a
 `tempfile.mkdtemp` directory with its own HOME, no system or global git
 config and a fixed identity, on a throwaway repository with no remote.
 Fixtures are whole-tree commits built with git plumbing; configs and
 lockfiles are written inline, configs and pnpm lockfiles as JSON text.
-new-packages.py runs as `sys.executable -I -B new-packages.py ...` with that
-repository as its working directory.
+The tool runs as `sys.executable -I -B new-packages.py ...`, or as
+`<bin> tool new-packages ...`, with that repository as its working directory.
 
 Cases: the option absent and `off`, each with a stale packages.json that
 must be removed; `agent` with only a docs change; a
@@ -24,7 +31,8 @@ upgraded scoped package, a tarball package, a peer-suffixed key); a
 Cargo.toml without a lockfile change; an unreadable pnpm-lock.yaml; a changed
 .npmrc; an unknown option value, a config without pipeline.plan.approval
 and one in the shape before the stage blocks, each naming
-pipeline.plan.approval, and bad arguments; the checkout's own
+pipeline.plan.approval, and bad arguments; a base given as the
+remote-tracking ref `origin/master`, whose config is read; the checkout's own
 config; identical output on two runs; Python 3.9 syntax and standard-library
 imports only.
 
@@ -35,6 +43,7 @@ when all passed.
 import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -50,6 +59,33 @@ GIT_SOURCE = "git+https://example.invalid/gitdep#0123456789abcdef"
 EVIL = "registry+https://github.com/rust-lang/crates.io-index-evil"
 TARBALL = "https://example.invalid/tarpkg-1.0.0.tgz"
 STDLIB = frozenset("argparse ast json os re shutil subprocess sys tempfile pathlib".split())
+ROOT = HERE.parent.parent.parent
+RUST_TESTS = "crates/runner/tests/new_packages.rs"
+
+
+def usage_error(message: str) -> None:
+    print(f"selftest.py: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def resolve_command() -> list:
+    """The argv prefix that runs the tool, chosen by MSW_IMPL and MSW_RUST_BIN."""
+    impl = os.environ.get("MSW_IMPL", "")
+    if impl == "":
+        return [sys.executable, "-I", "-B", str(SCRIPT)]
+    if impl != "rust":
+        usage_error(f"MSW_IMPL must be unset, empty or rust, not {impl!r}")
+    binary = os.environ.get("MSW_RUST_BIN", "")
+    if binary == "":
+        usage_error("MSW_IMPL=rust needs MSW_RUST_BIN, the path of the mintswarm-runner binary")
+    path = Path(binary).resolve()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        usage_error(f"MSW_RUST_BIN is not an executable file: {path}")
+    return [str(path), "tool", "new-packages"]
+
+
+RUST = os.environ.get("MSW_IMPL", "") == "rust"
+COMMAND = resolve_command()
 
 
 class SelfTest:
@@ -70,17 +106,34 @@ class SelfTest:
 T = SelfTest()
 
 
+def skip_under_rust(check: str, test: str, path: str) -> None:
+    """Under Rust, skip a check of Python internals; the Rust test `test` in `path` covers it.
+
+    The self-test fails unless `test` is a `#[test]` fn in `path`.
+    """
+    try:
+        text = (ROOT / path).read_text(encoding="utf-8")
+    except OSError:
+        text = ""
+    if re.search(r"#\[test\]\s+fn " + re.escape(test) + r"\(", text):
+        print(f"skip {check}: under Rust, {test} in {path} covers it")
+    else:
+        T.check(f"skip {check}", False, f"no #[test] fn {test} in {path}")
+
+
 # --- fixtures ---------------------------------------------------------------
 
 
+COMPONENTS = {"docs": {"description": "The documentation."}}
+LANDING = {"mode": "human", "footprint": {"lines_factor": 1.5}}
 APPROVAL = {"mode": "human", "limits": {"files": 10, "lines": 500, "new_files": 3}}
 
 
 def config(review=None) -> bytes:
-    pipeline = {"plan": {"approval": APPROVAL}, "review": {"max_rounds": 3}}
+    pipeline = {"plan": {"approval": APPROVAL}, "review": {"max_rounds": 3}, "landing": LANDING}
     if review is not None:
         pipeline["review"]["dependencies"] = review
-    return json.dumps({"pipeline": pipeline}).encode("utf-8")
+    return json.dumps({"components": COMPONENTS, "pipeline": pipeline}).encode("utf-8")
 
 
 def old_shape_config() -> bytes:
@@ -220,17 +273,17 @@ class Sandbox:
         tree = self.raw("write-tree", env=env).decode("ascii").strip()
         return self.git("commit-tree", tree, "-m", f"fixture {self.counter}")
 
-    def run(self, args: list, stale: bool = False) -> tuple:
-        """Run the script; return (proc, packages.json as a dict or None). stale puts an old packages.json first."""
+    def run(self, args: list, stale: bool = False, env: dict = None) -> tuple:
+        """Run the tool; return (proc, packages.json as a dict or None). stale puts an old packages.json first."""
         self.counter += 1
         out = self.tmp / f"out-{self.counter}"
         if stale:
             out.mkdir()
             (out / "packages.json").write_text('{"stale": true}\n', encoding="utf-8")
         proc = subprocess.run(
-            [sys.executable, "-I", "-B", str(SCRIPT), *args, "--out", str(out)],
+            [*COMMAND, *args, "--out", str(out)],
             cwd=self.repo,
-            env=self.env,
+            env=env or self.env,
             capture_output=True,
         )
         target = out / "packages.json"
@@ -435,6 +488,36 @@ def bad_input(box: Sandbox):
     T.check("base without config: exit 2", proc.returncode == 2, text(proc))
 
 
+def remote_ref_base(box: Sandbox):
+    """A base given as `origin/master`, a remote-tracking ref, is resolved and its config read."""
+    base = box.commit({CONFIG: config("agent"), "Cargo.lock": CARGO_BASE})
+    head = box.commit({CONFIG: config("off"), "Cargo.lock": CARGO_HEAD})
+    box.git("update-ref", "refs/remotes/origin/master", base)
+    proc, result = box.run(["--base", "origin/master", "--head", head])
+    T.check("remote ref base: exit 0", proc.returncode == 0, proc.stderr.decode(errors="replace"))
+    T.check(
+        "remote ref base: reads that ref's config",
+        result is not None and result["base"] == base and result["packages"] == CARGO_EXPECTED,
+        text(proc),
+    )
+
+
+def yq_never_runs(box: Sandbox):
+    """Under Rust: a `yq` first on PATH that writes a marker never runs."""
+    bindir = box.tmp / "yq-stub"
+    bindir.mkdir()
+    marker = box.tmp / "yq-ran"
+    stub = bindir / "yq"
+    stub.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n", encoding="utf-8")
+    stub.chmod(0o755)
+    env = dict(box.env, PATH=f"{bindir}{os.pathsep}{box.env.get('PATH', '')}")
+    base = box.commit({CONFIG: config("agent"), "Cargo.lock": CARGO_BASE, "pnpm-lock.yaml": PNPM_BASE})
+    head = box.commit({CONFIG: config("agent"), "Cargo.lock": CARGO_HEAD, "pnpm-lock.yaml": PNPM_HEAD})
+    proc, result = box.run(["--base", base, "--head", head], env=env)
+    T.check("rust: yq never runs: exit 0", proc.returncode == 0, proc.stderr.decode(errors="replace"))
+    T.check("rust: yq never runs", not marker.exists() and result is not None)
+
+
 def checkout_config(box: Sandbox):
     own = CHECKOUT_CONFIG.read_bytes()
     proc, result, _, _ = box.diff({CONFIG: own}, {CONFIG: own, "Cargo.lock": CARGO_HEAD})
@@ -452,6 +535,9 @@ def determinism(box: Sandbox):
 
 def source_rules():
     for path in (SCRIPT, Path(__file__).resolve()):
+        if RUST and path == SCRIPT:
+            skip_under_rust(f"{path.name}: standard library only", "no_process_but_git_runs", RUST_TESTS)
+            continue
         tree = ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 9))
         modules = set()
         for node in ast.walk(tree):
@@ -463,7 +549,7 @@ def source_rules():
 
 
 def main() -> int:
-    for tool in ("git", "yq"):
+    for tool in ("git",) if RUST else ("git", "yq"):
         if shutil.which(tool) is None:
             print(f"FAIL {tool} is not on PATH")
             return 1
@@ -480,10 +566,13 @@ def main() -> int:
             unreadable_lockfile,
             npmrc_change,
             bad_input,
+            remote_ref_base,
             checkout_config,
             determinism,
         ):
             case(box)
+        if RUST:
+            yq_never_runs(box)
         source_rules()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -1,47 +1,74 @@
 #!/usr/bin/env python3
 """List the packages a change adds or upgrades, for the review stage's dependency verdict.
 
-    new-packages.py --base <commit> --head <rev> --out <dir>
+    new-packages.py --base <ref> --head <rev> --out <dir>
 
-Run at the worktree root. Reads `pipeline.review.dependencies` from
-`git show <base>:.mintswarm/config.yaml` through `yq -p=yaml -o=json`; the
-worktree's config is never opened. A config without `pipeline.plan.approval`,
-which every config the loader accepts has, exits 2 naming it, so a base in
-the shape before the stage blocks is never read as `off`. With the key
-absent or `off` it prints `dependency review: off` and writes nothing; any
-value other than `agent` or `off` exits 2.
+The Python counterpart of `mintswarm-runner tool new-packages`, kept in
+lockstep with it: the Rust tool's rules and wording are the reference. Run at
+the worktree root.
+
+The arguments follow the runner's plan_args rules: each flag at most once, as
+`--name value`, with no abbreviation and no `--name=value` form; no unknown
+flag, no empty value and no value that is a flag name; all three flags
+required; and a `--base` that does not start with `-`. Each refusal is the
+Rust tool's text with its usage line.
+
+It first removes any `<dir>/packages.json` left by an earlier run, so the
+off, no-change and error paths leave none; a failure to remove it is
+`cannot remove the stale <path>`. Outside a git repository (`git rev-parse
+--git-dir` fails) it exits 2 with `not in a git repository`. `--base` and
+`--head` are resolved with `git rev-parse --verify --quiet --end-of-options
+<ref>^{commit}`, so `--base origin/<work branch>` reads that ref; nothing is
+ever fetched.
+
+It reads `pipeline.review.dependencies` from `git show
+<base>:.mintswarm/config.yaml` through `yq -p=yaml -o=json`; the worktree's
+config is never opened. A base without one, and a config that is not UTF-8,
+not valid YAML or not a mapping, exit 2. A config without
+`pipeline.plan.approval`, which every config the loader accepts has, exits 2
+naming it, so a base in the shape before the stage blocks is never read as
+`off`. With the key absent or `off` it prints `dependency review: off` and
+writes nothing; a `pipeline.review` that is not a mapping, and any value
+other than `agent` or `off`, exit 2 with the runner's config loader's text.
+The Rust tool loads the whole config with that loader, which refuses more.
 
 With `agent`, it lists the dependency-relevant paths `git diff --name-only
 --no-renames <base> <head>` reports: files named Cargo.toml, Cargo.lock,
-package.json, pnpm-lock.yaml, pnpm-workspace.yaml or .npmrc, and paths
-ending in .cargo/config.toml or .cargo/config. With none, it prints
-`no dependency change` and writes nothing.
+package.json, pnpm-lock.yaml, pnpm-workspace.yaml or .npmrc, and paths that
+are or end in /.cargo/config.toml or /.cargo/config. Such a path that is not
+UTF-8 exits 2 (`a dependency path is not UTF-8`); a failing diff is `git diff
+failed`. With none, it prints `no dependency change` and writes nothing.
 
 Otherwise it reads each changed Cargo.lock (through `yq -p=toml -o=json`,
 checking the shape of every `package` table) and pnpm-lock.yaml (through
-`yq -p=yaml -o=json`) at the base and the head; a file absent at a side counts as empty. A package is
-reported when its (name, version, source) is in the head lockfile and not
-in the base; `previous` holds the base versions of that name, `checksum` the
-Cargo.lock `checksum` and `integrity` the pnpm `resolution.integrity` (each
-null when the lockfile has none), which the prefetch checks archives
-against. Workspace
-members and path packages (a Cargo.lock entry without `source`) are part of
-the diff itself and are not reported. Problems are a lockfile that cannot be
-read (a Cargo.lock top-level key other than `version`, `package`, `metadata`
-or `patch` included) and a changed Cargo.toml or package.json with no changed lockfile of
-its ecosystem.
+`yq -p=yaml -o=json`) at the base and the head; a file absent at a side
+counts as empty, a side that is not a regular file is a problem, and a
+failing git read is the problem `git read failed at <rev>`. A lockfile that
+is not UTF-8, or that yq refuses (`not valid TOML`, `not valid YAML`), is a
+problem. A package is reported when its (name, version, source) is in the
+head lockfile and not in the base; `previous` holds the base versions of
+that name, `checksum` the Cargo.lock `checksum` and `integrity` the pnpm
+`resolution.integrity` (each null when the lockfile has none), which the
+prefetch checks archives against. Workspace members and path packages (a
+Cargo.lock entry without `source`) are part of the diff itself and are not
+reported. Problems are a lockfile that cannot be read (a Cargo.lock
+top-level key other than `version`, `package`, `metadata` or `patch`, and a
+package key other than `name`, `version`, `source`, `checksum`,
+`dependencies` or `replace`, included) and a changed Cargo.toml or
+package.json with no changed lockfile of its ecosystem. A pnpm source built
+from a git or directory resolution renders each field as a string as is, an
+absent or null one as `None` and any other value as compact JSON; any other
+resolution is its compact sorted JSON, without ASCII escapes.
 
-It first removes any `<dir>/packages.json` left by an earlier run, so the
-off, no-change and error paths leave none. It writes `<dir>/packages.json` with the keys `base`, `head`, `changed`,
-`packages` and `problems`, sorted, so the output is deterministic.
+It writes `<dir>/packages.json` with the keys `base`, `head`, `changed`,
+`packages` and `problems`, sorted, so the output is deterministic; a failure
+to write it is `cannot write <path>`.
 
-Standard library only, apart from running git and yq. Never contacts the
-network and executes no repository file. Exit 0 on success, 2 on bad
-arguments, git or yq missing, a ref that does not resolve, or a base config
-that cannot be read or holds an unknown value.
+Errors go to stderr as `new-packages: <message>`. Standard library only,
+apart from running git and yq. Never contacts the network and executes no
+repository file. Exit 0 on success and 2 on unusable input, never 1.
 """
 
-import argparse
 import json
 import re
 import subprocess
@@ -66,6 +93,9 @@ class LockError(Exception):
 
 
 CARGO_LOCK_KEYS = {"version", "package", "metadata", "patch"}
+CARGO_PACKAGE_KEYS = {"name", "version", "source", "checksum", "dependencies", "replace"}
+USAGE = "usage: mintswarm-runner tool new-packages --base REF --head REV --out DIR"
+FLAGS = ("--base", "--head", "--out")
 
 
 # --- git and yq -------------------------------------------------------------
@@ -75,12 +105,12 @@ def run(argv: list, data: bytes = None) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(argv, input=data, capture_output=True)
     except OSError as exc:
-        raise InputError(f"cannot run {argv[0]}: {exc}") from exc
+        raise InputError(f"cannot run {argv[0]}") from exc
 
 
-def last_line(proc: subprocess.CompletedProcess) -> str:
-    lines = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
-    return lines[-1] if lines else f"exit {proc.returncode}"
+def in_repository() -> None:
+    if run(["git", "rev-parse", "--git-dir"]).returncode != 0:
+        raise InputError("not in a git repository")
 
 
 def resolve(ref: str) -> str:
@@ -92,13 +122,32 @@ def resolve(ref: str) -> str:
 
 
 def to_json(data: bytes, fmt: str = "yaml"):
+    invalid = "not valid TOML" if fmt == "toml" else "not valid YAML"
     proc = run(["yq", f"-p={fmt}", "-o=json", "."], data)
     if proc.returncode != 0:
-        raise LockError(f"yq: {last_line(proc)}")
+        raise LockError(invalid)
     try:
         return json.loads(proc.stdout.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        raise LockError(f"yq output is not JSON: {exc}") from exc
+        raise LockError(invalid) from exc
+
+
+def compact(value) -> str:
+    """value as the Rust tool and the config loader write it: compact, sorted and without ASCII escapes."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def kind(value) -> str:
+    """The config loader's name of a JSON value's kind."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "a bool"
+    if isinstance(value, (int, float)):
+        return "a number"
+    if isinstance(value, str):
+        return "a string"
+    return "a list" if isinstance(value, list) else "a mapping"
 
 
 def review_mode(base: str) -> str:
@@ -106,9 +155,13 @@ def review_mode(base: str) -> str:
     if proc.returncode != 0:
         raise InputError(f"no {CONFIG} at {base}")
     try:
+        proc.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise InputError(f"{CONFIG} at {base} is not UTF-8") from exc
+    try:
         config = to_json(proc.stdout)
     except LockError as exc:
-        raise InputError(f"{CONFIG} at {base} cannot be read: {exc}") from exc
+        raise InputError(f"{CONFIG} at {base} is not valid YAML") from exc
     if not isinstance(config, dict):
         raise InputError(f"{CONFIG} at {base} is not a mapping")
     pipeline = config.get("pipeline")
@@ -119,21 +172,27 @@ def review_mode(base: str) -> str:
     if review is None:
         return "off"
     if not isinstance(review, dict):
-        raise InputError("config: pipeline.review must be a mapping")
+        raise InputError(f"config: pipeline.review: must be a mapping, not {kind(review)}")
     value = review.get("dependencies")
     if value is None or value == "off":
         return "off"
     if value == "agent":
         return "agent"
-    raise InputError(f"config: pipeline.review.dependencies must be agent or off, not {json.dumps(value)}")
+    raise InputError(f"config: pipeline.review.dependencies: must be agent or off, not {compact(value)}")
 
 
 def changed_paths(base: str, head: str) -> list:
     proc = run(["git", "diff", "--name-only", "--no-renames", "-z", base, head])
     if proc.returncode != 0:
-        raise InputError(f"git diff failed: {last_line(proc)}")
+        raise InputError("git diff failed")
     paths = [p.decode("utf-8", errors="surrogateescape") for p in proc.stdout.split(b"\0") if p]
-    return sorted(p for p in paths if relevant(p))
+    kept = [p for p in paths if relevant(p)]
+    for path in kept:
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise InputError("a dependency path is not UTF-8") from exc
+    return sorted(kept)
 
 
 def relevant(path: str) -> bool:
@@ -147,7 +206,7 @@ def read_blob(rev: str, path: str) -> bytes:
     """The file at rev, b"" when absent; LockError when it is not a regular file or cannot be read."""
     proc = run(["git", "ls-tree", "-z", rev, "--", path])
     if proc.returncode != 0:
-        raise LockError(f"git ls-tree failed at {rev}: {last_line(proc)}")
+        raise LockError(f"git read failed at {rev}")
     if not proc.stdout:
         return b""
     mode = proc.stdout.split(b" ", 1)[0]
@@ -155,7 +214,7 @@ def read_blob(rev: str, path: str) -> bytes:
         raise LockError(f"not a regular file at {rev} (mode {mode.decode('ascii', errors='replace')})")
     proc = run(["git", "show", f"{rev}:{path}"])
     if proc.returncode != 0:
-        raise LockError(f"git show failed at {rev}: {last_line(proc)}")
+        raise LockError(f"git read failed at {rev}")
     return proc.stdout
 
 
@@ -166,9 +225,9 @@ def parse_cargo_lock(data: bytes) -> list:
     """The `package` tables, read by `yq -p=toml`, as dicts with name, version, source and checksum (each
     possibly None) and dependencies.
 
-    Any top-level key other than CARGO_LOCK_KEYS, and any shape other than a list of tables with string name
-    and version, an optional string source and checksum and an optional list of string dependencies, is a
-    LockError, so no table is dropped silently.
+    Any top-level key other than CARGO_LOCK_KEYS, any package key other than CARGO_PACKAGE_KEYS, and any shape
+    other than a list of tables with string name and version, an optional string source and checksum and an
+    optional list of string dependencies, is a LockError, so no table is dropped silently.
     """
     try:
         data.decode("utf-8")
@@ -201,6 +260,9 @@ def parse_cargo_lock(data: bytes) -> list:
             raise LockError(f"{where} ({name}) has a checksum that is not a string")
         if not isinstance(dependencies, list) or not all(isinstance(d, str) for d in dependencies):
             raise LockError(f"{where} ({name}) has dependencies that are not a list of strings")
+        unknown = sorted(set(table) - CARGO_PACKAGE_KEYS)
+        if unknown:
+            raise LockError(f"{where} ({name}) has an unknown key {unknown[0]!r}")
         packages.append(
             {"name": name, "version": version, "source": source, "checksum": checksum, "dependencies": dependencies}
         )
@@ -241,6 +303,13 @@ def split_key(key: str) -> tuple:
     return bare[:at], bare[at + 1 :]
 
 
+def field(value) -> str:
+    """A git or directory resolution field: a string as is, absent or null as `None`, else compact JSON."""
+    if value is None:
+        return "None"
+    return value if isinstance(value, str) else compact(value)
+
+
 def npm_source(resolution) -> tuple:
     """(source, registry) for a pnpm `resolution`."""
     if isinstance(resolution, dict):
@@ -249,10 +318,10 @@ def npm_source(resolution) -> tuple:
         if isinstance(resolution.get("tarball"), str):
             return resolution["tarball"], False
         if resolution.get("type") == "git":
-            return f"git+{resolution.get('repo')}#{resolution.get('commit')}", False
+            return f"git+{field(resolution.get('repo'))}#{field(resolution.get('commit'))}", False
         if resolution.get("type") == "directory":
-            return f"directory:{resolution.get('directory')}", False
-    return json.dumps(resolution, sort_keys=True, separators=(",", ":")), False
+            return f"directory:{field(resolution.get('directory'))}", False
+    return compact(resolution), False
 
 
 def importer_pairs(lock: dict) -> set:
@@ -284,6 +353,10 @@ def importer_pairs(lock: dict) -> set:
 
 def npm_entries(data: bytes) -> list:
     """(name, version, source, registry, direct, checksum, integrity) for every package; checksum is None."""
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise LockError("not UTF-8") from exc
     if not data.strip():
         return []
     lock = to_json(data)
@@ -356,25 +429,41 @@ def report(base: str, head: str, changed: list) -> dict:
     return {"base": base, "head": head, "changed": changed, "packages": packages, "problems": problems}
 
 
-class Parser(argparse.ArgumentParser):
-    def error(self, message):
-        raise InputError(message)
+def parse_args(argv: list) -> dict:
+    """The flags, by the runner's plan_args rules and with its refusal texts."""
+    values = {}
+    i = 0
+    while i < len(argv):
+        name = argv[i]
+        if name not in FLAGS:
+            raise InputError(f"unknown argument {name!r}; {USAGE}")
+        if name in values:
+            raise InputError(f"{name} given twice; {USAGE}")
+        value = argv[i + 1] if i + 1 < len(argv) else ""
+        if value == "" or value in FLAGS:
+            raise InputError(f"{name} needs a value; {USAGE}")
+        values[name] = value
+        i += 2
+    missing = [name for name in FLAGS if name not in values]
+    if missing:
+        raise InputError(f"missing {', '.join(missing)}; {USAGE}")
+    if values["--base"].startswith("-"):
+        raise InputError(f"--base must not start with '-': {values['--base']!r}")
+    return values
 
 
 def main(argv: list) -> int:
-    parser = Parser(prog="new-packages.py", add_help=False)
-    parser.add_argument("--base", required=True)
-    parser.add_argument("--head", required=True)
-    parser.add_argument("--out", required=True)
     try:
-        args = parser.parse_args(argv)
-        target = Path(args.out) / "packages.json"
+        args = parse_args(argv)
+        out = Path(args["--out"])
+        target = out / "packages.json"
         try:
             if target.is_symlink() or target.exists():
                 target.unlink()
         except OSError as exc:
-            raise InputError(f"cannot remove the stale {target}: {exc}") from exc
-        base, head = resolve(args.base), resolve(args.head)
+            raise InputError(f"cannot remove the stale {target}") from exc
+        in_repository()
+        base, head = resolve(args["--base"]), resolve(args["--head"])
         if review_mode(base) == "off":
             print("dependency review: off")
             return 0
@@ -383,12 +472,14 @@ def main(argv: list) -> int:
             print("no dependency change")
             return 0
         result = report(base, head, changed)
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise InputError(f"cannot write {target}") from exc
     except InputError as exc:
-        print(f"new-packages.py: {exc}", file=sys.stderr)
+        print(f"new-packages: {exc}", file=sys.stderr)
         return 2
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(
         f"{len(result['packages'])} new or upgraded packages, {len(result['problems'])} problems: {out}/packages.json"
     )

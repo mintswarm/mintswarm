@@ -310,6 +310,10 @@ pipeline:
       - name: dependencies-selftest
         command: "python3 .mintswarm/dogfood/dependencies/selftest.py"
         paths: [".mintswarm/dogfood/dependencies/**", ".mintswarm/config.yaml"]
+      - name: dependencies-selftest-rust
+        command: "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/dependencies/selftest.py"
+        crates: [mintswarm-runner]
+        paths: [".mintswarm/dogfood/dependencies/**", ".mintswarm/config.yaml"]
       - name: dependencies-prefetch-selftest
         command: "python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py"
         paths: [".mintswarm/dogfood/dependencies/**"]
@@ -407,7 +411,8 @@ pipeline:
       formats: [ctrf]                # ctrf is always written; add a converter's format, e.g. junit (built in)
       # converters:                  # repository converters, contract in .mintswarm/dogfood/report-gates.py
       #   sarif: { command: [python3, .mintswarm/reporters/ctrf-to-sarif.py], extension: sarif }
-  # Read from the base ref, never the worktree, by the session, through dependencies/new-packages.py (dependencies).
+  # Read from the base ref, never the worktree, by the session, through mintswarm-runner tool new-packages
+  # (dependencies); dependencies/new-packages.py is the switch-back.
   review:
     max_rounds: 5
     dependencies: agent              # agent | off; agent: the review stage judges each new or upgraded package
