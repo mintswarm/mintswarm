@@ -52,7 +52,8 @@ impl TokenCommandError {
 /// reading the environment and `key_env` the key store's environment, and writes `<token>\n` to
 /// `stdout`. Gives 0 with the token; otherwise writes nothing to `stdout` and one
 /// `mintswarm-server token: ` line to `stderr`, and gives [`REFUSED`] for a failure before GitHub
-/// is reached and [`FAILED`] for one while reaching it or answered by it.
+/// is reached and [`FAILED`] for one while reaching it or answered by it, or for a token that
+/// cannot be written to `stdout`.
 pub async fn run(
     request: &Request,
     source: &MintSource,

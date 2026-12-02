@@ -45,7 +45,7 @@ enum Command {
     Check(CheckArgs),
     /// Mint an installation token for one repository, narrowed to the permissions given, and
     /// print it alone on stdout: exit 0 with the token, 2 when refused before GitHub is reached,
-    /// 1 when reaching GitHub fails or GitHub refuses
+    /// 1 when reaching GitHub fails, GitHub refuses, or the token cannot be written to stdout
     Token(TokenArgs),
 }
 
@@ -313,7 +313,7 @@ fn main() -> ExitCode {
 
 /// Runs `token` against GitHub's API with the process's environment: the token alone on stdout
 /// and exit 0, or one line on stderr and exit 2 for a refusal before GitHub is reached, 1 for a
-/// failure while reaching it or answered by it.
+/// failure while reaching it or answered by it, or for a token that cannot be written to stdout.
 fn run_token(args: TokenArgs) -> ExitCode {
     let Ok(runtime) = runtime() else {
         eprintln!("mintswarm-server token: cannot start the runtime");

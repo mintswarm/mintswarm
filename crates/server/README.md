@@ -121,7 +121,7 @@ stdout carries the token and a newline, nothing else, so callers capture it into
 
 - `0`: the token is on stdout.
 - `2`: refused before GitHub is reached: a bad argument or permission set, an unusable environment (no `HOME`, a bad `MSW_KEY_STORE_TIMEOUT`), a role config that is missing, invalid or, for the keeper, the bee's, a key that cannot be read or is not an RSA private key, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server token: ` line on stderr says why.
-- `1`: a failure while reaching GitHub or answered by it: a request whose retries ran out, an error status, such as GitHub's refusal of a permission the App's installation does not grant, or a response that is not an installation token. Nothing is on stdout, and one `mintswarm-server token: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it: a request whose retries ran out, an error status, such as GitHub's refusal of a permission the App's installation does not grant, or a response that is not an installation token; or the token could not be written to stdout. Nothing is on stdout, and one `mintswarm-server token: ` line on stderr says why.
 
 ## Receiving webhooks
 
