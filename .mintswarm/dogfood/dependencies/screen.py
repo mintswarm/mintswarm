@@ -48,13 +48,14 @@ A name is a likely typosquat when, compared after lower-casing and (for
 crates, where the registry treats them alike) mapping `_` to `-`, it is
 within Damerau-Levenshtein distance 1 of a `popular` name in
 `defaults/dependencies/popular-names.json` (2 for names of 8 or more
-characters), equals one with the delimiters `-`, `_` and `.` removed, or is
-scoped with a scope within distance 1 of a popular scope. When either name is shorter than SHORT
-characters, only a swap of two adjacent characters counts as distance 1,
-since nearly every short name is one edit from another. Only `popular`
-names are imitated; a name in `popular` or `exempt` (the lockfile names
-and known neighbours of popular names) is itself exempt, and so is a scope
-that either list already uses.
+characters), equals one with the delimiters `-`, `_` and `.` removed, or
+is scoped with a scope within distance 1 of a popular scope. When either
+name is shorter than SHORT characters, only a swap of two adjacent
+characters counts as distance 1, since nearly every short name is one
+edit from another. Only `popular` names are imitated; a name in
+`popular` or `exempt` (the lockfile names and known neighbours of
+popular names) is itself exempt, and so is a scope that either list
+already uses.
 
 ## review
 
