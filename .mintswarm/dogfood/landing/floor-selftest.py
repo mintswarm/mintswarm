@@ -229,7 +229,15 @@ EXPECTED_LANDING = {
     "agent": {"model": "sonnet"},
     "mode": "shadow",
     "require_human": {
-        "paths": [".mintswarm/**", ".github/**", "AGENTS.md", "CLAUDE.md", ".claude/agents/**", ".claude/skills/**"]
+        "paths": [
+            ".mintswarm/**",
+            ".github/**",
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".claude/agents/**",
+            ".claude/skills/**",
+            ".claude/settings.json",
+        ]
     },
     "footprint": {"lines_factor": 1.5},
 }
