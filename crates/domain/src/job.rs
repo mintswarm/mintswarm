@@ -1,23 +1,29 @@
-//! The job loop of the runner design, §6: a work item's states, the events that move it, the
-//! counters and caps that guard it, and the transition table that ties them together as data.
+//! The job loop of the runner design, §6, as the pipeline table over the job DAG: the events
+//! that end a job's attempt or complete it, the counters and caps that guard the rows, and the
+//! table that ties them together as data.
 //!
-//! A **work item** is one issue's life in the factory. The table is a list of rows, each
-//! (state, event, guard) → (next state, actions); [`transition`] looks a work item's
-//! (state, event) pair up in it, picks the row whose guard holds and returns the next work item
-//! and the actions the caller carries out. The domain applies the counter actions itself; every
-//! other action is a label for the plane that runs the table. Facts that need I/O, such as
-//! whether an approval refers to the current artefact, come in through [`Facts`].
+//! A **work item** is one issue's life in the factory, broken down into jobs. The pipeline table is
+//! a list of rows, each keyed by the finished job's kind (a [`JobKind`] or an [`InteractionKind`]),
+//! whether an attempt of it was running, an event and a guard; its target and actions say what to
+//! plan next. [`planner::plan`] turns the matched row into the jobs, edges, effect jobs and counter
+//! writes to plan, as a pure value the store writes in its locked transaction. Facts that need I/O,
+//! such as whether an approval refers to the current artefact, come in through [`Facts`].
 //!
-//! It also holds the job DAG's vocabulary: [`JobKind`], [`InteractionKind`], [`Executor`],
-//! [`JobStatus`] and [`BlockReason`]. The model of a queued job and its rules are in
-//! [`crate::queue`].
+//! [`JobState`] is the `job/v1` vocabulary the table's base rows were written in, where one value
+//! says where a whole work item stands. The job DAG's vocabulary is [`JobKind`],
+//! [`InteractionKind`], [`Executor`], [`JobStatus`] and [`BlockReason`]; the model of a queued job
+//! and its rules are in [`crate::queue`].
 
+pub mod planner;
 mod table;
 
+use crate::queue::Kind;
 use crate::records::Mode;
+use serde::{Deserialize, Serialize};
 
 pub use table::{
-    Action, Guard, Row, Target, Transition, TransitionError, rows_for, table, transition,
+    Action, ActionClass, Guard, GuardInput, Lifecycle, PlanError, Row, Target, matched, rows_for,
+    table,
 };
 
 /// The number of failed attempts after which a stage escalates instead of running again (#3).
@@ -161,6 +167,54 @@ named_enum! {
         /// A plane-wide service job, which has neither a work item nor a project: deletes the
         /// attempt log's old rows, then plans itself again.
         PruneAttempts => "prune_attempts",
+    }
+}
+
+impl JobKind {
+    /// The kinds that run a stage agent; each takes the attempt-outcome events. They are the
+    /// stage values of [`JobState::STAGES`], in the same order.
+    pub const STAGES: &'static [Self] = &[
+        Self::Analyse,
+        Self::Design,
+        Self::Decompose,
+        Self::Plan,
+        Self::Assess,
+        Self::Implement,
+        Self::SummariseGates,
+        Self::Review,
+        Self::Address,
+        Self::LandingJudge,
+    ];
+
+    /// The deterministic step kinds of the pipeline; each takes `input_unusable`, which is never
+    /// retried (§6). They are the step values of [`JobState::STEPS`], in the same order.
+    pub const STEPS: &'static [Self] = &[
+        Self::Prepare,
+        Self::Reclassify,
+        Self::FileChildren,
+        Self::PlanFloor,
+        Self::DecidePlan,
+        Self::Commit,
+        Self::Gates,
+        Self::Push,
+        Self::LandingFloor,
+        Self::DecideLanding,
+        Self::Release,
+    ];
+
+    /// Whether this kind runs a stage agent.
+    pub fn is_stage(self) -> bool {
+        Self::STAGES.contains(&self)
+    }
+
+    /// Whether this kind is a deterministic step of the pipeline.
+    pub fn is_step(self) -> bool {
+        Self::STEPS.contains(&self)
+    }
+
+    /// The kind with this snake_case name, if there is one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|kind| kind.as_str() == name)
     }
 }
 
@@ -550,32 +604,33 @@ named_enum! {
 }
 
 impl EscalationCause {
-    /// The states that `steer` or `continue` may resume for an escalation with this cause.
-    pub const fn resume_candidates(self) -> &'static [JobState] {
+    /// The kinds that `steer` or `continue` may resume for an escalation with this cause.
+    pub fn resume_candidates(self) -> Vec<Kind> {
+        let jobs = |kinds: &[JobKind]| kinds.iter().copied().map(Kind::Job).collect();
         match self {
-            Self::ReviewCap => &[JobState::Addressing],
-            Self::AttemptsExhausted | Self::ModelUnavailable => JobState::STAGES,
-            Self::GateCap | Self::OutOfFootprint => &[JobState::Implementing, JobState::Addressing],
-            Self::InputUnusable => JobState::STEPS,
-            Self::MergeRefused => &[JobState::Ready],
-            Self::ParentTypeRefused => &[JobState::FilingChildren],
-            Self::MergedHeadMismatch => &[JobState::Releasing],
+            Self::ReviewCap => vec![Kind::Job(JobKind::Address)],
+            Self::AttemptsExhausted | Self::ModelUnavailable => jobs(JobKind::STAGES),
+            Self::GateCap | Self::OutOfFootprint => jobs(&[JobKind::Implement, JobKind::Address]),
+            Self::InputUnusable => jobs(JobKind::STEPS),
+            Self::MergeRefused => vec![Kind::Interaction(InteractionKind::ReviewPr)],
+            Self::ParentTypeRefused => vec![Kind::Job(JobKind::FileChildren)],
+            Self::MergedHeadMismatch => vec![Kind::Job(JobKind::Release)],
         }
     }
 
-    /// The state to resume, for an escalation raised in `from` during `step`: the failed stage or
-    /// step, the step that produced the change, `ready` after a refused merge, or `releasing`
-    /// after a merge at another head.
-    pub const fn resume_state(self, from: JobState, step: Step) -> JobState {
+    /// The kind to resume, for an escalation raised by a job of kind `from` during `step`: the
+    /// failed stage or step, the step that produced the change, the `review_pr` interaction after
+    /// a refused merge, or `release` after a merge at another head.
+    pub const fn resume_state(self, from: Kind, step: Step) -> Kind {
         match self {
-            Self::ReviewCap => JobState::Addressing,
+            Self::ReviewCap => Kind::Job(JobKind::Address),
             Self::AttemptsExhausted
             | Self::ModelUnavailable
             | Self::InputUnusable
             | Self::ParentTypeRefused => from,
-            Self::GateCap | Self::OutOfFootprint => step.state(),
-            Self::MergeRefused => JobState::Ready,
-            Self::MergedHeadMismatch => JobState::Releasing,
+            Self::GateCap | Self::OutOfFootprint => Kind::Job(step.kind()),
+            Self::MergeRefused => Kind::Interaction(InteractionKind::ReviewPr),
+            Self::MergedHeadMismatch => Kind::Job(JobKind::Release),
         }
     }
 }
@@ -601,7 +656,8 @@ named_enum! {
 }
 
 /// The kind of step that produced the change under gates and review.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Step {
     /// An implement step, also in conflict mode.
     #[default]
@@ -618,76 +674,155 @@ impl Step {
             Self::Address => JobState::Addressing,
         }
     }
+
+    /// The stage kind that runs this step.
+    pub const fn kind(self) -> JobKind {
+        match self {
+            Self::Implement => JobKind::Implement,
+            Self::Address => JobKind::Address,
+        }
+    }
 }
 
-/// An escalation's cause and the state that `steer` or `continue` resumes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Escalation {
-    /// Why the work item escalated.
-    pub cause: EscalationCause,
-    /// The state to resume.
-    pub resume: JobState,
-}
-
-/// The counters a work item's guards read, kept with the work item (`jobs.counters`, §12).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Counters {
-    /// Counted failed attempts of the current stage.
-    pub attempts: u32,
-    /// Failed gate rounds of the current implement or address step.
-    pub gate_rounds: u32,
+/// The counters a work item's guards read, kept with the work item in `work_items.counters`. Each
+/// key the stored object lacks reads as its default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemCounters {
     /// The number of the current or last agent review round; 0 before the first.
     pub review_round: u32,
     /// How many times `continue` raised the review cap for this work item.
     pub review_cap_extensions: u32,
     /// The step that produced the change under gates and review.
     pub step: Step,
-    /// Whether the current address round was requested by a human from `ready`; it does not
+    /// Whether the current address round was requested by a human from `review_pr`; it does not
     /// count against the review cap.
     pub human_round: bool,
     /// Whether the next plan decision must go to a human, whatever the mode (`replan`, N3).
     pub plan_approval_forced: bool,
-    /// The open escalation, while the work item is in `escalated`.
-    pub escalation: Option<Escalation>,
-    /// The stage that `awaiting_input` resumes.
-    pub resume: Option<JobState>,
+    /// The stage that an `answer` interaction resumes when the asking job no longer remains.
+    #[serde(with = "job_kind_name", skip_serializing_if = "Option::is_none")]
+    pub resume: Option<JobKind>,
 }
 
-impl Counters {
+impl ItemCounters {
     /// The review cap: `pipeline.review.max_rounds` plus the `continue` extensions.
     pub const fn review_cap(&self, max_rounds: u32) -> u32 {
         max_rounds + self.review_cap_extensions
     }
 }
 
-/// A work item as the table sees it: its kind, state, `paused` flag and counters.
+/// An optional [`JobKind`] stored as its snake_case name.
+mod job_kind_name {
+    use super::JobKind;
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(kind: &Option<JobKind>, s: S) -> Result<S::Ok, S::Error> {
+        match kind {
+            Some(kind) => s.serialize_some(kind.as_str()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<JobKind>, D::Error> {
+        let Some(name) = Option::<String>::deserialize(d)? else {
+            return Ok(None);
+        };
+        JobKind::from_name(&name)
+            .map(Some)
+            .ok_or_else(|| D::Error::custom(format!("unknown job kind {name}")))
+    }
+}
+
+/// The counters a job carries itself: its counted failures and the gate rounds of the change it
+/// works on. A new job starts with `attempts` 0 and inherits `gate_rounds` from the job it follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct JobCounters {
+    /// Counted failed attempts of the job.
+    pub attempts: u32,
+    /// Failed gate rounds of the current implement or address step.
+    pub gate_rounds: u32,
+}
+
+/// How a row changes one job counter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CounterWrite {
+    /// Leaves it as it is.
+    #[default]
+    Keep,
+    /// Sets it to 0.
+    Reset,
+    /// Raises it by one.
+    Count,
+}
+
+impl CounterWrite {
+    /// The counter's value after the write.
+    pub const fn apply(self, value: u32) -> u32 {
+        match self {
+            Self::Keep => value,
+            Self::Reset => 0,
+            Self::Count => value.saturating_add(1),
+        }
+    }
+}
+
+/// How a row changes a job's [`JobCounters`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct JobCounterWrite {
+    /// The write to `attempts`.
+    pub attempts: CounterWrite,
+    /// The write to `gate_rounds`.
+    pub gate_rounds: CounterWrite,
+}
+
+impl JobCounterWrite {
+    /// The counters after the write.
+    pub const fn apply(self, counters: JobCounters) -> JobCounters {
+        JobCounters {
+            attempts: self.attempts.apply(counters.attempts),
+            gate_rounds: self.gate_rounds.apply(counters.gate_rounds),
+        }
+    }
+}
+
+/// A write a row makes to the work item's release job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReleaseWrite {
+    /// The release job is completed without an attempt as soon as it is unblocked, reporting
+    /// `children_done`: a decomposed parent's release, which waits on its children's releases and
+    /// never runs the release step. The store keeps it as the flag `completes_on_unblock` in the
+    /// release job's payload.
+    CompletesOnUnblock,
+}
+
+/// A work item as the pipeline table sees it: its kind, `paused` flag and counters. Where it
+/// stands is its jobs, not a value of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WorkItem {
     /// The work item's kind; re-classification changes it to `plan`.
     pub kind: WorkItemKind,
-    /// The work item's state.
-    pub state: JobState,
     /// Set by the operator or a throttle signal; a paused work item starts nothing new. The caller
     /// clears it on unpause or at the throttle's `resets_at`.
     pub paused: bool,
     /// The counters the guards read.
-    pub counters: Counters,
+    pub counters: ItemCounters,
 }
 
 impl WorkItem {
-    /// A new, queued and unpaused work item of `kind`.
+    /// A new, unpaused work item of `kind`.
     pub fn new(kind: WorkItemKind) -> Self {
         Self {
             kind,
-            state: JobState::Queued,
             paused: false,
-            counters: Counters::default(),
+            counters: ItemCounters::default(),
         }
     }
 }
 
 /// The facts a guard needs that the domain cannot know by itself; the caller evaluates them, and
-/// they are what `transitions.guard_inputs` records (§12).
+/// they are what a planning decision records as its guard inputs (§12).
 ///
 /// There is no default: [`Facts::new`] takes the review cap and both approval modes, so whoever
 /// builds the facts reads them from the base config.
@@ -701,8 +836,8 @@ pub struct Facts {
     /// `pipeline.landing.mode`, read from the base ref as `RepoConfig::landing().mode`: which of
     /// `landing_floor`, `landing_judging` and `landing_deciding` the change goes through.
     pub landing_mode: Mode,
-    /// The work item is trusted, no blocker is unmerged, the account is not throttled, a worker is
-    /// free, and the runner has the required harness, model and probes.
+    /// The work item is trusted, the account is not throttled, a worker is free, and the runner has
+    /// the required harness, model and probes. Blockers are the job DAG's edges, never a fact.
     pub dispatchable: bool,
     /// The analysis proposes a split (machine-readable, #146).
     pub split_proposed: bool,
@@ -758,8 +893,9 @@ impl Facts {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssignReason, AttemptOutcome, BlockReason, EscalationCause, Event, Executor,
-        InteractionKind, JobKind, JobState, JobStatus, Step, WorkItemKind,
+        AssignReason, AttemptOutcome, BlockReason, CounterWrite, EscalationCause, Event, Executor,
+        InteractionKind, ItemCounters, JobCounterWrite, JobCounters, JobKind, JobState, JobStatus,
+        Kind, Step, WorkItemKind,
     };
     use std::collections::HashSet;
 
@@ -887,22 +1023,22 @@ mod tests {
     #[test]
     fn resume_state_is_a_candidate() {
         for cause in EscalationCause::ALL {
-            let raised_in: &[JobState] = match cause {
-                EscalationCause::ReviewCap => &[JobState::Reviewing],
+            let raised_by: &[JobKind] = match cause {
+                EscalationCause::ReviewCap => &[JobKind::Review],
                 EscalationCause::AttemptsExhausted | EscalationCause::ModelUnavailable => {
-                    JobState::STAGES
+                    JobKind::STAGES
                 }
-                EscalationCause::GateCap => &[JobState::Gating],
-                EscalationCause::OutOfFootprint => &[JobState::Committing],
-                EscalationCause::InputUnusable => JobState::STEPS,
+                EscalationCause::GateCap => &[JobKind::Gates],
+                EscalationCause::OutOfFootprint => &[JobKind::Commit],
+                EscalationCause::InputUnusable => JobKind::STEPS,
                 EscalationCause::MergeRefused | EscalationCause::MergedHeadMismatch => {
-                    &[JobState::Merging]
+                    &[JobKind::AwaitMerged]
                 }
-                EscalationCause::ParentTypeRefused => &[JobState::FilingChildren],
+                EscalationCause::ParentTypeRefused => &[JobKind::FileChildren],
             };
-            for from in raised_in {
+            for &from in raised_by {
                 for step in [Step::Implement, Step::Address] {
-                    let resume = cause.resume_state(*from, step);
+                    let resume = cause.resume_state(Kind::Job(from), step);
                     assert!(
                         cause.resume_candidates().contains(&resume),
                         "{cause} {from}"
@@ -910,6 +1046,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn kind_classes_mirror_the_state_classes() {
+        assert_eq!(JobKind::STAGES.len(), JobState::STAGES.len());
+        assert_eq!(JobKind::STEPS.len(), JobState::STEPS.len());
+        for kind in JobKind::ALL {
+            assert!(!(kind.is_stage() && kind.is_step()), "{kind}");
+            assert_eq!(JobKind::from_name(kind.as_str()), Some(*kind));
+        }
+        assert_eq!(JobKind::from_name("queued"), None);
+    }
+
+    #[test]
+    fn item_counters_read_missing_keys_as_defaults() {
+        let read: ItemCounters = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(read, ItemCounters::default());
+        let counters = ItemCounters {
+            review_round: 2,
+            step: Step::Address,
+            resume: Some(JobKind::Plan),
+            ..ItemCounters::default()
+        };
+        let value = serde_json::to_value(counters).unwrap();
+        assert_eq!(value["step"], "address");
+        assert_eq!(value["resume"], "plan");
+        assert_eq!(
+            serde_json::from_value::<ItemCounters>(value).unwrap(),
+            counters
+        );
+        let unknown = serde_json::json!({"resume": "queued"});
+        assert!(serde_json::from_value::<ItemCounters>(unknown).is_err());
+    }
+
+    #[test]
+    fn counter_writes_apply() {
+        let counters = JobCounters {
+            attempts: 2,
+            gate_rounds: 1,
+        };
+        let write = JobCounterWrite {
+            attempts: CounterWrite::Reset,
+            gate_rounds: CounterWrite::Count,
+        };
+        assert_eq!(
+            write.apply(counters),
+            JobCounters {
+                attempts: 0,
+                gate_rounds: 2
+            }
+        );
+        assert_eq!(JobCounterWrite::default().apply(counters), counters);
     }
 
     #[test]

@@ -1,16 +1,23 @@
-//! The transition table of §6 as rows of data, its named guards and actions, and the lookup.
+//! The pipeline table of §6 as rows of data, its named guards and actions, and the lookup.
+//!
+//! Each row is keyed by the finished job's kind, whether an attempt of it was running, an event
+//! and a guard. Its [`Target`] and actions say what the planner plans next; the base rows were
+//! written in [`JobState`] and are re-keyed here, keeping their guards and actions.
 
 use super::{
-    ATTEMPT_CAP, AssignReason, Escalation, EscalationCause, Event, Facts, GATE_ROUND_CAP, JobState,
-    Step, WorkItem, WorkItemKind, named_enum,
+    AssignReason, EscalationCause, Event, Facts, GATE_ROUND_CAP, InteractionKind, JobCounters,
+    JobKind, Step, WorkItem, WorkItemKind, named_enum,
 };
+use crate::queue::{Kind, Retries};
 use crate::records::Mode;
 use std::fmt;
 use std::sync::LazyLock;
 
+#[cfg(doc)]
+use super::JobState;
+
 named_enum! {
-    /// A named guard of a row; [`Guard::holds`] evaluates it on the work item and the caller's
-    /// facts.
+    /// A named guard of a row; [`Guard::holds`] evaluates it on a [`GuardInput`].
     pub enum Guard {
         /// Holds always.
         Always => "always",
@@ -38,9 +45,9 @@ named_enum! {
         DecisionHuman => "decision_human",
         /// A trusted author answered.
         TrustedAnswer => "trusted_answer",
-        /// The failure that just ended is not the last of [`ATTEMPT_CAP`].
+        /// The failure that just ended is not the last the job's `Retries` allow.
         AttemptsLeft => "attempts_left",
-        /// The failure that just ended is the last of [`ATTEMPT_CAP`].
+        /// The failure that just ended is the last the job's `Retries` allow.
         AttemptsExhausted => "attempts_exhausted",
         /// The work item itself was cancelled.
         JobCancelled => "job_cancelled",
@@ -103,18 +110,36 @@ named_enum! {
     }
 }
 
+/// What a guard reads: the work item, the finished job's counters and retry settings, the open
+/// escalation's cause and the caller's facts.
+#[derive(Clone, Copy, Debug)]
+pub struct GuardInput<'a> {
+    /// The work item.
+    pub item: &'a WorkItem,
+    /// The finished job's counters, before the row's writes.
+    pub job: JobCounters,
+    /// The finished job's resolved retry settings.
+    pub retries: Retries,
+    /// The cause of the escalation being answered, when the finished job is one.
+    pub escalation: Option<EscalationCause>,
+    /// The facts the caller evaluated.
+    pub facts: &'a Facts,
+}
+
 impl Guard {
-    /// Whether the guard holds for `item` under `facts`.
-    pub fn holds(self, item: &WorkItem, facts: &Facts) -> bool {
+    /// Whether the guard holds for `input`.
+    pub fn holds(self, input: &GuardInput<'_>) -> bool {
+        let item = input.item;
+        let facts = input.facts;
         let c = &item.counters;
+        let job = input.job;
         let implementation = item.kind == WorkItemKind::Implementation;
-        let gates_left = c.gate_rounds + 1 < GATE_ROUND_CAP;
+        let gates_left = job.gate_rounds + 1 < GATE_ROUND_CAP;
+        let attempts_left = !input.retries.exhausted(job.attempts.saturating_add(1));
         let below_cap = c.review_round < c.review_cap(facts.review_max_rounds);
         let auto = facts.decision_auto && !c.plan_approval_forced;
-        let by_review_cap = c.escalation.map(|e| e.cause == EscalationCause::ReviewCap);
-        let merged_already = c
-            .escalation
-            .is_some_and(|e| e.cause == EscalationCause::MergedHeadMismatch);
+        let by_review_cap = input.escalation.map(|e| e == EscalationCause::ReviewCap);
+        let merged_already = input.escalation == Some(EscalationCause::MergedHeadMismatch);
         let assessed = |mode| matches!(mode, Mode::Shadow | Mode::Judged);
         let plan_human = facts.plan_mode == Mode::Human;
         let landing_human = facts.landing_mode == Mode::Human;
@@ -131,8 +156,8 @@ impl Guard {
             Self::DecisionAuto => auto,
             Self::DecisionHuman => !auto,
             Self::TrustedAnswer => facts.trusted_answer,
-            Self::AttemptsLeft => c.attempts + 1 < ATTEMPT_CAP,
-            Self::AttemptsExhausted => c.attempts + 1 >= ATTEMPT_CAP,
+            Self::AttemptsLeft => attempts_left,
+            Self::AttemptsExhausted => !attempts_left,
             Self::JobCancelled => facts.item_cancelled,
             Self::JobNotCancelled => !facts.item_cancelled,
             Self::NotYetPushed => !facts.pushed_before,
@@ -166,8 +191,8 @@ impl Guard {
     }
 }
 
-/// What a row does besides moving the work item. The domain applies the counter actions to the next
-/// [`WorkItem`]; the plane that runs the table carries out the others.
+/// What a row does besides planning its target. [`Action::class`] says how the planner carries it
+/// out: as a counter or item write, a structural part of the plan, or an `effect` job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     /// Counts one failed attempt of the current stage.
@@ -194,11 +219,12 @@ pub enum Action {
     ForcePlanApproval,
     /// Lifts [`Action::ForcePlanApproval`] once a human approved the plan.
     ClearForcedPlanApproval,
-    /// Records the escalation's cause and the state to resume.
+    /// Plans the escalation with its cause and the kind to resume.
     Escalate(EscalationCause),
-    /// Clears the escalation on a maintainer command.
+    /// Clears the escalation on a maintainer command: completing the escalation job clears it.
     ClearEscalation,
-    /// Records the stage that `awaiting_input` resumes.
+    /// Records the asking stage's kind, which the `answer` interaction resumes when the asking job
+    /// no longer remains.
     RecordResume,
     /// Clears the recorded stage once it resumes.
     ClearResume,
@@ -315,34 +341,70 @@ impl Action {
         }
     }
 
-    /// Applies the action's counter change, if it has one, to `next`, the work item leaving `from`.
-    fn apply(self, from: JobState, next: &mut WorkItem) {
-        let c = &mut next.counters;
+    /// How the planner carries the action out.
+    pub const fn class(self) -> ActionClass {
         match self {
-            Self::CountAttempt => c.attempts += 1,
-            Self::ResetAttempts => c.attempts = 0,
-            Self::CountGateRound => c.gate_rounds += 1,
-            Self::ResetGateRounds => c.gate_rounds = 0,
-            Self::StartReviewRound => c.review_round += 1,
-            Self::ResetReviewRounds => c.review_round = 0,
-            Self::RaiseReviewCap => c.review_cap_extensions += 1,
-            Self::SetStep(step) => c.step = step,
-            Self::SetHumanRound => c.human_round = true,
-            Self::ClearHumanRound => c.human_round = false,
-            Self::ForcePlanApproval => c.plan_approval_forced = true,
-            Self::ClearForcedPlanApproval => c.plan_approval_forced = false,
-            Self::Escalate(cause) => {
-                let resume = cause.resume_state(from, c.step);
-                c.escalation = Some(Escalation { cause, resume });
+            Self::CountAttempt
+            | Self::ResetAttempts
+            | Self::CountGateRound
+            | Self::ResetGateRounds => ActionClass::JobCounter,
+            Self::StartReviewRound
+            | Self::ResetReviewRounds
+            | Self::RaiseReviewCap
+            | Self::SetStep(_)
+            | Self::SetHumanRound
+            | Self::ClearHumanRound
+            | Self::ForcePlanApproval
+            | Self::ClearForcedPlanApproval => ActionClass::ItemCounter,
+            Self::Pause | Self::SetKindPlan => ActionClass::ItemWrite,
+            Self::Escalate(_) | Self::ClearEscalation | Self::RecordResume | Self::ClearResume => {
+                ActionClass::Structural
             }
-            Self::ClearEscalation => c.escalation = None,
-            Self::RecordResume => c.resume = Some(from),
-            Self::ClearResume => c.resume = None,
-            Self::Pause => next.paused = true,
-            Self::SetKindPlan => next.kind = WorkItemKind::Plan,
-            _ => {}
+            Self::PublishArtefact
+            | Self::Assign(_)
+            | Self::ReleaseIssue
+            | Self::RecordApproval
+            | Self::AddCommentInput
+            | Self::AddAnswerInput
+            | Self::AddSteerInput
+            | Self::AddFindingsInput
+            | Self::WriteGatesInput
+            | Self::SetIssueTypePlan
+            | Self::CommentReclassification
+            | Self::PostTldr
+            | Self::PostAutoComment
+            | Self::PostApprovalPackage
+            | Self::CancelAttempt
+            | Self::KeepDiffRecord
+            | Self::OpenDraftPr
+            | Self::PrepareMerge
+            | Self::PostEscalationComment
+            | Self::MarkPrReady
+            | Self::ReRequestReview
+            | Self::WriteMergeReadyRecord
+            | Self::PostExternalStepsComment
+            | Self::CloseIssue
+            | Self::RecordDocumentedLimits
+            | Self::PrToDraft
+            | Self::ClosePrKeepBranch => ActionClass::Effect,
         }
     }
+}
+
+/// How the planner carries an [`Action`] out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActionClass {
+    /// A write to a job's counters: the kept, resumed or newly planned job's.
+    JobCounter,
+    /// A write to the work item's counters.
+    ItemCounter,
+    /// A write to the work item itself: its `paused` flag or its kind.
+    ItemWrite,
+    /// Part of the plan's shape: the escalation interaction, or the recorded resume kind.
+    Structural,
+    /// An idempotent action with I/O, planned as one `effect` plane job and run outside the
+    /// transaction, with the action's record as the commit point.
+    Effect,
 }
 
 impl fmt::Display for Action {
@@ -356,48 +418,134 @@ impl fmt::Display for Action {
     }
 }
 
-/// Where a row leads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Target {
-    /// A fixed state.
-    Fixed(JobState),
-    /// The recorded state: the escalation's resume state in `escalated`, otherwise the stage
-    /// recorded by `stage_needs_input`.
-    Resume,
-    /// The step that produced the change: `implementing` or `addressing`.
-    CurrentStep,
+named_enum! {
+    /// A lifecycle target: a row that ends or restarts the work item's work, which the lifecycle
+    /// work carries out. The planner only names it.
+    pub enum Lifecycle {
+        /// The work item is cancelled; after a hand-over the branch is kept.
+        Cancel => "cancel",
+        /// The work item is rejected at an approval and starts again from the named stage.
+        Restart => "restart",
+    }
 }
 
-/// One row of the table: (state, event, guard) → (target, actions).
+/// What a row plans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    /// A new job of this kind, with a `pipeline` edge into the item's `release`.
+    Job(JobKind),
+    /// A new interaction job of this kind, with a `pipeline` edge into the item's `release`
+    /// unless it is planned as the release job completes; `answer` and `escalation` also block
+    /// the job they suspend.
+    Interaction(InteractionKind),
+    /// A new job of the step that produced the change: `implement` or `address`.
+    CurrentStep,
+    /// No new job: the waiting job of the row's own kind is taken and runs.
+    Start,
+    /// No new job: the finished job stays, for another attempt or a decision outside the table.
+    Retry,
+    /// The job the completed interaction blocked is re-opened; when none remains, a new job of
+    /// the fallback kind is planned.
+    Resume,
+    /// No new job: the item's `release` is left to run, or to complete once unblocked.
+    Release,
+    /// No new job: the item's work is done.
+    End,
+    /// A lifecycle target, named only.
+    Lifecycle(Lifecycle),
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Job(kind) => write!(f, "job({kind})"),
+            Self::Interaction(kind) => write!(f, "interaction({kind})"),
+            Self::CurrentStep => f.write_str("current_step"),
+            Self::Start => f.write_str("start"),
+            Self::Retry => f.write_str("retry"),
+            Self::Resume => f.write_str("resume"),
+            Self::Release => f.write_str("release"),
+            Self::End => f.write_str("end"),
+            Self::Lifecycle(target) => write!(f, "lifecycle({target})"),
+        }
+    }
+}
+
+/// One row of the table: (kind, running, event, guard) → (target, actions).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
-    /// The state the row leaves.
-    pub from: JobState,
+    /// The finished job's kind.
+    pub from: Kind,
+    /// Whether an attempt of the job was running: true for an outcome of a running stage or step,
+    /// false for an event that finds the job waiting.
+    pub running: bool,
     /// The event the row takes.
     pub event: Event,
     /// The guard that must hold.
     pub guard: Guard,
-    /// Where the row leads.
+    /// What the row plans.
     pub target: Target,
     /// The row's actions, in order.
     pub actions: Vec<Action>,
 }
 
 impl Row {
-    /// The states the row may lead to, with its dynamic targets expanded: `CurrentStep` to
-    /// `implementing` and `addressing`; `Resume` to the stages from `awaiting_input`, and from
-    /// `escalated` to the stages and every cause's [`EscalationCause::resume_candidates`].
-    pub fn targets(&self) -> Vec<JobState> {
+    /// Whether the row fires as the item's release job completes: the release step's `released`
+    /// rows, a decomposed parent's `children_done` row and the rows of the `external_steps`
+    /// interaction, which only follows release. The jobs such a row plans get no edge into
+    /// `release`.
+    pub fn post_release(&self) -> bool {
+        let release = self.from == Kind::Job(JobKind::Release);
+        let completes = if self.running {
+            Event::Released
+        } else {
+            Event::ChildrenDone
+        };
+        (release && self.event == completes)
+            || self.from == Kind::Interaction(InteractionKind::ExternalSteps)
+    }
+
+    /// Whether the finished job stays after the row: on [`Target::Start`] and [`Target::Retry`],
+    /// and for the events that end an attempt rather than the job (the attempt outcomes,
+    /// `input_unusable` and `stage_needs_input`), unless the row names a lifecycle target.
+    pub fn keeps_finished(&self) -> bool {
         match self.target {
-            Target::Fixed(to) => vec![to],
-            Target::CurrentStep => vec![JobState::Implementing, JobState::Addressing],
-            Target::Resume if self.from == JobState::AwaitingInput => JobState::STAGES.to_vec(),
+            Target::Start | Target::Retry => true,
+            Target::Lifecycle(_) => false,
+            _ => matches!(
+                self.event,
+                Event::AttemptFailed
+                    | Event::AttemptThrottled
+                    | Event::ModelUnavailable
+                    | Event::AttemptCancelled
+                    | Event::InputUnusable
+                    | Event::StageNeedsInput
+            ),
+        }
+    }
+
+    /// The kinds the row may lead to, with its dynamic targets expanded: `CurrentStep` to
+    /// `implement` and `address`; `Resume` to the stages from `answer`, and from `escalation` to
+    /// the stages and every cause's [`EscalationCause::resume_candidates`]; `Start` and `Retry`
+    /// to the row's own kind, and `Release` to `release`.
+    pub fn targets(&self) -> Vec<Kind> {
+        let stages = || JobKind::STAGES.iter().copied().map(Kind::Job);
+        match self.target {
+            Target::Job(kind) => vec![Kind::Job(kind)],
+            Target::Interaction(kind) => vec![Kind::Interaction(kind)],
+            Target::CurrentStep => vec![Kind::Job(JobKind::Implement), Kind::Job(JobKind::Address)],
+            Target::Start | Target::Retry => vec![self.from],
+            Target::Release => vec![Kind::Job(JobKind::Release)],
+            Target::End | Target::Lifecycle(_) => Vec::new(),
+            Target::Resume if self.from == Kind::Interaction(InteractionKind::Answer) => {
+                stages().collect()
+            }
             Target::Resume => {
-                let mut all = JobState::STAGES.to_vec();
+                let mut all: Vec<Kind> = stages().collect();
                 for cause in EscalationCause::ALL {
-                    for &state in cause.resume_candidates() {
-                        if !all.contains(&state) {
-                            all.push(state);
+                    for kind in cause.resume_candidates() {
+                        if !all.contains(&kind) {
+                            all.push(kind);
                         }
                     }
                 }
@@ -407,125 +555,153 @@ impl Row {
     }
 }
 
-/// The result of a transition.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Transition {
-    /// The index of the matched row in [`table`].
-    pub row: usize,
-    /// The work item after the transition, with the counter actions applied.
-    pub item: WorkItem,
-    /// The matched row's actions, for the plane to carry out.
-    pub actions: &'static [Action],
-}
-
-/// Why a transition was refused.
+/// Why a plan was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TransitionError {
-    /// No row of the table has this (state, event) pair.
+pub enum PlanError {
+    /// No row of the table has this (kind, running, event) key.
     NotInTable {
-        /// The work item's state.
-        state: JobState,
+        /// The finished job's kind.
+        from: Kind,
+        /// Whether an attempt of it was running.
+        running: bool,
         /// The refused event.
         event: Event,
     },
-    /// Rows exist for the pair, but none of their guards holds.
+    /// Rows exist for the key, but none of their guards holds.
     GuardRefused {
-        /// The work item's state.
-        state: JobState,
+        /// The finished job's kind.
+        from: Kind,
+        /// Whether an attempt of it was running.
+        running: bool,
         /// The refused event.
         event: Event,
     },
-    /// The row resumes a recorded state, and the work item has none.
-    NoResumeState {
-        /// The work item's state.
-        state: JobState,
+    /// The row resumes a job, none remains, and there is no fallback kind to plan.
+    NoResumeKind {
+        /// The finished job's kind.
+        from: Kind,
         /// The refused event.
         event: Event,
+    },
+    /// The row escalates, and the escalation has no kind to resume.
+    NoEscalationResume {
+        /// The finished job's kind.
+        from: Kind,
+        /// The refused event.
+        event: Event,
+    },
+    /// A `Start` row carries an effect-class action, which it may not.
+    EffectOnStart {
+        /// The row's kind.
+        from: Kind,
+        /// The row's event.
+        event: Event,
+    },
+    /// A filed child names a dependency on itself or on a sibling that was not filed.
+    BadChildDependency {
+        /// The child's index among the filed children.
+        child: usize,
+        /// The sibling index it names.
+        sibling: usize,
     },
 }
 
-impl fmt::Display for TransitionError {
+impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mode = |running: bool| if running { "running" } else { "waiting" };
         match self {
-            Self::NotInTable { state, event } => {
-                write!(f, "no row takes event {event} in state {state}")
+            Self::NotInTable {
+                from,
+                running,
+                event,
+            } => write!(
+                f,
+                "no row takes event {event} for a {} {from} job",
+                mode(*running)
+            ),
+            Self::GuardRefused {
+                from,
+                running,
+                event,
+            } => write!(
+                f,
+                "no guard holds for event {event} for a {} {from} job",
+                mode(*running)
+            ),
+            Self::NoResumeKind { from, event } => {
+                write!(f, "event {event} for a {from} job has no job to resume")
             }
-            Self::GuardRefused { state, event } => {
-                write!(f, "no guard holds for event {event} in state {state}")
+            Self::NoEscalationResume { from, event } => {
+                write!(
+                    f,
+                    "event {event} for a {from} job escalates with no kind to resume"
+                )
             }
-            Self::NoResumeState { state, event } => {
-                write!(f, "event {event} in state {state} has no state to resume")
+            Self::EffectOnStart { from, event } => {
+                write!(f, "the start row {from} {event} carries an effect action")
+            }
+            Self::BadChildDependency { child, sibling } => {
+                write!(
+                    f,
+                    "filed child {child} depends on sibling {sibling}, which is not another filed child"
+                )
             }
         }
     }
 }
 
-impl std::error::Error for TransitionError {}
+impl std::error::Error for PlanError {}
 
 /// The whole table, built once.
 pub fn table() -> &'static [Row] {
     &TABLE
 }
 
-/// The rows, with their indices in [`table`], that take `event` in `state`; an error when there
-/// are none.
+/// The rows, with their indices in [`table`], that take `event` for a job of kind `from`, running
+/// or waiting; an error when there are none.
 pub fn rows_for(
-    state: JobState,
+    from: Kind,
+    running: bool,
     event: Event,
-) -> Result<Vec<(usize, &'static Row)>, TransitionError> {
+) -> Result<Vec<(usize, &'static Row)>, PlanError> {
     let rows: Vec<_> = table()
         .iter()
         .enumerate()
-        .filter(|(_, row)| row.from == state && row.event == event)
+        .filter(|(_, row)| row.from == from && row.running == running && row.event == event)
         .collect();
     if rows.is_empty() {
-        Err(TransitionError::NotInTable { state, event })
+        Err(PlanError::NotInTable {
+            from,
+            running,
+            event,
+        })
     } else {
         Ok(rows)
     }
 }
 
-/// Moves `item` by `event`: takes the first row of the pair whose guard holds, resolves its target
-/// and applies its counter actions to a copy of the item. `item` itself is never changed.
-pub fn transition(
-    item: &WorkItem,
+/// The row, with its index in [`table`], that takes `event` for a job of kind `from`, running or
+/// waiting, whose guard holds for `input`: the first such row.
+pub fn matched(
+    from: Kind,
+    running: bool,
     event: Event,
-    facts: &Facts,
-) -> Result<Transition, TransitionError> {
-    let state = item.state;
-    let (row, matched) = rows_for(state, event)?
+    input: &GuardInput<'_>,
+) -> Result<(usize, &'static Row), PlanError> {
+    rows_for(from, running, event)?
         .into_iter()
-        .find(|(_, row)| row.guard.holds(item, facts))
-        .ok_or(TransitionError::GuardRefused { state, event })?;
-    let to = match matched.target {
-        Target::Fixed(to) => to,
-        Target::CurrentStep => item.counters.step.state(),
-        Target::Resume if state == JobState::Escalated => item
-            .counters
-            .escalation
-            .map(|e| e.resume)
-            .ok_or(TransitionError::NoResumeState { state, event })?,
-        Target::Resume => item
-            .counters
-            .resume
-            .ok_or(TransitionError::NoResumeState { state, event })?,
-    };
-    let mut next = *item;
-    next.state = to;
-    for action in &matched.actions {
-        action.apply(state, &mut next);
-    }
-    Ok(Transition {
-        row,
-        item: next,
-        actions: &matched.actions,
-    })
+        .find(|(_, row)| row.guard.holds(input))
+        .ok_or(PlanError::GuardRefused {
+            from,
+            running,
+            event,
+        })
 }
 
 static TABLE: LazyLock<Vec<Row>> = LazyLock::new(build);
 
-/// The actions of every escalation: record it, assign the approvers and post the commands.
-fn escalate(cause: EscalationCause) -> [Action; 3] {
+/// The actions of every escalation: plan it, assign the approvers and post the commands.
+pub(super) fn escalate(cause: EscalationCause) -> [Action; 3] {
     [
         Action::Escalate(cause),
         Action::Assign(AssignReason::Escalation),
@@ -537,13 +713,20 @@ fn build() -> Vec<Row> {
     use Action as A;
     use Event as E;
     use Guard as G;
-    use JobState as S;
-    use Target::{CurrentStep, Fixed, Resume};
+    use InteractionKind as I;
+    use JobKind as J;
+    use Target::{CurrentStep, End, Interaction, Release, Resume, Retry, Start};
 
+    let job = Kind::Job;
+    let wait = Kind::Interaction;
+    let cancelled = Target::Lifecycle(Lifecycle::Cancel);
+    let rejected = Target::Lifecycle(Lifecycle::Restart);
+    let escalated = Interaction(I::Escalation);
     let mut rows = Vec::new();
-    let mut row = |from, event, guard, target, actions: &[Action]| {
+    let mut row = |from, running, event, guard, target, actions: &[Action]| {
         rows.push(Row {
             from,
+            running,
             event,
             guard,
             target,
@@ -566,153 +749,181 @@ fn build() -> Vec<Row> {
 
     // §6 "Failure, retry, cap and escalation": the attempt outcomes of every stage, and "any
     // stage | stage_needs_input".
-    for &stage in S::STAGES {
+    for &stage in J::STAGES {
+        let from = job(stage);
         row(
-            stage,
+            from,
+            true,
             E::AttemptFailed,
             G::AttemptsLeft,
-            Fixed(stage),
+            Retry,
             &[A::CountAttempt],
         );
         let exhausted = escalate(EscalationCause::AttemptsExhausted);
         let exhausted = [&[A::CountAttempt][..], &exhausted].concat();
         row(
-            stage,
+            from,
+            true,
             E::AttemptFailed,
             G::AttemptsExhausted,
-            Fixed(S::Escalated),
+            escalated,
             &exhausted,
         );
         // "`throttled` is not an attempt: the job pauses until the harness's `resets_at`."
         row(
-            stage,
+            from,
+            true,
             E::AttemptThrottled,
             G::Always,
-            Fixed(stage),
+            Retry,
             &[A::Pause],
         );
         // "`model_unavailable` escalates at once, without a retry."
         let unavailable = escalate(EscalationCause::ModelUnavailable);
         row(
-            stage,
+            from,
+            true,
             E::ModelUnavailable,
             G::Always,
-            Fixed(S::Escalated),
+            escalated,
             &unavailable,
         );
         // `cancelled` is kept distinct: it ends the work item only when the work item was
         // cancelled.
         row(
-            stage,
+            from,
+            true,
             E::AttemptCancelled,
             G::JobCancelled,
-            Fixed(S::Cancelled),
+            cancelled,
             &hand_over,
         );
         row(
-            stage,
+            from,
+            true,
             E::AttemptCancelled,
             G::JobNotCancelled,
-            Fixed(stage),
+            Retry,
             &[],
         );
         // `cancel` ends the work item whether or not an attempt is in flight.
         let cancel = [&[A::CancelAttempt][..], &hand_over].concat();
-        row(stage, E::Cancel, G::Always, Fixed(S::Cancelled), &cancel);
+        row(from, true, E::Cancel, G::Always, cancelled, &cancel);
         let needs_input = [A::RecordResume, A::Assign(AssignReason::NeedsInput)];
         row(
-            stage,
+            from,
+            true,
             E::StageNeedsInput,
             G::Always,
-            Fixed(S::AwaitingInput),
+            Interaction(I::Answer),
             &needs_input,
         );
     }
     // "A step whose input is unusable (exit 2 semantics) is not retried. [...] the job escalates."
-    for &step in S::STEPS {
+    for &step in J::STEPS {
+        let from = job(step);
         let unusable = escalate(EscalationCause::InputUnusable);
         row(
-            step,
+            from,
+            true,
             E::InputUnusable,
             G::Always,
-            Fixed(S::Escalated),
+            escalated,
             &unusable,
         );
         let cancel = [&[A::CancelAttempt][..], &hand_over].concat();
-        row(step, E::Cancel, G::Always, Fixed(S::Cancelled), &cancel);
+        row(from, true, E::Cancel, G::Always, cancelled, &cancel);
     }
     // `cancel` in the deterministic waits; there is no step to stop.
-    for wait in [S::Queued, S::AwaitingChildren, S::Merging] {
-        row(wait, E::Cancel, G::Always, Fixed(S::Cancelled), &hand_over);
+    for waiting in [J::Prepare, J::Release, J::AwaitMerged] {
+        row(
+            job(waiting),
+            false,
+            E::Cancel,
+            G::Always,
+            cancelled,
+            &hand_over,
+        );
     }
 
-    // Queue and preparation: "`queued` → `preparing` → first stage".
+    // Queue and preparation: a waiting `prepare` is taken, then its completion plans the first
+    // stage.
     row(
-        S::Queued,
+        job(J::Prepare),
+        false,
         E::Dispatch,
         G::Dispatchable,
-        Fixed(S::Preparing),
+        Start,
         &[],
     );
     row(
-        S::Preparing,
+        job(J::Prepare),
+        true,
         E::Prepared,
         G::Always,
-        Fixed(S::Analysing),
+        Target::Job(J::Analyse),
         &[A::ResetAttempts],
     );
 
     // Analysis.
+    let analyse = job(J::Analyse);
     let publish_next = [A::PublishArtefact, A::ResetAttempts];
     row(
-        S::Analysing,
+        analyse,
+        true,
         E::StageComplete,
         G::AnalysisSplit,
-        Fixed(S::Reclassifying),
+        Target::Job(J::Reclassify),
         &[A::PublishArtefact],
     );
     row(
-        S::Analysing,
+        analyse,
+        true,
         E::StageComplete,
         G::AnalysisNoSplit,
-        Fixed(S::Planning),
+        Target::Job(J::Plan),
         &publish_next,
     );
     row(
-        S::Analysing,
+        analyse,
+        true,
         E::StageComplete,
         G::KindDesign,
-        Fixed(S::Designing),
+        Target::Job(J::Design),
         &publish_next,
     );
     row(
-        S::Analysing,
+        analyse,
+        true,
         E::StageComplete,
         G::KindPlan,
-        Fixed(S::Decomposing),
+        Target::Job(J::Decompose),
         &publish_next,
     );
     row(
-        S::AwaitingInput,
+        wait(I::Answer),
+        false,
         E::Answered,
         G::TrustedAnswer,
         Resume,
         &[A::AddAnswerInput, A::ReleaseIssue, A::ClearResume],
     );
     row(
-        S::AwaitingInput,
+        wait(I::Answer),
+        false,
         E::Cancel,
         G::Always,
-        Fixed(S::Cancelled),
+        cancelled,
         &hand_over,
     );
 
-    // Re-classification (#146): set the type, change the kind, comment, dispatch decompose.
+    // Re-classification (#146): set the type, change the kind, comment, plan decompose.
     row(
-        S::Reclassifying,
+        job(J::Reclassify),
+        true,
         E::Reclassified,
         G::Always,
-        Fixed(S::Decomposing),
+        Target::Job(J::Decompose),
         &[
             A::SetIssueTypePlan,
             A::SetKindPlan,
@@ -723,122 +934,132 @@ fn build() -> Vec<Row> {
 
     // Design, and the commands "at an approval": `approve`, `changes`, `reject`.
     row(
-        S::Designing,
+        job(J::Design),
+        true,
         E::StageComplete,
         G::Always,
-        Fixed(S::AwaitingDesignApproval),
+        Interaction(I::ApproveDesign),
         &[A::PublishArtefact, A::Assign(AssignReason::Design)],
     );
     let approved_next = [A::RecordApproval, A::ReleaseIssue, A::ResetAttempts];
     let changes = [A::AddCommentInput, A::ReleaseIssue, A::ResetAttempts];
-    let design = S::AwaitingDesignApproval;
+    let design = wait(I::ApproveDesign);
     row(
         design,
+        false,
         E::Approved,
         G::ArtefactApproved,
-        Fixed(S::Decomposing),
+        Target::Job(J::Decompose),
         &approved_next,
     );
     row(
         design,
+        false,
         E::ChangesRequested,
         G::Always,
-        Fixed(S::Designing),
+        Target::Job(J::Design),
         &changes,
     );
     row(
         design,
+        false,
         E::Reject,
         G::Always,
-        Fixed(S::Rejected),
+        rejected,
         &[A::ReleaseIssue],
     );
-    row(
-        design,
-        E::Cancel,
-        G::Always,
-        Fixed(S::Cancelled),
-        &hand_over,
-    );
+    row(design, false, E::Cancel, G::Always, cancelled, &hand_over);
 
     // Decompose: "A decomposition always goes to a human."
-    let decomposition = S::AwaitingDecompositionApproval;
+    let decomposition = wait(I::ApproveDecomposition);
     row(
-        S::Decomposing,
+        job(J::Decompose),
+        true,
         E::StageComplete,
         G::Always,
-        Fixed(decomposition),
+        Interaction(I::ApproveDecomposition),
         &[A::PublishArtefact, A::Assign(AssignReason::Decomposition)],
     );
     row(
         decomposition,
+        false,
         E::Approved,
         G::ArtefactApproved,
-        Fixed(S::FilingChildren),
+        Target::Job(J::FileChildren),
         &[A::RecordApproval, A::ReleaseIssue],
     );
     row(
         decomposition,
+        false,
         E::ChangesRequested,
         G::Always,
-        Fixed(S::Decomposing),
+        Target::Job(J::Decompose),
         &changes,
     );
     row(
         decomposition,
+        false,
         E::Reject,
         G::Always,
-        Fixed(S::Rejected),
+        rejected,
         &[A::ReleaseIssue],
     );
     row(
         decomposition,
+        false,
         E::Cancel,
         G::Always,
-        Fixed(S::Cancelled),
+        cancelled,
         &hand_over,
     );
     // "`filing_children` refuses to file a child under a parent whose type is neither `Plan` nor
-    // `Design`, and escalates instead"; "`awaiting_children`: done when every child is done".
+    // `Design`, and escalates instead"; the parent's release waits on every child's release and
+    // completes, without running the release step, once they are all done.
     row(
-        S::FilingChildren,
+        job(J::FileChildren),
+        true,
         E::ChildrenFiled,
         G::Always,
-        Fixed(S::AwaitingChildren),
+        Release,
         &[],
     );
     let refused = escalate(EscalationCause::ParentTypeRefused);
     row(
-        S::FilingChildren,
+        job(J::FileChildren),
+        true,
         E::ParentTypeRefused,
         G::Always,
-        Fixed(S::Escalated),
+        escalated,
         &refused,
     );
     row(
-        S::AwaitingChildren,
+        job(J::Release),
+        false,
         E::ChildrenDone,
         G::Always,
-        Fixed(S::Done),
+        End,
         &[A::ReleaseIssue, A::CloseIssue],
     );
 
     // Plan: "`planning` → `plan_floor` → `assessing` → `deciding` → `awaiting_plan_approval` or
-    // `implementing`". The plan mode skips states: `human` goes from `planning` straight to
-    // `awaiting_plan_approval` with the package, and `dangerously-auto` from `plan_floor` straight
-    // to `deciding`, with no assessment.
+    // `implementing`". The plan mode skips jobs: `human` goes from `plan` straight to the
+    // `approve_plan` interaction with the package, and `dangerously-auto` from `plan_floor`
+    // straight to `decide_plan`, with no assessment.
+    let plan = job(J::Plan);
     row(
-        S::Planning,
+        plan,
+        true,
         E::StageComplete,
         G::PlanFloorRuns,
-        Fixed(S::PlanFloor),
+        Target::Job(J::PlanFloor),
         &[A::PublishArtefact],
     );
     row(
-        S::Planning,
+        plan,
+        true,
         E::StageComplete,
         G::PlanModeHuman,
-        Fixed(S::AwaitingPlanApproval),
+        Interaction(I::ApprovePlan),
         &[
             A::PublishArtefact,
             A::PostTldr,
@@ -847,45 +1068,50 @@ fn build() -> Vec<Row> {
         ],
     );
     row(
-        S::PlanFloor,
+        job(J::PlanFloor),
+        true,
         E::FloorRecorded,
         G::PlanAssessed,
-        Fixed(S::Assessing),
+        Target::Job(J::Assess),
         &[A::PostTldr, A::ResetAttempts],
     );
     row(
-        S::PlanFloor,
+        job(J::PlanFloor),
+        true,
         E::FloorRecorded,
         G::PlanFloorOnly,
-        Fixed(S::Deciding),
+        Target::Job(J::DecidePlan),
         &[A::PostTldr, A::ResetAttempts],
     );
     row(
-        S::Assessing,
+        job(J::Assess),
+        true,
         E::StageComplete,
         G::Always,
-        Fixed(S::Deciding),
+        Target::Job(J::DecidePlan),
         &[A::PublishArtefact],
     );
     let auto = [&[A::PostAutoComment][..], &plan_implement].concat();
     row(
-        S::Deciding,
+        job(J::DecidePlan),
+        true,
         E::Decided,
         G::DecisionAuto,
-        Fixed(S::Implementing),
+        Target::Job(J::Implement),
         &auto,
     );
     row(
-        S::Deciding,
+        job(J::DecidePlan),
+        true,
         E::Decided,
         G::DecisionHuman,
-        Fixed(S::AwaitingPlanApproval),
+        Interaction(I::ApprovePlan),
         &[
             A::PostApprovalPackage,
             A::Assign(AssignReason::PlanApproval),
         ],
     );
-    let plan = S::AwaitingPlanApproval;
+    let approval = wait(I::ApprovePlan);
     let approve_plan = [
         &[
             A::RecordApproval,
@@ -896,66 +1122,73 @@ fn build() -> Vec<Row> {
     ]
     .concat();
     row(
-        plan,
+        approval,
+        false,
         E::Approved,
         G::PlanApproved,
-        Fixed(S::Implementing),
+        Target::Job(J::Implement),
         &approve_plan,
     );
     row(
-        plan,
+        approval,
+        false,
         E::ChangesRequested,
         G::Always,
-        Fixed(S::Planning),
+        Target::Job(J::Plan),
         &changes,
     );
     row(
-        plan,
+        approval,
+        false,
         E::Reject,
         G::Always,
-        Fixed(S::Rejected),
+        rejected,
         &[A::ReleaseIssue],
     );
-    row(plan, E::Cancel, G::Always, Fixed(S::Cancelled), &hand_over);
+    row(approval, false, E::Cancel, G::Always, cancelled, &hand_over);
 
     // "`implementing` … `ready` | `veto` | before implement finishes"; read as before the first
     // push, since after it the PR exists and a veto is a rejection at PR approval.
     for from in [
-        S::Implementing,
-        S::Committing,
-        S::Gating,
-        S::SummarisingGates,
-        S::Pushing,
+        J::Implement,
+        J::Commit,
+        J::Gates,
+        J::SummariseGates,
+        J::Push,
     ] {
         row(
-            from,
+            job(from),
+            true,
             E::Veto,
             G::NotYetPushed,
-            Fixed(plan),
+            Interaction(I::ApprovePlan),
             &[A::CancelAttempt, A::Assign(AssignReason::PlanApproval)],
         );
     }
 
     // Implement, commit, gate and push: "`implementing` or `addressing` → `committing`".
     row(
-        S::Implementing,
+        job(J::Implement),
+        true,
         E::StageComplete,
         G::Always,
-        Fixed(S::Committing),
+        Target::Job(J::Commit),
         &[],
     );
     row(
-        S::Addressing,
+        job(J::Address),
+        true,
         E::StageComplete,
         G::Always,
-        Fixed(S::Committing),
+        Target::Job(J::Commit),
         &[],
     );
     row(
-        S::Committing,
+        job(J::Commit),
+        true,
         E::Committed,
         G::Always,
-        Fixed(S::Gating),
+        Target::Job(J::Gates),
         &[],
     );
     let footprint = [
@@ -964,24 +1197,28 @@ fn build() -> Vec<Row> {
     ]
     .concat();
     row(
-        S::Committing,
+        job(J::Commit),
+        true,
         E::OutOfFootprint,
         G::Always,
-        Fixed(S::Escalated),
+        escalated,
         &footprint,
     );
+    let gates = job(J::Gates);
     row(
-        S::Gating,
+        gates,
+        true,
         E::GatesFailed,
         G::GateRoundsLeft,
         CurrentStep,
         &[A::CountGateRound, A::WriteGatesInput, A::ResetAttempts],
     );
     row(
-        S::Gating,
+        gates,
+        true,
         E::GatesFailed,
         G::GateRoundsLeftSummarised,
-        Fixed(S::SummarisingGates),
+        Target::Job(J::SummariseGates),
         &[A::CountGateRound, A::ResetAttempts],
     );
     let gate_cap = [
@@ -990,57 +1227,71 @@ fn build() -> Vec<Row> {
     ]
     .concat();
     row(
-        S::Gating,
+        gates,
+        true,
         E::GatesFailed,
         G::GateRoundsExhausted,
-        Fixed(S::Escalated),
+        escalated,
         &gate_cap,
     );
-    row(S::Gating, E::GatesPassed, G::Always, Fixed(S::Pushing), &[]);
+    row(
+        gates,
+        true,
+        E::GatesPassed,
+        G::Always,
+        Target::Job(J::Push),
+        &[],
+    );
     // "`summarising_gates` → `implementing`", back to the step that produced the change.
     row(
-        S::SummarisingGates,
+        job(J::SummariseGates),
+        true,
         E::StageComplete,
         G::Always,
         CurrentStep,
         &[A::WriteGatesInput, A::ResetAttempts],
     );
+    let push = job(J::Push);
     row(
-        S::Pushing,
+        push,
+        true,
         E::Pushed,
         G::NotYetPushed,
-        Fixed(S::Reviewing),
+        Target::Job(J::Review),
         &[A::OpenDraftPr, A::StartReviewRound, A::ResetAttempts],
     );
-    // A later push starts review round n + 1, or returns a human-requested round to `ready`.
+    // A later push starts review round n + 1, or returns a human-requested round to `review_pr`.
     row(
-        S::Pushing,
+        push,
+        true,
         E::Pushed,
         G::AgentRoundPush,
-        Fixed(S::Reviewing),
+        Target::Job(J::Review),
         &[A::StartReviewRound, A::ResetAttempts],
     );
     row(
-        S::Pushing,
+        push,
+        true,
         E::Pushed,
         G::HumanRoundPush,
-        Fixed(S::Ready),
+        Interaction(I::ReviewPr),
         &[A::ReRequestReview, A::ClearHumanRound],
     );
     // "`pushing` (behind, with conflict) → `implementing` (conflict mode) → `committing`".
     let conflict = [&[A::PrepareMerge][..], &new_implement].concat();
     row(
-        S::Pushing,
+        push,
+        true,
         E::PushConflict,
         G::Always,
-        Fixed(S::Implementing),
+        Target::Job(J::Implement),
         &conflict,
     );
 
     // Review: "Only `blocker` and `major` findings continue the loop." Under landing `human` a
-    // passed review goes straight to `ready`: no landing floor, stage or decision runs, and the
-    // ready-for-review comment that `mark_pr_ready` posts is the change's package record.
-    let review = S::Reviewing;
+    // passed review goes straight to `review_pr`: no landing floor, stage or decision runs, and
+    // the ready-for-review comment that `mark_pr_ready` posts is the change's package record.
+    let review = job(J::Review);
     let changes_required = E::VerdictChangesRequired;
     let ready = [
         A::PublishArtefact,
@@ -1049,24 +1300,27 @@ fn build() -> Vec<Row> {
     ];
     row(
         review,
+        true,
         E::VerdictPass,
         G::LandingFloorRuns,
-        Fixed(S::LandingFloor),
+        Target::Job(J::LandingFloor),
         &[A::PublishArtefact],
     );
     row(
         review,
+        true,
         E::VerdictPass,
         G::LandingModeHuman,
-        Fixed(S::Ready),
+        Interaction(I::ReviewPr),
         &ready,
     );
     let address = [&[A::PublishArtefact][..], &new_address].concat();
     row(
         review,
+        true,
         changes_required,
         G::ReviewRoundsLeft,
-        Fixed(S::Addressing),
+        Target::Job(J::Address),
         &address,
     );
     let cap = [
@@ -1076,155 +1330,170 @@ fn build() -> Vec<Row> {
     .concat();
     row(
         review,
+        true,
         changes_required,
         G::ReviewCapReached,
-        Fixed(S::Escalated),
+        escalated,
         &cap,
     );
     row(
         review,
+        true,
         changes_required,
         G::NoBlockingFindings,
-        Fixed(S::LandingFloor),
+        Target::Job(J::LandingFloor),
         &[A::PublishArtefact],
     );
     row(
         review,
+        true,
         changes_required,
         G::NoBlockingFindingsLandingHuman,
-        Fixed(S::Ready),
+        Interaction(I::ReviewPr),
         &ready,
     );
 
     // Landing: "`landing_floor` → `landing_judging` → `landing_deciding` → `ready`". Landing
-    // `human` never enters these states, and `dangerously-auto` goes from `landing_floor` straight
-    // to `landing_deciding`, with no landing stage.
+    // `human` never plans these jobs, and `dangerously-auto` goes from `landing_floor` straight
+    // to `decide_landing`, with no landing stage.
     row(
-        S::LandingFloor,
+        job(J::LandingFloor),
+        true,
         E::FloorRecorded,
         G::LandingAssessed,
-        Fixed(S::LandingJudging),
+        Target::Job(J::LandingJudge),
         &[A::ResetAttempts],
     );
     row(
-        S::LandingFloor,
+        job(J::LandingFloor),
+        true,
         E::FloorRecorded,
         G::LandingFloorOnly,
-        Fixed(S::LandingDeciding),
+        Target::Job(J::DecideLanding),
         &[],
     );
     row(
-        S::LandingJudging,
+        job(J::LandingJudge),
+        true,
         E::StageComplete,
         G::Always,
-        Fixed(S::LandingDeciding),
+        Target::Job(J::DecideLanding),
         &[A::PublishArtefact],
     );
     row(
-        S::LandingDeciding,
+        job(J::DecideLanding),
+        true,
         E::Decided,
         G::Always,
-        Fixed(S::Ready),
+        Interaction(I::ReviewPr),
         &[A::MarkPrReady, A::Assign(AssignReason::Review)],
     );
 
     // Ready, merge and release.
+    let ready_pr = wait(I::ReviewPr);
     let human_round = [&[A::SetHumanRound][..], &new_address].concat();
     row(
-        S::Ready,
+        ready_pr,
+        false,
         E::ReviewChangesRequested,
         G::Always,
-        Fixed(S::Addressing),
+        Target::Job(J::Address),
         &human_round,
     );
     row(
-        S::Ready,
+        ready_pr,
+        false,
         E::PrApproved,
         G::MergeReady,
-        Fixed(S::Merging),
+        Target::Job(J::AwaitMerged),
         &[A::WriteMergeReadyRecord],
     );
+    row(ready_pr, false, E::Cancel, G::Always, cancelled, &hand_over);
+    let merging = job(J::AwaitMerged);
     row(
-        S::Ready,
-        E::Cancel,
-        G::Always,
-        Fixed(S::Cancelled),
-        &hand_over,
-    );
-    row(
-        S::Merging,
+        merging,
+        false,
         E::Merged,
         G::MergedHeadMatches,
-        Fixed(S::Releasing),
+        Release,
         &[],
     );
     // A PR merged at another head than the recorded one: the merge cannot be undone, so a
-    // person checks it and `continue` resumes `releasing`.
+    // person checks it and `continue` resumes `release`.
     let mismatch = escalate(EscalationCause::MergedHeadMismatch);
     row(
-        S::Merging,
+        merging,
+        false,
         E::Merged,
         G::MergedHeadDiffers,
-        Fixed(S::Escalated),
+        escalated,
         &mismatch,
     );
-    row(S::Merging, E::HeadMoved, G::Always, Fixed(S::Ready), &[]);
+    row(
+        merging,
+        false,
+        E::HeadMoved,
+        G::Always,
+        Interaction(I::ReviewPr),
+        &[],
+    );
     let merge_refused = escalate(EscalationCause::MergeRefused);
     row(
-        S::Merging,
+        merging,
+        false,
         E::MergeRefused,
         G::Always,
-        Fixed(S::Escalated),
+        escalated,
         &merge_refused,
     );
+    let release = job(J::Release);
     row(
-        S::Releasing,
+        release,
+        true,
         E::Released,
         G::NoExternalSteps,
-        Fixed(S::Done),
+        End,
         &[A::ReleaseIssue, A::CloseIssue],
     );
     row(
-        S::Releasing,
+        release,
+        true,
         E::Released,
         G::ExternalSteps,
-        Fixed(S::AwaitingExternalSteps),
+        Interaction(I::ExternalSteps),
         &[
             A::ReleaseIssue,
             A::PostExternalStepsComment,
             A::Assign(AssignReason::ExternalSteps),
         ],
     );
-    let external = S::AwaitingExternalSteps;
+    let external = wait(I::ExternalSteps);
     row(
         external,
+        false,
         E::ExternalStepsDone,
         G::Always,
-        Fixed(S::Done),
+        End,
         &[A::ReleaseIssue, A::CloseIssue],
     );
-    row(
-        external,
-        E::Cancel,
-        G::Always,
-        Fixed(S::Cancelled),
-        &hand_over,
-    );
+    row(external, false, E::Cancel, G::Always, cancelled, &hand_over);
 
     // The commands "in `escalated`" (§6), decision 6, N2 and N3.
-    let esc = S::Escalated;
+    let esc = wait(I::Escalation);
     let leave = [A::ClearEscalation, A::ReleaseIssue];
     let fresh = [A::ResetAttempts, A::ResetGateRounds];
     let steer = [&[A::ResetReviewRounds, A::AddSteerInput][..], &leave].concat();
     row(
         esc,
+        false,
         E::Steer,
         G::EscalatedByReviewCap,
-        Fixed(S::Addressing),
+        Target::Job(J::Address),
         &[&steer[..], &new_address].concat(),
     );
     row(
         esc,
+        false,
         E::Steer,
         G::EscalatedOtherwise,
         Resume,
@@ -1233,33 +1502,37 @@ fn build() -> Vec<Row> {
     let raise = [&[A::RaiseReviewCap][..], &leave, &new_address].concat();
     row(
         esc,
+        false,
         E::Continue,
         G::EscalatedByReviewCap,
-        Fixed(S::Addressing),
+        Target::Job(J::Address),
         &raise,
     );
     row(
         esc,
+        false,
         E::Continue,
         G::EscalatedOtherwise,
         Resume,
         &[&leave[..], &fresh].concat(),
     );
     // `accept` lands the change as it stands: through the landing floor, or under landing `human`
-    // straight to `ready`.
+    // straight to `review_pr`.
     let accept = [&[A::RecordDocumentedLimits][..], &leave].concat();
     row(
         esc,
+        false,
         E::Accept,
         G::ReviewCapAcceptedFloor,
-        Fixed(S::LandingFloor),
+        Target::Job(J::LandingFloor),
         &accept,
     );
     row(
         esc,
+        false,
         E::Accept,
         G::ReviewCapAcceptedHuman,
-        Fixed(S::Ready),
+        Interaction(I::ReviewPr),
         &[
             &accept[..],
             &[A::MarkPrReady, A::Assign(AssignReason::Review)],
@@ -1280,24 +1553,40 @@ fn build() -> Vec<Row> {
     .concat();
     // Only implementation work items plan, so `replan` is refused for the other kinds. It is
     // refused too once the PR has merged at another head: the merge cannot be undone.
-    row(esc, E::Replan, G::Replannable, Fixed(S::Planning), &replan);
     row(
         esc,
+        false,
+        E::Replan,
+        G::Replannable,
+        Target::Job(J::Plan),
+        &replan,
+    );
+    row(
+        esc,
+        false,
         E::Cancel,
         G::Always,
-        Fixed(S::Cancelled),
+        cancelled,
         &[&[A::ClearEscalation][..], &hand_over].concat(),
     );
 
+    debug_assert!(
+        rows.iter()
+            .filter(|row| row.target == Start)
+            .all(|row| row.actions.iter().all(|a| a.class() != ActionClass::Effect)),
+        "a start row carries an effect action"
+    );
     rows
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Guard, rows_for, table};
+    use super::{Action, ActionClass, Guard, GuardInput, Row, Target, rows_for, table};
     use crate::job::{
-        Counters, Escalation, EscalationCause, Event, Facts, JobState, Step, WorkItem, WorkItemKind,
+        EscalationCause, Event, Facts, InteractionKind, ItemCounters, JobCounters, JobKind, Step,
+        WorkItem, WorkItemKind,
     };
+    use crate::queue::{Kind, Retries};
     use crate::records::Mode;
 
     /// A small deterministic generator, so the overlap check samples the same inputs every run.
@@ -1324,16 +1613,33 @@ mod tests {
         Mode::ALL[rng.below(Mode::ALL.len() as u64) as usize]
     }
 
-    fn sample(rng: &mut XorShift) -> (WorkItem, Facts) {
+    /// One sampled guard input, owned.
+    struct Sample {
+        item: WorkItem,
+        job: JobCounters,
+        escalation: Option<EscalationCause>,
+        facts: Facts,
+    }
+
+    impl Sample {
+        fn input(&self) -> GuardInput<'_> {
+            GuardInput {
+                item: &self.item,
+                job: self.job,
+                retries: Retries::default(),
+                escalation: self.escalation,
+                facts: &self.facts,
+            }
+        }
+    }
+
+    fn sample(rng: &mut XorShift) -> Sample {
         let causes = EscalationCause::ALL;
         let escalation = rng.below(causes.len() as u64 + 1) as usize;
         let item = WorkItem {
             kind: WorkItemKind::ALL[rng.below(3) as usize],
-            state: JobState::Queued,
             paused: rng.flag(),
-            counters: Counters {
-                attempts: rng.below(4),
-                gate_rounds: rng.below(4),
+            counters: ItemCounters {
                 review_round: rng.below(6),
                 review_cap_extensions: rng.below(2),
                 step: if rng.flag() {
@@ -1343,12 +1649,12 @@ mod tests {
                 },
                 human_round: rng.flag(),
                 plan_approval_forced: rng.flag(),
-                escalation: causes.get(escalation).map(|&cause| Escalation {
-                    cause,
-                    resume: JobState::Analysing,
-                }),
                 resume: None,
             },
+        };
+        let job = JobCounters {
+            attempts: rng.below(4),
+            gate_rounds: rng.below(4),
         };
         let facts = Facts {
             review_max_rounds: rng.below(4) + 1,
@@ -1368,70 +1674,95 @@ mod tests {
             external_steps: rng.flag(),
             item_cancelled: rng.flag(),
         };
-        (item, facts)
+        Sample {
+            item,
+            job,
+            escalation: causes.get(escalation).copied(),
+            facts,
+        }
+    }
+
+    fn same_key(a: &Row, b: &Row) -> bool {
+        a.from == b.from && a.running == b.running && a.event == b.event
     }
 
     #[test]
-    fn guards_of_one_pair_never_overlap() {
+    fn guards_of_one_key_never_overlap() {
         let rows = table();
-        let mut pairs: Vec<Vec<Guard>> = Vec::new();
+        let mut keys: Vec<Vec<Guard>> = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            let same = |other: &&super::Row| other.from == row.from && other.event == row.event;
-            if rows[..i].iter().any(|r| same(&r)) {
+            if rows[..i].iter().any(|r| same_key(r, row)) {
                 continue;
             }
-            let guards: Vec<_> = rows.iter().filter(same).map(|r| r.guard).collect();
+            let guards: Vec<_> = rows
+                .iter()
+                .filter(|r| same_key(r, row))
+                .map(|r| r.guard)
+                .collect();
             if guards.len() > 1 {
-                pairs.push(guards);
+                keys.push(guards);
             }
         }
-        assert!(!pairs.is_empty());
+        assert!(!keys.is_empty());
         let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
         for _ in 0..20_000 {
-            let (item, facts) = sample(&mut rng);
-            for guards in &pairs {
-                let holding = guards.iter().filter(|g| g.holds(&item, &facts)).count();
-                assert!(holding <= 1, "{guards:?} overlap for {item:?} {facts:?}");
+            let sample = sample(&mut rng);
+            let input = sample.input();
+            for guards in &keys {
+                let holding = guards.iter().filter(|g| g.holds(&input)).count();
+                assert!(holding <= 1, "{guards:?} overlap for {input:?}");
             }
         }
     }
 
-    /// When, apart from the modes, one guard of a split pair must hold.
-    type Condition = fn(&WorkItem, &Facts) -> bool;
+    /// When, apart from the modes, one guard of a split key must hold.
+    type Condition = fn(&GuardInput<'_>) -> bool;
 
-    /// A (state, event) pair the modes split, with its guards and its [`Condition`].
-    type Split = (JobState, Event, Vec<Guard>, Condition);
+    /// A (kind, running, event) key the modes split, with its guards and its [`Condition`].
+    type Split = (Kind, bool, Event, Vec<Guard>, Condition);
 
-    /// The (state, event) pairs the modes split, with the guards of each and the condition, apart
-    /// from the modes, under which one of them must hold.
+    /// The keys the modes split, with the guards of each and the condition, apart from the
+    /// modes, under which one of them must hold.
     fn mode_splits() -> Vec<Split> {
-        let always: Condition = |_, _| true;
-        let plan_floor: Condition = |_, f| f.plan_mode != Mode::Human;
-        let landing_floor: Condition = |_, f| f.landing_mode != Mode::Human;
-        let no_blocking: Condition = |_, f| !f.blocking_findings_open;
-        let by_review_cap: Condition = |item, _| {
-            item.counters
-                .escalation
-                .is_some_and(|e| e.cause == EscalationCause::ReviewCap)
-        };
-        let pairs = [
-            (JobState::Planning, Event::StageComplete, always),
+        let always: Condition = |_| true;
+        let plan_floor: Condition = |i| i.facts.plan_mode != Mode::Human;
+        let landing_floor: Condition = |i| i.facts.landing_mode != Mode::Human;
+        let no_blocking: Condition = |i| !i.facts.blocking_findings_open;
+        let by_review_cap: Condition = |i| i.escalation == Some(EscalationCause::ReviewCap);
+        let job = Kind::Job;
+        let keys = [
+            (job(JobKind::Plan), true, Event::StageComplete, always),
             // Under `human` the plan never reaches the floor, so neither guard holds there.
-            (JobState::PlanFloor, Event::FloorRecorded, plan_floor),
-            (JobState::Reviewing, Event::VerdictPass, always),
             (
-                JobState::Reviewing,
+                job(JobKind::PlanFloor),
+                true,
+                Event::FloorRecorded,
+                plan_floor,
+            ),
+            (job(JobKind::Review), true, Event::VerdictPass, always),
+            (
+                job(JobKind::Review),
+                true,
                 Event::VerdictChangesRequired,
                 no_blocking,
             ),
-            (JobState::Escalated, Event::Accept, by_review_cap),
-            (JobState::LandingFloor, Event::FloorRecorded, landing_floor),
+            (
+                Kind::Interaction(InteractionKind::Escalation),
+                false,
+                Event::Accept,
+                by_review_cap,
+            ),
+            (
+                job(JobKind::LandingFloor),
+                true,
+                Event::FloorRecorded,
+                landing_floor,
+            ),
         ];
-        pairs
-            .into_iter()
-            .map(|(from, event, condition)| {
-                let guards = rows_for(from, event)
-                    .expect("a pair of the table")
+        keys.into_iter()
+            .map(|(from, running, event, condition)| {
+                let guards = rows_for(from, running, event)
+                    .expect("a key of the table")
                     .into_iter()
                     .map(|(_, row)| row.guard)
                     .filter(|guard| {
@@ -1440,7 +1771,7 @@ mod tests {
                         !matches!(guard, Guard::ReviewRoundsLeft | Guard::ReviewCapReached)
                     })
                     .collect();
-                (from, event, guards, condition)
+                (from, running, event, guards, condition)
             })
             .collect()
     }
@@ -1449,35 +1780,33 @@ mod tests {
     fn mode_guard_pairs_are_exhaustive() {
         let splits = mode_splits();
         let mut rng = XorShift(0x2545_f491_4f6c_dd1d);
+        let escalation = Kind::Interaction(InteractionKind::Escalation);
         for plan_mode in Mode::ALL {
             for landing_mode in Mode::ALL {
                 for _ in 0..2000 {
-                    let (item, mut facts) = sample(&mut rng);
-                    facts.plan_mode = plan_mode;
-                    facts.landing_mode = landing_mode;
-                    for (from, event, guards, condition) in &splits {
-                        let holding: Vec<_> =
-                            guards.iter().filter(|g| g.holds(&item, &facts)).collect();
-                        let expected = usize::from(condition(&item, &facts));
+                    let mut sample = sample(&mut rng);
+                    sample.facts.plan_mode = plan_mode;
+                    sample.facts.landing_mode = landing_mode;
+                    let input = sample.input();
+                    for (from, _, event, guards, condition) in &splits {
+                        let holding: Vec<_> = guards.iter().filter(|g| g.holds(&input)).collect();
+                        let expected = usize::from(condition(&input));
                         assert_eq!(
                             holding.len(),
                             expected,
                             "{from} {event} {plan_mode:?}/{landing_mode:?}: {holding:?} for \
-                             {item:?} {facts:?}"
+                             {input:?}"
                         );
                     }
                     // At the review cap, `steer` and `continue` hold whatever the modes are.
-                    let by_review_cap = item
-                        .counters
-                        .escalation
-                        .is_some_and(|e| e.cause == EscalationCause::ReviewCap);
+                    let by_review_cap = input.escalation == Some(EscalationCause::ReviewCap);
                     for event in [Event::Steer, Event::Continue] {
-                        let rows = rows_for(JobState::Escalated, event).expect("a pair");
+                        let rows = rows_for(escalation, false, event).expect("a key");
                         let cap_rows = rows
                             .iter()
                             .filter(|(_, row)| row.guard == Guard::EscalatedByReviewCap);
                         for (_, row) in cap_rows {
-                            assert_eq!(row.guard.holds(&item, &facts), by_review_cap, "{event}");
+                            assert_eq!(row.guard.holds(&input), by_review_cap, "{event}");
                         }
                     }
                 }
@@ -1489,11 +1818,11 @@ mod tests {
     fn rows_are_unique() {
         let rows = table();
         for (i, row) in rows.iter().enumerate() {
-            let key = (row.from, row.event, row.guard);
+            let key = (row.from, row.running, row.event, row.guard);
             assert!(
                 rows[i + 1..]
                     .iter()
-                    .all(|r| (r.from, r.event, r.guard) != key),
+                    .all(|r| (r.from, r.running, r.event, r.guard) != key),
                 "duplicate row {key:?}"
             );
         }
@@ -1502,12 +1831,13 @@ mod tests {
     #[test]
     fn entering_a_stage_resets_attempts() {
         for row in table() {
-            if row.from == JobState::AwaitingInput {
+            if row.from == Kind::Interaction(InteractionKind::Answer) {
                 // Resumes the same stage: the answer is not an attempt, and the count stands.
                 continue;
             }
             for to in row.targets() {
-                if to.is_stage() && to != row.from {
+                let stage = matches!(to, Kind::Job(kind) if kind.is_stage());
+                if stage && to != row.from {
                     assert!(row.actions.contains(&Action::ResetAttempts), "{row:?}");
                 }
             }
@@ -1517,16 +1847,17 @@ mod tests {
     #[test]
     fn entering_a_step_from_outside_the_gate_loop_resets_gate_rounds() {
         let gate_loop = [
-            JobState::Gating,
-            JobState::SummarisingGates,
-            JobState::AwaitingInput,
+            Kind::Job(JobKind::Gates),
+            Kind::Job(JobKind::SummariseGates),
+            Kind::Interaction(InteractionKind::Answer),
         ];
+        let steps = [Kind::Job(JobKind::Implement), Kind::Job(JobKind::Address)];
         for row in table() {
             if gate_loop.contains(&row.from) {
                 continue;
             }
             for to in row.targets() {
-                if matches!(to, JobState::Implementing | JobState::Addressing) && to != row.from {
+                if steps.contains(&to) && to != row.from {
                     assert!(row.actions.contains(&Action::ResetGateRounds), "{row:?}");
                 }
             }
@@ -1538,6 +1869,7 @@ mod tests {
         let mut names: Vec<_> = table()
             .iter()
             .flat_map(|row| row.actions.iter().map(|a| a.to_string()))
+            .chain(table().iter().map(|row| row.target.to_string()))
             .collect();
         names.sort();
         names.dedup();
@@ -1548,5 +1880,50 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn no_row_targets_its_own_kind() {
+        for row in table() {
+            let own = match row.target {
+                Target::Job(kind) => row.from == Kind::Job(kind),
+                Target::Interaction(kind) => row.from == Kind::Interaction(kind),
+                _ => false,
+            };
+            assert!(!own, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn start_rows_wait_and_carry_no_effects() {
+        let starts: Vec<_> = table()
+            .iter()
+            .filter(|row| row.target == Target::Start)
+            .collect();
+        assert!(!starts.is_empty());
+        for row in starts {
+            assert!(!row.running, "{row:?}");
+            assert!(
+                row.actions.iter().all(|a| a.class() != ActionClass::Effect),
+                "{row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_release_rows_are_exactly_the_release_completions() {
+        let release = Kind::Job(JobKind::Release);
+        let external = Kind::Interaction(InteractionKind::ExternalSteps);
+        for row in table() {
+            let completion = matches!(
+                (row.running, row.event),
+                (true, Event::Released) | (false, Event::ChildrenDone)
+            );
+            let expected = (row.from == release && completion) || row.from == external;
+            assert_eq!(row.post_release(), expected, "{row:?}");
+        }
+        let count = table().iter().filter(|row| row.post_release()).count();
+        // Two `released` rows, the `children_done` row, and `external_steps_done` and `cancel`.
+        assert_eq!(count, 5);
     }
 }
