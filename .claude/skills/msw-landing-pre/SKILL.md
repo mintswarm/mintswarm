@@ -1,0 +1,19 @@
+---
+name: msw-landing-pre
+description: "Prepare a mintswarm landing: collect the landing facts and ancestor decisions, run the landing floor from a base-ref copy and lay out the landing stage's inputs. Use once review passes and the last round is kept."
+allowed-tools: Bash(bash .claude/skills/msw-landing-pre/landing-pre.sh *)
+---
+
+# msw-landing-pre
+
+Run:
+
+```
+bash .claude/skills/msw-landing-pre/landing-pre.sh ISSUE SLUG
+```
+
+Steps 2 and 3 of the landing sequence in the docstring of `.mintswarm/dogfood/landing/decision.py`: exits 3, a wait and not a refusal, while a CI check is pending; writes `inputs/diff.patch` and `inputs/vcs.json` at the merge base; takes the approver and the approval time from the latest keeper `plan approved` record; runs `collect-facts.py fetch`, `tool landing-facts assemble` and the ancestor decisions; runs the landing floor from a base-ref copy; lays out the kept rounds and the approved plan; and records the head in `.mintswarm/job/landing-head`. Then run the landing stage and msw-landing-post.
+
+**Refusals:** `no-plan-approval`, `no-job-dir`, `pr-not-found`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+
+Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.

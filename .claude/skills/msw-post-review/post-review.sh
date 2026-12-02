@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# post-review.sh ISSUE SLUG ROUND [--no-address] : publishes the saved review round as the
+#   `Review round N` artefact, posts it on the PR as a bee review once (skipped when a review
+#   already names the round), posts its PATH:LINE findings inline, and keeps the round.
+#   Pass --no-address for the last round before landing.
+# Refuses round-mismatch unless outputs/review.md is that round; no-job-dir; pr-not-found.
+set -euo pipefail
+# shellcheck source=../msw-new-job/common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
+
+[ "$#" -eq 3 ] || [ "$#" -eq 4 ] || msw_fail "usage: post-review.sh ISSUE SLUG ROUND [--no-address]"
+issue="$1" slug="$2" round="$3"
+keep=()
+if [ "$#" -eq 4 ]; then
+    [ "$4" = "--no-address" ] || msw_fail "unknown option $4"
+    keep=(--no-address)
+fi
+job="$(msw_job_dir "$issue" "$slug")"
+review="$job/outputs/review.md"
+first="$(head -1 "$review" 2>/dev/null || true)"
+case "$first" in
+"# Review round $round:"*) ;;
+*) msw_refuse round-mismatch "$review is not review round $round (${first:0:60})" ;;
+esac
+pr="$(msw_pr "$issue" "$slug")"
+[ -n "$pr" ] || msw_refuse pr-not-found "no PR has the head branch mintswarm/$issue-$slug"
+msw_fetch
+url="$(msw_publish "$issue" "Review round $round" "$review")"
+echo "artefact $url"
+posted="$(msw_gh api --paginate "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" \
+    --jq ".[] | select(.body | contains(\"Review round $round\")) | .id" | wc -l | tr -d ' ')"
+if [ "$posted" -gt 0 ]; then
+    echo "PR #$pr already has review round $round; not posted again"
+else
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    python3 -I "$MSW_SKILLS/msw-post-review/fmt-review.py" payload "$review" "$issue" "$round" "$url" "$tmp/review.json"
+    python3 -I "$MSW_SKILLS/msw-post-review/fmt-review.py" post "$tmp/review.json" "$pr"
+fi
+bash "$(msw_helper keep.sh)" "$issue" "$slug" ${keep[@]+"${keep[@]}"}

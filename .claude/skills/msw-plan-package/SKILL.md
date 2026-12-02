@@ -1,0 +1,23 @@
+---
+name: msw-plan-package
+description: "Send a mintswarm plan to the maintainer: publish the plan and its assessment, run the plan decision, post the shadow record, TL;DR and approval package, and assign the owner. Use when a plan is not judged-approved, or with --widened for a widened footprint."
+allowed-tools: Bash(bash .claude/skills/msw-plan-package/plan-package.sh *)
+---
+
+# msw-plan-package
+
+Run:
+
+```
+bash .claude/skills/msw-plan-package/plan-package.sh ISSUE SLUG ASSESSMENT NOTE_FILE [--widened]
+```
+
+ASSESSMENT is the assess stage's saved document or transcript. NOTE_FILE holds the package's own lines (approach and footprint in brief, size, glossary changes, open questions), as `.mintswarm/dogfood/plan-approval/README.md` ("The approval package") lists them. The script publishes `Plan` (or `Plan widened`) and `Plan assessment`, runs `tool plan-decision` once into `outputs/decision.json`, publishes `Plan approval decision`, posts the shadow record and the TL;DR comment as the bee, records the plan verdict band, posts the package with the floor's hits and the confidence, assigns the issue's owner, writes the Pipeline state and sets `awaiting approval` (Session procedure, steps 9 and 16).
+
+`--widened` publishes the plan as `Plan widened` and refreshes the held copy the landing stage reads. A widened footprint always needs a new approval.
+
+**Refusals:** `document-invalid`, `no-job-dir`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+
+Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.
+
+This skill's directory owns `plan-record.sh` (the decision and its records, shared with msw-judged-plan) and `package.py` (band, TL;DR and floor-hit text).

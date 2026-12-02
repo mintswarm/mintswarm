@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""The fail-closed checks the judged and approval session skills run before they act.
+
+    preconditions.py landing --record F [--record-only | --checks F --checks-exit N --changed F --head SHA]
+    preconditions.py plan --record F --plan F --analysis F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME
+    preconditions.py approval --issue N (--comment ID | --hand-set) --sha SHA --watch F --watch-exit N
+    preconditions.py approval --kind design|decomposition --comment-json F --package-json F --owner LOGIN --permission P
+    preconditions.py decomposition --assessment F --floor-exit N
+    preconditions.py identities
+
+The msw-judged-land skill owns this file; msw-judged-plan, msw-judged-land, msw-judged-decomposition
+and msw-record-approval call it from here, so the policy has one copy.
+
+Each subcommand exits 0 with what its caller needs on stdout; 1 with one `refused: <code>` line
+and a human message on stderr; 2 with `refused: usage`. Any input it cannot read refuses
+`unreadable-input`. The code is the contract: callers and tests match only the code, never the
+message.
+
+The policy is the maintainer's standing judged-80 policy: threshold 80, the `credentials` hard
+trigger waived, and the floor rules `require-human-paths` and `require-human-components` waived;
+for plans, a `blocking-questions` hit counts as answered when a Q&A record holds the exact text
+of every `Must decide` and `Recommended` question. No waiver covers a change to a PROTECTED path:
+those are the files the judged paths run or trust, and every change to them goes to the
+maintainer.
+
+`landing` checks the landing decision record (`landing/decision.py`); `--record-only` checks it
+alone, offline. The full form also binds the record to the PR head and requires green checks
+(`bot-gh.sh pr checks --json bucket,name` and its exit status) and a non-empty changed-path list
+(`git diff --no-renames --name-only`) with no protected path. `plan` checks the plan approval
+decision record against the plan, the job base and the issue's comments. `approval` checks a
+tracker approval: for a plan, the line `watch-plan-approvals.py` printed; for a design or a
+decomposition, the cited comment against the issue owner and the latest package; it prints the
+approver's login, the package URL and, for `--kind`, the package digest. `decomposition` checks
+the decomposition assessment's envelope and the decomposition floor's exit. `identities` prints
+the bee's login, the keeper's login and the bee cut-over, loaded from the github scripts of the
+checkout this file sits in.
+"""
+
+import hashlib
+import importlib.util
+import json
+import re
+import sys
+from pathlib import Path
+
+GITHUB = Path(__file__).resolve().parents[3] / ".mintswarm" / "dogfood" / "github"
+
+CODES = (
+    # record and binding
+    "record-tool",
+    "head-mismatch",
+    "digest-mismatch",
+    "base-mismatch",
+    # floor and judgement
+    "floor-hit",
+    "floor-failed",
+    "low-confidence",
+    "hard-trigger",
+    # checks and changes
+    "checks-not-green",
+    "no-changes",
+    "protected-path",
+    # plan Q&A
+    "unanswered-question",
+    # approvals
+    "watcher-failed",
+    "no-approval-line",
+    "approver-not-owner",
+    "approver-bot",
+    "approver-no-write",
+    "comment-edited",
+    "comment-before-package",
+    "not-approve",
+    # input
+    "unreadable-input",
+    "usage",
+)
+
+# The maintainer's standing judged-80 policy.
+THRESHOLD = 80
+WAIVED_TRIGGERS = ("credentials",)
+WAIVED_FLOOR_RULES = ("require-human-paths", "require-human-components")
+# The files the judged paths run or trust: an entry ending in `/` protects everything under it.
+PROTECTED = (
+    # skills and config
+    ".claude/skills/",
+    ".claude/settings.json",
+    ".mintswarm/config.yaml",
+    # judges' instructions
+    ".mintswarm/stages.md",
+    ".mintswarm/stages/",
+    ".claude/agents/",
+    ".mintswarm/dogfood/render-agents.py",
+    # floors, decisions and what they read
+    ".mintswarm/dogfood/landing/",
+    ".mintswarm/dogfood/plan-approval/",
+    ".mintswarm/dogfood/decomposition-approval/",
+    ".mintswarm/dogfood/dependencies/",
+    ".mintswarm/dogfood/save-output.py",
+    # dogfood tooling
+    ".mintswarm/dogfood/runner-at-base.sh",
+    ".mintswarm/dogfood/project-setup.py",
+    ".mintswarm/dogfood/project-setup.yaml",
+    # keeper, bee and approval scripts
+    ".mintswarm/dogfood/github/land.py",
+    ".mintswarm/dogfood/github/keeper-gh.sh",
+    ".mintswarm/dogfood/github/bot-gh.sh",
+    ".mintswarm/dogfood/github/common.sh",
+    ".mintswarm/dogfood/github/key-store.sh",
+    ".mintswarm/dogfood/github/assign-approvers.py",
+    ".mintswarm/dogfood/github/watch-plan-approvals.py",
+    ".mintswarm/dogfood/github/ancestor-decisions.py",
+    ".mintswarm/dogfood/github/reclassify.py",
+    # repository and agent instructions
+    ".github/CODEOWNERS",
+    ".github/workflows/",
+    "AGENTS.md",
+    "CLAUDE.md",
+)
+LANDING_TOOL = "mintswarm-landing-decision"
+LANDING_VERSIONS = (5,)
+PLAN_TOOL = "mintswarm-approval-decision"
+PLAN_VERSIONS = (4,)
+STEER = "<!-- mintswarm: steer -->"
+SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+QUESTION = re.compile(r"^- \*\*(Must decide|Recommended):\*\* (.+?)(?: → .*)?$")
+
+
+class Refusal(Exception):
+    def __init__(self, code: str, message: str):
+        assert code in CODES, code
+        super().__init__(message)
+        self.code = code
+
+
+def refuse(code: str, message: str):
+    raise Refusal(code, message)
+
+
+def strict_json(path: str):
+    """The JSON in PATH, refusing duplicate keys, NaN and Infinity."""
+
+    def pairs(items):
+        keys = [k for k, _ in items]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate key")
+        return dict(items)
+
+    def constant(name):
+        raise ValueError(f"not JSON: {name}")
+
+    return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=pairs, parse_constant=constant)
+
+
+def protected(path: str) -> bool:
+    return any(path == entry or (entry.endswith("/") and path.startswith(entry)) for entry in PROTECTED)
+
+
+def check_protected(paths: list, what: str):
+    hits = [p for p in paths if protected(p)]
+    if hits:
+        refuse(
+            "protected-path", f"{what} touches protected paths, which always go to the maintainer: {', '.join(hits)}"
+        )
+
+
+def check_judgement(layer, need_status: bool = True):
+    """A usable judgement with an integer confidence of at least THRESHOLD and only waived triggers."""
+    if not isinstance(layer, dict) or (need_status and layer.get("status") != "usable"):
+        refuse("low-confidence", "the judgement is not usable, so it has no confidence")
+    confidence = layer.get("confidence")
+    if type(confidence) is not int or confidence < THRESHOLD:
+        refuse("low-confidence", f"confidence {confidence!r} is below the threshold {THRESHOLD}")
+    triggers = layer.get("hard_triggers")
+    if not isinstance(triggers, list) or not all(isinstance(t, str) for t in triggers):
+        refuse("hard-trigger", "the judgement's hard triggers are not a list of names")
+    unwaived = [t for t in triggers if t not in WAIVED_TRIGGERS]
+    if unwaived:
+        refuse("hard-trigger", f"hard triggers outside the waived {WAIVED_TRIGGERS}: {', '.join(unwaived)}")
+
+
+def floor_hits(layer) -> list:
+    """The hit rules of a usable floor layer; refuses floor-hit for an unusable one."""
+    if not isinstance(layer, dict) or layer.get("status") != "usable":
+        refuse("floor-hit", "the floor layer is not usable")
+    if layer.get("not_evaluated"):
+        refuse("floor-hit", f"floor rules not evaluated: {layer['not_evaluated']}")
+    rules = layer.get("rules")
+    if not isinstance(rules, list) or not rules:
+        refuse("floor-hit", "the floor layer has no rules")
+    hits = []
+    for rule in rules:
+        if not isinstance(rule, dict) or rule.get("result") not in ("hit", "clean"):
+            refuse("floor-hit", f"a floor rule has no usable result: {rule!r}")
+        if rule["result"] == "hit":
+            hits.append(rule.get("rule"))
+    return hits
+
+
+def record(path: str, tool: str, versions: tuple) -> dict:
+    data = strict_json(path)
+    if not isinstance(data, dict) or data.get("tool") != tool or data.get("version") not in versions:
+        refuse("record-tool", f"{path} is not a {tool} record of version {versions}")
+    return data
+
+
+def landing(args: dict) -> str:
+    rec = record(args["--record"], LANDING_TOOL, LANDING_VERSIONS)
+    hits = [h for h in floor_hits(rec["layers"]["floor"]) if h not in WAIVED_FLOOR_RULES]
+    if hits:
+        refuse("floor-hit", f"landing floor hits outside the waived {WAIVED_FLOOR_RULES}: {', '.join(map(str, hits))}")
+    check_judgement(rec["layers"]["judgement"])
+    if "--record-only" in args:
+        return ""
+    head = args["--head"]
+    if not SHA.fullmatch(head) or rec["subject"]["head"]["commit"] != head:
+        refuse("head-mismatch", f"the landing record judged {rec['subject']['head']['commit']}, not {head}")
+    checks = strict_json(args["--checks"])
+    if args["--checks-exit"] != "0" or not isinstance(checks, list) or not checks:
+        refuse("checks-not-green", "the PR's checks are missing or could not be read")
+    buckets = [c.get("bucket") if isinstance(c, dict) else None for c in checks]
+    if any(b not in ("pass", "skipping") for b in buckets) or "pass" not in buckets:
+        refuse("checks-not-green", f"not every check passed: {sorted(set(map(str, buckets)))}")
+    changed = [line for line in Path(args["--changed"]).read_text(encoding="utf-8").splitlines() if line]
+    if not changed:
+        refuse("no-changes", "the change lists no changed path")
+    check_protected(changed, "the change")
+    return ""
+
+
+def plan_questions(plan: str) -> list:
+    """The text of every `Must decide` and `Recommended` question in the plan's Questions section."""
+    section = re.search(r"^## Questions\s*\n(.*?)(?=^## |\Z)", plan, re.M | re.S)
+    found = []
+    for line in section.group(1).splitlines() if section else []:
+        match = QUESTION.match(line.rstrip())
+        if match:
+            found.append(match.group(2).strip())
+    return found
+
+
+def comments(path: str) -> list:
+    """The comments in PATH: one JSON array, or the arrays of `gh api --paginate --slurp`."""
+    data = strict_json(path)
+    if not isinstance(data, list):
+        raise ValueError("comments are not a list")
+    flat = []
+    for item in data:
+        flat.extend(item if isinstance(item, list) else [item])
+    return flat
+
+
+def qa_records(items: list, keeper: str, bee: str, cutover: str) -> list:
+    """The bodies of the Q&A records: the steer marker as first line, by the keeper, or by the bee
+    before the cut-over."""
+    bodies = []
+    for item in items:
+        body = str(item.get("body") or "").replace("\r\n", "\n")
+        author = str((item.get("user") or {}).get("login") or "").lower()
+        if body.split("\n", 1)[0].strip() != STEER:
+            continue
+        if author == keeper.lower() or (author == bee.lower() and str(item.get("created_at") or "") < cutover):
+            bodies.append(body)
+    return bodies
+
+
+def footprint_files(plan: str) -> list:
+    block = re.search(r"^## Footprint\s*\n+```json\n(.*?)\n```", plan, re.M | re.S)
+    if not block:
+        raise ValueError("the plan has no footprint block")
+    footprint = json.loads(block.group(1))["footprint"]
+    return list(footprint.get("files") or []) + list(footprint.get("new_files") or [])
+
+
+def plan(args: dict) -> str:
+    rec = record(args["--record"], PLAN_TOOL, PLAN_VERSIONS)
+    data = Path(args["--plan"]).read_bytes()
+    Path(args["--analysis"]).read_bytes()
+    if rec["subject"]["plan"]["sha256"] != hashlib.sha256(data).hexdigest():
+        refuse("digest-mismatch", "the decision record was made for another plan")
+    if rec["subject"]["base"]["commit"] != args["--base"]:
+        refuse(
+            "base-mismatch", f"the decision record read the base {rec['subject']['base']['commit']}, not the job base"
+        )
+    text = data.decode("utf-8")
+    for hit in floor_hits(rec["layers"]["floor"]):
+        if hit in WAIVED_FLOOR_RULES:
+            continue
+        if hit != "blocking-questions":
+            refuse("floor-hit", f"plan floor hit outside the waived rules: {hit}")
+        questions = plan_questions(text)
+        records = qa_records(comments(args["--qa"]), args["--keeper"], args["--bee"], args["--cutover"])
+        open_ = [q for q in questions if not any(q in body for body in records)]
+        if not questions or open_:
+            refuse("unanswered-question", f"no Q&A record answers: {open_ or 'the blocking questions'}")
+    check_judgement(rec["layers"]["judgement"])
+    check_protected(footprint_files(text), "the plan's footprint")
+    return ""
+
+
+def approval(args: dict) -> str:
+    if "--kind" in args:
+        return approval_comment(args)
+    if args["--watch-exit"] != "0":
+        refuse("watcher-failed", f"watch-plan-approvals.py exited {args['--watch-exit']}")
+    issue, sha = args["--issue"], args["--sha"]
+    if "--hand-set" in args:
+        pattern = re.compile(rf"^hand-set #{re.escape(issue)} by (\S+) package (\S+) sha256 ([0-9a-f]{{64}})$")
+    else:
+        pattern = re.compile(
+            rf"^approve #{re.escape(issue)} comment {re.escape(args['--comment'])} by (\S+) package (\S+) "
+            r"sha256 ([0-9a-f]{64})$"
+        )
+    for line in Path(args["--watch"]).read_text(encoding="utf-8").splitlines():
+        match = pattern.match(line.strip())
+        if match:
+            login, package, digest = match.groups()
+            if digest != sha:
+                refuse("digest-mismatch", f"the approval names the package digest {digest}, not {sha}")
+            return f"{login}\n{package}\n"
+    refuse("no-approval-line", f"watch-plan-approvals.py printed no matching approval for #{issue}")
+
+
+def approval_comment(args: dict) -> str:
+    if args["--kind"] not in ("design", "decomposition"):
+        raise Usage()
+    comment, package = strict_json(args["--comment-json"]), strict_json(args["--package-json"])
+    user = comment.get("user") or {}
+    login = str(user.get("login") or "")
+    if not login or login.lower().endswith("[bot]") or user.get("type") == "Bot":
+        refuse("approver-bot", f"the comment is by a bot, {login!r}")
+    if login.lower() != args["--owner"].lower():
+        refuse("approver-not-owner", f"the comment is by {login}, not the issue owner {args['--owner']}")
+    if args["--permission"] not in ("write", "maintain", "admin"):
+        refuse("approver-no-write", f"{login} has {args['--permission']} permission, not write or higher")
+    if comment.get("updated_at") != comment.get("created_at"):
+        refuse("comment-edited", "the comment was edited after it was posted")
+    if not str(comment.get("created_at") or "") > str(package.get("created_at") or ""):
+        refuse("comment-before-package", "the comment predates the latest package")
+    first = str(comment.get("body") or "").replace("\r\n", "\n").split("\n", 1)[0].strip()
+    if first.lower() != "approve":
+        refuse("not-approve", f"the comment's first line is {first[:40]!r}, not approve")
+    kind = args["--kind"].capitalize()
+    digest = re.search(rf"^{kind} sha256: ([0-9a-f]{{64}})$", str(package.get("body") or ""), re.M)
+    if not digest:
+        raise ValueError("the package names no digest")
+    return f"{login}\n{package['html_url']}\n{digest.group(1)}\n"
+
+
+def decomposition(args: dict) -> str:
+    text = Path(args["--assessment"]).read_text(encoding="utf-8")
+    block = re.search(r"^```json\n(.*?)\n```$", text, re.S | re.M)
+    if not block:
+        raise ValueError("the assessment has no envelope")
+    check_judgement(json.loads(block.group(1)), need_status=False)
+    if args["--floor-exit"] != "0":
+        refuse("floor-failed", f"the decomposition floor exited {args['--floor-exit']}")
+    return ""
+
+
+def load(name: str, file: str):
+    spec = importlib.util.spec_from_file_location(name, GITHUB / file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def identities(args: dict) -> str:
+    bee = load("msw_assign_approvers", "assign-approvers.py").bee_login()
+    keeper = load("msw_watch_plan_approvals", "watch-plan-approvals.py").keeper_login()
+    cutover = load("msw_ancestor_decisions", "ancestor-decisions.py").BEE_CUTOVER
+    return f"{bee}\n{keeper}\n{cutover}\n"
+
+
+class Usage(Exception):
+    pass
+
+
+# Each subcommand's forms: (required flags with values, optional flags with values, switches).
+FORMS = {
+    "landing": [
+        (("--record",), (), ("--record-only",)),
+        (("--record", "--checks", "--checks-exit", "--changed", "--head"), (), ()),
+    ],
+    "plan": [
+        (("--record", "--plan", "--analysis", "--base", "--qa", "--keeper", "--bee", "--cutover"), (), ()),
+    ],
+    "approval": [
+        (("--issue", "--comment", "--sha", "--watch", "--watch-exit"), (), ()),
+        (("--issue", "--sha", "--watch", "--watch-exit"), (), ("--hand-set",)),
+        (("--kind", "--comment-json", "--package-json", "--owner", "--permission"), (), ()),
+    ],
+    "decomposition": [(("--assessment", "--floor-exit"), (), ())],
+    "identities": [((), (), ())],
+}
+RUN = {"landing": landing, "plan": plan, "approval": approval, "decomposition": decomposition, "identities": identities}
+
+
+def parse(argv: list) -> tuple:
+    if not argv or argv[0] not in FORMS:
+        raise Usage()
+    command, rest = argv[0], argv[1:]
+    for required, optional, switches in FORMS[command]:
+        args, index, ok = {}, 0, True
+        while index < len(rest) and ok:
+            flag = rest[index]
+            if flag in switches and flag not in args:
+                args[flag] = True
+                index += 1
+            elif (flag in required or flag in optional) and flag not in args and index + 1 < len(rest):
+                args[flag] = rest[index + 1]
+                index += 2
+            else:
+                ok = False
+        if ok and all(f in args for f in required) and all(s in args for s in switches):
+            return command, args
+    raise Usage()
+
+
+def main(argv: list) -> int:
+    try:
+        command, args = parse(argv)
+        sys.stdout.write(RUN[command](args))
+        return 0
+    except Usage:
+        sys.stderr.write("refused: usage\n" + __doc__.split("\n\n")[1] + "\n")
+        return 2
+    except Refusal as refusal:
+        sys.stderr.write(f"refused: {refusal.code}\n{refusal}\n")
+        return 1
+    except Exception as exc:  # every input this cannot read refuses
+        sys.stderr.write(f"refused: unreadable-input\n{type(exc).__name__}: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# landing-pre.sh ISSUE SLUG : steps 2 and 3 of the landing sequence (landing/decision.py): the
+#   landing facts, the ancestor decisions and the landing floor from a base-ref copy, then the
+#   landing stage's inputs (rounds, plan, diff, vcs.json). Keep the last review round first
+#   (msw-post-review with --no-address). Records the head in .mintswarm/job/landing-head.
+# Exits 3 while a CI check is pending: a wait, not a refusal; run it again after CI completes.
+# Refuses no-plan-approval when no keeper `plan approved` record is on the issue; no-job-dir;
+#   pr-not-found.
+set -euo pipefail
+# shellcheck source=../msw-new-job/common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
+
+[ "$#" -eq 2 ] || msw_fail "usage: landing-pre.sh ISSUE SLUG"
+issue="$1" slug="$2"
+job="$(msw_job_dir "$issue" "$slug")"
+worktree="$(msw_worktree "$issue" "$slug")"
+components="$(msw_components "$job")"
+[ -n "$components" ] || msw_fail "inputs/issue.md names no components"
+pr="$(msw_pr "$issue" "$slug")"
+[ -n "$pr" ] || msw_refuse pr-not-found "no PR has the head branch mintswarm/$issue-$slug"
+pending="$(msw_gh pr checks "$pr" --json bucket --jq '[.[] | select(.bucket == "pending")] | length' || true)"
+if [ "${pending:-1}" != 0 ]; then
+    echo "landing-pre: ${pending:-some} CI checks still pending on PR #$pr; collect the facts after CI completes"
+    exit 3
+fi
+msw_fetch
+cd "$worktree"
+head="$(git rev-parse HEAD)"
+base="$(git merge-base HEAD "origin/$MSW_WORK_BRANCH")"
+git diff "origin/$MSW_WORK_BRANCH...HEAD" >.mintswarm/job/inputs/diff.patch
+printf '{"base": "%s"}\n' "$base" >.mintswarm/job/inputs/vcs.json
+
+ids="$(python3 -I "$(msw_helper preconditions.py)" identities)" || msw_fail "cannot read the keeper's login"
+keeper="$(sed -n 2p <<<"$ids")"
+approval="$(msw_gh api --paginate "repos/{owner}/{repo}/issues/$issue/comments?per_page=100" \
+    --jq ".[] | select(.user.login == \"$keeper\") | select(.body | startswith(\"<!-- mintswarm: plan approved -->\")) | [.created_at, (.body | capture(\"approved\\\\*\\\\* by \`(?<l>[^\`]+)\`\").l // \"\")] | @tsv" | tail -1)"
+approved_at="$(cut -f1 <<<"$approval")"
+approver="$(cut -f2 <<<"$approval")"
+[ -n "$approved_at" ] && [ -n "$approver" ] || msw_refuse no-plan-approval "#$issue has no keeper plan approved record naming its approver"
+
+rounds="$(msw_rounds_dir "$issue" "$slug")"
+responses="$(mktemp -d)"
+copy="$(mktemp -d)"
+trap 'rm -rf "$responses" "$copy"' EXIT
+python3 -I "$MSW_DOGFOOD/landing/collect-facts.py" fetch --pr "$pr" --issue "$issue" --head "$head" --out "$responses" >/dev/null
+extra=()
+for pair in decision:decision.json kickoff-floor:floor.json assessment:assessment.md; do
+    if [ -f ".mintswarm/job/outputs/${pair#*:}" ]; then
+        extra+=("--${pair%%:*}" ".mintswarm/job/outputs/${pair#*:}")
+    fi
+done
+msw_tool --head "origin/$MSW_WORK_BRANCH" landing-facts assemble --responses "$responses" --pr "$pr" --issue "$issue" \
+    --head "$head" --base "$base" --approver "$approver" --approved-at "$approved_at" \
+    ${extra[@]+"${extra[@]}"} --rounds "$rounds"
+msw_ancestors "$issue" "$worktree"
+
+git archive "$base" .mintswarm/dogfood | tar -x -C "$copy"
+plan=.mintswarm/job/held/artefacts/plan.md
+[ -f "$plan" ] || plan=.mintswarm/job/inputs/artefacts/plan.md
+floor=0
+python3 -I "$copy/.mintswarm/dogfood/landing/floor.py" --plan "$plan" --components "$components" --base "$base" \
+    --head "$head" --facts .mintswarm/job/inputs/landing/facts.json || floor=$?
+echo "landing floor exit $floor"
+if [ -d .mintswarm/job/inputs/rounds ]; then
+    chmod -R u+w .mintswarm/job/inputs/rounds
+    rm -rf .mintswarm/job/inputs/rounds
+fi
+cp -R "$rounds" .mintswarm/job/inputs/rounds
+chmod -R a-w .mintswarm/job/inputs/rounds
+mkdir -p .mintswarm/job/inputs/artefacts
+[ "$plan" = .mintswarm/job/inputs/artefacts/plan.md ] || cp "$plan" .mintswarm/job/inputs/artefacts/plan.md
+rm -f .mintswarm/job/outputs/landing.md
+printf '%s\n' "$head" >.mintswarm/job/landing-head
+echo "#$issue landing inputs laid out at ${head:0:7}; run the landing stage, then msw-landing-post"

@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# resolve-threads.sh fixed ISSUE PR SHA : for every `Address round N` artefact of the issue, replies
+#   to and resolves each unresolved bot review thread of round N whose finding that round marks
+#   `fixed`, citing SHA.
+# resolve-threads.sh accepted PR ROUND URL : after review round ROUND passed with no findings,
+#   replies to and resolves every unresolved bot review thread, each a dispute the round accepted.
+# The msw-land skill owns it; land and judged-land call it.
+set -euo pipefail
+# shellcheck source=../msw-new-job/common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
+
+msw_setup
+owner="${MSW_REPO%%/*}" name="${MSW_REPO#*/}"
+bee="$(python3 -I "$(msw_helper preconditions.py)" identities | head -1)" || msw_fail "cannot read the bee's login"
+bee="${bee%"[bot]"}"
+case "$bee" in '' | *[!A-Za-z0-9-]*) msw_fail "the bee's login is not usable" ;; esac
+
+# threads PR: one `<thread id>\t<finding id>\t<round>` line per unresolved bot review thread.
+threads() {
+    msw_gh api graphql -F "n=$1" -f "o=$owner" -f "r=$name" -f query='query($o:String!,$r:String!,$n:Int!){ repository(owner:$o,name:$r){ pullRequest(number:$n){ reviewThreads(first:100){ nodes{ id isResolved comments(first:1){ nodes{ body author{ login } } } } } } } }' \
+        --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not) | select(.comments.nodes[0].author.login | . == "'"$bee"'" or . == "'"$bee"'[bot]") | [.id, ((.comments.nodes[0].body | capture("\\*\\*(?<f>[A-Z][0-9]+) ·").f) // ""), ((.comments.nodes[0].body | capture("\\(round (?<k>[0-9]+)\\)").k) // "")] | @tsv'
+}
+
+# resolve THREAD BODY: replies to the thread and resolves it.
+resolve() {
+    msw_gh api graphql -f "t=$1" -f "b=$2" -f query='mutation($t:ID!,$b:String!){ addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$t,body:$b}){ comment{ id } } resolveReviewThread(input:{threadId:$t}){ thread{ isResolved } } }' \
+        --jq '.data.resolveReviewThread.thread.isResolved'
+}
+
+case "${1:-}" in
+fixed)
+    [ "$#" -eq 4 ] || msw_fail "usage: resolve-threads.sh fixed ISSUE PR SHA"
+    issue="$2" pr="$3" sha="$4"
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    msw_gh api --paginate "repos/{owner}/{repo}/issues/$issue/artifacts?per_page=100" \
+        --jq '.[] | select(.name | test("^Address round [0-9]+$")) | "\(.number) \(.name | sub("Address round "; ""))"' >"$tmp/rounds"
+    while read -r number round; do
+        msw_gh api "repos/{owner}/{repo}/issues/$issue/artifacts/$number" --jq .artifact.body >"$tmp/address-$round.md"
+    done <"$tmp/rounds"
+    threads "$pr" >"$tmp/threads"
+    while IFS=$'\t' read -r thread finding round; do
+        [ -n "$finding" ] && [ -n "$round" ] && [ -f "$tmp/address-$round.md" ] || continue
+        response="$(grep -E "^\| $finding \|" "$tmp/address-$round.md" | head -1 | cut -d'|' -f3 | tr -d ' ' || true)"
+        case "$response" in
+        fixed*) echo "$finding (round $round) resolved: $(resolve "$thread" "Fixed in $sha (address round $round).")" ;;
+        *) echo "$finding (round $round) left open (${response:-no response})" ;;
+        esac
+    done <"$tmp/threads"
+    ;;
+accepted)
+    [ "$#" -eq 4 ] || msw_fail "usage: resolve-threads.sh accepted PR ROUND URL"
+    pr="$2" round="$3" url="$4"
+    threads "$pr" | while IFS=$'\t' read -r thread finding _; do
+        echo "${finding:-thread} resolved: $(resolve "$thread" "Dispute accepted: review round $round ([review]($url)) passed without raising it again.")"
+    done
+    ;;
+*) msw_fail "usage: resolve-threads.sh fixed ISSUE PR SHA | accepted PR ROUND URL" ;;
+esac

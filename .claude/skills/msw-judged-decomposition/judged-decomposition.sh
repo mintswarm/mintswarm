@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# judged-decomposition.sh ISSUE SLUG ASSESSMENT : approves a decomposition under the maintainer's
+#   standing judged-80 policy, only when the decomposition floor exits 0 and preconditions.py
+#   decomposition passes on the assessment (confidence of at least 80, no unwaived hard trigger).
+#   Then the Decomposition and assessment artefacts, the verdict, the package, the keeper's
+#   `decomposition approved` record, the release, the children (check-parent before each) and
+#   `implementing` (Session procedure, step 11).
+# Refuses factory-branch first; no-job-dir; document-invalid; on a failed check passes its refusal
+#   code through, having published nothing.
+set -euo pipefail
+# shellcheck source=../msw-new-job/common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
+msw_refuse_factory_branch
+
+[ "$#" -eq 3 ] || msw_fail "usage: judged-decomposition.sh ISSUE SLUG ASSESSMENT"
+issue="$1" slug="$2" assessment="$(msw_abs "$3")"
+job="$(msw_job_dir "$issue" "$slug")"
+worktree="$(msw_worktree "$issue" "$slug")"
+base="$(msw_job_base "$job")"
+decomposition="$job/inputs/artefacts/decomposition.md"
+[ -f "$decomposition" ] || msw_fail "no inputs/artefacts/decomposition.md in the job"
+msw_save_document "$assessment" "$job/outputs/assessment.md"
+msw_fetch
+floor_exit=0
+(cd "$worktree" && msw_tool decomposition-floor --decomposition .mintswarm/job/inputs/artefacts/decomposition.md \
+    --issue-document .mintswarm/job/inputs/issue.md --base "$base") || floor_exit=$?
+msw_check python3 -I "$(msw_helper preconditions.py)" decomposition --assessment "$job/outputs/assessment.md" \
+    --floor-exit "$floor_exit"
+
+cd "$MSW_ROOT"
+work="$(git rev-parse "origin/$MSW_WORK_BRANCH")"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+link="$(msw_publish "$issue" "Decomposition" "$decomposition")"
+assessed="$(msw_publish "$issue" "Decomposition assessment" "$job/outputs/assessment.md")"
+IFS='|' read -r confidence band _ < <(python3 -I "$(msw_helper package.py)" band "$job/outputs/assessment.md")
+python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$issue" decomp "$band" --base "$work" | tail -1
+sha="$(shasum -a 256 "$decomposition" | cut -c1-64)"
+{
+    printf '<!-- mintswarm: decomposition approval package -->\nDecomposition sha256: %s\n\n' "$sha"
+    printf '## Approval package: decomposition\n\n- **[Decomposition](%s)**. **[Assessment](%s): %s**, no unwaived hard trigger; floor clean.\n' \
+        "$link" "$assessed" "$confidence"
+    printf "%s\n\n" "- **Judged-80:** approved by the session under the maintainer's standing policy at confidence of at least 80."
+    python3 -I "$MSW_GITHUB/watch-plan-approvals.py" --commands decomposition
+} >"$tmp/package.md"
+package="$(msw_comment "$issue" "$tmp/package.md")"
+echo "package $package"
+ids="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
+{
+    printf '<!-- mintswarm: decomposition approved -->\n<!-- mintswarm: steer -->\n'
+    printf "**Decomposition approved** by \`%s\` at \`%s\` under the maintainer's standing judged-80 policy.\n\n" \
+        "$(sed -n 2p <<<"$ids")" "$(date -u +%FT%TZ)"
+    printf -- '- Package: %s\n- Decomposition sha256: %s\n\n> Judged: %s, floor clean ([assessment](%s)).\n' \
+        "$package" "$sha" "$confidence" "$assessed"
+} >"$tmp/record.md"
+record="$(msw_keeper_comment "$issue" "$tmp/record.md")"
+echo "record $record"
+python3 -I "$MSW_GITHUB/assign-approvers.py" release "$issue" plan | tail -1
+python3 -I "$MSW_SKILLS/msw-judged-decomposition/file-children.py" "$issue" "$decomposition" "$job/outputs/children-map.json" \
+    "$link" "$record" "$work" || {
+    msw_state "$issue" escalated
+    msw_fail "filing stopped; #$issue is escalated until a person looks (step 11, item 6)"
+}
+msw_pipeline_state "$issue" "Decomposed (tracked through its children)" "Decomposition approved under the judged-80 policy; children filed"
+msw_state "$issue" implementing

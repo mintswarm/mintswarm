@@ -1,0 +1,19 @@
+---
+name: msw-pr-ready
+description: "Mark a mintswarm job's PR ready for review: post the approval package, mark ready, request review from the code owners, assign them and update the Pipeline state and state."
+allowed-tools: Bash(bash .claude/skills/msw-pr-ready/pr-ready.sh *)
+---
+
+# msw-pr-ready
+
+Run:
+
+```
+bash .claude/skills/msw-pr-ready/pr-ready.sh ISSUE SLUG PACKAGE_FILE
+```
+
+Posts PACKAGE_FILE on the PR (Session procedure, step 4: the modes and the full URLs), marks the PR ready, runs `request-review.py` and `assign-approvers.py assign … pr` at the job base, writes the Pipeline state `Awaiting approval, PR #N` and sets `awaiting merge`.
+
+**Refusals:** `pr-not-found`, `no-job-dir`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+
+Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.

@@ -1,0 +1,36 @@
+{
+  "permissions": {
+    "allow": [
+      "Skill(msw-address)",
+      "Skill(msw-address *)",
+      "Skill(msw-commit)",
+      "Skill(msw-commit *)",
+      "Skill(msw-judged-decomposition)",
+      "Skill(msw-judged-decomposition *)",
+      "Skill(msw-judged-land)",
+      "Skill(msw-judged-land *)",
+      "Skill(msw-judged-plan)",
+      "Skill(msw-judged-plan *)",
+      "Skill(msw-land)",
+      "Skill(msw-land *)",
+      "Skill(msw-landing-post)",
+      "Skill(msw-landing-post *)",
+      "Skill(msw-landing-pre)",
+      "Skill(msw-landing-pre *)",
+      "Skill(msw-new-job)",
+      "Skill(msw-new-job *)",
+      "Skill(msw-plan-package)",
+      "Skill(msw-plan-package *)",
+      "Skill(msw-post-review)",
+      "Skill(msw-post-review *)",
+      "Skill(msw-pr-ready)",
+      "Skill(msw-pr-ready *)",
+      "Skill(msw-record-approval)",
+      "Skill(msw-record-approval *)",
+      "Skill(msw-save-output)",
+      "Skill(msw-save-output *)",
+      "Skill(msw-ship)",
+      "Skill(msw-ship *)"
+    ]
+  }
+}

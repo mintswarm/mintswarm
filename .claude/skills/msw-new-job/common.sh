@@ -1,0 +1,293 @@
+# shellcheck shell=bash
+# common.sh: sourced by every session skill script, as
+#
+#   # shellcheck source=../msw-new-job/common.sh
+#   source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
+#
+# under `set -euo pipefail`. The msw-new-job skill owns it.
+#
+# At source time it sets only MSW_SKILLS, the absolute .claude/skills/ directory above its own,
+# and MSW_ROOT, the top of the checkout or worktree that directory sits in, so it needs nothing
+# but git. Everything else (the repository, the work branch, logins and tokens) is resolved on
+# first use. Every helper is reached through msw_helper and every dogfood script through
+# "$MSW_ROOT/.mintswarm/dogfood/...", so a script and everything it runs come from one checkout,
+# whatever the shell's directory.
+#
+# Refusals print a fixed `refused: <code>` line, then a human message, to stderr and exit 1;
+# callers and tests match only the code. Any other failure exits 2 with one `<script>: ` line.
+
+MSW_SKILLS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MSW_ROOT="$(git -C "$MSW_SKILLS" rev-parse --show-toplevel)"
+MSW_DOGFOOD="$MSW_ROOT/.mintswarm/dogfood"
+MSW_GITHUB="$MSW_DOGFOOD/github"
+export PYTHONDONTWRITEBYTECODE=1
+
+# The helper-to-owner table: each helper lives in exactly one skill directory, its owner's. The
+# skill selftest reads this table.
+MSW_HELPERS="common.sh msw-new-job
+pipeline-state.py msw-new-job
+deps.sh msw-ship
+keep.sh msw-post-review
+plan-record.sh msw-plan-package
+package.py msw-plan-package
+finish.sh msw-land
+resolve-threads.sh msw-land
+preconditions.py msw-judged-land"
+
+# msw_refuse CODE MESSAGE: the refusal line, the message (and MSW_REFUSE_HINT when set), exit 1.
+msw_refuse() {
+    printf 'refused: %s\n%s\n' "$1" "$2" >&2
+    if [ -n "${MSW_REFUSE_HINT:-}" ]; then
+        printf '%s\n' "$MSW_REFUSE_HINT" >&2
+    fi
+    exit 1
+}
+
+# msw_fail MESSAGE: a failure that is not a refusal, exit 2.
+msw_fail() {
+    printf '%s: %s\n' "$(basename "$0")" "$1" >&2
+    exit 2
+}
+
+# msw_check COMMAND...: runs a check (preconditions.py, or any command printing `refused: <code>`
+# on refusal), passing its stdout through; on failure, passes its refusal code through msw_refuse,
+# or refuses unreadable-input when it printed none.
+msw_check() {
+    local err status=0 reason message
+    err="$(mktemp)"
+    "$@" 2>"$err" || status=$?
+    if [ "$status" -ne 0 ]; then
+        reason="$(sed -n 's/^refused: //p' "$err" | head -1)"
+        message="$(grep -v '^refused: ' "$err" || true)"
+        rm -f "$err"
+        msw_refuse "${reason:-unreadable-input}" "${message:-$1 exited $status}"
+    fi
+    cat "$err" >&2
+    rm -f "$err"
+}
+
+# msw_helper NAME: the absolute path of a helper under its owner skill.
+msw_helper() {
+    local name owner
+    while read -r name owner; do
+        if [ "$name" = "$1" ]; then
+            printf '%s\n' "$MSW_SKILLS/$owner/$name"
+            return 0
+        fi
+    done <<<"$MSW_HELPERS"
+    msw_refuse unknown-helper "no helper named $1 in MSW_HELPERS"
+}
+
+# msw_refuse_factory_branch: refuses before any write when this checkout is on a factory branch
+# (mintswarm/* or mintswarm-glossary/*), or its branch cannot be read (a detached HEAD). This
+# catches an accidental run of a job's copy; an edited copy can drop the call.
+msw_refuse_factory_branch() {
+    local branch
+    branch="$(git -C "$MSW_ROOT" symbolic-ref --short -q HEAD)" ||
+        msw_refuse factory-branch "cannot read the branch of $MSW_ROOT; run the skill from a checkout on a branch"
+    case "$branch" in
+    mintswarm/* | mintswarm-glossary/*)
+        msw_refuse factory-branch "$MSW_ROOT is on the factory branch $branch; run the skill from the session's own checkout"
+        ;;
+    esac
+}
+
+# msw_setup: resolves the work branch and the repository once, into MSW_WORK_BRANCH and MSW_REPO
+# (exported, so bot-gh.sh and every subshell see them).
+msw_setup() {
+    if [ -z "${MSW_WORK_BRANCH:-}" ]; then
+        MSW_WORK_BRANCH="$(python3 -I "$MSW_DOGFOOD/project-setup.py" work-branch)" ||
+            msw_fail "cannot read the work branch from project-setup.yaml"
+        export MSW_WORK_BRANCH
+    fi
+    if [ -z "${MSW_SETUP_REPO:-}" ]; then
+        MSW_SETUP_REPO="$(python3 -I -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("msw_project_setup", sys.argv[1])
+setup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(setup)
+repositories = setup.load_setup()["repositories"]
+wanted = [r for r in repositories if r["work_branch"] == sys.argv[2]]
+if len(repositories) > 1:
+    origin = setup.origin_repo(setup.SETUP.parent)
+    wanted = [r for r in repositories if setup.fold(r["repo"]) == setup.fold(origin)]
+if len(wanted) != 1:
+    sys.exit("no single repository in project-setup.yaml")
+print(wanted[0]["repo"])
+' "$MSW_DOGFOOD/project-setup.py" "$MSW_WORK_BRANCH")" || msw_fail "cannot read the repository from project-setup.yaml"
+        MSW_REPO="$MSW_SETUP_REPO"
+        export MSW_SETUP_REPO MSW_REPO
+    fi
+}
+
+msw_work_branch() {
+    msw_setup
+    printf '%s\n' "$MSW_WORK_BRANCH"
+}
+
+msw_repo() {
+    msw_setup
+    printf '%s\n' "$MSW_REPO"
+}
+
+# msw_fetch: fetches the work branch into origin/<work branch> of this checkout's repository.
+msw_fetch() {
+    msw_setup
+    git -C "$MSW_ROOT" fetch -q origin "$MSW_WORK_BRANCH:refs/remotes/origin/$MSW_WORK_BRANCH" ||
+        msw_fail "cannot fetch origin/$MSW_WORK_BRANCH"
+}
+
+# msw_main_root: the main checkout of this repository, found through the common git directory.
+msw_main_root() {
+    local common
+    common="$(git -C "$MSW_ROOT" rev-parse --path-format=absolute --git-common-dir)" ||
+        msw_fail "cannot find the common git directory of $MSW_ROOT"
+    dirname "$common"
+}
+
+# msw_worktree ISSUE SLUG: the job's worktree under the main checkout's .mintswarm/worktrees/.
+msw_worktree() {
+    printf '%s/.mintswarm/worktrees/mintswarm-%s-%s\n' "$(msw_main_root)" "$1" "$2"
+}
+
+# msw_job_dir ISSUE SLUG: the job directory; refuses no-job-dir when it is missing.
+msw_job_dir() {
+    local job
+    job="$(msw_worktree "$1" "$2")/.mintswarm/job"
+    [ -d "$job" ] || msw_refuse no-job-dir "no job directory $job for #$1"
+    printf '%s\n' "$job"
+}
+
+# msw_job_base JOB: the job's base commit, from inputs/vcs.json.
+msw_job_base() {
+    python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["base"])' "$1/inputs/vcs.json" ||
+        msw_fail "cannot read the base from $1/inputs/vcs.json"
+}
+
+# msw_components JOB: the issue's components from inputs/issue.md, comma-separated, no spaces.
+msw_components() {
+    sed -n 's/^- \*\*Components\{0,1\}:\*\* //p' "$1/inputs/issue.md" | head -1 | tr -d ' '
+}
+
+# msw_rounds_dir ISSUE SLUG: the runner-state directory the job's rounds are kept in.
+msw_rounds_dir() {
+    printf '%s/mintswarm/jobs/mintswarm-%s-%s/rounds\n' "${XDG_STATE_HOME:-$HOME/.local/state}" "$1" "$2"
+}
+
+# msw_gh ARGS...: gh as the bee; msw_keeper ARGS...: gh as the keeper.
+msw_gh() {
+    msw_setup
+    "$MSW_GITHUB/bot-gh.sh" "$@"
+}
+
+msw_keeper() {
+    msw_setup
+    "$MSW_GITHUB/keeper-gh.sh" "$@"
+}
+
+# msw_pr ISSUE SLUG: the number of the job's PR, open or merged, found from its head branch.
+msw_pr() {
+    msw_gh pr list --head "mintswarm/$1-$2" --state all --json number --jq '.[0].number // empty'
+}
+
+# msw_changed_paths BASE HEAD_SHA: the changed paths, renames listed as a deletion and an addition.
+msw_changed_paths() {
+    git -C "$MSW_ROOT" diff --no-renames --name-only "$1" "$2"
+}
+
+# msw_mint PERMS_JSON: a bee token into msw_token, never echoed. Use as
+# `msw_mint '{...}' && MSW_TOKEN="$msw_token" <command>`.
+msw_mint() {
+    msw_setup
+    msw_token="$(cd "$MSW_ROOT" && bash "$MSW_DOGFOOD/runner-at-base.sh" --server --head "origin/$MSW_WORK_BRANCH" \
+        token --role bee --repo "$MSW_REPO" --permissions "$1")"
+}
+
+# msw_tool ARGS...: a ported runner tool, built at the work branch, in the current directory.
+msw_tool() {
+    bash "$MSW_DOGFOOD/runner-at-base.sh" "$@"
+}
+
+# msw_publish ISSUE NAME FILE: creates or updates the named artefact, printing its URL.
+msw_publish() {
+    msw_setup
+    msw_mint '{"issues":"write"}' && (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
+        artefact publish --repo "$MSW_REPO" --issue "$1" --name "$2" --file "$3")
+}
+
+# msw_state ISSUE VALUE: the issue's msw-state value, read against the work branch's config.
+msw_state() {
+    local base
+    msw_setup
+    base="$(git -C "$MSW_ROOT" rev-parse "origin/$MSW_WORK_BRANCH")" || msw_fail "no origin/$MSW_WORK_BRANCH"
+    msw_mint '{"issues":"write"}' && (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
+        field state set "$2" --issue "$1" --base "$base" --repo "$MSW_REPO")
+}
+
+# msw_short_title ISSUE NAME: the issue's short title, written only when it holds none.
+msw_short_title() {
+    local base
+    msw_setup
+    base="$(git -C "$MSW_ROOT" rev-parse "origin/$MSW_WORK_BRANCH")" || msw_fail "no origin/$MSW_WORK_BRANCH"
+    msw_mint '{"issues":"write"}' && (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
+        field short-title set "$2" --issue "$1" --base "$base" --repo "$MSW_REPO")
+}
+
+# msw_comment ISSUE_OR_PR FILE: a comment as the bee, printing its URL.
+msw_comment() {
+    msw_gh api -X POST "repos/{owner}/{repo}/issues/$1/comments" -F "body=@$2" --jq .html_url
+}
+
+# msw_keeper_comment ISSUE_OR_PR FILE: a comment that is evidence, as the keeper, printing its URL.
+msw_keeper_comment() {
+    msw_keeper api -X POST "repos/{owner}/{repo}/issues/$1/comments" -F "body=@$2" --jq .html_url
+}
+
+# msw_pipeline_state ISSUE STATUS EVENT: rewrites the Pipeline state artefact's Status line and
+# appends one history row dated today in UTC.
+msw_pipeline_state() {
+    local tmp number
+    tmp="$(mktemp -d)"
+    msw_gh api --paginate "repos/{owner}/{repo}/issues/$1/artifacts?per_page=100" >"$tmp/list.json" ||
+        msw_fail "cannot list the artefacts of #$1"
+    number="$(python3 -I "$(msw_helper pipeline-state.py)" find <"$tmp/list.json")" ||
+        msw_fail "#$1 has no Pipeline state artefact"
+    msw_gh api "repos/{owner}/{repo}/issues/$1/artifacts/$number" --jq .artifact.body >"$tmp/state.md" ||
+        msw_fail "cannot read the Pipeline state of #$1"
+    python3 -I "$(msw_helper pipeline-state.py)" update "$2" "$3" <"$tmp/state.md" >"$tmp/new.md" ||
+        msw_fail "cannot update the Pipeline state of #$1"
+    msw_publish "$1" "Pipeline state" "$tmp/new.md"
+    rm -rf "$tmp"
+}
+
+# msw_ancestors ISSUE WORKTREE: tool ancestor-decisions fetch, then assemble, in the worktree.
+msw_ancestors() {
+    local base
+    msw_setup
+    base="$(msw_job_base "$2/.mintswarm/job")"
+    msw_mint '{"issues":"read","metadata":"read"}' && (cd "$2" && MSW_TOKEN="$msw_token" msw_tool \
+        --head "origin/$MSW_WORK_BRANCH" ancestor-decisions fetch --repo "$MSW_REPO" --issue "$1") &&
+        (cd "$2" && msw_tool --head "origin/$MSW_WORK_BRANCH" ancestor-decisions assemble \
+            --responses .mintswarm/job/ancestors/responses --issue "$1" --base "$base")
+}
+
+# msw_save_document DOCUMENT OUTPUT [ROUND]: copies a saved stage document whose first byte is
+# `#`, or saves a transcript with tool save-output; refuses document-invalid otherwise.
+msw_save_document() {
+    mkdir -p "$(dirname "$2")"
+    if [ -f "$1" ] && [ "$(head -c1 "$1")" = "#" ]; then
+        cp "$1" "$2"
+    elif [ -f "$1" ] && (cd "$MSW_ROOT" && msw_tool --head "origin/$(msw_work_branch)" save-output --round "${3:-1}" "$1" "$2" >/dev/null); then
+        :
+    else
+        msw_refuse document-invalid "$1 is neither a saved stage document nor a transcript save-output accepts"
+    fi
+}
+
+# msw_abs PATH: PATH made absolute against the shell's directory.
+msw_abs() {
+    case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$(pwd)" "$1" ;;
+    esac
+}

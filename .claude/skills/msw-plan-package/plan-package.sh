@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# plan-package.sh ISSUE SLUG ASSESSMENT NOTE_FILE [--widened] : a plan that goes to the maintainer
+#   (plan-approval/README.md, "Outcomes" and "The approval package"): the assessment, the Plan and
+#   `Plan assessment` artefacts, the decision, the shadow record, the TL;DR, the approval package
+#   with NOTE_FILE's lines, the owner's assignment, the Pipeline state and `awaiting approval`.
+#   --widened publishes the plan as `Plan widened` and refreshes the held copy landing reads.
+# Refuses document-invalid, no-job-dir.
+set -euo pipefail
+# shellcheck source=../msw-new-job/common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
+# shellcheck source=../msw-plan-package/plan-record.sh
+source "$(msw_helper plan-record.sh)"
+
+[ "$#" -eq 4 ] || [ "$#" -eq 5 ] || msw_fail "usage: plan-package.sh ISSUE SLUG ASSESSMENT NOTE_FILE [--widened]"
+issue="$1" slug="$2" assessment="$3" note="$(msw_abs "$4")"
+[ -f "$note" ] || msw_fail "no note file $note"
+if [ "$#" -eq 5 ]; then
+    [ "$5" = "--widened" ] || msw_fail "unknown option $5"
+    PLAN_NAME="Plan widened"
+fi
+job="$(msw_job_dir "$issue" "$slug")"
+base="$(msw_job_base "$job")"
+plan_decide "$issue" "$slug" "$assessment"
+if [ -n "${PLAN_NAME:-}" ] && [ -d "$job/held/artefacts" ]; then
+    cp "$job/inputs/artefacts/plan.md" "$job/held/artefacts/plan.md"
+fi
+plan_publish "$issue" "$slug"
+IFS='|' read -r confidence _ why < <(python3 -I "$(msw_helper package.py)" band "$job/outputs/assessment.md")
+hits="$(python3 -I "$(msw_helper package.py)" hits "$job/outputs/floor-run1.json")"
+read -r mode decision < <(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["mode"], d["decision"])' \
+    "$job/outputs/decision.json")
+sha="$(shasum -a 256 "$job/inputs/artefacts/plan.md" | cut -c1-64)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+{
+    printf '<!-- mintswarm: plan approval package -->\nPlan sha256: %s\n\n' "$sha"
+    printf '## Approval package: plan\n\n- **[TL;DR](%s)** · **[Plan](%s)**\n' "$TLDR_URL" "$PLAN_URL"
+    cat "$note"
+    printf -- '- **Floor:** %s.\n- **Confidence: %s** ([Plan assessment](%s)): %s\n' "$hits" "$confidence" "$ASSESSMENT_URL" "$why"
+    printf -- '- **Mode `%s`:** decision **%s** ([decision](%s), [shadow record](%s)).\n' "$mode" "$decision" "$DECISION_URL" "$SHADOW_URL"
+} >"$tmp/package.md"
+echo "package $(msw_comment "$issue" "$tmp/package.md")"
+(cd "$MSW_ROOT" && python3 -I "$MSW_GITHUB/assign-approvers.py" assign "$issue" plan --base "$base")
+msw_pipeline_state "$issue" "Awaiting plan approval" "Plan; floor run once; assess $confidence; decision $decision ($mode); TL;DR comment, shadow record and approval package posted; assigned"
+msw_state "$issue" "awaiting approval"

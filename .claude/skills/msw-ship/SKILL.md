@@ -1,0 +1,21 @@
+---
+name: msw-ship
+description: "Ship a mintswarm job's first push with tool ship: commit the staged work, push, open the draft PR, publish the handoff, update the Pipeline state and state, then lay out the dependency inputs."
+allowed-tools: Bash(bash .claude/skills/msw-ship/ship.sh *)
+---
+
+# msw-ship
+
+Run:
+
+```
+bash .claude/skills/msw-ship/ship.sh ISSUE SLUG TITLE BODY_FILE HANDOFF [--round N] [--refs] [--workflows-write]
+```
+
+Fetches the work branch, mints one bee token with `mintswarm-server token` and runs `tool ship` from the job's worktree (Session procedure, "First push (ship)"; `.mintswarm/dogfood/README.md`, "Ship"). HANDOFF is the implement stage's saved document or transcript. Pass `--refs` when the plan has external steps (step 8), `--workflows-write` when the change touches `.github/workflows/`. The body file must not hold a closing line: ship adds `Closes #N` or `Refs #N`. Then it runs the dependency-inputs step. A failed ship is resumed at its failed step by invoking the skill again.
+
+**Refusals:** `no-job-dir`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+
+Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.
+
+This skill's directory owns `deps.sh`, the dependency-inputs step msw-address calls too.
