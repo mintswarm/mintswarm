@@ -39,6 +39,7 @@ Ported tools:
 | `msw-vcs` | `msw-vcs` | `mintswarm-runner tool msw-vcs` | `msw-vcs-selftest-rust` |
 | `plan-floor` | `plan-approval/floor.py` | `mintswarm-runner tool plan-floor` | `plan-approval-selftest-rust` |
 | `plan-decision` | `plan-approval/decision.py` | `mintswarm-runner tool plan-decision` | `plan-approval-selftest-rust` |
+| `decomposition-floor` | `decomposition-approval/floor.py` | `mintswarm-runner tool decomposition-floor` | `rust-test` |
 | `run-gates` | `run-gates.py` | `mintswarm-runner tool run-gates` | `rust-test` |
 | `commit` | `commit.py` | `mintswarm-runner tool commit` | `rust-test` |
 | `report-gates` | `report-gates.py` | `mintswarm-runner tool report-gates` | `rust-test` |
