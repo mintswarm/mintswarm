@@ -630,13 +630,13 @@ def test_split_read(tmp: Path):
     )
     ok = done.returncode == 0 and refused(done) is None and done.stdout == "Likely safe · 88\nsmall\n"
     check("plan-package's split read finds package.py", ok, f"exit {done.returncode}, {done.stderr.strip()[:200]}")
-    # The old one-line form: IFS='|' reaches msw_helper's read, which then cannot find package.py.
-    done = bash(
-        f'set -euo pipefail; source "{common}"; '
-        f'IFS="|" read -r confidence _ why < <(python3 -I "$(msw_helper package.py)" band "{assessment}") || true',
-        tmp,
+    # Why the path is resolved first: msw_helper run with IFS='|' cannot find package.py. Bash 3.2 passes
+    # the IFS of `IFS='|' read … < <(…)` into the process substitution, bash 5 does not, so the case
+    # sets IFS on the call itself, which every bash honours.
+    done = bash(f'set -euo pipefail; source "{common}"; IFS="|" msw_helper package.py', tmp)
+    check(
+        "msw_helper under IFS='|' refuses unknown-helper", refused(done) == "unknown-helper", done.stderr.strip()[:200]
     )
-    check("the old split read refuses unknown-helper", refused(done) == "unknown-helper", done.stderr.strip()[:200])
 
 
 # Stubs appended to a copied common.sh: no network, every outside effect logged to $MSW_STUB/log.
@@ -664,6 +664,8 @@ FAKE_GITHUB = {
     "watch-plan-approvals.py": "import sys\n\n\ndef keeper_login():\n    return 'keeper'\n\n\n"
     "if __name__ == '__main__':\n    sys.exit('WATCHER-RAN')\n",
     "ancestor-decisions.py": "BEE_CUTOVER = '2026-01-01T00:00:00Z'\n",
+    # msw-state.py's heading scan: the indices of the `## ` headings (the fixtures hold no fences).
+    "reclassify.py": "def scan(lines):\n    return [i for i, line in enumerate(lines) if line.startswith('## ')], None\n",
 }
 
 
@@ -674,8 +676,7 @@ def stubbed(tmp: Path) -> tuple:
         f.write(STUBS)
     github = repo / ".mintswarm" / "dogfood" / "github"
     github.mkdir(parents=True)
-    for name in ("msw-state.py", "reclassify.py"):
-        shutil.copy(ROOT / ".mintswarm" / "dogfood" / "github" / name, github / name)
+    shutil.copy(ROOT / ".mintswarm/dogfood/github/msw-state.py", github / "msw-state.py")
     for name, text in FAKE_GITHUB.items():
         (github / name).write_text(text)
     job = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x" / ".mintswarm" / "job"
