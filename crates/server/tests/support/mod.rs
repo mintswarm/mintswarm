@@ -1,0 +1,186 @@
+//! Shared test support for the subcommands that mint as an App: a throwaway RSA key, temporary
+//! directories under `CARGO_TARGET_TMPDIR`, a home directory with App configs and a `file` key
+//! store, the scripted mint, the built binary, and the checks that no secret reaches the output.
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "each test crate uses a different part of the shared support"
+)]
+
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+use mintswarm_github::test_fixtures::responder::Responder;
+use mintswarm_github::{KeyStoreEnv, KeyStoreError, Tools};
+use tempfile::TempDir;
+
+pub const BEE_SLUG: &str = "mintswarm-dev-bee";
+pub const BEE_CLIENT: &str = "Iv23liBeeTokenTest";
+pub const BEE_APP_ID: u64 = 1;
+pub const KEEPER_SLUG: &str = "mintswarm-dev-keeper";
+pub const KEEPER_CLIENT: &str = "Iv23liKeeperTokenTest";
+pub const KEEPER_APP_ID: u64 = 2;
+
+/// A throwaway 2048-bit RSA private key in PEM, generated with `openssl` once per test binary.
+pub fn private_key() -> &'static [u8] {
+    static KEY: OnceLock<Vec<u8>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let dir = temp_dir();
+        let path = dir.path().join("private.pem");
+        let status = Command::new("openssl")
+            .args(["genrsa", "-out"])
+            .arg(&path)
+            .arg("2048")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("openssl is needed on PATH to generate the test key, and is missing");
+        assert!(status.success(), "openssl genrsa failed");
+        std::fs::read(&path).expect("cannot read the private key")
+    })
+}
+
+pub fn temp_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("mintswarm-server-test-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("cannot create a temporary directory")
+}
+
+/// A home directory with the bee's App config and a `file` key store holding its key, and a fake
+/// `git` that says the key store is outside any work tree.
+pub struct Home {
+    dir: TempDir,
+    pub tools: Tools,
+}
+
+impl Home {
+    pub fn new() -> Self {
+        let dir = temp_dir();
+        std::fs::create_dir_all(dir.path().join(".config").join("mintswarm"))
+            .expect("cannot create the config directory");
+        let git = dir.path().join("fake-git");
+        std::fs::write(&git, "#!/bin/sh\necho false\n").expect("cannot write the fake git");
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755))
+            .expect("cannot make the fake git executable");
+        let home = Self {
+            dir,
+            tools: Tools {
+                git,
+                ..Tools::default()
+            },
+        };
+        home.put_config("bee-app.json", BEE_APP_ID, BEE_SLUG, BEE_CLIENT);
+        home.put_key(BEE_SLUG, BEE_CLIENT, private_key());
+        home
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn config(&self, name: &str) -> PathBuf {
+        self.path().join(".config").join("mintswarm").join(name)
+    }
+
+    /// Writes the App config `name` for the App `app_id` with `slug`, whose key is
+    /// `slug@client_id` in the file store. Distinct Apps take distinct ids, as real Apps have.
+    pub fn put_config(&self, name: &str, app_id: u64, slug: &str, client_id: &str) -> PathBuf {
+        let path = self.config(name);
+        let config = serde_json::json!({
+            "app_id": app_id,
+            "slug": slug,
+            "client_id": client_id,
+            "keychain_service": slug,
+            "key_store": "file",
+        });
+        std::fs::write(&path, config.to_string()).expect("cannot write the App config");
+        path
+    }
+
+    /// The keeper's App config at the default path, with its own id, slug and key.
+    pub fn put_keeper(&self) -> PathBuf {
+        self.put_key(KEEPER_SLUG, KEEPER_CLIENT, private_key());
+        self.put_config("keeper-app.json", KEEPER_APP_ID, KEEPER_SLUG, KEEPER_CLIENT)
+    }
+
+    /// Writes `value` to the file store as `service@account`, 0600 in a 0700 directory.
+    pub fn put_key(&self, service: &str, account: &str, value: &[u8]) {
+        let keys = self.config("keys");
+        std::fs::create_dir_all(&keys).expect("cannot create the keys directory");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700))
+            .expect("cannot set the keys directory's mode");
+        let file = keys.join(format!("{service}@{account}"));
+        std::fs::write(&file, value).expect("cannot write the key file");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+            .expect("cannot set the key file's mode");
+    }
+
+    pub fn remove_key(&self, service: &str, account: &str) {
+        std::fs::remove_file(self.config("keys").join(format!("{service}@{account}")))
+            .expect("cannot remove the key file");
+    }
+
+    pub fn key_env(&self) -> Result<KeyStoreEnv, KeyStoreError> {
+        Ok(KeyStoreEnv::new(self.path().to_owned()))
+    }
+}
+
+/// Scripts the installation lookup and the token's creation, answering `token`.
+pub fn script_mint(server: &Responder, token: &str) {
+    server.reply(200, r#"{"id": 4242}"#);
+    server.reply(
+        201,
+        format!(
+            r#"{{"token": "{token}", "expires_at": "2099-01-01T00:00:00Z",
+                "permissions": {{"contents": "write", "issues": "read"}}}}"#
+        ),
+    );
+}
+
+/// Runs the built binary with only `PATH` and `vars` in its environment.
+pub fn binary(args: &[&str], vars: &[(&str, &OsString)]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mintswarm-server"));
+    command.args(args).env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    command
+        .stdin(Stdio::null())
+        .output()
+        .expect("cannot run mintswarm-server")
+}
+
+/// Text with PEM armour lines and every line break removed.
+pub fn pem_body(pem: &[u8]) -> String {
+    String::from_utf8_lossy(pem)
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect::<String>()
+}
+
+/// Every 16-character window of `text`.
+pub fn windows(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .windows(16)
+        .map(|window| window.iter().collect())
+        .collect()
+}
+
+/// Asserts that no needle is in `output`, and no `eyJ`, the start of any base64url JSON object.
+pub fn assert_no_leak(what: &str, output: &str, needles: &[String]) {
+    assert!(!output.contains("eyJ"), "{what}: a JWT part in {output:?}");
+    for needle in needles {
+        assert!(
+            !output.contains(needle.as_str()),
+            "{what}: {needle:?} in {output:?}"
+        );
+    }
+}

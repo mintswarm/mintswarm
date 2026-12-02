@@ -5,23 +5,20 @@
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
+mod support;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 
 use mintswarm_core::mint::{MintSource, Role};
+use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
-use mintswarm_github::{KeyStoreEnv, KeyStoreError, RetryPolicy, Tools};
 use mintswarm_server::token::{self, FAILED, REFUSED};
-use tempfile::TempDir;
+use support::{
+    BEE_CLIENT, BEE_SLUG, Home, KEEPER_APP_ID, KEEPER_CLIENT, assert_no_leak, binary, pem_body,
+    private_key, script_mint, windows,
+};
 
-const BEE_SLUG: &str = "mintswarm-dev-bee";
-const BEE_CLIENT: &str = "Iv23liBeeTokenTest";
-const KEEPER_SLUG: &str = "mintswarm-dev-keeper";
-const KEEPER_CLIENT: &str = "Iv23liKeeperTokenTest";
 const TOKEN: &str = "ghs_T0kenSecretValue0123456789abcdef";
 const REPO: &str = "octo/widgets";
 const PERMISSIONS: &str = r#"{"contents":"write","issues":"read"}"#;
@@ -32,110 +29,6 @@ const MALFORMED_KEY: &str = "-----BEGIN RSA PRIVATE KEY-----\n\
     TUFMRk9STUVELUtFWS1NQVJLRVItOTlhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3\n\
     ODlBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWg==\n\
     -----END RSA PRIVATE KEY-----\n";
-
-/// A throwaway 2048-bit RSA private key in PEM, generated with `openssl` once per test binary.
-fn private_key() -> &'static [u8] {
-    static KEY: OnceLock<Vec<u8>> = OnceLock::new();
-    KEY.get_or_init(|| {
-        let dir = temp_dir();
-        let path = dir.path().join("private.pem");
-        let status = Command::new("openssl")
-            .args(["genrsa", "-out"])
-            .arg(&path)
-            .arg("2048")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("openssl is needed on PATH to generate the test key, and is missing");
-        assert!(status.success(), "openssl genrsa failed");
-        std::fs::read(&path).expect("cannot read the private key")
-    })
-}
-
-fn temp_dir() -> TempDir {
-    tempfile::Builder::new()
-        .prefix("mintswarm-server-token-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .expect("cannot create a temporary directory")
-}
-
-/// A home directory with the bee's App config and a `file` key store holding its key, and a fake
-/// `git` that says the key store is outside any work tree.
-struct Home {
-    dir: TempDir,
-    tools: Tools,
-}
-
-impl Home {
-    fn new() -> Self {
-        let dir = temp_dir();
-        std::fs::create_dir_all(dir.path().join(".config").join("mintswarm"))
-            .expect("cannot create the config directory");
-        let git = dir.path().join("fake-git");
-        std::fs::write(&git, "#!/bin/sh\necho false\n").expect("cannot write the fake git");
-        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755))
-            .expect("cannot make the fake git executable");
-        let home = Self {
-            dir,
-            tools: Tools {
-                git,
-                ..Tools::default()
-            },
-        };
-        home.put_config("bee-app.json", BEE_SLUG, BEE_CLIENT);
-        home.put_key(BEE_SLUG, BEE_CLIENT, private_key());
-        home
-    }
-
-    fn path(&self) -> &Path {
-        self.dir.path()
-    }
-
-    fn config(&self, name: &str) -> PathBuf {
-        self.path().join(".config").join("mintswarm").join(name)
-    }
-
-    /// Writes the App config `name` with `slug`, whose key is `slug@client_id` in the file store.
-    fn put_config(&self, name: &str, slug: &str, client_id: &str) -> PathBuf {
-        let path = self.config(name);
-        let config = serde_json::json!({
-            "app_id": 1,
-            "slug": slug,
-            "client_id": client_id,
-            "keychain_service": slug,
-            "key_store": "file",
-        });
-        std::fs::write(&path, config.to_string()).expect("cannot write the App config");
-        path
-    }
-
-    /// The keeper's App config at the default path, with its own slug and key.
-    fn put_keeper(&self) -> PathBuf {
-        self.put_key(KEEPER_SLUG, KEEPER_CLIENT, private_key());
-        self.put_config("keeper-app.json", KEEPER_SLUG, KEEPER_CLIENT)
-    }
-
-    /// Writes `value` to the file store as `service@account`, 0600 in a 0700 directory.
-    fn put_key(&self, service: &str, account: &str, value: &[u8]) {
-        let keys = self.config("keys");
-        std::fs::create_dir_all(&keys).expect("cannot create the keys directory");
-        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700))
-            .expect("cannot set the keys directory's mode");
-        let file = keys.join(format!("{service}@{account}"));
-        std::fs::write(&file, value).expect("cannot write the key file");
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
-            .expect("cannot set the key file's mode");
-    }
-
-    fn remove_key(&self, service: &str, account: &str) {
-        std::fs::remove_file(self.config("keys").join(format!("{service}@{account}")))
-            .expect("cannot remove the key file");
-    }
-
-    fn key_env(&self) -> Result<KeyStoreEnv, KeyStoreError> {
-        Ok(KeyStoreEnv::new(self.path().to_owned()))
-    }
-}
 
 /// One run of `token`: its exit code, stdout, stderr and the requests GitHub saw.
 struct Outcome {
@@ -197,18 +90,6 @@ async fn run(home: &Home, server: &Responder, case: &Case<'_>) -> Outcome {
         stderr: String::from_utf8(stderr).expect("stderr is UTF-8"),
         requests: server.requests(),
     }
-}
-
-/// Scripts the installation lookup and the token's creation, answering `token`.
-fn script_mint(server: &Responder, token: &str) {
-    server.reply(200, r#"{"id": 4242}"#);
-    server.reply(
-        201,
-        format!(
-            r#"{{"token": "{token}", "expires_at": "2099-01-01T00:00:00Z",
-                "permissions": {{"contents": "write", "issues": "read"}}}}"#
-        ),
-    );
 }
 
 /// The access-token request's body.
@@ -289,7 +170,7 @@ async fn a_permission_the_installation_lacks_exits_non_zero_without_a_token() {
 async fn the_keeper_is_refused_the_bees_config_without_contacting_github() {
     let home = Home::new();
     let bee = home.config("bee-app.json");
-    home.put_config("keeper-app.json", BEE_SLUG, KEEPER_CLIENT);
+    home.put_config("keeper-app.json", KEEPER_APP_ID, BEE_SLUG, KEEPER_CLIENT);
     for (vars, wording) in [
         (
             vec![("MSW_KEEPER_CONFIG", bee.clone().into_os_string())],
@@ -578,34 +459,6 @@ fn rows() -> Vec<Row> {
     ]
 }
 
-/// Text with PEM armour lines and every line break removed.
-fn pem_body(pem: &[u8]) -> String {
-    String::from_utf8_lossy(pem)
-        .lines()
-        .filter(|line| !line.starts_with("-----"))
-        .collect::<String>()
-}
-
-/// Every 16-character window of `text`.
-fn windows(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    chars
-        .windows(16)
-        .map(|window| window.iter().collect())
-        .collect()
-}
-
-/// Asserts that no needle is in `output`, and no `eyJ`, the start of any base64url JSON object.
-fn assert_no_leak(what: &str, output: &str, needles: &[String]) {
-    assert!(!output.contains("eyJ"), "{what}: a JWT part in {output:?}");
-    for needle in needles {
-        assert!(
-            !output.contains(needle.as_str()),
-            "{what}: {needle:?} in {output:?}"
-        );
-    }
-}
-
 #[tokio::test]
 async fn neither_the_jwt_nor_the_key_appears_in_the_output_on_any_path() {
     let mut outputs = Vec::new();
@@ -626,7 +479,7 @@ async fn neither_the_jwt_nor_the_key_appears_in_the_output_on_any_path() {
                 *value = home.config("bee-app.json").into_os_string();
             } else if value == "BEE_SLUG" {
                 *value = home
-                    .put_config("other-keeper.json", BEE_SLUG, KEEPER_CLIENT)
+                    .put_config("other-keeper.json", KEEPER_APP_ID, BEE_SLUG, KEEPER_CLIENT)
                     .into_os_string();
             }
         }
@@ -686,22 +539,6 @@ async fn neither_the_jwt_nor_the_key_appears_in_the_output_on_any_path() {
     }
 }
 
-/// Runs the built binary with only `PATH` and `vars` in its environment.
-fn binary(args: &[&str], vars: &[(&str, &OsString)]) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_mintswarm-server"));
-    command.args(args).env_clear();
-    if let Some(path) = std::env::var_os("PATH") {
-        command.env("PATH", path);
-    }
-    for (name, value) in vars {
-        command.env(name, value);
-    }
-    command
-        .stdin(Stdio::null())
-        .output()
-        .expect("cannot run mintswarm-server")
-}
-
 const TOKEN_ARGS: [&str; 7] = [
     "token",
     "--role",
@@ -718,7 +555,7 @@ fn the_binary_refuses_the_keeper_the_bees_config() {
     let home_var = home.path().as_os_str().to_owned();
     let bee = home.config("bee-app.json").into_os_string();
     let slug = home
-        .put_config("keeper-app.json", BEE_SLUG, KEEPER_CLIENT)
+        .put_config("keeper-app.json", KEEPER_APP_ID, BEE_SLUG, KEEPER_CLIENT)
         .into_os_string();
     for (keeper, wording) in [(&bee, "is the bee's config"), (&slug, "has the bee's slug")] {
         let output = binary(
