@@ -202,6 +202,12 @@ fn encode_segments(text: &str) -> String {
         .join("/")
 }
 
+/// Whether `path` can be read: UTF-8, not empty, and with no empty, `.` or `..` segment, the
+/// check every file read makes before its request.
+pub fn is_readable_path(path: &RepoPath) -> bool {
+    checked_path(path).is_ok()
+}
+
 /// Whether `sha` is a full commit id: 40 or 64 lowercase hexadecimal characters.
 pub fn is_commit_id(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64)

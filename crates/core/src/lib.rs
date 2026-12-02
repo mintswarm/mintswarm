@@ -1,11 +1,14 @@
 //! The mintswarm control plane's library: the store, scheduler, ingest, event log and tracker
 //! adapters that the server binary wires together, and the plane's start under its leader lock.
+//! [`keeper_client`] is the keeper's client for the tools that act as the keeper: comments posted
+//! once, and files read at a commit through the tracker.
 
 pub mod approvals;
 pub mod blob;
 pub mod executor;
 pub mod item_dag;
 pub mod keeper;
+pub mod keeper_client;
 pub mod migrations;
 pub mod mint;
 pub mod plane;
