@@ -1,6 +1,6 @@
 # Dogfooding tools
 
-The scripts here run mintswarm's pipeline by hand while the Rust runner is being built. Each is a transient stand-in for a `mintswarm-runner tool <name>` command.
+The scripts here run mintswarm's pipeline by hand while the Rust runner is being built. Each is a transient stand-in for a `mintswarm-runner tool <name>` command, a `mintswarm-server` subcommand, or a step that retires it: "Ported tools" lists the runner tools, and "Plane-side scripts" maps every entry under `github/`.
 
 ## Project setup
 
@@ -52,6 +52,43 @@ Ported tools:
 | `ancestor-decisions` | `github/ancestor-decisions.py assemble` | `mintswarm-runner tool ancestor-decisions assemble` | `rust-test` |
 | `render-agents` | `render-agents.py` | `mintswarm-runner tool render-agents` | `rust-test` |
 | `size` | `plan-approval/size.py` | `mintswarm-runner tool size` | `rust-test` |
+
+## Plane-side scripts
+
+The table maps every entry under `github/` to the subcommand that replaces it, with the issue that brings it, or to the issue or condition that retires it, or says why it is not a stand-in for the plane. Switched is `yes` when the session procedures (`github/README.md`, `landing/README.md`, `plan-approval/README.md`) call the replacement for every use, `no` otherwise, and `—` for an entry that is not a stand-in; each child of #840 flips its own row.
+
+| Script | Replacement | Switched |
+| --- | --- | --- |
+| `ancestor-decisions.py assemble` | `mintswarm-runner tool ancestor-decisions assemble` (#948, landed in #1082) | no |
+| `ancestor-decisions.py fetch` | a runner tool by #949, under #839 | no |
+| `ancestor-decisions-selftest.py` | retires with `ancestor-decisions.py`, once #949 lands and the session has switched both modes | no |
+| `assign-approvers.py assign … pr`, `owners` | #358 | no |
+| `assign-approvers.py assign … plan` (plan, design and decomposition waits) | the waits of #567 (landed in #760), wired into `mintswarm-server serve` by #570 | no |
+| `assign-approvers.py assign … needs_input`, `assign … external_steps`, `release` | #1094 (waits) | no |
+| `bot-gh.sh` | retired with no port, once its last caller is Rust (#839 and #840) | no |
+| `bot-identity.sh` | retired with no port, once no commit on a `mintswarm/*` branch is made outside `tool commit` (#936 already commits as the bee) | no |
+| `common.sh` | retired with the last shell tool that sources it | no |
+| `keeper-gh.sh` comments | #1093 (keeper comments) | no |
+| `keeper-gh.sh` +1 reaction on command comments (session step 14) | #570 | no |
+| `key-store.sh` | #246 | no |
+| `land.py` | `mintswarm-server land` (#876), with #569 and #570 | no |
+| `linux/` | not a plane stand-in: repository tooling for `linux-check.sh` | — |
+| `linux-check.sh` | not a plane stand-in: a recorded manual check of the key stores | — |
+| `manifest-listener.py` | #675 and #750 | no |
+| `manifests/` | not a plane stand-in: App manifests, data for #675 | — |
+| `mint-token.sh token` | #1092 (token), with the key source moving to #246 | no |
+| `mint-token.sh jwt` | retired under #246, with `key-store.sh` and the shell key-store checks that call it (`selftest.sh`, `linux/check.sh`) | no |
+| `msw-state.py set`, `short-title set` | `mintswarm-runner tool field` (#942, landed in #1059) | yes |
+| `msw-state.py get`, `short-title read\|get\|name` | #885's frontmatter reader and the runner tools of #839 | no |
+| `msw-state.py verdict set\|get`, `fields resolve` | #1097 (verdicts, after #900's mapping) | no |
+| `push.sh` | `mintswarm-runner tool push` (#940, landed in #1057) | yes |
+| `README.md` | not a plane stand-in: documentation | — |
+| `reclassify.py` (`split`, `check-parent`) | #1096 (re-classification) | no |
+| `request-review.py` | #1095 (review requests) | no |
+| `selftest.sh` | not a plane stand-in: the directory's self-test | — |
+| `store-credentials.sh create`, `bot-id` | #675 and #750 | no |
+| `store-credentials.sh rotate` | #1098 (rotation) | no |
+| `watch-plan-approvals.py` | #570 | no |
 
 ## Artefacts and PRs
 
