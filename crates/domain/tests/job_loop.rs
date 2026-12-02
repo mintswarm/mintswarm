@@ -4,8 +4,8 @@
 
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::job::planner::{
-    ChildDependency, EscalationPayload, FiledChild, PlanEnd, PlanInput, Planned, PlannedEdge,
-    ResumeTarget, enter, exhausted, plan,
+    BlockedFate, ChildDependency, EscalationPayload, FiledChild, PlanEnd, PlanInput, Planned,
+    PlannedEdge, ResumeTarget, enter, exhausted, plan,
 };
 use mintswarm_domain::job::{
     ATTEMPT_CAP, ActionClass, BlockReason, CounterWrite, EscalationCause, Event, Executor, Facts,
@@ -872,6 +872,53 @@ fn escalation_continue_and_steer_reset_the_resumed_job() {
 }
 
 #[test]
+fn superseding_an_escalation_drops_the_blocked_job() {
+    // `replan` after an `attempts_exhausted` escalation whose failed job stays: the job is
+    // dropped, and `plan` is planned in its place.
+    let row = the_row(escalation_kind(), false, Event::Replan, Guard::Replannable);
+    let mut case = setup(row);
+    case.blocked = Some(Kind::Job(JobKind::Implement));
+    case.escalation = Some(EscalationPayload {
+        cause: EscalationCause::AttemptsExhausted,
+        resume: Kind::Job(JobKind::Implement),
+    });
+    let planned = plan_case(row, &case);
+    assert_eq!(planned.blocked, Some(BlockedFate::Drop));
+    assert_eq!(planned.resume, None);
+    assert_eq!(planned.jobs[0].kind, Kind::Job(JobKind::Plan));
+
+    // Nothing remains to drop.
+    case.blocked = None;
+    assert_eq!(plan_case(row, &case).blocked, None);
+
+    // The release job is never dropped.
+    case.blocked = Some(Kind::Job(JobKind::Release));
+    assert_eq!(plan_case(row, &case).blocked, None);
+
+    // A resume re-opens it, and cancel leaves it to the lifecycle work.
+    let resume = the_row(
+        escalation_kind(),
+        false,
+        Event::Continue,
+        Guard::EscalatedOtherwise,
+    );
+    assert_eq!(plan_row(resume).blocked, Some(BlockedFate::Reopen));
+    let cancel = the_row(escalation_kind(), false, Event::Cancel, Guard::Always);
+    assert_eq!(plan_row(cancel).blocked, None);
+
+    // Only the rows of an answer or an escalation decide it.
+    for other in table() {
+        let decides = matches!(
+            other.from,
+            Kind::Interaction(InteractionKind::Answer | InteractionKind::Escalation)
+        );
+        if !decides {
+            assert_eq!(plan_row(other).blocked, None, "{other:?}");
+        }
+    }
+}
+
+#[test]
 fn exhaustion_plans_one_escalation_blocking_the_job() {
     let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
     let item = WorkItem::new(WorkItemKind::Implementation);
@@ -950,6 +997,7 @@ fn deadmitted_item_plans_nothing() {
         assert_eq!(planned.kept, None);
         assert_eq!(planned.resume, None);
         assert_eq!(planned.lifecycle, None);
+        assert_eq!(planned.blocked, None);
         assert_eq!(planned.item, case.item);
     }
 }

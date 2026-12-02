@@ -56,6 +56,7 @@ The pipeline table (`crates/domain/src/job/table.rs`) decides what comes next fo
   - `Start`: nothing new; the waiting job of the row's own kind is taken. A start row carries no effect;
   - `Retry`: nothing new; the finished job stays, for another attempt or for a decision applied outside a completion, such as a throttle's pause;
   - `Resume`: the job the completed interaction blocked is re-opened. When none remains, a new job of the fallback kind is planned with a `pipeline` edge into `release`: the recorded `ItemCounters.resume` for an `answer`, and the escalation's resume kind for an `escalation`. A resume kind of `release` plans nothing, since the item's release job always remains;
+  - on the rows of an `answer` or `escalation`, `Planned.blocked` says what becomes of the job the interaction blocked, when it remains: `Reopen` on a `Resume` row, and `Drop` on every other row but a lifecycle one, such as `replan` or `accept`, whose own target supersedes it; the store deletes a dropped job in the same transaction, so it never runs again beside the new job. The item's release job is never dropped: it stays, blocked again by the jobs the row plans;
   - `Release`: nothing new; the item's `release` is left to run. `End`: the item's work is done;
   - `Lifecycle(cancel)` or `Lifecycle(restart)`: named only; the lifecycle work carries them out.
 

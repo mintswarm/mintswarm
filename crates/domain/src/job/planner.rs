@@ -202,6 +202,19 @@ pub struct Planned {
     pub children: Vec<PlannedChild>,
     /// The lifecycle target the row names, which the lifecycle work carries out.
     pub lifecycle: Option<Lifecycle>,
+    /// What becomes of the job the completed interaction blocked, when one remains and the row
+    /// decides it: re-opened by a `Resume` row, or dropped when another row supersedes it.
+    pub blocked: Option<BlockedFate>,
+}
+
+/// What becomes of the job a completed `answer` or `escalation` interaction blocked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockedFate {
+    /// It is re-opened: the row resumes it ([`Planned::resume`]).
+    Reopen,
+    /// It is superseded by the row's own target, such as `replan` planning `plan`: the store
+    /// deletes it in the same transaction, so it never runs again beside the new job.
+    Drop,
 }
 
 impl Planned {
@@ -218,6 +231,7 @@ impl Planned {
             item,
             children: Vec::new(),
             lifecycle: None,
+            blocked: None,
         }
     }
 
@@ -576,6 +590,7 @@ fn plan_row(row: &Row, input: &PlanInput<'_>) -> Result<Planned, PlanError> {
     if post_release {
         effects_block_release = false;
     }
+    planned.blocked = blocked_fate(row, input);
 
     if row.from == Kind::Job(JobKind::FileChildren) && row.event == Event::ChildrenFiled {
         plan_children(&mut planned, input.children)?;
@@ -594,6 +609,27 @@ fn plan_row(row: &Row, input: &PlanInput<'_>) -> Result<Planned, PlanError> {
         }
     }
     Ok(planned)
+}
+
+/// What becomes of the job the completed interaction blocked. Only the rows of an `answer` or
+/// `escalation` interaction decide it, and only when that job remains: a `Resume` row re-opens it,
+/// and every other row but a lifecycle one drops it, since the row's own target supersedes it.
+/// The item's release job is never dropped: it stays, blocked again by the jobs the row plans.
+fn blocked_fate(row: &Row, input: &PlanInput<'_>) -> Option<BlockedFate> {
+    let interaction = matches!(
+        row.from,
+        Kind::Interaction(InteractionKind::Answer | InteractionKind::Escalation)
+    );
+    let blocked = input.blocked?;
+    if !interaction {
+        return None;
+    }
+    match row.target {
+        Target::Resume => Some(BlockedFate::Reopen),
+        Target::Lifecycle(_) => None,
+        _ if blocked == Kind::Job(JobKind::Release) => None,
+        _ => Some(BlockedFate::Drop),
+    }
 }
 
 /// Plans a new job of `kind` with its edge into `release`, unless the row is post-release, and

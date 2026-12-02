@@ -1050,8 +1050,34 @@ mod tests {
 
     #[test]
     fn kind_classes_mirror_the_state_classes() {
-        assert_eq!(JobKind::STAGES.len(), JobState::STAGES.len());
-        assert_eq!(JobKind::STEPS.len(), JobState::STEPS.len());
+        let kind_of = |state: JobState| match state {
+            JobState::Analysing => JobKind::Analyse,
+            JobState::Designing => JobKind::Design,
+            JobState::Decomposing => JobKind::Decompose,
+            JobState::Planning => JobKind::Plan,
+            JobState::Assessing => JobKind::Assess,
+            JobState::Implementing => JobKind::Implement,
+            JobState::SummarisingGates => JobKind::SummariseGates,
+            JobState::Reviewing => JobKind::Review,
+            JobState::Addressing => JobKind::Address,
+            JobState::LandingJudging => JobKind::LandingJudge,
+            JobState::Preparing => JobKind::Prepare,
+            JobState::Reclassifying => JobKind::Reclassify,
+            JobState::FilingChildren => JobKind::FileChildren,
+            JobState::PlanFloor => JobKind::PlanFloor,
+            JobState::Deciding => JobKind::DecidePlan,
+            JobState::Committing => JobKind::Commit,
+            JobState::Gating => JobKind::Gates,
+            JobState::Pushing => JobKind::Push,
+            JobState::LandingFloor => JobKind::LandingFloor,
+            JobState::LandingDeciding => JobKind::DecideLanding,
+            JobState::Releasing => JobKind::Release,
+            other => panic!("{other} is neither a stage nor a step"),
+        };
+        let stages: Vec<_> = JobState::STAGES.iter().map(|s| kind_of(*s)).collect();
+        assert_eq!(stages, JobKind::STAGES);
+        let steps: Vec<_> = JobState::STEPS.iter().map(|s| kind_of(*s)).collect();
+        assert_eq!(steps, JobKind::STEPS);
         for kind in JobKind::ALL {
             assert!(!(kind.is_stage() && kind.is_step()), "{kind}");
             assert_eq!(JobKind::from_name(kind.as_str()), Some(*kind));
