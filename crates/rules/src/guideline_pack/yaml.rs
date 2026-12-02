@@ -21,7 +21,9 @@
 //! start is marked after that key. The events do not show document markers, `<<` keys hidden by
 //! a quoted string, the escapes of a double-quoted string or where a quoted string ends, so a
 //! raw-text scan of each line finds them, with quoted strings masked by the spans their marks
-//! give. Lines are split at `\r\n`, `\r` and `\n`, as the reader counts them.
+//! give. Lines are split at `\r\n`, `\r` and `\n`, as the reader counts them, so positions stay
+//! aligned with its marks; a quoted string also ends its line at U+0085, U+2028 or U+2029, which
+//! yq counts as line breaks, so a string holding one is a `yaml-multiline-string` violation.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -570,14 +572,30 @@ fn float_value(text: &str) -> Json {
     value.map_or_else(|| text_json(text), Json::Float)
 }
 
+/// The characters that end a line for a quoted string, besides those [`split_lines`] splits at:
+/// NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR, which yq counts as line breaks.
+const UNICODE_BREAKS: [char; 3] = ['\u{85}', '\u{2028}', '\u{2029}'];
+
 /// The end of the quoted string that opens at `start` of `line`, if it ends on the line, and its
-/// escapes other than `\\` and `\"`.
+/// escapes other than `\\` and `\"`. A character of [`UNICODE_BREAKS`] ends the line, so a
+/// string holding one does not end on it.
 fn quoted_end(line: &[char], start: usize, quote: char) -> (Option<usize>, Vec<String>) {
     let mut escapes = Vec::new();
     let mut i = start + 1;
     while i < line.len() {
         let c = line[i];
+        if UNICODE_BREAKS.contains(&c) {
+            return (None, escapes);
+        }
         if quote == '"' && c == '\\' {
+            if line
+                .get(i + 1)
+                .is_some_and(|next| UNICODE_BREAKS.contains(next))
+            {
+                // the backslash ends the line, as a backslash before a line break does
+                escapes.push("\\".to_owned());
+                return (None, escapes);
+            }
             match line.get(i + 1) {
                 Some('\\' | '"') => {}
                 next => escapes.push(std::iter::once('\\').chain(next.copied()).collect()),
@@ -708,6 +726,18 @@ mod tests {
         assert_eq!(rules("a: |\n  v\n"), ["yaml-block-scalar"]);
         assert_eq!(rules("a: \"v\n  w\"\n"), ["yaml-multiline-string"]);
         assert_eq!(rules("a: \"v\\tw\"\n"), ["yaml-escape"]);
+        for c in UNICODE_BREAKS {
+            assert_eq!(
+                rules(&format!("a: \"v{c}w\"\n")),
+                ["yaml-multiline-string"],
+                "{c:?}"
+            );
+            assert_eq!(
+                rules(&format!("a: 'v{c}w'\n")),
+                ["yaml-multiline-string"],
+                "{c:?}"
+            );
+        }
         assert_eq!(rules("a: 01\n"), ["yaml-integer"]);
         assert_eq!(rules("a: 2147483648\n"), ["yaml-integer"]);
         assert_eq!(rules("a: True\n"), ["yaml-boolean"]);

@@ -529,6 +529,26 @@ fn cases() -> Vec<Case> {
             "yaml-multiline-string",
         ),
         (
+            "a string holding U+0085",
+            |f| f.yaml("alpha", "name: \"Alpha\"", "name: \"Al\u{85}pha\""),
+            "yaml-multiline-string",
+        ),
+        (
+            "a string holding U+2028",
+            |f| f.yaml("alpha", DESC, "\"A fixture\u{2028}base pack.\""),
+            "yaml-multiline-string",
+        ),
+        (
+            "a single-quoted string holding U+2029",
+            |f| f.yaml("alpha", DESC, "'A fixture\u{2029}base pack.'"),
+            "yaml-multiline-string",
+        ),
+        (
+            "a target holding U+2029",
+            |f| setting_one(f, "/.alpha.toml", "/a\u{2029}b.toml"),
+            "yaml-multiline-string",
+        ),
+        (
             "a \\t escape",
             |f| f.yaml("alpha", DESC, "\"A fixture\\tbase pack.\""),
             "yaml-escape",
@@ -850,7 +870,7 @@ fn cases() -> Vec<Case> {
                     "default: \"hi\u{2028}there\"",
                 )
             },
-            "value-string",
+            "value-string yaml-multiline-string",
         ),
         (
             "a path value with a space",

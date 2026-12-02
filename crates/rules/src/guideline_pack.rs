@@ -379,8 +379,8 @@ pub fn check(tree: &Tree, histories: Option<&Histories>) -> Result<Report, Unusa
     })
 }
 
-/// A parameter `pattern` compiled for a full match: `\A(?:<pattern>)\z`, which matches exactly
-/// the values Python's `re.fullmatch` matches for the patterns both accept.
+/// A parameter `pattern` compiled for a full match, `\A(?:<pattern>)\z`, as `re.fullmatch` applies
+/// one; the pattern is read in `regex` syntax, the README's reference.
 pub fn compile_pattern(pattern: &str) -> Result<Regex, regex::Error> {
     // checked alone first, so that a pattern that closes the wrapping group is refused
     regex::Regex::new(pattern)?;
