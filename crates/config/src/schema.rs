@@ -97,6 +97,13 @@
 //! `activity` module checks with the same schema as the runner's default activity rules,
 //! described on [`ActivityRule`].
 //!
+//! Five section checks are public on their own, [`check_ingest`], [`check_plan_approval`],
+//! [`check_landing`], [`check_review`] and [`check_report`]. Each takes the whole config value
+//! and checks only its own section and, for `pipeline.plan`, `pipeline.landing` and
+//! `pipeline.review`, that block's keys; no other section or `pipeline` key is looked at.
+//! `mintswarm-runner tool readiness` calls them, so a malformed section fails only the readiness
+//! signals that read it.
+//!
 //! `tenets` is the import configuration of tenet packs, deserialised into
 //! [`mintswarm_domain::tenets::Settings`], whose types define it and from which its schema is
 //! generated. What needs the imported packs themselves is checked by `crates/tenets`.
@@ -446,7 +453,7 @@ impl RepoConfig {
         if let Some(store) = block(Stage::Design).and_then(|design| design.get("store")) {
             string(store, &block_path(Stage::Design).key("store"))?;
         }
-        let plan_approval = check_plan_approval(
+        let plan_approval = check_plan_approval_at(
             block(Stage::Plan),
             &block_path(Stage::Plan).key("approval"),
             components,
@@ -455,7 +462,7 @@ impl RepoConfig {
             None => NON_PRODUCTION.iter().map(|&glob| glob.to_owned()).collect(),
             Some(value) => string_list(value, &pipeline_path.key("non_production"))?,
         };
-        let landing = check_landing(
+        let landing = check_landing_at(
             block(Stage::Landing),
             &block_path(Stage::Landing),
             components,
@@ -463,7 +470,7 @@ impl RepoConfig {
         let dependency_review =
             check_dependencies(block(Stage::Review), &block_path(Stage::Review))?;
         let (review_max_rounds, review_clear) =
-            check_review(pipeline, &pipeline_path, block(Stage::Review))?;
+            check_review_at(pipeline, &pipeline_path, block(Stage::Review))?;
         let retries = check_retries(pipeline.get("retries"), &pipeline_path.key("retries"))?;
         let deadmission_grace = match pipeline.get("deadmission_grace_seconds") {
             None => DEFAULT_DEADMISSION_GRACE,
@@ -670,6 +677,113 @@ impl RepoConfig {
         let path = Path::root().key("tracker").key("fields").key(R::NAME);
         let spec = field_spec(entry, &path).ok()??;
         FieldMap::new(spec).ok()
+    }
+}
+
+/// `tracker` or `pipeline` at the root: `None` when absent or null, an error at its path when it
+/// is not a mapping.
+fn section<'a>(
+    root: &'a Value,
+    key: &str,
+    path: &Path,
+) -> Result<Option<&'a Map<String, Value>>, Error> {
+    match root.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => mapping(value, path).map(Some),
+    }
+}
+
+/// A stage block of `pipeline`: `None` when absent, the empty block when null, and an error at
+/// its path when it is not a mapping; its keys are then checked against [`block_keys`].
+fn stage_block<'a>(
+    pipeline: Option<&'a Map<String, Value>>,
+    stage: Stage,
+    path: &Path,
+    empty: &'a Map<String, Value>,
+) -> Result<Option<&'a Map<String, Value>>, Error> {
+    let block = match pipeline.and_then(|pipeline| pipeline.get(stage.name())) {
+        None => return Ok(None),
+        Some(Value::Null) => empty,
+        Some(value) => mapping(value, path)?,
+    };
+    known(block, path, block_keys(stage))?;
+    Ok(Some(block))
+}
+
+/// The root's `components` when it is a mapping, else `empty`.
+fn components_or<'a>(root: &'a Value, empty: &'a Map<String, Value>) -> &'a Map<String, Value> {
+    root.get("components")
+        .and_then(Value::as_object)
+        .unwrap_or(empty)
+}
+
+/// `tracker.ingest` of a whole config value, checked on its own: trusting nothing when `tracker`
+/// or `tracker.ingest` is absent.
+pub fn check_ingest(config: &Value) -> Result<Trust, Error> {
+    let tracker_path = Path::root().key("tracker");
+    let Some(tracker) = section(config, "tracker", &tracker_path)? else {
+        return Ok(Trust::default());
+    };
+    match tracker.get("ingest") {
+        None => Ok(Trust::default()),
+        Some(ingest) => check_ingest_at(ingest, &tracker_path.key("ingest")),
+    }
+}
+
+/// `pipeline.plan.approval` of a whole config value, checked on its own, with the keys of
+/// `pipeline.plan` and the root's components when they are a mapping.
+pub fn check_plan_approval(config: &Value) -> Result<PlanApproval, Error> {
+    let empty = Map::new();
+    let components = components_or(config, &empty);
+    let pipeline_path = Path::root().key("pipeline");
+    let pipeline = section(config, "pipeline", &pipeline_path)?;
+    let plan_path = pipeline_path.key(Stage::Plan.name());
+    let plan = stage_block(pipeline, Stage::Plan, &plan_path, &empty)?;
+    let approval_path = plan_path.key("approval");
+    if plan.is_none() {
+        return Err(Error::schema(&approval_path, "is missing"));
+    }
+    check_plan_approval_at(plan, &approval_path, components)
+}
+
+/// `pipeline.landing` of a whole config value, checked on its own, with its block keys and the
+/// root's components when they are a mapping.
+pub fn check_landing(config: &Value) -> Result<Landing, Error> {
+    let empty = Map::new();
+    let components = components_or(config, &empty);
+    let pipeline_path = Path::root().key("pipeline");
+    let pipeline = section(config, "pipeline", &pipeline_path)?;
+    let landing_path = pipeline_path.key(Stage::Landing.name());
+    let landing = stage_block(pipeline, Stage::Landing, &landing_path, &empty)?;
+    check_landing_at(landing, &landing_path, components)
+}
+
+/// `pipeline.reviewers`, `pipeline.clear` and `pipeline.review` of a whole config value, checked
+/// on their own, with the keys of `pipeline.review`.
+pub fn check_review(config: &Value) -> Result<(Option<u64>, ReviewClear), Error> {
+    let empty = Map::new();
+    let pipeline_path = Path::root().key("pipeline");
+    let pipeline = section(config, "pipeline", &pipeline_path)?;
+    let review_path = pipeline_path.key(Stage::Review.name());
+    let review = stage_block(pipeline, Stage::Review, &review_path, &empty)?;
+    check_review_at(pipeline.unwrap_or(&empty), &pipeline_path, review)
+}
+
+/// `pipeline.gates.report` of a whole config value, checked on its own, with no key check on
+/// `pipeline.gates`.
+pub fn check_report(config: &Value) -> Result<(), Error> {
+    let pipeline_path = Path::root().key("pipeline");
+    let Some(pipeline) = section(config, "pipeline", &pipeline_path)? else {
+        return Ok(());
+    };
+    let gates_path = pipeline_path.key(Stage::Gates.name());
+    let gates = match pipeline.get(Stage::Gates.name()) {
+        None | Some(Value::Null) => return Ok(()),
+        Some(value) => mapping(value, &gates_path)?,
+    };
+    match gates.get("report") {
+        None => Ok(()),
+        Some(report) => check_report_at(report, &gates_path.key("report")),
     }
 }
 
@@ -892,7 +1006,7 @@ fn check_tracker(
         check_fields(fields, &path.key("fields"), roles)?;
     }
     let trust = match tracker.get("ingest") {
-        Some(ingest) => check_ingest(ingest, &path.key("ingest"))?,
+        Some(ingest) => check_ingest_at(ingest, &path.key("ingest"))?,
         None => Trust::default(),
     };
     let actions = match tracker.get("actions") {
@@ -956,7 +1070,7 @@ fn check_kinds(value: &Value, path: &Path) -> Result<Kinds, Error> {
 }
 
 /// `tracker.ingest`, built into a [`Trust`]. A missing `match` reads as `any`.
-fn check_ingest(value: &Value, path: &Path) -> Result<Trust, Error> {
+fn check_ingest_at(value: &Value, path: &Path) -> Result<Trust, Error> {
     let map = mapping(value, path)?;
     known(map, path, &["trusted", "match"])?;
     let mut trust = Trust::default();
@@ -1446,7 +1560,7 @@ fn require_human(
 }
 
 /// `pipeline.plan.approval`, at `path`, from the `plan` block when there is one.
-fn check_plan_approval(
+fn check_plan_approval_at(
     plan: Option<&Map<String, Value>>,
     path: &Path,
     components: &Map<String, Value>,
@@ -1536,7 +1650,7 @@ fn check_plan_approval(
 }
 
 /// `pipeline.landing`, at `path`, whose keys [`check_pipeline_keys`] has checked.
-fn check_landing(
+fn check_landing_at(
     landing: Option<&Map<String, Value>>,
     path: &Path,
     components: &Map<String, Value>,
@@ -1605,7 +1719,7 @@ fn check_dependencies(
 
 /// `pipeline.reviewers`, `pipeline.clear` and, when the `review` block is present,
 /// `pipeline.review.max_rounds`, which it requires.
-fn check_review(
+fn check_review_at(
     pipeline: &Map<String, Value>,
     pipeline_path: &Path,
     review: Option<&Map<String, Value>>,
@@ -1731,7 +1845,7 @@ fn check_gates(gates: Option<&Map<String, Value>>, path: &Path) -> Result<Gates,
     let crate_inputs = check_crate_inputs(gates.get("crate_inputs"), &path.key("crate_inputs"))?;
     let toolchain = check_toolchain(gates.get("toolchain"), &path.key("toolchain"))?;
     if let Some(report) = gates.get("report") {
-        check_report(report, &path.key("report"))?;
+        check_report_at(report, &path.key("report"))?;
     }
     let formatters = check_formatters(gates.get("format"), &path.key("format"), &checked)?;
     let summary = match gates.get("summary") {
@@ -2056,7 +2170,7 @@ fn format_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn check_report(value: &Value, path: &Path) -> Result<(), Error> {
+fn check_report_at(value: &Value, path: &Path) -> Result<(), Error> {
     let report = match value {
         Value::Null => return Ok(()),
         value => mapping(value, path)?,
