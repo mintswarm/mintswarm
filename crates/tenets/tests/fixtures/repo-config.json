@@ -275,7 +275,8 @@
         ".mintswarm/dogfood/**",
         "defaults/prompts/**",
         "defaults/packs/**",
-        ".claude/skills/**"
+        ".claude/skills/**",
+        ".claude/settings.json"
       ]
     },
     "distribution": {
@@ -624,6 +625,24 @@
           ]
         },
         {
+          "name": "session-skills-selftest",
+          "command": "python3 -I .claude/skills/msw-judged-land/selftest.py",
+          "paths": [
+            ".claude/skills/**",
+            ".claude/settings.json",
+            ".claude/agents/**",
+            ".github/CODEOWNERS",
+            ".mintswarm/dogfood/github/assign-approvers.py",
+            ".mintswarm/dogfood/github/watch-plan-approvals.py",
+            ".mintswarm/dogfood/github/ancestor-decisions.py",
+            ".mintswarm/dogfood/github/msw-state.py",
+            ".mintswarm/dogfood/github/bot-gh.sh",
+            ".mintswarm/dogfood/project-setup.py",
+            ".mintswarm/dogfood/project-setup.yaml",
+            ".mintswarm/dogfood/packs/pack.py"
+          ]
+        },
+        {
           "name": "readiness-selftest",
           "command": "python3 .mintswarm/dogfood/readiness/selftest.py",
           "paths": [
@@ -962,7 +981,8 @@
           "AGENTS.md",
           "CLAUDE.md",
           ".claude/agents/**",
-          ".claude/skills/**"
+          ".claude/skills/**",
+          ".claude/settings.json"
         ]
       },
       "footprint": {

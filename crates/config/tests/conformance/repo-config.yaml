@@ -122,7 +122,7 @@ components:                          # system and domain: the profile tenets' ap
     system: { lang: ["typescript"], framework: ["react"] }
   agents:
     description: "stage agent definitions, stage conventions, local tenets, the glossary, prompt templates and the dogfooding glue"
-    paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/tenets.yaml", ".mintswarm/tenets/**", ".mintswarm/glossary.yaml", ".mintswarm/glossary/**", ".mintswarm/dogfood/**", "defaults/prompts/**", "defaults/packs/**", ".claude/skills/**"]
+    paths: [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/tenets.yaml", ".mintswarm/tenets/**", ".mintswarm/glossary.yaml", ".mintswarm/glossary/**", ".mintswarm/dogfood/**", "defaults/prompts/**", "defaults/packs/**", ".claude/skills/**", ".claude/settings.json"]
   distribution:
     description: "container image, compose files, service units and installers"
     paths: ["docker/**", "packaging/**", "compose.yaml", ".dockerignore"]
@@ -270,6 +270,9 @@ pipeline:
       - name: ancestor-decisions-selftest
         command: "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py"
         paths: [".mintswarm/dogfood/**", ".mintswarm/stages/**"]
+      - name: session-skills-selftest
+        command: "python3 -I .claude/skills/msw-judged-land/selftest.py"
+        paths: [".claude/skills/**", ".claude/settings.json", ".claude/agents/**", ".github/CODEOWNERS", ".mintswarm/dogfood/github/assign-approvers.py", ".mintswarm/dogfood/github/watch-plan-approvals.py", ".mintswarm/dogfood/github/ancestor-decisions.py", ".mintswarm/dogfood/github/msw-state.py", ".mintswarm/dogfood/github/bot-gh.sh", ".mintswarm/dogfood/project-setup.py", ".mintswarm/dogfood/project-setup.yaml", ".mintswarm/dogfood/packs/pack.py"]
       - name: readiness-selftest
         command: "python3 .mintswarm/dogfood/readiness/selftest.py"
         paths: [".mintswarm/dogfood/**", ".mintswarm/stages/**", ".claude/agents/**"]
@@ -424,7 +427,7 @@ pipeline:
     mode: shadow                     # human | shadow | judged | dangerously-auto
                                      # shadow: floor, landing stage and landing/decision.py run and are recorded on every PR, while a human decides
     require_human:                   # a matching changed path that the human-approved plan does not cover sends the change to a human
-      paths: [".mintswarm/**", ".github/**", "AGENTS.md", "CLAUDE.md", ".claude/agents/**", ".claude/skills/**"]
+      paths: [".mintswarm/**", ".github/**", "AGENTS.md", "CLAUDE.md", ".claude/agents/**", ".claude/skills/**", ".claude/settings.json"]
     footprint: { lines_factor: 1.5 } # rounded down: the diff's production lines (paths matching no pipeline.non_production glob,
                                      # leaving out comment-only lines) up to production_lines × lines_factor, which
                                      # plan.approval.limits.lines counts, and all its lines up to estimated_lines × lines_factor
