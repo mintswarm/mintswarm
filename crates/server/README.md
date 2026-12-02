@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; and `token` mints an installation token for one repository.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; and `comment` posts a comment as the keeper.
 
 ## Running the control plane
 
@@ -39,7 +39,7 @@ No auth provider exists yet, so nothing could check who calls the plane. `serve`
 - **Across instances.** Every instance ingests what it receives; the store's advisory lock orders the appends, and each instance reads the store's head every second, so a watch client on any instance sees what every instance ingested within about a second. Every instance also prunes, under the same lock.
 - **Senders.** Each event's sender is classed MAINTAINER when it is a trusted author of the event's project, else SELF when it is one of the `--self-login` logins, else APP for a bot and PERSON otherwise; logins and repositories are compared without case.
   - **The trust read.** At start every instance reads `tracker.ingest.trusted.authors` from `.mintswarm/config.yaml` at the head of each project's `work_branch`, never the default branch, through the keeper App, with a token that reads contents and metadata only. It keeps the result in memory, and nothing is stored. A change on the work branch is read at the next start.
-  - **The keeper's config.** It is the file `MSW_KEEPER_CONFIG` names, or else `~/.config/mintswarm/keeper-app.json`, with its key in the key store it names. A config that is the bee's, by path (`MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`) or by slug, is refused.
+  - **The keeper's config.** It is the file `MSW_KEEPER_CONFIG` names, or else `~/.config/mintswarm/keeper-app.json`, with its key in the key store it names. A config that is missing or has no usable slug (empty, or other than ASCII letters, digits and `-`), or that is the bee's, by path (`MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`), by slug, or by the bee's app id or client id, is refused.
   - **Retries.** A rate limit, a transport error, a token request whose retries ran out or a 5xx answer to it is retried after the larger of the host's `retry_after` and 30 seconds; any other error, such as a missing or invalid config, after 10 minutes. Each change of error class is one JSON line on stderr, such as `{"at":"…","project":"mintswarm","trust":"failing","class":"config_missing","error":"…"}`, and a success one `loaded` line with the number of trusted authors.
   - **The SELF-only fallback.** Until a project's read succeeds, its events are classed as if it had no trusted author, and the other projects' events are classed and ingested as usual. When the keeper's config is refused or cannot be loaded, or the key store or token client cannot be set up, one `unavailable` line is written and every project stays SELF-only; `serve` keeps running.
 - **The watch listener.** `--watch-listen` serves the watch service, `mintswarm.watch.v1.WatchService`, as gRPC over cleartext HTTP/2, with HTTP/2 keepalive pings every 20 seconds and a 20-second timeout. gRPC is not served on `listen`.
@@ -113,15 +113,40 @@ msw_token="$(mintswarm-server token --role bee --repo OWNER/NAME --permissions '
 
 `token` mints an installation token as one of the factory's GitHub Apps and prints it. Every option is required:
 
-- `--role bee|keeper`: the App to mint as. The bee's App config is the file `MSW_APP_CONFIG` names, or `~/.config/mintswarm/bee-app.json`. The keeper's is the file `MSW_KEEPER_CONFIG` names, or `~/.config/mintswarm/keeper-app.json`; it is refused when it is the bee's file or has the bee's slug, before any key is read or GitHub contacted. The App's private key is read from the key store its config names, as `MSW_KEY_STORE_TIMEOUT` bounds.
+- `--role bee|keeper`: the App to mint as. The bee's App config is the file `MSW_APP_CONFIG` names, or `~/.config/mintswarm/bee-app.json`. The keeper's is the file `MSW_KEEPER_CONFIG` names, or `~/.config/mintswarm/keeper-app.json`; it is refused when it is missing, has no usable slug, is the bee's file, or has the bee's slug or the bee's app id or client id, before any key is read or GitHub contacted. The App's private key is read from the key store its config names, as `MSW_KEY_STORE_TIMEOUT` bounds.
 - `--repo OWNER/NAME`: the one repository the token is for. The token request names this repository alone.
 - `--permissions JSON`: a JSON object of permission names to `"read"` or `"write"`, each name once, such as `{"contents":"write","issues":"read"}`. The token request asks for exactly these. An empty object, a repeated name or any other level is refused, so a token is never minted with the installation's full permissions.
 
 stdout carries the token and a newline, nothing else, so callers capture it into a variable and never run the command bare where its output is seen. Neither the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
 - `0`: the token is on stdout.
-- `2`: refused before GitHub is reached: a bad argument or permission set, an unusable environment (no `HOME`, a bad `MSW_KEY_STORE_TIMEOUT`), a role config that is missing, invalid or, for the keeper, the bee's, a key that cannot be read or is not an RSA private key, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server token: ` line on stderr says why.
+- `2`: refused before GitHub is reached: a bad argument or permission set, an unusable environment (no `HOME`, a bad `MSW_KEY_STORE_TIMEOUT`), a role config that is missing, invalid or, for the keeper, has no usable slug or is the bee's (its file, slug, app id or client id), a key that cannot be read or is not an RSA private key, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server token: ` line on stderr says why.
 - `1`: a failure while reaching GitHub or answered by it: a request whose retries ran out, an error status, such as GitHub's refusal of a permission the App's installation does not grant, or a response that is not an installation token; or the token could not be written to stdout. Nothing is on stdout, and one `mintswarm-server token: ` line on stderr says why.
+
+## Posting a comment as the keeper
+
+```sh
+mintswarm-server comment --repo OWNER/NAME --issue N --body-file PATH [--marker steer]
+```
+
+`comment` posts the body file's text as one comment on an issue or a pull request as the keeper, the control plane's App, and prints the comment's URL.
+
+- `--repo OWNER/NAME`: the repository.
+- `--issue N`: the issue's number, 1 or more. A pull request's comments are its issue's, so a PR number is passed as `--issue`.
+- `--body-file PATH`: the comment's body, UTF-8 and not blank, posted as it is.
+- `--marker steer`: opens the body with the line `<!-- mintswarm: steer -->` and a newline, unless the body's first line, trimmed, already is it, so the line is never doubled. Approval records already carry their own marker lines and are posted without `--marker`.
+
+The keeper's App config is the file `MSW_KEEPER_CONFIG` names, or `~/.config/mintswarm/keeper-app.json`. It is checked in this order, and the first refusal wins: it is the bee's file (`MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`); it is missing or does not load; it has no usable slug; it has the bee's slug; it has the bee's app id, then the bee's client id. The token is minted in process from that config, with `issues` and `pull_requests` write and `metadata` read for this repository only; an inherited `MSW_TOKEN` is never read.
+
+A body with a key line, such as a decision record's `<!-- mintswarm: answer <id> -->`, is posted keyed: after an attempt that may have landed, the keeper's newest comment since the call with that key line is taken as the posted one. Any other body is posted unkeyed, and its probe takes the keeper's newest comment since the call whose body equals the one sent, with CRLF read as LF and trailing whitespace trimmed. Either way an ambiguous attempt is never posted twice. The posted comment's author must be the keeper's bot login, `<slug>[bot]` from its config.
+
+stdout carries the comment's URL and a newline, nothing else. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
+
+- `0`: the comment was posted, and its URL is on stdout.
+- `2`: refused before GitHub is reached: a bad argument, a body file that cannot be read, is not UTF-8 or is blank, an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server comment: ` line on stderr says why.
+- `1`: a failure while reaching GitHub or answered by it, such as a request whose retries ran out or an error status, or an attempt that may have landed and could not be confirmed. Nothing is on stdout, and one `mintswarm-server comment: ` line on stderr says why.
+
+Two exit-1 lines say the comment was posted and give its URL. A comment by another login than the keeper's means the config's slug does not match the App that posted it, so the config needs fixing. A URL that could not be written to stdout means only the output was lost. Do not post the comment again after either.
 
 ## Receiving webhooks
 
