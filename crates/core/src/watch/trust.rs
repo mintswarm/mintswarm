@@ -471,13 +471,10 @@ pub fn keeper_config(
     lookup: impl Fn(&str) -> Option<OsString>,
     home: &Path,
 ) -> Result<(PathBuf, AppConfig), KeeperConfigError> {
-    let set = |name: &str| lookup(name).filter(|value| !value.is_empty());
-    let path = set(KEEPER_CONFIG_VAR).map_or_else(|| AppConfig::keeper_path(home), PathBuf::from);
-    let bee_paths: Vec<PathBuf> = set(BEE_CONFIG_VAR)
-        .map(PathBuf::from)
-        .into_iter()
-        .chain([AppConfig::default_path(home)])
-        .collect();
+    let path = lookup(KEEPER_CONFIG_VAR)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| AppConfig::keeper_path(home), PathBuf::from);
+    let bee_paths = bee_paths(&lookup, home);
     if bee_paths.iter().any(|bee| same_path(bee, &path)) {
         return Err(KeeperConfigError::BeePath { path });
     }
@@ -489,10 +486,7 @@ pub fn keeper_config(
         let slug = config.slug;
         return Err(KeeperConfigError::Slug { path, slug });
     }
-    let bees: Vec<AppConfig> = bee_paths
-        .iter()
-        .filter_map(|bee| AppConfig::load(bee).ok())
-        .collect();
+    let bees = load_bees(&bee_paths);
     if bees
         .iter()
         .any(|bee| bee.slug.eq_ignore_ascii_case(&config.slug))
@@ -509,6 +503,32 @@ pub fn keeper_config(
         return Err(KeeperConfigError::BeeApp { path, what });
     }
     Ok((path, config))
+}
+
+/// The paths the bee's (the runner App's) config may be at, in order: [`BEE_CONFIG_VAR`]'s
+/// value, as `lookup` gives it, when set and not empty, then [`AppConfig::default_path`] below
+/// `home`.
+pub fn bee_paths(lookup: impl Fn(&str) -> Option<OsString>, home: &Path) -> Vec<PathBuf> {
+    lookup(BEE_CONFIG_VAR)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([AppConfig::default_path(home)])
+        .collect()
+}
+
+/// The bee configs that load from [`bee_paths`], in its order; a path whose config does not
+/// load, a missing file included, gives none.
+pub fn bee_configs(lookup: impl Fn(&str) -> Option<OsString>, home: &Path) -> Vec<AppConfig> {
+    load_bees(&bee_paths(lookup, home))
+}
+
+/// The configs that load from `paths`, in order.
+fn load_bees(paths: &[PathBuf]) -> Vec<AppConfig> {
+    paths
+        .iter()
+        .filter_map(|bee| AppConfig::load(bee).ok())
+        .collect()
 }
 
 /// Whether `a` and `b` name one file: their canonical paths, or for one that does not resolve,
@@ -546,8 +566,9 @@ mod tests {
     use mintswarm_github::{AppConfig, ConfigError, JwtError, KeyStoreError, TokenError};
 
     use super::{
-        KeeperConfigError, LoadTrustError, PERMANENT_RETRY, TRANSIENT_RETRY_MIN, TrustError,
-        keeper_config, lexical, load_error, same_path, token_error,
+        BEE_CONFIG_VAR, KeeperConfigError, LoadTrustError, PERMANENT_RETRY, TRANSIENT_RETRY_MIN,
+        TrustError, bee_configs, bee_paths, keeper_config, lexical, load_error, same_path,
+        token_error,
     };
 
     fn is_transient(error: &TrustError) -> bool {
@@ -695,5 +716,71 @@ mod tests {
             matches!(&result, Err(KeeperConfigError::Load { path, .. }) if *path == AppConfig::keeper_path(&home)),
             "{result:?}"
         );
+    }
+
+    /// A fresh directory below the system's temporary directory, named for `test`.
+    fn scratch(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mintswarm-core-trust-{}-{test}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("cannot create a scratch directory");
+        dir
+    }
+
+    /// Writes an App config for `slug` at `path`.
+    fn put_config(path: &Path, slug: &str) {
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("cannot create its dir");
+        let config = format!(
+            r#"{{"app_id": 1, "slug": "{slug}", "client_id": "Iv23liBee", "keychain_service": "{slug}"}}"#
+        );
+        std::fs::write(path, config).expect("cannot write the App config");
+    }
+
+    #[test]
+    fn bee_paths_ignore_an_empty_variable() {
+        let home = PathBuf::from("/nonexistent/home");
+        assert_eq!(
+            bee_paths(|_: &str| Some(OsString::new()), &home),
+            vec![AppConfig::default_path(&home)]
+        );
+        let set =
+            |name: &str| (name == BEE_CONFIG_VAR).then(|| OsString::from("/elsewhere/bee.json"));
+        assert_eq!(
+            bee_paths(set, &home),
+            vec![
+                PathBuf::from("/elsewhere/bee.json"),
+                AppConfig::default_path(&home)
+            ]
+        );
+    }
+
+    #[test]
+    fn bee_configs_load_from_either_path() {
+        let home = scratch("either");
+        put_config(&AppConfig::default_path(&home), "acme-bee");
+        let found = bee_configs(|_: &str| None::<OsString>, &home);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].slug, "acme-bee");
+
+        let other = scratch("either-variable");
+        let path = other.join("bee.json");
+        put_config(&path, "acme-runner");
+        let set = |name: &str| (name == BEE_CONFIG_VAR).then(|| path.clone().into_os_string());
+        let found = bee_configs(set, &other);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].slug, "acme-runner");
+        std::fs::remove_dir_all(&home).expect("cannot remove the scratch directory");
+        std::fs::remove_dir_all(&other).expect("cannot remove the scratch directory");
+    }
+
+    #[test]
+    fn bee_configs_are_empty_when_neither_loads() {
+        let home = scratch("neither");
+        let set =
+            |name: &str| (name == BEE_CONFIG_VAR).then(|| OsString::from("/nonexistent/bee.json"));
+        assert!(bee_configs(set, &home).is_empty());
+        std::fs::remove_dir_all(&home).expect("cannot remove the scratch directory");
     }
 }
