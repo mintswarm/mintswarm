@@ -98,6 +98,7 @@ mintswarm/
 │   ├── probes/             # built-in capability probes
 │   ├── lsp/                # language-server definitions
 │   ├── activity/           # default activity rules
+│   ├── dependencies/       # typosquat reference list
 │   └── prompts/            # versioned stage prompts and templates
 │
 ├── tests/

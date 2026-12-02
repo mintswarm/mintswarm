@@ -106,8 +106,8 @@ components:                          # system and domain: the profile tenets' ap
     paths: ["crates/core/**", "crates/server/**", "crates/board/**"]
     system: { lang: ["rust"] }
   runner:
-    description: "runner daemon: stream client, worktrees, harness adapters, job MCP, gates, pusher; built-in probes, language-server definitions and default activity rules"
-    paths: ["crates/runner/**", "defaults/probes/**", "defaults/lsp/**", "defaults/activity/**"]
+    description: "runner daemon: stream client, worktrees, harness adapters, job MCP, gates, pusher; built-in probes, language-server definitions and default activity rules, and the typosquat reference list"
+    paths: ["crates/runner/**", "defaults/probes/**", "defaults/lsp/**", "defaults/activity/**", "defaults/dependencies/**"]
     system: { lang: ["rust"] }
   console-mcp:
     description: "console MCP server used from people's own agent sessions"
@@ -197,7 +197,7 @@ pipeline:
     crate_inputs:
       mintswarm-proto: ["api/proto/**"]
       mintswarm-domain: ["api/proto/**"]
-      mintswarm-runner: ["defaults/activity/rules.yaml", "packaging/systemd/mintswarm-runner.service", "packaging/launchd/mintswarm-runner.plist"]
+      mintswarm-runner: ["defaults/activity/rules.yaml", "defaults/dependencies/popular-names.json", "packaging/systemd/mintswarm-runner.service", "packaging/launchd/mintswarm-runner.plist"]
       mintswarm-rules: [".mintswarm/stages/landing.md"]
     # Each gate's paths: the globs whose change selects it, covering what its command reads that
     # Cargo cannot see; whitespace declares neither paths nor crates and runs on every change, and
@@ -317,7 +317,7 @@ pipeline:
         paths: [".mintswarm/dogfood/dependencies/**", ".mintswarm/config.yaml"]
       - name: dependencies-prefetch-selftest
         command: "python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py"
-        paths: [".mintswarm/dogfood/dependencies/**"]
+        paths: [".mintswarm/dogfood/dependencies/**", "defaults/dependencies/popular-names.json"]
       - name: typescript-typecheck
         command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/tsc --noEmit"
         paths: &web ["web/**", "api/**", ".mintswarm/dogfood/web-install.sh"]
