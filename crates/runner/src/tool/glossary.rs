@@ -42,10 +42,11 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::Credential;
 use mintswarm_domain::tenets::Line;
 use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, Remote, RemoteHead, RepoPath, Vcs};
-use mintswarm_github::{Clock, ContentLimiter, GITHUB_API, PullWrites, Token};
+use mintswarm_github::{Clock, ContentLimiter, GITHUB_API, PullWrites};
 use mintswarm_glossary::changes::{Changes, SECTION, parse_changes, section_changes};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 
+use super::tracker;
 use crate::exec::git::{FileChange, GitStore};
 
 /// The usage line.
@@ -359,10 +360,7 @@ fn propose(
             }
         }
     };
-    let token = std::env::var("MSW_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-        .ok_or("MSW_TOKEN holds no token: the runner requests one before it proposes")?;
+    let token = tracker::read_token(&|name| std::env::var_os(name))?;
     if !request.branch.starts_with(BRANCH_PREFIX) || !BranchName::is_valid(&request.branch) {
         return Err(format!(
             "--branch must be a valid branch under {BRANCH_PREFIX}"
@@ -371,11 +369,7 @@ fn propose(
     if !BranchName::is_valid(&request.into) {
         return Err("--into must be a valid branch name".to_owned());
     }
-    let (owner, name) = request
-        .repo
-        .split_once('/')
-        .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/'))
-        .ok_or("--repo must be OWNER/NAME")?;
+    let (owner, name) = tracker::split_repo(&request.repo)?;
     let changes = match (from_artefact, &request.changes) {
         (Some(changes), _) => changes,
         (None, ChangesFrom::File(path)) => {
@@ -437,7 +431,7 @@ fn propose(
         )
         .map_err(|e| e.to_string())?;
     let credential = Credential {
-        token: token.clone(),
+        token: token.expose().to_owned(),
         expires_at: String::new(),
         permissions: Vec::new(),
     };
@@ -458,14 +452,9 @@ fn propose(
             ));
         }
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("cannot start the runtime: {e}"))?;
-    let url = runtime.block_on(async {
+    let url = tracker::runtime()?.block_on(async {
         let limiter = Arc::new(ContentLimiter::new(Clock::system()));
         let pulls = PullWrites::new(GITHUB_API, owner, name, limiter).map_err(|e| e.to_string())?;
-        let token = Token::new(token, 0);
         let pull = pulls
             .open(
                 &token,
