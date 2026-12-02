@@ -20,8 +20,8 @@ use mintswarm_runner::tool::landing_facts;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     address, artefact, check, commit, decomposition_floor, gate_launch, gate_paths, gate_select,
-    glossary, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, readiness, render_agents,
-    run_gates, save_output, ship, size,
+    glossary, guideline_pack, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, readiness,
+    render_agents, run_gates, save_output, ship, size,
 };
 
 /// The mintswarm runner
@@ -372,6 +372,18 @@ enum Tool {
     )]
     Size {
         /// `analysis PATH | plan PATH`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Check the guideline packs against their README, or render one: the port of
+    /// `packs/pack.py`
+    #[command(
+        name = "guideline-pack",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool guideline-pack check [--root DIR] [--base REF] | mintswarm-runner tool guideline-pack render PACK [--root DIR] [name=value ...]"
+    )]
+    GuidelinePack {
+        /// `check ...` or `render ...`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -726,6 +738,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Size { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             size::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::GuidelinePack { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            guideline_pack::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),

@@ -82,6 +82,11 @@
 //! `--run-gates` runs each gate in a worktree of its own. It is checked by `rust-test` rather
 //! than a self-test.
 //!
+//! [`guideline_pack`] is the port of `packs/pack.py`: it checks the guideline packs under
+//! `defaults/packs` against their README, with the version rule against a merge base, and renders
+//! one, over [`mintswarm_rules::guideline_pack`]. It is checked by `rust-test` rather than a
+//! self-test.
+//!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output`,
 //! [`render_agents`] and [`step_record`] write through. [`step_record`] is the composites' driver
 //! over an ordered list of named steps, whose record of completed steps lets a rerun resume after
@@ -102,6 +107,7 @@ pub mod gate_launch;
 pub mod gate_paths;
 pub mod gate_select;
 pub mod glossary;
+pub mod guideline_pack;
 pub mod keep_round;
 pub mod landing_facts;
 pub mod msw_vcs;
