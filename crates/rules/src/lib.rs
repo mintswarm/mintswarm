@@ -15,6 +15,8 @@
 //!   on the outcome.
 //! - [`plan_floor`]: the plan floor, `plan-approval/floor.py`'s rules over a sha256-bound input
 //!   bundle.
+//! - [`decomposition_floor`]: the decomposition floor, `decomposition-approval/floor.py`'s
+//!   structure rules over a sha256-bound decomposition, issue document and base config.
 //! - [`plan_decision`]: the plan-approval decision, `plan-approval/decision.py`'s two layers and
 //!   mode over the same bundle, with the `decision.json` record.
 //! - [`pr_labels`]: the pull request labelling rule, the component and band labels a factory PR
@@ -43,6 +45,7 @@ pub mod activity;
 pub mod approver;
 pub mod binding;
 pub mod command;
+pub mod decomposition_floor;
 pub mod exit;
 pub mod field;
 pub mod gate_paths;

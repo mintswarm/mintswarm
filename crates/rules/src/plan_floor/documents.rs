@@ -246,7 +246,7 @@ fn issue_criteria(text: &str) -> Result<Vec<String>, String> {
 }
 
 /// The cells of a table row, as `table_cells` splits them.
-fn table_cells(line: &str) -> Vec<String> {
+pub(crate) fn table_cells(line: &str) -> Vec<String> {
     let mut row = py_strip(line);
     if let Some(rest) = row.strip_prefix('|') {
         row = rest;
@@ -273,7 +273,7 @@ fn table_cells(line: &str) -> Vec<String> {
 }
 
 /// Whether `cell` is a separator cell: `[ \t]*:?-{3,}:?[ \t]*`.
-fn is_separator(cell: &str) -> bool {
+pub(crate) fn is_separator(cell: &str) -> bool {
     let core = cell.trim_matches([' ', '\t']);
     let core = core.strip_prefix(':').unwrap_or(core);
     let core = core.strip_suffix(':').unwrap_or(core);
