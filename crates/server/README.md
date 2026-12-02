@@ -10,7 +10,7 @@ mintswarm-server serve --config mintswarm.yaml
 
 `--config` defaults to `mintswarm.yaml` in the current directory; `mintswarm-server serve --help` lists the other options and their defaults. On start, `serve`:
 
-1. loads the settings and refuses a `listen` or `--watch-listen` address that is not loopback (see below), and a zero retention bound;
+1. loads the settings and refuses a `listen` or `--watch-listen` address that is not loopback (see below), and a zero retention bound, then builds the client of GitHub's status page with the `github_status` settings;
 2. loads the webhook secret, as `webhooks` does (see [The webhook secret](#the-webhook-secret));
 3. binds `listen` and `--watch-listen`, and prints `mintswarm-server serve: listening on http://<addr>` and `mintswarm-server serve: serving the watch on http://<addr>` on stderr;
 4. starts receiving webhooks on `listen`, and waits for the watch log's tables, trying every second, then ingests, prunes and serves the watch (see [Webhooks and the watch](#webhooks-and-the-watch));
@@ -19,9 +19,11 @@ mintswarm-server serve --config mintswarm.yaml
 7. makes the `projects` rows match `projects:` in the settings;
 8. starts the readiness probe.
 
+Beside these steps, once the leader's migrations have made the job queue's tables, every instance runs the plane executor, which plans and runs the attempt-log prune and the GitHub status poll. The poll reads `github_status.endpoint` every `github_status.interval` and records each GitHub component's state, and the outages it finds, in Postgres.
+
 Only one instance leads at a time. A second `serve` against the same database is a standby: it tries for the lock every second and answers `/readyz` with `503` until the leader's database session ends, then takes over and goes through steps 6 to 8. A standby still takes part in steps 3 and 4: it receives webhooks, and ingests and serves the watch once the leader's migrations have made the watch log's tables. Until they exist, verified deliveries wait in the receiver's queue and watch calls wait for the listener to start serving. While the database cannot be reached, `serve` keeps trying every second instead of exiting. A leader whose lock session ends or stops answering exits 1, so it must run under a supervisor that restarts it, such as compose with a restart policy; it comes back as a standby.
 
-It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops serving HTTP, waiting for the requests in progress for at most twice `--read-timeout`; closes the receiver's queue and drains it into the watch log, for at most twice `--read-timeout` again, after which every delivery still queued is reported on stderr as not stored; stops the watch listener, ending open `Subscribe` streams with `UNAVAILABLE`, within 2 seconds more; releases the lock and exits 0. A stop therefore takes at most four times `--read-timeout` plus 2 seconds, 42 seconds by default. It exits 1 on a settings error, a missing or empty webhook secret, a refused address or watch address, a zero retention bound, a failed migration or reconciliation, a lost lock, a watch log recreated under it, or a watch listener that fails.
+It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops serving HTTP, waiting for the requests in progress for at most twice `--read-timeout`; closes the receiver's queue and drains it into the watch log, for at most twice `--read-timeout` again, after which every delivery still queued is reported on stderr as not stored; stops the watch listener, ending open `Subscribe` streams with `UNAVAILABLE`, within 2 seconds more; releases the lock and exits 0. A stop therefore takes at most four times `--read-timeout` plus 2 seconds, 42 seconds by default. It exits 1 on a settings error, a status-page client that cannot be built, a missing or empty webhook secret, a refused address or watch address, a zero retention bound, a failed migration or reconciliation, a lost lock, a watch log recreated under it, or a watch listener that fails.
 
 ### Health
 
@@ -60,6 +62,9 @@ projects:                       # optional: the projects the plane serves
     installation_id: 12345678   # required: the GitHub App installation
     weight: 1                   # optional: a positive integer, 1 by default
     work_branch: master         # required: the branch the factory integrates into, not assumed to be the default branch
+github_status:                  # optional: how the plane polls GitHub's status page
+  interval: 60                  # optional: whole seconds between polls, 1 or more, 60 by default
+  endpoint: https://www.githubstatus.com/api/v2/components.json   # optional: an absolute http or https URL, this one by default
 ```
 
 Any other key is refused, and an invalid `work_branch` is refused with its name. On each start, an entry without a row is added, and a row whose `repo`, `host`, `installation_id` or `weight` changed is updated. A row whose entry was removed from the file is left as it is. `work_branch` is not stored in the `projects` table.
