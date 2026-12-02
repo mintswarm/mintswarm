@@ -36,9 +36,9 @@ const STD_MODULES: [&str; 16] = [
     "vec",
 ];
 
-/// The further std modules the transport may name: the test-only DNS override's address, the
-/// system clock's sleep and the chunk reader's I/O types.
-const TRANSPORT_STD_MODULES: [&str; 3] = ["net", "thread", "io"];
+/// The further std modules the transport may name: the test-only DNS override's address and the
+/// system clock's sleep.
+const TRANSPORT_STD_MODULES: [&str; 2] = ["net", "thread"];
 
 /// The path roots every scanned file may name, beside the std modules and the primitive types.
 const BASE_ROOTS: [&str; 11] = [
@@ -112,6 +112,9 @@ enum Violation {
     Root(String),
     /// A std module outside the file's allowlist.
     StdModule(String),
+    /// A segment that names one of the crate's dependencies, in any case, outside the file's
+    /// allowlist.
+    Dependency(String),
     /// A `crate::` path outside `crate::tool::dependencies::`.
     CratePath,
     /// A `super::super` chain.
@@ -269,10 +272,9 @@ fn join_paths(text: &str) -> String {
     out
 }
 
-/// The identifiers of `text` that are followed by `::`, each with its start, the character
-/// before it and whether it is a first segment: a lower-case identifier not preceded by `:`,
-/// `.` or an identifier character.
-fn segments(text: &str) -> Vec<(usize, Option<char>, String)> {
+/// The identifiers of `text` that are followed by `::`, each with its start and the two
+/// characters before it, nearest first.
+fn segments(text: &str) -> Vec<(usize, [Option<char>; 2], String)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut found = Vec::new();
     let mut i = 0;
@@ -288,8 +290,8 @@ fn segments(text: &str) -> Vec<(usize, Option<char>, String)> {
         let begin = chars[start].0;
         let end = chars.get(i).map_or(text.len(), |(at, _)| *at);
         if text[end..].starts_with("::") {
-            let before = start.checked_sub(1).map(|at| chars[at].1);
-            found.push((begin, before, text[begin..end].to_owned()));
+            let before = |back: usize| start.checked_sub(back).map(|at| chars[at].1);
+            found.push((begin, [before(1), before(2)], text[begin..end].to_owned()));
         }
     }
     found
@@ -315,8 +317,22 @@ fn use_items(text: &str) -> Vec<&str> {
     items
 }
 
-/// Every rule `text`, a file of kind `kind`, breaks.
-fn violations(text: &str, kind: Kind) -> Vec<Violation> {
+/// Whether a segment with the two characters `before` it, nearest first, starts a path: it is
+/// not preceded by an identifier character, by a `::` or by a single `.` (a method or a field).
+/// A single `:` (a type ascription or a bound) and a `..` (a range or a struct update) start one.
+fn starts_path(before: [Option<char>; 2]) -> bool {
+    match before {
+        [Some(c), _] if ident(c) => false,
+        [Some(':'), second] => second != Some(':'),
+        [Some('.'), second] => second == Some('.'),
+        _ => true,
+    }
+}
+
+/// Every rule `text`, a file of kind `kind`, breaks. `dependencies` are the crate's dependency
+/// keys, with `-` mapped to `_`: a segment equal to one in any case that the file's allowlist
+/// does not hold is a violation, so a crate cannot hide behind an upper-case key.
+fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation> {
     let mut found = Vec::new();
     if kind == Kind::Transport {
         for needle in TRANSPORT_FORBIDDEN {
@@ -355,8 +371,11 @@ fn violations(text: &str, kind: Kind) -> Vec<Violation> {
             || (transport && TRANSPORT_CRATES.contains(&name))
     };
     for (at, before, name) in segments(&code) {
-        let first = !before.is_some_and(|c| c == ':' || c == '.' || ident(c))
-            && name.starts_with(|c: char| c.is_lowercase() || c == '_');
+        let lower = name.to_lowercase();
+        if dependencies.contains(&lower) && !root(&lower) {
+            found.push(Violation::Dependency(name.clone()));
+        }
+        let first = starts_path(before) && name.starts_with(|c: char| c.is_lowercase() || c == '_');
         if !first {
             continue;
         }
@@ -480,6 +499,31 @@ fn kind_of(relative: &Path) -> Kind {
     }
 }
 
+/// The dependency keys of the manifest `text`, in every dependency table, with `-` mapped to
+/// `_` and lower-cased.
+fn dependency_keys(text: &str) -> Vec<String> {
+    let manifest: toml::Table = text.parse().unwrap();
+    let mut keys = Vec::new();
+    for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(entries) = manifest.get(table).and_then(toml::Value::as_table) {
+            keys.extend(
+                entries
+                    .keys()
+                    .map(|key| key.replace('-', "_").to_lowercase()),
+            );
+        }
+    }
+    keys
+}
+
+/// The dependency keys the samples are checked against.
+fn sample_dependencies() -> Vec<String> {
+    ["http", "reqwest", "tokio", "mintswarm_github", "serde_json"]
+        .iter()
+        .map(|key| (*key).to_owned())
+        .collect()
+}
+
 #[test]
 fn only_the_transport_builds_a_client() {
     // gate-inputs: none
@@ -501,9 +545,16 @@ fn only_the_transport_builds_a_client() {
             "{relative:?}"
         );
     }
+    // gate-inputs: none
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let dependencies = dependency_keys(&std::fs::read_to_string(manifest).unwrap());
+    assert!(
+        dependencies.iter().any(|key| key == "reqwest"),
+        "{dependencies:?}"
+    );
     for (path, relative) in paths.iter().zip(&relative) {
         let text = std::fs::read_to_string(path).unwrap();
-        let found = violations(&text, kind_of(relative));
+        let found = violations(&text, kind_of(relative), &dependencies);
         assert!(found.is_empty(), "{}: {found:?}", relative.display());
     }
 }
@@ -530,6 +581,26 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             "fn f() -> ::reqwest::Client { todo() }",
             Kind::Other,
             Violation::LeadingColons,
+        ),
+        (
+            "let r = ..reqwest::Client::new();",
+            Kind::Other,
+            Violation::Root("reqwest".to_owned()),
+        ),
+        (
+            "let r = 0..reqwest::Client::new();",
+            Kind::Other,
+            Violation::Root("reqwest".to_owned()),
+        ),
+        (
+            "let c:reqwest::Client=Default::default();",
+            Kind::Other,
+            Violation::Root("reqwest".to_owned()),
+        ),
+        (
+            "use Http::Client; let c = Http::Client::new();",
+            Kind::Other,
+            Violation::Dependency("Http".to_owned()),
         ),
         (
             "use tokio::{net::TcpSocket};",
@@ -643,7 +714,7 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
         ),
     ];
     for (sample, kind, expected) in rejected {
-        let found = violations(sample, kind);
+        let found = violations(sample, kind, &sample_dependencies());
         assert!(found.contains(&expected), "{sample:?}: {found:?}");
         if expected != Violation::Unterminated {
             assert!(!found.contains(&Violation::Unterminated), "{sample:?}");
@@ -659,11 +730,12 @@ fn the_scanner_passes_what_stays_inside() {
          fn f(x: Vec<u8>) -> Vec<u8> { x.into_iter().collect::<Vec<_>>() }",
         "let u = \"https://api.osv.dev/v1/querybatch\"; super::transport::Method::Get",
         "let a = '\"'; let b = '/'; let c = super::transport::QUERYBATCH;",
+        "fn f<T:fmt::Debug>(t: T) { let r = 0..u8::MAX; let s = x.y.collect::<Vec<_>>(); }",
         "fn f<'a>(x: &'a str) -> &'static str { 'outer: loop { break 'outer; } \
          let r#type = br#\"/*\"#; \"\" }",
     ];
     for sample in passed {
-        let found = violations(sample, Kind::Other);
+        let found = violations(sample, Kind::Other, &sample_dependencies());
         assert!(found.is_empty(), "{sample:?}: {found:?}");
     }
 }
