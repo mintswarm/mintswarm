@@ -19,7 +19,8 @@ list the calls that wait for a `<stub>.release.<n>` file or start a long-lived g
 of the helper's wrapper that started it, then `<stub>.prior.<n>`, whether `<stub>.release.<n-1>`
 existed when it started, `<stub>.token.<n>`, `set` or `unset` as MSW_TOKEN is in its environment,
 then `<stub>.started.<n>`, which the cases wait on as handshakes, never on sleeps. Stub `cargo`
-writes $CARGO_TARGET_DIR/debug/mintswarm-runner, a stub tool that prints the commit it was built
+accepts `build --locked -p mintswarm-runner` and `-p mintswarm-server`, and writes
+$CARGO_TARGET_DIR/debug/<package>, the same stub tool for either, which prints the commit it was built
 from, the content of `file.txt` at that commit, its working directory and its arguments on stdout,
 one fixed line on stderr, and exits with the code in `tool.exit` (0 when absent); each call appends
 its arguments to `tool.count` and writes `tool.token`, `set` or `unset` as MSW_TOKEN is in its
@@ -47,7 +48,11 @@ stays unclean ends in a failure that names it; and a protocol-2 helper nested in
 finishes without waiting when the outer run found `src` with an untracked file. They cover the
 helper's pass-through of any tool, default base of origin/<work branch>, refusals, shared and
 exclusive locks, bounded steps, crash leftovers and pruning, and that MSW_TOKEN reaches the tool
-alone, never stub cargo or rustup. After each case the scratch repository shows nothing outside
+alone, never stub cargo or rustup. The `--server` cases cover a server subcommand's arguments passed
+unchanged without the `tool` word, the server's and the runner's binaries under one merge base with
+one build each, MSW_TOKEN reaching the server alone, `--server --checkout` refused, and `--server
+--head origin/<work branch>` building at the work branch's tip, not at HEAD's older fork point.
+After each case the scratch repository shows nothing outside
 build/ in `git status --porcelain --untracked-files=all`; every process a case started is reaped or
 killed by process group. Prints one line per case; exits 0 only when every case passes, the whole
 run takes under 120 s and this repository's `git status --porcelain --untracked-files=all` is the
@@ -131,14 +136,14 @@ if code:
     sys.exit(code)
 if name == "rustup":
     sys.exit(0 if sys.argv[1:] == ["toolchain", "install"] else 9)
-if sys.argv[1:] != ["build", "--locked", "-p", "mintswarm-runner"]:
+if sys.argv[1:4] != ["build", "--locked", "-p"] or sys.argv[4:] not in (["mintswarm-runner"], ["mintswarm-server"]):
     sys.exit(9)
 commit = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
 with open("file.txt") as handle:
     source = handle.read().strip()
 debug = os.path.join(os.environ["CARGO_TARGET_DIR"], "debug")
 os.makedirs(debug, exist_ok=True)
-binary = os.path.join(debug, "mintswarm-runner")
+binary = os.path.join(debug, sys.argv[4])
 with open(binary + ".new", "w") as handle:
     handle.write(TOOL.replace("@COMMIT@", commit).replace("@SOURCE@", source))
 os.chmod(binary + ".new", 0o755)
@@ -1048,6 +1053,89 @@ def case_token_reaches_only_the_tool(f: Case) -> None:
     expect(seen == "unset", f"the tool got MSW_TOKEN when the caller set none: {seen}")
 
 
+SERVER_ARGS = ["token", "--role", "bee", "--repo", "octo/widgets", "--permissions", '{"contents":"write"}']
+
+
+def expect_server(f: Case, out: bytes, commit: str, args) -> None:
+    """The stub server's output: built at commit, run in the repository, with args alone."""
+    got = stub_output(out)
+    expect(got["commit"] == commit, f"the server was built at {got['commit']}, expected {commit}")
+    expect(got["cwd"] == os.path.realpath(f.repo), f"the server ran in {got['cwd']}")
+    expect(got["args"] == list(args), f"the server got {got['args']}, expected {list(args)}")
+
+
+def case_server_passes_arguments(f: Case) -> None:
+    commit = f.c[3]
+    for _ in range(2):
+        code, out, err = f.runner("--server", "--base", commit, "--head", commit, *SERVER_ARGS).finish()
+        expect(code == 0, f"the helper exited {code}: {err!r}")
+        expect_server(f, out, commit, SERVER_ARGS)
+    expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
+    built = (f.ctl / "cargo.count").read_text().split()
+    expect(built == ["build", "--locked", "-p", "mintswarm-server"], f"stub cargo ran {built}")
+    expect((f.mb(commit) / "mintswarm-server").is_file(), "no server binary installed")
+    expect(not (f.mb(commit) / "mintswarm-runner").exists(), "--server installed a runner binary")
+
+
+def case_server_beside_runner(f: Case) -> None:
+    commit = f.c[3]
+    args = ("--base", commit, "--head", commit)
+    for _ in range(2):
+        code, out, err = f.runner("--server", *args, *SERVER_ARGS).finish()
+        expect(code == 0, f"the server run exited {code}: {err!r}")
+        expect_server(f, out, commit, SERVER_ARGS)
+        code, out, err = f.runner(*args, "some-tool", "--x").finish()
+        expect(code == 0, f"the runner run exited {code}: {err!r}")
+        expect_tool(f, out, commit, ["--x"], tool="some-tool")
+    expect(f.calls("cargo") == 2, f"{f.calls('cargo')} builds, expected one per binary")
+    built = sorted((f.ctl / "cargo.count").read_text().splitlines())
+    expected = ["build --locked -p mintswarm-runner", "build --locked -p mintswarm-server"]
+    expect(built == expected, f"stub cargo ran {built}")
+    for name in ("mintswarm-runner", "mintswarm-server"):
+        expect((f.mb(commit) / name).is_file(), f"no {name} under the merge base")
+
+
+def case_server_token(f: Case) -> None:
+    args = ("--server", "--base", f.c[3], "--head", f.c[3], *SERVER_ARGS)
+    code, out, err = f.runner(*args, extra_env={"MSW_TOKEN": "ghs_selftest"}).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect_server(f, out, f.c[3], SERVER_ARGS)
+    for stub in ("cargo", "rustup"):
+        seen = (f.ctl / f"{stub}.token.1").read_text()
+        expect(seen == "unset", f"{stub} saw MSW_TOKEN: {seen}")
+    seen = (f.ctl / "tool.token").read_text()
+    expect(seen == "set", f"the server did not get MSW_TOKEN: {seen}")
+
+
+def case_server_checkout_refused(f: Case) -> None:
+    for args in (
+        ("--server", "--checkout", "--base", f.c[3], *SERVER_ARGS),
+        ("--checkout", "--server", "--base", f.c[3], *SERVER_ARGS),
+    ):
+        code, out, err = f.runner(*args).finish()
+        expect(code == 2 and out == b"", f"{args} gave {code}, {out!r}")
+        expect(err.startswith(b"runner-at-base.sh: ") and err.count(b"\n") == 1, f"{args}: stderr {err!r}")
+    expect((f.calls("cargo"), f.calls("rustup")) == (0, 0), "a refused run built")
+
+
+def case_server_at_work_branch_tip(f: Case) -> None:
+    work = f.work_branch()
+    tip = f.c[5]
+    fork = f.c[2]
+    f.git("update-ref", f"refs/remotes/origin/{work}", tip)
+    f.git("checkout", "-q", "-b", "topic", fork)
+    f.write("file.txt", "changed only on HEAD\n")
+    f.git("add", "file.txt")
+    f.git("commit", "-q", "-m", "head only")
+    code, out, err = f.runner("--server", "--head", f"origin/{work}", *SERVER_ARGS).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect_server(f, out, tip, SERVER_ARGS)
+    expect(b"changed only on HEAD" not in out, "the server was built with the change on HEAD")
+    expect(not f.mb(fork).exists(), "the helper made a directory for HEAD's fork point")
+    expect(sorted(p.name for p in f.root.iterdir() if len(p.name) >= 40) == [tip], "a merge base other than the tip")
+    f.git("checkout", "-q", "trunk")
+
+
 CASES = [
     ("protocol", case_protocol),
     ("unknown-protocol", case_unknown_protocol),
@@ -1088,6 +1176,11 @@ CASES = [
     ("prune-in-gap-bounded", case_prune_in_gap_bounded),
     ("git-local-env", case_git_local_env),
     ("token-reaches-only-the-tool", case_token_reaches_only_the_tool),
+    ("server-passes-arguments", case_server_passes_arguments),
+    ("server-beside-runner", case_server_beside_runner),
+    ("server-token", case_server_token),
+    ("server-checkout-refused", case_server_checkout_refused),
+    ("server-at-work-branch-tip", case_server_at_work_branch_tip),
 ]
 
 

@@ -2,6 +2,7 @@
 # Run any `mintswarm-runner tool` built from the merge base with the work branch, never from HEAD.
 #
 #   runner-at-base.sh [--base REF] [--head REF] [--checkout] TOOL [ARGS...]
+#   runner-at-base.sh --server [--base REF] [--head REF] SUBCOMMAND [ARGS...]
 #
 # Finds the one merge base of --base and --head (default HEAD) with `git merge-base --all`, makes
 # sure build/runner-at-base/<merge-base>/mintswarm-runner exists, and runs `<merge-base>/
@@ -13,9 +14,17 @@
 # which takes no value, the helper also makes sure <merge-base>/src is clean, and passes
 # `--checkout <merge-base>/src` to the tool after ARGS.
 #
+# With --server, which takes no value, the helper builds `mintswarm-server` in place of the runner
+# (`cargo build --locked -p mintswarm-server`), installs it as <merge-base>/mintswarm-server beside
+# the runner's binary, and runs `<merge-base>/mintswarm-server SUBCOMMAND ARGS`, without the `tool`
+# word; everything else, locks, caps, MSW_TOKEN and pruning, is the same. The session's mints pass
+# `--head origin/<work branch>`, so the server is built at the work branch's tip whatever HEAD's
+# fork point. --server with --checkout is refused, since no server subcommand takes --checkout.
+#
 # Layout, under build/runner-at-base/ at `git rev-parse --show-toplevel` of the working directory:
 #   <merge-base>/src               a detached worktree of the merge base
 #   <merge-base>/mintswarm-runner  the installed binary
+#   <merge-base>/mintswarm-server  the installed server binary, with --server
 #   <merge-base>/last-used         touched on each run and on each creation; its mtime orders pruning
 #   target/                        the shared cargo target
 #   locks/<merge-base>, locks/target
@@ -29,9 +38,10 @@
 # lock is never converted between modes in place. Each lock step is followed by `|| exit 2`; a
 # waiter gives up after MSW_RUNNER_AT_BASE_BACKSTOP seconds (3600). Every child runs with those
 # descriptors closed. Lock files are never deleted. `rustup toolchain install` and `cargo build
-# --locked -p mintswarm-runner` run in a new session under MSW_RUNNER_AT_BASE_RUSTUP_CAP (900) and
-# MSW_RUNNER_AT_BASE_BUILD_CAP (1800) seconds; a cap kills the process group and exits 2, and a
-# watchdog kills that group when the helper dies first, by any signal.
+# --locked -p mintswarm-runner` (`-p mintswarm-server` with --server) run in a new session under
+# MSW_RUNNER_AT_BASE_RUSTUP_CAP (900) and MSW_RUNNER_AT_BASE_BUILD_CAP (1800) seconds; a cap kills
+# the process group and exits 2, and a watchdog kills that group when the helper dies first, by
+# any signal.
 #
 # `src` is reused for a build only when it is its own worktree, at the merge base, with clean
 # tracked files; otherwise it is removed and added again, and a failed build removes it. With
@@ -77,14 +87,19 @@ seconds() {
     esac
 }
 
-usage="usage: runner-at-base.sh [--base REF] [--head REF] [--checkout] TOOL [ARGS...]"
+usage="usage: runner-at-base.sh [--server] [--base REF] [--head REF] [--checkout] TOOL [ARGS...]"
 base=""
 head="HEAD"
 checkout=0
+server=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
     --checkout)
         checkout=1
+        shift
+        ;;
+    --server)
+        server=1
         shift
         ;;
     --base | --head)
@@ -99,6 +114,9 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$#" -gt 0 ] || fail "$usage"
 [ -n "$1" ] || fail "the tool name is empty"
+if [ "$server" = 1 ] && [ "$checkout" = 1 ]; then
+    fail "--server cannot be given with --checkout"
+fi
 tool="$1"
 shift
 
@@ -139,7 +157,12 @@ esac
 root="$top/build/runner-at-base"
 mbdir="$root/$mb"
 src="$mbdir/src"
-bin="$mbdir/mintswarm-runner"
+if [ "$server" = 1 ]; then
+    package="mintswarm-server"
+else
+    package="mintswarm-runner"
+fi
+bin="$mbdir/$package"
 
 # lock FD NAME MODE: a flock on the inherited descriptor FD, exclusive for `ex` and shared for
 # `sh`, waiting up to the backstop. MODE stays on the lock process's command line.
@@ -377,13 +400,13 @@ while ! ready; do
 
         exec 8>>"$root/locks/target" || fail "cannot open the lock target"
         lock 8 target ex || exit 2
-        if ! CARGO_TARGET_DIR="$root/target" bounded "$build_cap" "$src" cargo build --locked -p mintswarm-runner >&2; then
+        if ! CARGO_TARGET_DIR="$root/target" bounded "$build_cap" "$src" cargo build --locked -p "$package" >&2; then
             remove_src 9>&- 8>&-
             fail "the build of $mb failed"
         fi
         rm -f "$bin".tmp.* 9>&- 8>&- 7>&- || fail "cannot remove the leftover copies of $bin"
         tmp="$bin.tmp.$$"
-        if ! cp "$root/target/debug/mintswarm-runner" "$tmp" 9>&- 8>&- 7>&-; then
+        if ! cp "$root/target/debug/$package" "$tmp" 9>&- 8>&- 7>&-; then
             rm -f "$tmp" 9>&- 8>&- 7>&-
             fail "cannot copy the built binary"
         fi
@@ -411,6 +434,9 @@ fi
     done
     if [ "$msw_token_set" = 1 ]; then
         export MSW_TOKEN="$msw_token"
+    fi
+    if [ "$server" = 1 ]; then
+        exec "$bin" "$tool" "$@"
     fi
     exec "$bin" tool "$tool" "$@"
 ) 9>&- 8>&- 7>&-
