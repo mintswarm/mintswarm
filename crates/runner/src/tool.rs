@@ -74,6 +74,7 @@ pub mod atomic_write;
 pub mod changed;
 pub mod check;
 pub mod commit;
+pub(crate) mod composite;
 pub mod decomposition_floor;
 pub mod dependencies;
 pub mod field;
