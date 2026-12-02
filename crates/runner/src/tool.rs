@@ -35,7 +35,9 @@
 //!
 //! [`dependencies`] holds the dependency tools: [`dependencies::new_packages`] is the port of
 //! `dependencies/new-packages.py`, which lists the packages a change adds or upgrades, and
-//! [`dependencies::archive`] is the bounded in-memory reader for crate and npm tarballs.
+//! [`dependencies::archive`] is the bounded in-memory reader for crate and npm tarballs. Beside
+//! them sit the dependency transport, their only HTTP client, and the advisory source over it,
+//! with OSV as its first implementation.
 //!
 //! [`artefact`] and [`pr`] are the tracker writes, with no Python counterpart, over
 //! `mintswarm_github`: publishing a stage artefact on an issue, and opening a job's draft PR.
@@ -73,9 +75,6 @@
 //! [`render_agents`] and [`step_record`] write through. [`step_record`] is the composites' driver
 //! over an ordered list of named steps, whose record of completed steps lets a rerun resume after
 //! the last of them.
-//!
-//! [`dependencies`] holds the dependency tools' shared parts: the dependency transport, their only
-//! HTTP client, and the advisory source over it, with OSV as its first implementation.
 
 pub mod address;
 pub mod ancestor_decisions;

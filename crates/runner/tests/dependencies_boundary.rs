@@ -13,9 +13,12 @@
 //! and the allowed crates may not rename their package in the crate's manifest. The scan reads
 //! only the crate's own manifest: a rename in the root `[workspace.dependencies]` entry that an
 //! allowed crate inherits is out of its reach, and the dependency review sees it as a change to
-//! the root `Cargo.toml`. So is a dependency that sets its own `[lib] name`. Only the transport
-//! may name `reqwest` and `tokio`; its own test module is exempt from the path rules and the
-//! needles, because its child-process test needs the process, environment and network modules.
+//! the root `Cargo.toml`. So is a dependency that sets its own `[lib] name`. `new_packages.rs`,
+//! which reads lockfiles from git and writes a report, has its own further allowlist of crates,
+//! std modules and runner modules, none of them an HTTP client; `dependencies.rs` may name the
+//! dogfood tree in its doc. Only the transport may name `reqwest` and `tokio`; its own test
+//! module is exempt from the path rules and the needles, because its child-process test needs
+//! the process, environment and network modules.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -71,6 +74,26 @@ const TRANSPORT_CRATES: [&str; 2] = ["reqwest", "tokio"];
 /// is a violation wherever a segment names it.
 const BASE_CRATES: [&str; 3] = ["serde", "serde_json", "thiserror"];
 
+/// The further crates `new_packages.rs` may name: the config, the domain's VCS types, the rules'
+/// exit and JSON helpers, and TOML for the lockfiles. None is an HTTP client.
+const NEW_PACKAGES_CRATES: [&str; 4] = [
+    "mintswarm_config",
+    "mintswarm_domain",
+    "mintswarm_rules",
+    "toml",
+];
+
+/// The further std modules `new_packages.rs` may name, for its report file and its arguments.
+const NEW_PACKAGES_STD_MODULES: [&str; 4] = ["ffi", "fs", "io", "path"];
+
+/// The further runner modules `new_packages.rs` may name: its argument parser, the atomic
+/// writer and the git store.
+const NEW_PACKAGES_MODULES: [&str; 2] = ["plan_args", "atomic_write"];
+
+/// The `crate::` paths outside `crate::tool::dependencies::` that `new_packages.rs` may name.
+const NEW_PACKAGES_CRATE_PATHS: [&str; 3] =
+    ["exec::git::", "tool::atomic_write", "tool::plan_args::"];
+
 /// The text no scanned file but the transport's tests may hold: a process, the dogfood tree, or
 /// source pulled in from outside the tree.
 const NEEDLES: [&str; 7] = [
@@ -109,6 +132,9 @@ enum Kind {
     Transport,
     /// `dependencies/transport/tests/mod.rs`.
     TransportTests,
+    /// `dependencies/new_packages.rs`, which reads lockfiles from git and writes its report, and
+    /// has an allowlist of its own for that.
+    NewPackages,
     /// Any other file of the tree.
     Other,
 }
@@ -360,28 +386,42 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     if kind == Kind::TransportTests {
         return found;
     }
-    for needle in NEEDLES {
-        if text.contains(needle) {
-            found.push(Violation::Needle(needle));
-        }
-    }
     let Some(code) = strip_comments(text) else {
         found.push(Violation::Unterminated);
         return found;
     };
+    for needle in NEEDLES {
+        // `dependencies.rs` names the scripts its tools port in its doc, so its `dogfood` needle
+        // runs on the comment-free copy.
+        let checked = if kind == Kind::Root && needle == "dogfood" {
+            &code
+        } else {
+            text
+        };
+        if checked.contains(needle) {
+            found.push(Violation::Needle(needle));
+        }
+    }
     let code = join_paths(&code);
     let transport = kind == Kind::Transport;
+    let new_packages = kind == Kind::NewPackages;
     let std_module = |name: &str| {
-        STD_MODULES.contains(&name) || (transport && TRANSPORT_STD_MODULES.contains(&name))
+        STD_MODULES.contains(&name)
+            || (transport && TRANSPORT_STD_MODULES.contains(&name))
+            || (new_packages && NEW_PACKAGES_STD_MODULES.contains(&name))
+    };
+    let allowed_crate = |name: &str| {
+        BASE_CRATES.contains(&name)
+            || (transport && TRANSPORT_CRATES.contains(&name))
+            || (new_packages && NEW_PACKAGES_CRATES.contains(&name))
     };
     let root = |name: &str| {
         BASE_ROOTS.contains(&name)
             || PRIMITIVES.contains(&name)
             || std_module(name)
-            || (transport && TRANSPORT_CRATES.contains(&name))
+            || allowed_crate(name)
+            || (new_packages && NEW_PACKAGES_MODULES.contains(&name))
     };
-    let allowed_crate =
-        |name: &str| BASE_CRATES.contains(&name) || (transport && TRANSPORT_CRATES.contains(&name));
     for (at, before, name) in segments(&code) {
         let lower = name.to_lowercase();
         if dependencies.contains(&lower) && !allowed_crate(&name) {
@@ -401,7 +441,12 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
                 found.push(Violation::StdModule(second));
             }
         }
-        if name == "crate" && !rest.starts_with("tool::dependencies::") {
+        let crate_path = rest.starts_with("tool::dependencies::")
+            || (new_packages
+                && NEW_PACKAGES_CRATE_PATHS
+                    .iter()
+                    .any(|path| rest.starts_with(path)));
+        if name == "crate" && !crate_path {
             found.push(Violation::CratePath);
         }
         if name == "super" {
@@ -508,6 +553,8 @@ fn kind_of(relative: &Path) -> Kind {
         Kind::Transport
     } else if relative == Path::new("dependencies/transport/tests/mod.rs") {
         Kind::TransportTests
+    } else if relative == Path::new("dependencies/new_packages.rs") {
+        Kind::NewPackages
     } else {
         Kind::Other
     }
@@ -597,7 +644,11 @@ fn only_the_transport_builds_a_client() {
         .iter()
         .map(|path| path.strip_prefix(&tool).unwrap().to_path_buf())
         .collect();
-    for expected in ["dependencies/transport.rs", "dependencies/advisories.rs"] {
+    for expected in [
+        "dependencies/transport.rs",
+        "dependencies/advisories.rs",
+        "dependencies/new_packages.rs",
+    ] {
         assert!(
             relative.iter().any(|path| path == Path::new(expected)),
             "{relative:?}"
@@ -616,11 +667,15 @@ fn only_the_transport_builds_a_client() {
         let name = (*name).to_owned();
         assert!(!renamed.contains(&name), "{name} renames its package");
     }
+    let mut failures = Vec::new();
     for (path, relative) in paths.iter().zip(&relative) {
         let text = std::fs::read_to_string(path).unwrap();
         let found = violations(&text, kind_of(relative), &dependencies);
-        assert!(found.is_empty(), "{}: {found:?}", relative.display());
+        if !found.is_empty() {
+            failures.push(format!("{}: {found:?}", relative.display()));
+        }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -670,6 +725,31 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             "let c = Transport::Client::new();",
             Kind::Other,
             Violation::Dependency("Transport".to_owned()),
+        ),
+        (
+            "use reqwest::Client;",
+            Kind::NewPackages,
+            Violation::Root("reqwest".to_owned()),
+        ),
+        (
+            "use mintswarm_github::Client;",
+            Kind::NewPackages,
+            Violation::Root("mintswarm_github".to_owned()),
+        ),
+        (
+            "let p = std::net::TcpStream::connect(a);",
+            Kind::NewPackages,
+            Violation::StdModule("net".to_owned()),
+        ),
+        (
+            "crate::tool::tracker::reads()",
+            Kind::NewPackages,
+            Violation::CratePath,
+        ),
+        (
+            "let x = \"dogfood\";",
+            Kind::Root,
+            Violation::Needle("dogfood"),
         ),
         (
             "let c = fmt::Client::new();",
