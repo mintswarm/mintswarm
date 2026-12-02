@@ -1,0 +1,186 @@
+base_state	kind	running	event	guard	base_target	new_target	actions
+analysing	analyse	true	attempt_failed	attempts_left	analysing	retry	count_attempt
+analysing	analyse	true	attempt_failed	attempts_exhausted	escalated	interaction(escalation)	count_attempt escalate(attempts_exhausted) assign(escalation) post_escalation_comment
+analysing	analyse	true	attempt_throttled	always	analysing	retry	pause
+analysing	analyse	true	model_unavailable	always	escalated	interaction(escalation)	escalate(model_unavailable) assign(escalation) post_escalation_comment
+analysing	analyse	true	attempt_cancelled	job_cancelled	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+analysing	analyse	true	attempt_cancelled	job_not_cancelled	analysing	retry	-
+analysing	analyse	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+analysing	analyse	true	stage_needs_input	always	awaiting_input	interaction(answer)	record_resume assign(needs_input)
+designing	design	true	attempt_failed	attempts_left	designing	retry	count_attempt
+designing	design	true	attempt_failed	attempts_exhausted	escalated	interaction(escalation)	count_attempt escalate(attempts_exhausted) assign(escalation) post_escalation_comment
+designing	design	true	attempt_throttled	always	designing	retry	pause
+designing	design	true	model_unavailable	always	escalated	interaction(escalation)	escalate(model_unavailable) assign(escalation) post_escalation_comment
+designing	design	true	attempt_cancelled	job_cancelled	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+designing	design	true	attempt_cancelled	job_not_cancelled	designing	retry	-
+designing	design	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+designing	design	true	stage_needs_input	always	awaiting_input	interaction(answer)	record_resume assign(needs_input)
+decomposing	decompose	true	attempt_failed	attempts_left	decomposing	retry	count_attempt
+decomposing	decompose	true	attempt_failed	attempts_exhausted	escalated	interaction(escalation)	count_attempt escalate(attempts_exhausted) assign(escalation) post_escalation_comment
+decomposing	decompose	true	attempt_throttled	always	decomposing	retry	pause
+decomposing	decompose	true	model_unavailable	always	escalated	interaction(escalation)	escalate(model_unavailable) assign(escalation) post_escalation_comment
+decomposing	decompose	true	attempt_cancelled	job_cancelled	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+decomposing	decompose	true	attempt_cancelled	job_not_cancelled	decomposing	retry	-
+decomposing	decompose	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+decomposing	decompose	true	stage_needs_input	always	awaiting_input	interaction(answer)	record_resume assign(needs_input)
+planning	plan	true	attempt_failed	attempts_left	planning	retry	count_attempt
+planning	plan	true	attempt_failed	attempts_exhausted	escalated	interaction(escalation)	count_attempt escalate(attempts_exhausted) assign(escalation) post_escalation_comment
+planning	plan	true	attempt_throttled	always	planning	retry	pause
+planning	plan	true	model_unavailable	always	escalated	interaction(escalation)	escalate(model_unavailable) assign(escalation) post_escalation_comment
+planning	plan	true	attempt_cancelled	job_cancelled	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+planning	plan	true	attempt_cancelled	job_not_cancelled	planning	retry	-
+planning	plan	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+planning	plan	true	stage_needs_input	always	awaiting_input	interaction(answer)	record_resume assign(needs_input)
+assessing	assess	true	attempt_failed	attempts_left	assessing	retry	count_attempt
+assessing	assess	true	attempt_failed	attempts_exhausted	escalated	interaction(escalation)	count_attempt escalate(attempts_exhausted) assign(escalation) post_escalation_comment
+assessing	assess	true	attempt_throttled	always	assessing	retry	pause
+assessing	assess	true	model_unavailable	always	escalated	interaction(escalation)	escalate(model_unavailable) assign(escalation) post_escalation_comment
+assessing	assess	true	attempt_cancelled	job_cancelled	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+assessing	assess	true	attempt_cancelled	job_not_cancelled	assessing	retry	-
+assessing	assess	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+assessing	assess	true	stage_needs_input	always	awaiting_input	interaction(answer)	record_resume assign(needs_input)
+implementing	implement	true	attempt_failed	attempts_left	implementing	retry	count_attempt
+implementing	implement	true	attempt_failed	attempts_exhausted	escalated	interaction(escalation)	count_attempt escalate(attempts_exhausted) assign(escalation) post_escalation_comment
+implementing	implement	true	attempt_throttled	always	implementing	retry	pause
+implementing	implement	true	model_unavailable	always	escalated	interaction(escalation)	escalate(model_unavailable) assign(escalation) post_escalation_comment
+implementing	implement	true	attempt_cancelled	job_cancelled	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+implementing	implement	true	attempt_cancelled	job_not_cancelled	implementing	retry	-
+implementing	implement	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+implementing	implement	true	stage_needs_input	always	awaiting_input	interaction(answer)	record_resume assign(needs_input)
+summarising_gates	summarise_gates	true	attempt_failed	attempts_left	summarising_gates	retry	count_attempt
+summarising_gates	summarise_gates	true	attempt_failed	attempts_exhausted	escalated	interaction(escalation)	count_attempt escalate(attempts_exhausted) assign(escalation) post_escalation_comment
+summarising_gates	summarise_gates	true	attempt_throttled	always	summarising_gates	retry	pause
+summarising_gates	summarise_gates	true	model_unavailable	always	escalated	interaction(escalation)	escalate(model_unavailable) assign(escalation) post_escalation_comment
+summarising_gates	summarise_gates	true	attempt_cancelled	job_cancelled	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+summarising_gates	summarise_gates	true	attempt_cancelled	job_not_cancelled	summarising_gates	retry	-
+summarising_gates	summarise_gates	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+summarising_gates	summarise_gates	true	stage_needs_input	always	awaiting_input	interaction(answer)	record_resume assign(needs_input)
+reviewing	review	true	attempt_failed	attempts_left	reviewing	retry	count_attempt
+reviewing	review	true	attempt_failed	attempts_exhausted	escalated	interaction(escalation)	count_attempt escalate(attempts_exhausted) assign(escalation) post_escalation_comment
+reviewing	review	true	attempt_throttled	always	reviewing	retry	pause
+reviewing	review	true	model_unavailable	always	escalated	interaction(escalation)	escalate(model_unavailable) assign(escalation) post_escalation_comment
+reviewing	review	true	attempt_cancelled	job_cancelled	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+reviewing	review	true	attempt_cancelled	job_not_cancelled	reviewing	retry	-
+reviewing	review	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+reviewing	review	true	stage_needs_input	always	awaiting_input	interaction(answer)	record_resume assign(needs_input)
+addressing	address	true	attempt_failed	attempts_left	addressing	retry	count_attempt
+addressing	address	true	attempt_failed	attempts_exhausted	escalated	interaction(escalation)	count_attempt escalate(attempts_exhausted) assign(escalation) post_escalation_comment
+addressing	address	true	attempt_throttled	always	addressing	retry	pause
+addressing	address	true	model_unavailable	always	escalated	interaction(escalation)	escalate(model_unavailable) assign(escalation) post_escalation_comment
+addressing	address	true	attempt_cancelled	job_cancelled	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+addressing	address	true	attempt_cancelled	job_not_cancelled	addressing	retry	-
+addressing	address	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+addressing	address	true	stage_needs_input	always	awaiting_input	interaction(answer)	record_resume assign(needs_input)
+landing_judging	landing_judge	true	attempt_failed	attempts_left	landing_judging	retry	count_attempt
+landing_judging	landing_judge	true	attempt_failed	attempts_exhausted	escalated	interaction(escalation)	count_attempt escalate(attempts_exhausted) assign(escalation) post_escalation_comment
+landing_judging	landing_judge	true	attempt_throttled	always	landing_judging	retry	pause
+landing_judging	landing_judge	true	model_unavailable	always	escalated	interaction(escalation)	escalate(model_unavailable) assign(escalation) post_escalation_comment
+landing_judging	landing_judge	true	attempt_cancelled	job_cancelled	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+landing_judging	landing_judge	true	attempt_cancelled	job_not_cancelled	landing_judging	retry	-
+landing_judging	landing_judge	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+landing_judging	landing_judge	true	stage_needs_input	always	awaiting_input	interaction(answer)	record_resume assign(needs_input)
+preparing	prepare	true	input_unusable	always	escalated	interaction(escalation)	escalate(input_unusable) assign(escalation) post_escalation_comment
+preparing	prepare	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+reclassifying	reclassify	true	input_unusable	always	escalated	interaction(escalation)	escalate(input_unusable) assign(escalation) post_escalation_comment
+reclassifying	reclassify	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+filing_children	file_children	true	input_unusable	always	escalated	interaction(escalation)	escalate(input_unusable) assign(escalation) post_escalation_comment
+filing_children	file_children	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+plan_floor	plan_floor	true	input_unusable	always	escalated	interaction(escalation)	escalate(input_unusable) assign(escalation) post_escalation_comment
+plan_floor	plan_floor	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+deciding	decide_plan	true	input_unusable	always	escalated	interaction(escalation)	escalate(input_unusable) assign(escalation) post_escalation_comment
+deciding	decide_plan	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+committing	commit	true	input_unusable	always	escalated	interaction(escalation)	escalate(input_unusable) assign(escalation) post_escalation_comment
+committing	commit	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+gating	gates	true	input_unusable	always	escalated	interaction(escalation)	escalate(input_unusable) assign(escalation) post_escalation_comment
+gating	gates	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+pushing	push	true	input_unusable	always	escalated	interaction(escalation)	escalate(input_unusable) assign(escalation) post_escalation_comment
+pushing	push	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+landing_floor	landing_floor	true	input_unusable	always	escalated	interaction(escalation)	escalate(input_unusable) assign(escalation) post_escalation_comment
+landing_floor	landing_floor	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+landing_deciding	decide_landing	true	input_unusable	always	escalated	interaction(escalation)	escalate(input_unusable) assign(escalation) post_escalation_comment
+landing_deciding	decide_landing	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+releasing	release	true	input_unusable	always	escalated	interaction(escalation)	escalate(input_unusable) assign(escalation) post_escalation_comment
+releasing	release	true	cancel	always	cancelled	lifecycle(cancel)	cancel_attempt close_pr_keep_branch release_issue
+queued	prepare	false	cancel	always	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+awaiting_children	release	false	cancel	always	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+merging	await_merged	false	cancel	always	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+queued	prepare	false	dispatch	dispatchable	preparing	start	-
+preparing	prepare	true	prepared	always	analysing	job(analyse)	reset_attempts
+analysing	analyse	true	stage_complete	analysis_split	reclassifying	job(reclassify)	publish_artefact
+analysing	analyse	true	stage_complete	analysis_no_split	planning	job(plan)	publish_artefact reset_attempts
+analysing	analyse	true	stage_complete	kind_design	designing	job(design)	publish_artefact reset_attempts
+analysing	analyse	true	stage_complete	kind_plan	decomposing	job(decompose)	publish_artefact reset_attempts
+awaiting_input	answer	false	answered	trusted_answer	resume	resume	add_answer_input release_issue clear_resume
+awaiting_input	answer	false	cancel	always	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+reclassifying	reclassify	true	reclassified	always	decomposing	job(decompose)	set_issue_type_plan set_kind_plan comment_reclassification reset_attempts
+designing	design	true	stage_complete	always	awaiting_design_approval	interaction(approve_design)	publish_artefact assign(design)
+awaiting_design_approval	approve_design	false	approved	artefact_approved	decomposing	job(decompose)	record_approval release_issue reset_attempts
+awaiting_design_approval	approve_design	false	changes_requested	always	designing	job(design)	add_comment_input release_issue reset_attempts
+awaiting_design_approval	approve_design	false	reject	always	rejected	lifecycle(restart)	release_issue
+awaiting_design_approval	approve_design	false	cancel	always	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+decomposing	decompose	true	stage_complete	always	awaiting_decomposition_approval	interaction(approve_decomposition)	publish_artefact assign(decomposition)
+awaiting_decomposition_approval	approve_decomposition	false	approved	artefact_approved	filing_children	job(file_children)	record_approval release_issue
+awaiting_decomposition_approval	approve_decomposition	false	changes_requested	always	decomposing	job(decompose)	add_comment_input release_issue reset_attempts
+awaiting_decomposition_approval	approve_decomposition	false	reject	always	rejected	lifecycle(restart)	release_issue
+awaiting_decomposition_approval	approve_decomposition	false	cancel	always	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+filing_children	file_children	true	children_filed	always	awaiting_children	release	-
+filing_children	file_children	true	parent_type_refused	always	escalated	interaction(escalation)	escalate(parent_type_refused) assign(escalation) post_escalation_comment
+awaiting_children	release	false	children_done	always	done	end	release_issue close_issue
+planning	plan	true	stage_complete	plan_floor_runs	plan_floor	job(plan_floor)	publish_artefact
+planning	plan	true	stage_complete	plan_mode_human	awaiting_plan_approval	interaction(approve_plan)	publish_artefact post_tldr post_approval_package assign(plan_approval)
+plan_floor	plan_floor	true	floor_recorded	plan_assessed	assessing	job(assess)	post_tldr reset_attempts
+plan_floor	plan_floor	true	floor_recorded	plan_floor_only	deciding	job(decide_plan)	post_tldr reset_attempts
+assessing	assess	true	stage_complete	always	deciding	job(decide_plan)	publish_artefact
+deciding	decide_plan	true	decided	decision_auto	implementing	job(implement)	post_auto_comment clear_human_round set_step(implementing) reset_attempts reset_gate_rounds
+deciding	decide_plan	true	decided	decision_human	awaiting_plan_approval	interaction(approve_plan)	post_approval_package assign(plan_approval)
+awaiting_plan_approval	approve_plan	false	approved	plan_approved	implementing	job(implement)	record_approval clear_forced_plan_approval release_issue clear_human_round set_step(implementing) reset_attempts reset_gate_rounds
+awaiting_plan_approval	approve_plan	false	changes_requested	always	planning	job(plan)	add_comment_input release_issue reset_attempts
+awaiting_plan_approval	approve_plan	false	reject	always	rejected	lifecycle(restart)	release_issue
+awaiting_plan_approval	approve_plan	false	cancel	always	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+implementing	implement	true	veto	not_yet_pushed	awaiting_plan_approval	interaction(approve_plan)	cancel_attempt assign(plan_approval)
+committing	commit	true	veto	not_yet_pushed	awaiting_plan_approval	interaction(approve_plan)	cancel_attempt assign(plan_approval)
+gating	gates	true	veto	not_yet_pushed	awaiting_plan_approval	interaction(approve_plan)	cancel_attempt assign(plan_approval)
+summarising_gates	summarise_gates	true	veto	not_yet_pushed	awaiting_plan_approval	interaction(approve_plan)	cancel_attempt assign(plan_approval)
+pushing	push	true	veto	not_yet_pushed	awaiting_plan_approval	interaction(approve_plan)	cancel_attempt assign(plan_approval)
+implementing	implement	true	stage_complete	always	committing	job(commit)	-
+addressing	address	true	stage_complete	always	committing	job(commit)	-
+committing	commit	true	committed	always	gating	job(gates)	-
+committing	commit	true	out_of_footprint	always	escalated	interaction(escalation)	keep_diff_record escalate(out_of_footprint) assign(escalation) post_escalation_comment
+gating	gates	true	gates_failed	gate_rounds_left	current_step	current_step	count_gate_round write_gates_input reset_attempts
+gating	gates	true	gates_failed	gate_rounds_left_summarised	summarising_gates	job(summarise_gates)	count_gate_round reset_attempts
+gating	gates	true	gates_failed	gate_rounds_exhausted	escalated	interaction(escalation)	count_gate_round escalate(gate_cap) assign(escalation) post_escalation_comment
+gating	gates	true	gates_passed	always	pushing	job(push)	-
+summarising_gates	summarise_gates	true	stage_complete	always	current_step	current_step	write_gates_input reset_attempts
+pushing	push	true	pushed	not_yet_pushed	reviewing	job(review)	open_draft_pr start_review_round reset_attempts
+pushing	push	true	pushed	agent_round_push	reviewing	job(review)	start_review_round reset_attempts
+pushing	push	true	pushed	human_round_push	ready	interaction(review_pr)	re_request_review clear_human_round
+pushing	push	true	push_conflict	always	implementing	job(implement)	prepare_merge set_step(implementing) reset_attempts reset_gate_rounds
+reviewing	review	true	verdict_pass	landing_floor_runs	landing_floor	job(landing_floor)	publish_artefact
+reviewing	review	true	verdict_pass	landing_mode_human	ready	interaction(review_pr)	publish_artefact mark_pr_ready assign(review)
+reviewing	review	true	verdict_changes_required	review_rounds_left	addressing	job(address)	publish_artefact set_step(addressing) reset_attempts reset_gate_rounds
+reviewing	review	true	verdict_changes_required	review_cap_reached	escalated	interaction(escalation)	publish_artefact escalate(review_cap) assign(escalation) post_escalation_comment
+reviewing	review	true	verdict_changes_required	no_blocking_findings	landing_floor	job(landing_floor)	publish_artefact
+reviewing	review	true	verdict_changes_required	no_blocking_findings_landing_human	ready	interaction(review_pr)	publish_artefact mark_pr_ready assign(review)
+landing_floor	landing_floor	true	floor_recorded	landing_assessed	landing_judging	job(landing_judge)	reset_attempts
+landing_floor	landing_floor	true	floor_recorded	landing_floor_only	landing_deciding	job(decide_landing)	-
+landing_judging	landing_judge	true	stage_complete	always	landing_deciding	job(decide_landing)	publish_artefact
+landing_deciding	decide_landing	true	decided	always	ready	interaction(review_pr)	mark_pr_ready assign(review)
+ready	review_pr	false	review_changes_requested	always	addressing	job(address)	set_human_round set_step(addressing) reset_attempts reset_gate_rounds
+ready	review_pr	false	pr_approved	merge_ready	merging	job(await_merged)	write_merge_ready_record
+ready	review_pr	false	cancel	always	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+merging	await_merged	false	merged	merged_head_matches	releasing	release	-
+merging	await_merged	false	merged	merged_head_differs	escalated	interaction(escalation)	escalate(merged_head_mismatch) assign(escalation) post_escalation_comment
+merging	await_merged	false	head_moved	always	ready	interaction(review_pr)	-
+merging	await_merged	false	merge_refused	always	escalated	interaction(escalation)	escalate(merge_refused) assign(escalation) post_escalation_comment
+releasing	release	true	released	no_external_steps	done	end	release_issue close_issue
+releasing	release	true	released	external_steps	awaiting_external_steps	interaction(external_steps)	release_issue post_external_steps_comment assign(external_steps)
+awaiting_external_steps	external_steps	false	external_steps_done	always	done	end	release_issue close_issue
+awaiting_external_steps	external_steps	false	cancel	always	cancelled	lifecycle(cancel)	close_pr_keep_branch release_issue
+escalated	escalation	false	steer	escalated_by_review_cap	addressing	job(address)	reset_review_rounds add_steer_input clear_escalation release_issue set_step(addressing) reset_attempts reset_gate_rounds
+escalated	escalation	false	steer	escalated_otherwise	resume	resume	reset_review_rounds add_steer_input clear_escalation release_issue reset_attempts reset_gate_rounds
+escalated	escalation	false	continue	escalated_by_review_cap	addressing	job(address)	raise_review_cap clear_escalation release_issue set_step(addressing) reset_attempts reset_gate_rounds
+escalated	escalation	false	continue	escalated_otherwise	resume	resume	clear_escalation release_issue reset_attempts reset_gate_rounds
+escalated	escalation	false	accept	review_cap_accepted_floor	landing_floor	job(landing_floor)	record_documented_limits clear_escalation release_issue
+escalated	escalation	false	accept	review_cap_accepted_human	ready	interaction(review_pr)	record_documented_limits clear_escalation release_issue mark_pr_ready assign(review)
+escalated	escalation	false	replan	replannable	planning	job(plan)	reset_review_rounds clear_human_round force_plan_approval pr_to_draft add_findings_input clear_escalation release_issue reset_attempts
+escalated	escalation	false	cancel	always	cancelled	lifecycle(cancel)	clear_escalation close_pr_keep_branch release_issue
