@@ -1,8 +1,39 @@
-//! `mintswarm-runner tool ancestor-decisions assemble`: the maintainer decisions recorded on an
-//! issue's ancestors, written to `.mintswarm/job/inputs/ancestors.md` for the stages that judge
-//! its criteria, from GitHub responses already saved. It is the port of
-//! `github/ancestor-decisions.py assemble`, and is checked by `rust-test`. `fetch`, which saves
-//! the responses, is not ported yet and exits 2.
+//! `mintswarm-runner tool ancestor-decisions`: the maintainer decisions recorded on an issue's
+//! ancestors, written to `.mintswarm/job/inputs/ancestors.md` for the stages that judge its
+//! criteria. `fetch` saves the GitHub responses and `assemble` writes the file from them. It is
+//! the port of `github/ancestor-decisions.py`, both halves, and is checked by `rust-test`.
+//!
+//! `fetch --repo OWNER/NAME --issue N [--out DIR]` reads GitHub through
+//! [`mintswarm_github::GitHubReads`] and only reads: GETs, and one read-only GraphQL query per
+//! ancestor for the time of the body's last edit. DIR defaults to
+//! `.mintswarm/job/ancestors/responses` under the working directory, the directory assemble is
+//! given as `--responses`, and one whose last component is empty, `.` or `..` is refused. The
+//! arguments are checked first, then the token is read from `MSW_TOKEN`; an empty one is no
+//! token, and the tool never mints one. Nothing is created and nothing is sent before all of
+//! these pass. It follows the sub-issue parent chain from N, where a 404 ends it; a parent
+//! without a positive integer `number`, a loop (an issue seen before, N included) or more than 10
+//! ancestors is a failure. Per ancestor, nearest first, it saves the issue, whose `number` must be
+//! the ancestor's, the body's `lastEditedAt` reply, and the comment pages from 1, stopping after
+//! the first page with fewer than 100 comments; needing a 31st page is a failure. Each issue's
+//! author, read back from the saved text, is a person by assemble's rule and must be a login of
+//! `[A-Za-z0-9-]`; each distinct author's permission is read in sorted lower-case order, and a
+//! 404 is saved as `null`. The files are those assemble reads: `parent-of-<n>.json`,
+//! `issue-<a>.json`, `edited-<a>.json`, `comments-<a>.<K>.json`, `permission-<login>.json` (in
+//! lower case) and, last, `request.json` holding `issue`, `ancestors` (nearest first) and
+//! `fetched_at`, in that order. Everything goes to a temporary directory `<name>.tmp-*` beside
+//! DIR, renamed onto DIR only when every read succeeded; an existing DIR is moved aside first and
+//! restored if the rename fails, and one that is a symbolic link or not a directory is a failure,
+//! so a failure leaves DIR as it was and nothing beside it. It prints
+//! `fetched the ancestors of #N into DIR`, exit 0; any failure exits 2 with one
+//! `ancestor-decisions: ` line on stderr. Fetch never touches
+//! `.mintswarm/job/inputs/ancestors.md`.
+//!
+//! Intended differences of fetch from the Python, whose own Rust tests are the reference here:
+//! - a failed read, a loop, or too many ancestors or pages exits 2, where the Python exits 1: the
+//!   Rust tools keep 1 for a failing verdict, and fetch has none;
+//! - each reply is saved as `serde_json` writes the JSON it parsed, plus a final newline, not
+//!   byte for byte: assemble reads strict JSON by key, never bytes;
+//! - the repository is `--repo`, where the Python takes gh's current repository.
 //!
 //! `assemble --responses DIR --issue N --base COMMIT` first removes any stale output, before it
 //! reads its arguments, then reads, in this order: `request.json` in DIR, whose `issue` must be N
@@ -32,7 +63,7 @@
 //! `ancestor decisions of #N from K ancestors in .mintswarm/job/inputs/ancestors.md`, exit 0.
 //! Any refusal exits 2 with one `ancestor-decisions: ` line on stderr and leaves no file.
 //!
-//! Intended differences from the Python, whose own Rust tests are the reference here:
+//! Intended differences of assemble from the Python:
 //! - `--base` must be a full commit id of the repository, where the Python takes any revision;
 //! - a marker comment's time must be in GitHub's form `YYYY-MM-DDTHH:MM:SSZ`, zero-padded with an
 //!   upper-case `T` and `Z`, where `strptime` also takes unpadded fields and a lower-case `t` and
@@ -43,22 +74,26 @@
 //! - the App configs are read through `mintswarm_github`'s [`AppConfig`], which needs every
 //!   field of a real config, not only `slug`.
 //!
-//! The environment is read only through the closure the caller passes in, and the tool starts no
-//! process other than git, through [`GitStore`].
+//! The environment is read only through the closure the caller passes in. Fetch starts no
+//! process, and assemble none other than git, through [`GitStore`].
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use mintswarm_config::load_repo_config;
+use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::records::Json;
+use mintswarm_domain::time::format_utc_seconds;
+use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::{RepoPath, Vcs};
-use mintswarm_github::AppConfig;
+use mintswarm_github::{AppConfig, GitHubReads, ReadError, Token};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
-use mintswarm_rules::json;
+use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::markdown::{is_py_space, py_rstrip, py_strip};
 use mintswarm_rules::py::{lower, repr_str};
 
@@ -68,10 +103,16 @@ use super::msw_vcs::checked_base;
 use super::plan_args::{self, Spec};
 use super::pr_labels::CONFIG;
 use super::run_gates::Env;
+use super::tracker::{read_token, reads, runtime, split_repo};
 use crate::exec::git::{GitError, GitStore};
 
-/// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base COMMIT";
+/// The usage lines, one per subcommand.
+pub const USAGE: &str =
+    "usage: mintswarm-runner tool ancestor-decisions fetch --repo OWNER/NAME --issue N [--out DIR]
+       mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base COMMIT";
+
+/// Where fetch saves the responses without `--out`, relative to the working directory.
+pub const RESPONSES: &str = ".mintswarm/job/ancestors/responses";
 
 /// The output, relative to the working directory.
 pub const OUTPUT: &str = ".mintswarm/job/inputs/ancestors.md";
@@ -89,6 +130,16 @@ const MARKER: &str = "<!-- mintswarm: steer -->";
 /// keeper took it over. In GitHub's form, so it compares as text with a checked time.
 const BEE_CUTOVER: &str = "2026-12-01T00:00:00Z";
 
+/// The most comment pages read of one ancestor.
+const MAX_PAGES: u32 = 30;
+
+const FETCH_SPEC: Spec = Spec {
+    required: &["--repo", "--issue"],
+    optional: &["--out"],
+    usage: USAGE,
+    issue: true,
+};
+
 const SPEC: Spec = Spec {
     required: &["--responses", "--issue", "--base"],
     optional: &[],
@@ -103,14 +154,29 @@ fn unusable(message: impl Into<String>) -> Unusable {
 }
 
 /// Runs `tool ancestor-decisions` with the arguments after it, in the working directory `cwd`,
-/// reading the environment through `env`.
+/// reading the environment through `env` and, for `fetch`, GitHub at `api_base`.
 pub fn run(
     argv: &[OsString],
     cwd: &Path,
     env: Env<'_>,
+    api_base: &str,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
+    if let Some((command, rest)) = argv.split_first()
+        && command == "fetch"
+    {
+        return match fetch(rest, cwd, env, api_base) {
+            Ok((issue, shown)) => {
+                let _ = writeln!(stdout, "fetched the ancestors of #{issue} into {shown}");
+                Ok(Verdict::Clean)
+            }
+            Err(stop) => {
+                let _ = writeln!(stderr, "ancestor-decisions: {stop}");
+                Err(stop)
+            }
+        };
+    }
     let output = cwd.join(OUTPUT);
     match remove(&output).and_then(|()| assemble(argv, cwd, env, &output)) {
         Ok((issue, count)) => {
@@ -130,6 +196,253 @@ pub fn run(
         }
     }
 }
+
+// --- fetch ------------------------------------------------------------------
+
+/// `fetch` with the arguments after it: the issue and DIR as given, once the responses are in
+/// place.
+fn fetch(argv: &[OsString], cwd: &Path, env: Env<'_>, api_base: &str) -> Result<(u64, String)> {
+    let flags = plan_args::parse(argv, &FETCH_SPEC)?;
+    let repo = flags.required("--repo");
+    let (owner, name) = split_repo(repo).map_err(unusable)?;
+    let issue = flags
+        .required("--issue")
+        .parse::<u64>()
+        .map_err(|_| unusable(format!("--issue is out of range; {USAGE}")))?;
+    let shown = flags.get("--out").unwrap_or(RESPONSES).to_owned();
+    let out = cwd.join(&shown);
+    if Path::new(&shown).file_name().is_none() {
+        return Err(unusable(format!("--out must name a directory: {shown}")));
+    }
+    let token = read_token(env).map_err(unusable)?;
+    let reads = reads(api_base, owner, name).map_err(unusable)?;
+    let parent = out
+        .parent()
+        .ok_or_else(|| unusable(format!("--out must name a directory: {shown}")))?;
+    let dir_name = out
+        .file_name()
+        .ok_or_else(|| unusable(format!("--out must name a directory: {shown}")))?
+        .to_string_lossy()
+        .into_owned();
+    let tmp = fs::create_dir_all(parent)
+        .and_then(|()| {
+            tempfile::Builder::new()
+                .prefix(&format!("{dir_name}.tmp-"))
+                .tempdir_in(parent)
+        })
+        .map_err(|error| {
+            unusable(format!(
+                "cannot create a temporary directory next to {shown}: {error}"
+            ))
+        })?;
+    let store = Store { dir: tmp.path() };
+    runtime()
+        .map_err(unusable)?
+        .block_on(fetch_into(&store, &reads, &token, issue))?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))
+        .map_err(|error| unusable(format!("cannot open up {}: {error}", tmp.path().display())))?;
+    replace_dir(tmp, &out, &dir_name, &shown)?;
+    Ok((issue, shown))
+}
+
+/// The temporary directory the responses are saved in.
+struct Store<'a> {
+    dir: &'a Path,
+}
+
+impl Store<'_> {
+    /// Saves `value` as `name`, as `serde_json` writes it plus a final newline, in a new file,
+    /// and returns the text saved.
+    fn save(&self, name: &str, value: &serde_json::Value) -> Result<String> {
+        let text = format!("{value}\n");
+        self.save_text(name, &text)?;
+        Ok(text)
+    }
+
+    /// Saves `text` as `name` in a new file.
+    fn save_text(&self, name: &str, text: &str) -> Result<()> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.dir.join(name))
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .map_err(|error| unusable(format!("cannot save {name}: {error}")))
+    }
+}
+
+/// A failed read, as one line.
+fn read_failed(what: &str, error: &ReadError) -> Unusable {
+    unusable(format!("{what}: {error}"))
+}
+
+/// Saves every response assemble reads for `issue` in `store`.
+async fn fetch_into(
+    store: &Store<'_>,
+    reads: &GitHubReads,
+    token: &Token,
+    issue: u64,
+) -> Result<()> {
+    let mut chain = Vec::new();
+    let mut seen = HashSet::from([issue]);
+    let mut current = issue;
+    while let Some(parent) = reads
+        .read_parent_reply(token, IssueNumber(current))
+        .await
+        .map_err(|error| read_failed(&format!("the parent of #{current}"), &error))?
+    {
+        let number = parent
+            .get("number")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|number| *number > 0)
+            .ok_or_else(|| unusable(format!("the parent of #{current} has no issue number")))?;
+        if seen.contains(&number) {
+            return Err(unusable(format!(
+                "the parent chain of #{issue} loops at #{number}"
+            )));
+        }
+        if chain.len() >= MAX_ANCESTORS {
+            return Err(unusable(format!(
+                "#{issue} has more than {MAX_ANCESTORS} ancestors"
+            )));
+        }
+        store.save(&format!("parent-of-{current}.json"), &parent)?;
+        seen.insert(number);
+        chain.push(number);
+        current = number;
+    }
+    let mut authors = BTreeMap::new();
+    for &number in &chain {
+        let data = reads
+            .read_issue_reply(token, IssueNumber(number))
+            .await
+            .map_err(|error| read_failed(&format!("issue #{number}"), &error))?;
+        if data.get("number").and_then(serde_json::Value::as_u64) != Some(number) {
+            return Err(unusable(format!(
+                "the reply for issue #{number} is not issue #{number}"
+            )));
+        }
+        let saved = store.save(&format!("issue-{number}.json"), &data)?;
+        let edited = reads
+            .read_body_edited_reply(token, IssueNumber(number))
+            .await
+            .map_err(|error| read_failed(&format!("the lastEditedAt of #{number}"), &error))?;
+        store.save(&format!("edited-{number}.json"), &edited)?;
+        let read_back = json::read(&saved)
+            .map_err(|error| unusable(format!("issue-{number}.json is not JSON: {error}")))?;
+        if let Some(login) = person(get(&read_back, "user")) {
+            if !is_login(login) {
+                return Err(unusable(format!(
+                    "#{number}'s author is not a valid login: {}",
+                    repr_str(login)
+                )));
+            }
+            authors
+                .entry(lower(login))
+                .or_insert_with(|| login.to_owned());
+        }
+        comment_pages(store, reads, token, number).await?;
+    }
+    for (folded, login) in &authors {
+        let name = format!("permission-{folded}.json");
+        match reads
+            .read_permission_reply(token, &Login(login.clone()))
+            .await
+            .map_err(|error| read_failed(&format!("the permission of {login}"), &error))?
+        {
+            Some(permission) => store.save(&name, &permission).map(drop)?,
+            None => store.save_text(&name, "null\n")?,
+        }
+    }
+    let request = Json::Object(vec![
+        ("issue".to_owned(), Json::UInt(issue)),
+        (
+            "ancestors".to_owned(),
+            Json::Array(chain.iter().copied().map(Json::UInt).collect()),
+        ),
+        ("fetched_at".to_owned(), Json::String(now_utc())),
+    ]);
+    store.save_text("request.json", &json::to_file_text(&request, Style::DISK))
+}
+
+/// Saves the comment pages of `number` from 1, up to the first with fewer than a full page.
+async fn comment_pages(
+    store: &Store<'_>,
+    reads: &GitHubReads,
+    token: &Token,
+    number: u64,
+) -> Result<()> {
+    for page in 1..=MAX_PAGES {
+        let data = reads
+            .read_comments_page_reply(token, IssueNumber(number), page)
+            .await
+            .map_err(|error| read_failed(&format!("comments of #{number} page {page}"), &error))?;
+        store.save(&format!("comments-{number}.{page}.json"), &data)?;
+        if data.as_array().map_or(0, Vec::len) < PER_PAGE {
+            return Ok(());
+        }
+    }
+    Err(unusable(format!(
+        "comments of #{number}: more than {MAX_PAGES} pages"
+    )))
+}
+
+/// Whether `login` is a GitHub login of `[A-Za-z0-9-]`, not empty.
+fn is_login(login: &str) -> bool {
+    !login.is_empty()
+        && login
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Now, as `YYYY-MM-DDTHH:MM:SSZ`.
+fn now_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    format_utc_seconds(secs)
+}
+
+/// Renames `tmp` onto `out`, named `name` and shown as `shown`. An existing `out` is moved
+/// into a `<name>.old-*` directory beside it first, restored if the rename fails, and removed
+/// once it succeeds; one that is a symbolic link or not a directory is refused. On a failure
+/// `tmp` is removed with its contents.
+fn replace_dir(tmp: tempfile::TempDir, out: &Path, name: &str, shown: &str) -> Result<()> {
+    let moved = |error: std::io::Error| {
+        unusable(format!("cannot move the responses onto {shown}: {error}"))
+    };
+    match fs::symlink_metadata(out) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            fs::rename(tmp.path(), out).map_err(moved)?;
+            let _ = tmp.keep();
+            return Ok(());
+        }
+        Err(error) => return Err(moved(error)),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(unusable(format!("{shown} exists and is not a directory")));
+        }
+        Ok(_) => {}
+    }
+    let parent = out.parent().unwrap_or(Path::new("."));
+    let old = tempfile::Builder::new()
+        .prefix(&format!("{name}.old-"))
+        .tempdir_in(parent)
+        .map_err(moved)?;
+    let previous = old.path().join("previous");
+    fs::rename(out, &previous).map_err(moved)?;
+    if let Err(error) = fs::rename(tmp.path(), out) {
+        return Err(match fs::rename(&previous, out) {
+            Ok(()) => moved(error),
+            Err(restore) => unusable(format!(
+                "cannot move the responses onto {shown}: {error}; cannot restore it: {restore}"
+            )),
+        });
+    }
+    let _ = tmp.keep();
+    drop(old);
+    Ok(())
+}
+
+// --- assemble ---------------------------------------------------------------
 
 /// Removes `path`; a missing file is fine.
 fn remove(path: &Path) -> Result<()> {

@@ -269,12 +269,13 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Write the decisions recorded on an issue's ancestors to .mintswarm/job/inputs/ancestors.md
-    /// from saved GitHub responses: the port of `github/ancestor-decisions.py assemble`
+    /// Save the GitHub responses on an issue's ancestors (fetch), or write the decisions they
+    /// record to .mintswarm/job/inputs/ancestors.md (assemble): the port of
+    /// `github/ancestor-decisions.py`
     #[command(
         name = "ancestor-decisions",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base COMMIT"
+        override_usage = "mintswarm-runner tool ancestor-decisions fetch --repo OWNER/NAME --issue N [--out DIR]\n       mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base COMMIT"
     )]
     AncestorDecisions {
         /// The tool's arguments, checked by the tool itself
@@ -600,6 +601,7 @@ fn main() -> ExitCode {
                 &argv,
                 &cwd,
                 &|name| std::env::var_os(name),
+                GITHUB_API,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )

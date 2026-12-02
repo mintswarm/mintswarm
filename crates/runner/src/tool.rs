@@ -50,9 +50,9 @@
 //! Pipeline state and sets the issue's state to `in review`, and replaces the session's ship
 //! wrapper.
 //!
-//! [`ancestor_decisions`] is the port of `github/ancestor-decisions.py assemble`: it writes the
-//! decisions recorded on an issue's ancestors from GitHub responses already saved, and is checked
-//! by `rust-test` rather than a self-test.
+//! [`ancestor_decisions`] is the port of `github/ancestor-decisions.py`: `fetch` saves the GitHub
+//! responses on an issue's ancestors with `MSW_TOKEN`, and `assemble` writes the decisions they
+//! record. It is checked by `rust-test` rather than a self-test.
 //!
 //! [`render_agents`] is the port of `render-agents.py`: it writes the Claude agents from the
 //! stages, or reports their drift, in the format `check sync` checks. [`size`] is the port of

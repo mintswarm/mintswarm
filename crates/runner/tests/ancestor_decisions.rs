@@ -24,7 +24,7 @@
 //! - assemble failures, a malformed config: `malformed_config_exits_2_and_leaves_no_file`
 //! - assemble failures, a stale ancestors.md is removed: `stale_output_removed_even_on_bad_arguments`
 //! - assemble writes nothing but ancestors.md: `writes_nothing_but_ancestors_md`
-//! - bad arguments exit 2: `bad_arguments_and_fetch_exit_2`
+//! - bad arguments exit 2: `bad_arguments_exit_2`
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -1313,7 +1313,6 @@ fn stale_output_removed_even_on_bad_arguments() {
     fixture.put(&World::default());
     for args in [
         &[][..],
-        &["fetch", "--issue", "568"][..],
         &["assemble"][..],
         &["assemble", "--issue", "0"][..],
     ] {
@@ -1372,7 +1371,7 @@ fn writes_nothing_but_ancestors_md() {
 }
 
 #[test]
-fn bad_arguments_and_fetch_exit_2() {
+fn bad_arguments_exit_2() {
     let fixture = Fixture::new();
     fixture.put(&World::default());
     let responses = fixture.responses().display().to_string();
@@ -1380,7 +1379,6 @@ fn bad_arguments_and_fetch_exit_2() {
     let cases: Vec<Vec<&str>> = vec![
         vec![],
         vec!["nothing"],
-        vec!["fetch", "--issue", "568"],
         vec!["assemble", "--responses", &responses, "--issue", "568"],
         vec![
             "assemble",

@@ -1,6 +1,7 @@
 //! The helpers the tracker tools share: the token from [`TOKEN_VAR`], the `OWNER/NAME` split,
-//! the runtime of one tool run and the reads a tracker write needs. [`super::artefact`],
-//! [`super::pr`], [`super::field`] and [`super::glossary`] use them.
+//! the runtime of one tool run and the reads a tracker tool needs, whether it writes or only
+//! reads. [`super::artefact`], [`super::pr`], [`super::field`], [`super::glossary`] and
+//! [`super::ancestor_decisions`] use them.
 
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{GitHubReads, Kinds, Token};
@@ -10,7 +11,7 @@ use super::run_gates::Env;
 /// The variable the token is read from.
 pub const TOKEN_VAR: &str = "MSW_TOKEN";
 
-/// The bot login the reads are built with; no tracker write's reads use it.
+/// The bot login the reads are built with; no tracker tool's reads use it.
 const UNUSED_BOT: &str = "mintswarm-runner-tool";
 
 /// `OWNER/NAME` as its owner and name.
@@ -27,7 +28,9 @@ pub(crate) fn read_token(env: Env<'_>) -> Result<Token, String> {
         .filter(|value| !value.is_empty())
         .map(|value| Token::new(value, 0))
         .ok_or_else(|| {
-            format!("{TOKEN_VAR} holds no token: the runner requests one before it writes")
+            format!(
+                "{TOKEN_VAR} holds no token: the runner requests one before a tool reaches GitHub"
+            )
         })
 }
 
@@ -39,8 +42,8 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("cannot start the runtime: {e}"))
 }
 
-/// The reads a tracker write needs, of `owner/name` on `api_base`, with fixed issue kinds,
-/// trusted logins and bot login, which the tracker writes' reads do not use.
+/// The reads a tracker tool needs, of `owner/name` on `api_base`, with fixed issue kinds,
+/// trusted logins and bot login, which no tracker tool's reads use.
 pub(crate) fn reads(api_base: &str, owner: &str, name: &str) -> Result<GitHubReads, String> {
     GitHubReads::new(
         api_base,
