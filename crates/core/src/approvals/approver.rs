@@ -1,5 +1,6 @@
 //! The reads behind who approves (design B4, Q11): the tracker issue's owner, whether a sender
-//! is its approver, and whether a pull request's approvals cover its CODEOWNERS approval groups.
+//! is its approver, and whether a pull request's approvals cover its CODEOWNERS approval groups;
+//! and the one owner assignment every wait on the owner makes.
 //!
 //! The owner is the tracker issue's owner, as [`mintswarm_rules::approver`] defines it, not the
 //! owner of a work item: owning a work item gives no right to approve it. This module reads
@@ -10,7 +11,9 @@ use std::collections::BTreeMap;
 use mintswarm_domain::approval::{self, ApprovalGroup};
 use mintswarm_domain::codeowners::{self, LineError};
 use mintswarm_domain::ids::{PrNumber, RevId};
-use mintswarm_domain::tracker::{CodeOwners, Collaborators, Issue, Login, is_bot};
+use mintswarm_domain::tracker::{
+    AssignmentReason, Assignments, CodeOwners, Collaborators, Issue, Login, is_bot,
+};
 use mintswarm_rules::approver::{
     self as rule, Approver, Cover, NotApprover, OwnerError, OwnerStep, OwnerWalk,
 };
@@ -46,6 +49,43 @@ pub async fn issue_owner<T: Collaborators>(
             }
         }
     }
+}
+
+/// Whether a wait for `reason` is a wait on the issue's owner: `plan`, `design`,
+/// `decomposition`, `needs_input`, `external_steps` and `escalation`. A `pr` or `merge` wait
+/// is on the code owners instead.
+pub fn owner_reason(reason: AssignmentReason) -> bool {
+    match reason {
+        AssignmentReason::Plan
+        | AssignmentReason::Design
+        | AssignmentReason::Decomposition
+        | AssignmentReason::NeedsInput
+        | AssignmentReason::ExternalSteps
+        | AssignmentReason::Escalation => true,
+        AssignmentReason::Pr | AssignmentReason::Merge => false,
+    }
+}
+
+/// Assigns `issue` to its owner for a wait of `reason`, and gives the owner.
+///
+/// The owner is `owner` when the caller already read it, or else read with [`issue_owner`];
+/// with no owner, no one is assigned. Callers pass owner reasons only, those for which
+/// [`owner_reason`] holds: a `pr` or `merge` wait waits on the code owners, not on the owner.
+pub async fn assign_owner<T: Collaborators + Assignments>(
+    tracker: &T,
+    issue: &Issue,
+    owner: Option<Login>,
+    reason: AssignmentReason,
+) -> Result<Login, ApproverError<T::Error>> {
+    let owner = match owner {
+        Some(owner) => owner,
+        None => issue_owner(tracker, issue).await?,
+    };
+    tracker
+        .assign(issue.number.clone(), vec![owner.clone()], reason)
+        .await
+        .map_err(ApproverError::Tracker)?;
+    Ok(owner)
 }
 
 /// Whether `sender`, a bot when `sender_is_bot`, is the approver of `issue`: the inner result

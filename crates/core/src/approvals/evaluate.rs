@@ -49,7 +49,7 @@ use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::render::decision::Ruling;
 use serde_json::{Value, json};
 
-use super::approver::{ApproverError, issue_owner};
+use super::approver::{self, ApproverError, issue_owner};
 use super::judge::{self, Approver, Facts, Judged, Verdict, latest_package, needs_approver};
 use super::trigger::{ApprovalCause, Sender};
 use super::write::{self, Decided, Effects, target_of};
@@ -245,8 +245,7 @@ async fn assign_owner<T: Collaborators + Assignments>(
         effects.failures.push("no owner to assign".to_owned());
         return Ok(());
     };
-    tracker
-        .assign(issue.number.clone(), vec![owner], reason_of(kind))
+    approver::assign_owner(tracker, issue, Some(owner), reason_of(kind))
         .await
         .map_err(|error| format!("assignment: {error}"))?;
     effects.wrote.push("assign");

@@ -1,14 +1,17 @@
 //! The approver reads through the in-memory tracker: the owner walk over the ported
-//! `assign-approvers.py` cases, the approver check, and the CODEOWNERS approval-group cover at a
-//! pinned base.
+//! `assign-approvers.py` cases, the approver check, the owner assignment for every owner wait,
+//! and the CODEOWNERS approval-group cover at a pinned base.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
-use mintswarm_core::approvals::approver::{ApproverError, issue_approver, issue_owner, pr_cover};
+use mintswarm_core::approvals::approver::{
+    ApproverError, assign_owner, issue_approver, issue_owner, owner_reason, pr_cover,
+};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
-    ChangedFile, Issue, Issues, Link, LinkKind, Login, PullDetail, RepoRole, is_bot,
+    AssignmentReason, ChangedFile, Issue, Issues, Link, LinkKind, Login, PullDetail, RepoRole,
+    is_bot,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::approver::{Approver, NotApprover, OwnerError};
@@ -171,6 +174,96 @@ async fn the_approver_is_the_owner_with_write_access_and_no_bot() {
             Err(NotApprover::NoWriteAccess(role)),
             "{name}"
         );
+    }
+}
+
+/// Every assignment reason that waits on the issue's owner.
+const OWNER_REASONS: [AssignmentReason; 6] = [
+    AssignmentReason::Plan,
+    AssignmentReason::Design,
+    AssignmentReason::Decomposition,
+    AssignmentReason::NeedsInput,
+    AssignmentReason::ExternalSteps,
+    AssignmentReason::Escalation,
+];
+
+/// A fake holding a person-filed issue (81, by alice), and a bot-filed one (82) whose parent
+/// (83) is bot-filed too and whose grandparent (84) carol filed.
+fn owned_chain() -> FakeTracker {
+    let fake = FakeTracker::new(login(BOT));
+    fake.add_issue(issue(81, "alice", false));
+    fake.add_issue(issue(82, BOT, true));
+    fake.add_issue(issue(83, BOT, true));
+    fake.add_issue(issue(84, "carol", false));
+    for (child, parent) in [(82, 83), (83, 84)] {
+        fake.set_links(
+            &IssueNumber(child),
+            vec![Link {
+                kind: LinkKind::Parent,
+                number: parent,
+            }],
+        );
+    }
+    fake
+}
+
+#[tokio::test]
+async fn every_owner_reason_assigns_exactly_the_issue_owner() {
+    for reason in OWNER_REASONS {
+        for number in [81, 82] {
+            let fake = owned_chain();
+            let filed = fake
+                .read_issue(IssueNumber(number), None)
+                .await
+                .unwrap()
+                .issue;
+            let owner = issue_owner(&fake, &filed).await.unwrap();
+            let assigned = assign_owner(&fake, &filed, None, reason).await.unwrap();
+            assert_eq!(assigned, owner, "#{number} {reason:?}");
+            assert_eq!(
+                fake.assignees(&IssueNumber(number)),
+                vec![owner],
+                "#{number} {reason:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_given_owner_is_assigned_without_reading_the_parent_chain() {
+    let fake = owned_chain();
+    let filed = fake.read_issue(IssueNumber(82), None).await.unwrap().issue;
+    let assigned = assign_owner(&fake, &filed, Some(login("carol")), AssignmentReason::Plan)
+        .await
+        .unwrap();
+    assert_eq!(assigned, login("carol"));
+    assert_eq!(fake.parent_reads(), 0);
+    assert_eq!(fake.assignees(&IssueNumber(82)), vec![login("carol")]);
+}
+
+#[tokio::test]
+async fn no_person_filed_ancestor_assigns_no_one() {
+    let fake = FakeTracker::new(login(BOT));
+    fake.add_issue(issue(90, BOT, true));
+    let filed = fake.read_issue(IssueNumber(90), None).await.unwrap().issue;
+    for reason in OWNER_REASONS {
+        let got = assign_owner(&fake, &filed, None, reason).await;
+        assert!(
+            matches!(got, Err(ApproverError::Owner(_))),
+            "{reason:?}: {got:?}"
+        );
+    }
+    assert!(fake.assignees(&IssueNumber(90)).is_empty());
+    assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+}
+
+#[test]
+fn only_pr_and_merge_are_not_owner_reasons() {
+    for reason in OWNER_REASONS {
+        assert!(owner_reason(reason), "{reason:?}");
+    }
+    for reason in [AssignmentReason::Pr, AssignmentReason::Merge] {
+        assert!(!owner_reason(reason), "{reason:?}");
     }
 }
 

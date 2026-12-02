@@ -394,9 +394,8 @@ impl<T: InstallationTokens> Comments for GitHubTracker<T> {
 }
 
 impl<T: InstallationTokens> Assignments for GitHubTracker<T> {
-    /// Assigns the logins of `who` that `issue` is not assigned to yet, compared ASCII
-    /// case-insensitively, and sends nothing when there are none. A login GitHub's answer leaves
-    /// out is [`GitHubTrackerError::AssigneesUnchanged`].
+    /// Assigns the logins of `who` that `issue` is not assigned to yet, as [`assign_missing`]
+    /// does.
     async fn assign(
         &self,
         issue: IssueNumber,
@@ -404,55 +403,80 @@ impl<T: InstallationTokens> Assignments for GitHubTracker<T> {
         _reason: AssignmentReason,
     ) -> Result<(), Self::Error> {
         let token = self.token().await?;
-        let current = self
-            .clients
-            .reads
-            .read_assignees(&token, issue.clone())
-            .await?;
-        let mut todo: Vec<Login> = Vec::new();
-        for login in who {
-            if !contains(&current, &login) && !contains(&todo, &login) {
-                todo.push(login);
-            }
-        }
-        if todo.is_empty() {
-            return Ok(());
-        }
-        let answer = self
-            .clients
-            .writes
-            .add_assignees(&token, issue, &todo)
-            .await?;
-        let missing: Vec<Login> = todo
-            .into_iter()
-            .filter(|login| !contains(&answer, login))
-            .collect();
-        unchanged(missing)
+        assign_missing(
+            &self.clients.reads,
+            &self.clients.writes,
+            &token,
+            issue,
+            who,
+        )
+        .await
     }
 
-    /// Removes the assignees [`releasable`] names from `issue`'s assignees and `assigned`
-    /// events with the plane's own logins, and sends nothing when there are none. A login
-    /// GitHub's answer still shows is [`GitHubTrackerError::AssigneesUnchanged`].
+    /// Removes the assignees the plane's own logins made, as [`release_own`] does.
     async fn release(&self, issue: IssueNumber) -> Result<(), Self::Error> {
         let token = self.token().await?;
-        let reads = &self.clients.reads;
-        let current = reads.read_assignees(&token, issue.clone()).await?;
-        let events = reads.read_assigned_events(&token, issue.clone()).await?;
-        let mine = releasable(&current, &events, &self.own_logins);
-        if mine.is_empty() {
-            return Ok(());
-        }
-        let answer = self
-            .clients
-            .writes
-            .remove_assignees(&token, issue, &mine)
-            .await?;
-        let left: Vec<Login> = mine
-            .into_iter()
-            .filter(|login| contains(&answer, login))
-            .collect();
-        unchanged(left)
+        release_own(
+            &self.clients.reads,
+            &self.clients.writes,
+            &token,
+            issue,
+            &self.own_logins,
+        )
+        .await
     }
+}
+
+/// Assigns the logins of `who` that `issue` is not assigned to yet, compared ASCII
+/// case-insensitively, with `token`, and sends nothing when there are none. A login GitHub's
+/// answer leaves out is [`GitHubTrackerError::AssigneesUnchanged`].
+pub(crate) async fn assign_missing(
+    reads: &GitHubReads,
+    writes: &IssueWrites,
+    token: &Token,
+    issue: IssueNumber,
+    who: Vec<Login>,
+) -> Result<(), GitHubTrackerError> {
+    let current = reads.read_assignees(token, issue.clone()).await?;
+    let mut todo: Vec<Login> = Vec::new();
+    for login in who {
+        if !contains(&current, &login) && !contains(&todo, &login) {
+            todo.push(login);
+        }
+    }
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let answer = writes.add_assignees(token, issue, &todo).await?;
+    let missing: Vec<Login> = todo
+        .into_iter()
+        .filter(|login| !contains(&answer, login))
+        .collect();
+    unchanged(missing)
+}
+
+/// Removes the assignees [`releasable`] names from `issue`'s assignees and `assigned` events
+/// with `own` as the plane's own logins, with `token`, and sends nothing when there are none. A
+/// login GitHub's answer still shows is [`GitHubTrackerError::AssigneesUnchanged`].
+pub(crate) async fn release_own(
+    reads: &GitHubReads,
+    writes: &IssueWrites,
+    token: &Token,
+    issue: IssueNumber,
+    own: &[Login],
+) -> Result<(), GitHubTrackerError> {
+    let current = reads.read_assignees(token, issue.clone()).await?;
+    let events = reads.read_assigned_events(token, issue.clone()).await?;
+    let mine = releasable(&current, &events, own);
+    if mine.is_empty() {
+        return Ok(());
+    }
+    let answer = writes.remove_assignees(token, issue, &mine).await?;
+    let left: Vec<Login> = mine
+        .into_iter()
+        .filter(|login| contains(&answer, login))
+        .collect();
+    unchanged(left)
 }
 
 impl<T: InstallationTokens> ArtifactReads for GitHubTracker<T> {
