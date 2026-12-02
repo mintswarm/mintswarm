@@ -13,7 +13,8 @@
 //! path.
 //!
 //! The stage settings sit under `pipeline`, which holds two kinds of key: the shared keys
-//! `agent`, `clear`, `reviewers`, `non_production` and `retries`, owned by no stage, and one
+//! `agent`, `clear`, `reviewers`, `non_production`, `retries` and `deadmission_grace_seconds`,
+//! owned by no stage, and one
 //! optional block per [`Stage`], keyed by [`Stage::name`]. A block is a mapping or null, null
 //! reading as an empty block that is present. Each block allows `agent`, which falls back key by
 //! key to `pipeline.agent`, and the stage's own keys, which `block_keys` gives:
@@ -45,6 +46,17 @@
 //! integer of 1 or more, and `backoff_seconds`, a non-negative integer; each key it lacks, or the
 //! whole of it when absent or null, falls back to [`Retries::default`], 3 attempts and 30
 //! seconds. Its resolved pair applies to every job kind until a stage block may override it.
+//!
+//! The `pipeline.deadmission_grace_seconds` check is the loader's own too: a non-negative integer
+//! of seconds, the de-admission grace, [`DEFAULT_DEADMISSION_GRACE`] (600 seconds) when absent.
+//! Null, a negative number, a fraction, a string or a bool is refused at the key's path.
+//!
+//! The `tracker.kinds` check is the loader's own as well, and builds the [`Kinds`] an issue's kind
+//! is resolved through. `source` is `issue_types` or `labels`, `issue_types` when absent. Each of
+//! `design`, `plan` and `implementation` is optional, and an absent entry leaves that kind
+//! unmapped, so no issue resolves to it. A present entry is a mapping holding only the source's
+//! key, `issue_type` or `label`, as a string: the other key is an unknown key, and a missing one is
+//! refused as missing. An absent `tracker.kinds` maps no kind, read from issue types.
 //!
 //! The `pipeline.gates.run` and `pipeline.gates.run_all` checks below are the loader's own: no
 //! dogfood floor refuses them on load. The loader refuses:
@@ -91,6 +103,7 @@
 //! generated. What needs the imported packs themselves is checked by `crates/tenets`.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 pub use mintswarm_domain::records::Mode;
 
@@ -100,7 +113,7 @@ use mintswarm_domain::field::{
 use mintswarm_domain::queue::{Retries, RetrySettings};
 use mintswarm_domain::role::{Role, RoleDescriptor, roles};
 use mintswarm_domain::tenets::{Conventions, Profile, Settings, Source};
-use mintswarm_domain::tracker::Login;
+use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use serde_json::{Map, Value};
 
 use crate::activity::check_activity;
@@ -270,6 +283,7 @@ pub struct RepoConfig {
     review_max_rounds: Option<u64>,
     review_clear: ReviewClear,
     retries: Retries,
+    deadmission_grace: Duration,
     gates_summary: GatesSummary,
     formatters: Vec<Formatter>,
     gates: Vec<RunGate>,
@@ -277,6 +291,7 @@ pub struct RepoConfig {
     crate_inputs: BTreeMap<String, Vec<String>>,
     toolchain: Vec<String>,
     trust: Trust,
+    kinds: Kinds,
     state: Option<StateSettings>,
     short_title: Option<FieldSource>,
     actions: ActionTable,
@@ -317,7 +332,16 @@ const DEFAULT_GATE_TIMEOUT_S: u64 = 1800;
 /// The report formats with a built-in converter, besides `ctrf`.
 const BUILT_IN_FORMATS: [&str; 1] = ["junit"];
 /// The `pipeline` keys owned by no stage. No [`Stage`] is named after one of them.
-const SHARED_KEYS: [&str; 5] = ["agent", "clear", "reviewers", "non_production", "retries"];
+const SHARED_KEYS: [&str; 6] = [
+    "agent",
+    "clear",
+    "reviewers",
+    "non_production",
+    "retries",
+    "deadmission_grace_seconds",
+];
+/// `pipeline.deadmission_grace_seconds` when absent: 600 seconds.
+pub const DEFAULT_DEADMISSION_GRACE: Duration = Duration::from_secs(600);
 /// The keys of an agent choice, `pipeline.agent` and each block's `agent`.
 const AGENT_KEYS: [&str; 3] = ["harness", "model", "effort"];
 
@@ -393,6 +417,7 @@ impl RepoConfig {
         )?;
         let Tracker {
             trust,
+            kinds,
             state,
             short_title,
             actions,
@@ -441,6 +466,15 @@ impl RepoConfig {
         let (review_max_rounds, review_clear) =
             check_review(pipeline, &pipeline_path, block(Stage::Review))?;
         let retries = check_retries(pipeline.get("retries"), &pipeline_path.key("retries"))?;
+        let deadmission_grace = match pipeline.get("deadmission_grace_seconds") {
+            None => DEFAULT_DEADMISSION_GRACE,
+            Some(value) => Duration::from_secs(bounded(
+                value,
+                &pipeline_path.key("deadmission_grace_seconds"),
+                0,
+                None,
+            )?),
+        };
         let Gates {
             summary: gates_summary,
             formatters,
@@ -461,6 +495,7 @@ impl RepoConfig {
             review_max_rounds,
             review_clear,
             retries,
+            deadmission_grace,
             gates_summary,
             formatters,
             gates,
@@ -468,6 +503,7 @@ impl RepoConfig {
             crate_inputs,
             toolchain,
             trust,
+            kinds,
             state,
             short_title,
             actions,
@@ -535,6 +571,12 @@ impl RepoConfig {
         self.retries
     }
 
+    /// `pipeline.deadmission_grace_seconds`, the de-admission grace;
+    /// [`DEFAULT_DEADMISSION_GRACE`] when absent.
+    pub fn deadmission_grace(&self) -> Duration {
+        self.deadmission_grace
+    }
+
     /// The retry settings of every job kind: [`RepoConfig::retries`] as the default, with no
     /// per-kind overrides.
     pub fn retry_settings(&self) -> RetrySettings {
@@ -583,6 +625,11 @@ impl RepoConfig {
     /// `tracker.ingest`, trusting nothing when absent.
     pub fn trust(&self) -> &Trust {
         &self.trust
+    }
+
+    /// `tracker.kinds`, mapping no kind, read from issue types, when absent.
+    pub fn kinds(&self) -> &Kinds {
+        &self.kinds
     }
 
     /// `tracker.state`, `None` when it is absent.
@@ -772,12 +819,24 @@ fn check_metrics(value: Option<&Value>, path: &Path) -> Result<Vec<ActivityRule>
 }
 
 /// What `tracker` gives the typed config; every part is empty when `tracker` is absent.
-#[derive(Default)]
 struct Tracker {
     trust: Trust,
+    kinds: Kinds,
     state: Option<StateSettings>,
     short_title: Option<FieldSource>,
     actions: ActionTable,
+}
+
+impl Default for Tracker {
+    fn default() -> Self {
+        Self {
+            trust: Trust::default(),
+            kinds: Kinds::issue_types([]),
+            state: None,
+            short_title: None,
+            actions: ActionTable::default(),
+        }
+    }
 }
 
 fn check_tracker(
@@ -805,22 +864,10 @@ fn check_tracker(
     if let Some(kind) = tracker.get("kind") {
         string(kind, &path.key("kind"))?;
     }
-    if let Some(kinds) = tracker.get("kinds") {
-        let kinds_path = path.key("kinds");
-        let map = mapping(kinds, &kinds_path)?;
-        known(
-            map,
-            &kinds_path,
-            &["source", "design", "plan", "implementation"],
-        )?;
-        for (key, value) in map {
-            if key == "source" {
-                string(value, &kinds_path.key(key))?;
-            } else {
-                strings_only(value, &kinds_path.key(key), &["issue_type", "label"], &[])?;
-            }
-        }
-    }
+    let kinds = match tracker.get("kinds") {
+        Some(kinds) => check_kinds(kinds, &path.key("kinds"))?,
+        None => Kinds::issue_types([]),
+    };
     if let Some(components) = tracker.get("components") {
         strings_only(
             components,
@@ -855,9 +902,57 @@ fn check_tracker(
     };
     Ok(Tracker {
         trust,
+        kinds,
         state,
         short_title,
         actions,
+    })
+}
+
+/// `tracker.kinds`, built into a [`Kinds`]. A missing `source` reads as `issue_types`; a missing
+/// kind entry leaves that kind unmapped.
+fn check_kinds(value: &Value, path: &Path) -> Result<Kinds, Error> {
+    let map = mapping(value, path)?;
+    known(map, path, &["source", "design", "plan", "implementation"])?;
+    let labels = match map.get("source") {
+        None => false,
+        Some(source) => {
+            let source_path = path.key("source");
+            match string(source, &source_path)? {
+                "issue_types" => false,
+                "labels" => true,
+                other => {
+                    return Err(Error::schema(
+                        &source_path,
+                        format!("must be issue_types or labels, not {other}"),
+                    ));
+                }
+            }
+        }
+    };
+    let name_key = if labels { "label" } else { "issue_type" };
+    let mut names = Vec::new();
+    for (key, kind) in [
+        ("design", IssueType::Design),
+        ("plan", IssueType::Plan),
+        ("implementation", IssueType::Implementation),
+    ] {
+        let Some(entry) = map.get(key) else {
+            continue;
+        };
+        let entry_path = path.key(key);
+        let entry = mapping(entry, &entry_path)?;
+        known(entry, &entry_path, &[name_key])?;
+        let name_path = entry_path.key(name_key);
+        let name = entry
+            .get(name_key)
+            .ok_or_else(|| Error::schema(&name_path, "is missing"))?;
+        names.push((kind, string(name, &name_path)?.to_owned()));
+    }
+    Ok(if labels {
+        Kinds::labels(names)
+    } else {
+        Kinds::issue_types(names)
     })
 }
 
