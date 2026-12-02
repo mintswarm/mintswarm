@@ -8,12 +8,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::builder::RangedU64ValueParser;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use mintswarm_config::{PlaneConfig, load_plane_config};
+use mintswarm_core::mint::{MintSource, Role};
 use mintswarm_core::watch::{Retention, WatchError};
 use mintswarm_core::{migrations, plane};
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::KeyStore;
+use mintswarm_github::{GITHUB_API, KeyStore, KeyStoreEnv, RetryPolicy, Tools};
 use mintswarm_server::check;
 use mintswarm_server::serve::{self, ServeSettings};
+use mintswarm_server::token;
 use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
     Limits, PATH, Receiver, SecretSource, Stopped,
@@ -41,6 +43,10 @@ enum Command {
     /// Check the plane's live files given as arguments: findings on stdout and exit 1, none and
     /// exit 0, unusable input exit 2
     Check(CheckArgs),
+    /// Mint an installation token for one repository, narrowed to the permissions given, and
+    /// print it alone on stdout: exit 0 with the token, 2 when refused before GitHub is reached,
+    /// 1 when reaching GitHub fails or GitHub refuses
+    Token(TokenArgs),
 }
 
 /// The default path of the plane's settings, in the current directory.
@@ -152,6 +158,38 @@ struct CheckArgs {
         conflicts_with_all = ["config", "keeper_manifest", "authentication", "metrics"]
     )]
     write: bool,
+}
+
+/// The `token` options.
+#[derive(Debug, Args)]
+struct TokenArgs {
+    /// The App to mint as: the bee (MSW_APP_CONFIG) or the keeper (MSW_KEEPER_CONFIG), which is
+    /// refused the bee's config
+    #[arg(long, value_enum)]
+    role: RoleArg,
+    /// The one repository the token is for
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The permissions, as a JSON object of names to "read" or "write", such as
+    /// '{"contents":"write","issues":"read"}'
+    #[arg(long, value_name = "JSON")]
+    permissions: String,
+}
+
+/// The Apps a token can be minted as.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum RoleArg {
+    Bee,
+    Keeper,
+}
+
+impl From<RoleArg> for Role {
+    fn from(role: RoleArg) -> Self {
+        match role {
+            RoleArg::Bee => Self::Bee,
+            RoleArg::Keeper => Self::Keeper,
+        }
+    }
 }
 
 /// The receiver's secret and bounds, shared by `serve` and `webhooks`.
@@ -269,7 +307,37 @@ fn main() -> ExitCode {
         Command::Migrate(args) => run_migrate(args),
         Command::Webhooks(args) => exit_code("webhooks", run_webhooks(&args)),
         Command::Check(args) => run_check(args),
+        Command::Token(args) => run_token(args),
     }
+}
+
+/// Runs `token` against GitHub's API with the process's environment: the token alone on stdout
+/// and exit 0, or one line on stderr and exit 2 for a refusal before GitHub is reached, 1 for a
+/// failure while reaching it or answered by it.
+fn run_token(args: TokenArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server token: cannot start the runtime");
+        return ExitCode::from(token::REFUSED);
+    };
+    let request = token::Request {
+        role: args.role.into(),
+        repo: args.repo,
+        permissions: args.permissions,
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(token::run(
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
 }
 
 /// The exit code of a `check` run whose input is unusable.
