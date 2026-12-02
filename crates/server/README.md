@@ -63,7 +63,7 @@ projects:                       # optional: the projects the plane serves
     weight: 1                   # optional: a positive integer, 1 by default
     work_branch: master         # required: the branch the factory integrates into, not assumed to be the default branch
 github_status:                  # optional: how the plane polls GitHub's status page
-  interval: 60                  # optional: whole seconds between polls, 1 or more, 60 by default
+  interval: 60                  # optional: whole seconds between polls, from 1 to 86400 (one day), 60 by default
   endpoint: https://www.githubstatus.com/api/v2/components.json   # optional: an absolute http or https URL, this one by default
 ```
 

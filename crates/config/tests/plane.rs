@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use mintswarm_config::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_GITHUB_STATUS_ENDPOINT,
-    DEFAULT_GITHUB_STATUS_INTERVAL, Error, GithubStatusSettings, Host, LISTEN_ENV, PlaneConfig,
-    ProjectEntry, load_plane_config,
+    DEFAULT_GITHUB_STATUS_INTERVAL, Error, GithubStatusSettings, Host, LISTEN_ENV,
+    MAX_GITHUB_STATUS_INTERVAL, PlaneConfig, ProjectEntry, load_plane_config,
 };
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::setup::SetupError;
@@ -169,6 +169,21 @@ fn the_github_status_block_takes_an_interval_and_an_endpoint() {
 #[test]
 fn a_zero_or_unparsable_github_status_interval_is_refused() {
     for interval in ["0", "-5", "1.5", "60s", "\"60\"", "true", "[60]"] {
+        schema_error_at(
+            load(&format!(
+                "{MINIMAL}github_status:\n  interval: {interval}\n"
+            )),
+            "github_status.interval",
+        );
+    }
+}
+
+#[test]
+fn the_github_status_interval_is_at_most_one_day() {
+    assert_eq!(MAX_GITHUB_STATUS_INTERVAL, Duration::from_secs(86_400));
+    let day = load(&format!("{MINIMAL}github_status:\n  interval: 86400\n")).expect("loads");
+    assert_eq!(day.github_status.interval, Duration::from_secs(86_400));
+    for interval in ["86401", "10000000000000000"] {
         schema_error_at(
             load(&format!(
                 "{MINIMAL}github_status:\n  interval: {interval}\n"

@@ -31,6 +31,8 @@ pub const DATABASE_PASSWORD_ENV: &str = "MINTSWARM_DATABASE_PASSWORD";
 pub const FILE_SUFFIX: &str = "_FILE";
 /// `github_status.interval` when absent: one poll a minute.
 pub const DEFAULT_GITHUB_STATUS_INTERVAL: Duration = Duration::from_secs(60);
+/// The longest `github_status.interval`: one day.
+pub const MAX_GITHUB_STATUS_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// `github_status.endpoint` when absent: GitHub's status page components.
 pub const DEFAULT_GITHUB_STATUS_ENDPOINT: &str =
     "https://www.githubstatus.com/api/v2/components.json";
@@ -73,8 +75,8 @@ pub struct PlaneConfig {
 /// `github_status`: the poll of GitHub's status page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GithubStatusSettings {
-    /// `interval`: the time between two polls, whole seconds of 1 or more,
-    /// [`DEFAULT_GITHUB_STATUS_INTERVAL`] when absent.
+    /// `interval`: the time between two polls, whole seconds from 1 to
+    /// [`MAX_GITHUB_STATUS_INTERVAL`], [`DEFAULT_GITHUB_STATUS_INTERVAL`] when absent.
     pub interval: Duration,
     /// `endpoint`: the components URL, an absolute `http` or `https` URL,
     /// [`DEFAULT_GITHUB_STATUS_ENDPOINT`] when absent.
@@ -133,7 +135,8 @@ struct Override {
 /// `project_id` (a non-empty string, unique), `repo` (`owner/name`), `host` (`github`, the
 /// default), `installation_id` (a positive integer), `weight` (a positive integer, default 1)
 /// and `work_branch` (a valid branch name, required), and `github_status`, a mapping of
-/// `interval` (whole seconds of 1 or more, default [`DEFAULT_GITHUB_STATUS_INTERVAL`]) and
+/// `interval` (whole seconds from 1 to [`MAX_GITHUB_STATUS_INTERVAL`], default
+/// [`DEFAULT_GITHUB_STATUS_INTERVAL`]) and
 /// `endpoint` (an absolute `http` or `https` URL, default [`DEFAULT_GITHUB_STATUS_ENDPOINT`]).
 /// Any other key is rejected. An empty text holds no keys.
 ///
@@ -254,10 +257,16 @@ fn github_status(value: &Value, path: &Path) -> Result<GithubStatusSettings, Err
     if let Some(value) = map.get("interval") {
         settings.interval = value
             .as_u64()
-            .filter(|&seconds| seconds > 0)
+            .filter(|&seconds| (1..=MAX_GITHUB_STATUS_INTERVAL.as_secs()).contains(&seconds))
             .map(Duration::from_secs)
             .ok_or_else(|| {
-                Error::schema(&path.key("interval"), "must be whole seconds of 1 or more")
+                Error::schema(
+                    &path.key("interval"),
+                    format!(
+                        "must be whole seconds from 1 to {}",
+                        MAX_GITHUB_STATUS_INTERVAL.as_secs()
+                    ),
+                )
             })?;
     }
     if let Some(value) = map.get("endpoint") {
