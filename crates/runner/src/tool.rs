@@ -1,7 +1,8 @@
 //! The tools behind `mintswarm-runner tool <name>`. The ported dogfood tools keep the command
 //! line of the Python script each replaces: [`save_output`], the port of `save-output.py`,
 //! [`msw_vcs`], the port of the `msw-vcs` shim, and [`plan_floor`] and [`plan_decision`], the
-//! ports of `plan-approval/floor.py` and `decision.py`, which share [`plan_args`].
+//! ports of `plan-approval/floor.py` and `decision.py`. [`plan_args`] holds the argument rules
+//! those two and several other tools share; its doc names them.
 //! [`pr_labels`] and [`gate_select`] have no Python counterpart: they apply the PR labelling rule
 //! and the gate selection rule to git's history, and share [`changed`], the paths a change
 //! touches. [`gate_paths`] has none either: it enforces the gate paths rule, exiting 1 on the
@@ -32,6 +33,8 @@
 //!
 //! [`artefact`] and [`pr`] are the tracker writes, with no Python counterpart, over
 //! `mintswarm_github`: publishing a stage artefact on an issue, and opening a job's draft PR.
+//! [`tracker`] holds the helpers [`artefact`], [`pr`], [`field`] and [`glossary`] share: the token
+//! read, the repository split, the runtime and the reads client.
 //!
 //! [`push`] pushes a job branch to GitHub as the bee, the port of `github/push.sh`, refusing what
 //! the script refuses before anything reaches the network.
@@ -65,3 +68,4 @@ pub mod report_gates;
 pub mod run_gates;
 pub mod save_output;
 pub mod step_record;
+pub mod tracker;

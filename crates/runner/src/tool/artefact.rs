@@ -22,23 +22,24 @@ use std::io::Write;
 use std::sync::Arc;
 
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::tracker::Login;
-use mintswarm_github::{Clock, ContentLimiter, GitHubReads, IssueWrites, Kinds, Token};
+use mintswarm_github::{Clock, ContentLimiter, IssueWrites, Token};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
+use mintswarm_rules::py::repr_str;
 
+use super::plan_args::{self, Spec};
 use super::run_gates::Env;
+use super::tracker::{read_token, reads, runtime, split_repo};
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool artefact publish --repo OWNER/NAME --issue N --name NAME --file PATH";
 
-/// The flags `publish` takes, every one required.
-const FLAGS: [&str; 4] = ["--repo", "--issue", "--name", "--file"];
-
-/// The variable the token is read from.
-pub const TOKEN_VAR: &str = "MSW_TOKEN";
-
-/// The bot login the reads are built with; listing artefacts never reads it.
-const UNUSED_BOT: &str = "mintswarm-runner-tool";
+/// The flags `publish` takes, every one required, and its `--issue` a positive decimal integer.
+const SPEC: Spec = Spec {
+    required: &["--repo", "--issue", "--name", "--file"],
+    optional: &[],
+    usage: USAGE,
+    issue: true,
+};
 
 /// Runs `tool artefact` with the arguments after it, reading the environment through `env` and
 /// sending to the API at `api_base`.
@@ -63,102 +64,34 @@ pub fn run(
 }
 
 fn publish_command(argv: &[OsString], env: Env<'_>, api_base: &str) -> Result<String, String> {
-    let args: Vec<&str> = argv
-        .iter()
-        .map(|arg| arg.to_str())
-        .collect::<Option<_>>()
-        .ok_or_else(|| format!("arguments must be UTF-8; {USAGE}"))?;
-    let ["publish", rest @ ..] = args.as_slice() else {
+    let Some((command, rest)) = argv.split_first() else {
         return Err(USAGE.to_owned());
     };
-    let values = flags(rest)?;
-    let [repo, issue, name, file] = values;
+    match command.to_str() {
+        Some("publish") => {}
+        Some(_) => return Err(USAGE.to_owned()),
+        None => return Err(format!("arguments must be UTF-8; {USAGE}")),
+    }
+    let args = plan_args::parse(rest, &SPEC).map_err(|unusable| unusable.message().to_owned())?;
+    let repo = args.required("--repo");
+    let name = args.required("--name");
+    let file = args.required("--file");
     split_repo(repo)?;
-    let issue = issue_number(issue)?;
+    let issue = issue_number(args.required("--issue"))?;
     let body = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
     let token = read_token(env)?;
     runtime()?.block_on(publish(repo, issue, name, &body, token, api_base))
 }
 
-/// The values of [`FLAGS`], in their order: each given once as `--flag value`, with a value that
-/// is neither empty nor a flag name, and none unknown or missing.
-fn flags<'a>(args: &[&'a str]) -> Result<[&'a str; 4], String> {
-    let mut values: [Option<&'a str>; 4] = [None; 4];
-    let mut rest = args.iter();
-    while let Some(flag) = rest.next() {
-        let at = FLAGS
-            .iter()
-            .position(|known| known == flag)
-            .ok_or_else(|| format!("unknown argument {flag:?}; {USAGE}"))?;
-        if values[at].is_some() {
-            return Err(format!("{flag} given twice; {USAGE}"));
-        }
-        match rest.next() {
-            Some(value) if !value.is_empty() && !FLAGS.contains(value) => values[at] = Some(value),
-            _ => return Err(format!("{flag} needs a value; {USAGE}")),
-        }
-    }
-    let missing: Vec<&str> = FLAGS
-        .iter()
-        .zip(values)
-        .filter(|(_, value)| value.is_none())
-        .map(|(flag, _)| *flag)
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!("missing {}; {USAGE}", missing.join(", ")));
-    }
-    Ok(values.map(|value| value.unwrap_or_default()))
-}
-
-/// `--issue` as a positive decimal integer.
+/// `--issue`, which [`plan_args::parse`] has checked is `[1-9][0-9]*`, as a number; one too large
+/// for a `u64` gets the same refusal.
 fn issue_number(text: &str) -> Result<IssueNumber, String> {
-    let refused = || format!("--issue must be a positive decimal integer: {text:?}");
-    if !text.starts_with(|c: char| matches!(c, '1'..='9'))
-        || !text.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(refused());
-    }
-    text.parse().map(IssueNumber).map_err(|_| refused())
-}
-
-/// `OWNER/NAME` as its owner and name.
-pub(crate) fn split_repo(repo: &str) -> Result<(&str, &str), String> {
-    repo.split_once('/')
-        .filter(|(owner, name)| !owner.is_empty() && !name.is_empty() && !name.contains('/'))
-        .ok_or_else(|| "--repo must be OWNER/NAME".to_owned())
-}
-
-/// The token in [`TOKEN_VAR`]; an empty or absent one is an error naming the variable.
-pub(crate) fn read_token(env: Env<'_>) -> Result<Token, String> {
-    env(TOKEN_VAR)
-        .and_then(|value| value.into_string().ok())
-        .filter(|value| !value.is_empty())
-        .map(|value| Token::new(value, 0))
-        .ok_or_else(|| {
-            format!("{TOKEN_VAR} holds no token: the runner requests one before it writes")
-        })
-}
-
-/// A current-thread runtime for one tool run.
-pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("cannot start the runtime: {e}"))
-}
-
-/// The reads a tracker write needs, of `owner/name` on `api_base`, with fixed issue kinds,
-/// trusted logins and bot login, which neither tool's reads use.
-pub(crate) fn reads(api_base: &str, owner: &str, name: &str) -> Result<GitHubReads, String> {
-    GitHubReads::new(
-        api_base,
-        owner,
-        name,
-        Kinds::issue_types([]),
-        Vec::new(),
-        Login(UNUSED_BOT.to_owned()),
-    )
-    .map_err(|e| e.to_string())
+    text.parse().map(IssueNumber).map_err(|_| {
+        format!(
+            "--issue must be a positive decimal integer: {}",
+            repr_str(text)
+        )
+    })
 }
 
 /// Publishes `body` as the artefact named `name` on `issue` of `repo` (`OWNER/NAME`), on the API
@@ -201,33 +134,69 @@ pub async fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mintswarm_rules::exit::code;
+
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    fn refusal(args: &[&str]) -> String {
+        plan_args::parse(&argv(args), &SPEC)
+            .expect_err("the arguments are refused")
+            .message()
+            .to_owned()
+    }
 
     #[test]
     fn every_flag_is_required_once() {
         let full = [
             "--repo", "a/b", "--issue", "3", "--name", "plan", "--file", "p.md",
         ];
-        assert_eq!(flags(&full), Ok(["a/b", "3", "plan", "p.md"]));
-        assert!(flags(&full[2..]).is_err_and(|e| e.starts_with("missing --repo;")));
+        let args = plan_args::parse(&argv(&full), &SPEC).expect("usable arguments");
+        assert_eq!(
+            ["--repo", "--issue", "--name", "--file"].map(|flag| args.get(flag)),
+            [Some("a/b"), Some("3"), Some("plan"), Some("p.md")]
+        );
+        assert!(refusal(&full[2..]).starts_with("missing --repo;"));
         let twice: Vec<&str> = full.iter().copied().chain(["--name", "x"]).collect();
-        assert!(flags(&twice).is_err_and(|e| e.starts_with("--name given twice")));
-        assert!(flags(&["--repo", "--issue"]).is_err_and(|e| e.starts_with("--repo needs")));
-        assert!(flags(&["--extra", "x"]).is_err_and(|e| e.starts_with("unknown argument")));
+        assert!(refusal(&twice).starts_with("--name given twice"));
+        assert!(refusal(&["--repo", "--issue"]).starts_with("--repo needs"));
+        assert!(refusal(&["--extra", "x"]).starts_with("unknown argument"));
     }
 
     #[test]
     fn the_issue_is_a_positive_decimal_integer() {
-        assert_eq!(issue_number("941"), Ok(IssueNumber(941)));
-        for bad in ["0", "034", "-3", "3a", "", "٣"] {
-            assert!(issue_number(bad).is_err(), "{bad:?}");
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = dir.path().join("p.md");
+        std::fs::write(&file, "plan").expect("the file is written");
+        let file = file.to_str().expect("a UTF-8 path");
+        let outcome = |issue: &str| {
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let argv = argv(&[
+                "publish", "--repo", "a/b", "--issue", issue, "--name", "plan", "--file", file,
+            ]);
+            let outcome = run(
+                &argv,
+                &|_| None,
+                "http://127.0.0.1:9",
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(code(&outcome), 2, "{issue:?}");
+            assert!(stdout.is_empty(), "{issue:?}");
+            String::from_utf8(stderr).expect("UTF-8 stderr")
+        };
+        for bad in ["0", "034", "-3", "3a", "٣"] {
+            assert!(
+                outcome(bad).starts_with("artefact: --issue must be a positive decimal integer"),
+                "{bad:?}"
+            );
         }
-    }
-
-    #[test]
-    fn the_repo_is_owner_slash_name() {
-        assert_eq!(split_repo("acme/w"), Ok(("acme", "w")));
-        for bad in ["acme", "/w", "acme/", "a/b/c"] {
-            assert!(split_repo(bad).is_err(), "{bad}");
-        }
+        assert!(outcome("").starts_with("artefact: --issue needs a value"));
+        assert_eq!(
+            outcome("99999999999999999999999"),
+            "artefact: --issue must be a positive decimal integer: '99999999999999999999999'\n"
+        );
+        assert!(outcome("941").starts_with("artefact: MSW_TOKEN"));
     }
 }
