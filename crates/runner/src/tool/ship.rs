@@ -93,9 +93,7 @@ use mintswarm_domain::vcs::{BranchName, RefOrId, Remote, Vcs};
 use mintswarm_rules::exit::Outcome;
 
 use super::artefact;
-pub(crate) use super::composite::Settings;
-#[cfg(test)]
-use super::composite::read_status;
+use super::composite::Settings;
 use super::composite::{
     self, Common, Composite, FlagSpec, StepResult, StepWork, Stop, exists, failed, git, positive,
 };

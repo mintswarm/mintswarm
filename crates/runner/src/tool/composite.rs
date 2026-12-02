@@ -942,3 +942,6 @@ pub(crate) fn allowed_untracked(path: &[u8]) -> bool {
             .split(|byte| *byte == b'/')
             .any(|part| part == b"__pycache__")
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

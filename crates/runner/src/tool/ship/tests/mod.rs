@@ -1,36 +1,21 @@
-//! `tool ship`, called in-process through `run_with` on temporary repositories: a job checkout, a
-//! bare `file://` remote standing for GitHub, a bee config and `HOME` of their own, gate slots and
-//! kept rounds in directories of their own, and the scripted responder standing for the API. Each
-//! run happens on a blocking thread of a multi-thread test runtime, so ship's own runtime does
-//! not nest in the test's. Failures are checked by exit class, ship's own wording, the remote's
-//! refs and the requests sent, never by git's text.
+//! `tool ship`, called in-process through `run_with` on the composites' shared fixture: a job
+//! checkout, a bare `file://` remote standing for GitHub, a bee config and `HOME` of their own,
+//! gate slots and kept rounds in directories of their own, and the scripted responder standing for
+//! the API. Failures are checked by exit class, ship's own wording, the remote's refs and the
+//! requests sent, never by git's text.
 
-use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, UNIX_EPOCH};
 
 use mintswarm_domain::time::format_utc_seconds;
-use mintswarm_github::test_fixtures::responder::{Request, Responder};
+use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::writes::{ARTIFACT_CREATED, ARTIFACT_UPDATED, REFUSED};
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
-use super::{Settings, closing_line, pipeline_state, read_status, run_with, steps};
-use crate::exec::git::tests::fixture_command;
-
-/// The bee's slug and bot user id in the fixtures.
-const SLUG: &str = "msw-bee";
-const BOT_ID: u64 = 4242;
-/// The token in the fixtures' environment.
-const TOKEN: &str = "ghs_sh1pFixtureT0ken";
-/// The job branch.
-const BRANCH: &str = "mintswarm/1-job";
-/// The PR's title.
-const TITLE: &str = "feat(runner): the job";
-/// The fixed clock, 2026-12-02 in UTC.
-const NOW: u64 = 1_796_220_000;
+use super::{closing_line, pipeline_state, run_with, steps};
+use crate::tool::composite::tests::{
+    ADA, BOT, BRANCH, Job, NOW, Ran, TITLE, artefacts, assert_exit, body, config, issue,
+    methods_and_paths,
+};
 
 const LOOKUP_PATH: &str =
     "/repos/acme/widgets/pulls?state=open&head=acme%3Amintswarm%2F1-job&per_page=100&page=1";
@@ -64,294 +49,7 @@ const DOCUMENTED: [&str; 14] = [
     "state",
 ];
 
-/// Someone who writes commits.
-#[derive(Clone, Copy)]
-struct Who {
-    name: &'static str,
-    email: &'static str,
-}
-
-const ADA: Who = Who {
-    name: "Ada Lovelace",
-    email: "ada@example.com",
-};
-const BOT: Who = Who {
-    name: "msw-bee[bot]",
-    email: "4242+msw-bee[bot]@users.noreply.github.com",
-};
-
-/// A config valid for `load_repo_config`, whose one gate runs `gate`, with the state written as a
-/// label and the issue status left alone, so the label write is the last request.
-fn config(gate: &str) -> String {
-    format!(
-        "components:
-  runner:
-    paths: [\"src/**\"]
-tracker:
-  state:
-    source: labels
-    field: msw-state
-    label: \"msw-state:{{option}}\"
-    status: off
-    options:
-      - {{ name: none }}
-      - {{ name: queued }}
-      - {{ name: blocked }}
-      - {{ name: planning }}
-      - {{ name: awaiting approval }}
-      - {{ name: plan approved }}
-      - {{ name: implementing }}
-      - {{ name: in review }}
-      - {{ name: awaiting merge }}
-      - {{ name: done }}
-  plan_verdict:
-    source: field
-    field: msw-plan
-    label: \"msw-plan:{{option}}\"
-  short_title:
-    source: labels
-    field: msw-short-title
-    label: \"msw-short-title:{{option}}\"
-pipeline:
-  plan:
-    approval:
-      mode: human
-      limits: {{ files: 10, lines: 500, new_files: 3 }}
-  landing:
-    mode: human
-    footprint: {{ lines_factor: 1.5 }}
-  gates:
-    run:
-      - name: check
-        command: \"{gate}\"
-"
-    )
-}
-
-/// What a run gave.
-struct Ran {
-    code: u8,
-    stdout: String,
-    stderr: String,
-}
-
-impl Ran {
-    /// The names on the `step <name>: ` lines, in order.
-    fn steps(&self) -> Vec<&str> {
-        self.stdout
-            .lines()
-            .filter_map(|line| line.strip_prefix("step "))
-            .filter_map(|line| line.split_once(':').map(|(name, _)| name))
-            .collect()
-    }
-}
-
-/// A job: a bare remote holding `master` with the config and `status.txt`, a checkout on
-/// [`BRANCH`] forked from it with `src.txt` staged, the job's files, and a bee config.
-struct Job {
-    dir: TempDir,
-    env: HashMap<String, OsString>,
-    /// The commit the job branch forked from.
-    fork: String,
-}
-
 impl Job {
-    /// A job whose one gate runs `gate`.
-    fn new(gate: &str) -> Job {
-        let dir = TempDir::new().expect("a temporary directory");
-        let mut job = Job {
-            dir,
-            env: HashMap::new(),
-            fork: String::new(),
-        };
-        run(
-            job.dir.path(),
-            &["init", "--quiet", "--bare", "remote.git"],
-            ADA,
-        );
-        std::fs::create_dir_all(job.home()).expect("HOME");
-        std::fs::create_dir_all(job.slots()).expect("the slot root");
-        std::fs::write(
-            job.bee_config(),
-            format!(
-                r#"{{"app_id": 1, "slug": "{SLUG}", "client_id": "Iv1.fixture", "keychain_service": "mintswarm-bee", "bot_user_id": {BOT_ID}}}"#
-            ),
-        )
-        .expect("the bee config");
-        for (name, value) in [
-            ("MSW_TOKEN", OsString::from(TOKEN)),
-            ("HOME", job.home().into()),
-            ("MSW_APP_CONFIG", job.bee_config().into()),
-            ("MSW_GATE_SLOTS", "1".into()),
-            ("MSW_GATE_WAIT_SECS", "60".into()),
-        ] {
-            job.env.insert(name.to_owned(), value);
-        }
-        run(
-            job.dir.path(),
-            &["init", "--quiet", "-b", "master", "work"],
-            ADA,
-        );
-        job.fork = job.commit(
-            &[
-                (".mintswarm/config.yaml", Some(config(gate).as_str())),
-                ("status.txt", Some("bad\n")),
-                ("README", Some("hello\n")),
-            ],
-            ADA,
-        );
-        let remote = job.remote_url();
-        job.git(&["push", "--quiet", &remote, "HEAD:refs/heads/master"]);
-        job.git(&["checkout", "--quiet", "-b", BRANCH]);
-        job.stage("src.txt", "work\n");
-        for (path, text) in [
-            (
-                ".mintswarm/job/inputs/issue.md",
-                "# feat(runner): the job\n",
-            ),
-            (
-                ".mintswarm/job/inputs/artefacts/plan.md",
-                "# Plan: the job\n",
-            ),
-            (
-                ".mintswarm/job/saved/handoff.md",
-                "# Handoff: the job\n\nDone.\n",
-            ),
-            (".mintswarm/job/saved/body.md", "The body.\n"),
-        ] {
-            job.write(path, text);
-        }
-        job
-    }
-
-    fn work(&self) -> PathBuf {
-        self.dir.path().join("work")
-    }
-
-    fn home(&self) -> PathBuf {
-        self.dir.path().join("home")
-    }
-
-    fn bee_config(&self) -> PathBuf {
-        self.home().join("bee-app.json")
-    }
-
-    fn slots(&self) -> PathBuf {
-        self.dir.path().join("slots")
-    }
-
-    fn rounds(&self) -> PathBuf {
-        self.dir.path().join("rounds")
-    }
-
-    fn remote(&self) -> PathBuf {
-        self.dir.path().join("remote.git")
-    }
-
-    fn remote_url(&self) -> String {
-        format!("file://{}", self.remote().display())
-    }
-
-    /// `relative` in the checkout.
-    fn path(&self, relative: &str) -> PathBuf {
-        self.work().join(relative)
-    }
-
-    fn write(&self, relative: &str, text: &str) {
-        let path = self.path(relative);
-        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the parent");
-        std::fs::write(path, text).expect("the file");
-    }
-
-    fn read(&self, relative: &str) -> String {
-        std::fs::read_to_string(self.path(relative))
-            .unwrap_or_else(|error| panic!("{relative}: {error}"))
-    }
-
-    /// Writes `relative` and stages it.
-    fn stage(&self, relative: &str, text: &str) {
-        self.write(relative, text);
-        self.git(&["add", "--", relative]);
-    }
-
-    /// Fixture git in the checkout, as Ada; its standard output.
-    fn git(&self, args: &[&str]) -> String {
-        run(&self.work(), args, ADA)
-    }
-
-    /// Writes `files`, stages them and commits as `who`; the new commit's id.
-    fn commit(&self, files: &[(&str, Option<&str>)], who: Who) -> String {
-        for (path, text) in files {
-            match text {
-                Some(text) => self.stage(path, text),
-                None => {
-                    self.git(&["rm", "--quiet", "--", path]);
-                }
-            }
-        }
-        run(&self.work(), &["commit", "--quiet", "-m", "change"], who);
-        self.head()
-    }
-
-    fn head(&self) -> String {
-        self.git(&["rev-parse", "HEAD"])
-    }
-
-    /// The parent of `commit`.
-    fn parent(&self, commit: &str) -> String {
-        self.git(&["rev-parse", &format!("{commit}^")])
-    }
-
-    /// The number of commits on the job branch.
-    fn count(&self) -> String {
-        self.git(&["rev-list", "--count", "HEAD"])
-    }
-
-    /// Commits `files` on the remote's `master` from a clone of it, as Ada; the new commit.
-    fn advance_master(&self, files: &[(&str, &str)]) -> String {
-        let other = self.dir.path().join("other");
-        if !other.exists() {
-            run(
-                self.dir.path(),
-                &[
-                    "clone",
-                    "--quiet",
-                    "--branch",
-                    "master",
-                    &self.remote().display().to_string(),
-                    "other",
-                ],
-                ADA,
-            );
-        }
-        for (path, text) in files {
-            let file = other.join(path);
-            std::fs::create_dir_all(file.parent().expect("a parent")).expect("the parent");
-            std::fs::write(&file, text).expect("the file");
-            run(&other, &["add", "--", path], ADA);
-        }
-        run(&other, &["commit", "--quiet", "-m", "master moves"], ADA);
-        run(&other, &["push", "--quiet", "origin", "HEAD:master"], ADA);
-        run(&other, &["rev-parse", "HEAD"], ADA)
-    }
-
-    /// Where `branch` is on the remote, if anywhere.
-    fn remote_at(&self, branch: &str) -> Option<String> {
-        let output = fixture_command(Some(&self.remote()))
-            .args([
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{branch}"),
-            ])
-            .output()
-            .expect("git runs");
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    }
-
     /// The command line, with `extra` after it.
     fn argv(&self, extra: &[&str]) -> Vec<OsString> {
         let body = self.path(".mintswarm/job/saved/body.md");
@@ -381,90 +79,12 @@ impl Job {
         args
     }
 
-    /// The command line with `--local-gates --rounds DIR`.
-    fn local_gates(&self) -> Vec<String> {
-        vec![
-            "--local-gates".to_owned(),
-            "--rounds".to_owned(),
-            self.rounds().display().to_string(),
-        ]
-    }
-
     /// Runs ship in the checkout with `extra`, against the API at `api`.
     async fn ship(&self, api: &str, extra: &[String]) -> Ran {
         let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
         let argv = self.argv(&extra);
-        let env = self.env.clone();
-        let cwd = self.work();
-        let remote = self.remote_url();
-        let slots = self.slots();
-        let api = api.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let lookup = |name: &str| env.get(name).cloned();
-            let converter = Stdio::null;
-            let clock = || UNIX_EPOCH + Duration::from_secs(NOW);
-            let settings = Settings {
-                api_base: &api,
-                slot_root: &slots,
-                prune: false,
-                converter_output: &converter,
-                remote_url: Some(&remote),
-                clock: &clock,
-            };
-            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-            let outcome = run_with(&argv, &cwd, &lookup, &settings, &mut stdout, &mut stderr);
-            Ran {
-                code: mintswarm_rules::exit::code(&outcome),
-                stdout: String::from_utf8(stdout).expect("UTF-8"),
-                stderr: String::from_utf8(stderr).expect("UTF-8"),
-            }
-        })
-        .await
-        .expect("the run's thread")
+        self.run_tool(api, run_with, argv).await
     }
-}
-
-/// Fixture git in `dir` as `who`; its standard output, trimmed. It must succeed.
-fn run(dir: &Path, args: &[&str], who: Who) -> String {
-    let output = command(dir, who).args(args).output().expect("git runs");
-    assert!(
-        output.status.success(),
-        "fixture git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .expect("UTF-8")
-        .trim()
-        .to_owned()
-}
-
-fn command(dir: &Path, who: Who) -> Command {
-    let mut command = fixture_command(None);
-    command
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", who.name)
-        .env("GIT_AUTHOR_EMAIL", who.email)
-        .env("GIT_COMMITTER_NAME", who.name)
-        .env("GIT_COMMITTER_EMAIL", who.email);
-    command
-}
-
-/// The issue's artefact list, holding the artefacts named in `names`, numbered from 1.
-fn artefacts(names: &[&str]) -> String {
-    let listed: Vec<Value> = names
-        .iter()
-        .zip(1u64..)
-        .map(|(name, number)| {
-            json!({
-                "id": 154_963 + number,
-                "number": number,
-                "name": name,
-                "body": "# An artefact",
-                "html_url": format!("https://github.com/acme/widgets/issues/1/artifacts/{number}"),
-            })
-        })
-        .collect();
-    Value::from(listed).to_string()
 }
 
 /// A listing of the branch's one open pull request, number 42.
@@ -480,12 +100,6 @@ fn open_pull() -> String {
         "merged_at": null,
     }])
     .to_string()
-}
-
-/// The issue with these label names.
-fn issue(labels: &[&str]) -> String {
-    let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
-    json!({ "number": 1, "node_id": "I_kwDOAcme1", "labels": labels, "status": null }).to_string()
 }
 
 /// Scripts the replies of a run from the `pr` step to the end, the PR opened when `opened`.
@@ -541,35 +155,9 @@ fn requests_from_pr(opened: bool) -> Vec<(String, String)> {
         .collect()
 }
 
-fn methods_and_paths(requests: &[Request]) -> Vec<(String, String)> {
-    requests
-        .iter()
-        .map(|request| (request.method.clone(), request.path.clone()))
-        .collect()
-}
-
-fn body(request: &Request) -> Value {
-    serde_json::from_str(&request.body).expect("a JSON body")
-}
-
-/// Assert `ran` exited `code`, showing its output otherwise.
-fn assert_exit(ran: &Ran, code: u8) {
-    assert_eq!(
-        ran.code, code,
-        "stdout:\n{}\nstderr:\n{}",
-        ran.stdout, ran.stderr
-    );
-}
-
 /// Assert that a run stopped at `step` with exit `code`, as the driver's line says.
 fn assert_stopped(ran: &Ran, step: &str, code: u8) {
-    assert_exit(ran, code);
-    assert!(
-        ran.stderr
-            .contains(&format!("ship: stopped at step {step} (exit {code})")),
-        "{}",
-        ran.stderr
-    );
+    crate::tool::composite::tests::assert_stopped(ran, "ship", step, code);
 }
 
 #[test]
@@ -947,17 +535,6 @@ async fn review_inputs_with_no_artefacts_goes_on_to_the_patch() {
             .contains("src.txt")
     );
     assert!(!job.path(".mintswarm/job/held/artefacts").exists());
-}
-
-#[test]
-fn a_rename_record_s_original_path_is_not_an_entry() {
-    let status = read_status(b"R  new.txt\0?? old name\0?? stray.txt\0 M edited\0");
-    assert_eq!(status.staged, 1);
-    assert_eq!(status.untracked, vec![b"stray.txt".to_vec()]);
-    assert_eq!(status.unstaged, vec![b"edited".to_vec()]);
-    let status = read_status(b"UU both\0?? .mintswarm/job/x\0?? a/__pycache__/b.pyc\0");
-    assert_eq!(status.unmerged, vec![b"both".to_vec()]);
-    assert!(status.untracked.is_empty());
 }
 
 #[test]
