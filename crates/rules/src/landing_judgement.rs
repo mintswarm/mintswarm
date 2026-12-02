@@ -2,7 +2,7 @@
 //! threshold, as `.mintswarm/dogfood/landing/judgement.py` reads and applies them.
 //!
 //! The landing document (`.mintswarm/stages/landing.md`, "## Output") carries the assess stage's
-//! envelope, checked by the plan's own [`envelope_problems`] against [`RULES`]: the landing hard
+//! envelope, checked by the plan's own `envelope_problems` against [`RULES`]: the landing hard
 //! and authority triggers, with the problems naming the `landing document`.
 //!
 //! - [`judgement`]: the layer's fields for the document's bytes;
