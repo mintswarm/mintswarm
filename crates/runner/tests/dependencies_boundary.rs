@@ -20,7 +20,7 @@
 //! std modules and runner modules, none of them an HTTP client, and so do `archive.rs` and its
 //! tests, and so do the prefetch sources (`prefetch.rs`, `prefetch/registry.rs` and
 //! `prefetch/select.rs`), whose needles run on their raw text as every other file's do, and
-//! their tests. The archive tests' own scan names processes and the dogfood tree as string data,
+//! their tests; of `std::os`, these name only `std::os::unix::fs`. The archive tests' own scan names processes and the dogfood tree as string data,
 //! so their needles run on their comment- and string-free copy; so do the prefetch tests', whose
 //! strings hold sample Rust and JS text, with no include exempt. Exactly one
 //! `include_str!("../../archive.rs")` is exempt, and only when the lexed text, strings kept,
@@ -132,9 +132,14 @@ const ARCHIVE_STD_MODULES: [&str; 1] = ["io"];
 /// characters. None is an HTTP client.
 const PREFETCH_CRATES: [&str; 4] = ["mintswarm_rules", "toml", "sha2", "unicode_normalization"];
 
-/// The further std modules the prefetch sources may name, for the output directory, its modes
-/// and the arguments.
-const PREFETCH_STD_MODULES: [&str; 5] = ["ffi", "fs", "io", "path", "os"];
+/// The further std modules the prefetch sources and their tests may name, for the output
+/// directory and the arguments.
+const PREFETCH_STD_MODULES: [&str; 4] = ["ffi", "fs", "io", "path"];
+
+/// The std paths, after `std::`, the prefetch sources and their tests may name beside their std
+/// modules: the Unix file modes and symlinks, and nothing else of `std::os`, whose `unix::net`
+/// holds sockets.
+const PREFETCH_STD_PATHS: [&str; 1] = ["os::unix::fs"];
 
 /// The further runner modules the prefetch sources may name: the argument parser and the atomic
 /// writer.
@@ -605,7 +610,13 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
         let rest = &code[at + name.len() + 2..];
         if ["std", "core", "alloc"].contains(&name.as_str()) {
             let second: String = rest.chars().take_while(|c| ident(*c)).collect();
-            if !second.is_empty() && !std_module(&second) {
+            // A std path allowed whole, ending at a segment boundary.
+            let std_path = (prefetch || prefetch_tests)
+                && PREFETCH_STD_PATHS.iter().any(|path| {
+                    rest.strip_prefix(path)
+                        .is_some_and(|tail| !tail.starts_with(ident))
+                });
+            if !second.is_empty() && !std_module(&second) && !std_path {
                 found.push(Violation::StdModule(second));
             }
         }
@@ -1232,6 +1243,26 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             Violation::CratePath,
         ),
         (
+            "let s = std::os::unix::net::UnixStream::connect(p);",
+            Kind::Prefetch,
+            Violation::StdModule("os".to_owned()),
+        ),
+        (
+            "use std::os::unix::{fs::PermissionsExt, net::UnixStream};",
+            Kind::Prefetch,
+            Violation::StdModule("os".to_owned()),
+        ),
+        (
+            "let p = std::os::unix::fsx::f();",
+            Kind::Prefetch,
+            Violation::StdModule("os".to_owned()),
+        ),
+        (
+            "let l = std::os::unix::net::UnixListener::bind(p);",
+            Kind::PrefetchTests,
+            Violation::StdModule("os".to_owned()),
+        ),
+        (
             "let l = std::net::TcpListener::bind(a);",
             Kind::PrefetchTests,
             Violation::StdModule("net".to_owned()),
@@ -1359,7 +1390,8 @@ fn the_scanner_passes_what_stays_inside() {
     assert!(found.is_empty(), "{found:?}");
     let prefetch_tests = "let samples = [\"include!(\\\"x.rs\\\")\", \
                           \"#[path = \\\"y.rs\\\"] mod y;\"]; \
-                          let dir = tempfile::tempdir().unwrap(); use flate2::Compression;";
+                          let dir = tempfile::tempdir().unwrap(); use flate2::Compression; \
+                          std::os::unix::fs::symlink(a, b).unwrap();";
     let found = violations(prefetch_tests, Kind::PrefetchTests, &sample_dependencies());
     assert!(found.is_empty(), "{found:?}");
 }
