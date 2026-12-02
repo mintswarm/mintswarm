@@ -10,8 +10,8 @@
 //! gate's `timeout` when it is a positive integer, otherwise [`DEFAULT_TIMEOUT_S`].
 //!
 //! Whether the gate exits, times out or a signal arrives, its whole process group is killed with
-//! [`kill_group`] before its leader is reaped, so nothing it started in the background outlives
-//! it; a process that starts its own session escapes this. Signal `gates gate:<name>` passes on
+//! the gate runner's `kill_group` before its leader is reaped, so nothing it started in the
+//! background outlives it; a process that starts its own session escapes this. Signal `gates gate:<name>` passes on
 //! exit 0 and otherwise gives `exit code N` or `timed out after N s`. With no config, or no gate
 //! gates-run accepts, one signal `gates gate-run` fails.
 //!
