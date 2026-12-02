@@ -135,7 +135,14 @@ pub fn layout(value: &Value) -> (BTreeMap<String, Vec<String>>, Vec<String>) {
 /// are no `components`, or a name in them is empty, given twice or not a defined component,
 /// checked in that order.
 pub fn view(bytes: &[u8], components: &[String]) -> Result<View, Unusable> {
-    let config = load(bytes)?;
+    view_of(&load(bytes)?, components)
+}
+
+/// The floor's view of a `config` [`load`] has loaded, for the issue's `components`; unusable
+/// when a gate command does not split, there are no `components`, or a name in them is empty,
+/// given twice or not a defined component, checked in that order. The landing floor reads the
+/// same loaded config for `pipeline.landing`, so the config is loaded once.
+pub fn view_of(config: &RepoConfig, components: &[String]) -> Result<View, Unusable> {
     let value = config.value();
     let (paths, shared) = layout(value);
     let gates = value
