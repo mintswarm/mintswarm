@@ -98,7 +98,7 @@ use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
-use super::artefact::{self, read_token, reads, split_repo};
+use super::artefact;
 use super::atomic_write;
 use super::commit;
 use super::field;
@@ -110,6 +110,7 @@ use super::report_gates::{self, ConverterOutput};
 use super::run_gates::{self, Env};
 use super::save_output;
 use super::step_record::{self, STEPS_DIR, Step, StepKey};
+use super::tracker::{self, read_token, reads, split_repo};
 use crate::exec::gate_slots::SLOT_ROOT;
 use crate::exec::git::{Checkout, GitError, GitStore};
 
@@ -238,7 +239,7 @@ pub(crate) fn run_with(
             return Err(unusable);
         }
     };
-    let runtime = match artefact::runtime() {
+    let runtime = match tracker::runtime() {
         Ok(runtime) => runtime,
         Err(message) => {
             let unusable = Unusable::new(message);
