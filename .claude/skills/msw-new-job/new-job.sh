@@ -8,11 +8,38 @@ set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 
-# issue_document ISSUE KIND OUT: the header, the body, the steer comments and the notes.
+# can_write LOGIN: whether LOGIN has write access, judged as ancestor-decisions.py judges it.
+can_write() {
+    [ "$(msw_gh api "repos/{owner}/{repo}/collaborators/$1/permission" \
+        --jq '(.permission | IN("admin", "write")) or (.role_name | IN("admin", "maintain", "write"))' 2>/dev/null)" = true ]
+}
+
+# steer_comments ISSUE: the bodies of the issue's steer comments that count: the keeper's, the bee's
+#   before the cut-over, and those of persons with write access.
+steer_comments() {
+    local identities bee keeper cutover comments login writers=()
+    identities="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
+    bee="$(sed -n 1p <<<"$identities")" keeper="$(sed -n 2p <<<"$identities")" cutover="$(sed -n 3p <<<"$identities")"
+    [ -n "$bee" ] && [ -n "$keeper" ] && [ -n "$cutover" ] || msw_fail "preconditions.py identities printed no logins"
+    comments="$(msw_gh api --paginate "repos/{owner}/{repo}/issues/$1/comments?per_page=100" \
+        --jq '.[] | select(.body | startswith("<!-- mintswarm: steer -->")) | {login: .user.login, type: .user.type, created_at, body}')"
+    [ -n "$comments" ] || return 0
+    for login in $(jq -r 'select(.type == "User") | .login' <<<"$comments" | sort -u); do
+        if can_write "$login"; then writers+=("$login"); fi
+    done
+    jq -r --arg bee "$bee" --arg keeper "$keeper" --arg cutover "$cutover" \
+        --argjson writers "$(printf '%s\n' "${writers[@]+"${writers[@]}"}" | jq -R . | jq -sc 'map(select(. != ""))')" '
+        select((.login | ascii_downcase) == ($keeper | ascii_downcase)
+            or ((.login | ascii_downcase) == ($bee | ascii_downcase) and .created_at < $cutover)
+            or (.type == "User" and (.login as $l | $writers | index($l))))
+        | .body + "\n"' <<<"$comments"
+}
+
+# issue_document ISSUE KIND OUT: the header, the body, the steer comments that count and the notes.
 issue_document() {
     local steer notes
     msw_gh issue view "$1" --json title,body,labels --jq '"# \(.title)\n\n- **Issue:** #'"$1"'\n- **Kind:** '"$2"'\n- **Components:** \([.labels[].name | select(startswith("component:")) | sub("component:";"")] | join(", "))\n- **Labels:** \([.labels[].name] | join(", "))\n\n\(.body)"' >"$3"
-    steer="$(msw_gh api --paginate "repos/{owner}/{repo}/issues/$1/comments?per_page=100" --jq '.[] | select(.body | startswith("<!-- mintswarm: steer -->")) | .body + "\n"')"
+    steer="$(steer_comments "$1")"
     if [ -n "$steer" ]; then
         printf '\n\n## Maintainer decisions\n\n%s\n' "$steer" >>"$3"
     fi
@@ -50,7 +77,7 @@ if [ -n "$parent" ]; then
     dir="$job/inputs/artefacts/parent"
     mkdir -p "$dir"
     msw_gh issue view "$parent" --json title,body --jq '"# #'"$parent"' \(.title)\n\n\(.body)"' >"$dir/issue-$parent.md"
-    steer="$(msw_gh api --paginate "repos/{owner}/{repo}/issues/$parent/comments?per_page=100" --jq '.[] | select(.body | startswith("<!-- mintswarm: steer -->")) | .body + "\n"')"
+    steer="$(steer_comments "$parent")"
     if [ -n "$steer" ]; then
         printf '\n\n## Maintainer decisions on #%s\n\n%s\n' "$parent" "$steer" >>"$dir/issue-$parent.md"
     fi

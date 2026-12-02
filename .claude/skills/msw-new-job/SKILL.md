@@ -12,7 +12,7 @@ Run:
 bash .claude/skills/msw-new-job/new-job.sh ISSUE SLUG KIND | --refresh ISSUE SLUG
 ```
 
-Creates the worktree `.mintswarm/worktrees/mintswarm-<issue>-<slug>` of the main checkout on the branch `mintswarm/<issue>-<slug>` from `origin/<work branch>`, writes `inputs/issue.md` (the header with the Kind and Components, the body, the steer comments as "Maintainer decisions" and the note comments as "Runner notes"), copies the parent's issue and artefacts, writes `inputs/vcs.json`, publishes the `Pipeline state` artefact, sets `analysing` with `tool field` and runs `tool ancestor-decisions fetch` and `assemble` (Session procedure, steps 5, 12 and 17 of `.mintswarm/dogfood/github/README.md`).
+Creates the worktree `.mintswarm/worktrees/mintswarm-<issue>-<slug>` of the main checkout on the branch `mintswarm/<issue>-<slug>` from `origin/<work branch>`, writes `inputs/issue.md` (the header with the Kind and Components, the body, the steer comments that count (the keeper's, the bee's before the cut-over, and those of persons with write access) as "Maintainer decisions" and the note comments as "Runner notes"), copies the parent's issue and artefacts, writes `inputs/vcs.json`, publishes the `Pipeline state` artefact, sets `analysing` with `tool field` and runs `tool ancestor-decisions fetch` and `assemble` (Session procedure, steps 5, 12 and 17 of `.mintswarm/dogfood/github/README.md`).
 
 `--refresh ISSUE SLUG` rebuilds `inputs/issue.md` only, keeping its kind; run it after each Q&A record, before the next stage.
 
