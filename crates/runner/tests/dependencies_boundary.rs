@@ -16,18 +16,17 @@
 //! only the crate's own manifest: a rename in the root `[workspace.dependencies]` entry that an
 //! allowed crate inherits is out of its reach, and the dependency review sees it as a change to
 //! the root `Cargo.toml`. So is a dependency that sets its own `[lib] name`. `new_packages.rs`,
-//! which reads lockfiles from git and writes a report, has its own further allowlist of crates,
-//! std modules and runner modules, none of them an HTTP client, and so do `archive.rs` and its
-//! tests, and so do the prefetch sources (`prefetch.rs`, `prefetch/registry.rs` and
-//! `prefetch/select.rs`), whose needles run on their raw text as every other file's do, and
-//! their tests; of `std::os`, these name only `std::os::unix::fs`. The archive tests' own scan names processes and the dogfood tree as string data,
-//! so their needles run on their comment- and string-free copy; so do the prefetch tests', whose
-//! strings hold sample Rust and JS text, with no include exempt. Exactly one
-//! `include_str!("../../archive.rs")` is exempt, and only when the lexed text, strings kept,
-//! holds it once as code; `dependencies.rs` may name the dogfood tree in its doc. Only the
-//! transport may name `reqwest` and `tokio`; its own test module is exempt from the path rules
-//! and the needles, because its child-process test needs the process, environment and network
-//! modules.
+//! which reads lockfiles from git and writes a report, has its own further allowlist of crates, std
+//! modules and runner modules, none of them an HTTP client, and so do `archive.rs` and its tests,
+//! and so do the prefetch sources (`prefetch.rs`, `prefetch/registry.rs` and `prefetch/select.rs`),
+//! whose needles run on their raw text as every other file's do, and their tests; of `std::os`,
+//! these name only `std::os::unix::fs`. The archive tests' own scan names processes and the dogfood
+//! tree as string data, so their needles run on their comment- and string-free copy; so do the
+//! prefetch tests', whose strings hold sample Rust and JS text, with no include exempt. Exactly one
+//! `include_str!("../../archive.rs")` is exempt, and only when the lexed text, strings kept, holds
+//! it once as code; `dependencies.rs` may name the dogfood tree in its doc. Only the transport may
+//! name `reqwest` and `tokio`; its own test module is exempt from the path rules and the needles,
+//! because its child-process test needs the process, environment and network modules.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
