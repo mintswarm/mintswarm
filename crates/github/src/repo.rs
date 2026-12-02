@@ -1,6 +1,7 @@
 //! Repository reads without a clone, design §9.4: a branch's head, the repository's default
-//! branch and a file's bytes at a commit, through the contents, repository and branch endpoints,
-//! and on top of them a file's text and the CODEOWNERS file in force at a commit.
+//! branch, whether a commit exists, and a file's bytes at a commit, through the contents,
+//! repository, branch and commit endpoints, and on top of them a file's text and the CODEOWNERS
+//! file in force at a commit.
 //!
 //! Every request goes through [`GitHubReads`]' GET path, so it shares its ETag cache, its retry
 //! layer and policy, and its rate-limit pause. A file is read inline from the contents API; a
@@ -32,6 +33,8 @@ use crate::token::Permissions;
 /// repository the token cannot see, so [`RepoReads::read_file`] reads all of these as `None`.
 /// Pin the revision with [`RepoReads::branch_head`] through the same reader first: it
 /// reports lost access as [`RepoReadError::Inaccessible`], and the commit it returns is known.
+/// For a commit given from elsewhere, [`GitHubRepoReads::has_commit`] tells a missing file at a
+/// known commit from a commit GitHub does not show.
 #[derive(Clone, Copy, Debug)]
 pub struct GitHubRepoReads<'a> {
     reads: &'a GitHubReads,
@@ -65,6 +68,22 @@ impl GitHubRepoReads<'_> {
                 .map(Some)
                 .map_err(|_| RepoReadError::NotText),
             None => Ok(None),
+        }
+    }
+
+    /// Whether GitHub shows the commit `rev` in this repository, through the commits endpoint: a
+    /// 404 or a 422 is `false`, so a repository the token cannot see reads as an unknown commit
+    /// too. `rev` must be a full commit id, or the read fails with [`RepoReadError::InvalidRev`]
+    /// before a request; any other failure is classed as a branch head read's.
+    pub async fn has_commit(&self, rev: &RevId) -> Result<bool, RepoReadError> {
+        if !is_commit_id(&rev.0) {
+            return Err(RepoReadError::InvalidRev);
+        }
+        let commit_path = format!("{}/commits/{}", self.reads.repo_path(), rev.0);
+        match self.reads.get(self.token, &commit_path).await {
+            Ok(_) => Ok(true),
+            Err(ReadError::NotFound { .. } | ReadError::Status { status: 422, .. }) => Ok(false),
+            Err(error) => Err(head_error(error)),
         }
     }
 

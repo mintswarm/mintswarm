@@ -750,3 +750,53 @@ async fn codeowners_at_a_moving_ref_is_refused_before_any_request() {
     assert!(matches!(error, RepoReadError::InvalidRev), "{error:?}");
     assert!(responder.requests().is_empty());
 }
+
+#[tokio::test]
+async fn a_known_commit_exists() {
+    let responder = Responder::start().await;
+    responder.reply(200, format!(r#"{{"sha":"{COMMIT}"}}"#));
+    let reads = client(&responder);
+    let token = token();
+    assert!(
+        reads
+            .repo_reads(&token)
+            .has_commit(&commit())
+            .await
+            .unwrap()
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, format!("{REPO_PATH}/commits/{COMMIT}"));
+}
+
+#[tokio::test]
+async fn an_unknown_commit_does_not_exist() {
+    for (status, body) in [
+        (404, NOT_FOUND),
+        (422, r#"{"message":"No commit found for SHA"}"#),
+    ] {
+        let responder = Responder::start().await;
+        responder.reply(status, body);
+        let reads = client(&responder);
+        let token = token();
+        let found = reads.repo_reads(&token).has_commit(&commit()).await;
+        assert_eq!(found, Ok(false), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_commit_check_at_a_moving_ref_is_refused_before_any_request() {
+    let responder = Responder::start().await;
+    let reads = client(&responder);
+    let token = token();
+    for rev in ["master", "", &COMMIT[..12]] {
+        let error = reads
+            .repo_reads(&token)
+            .has_commit(&RevId(rev.to_owned()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RepoReadError::InvalidRev), "{error:?}");
+    }
+    assert!(responder.requests().is_empty());
+}
