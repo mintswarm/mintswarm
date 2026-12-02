@@ -33,8 +33,9 @@ as they are:
 
 1. keep the round with `runner-at-base.sh keep-round review N --head SHA
    --rounds DIR --no-address`;
-2. collect the facts: `landing/collect-facts.py fetch`, then `assemble`,
-   which writes .mintswarm/job/inputs/landing/facts.json; right after it,
+2. collect the facts: `landing/collect-facts.py fetch`, then
+   `runner-at-base.sh landing-facts assemble`, which writes
+   .mintswarm/job/inputs/landing/facts.json; right after it,
    `tool ancestor-decisions fetch`, then `assemble`, through
    `runner-at-base.sh --head origin/<work branch>`, which writes
    .mintswarm/job/inputs/ancestors.md;
@@ -88,8 +89,9 @@ Inputs
   base is the landing floor's merge_base in that store.
 - PATH given to --plan, the approved plan, read as UTF-8 by the plan
   floor's read_plan; an unreadable one is unusable input.
-- PATH given to --facts, the landing facts (landing/collect-facts.py
-  assemble).
+- PATH given to --facts, the landing facts, which
+  `mintswarm-runner tool landing-facts assemble` writes, run as
+  `runner-at-base.sh landing-facts assemble`.
 - The landing floor's verdict, .mintswarm/job/outputs/landing-floor.json.
 - PATH given to --landing, the landing stage's landing.md.
 

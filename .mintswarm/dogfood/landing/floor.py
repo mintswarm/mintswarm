@@ -45,7 +45,8 @@ Inputs:
   `--diff-algorithm=myers`, `--no-ext-diff`, `--no-textconv`,
   `--no-relative` and `--no-color`, which override any `diff.*` config.
 - PATH after --facts, the landing facts: the facts.json that
-  `collect-facts.py assemble` writes (see landing/collect-facts.py). A
+  `mintswarm-runner tool landing-facts assemble` writes, run as
+  `runner-at-base.sh landing-facts assemble`. A
   symbolic link as its final component, or anything but a regular file,
   is refused; symbolic links among the directories above it are followed. It is read after the merge base is found and
   before the plan, and must be strict UTF-8 JSON (no duplicate keys, no
@@ -244,9 +245,9 @@ rule that hits then also says why: a declared gate path without its entry
 adds `<path> is declared, but no gate_changes entry starts with '<path>:'`,
 and with no human approval the rule ends with `the plan was not approved
 by a human (<cause>), so the footprint covers none of these paths`. The
-approver is the one the session gave collect-facts.py, trusted by
-convention like the rest of the facts, so under a `judged` mode the
-protected targets rest on that convention too.
+approver is the one the session gave `runner-at-base.sh landing-facts
+assemble`, trusted by convention like the rest of the facts, so under a
+`judged` mode the protected targets rest on that convention too.
 
 The facts rules trust what the facts file says, apart from staleness: a
 last review round that judged another commit is a hit whatever its
