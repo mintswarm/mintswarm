@@ -18,11 +18,12 @@
 //! which reads lockfiles from git and writes a report, has its own further allowlist of crates,
 //! std modules and runner modules, none of them an HTTP client, and so do `archive.rs` and its
 //! tests. The archive tests' own scan names processes and the dogfood tree as string data, so
-//! their needles run on their comment- and string-free copy, with exactly one
-//! `include_str!("../../archive.rs")` exempt; `dependencies.rs` may name the dogfood tree in its
-//! doc. Only the transport may
-//! name `reqwest` and `tokio`; its own test module is exempt from the path rules and the
-//! needles, because its child-process test needs the process, environment and network modules.
+//! their needles run on their comment- and string-free copy. Exactly one
+//! `include_str!("../../archive.rs")` is exempt, and only when the lexed text, strings kept,
+//! holds it once as code; `dependencies.rs` may name the dogfood tree in its doc. Only the
+//! transport may name `reqwest` and `tokio`; its own test module is exempt from the path rules
+//! and the needles, because its child-process test needs the process, environment and network
+//! modules.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -129,7 +130,8 @@ const NEW_PACKAGES_CRATE_PATHS: [&str; 3] =
 /// The text no scanned file but the transport's tests may hold: a process, the dogfood tree, or
 /// source pulled in from outside the tree. The archive tests are checked on their comment- and
 /// string-free copy, so only their comments and string data are lifted, and one
-/// `include_str!("../../archive.rs")`, of the module they test, is exempt.
+/// `include_str!("../../archive.rs")`, of the module they test, is exempt when it appears once
+/// as code.
 const NEEDLES: [&str; 7] = [
     "dogfood",
     "process::",
@@ -175,7 +177,8 @@ enum Kind {
     /// `dependencies/archive/tests/mod.rs`, whose own scan of `archive.rs` names processes, the
     /// file system and the dogfood tree as data. Its needles and path rules run on its comment-
     /// and string-free copy, so they lift only what its comments and string literals hold, and
-    /// exactly one `include_str!("../../archive.rs")` is exempt; every other `include_str!`,
+    /// exactly one `include_str!("../../archive.rs")` is exempt, decided on its lexed text with
+    /// strings kept, where it must appear once as code; every other `include_str!`,
     /// `include!`, `include_bytes!`, `#[path`, `Command`, `process::` or `dogfood` in its code
     /// still fails.
     ArchiveTests,
@@ -227,19 +230,46 @@ fn ident(c: char) -> bool {
 /// `text` with every comment removed, a block comment leaving one space, and literals copied
 /// unchanged; `None` when a literal or a block comment is unterminated.
 fn strip_comments(text: &str) -> Option<String> {
-    lex_code(text, true)
+    lex_code(text, true, None).map(|(code, _)| code)
 }
 
 /// `text` as [`strip_comments`] gives it, but with every string literal, raw or not, left as
 /// `""`, so the text a test names as data is not read as paths.
 fn strip_comments_and_strings(text: &str) -> Option<String> {
-    lex_code(text, false)
+    lex_code(text, false, None).map(|(code, _)| code)
+}
+
+/// The archive tests' text with comments removed and strings kept, and with
+/// [`ARCHIVE_TESTS_INCLUDE`] replaced by a space when it appears exactly once as code: starting
+/// a token, after no identifier character, `#` or `'`, and outside every literal and comment.
+/// Otherwise nothing is replaced, so the include fails the needles. `None` when a literal or a
+/// block comment is unterminated.
+fn exempt_archive_include(text: &str) -> Option<String> {
+    let (exempted, count) = lex_code(text, true, Some(ARCHIVE_TESTS_INCLUDE))?;
+    if count == 1 {
+        Some(exempted)
+    } else {
+        strip_comments(text)
+    }
+}
+
+/// Whether a non-empty `exempt` starts a code token at `chars[at]`: it follows no identifier
+/// character, `#` or `'`.
+fn exempt_starts(chars: &[char], at: usize, exempt: &[char]) -> bool {
+    let before = at.checked_sub(1).map(|back| chars[back]);
+    let token_start = !before.is_some_and(|c| ident(c) || c == '#' || c == '\'');
+    !exempt.is_empty() && token_start && chars[at..].starts_with(exempt)
 }
 
 /// `text` with every comment removed, a block comment leaving one space, and string literals
-/// copied when `strings` is set or left as `""` when not; `None` when a literal or a block
-/// comment is unterminated.
-fn lex_code(text: &str, strings: bool) -> Option<String> {
+/// copied when `strings` is set or left as `""` when not. Each occurrence of `exempt` that
+/// starts a code token is replaced by a space, and the count of them is returned beside the
+/// text. `None` when a literal or a block comment is unterminated.
+fn lex_code(text: &str, strings: bool, exempt: Option<&str>) -> Option<(String, usize)> {
+    let exempt: Vec<char> = exempt
+        .map(|exempt| exempt.chars().collect())
+        .unwrap_or_default();
+    let mut exempted = 0;
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -321,12 +351,16 @@ fn lex_code(text: &str, strings: bool) -> Option<String> {
                 }
             }
             out.extend(&chars[start..i]);
+        } else if exempt_starts(&chars, i, &exempt) {
+            out.push(' ');
+            i += exempt.len();
+            exempted += 1;
         } else {
             out.push(c);
             i += 1;
         }
     }
-    Some(out)
+    Some((out, exempted))
 }
 
 /// When a raw string starts at `at`: `Some(Some(end))` past its closing quote, or `Some(None)`
@@ -451,26 +485,11 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     if kind == Kind::TransportTests {
         return found;
     }
-    // The archive tests read the module they test once, in exactly this form. The include is
-    // replaced with a space, never deleted, so the text around it cannot join into a comment or
-    // a raw-string opener, and it must not follow an identifier character or `#`, as in the raw
-    // identifier spelling `r#include_str!`.
-    let exempted;
-    let text = match text.find(ARCHIVE_TESTS_INCLUDE) {
-        Some(at)
-            if kind == Kind::ArchiveTests
-                && !text[..at]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| ident(c) || c == '#') =>
-        {
-            exempted = text.replacen(ARCHIVE_TESTS_INCLUDE, " ", 1);
-            &exempted
-        }
-        _ => text,
-    };
+    // The archive tests read the module they test once, in exactly this form. The exemption is
+    // decided on the lexed text, strings kept, where the include must appear exactly once as
+    // code; it is replaced there by a space, and only then are the strings blanked.
     let lexed = if kind == Kind::ArchiveTests {
-        strip_comments_and_strings(text)
+        exempt_archive_include(text).and_then(|code| strip_comments_and_strings(&code))
     } else {
         strip_comments(text)
     };
@@ -920,6 +939,25 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             "macro_rules! keep { ($a:tt $b:tt $c:tt $d:tt $($rest:tt)*) => { $($rest)* }; } \
              keep! { r#include_str!(\"../../archive.rs\")\"x\" \
              include!(\"../../../exec/client.rs\"); const _: &str = \"#\"; } // \"",
+            Kind::ArchiveTests,
+            Violation::Needle("include!"),
+        ),
+        (
+            "macro_rules! keep { ($a:tt $b:tt $c:tt $d:tt $($rest:tt)*) => { $($rest)* }; } \
+             fn f() -> char { keep! { 'include_str!(\"../../archive.rs\")'\"' \
+             include!(\"../../../exec/client.rs\"); '\"' } }",
+            Kind::ArchiveTests,
+            Violation::Needle("include!"),
+        ),
+        (
+            "macro_rules! keep { ($a:tt $b:tt $c:tt $d:tt $($rest:tt)*) => { $($rest)* }; } \
+             fn f() -> u8 { keep! { 'include_str!(\"../../archive.rs\")'\"' \
+             Command::new(\"sh\"); b'\"' } }",
+            Kind::ArchiveTests,
+            Violation::Needle("Command"),
+        ),
+        (
+            "let s = r#\"include_str!(\"../../archive.rs\")\"#; include!(\"x.rs\");",
             Kind::ArchiveTests,
             Violation::Needle("include!"),
         ),
