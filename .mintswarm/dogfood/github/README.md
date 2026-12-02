@@ -14,7 +14,7 @@ Each of mintswarm's GitHub Apps plays one role, and a self-hosted setup chooses 
 
 | Role | What it does | Config file | Override | Our App |
 | --- | --- | --- | --- | --- |
-| bee | the runner: pushes `mintswarm/*` and `mintswarm-glossary/*` branches, opens PRs, writes issues, the comments and artifacts that are not evidence (approval packages, pipeline state, TL;DRs, shadow records), mints with `mintswarm-server token` (the session's minter) and `bot-gh.sh` | `~/.config/mintswarm/bee-app.json` | `MSW_APP_CONFIG` | `mintswarm-dev-bee`, id 5874301 |
+| bee | the runner: pushes `mintswarm/*` and `mintswarm-glossary/*` branches, opens PRs, writes issues, the comments and artifacts that are not evidence (approval packages, pipeline state, TL;DRs, shadow records), mints with `mintswarm-server token` (the session's minter), and with `mint-token.sh` inside `bot-gh.sh` and `push.sh` | `~/.config/mintswarm/bee-app.json` | `MSW_APP_CONFIG` | `mintswarm-dev-bee`, id 5874301 |
 | keeper | the control plane: lands PRs (`land.py`), receives the webhook, and posts the approval records, steers and command answers (`keeper-gh.sh`) | `~/.config/mintswarm/keeper-app.json` | `MSW_KEEPER_CONFIG`, never derived from `MSW_APP_CONFIG` | `mintswarm-dev-keeper`, id 5934949 |
 | envoy | the user-facing sign-in App, acting on a user's behalf; the face name, without a suffix | none yet: a reserved name, and `msw_app_profile envoy` refuses | none | none yet |
 
