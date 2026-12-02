@@ -75,6 +75,11 @@
 //! size, raised to the lines floor. As [`field`] is, both are checked by `rust-test` rather than
 //! a self-test.
 //!
+//! [`readiness`] is the port of `readiness/check.py`: it reports which pipeline features the
+//! repository is missing at one commit, over [`mintswarm_rules::readiness`], and with
+//! `--run-gates` runs each gate in a worktree of its own. It is checked by `rust-test` rather
+//! than a self-test.
+//!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output`,
 //! [`render_agents`] and [`step_record`] write through. [`step_record`] is the composites' driver
 //! over an ordered list of named steps, whose record of completed steps lets a rerun resume after
@@ -104,6 +109,7 @@ pub mod plan_floor;
 pub mod pr;
 pub mod pr_labels;
 pub mod push;
+pub mod readiness;
 pub mod render_agents;
 pub mod report_gates;
 pub mod run_gates;

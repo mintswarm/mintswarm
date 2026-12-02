@@ -20,8 +20,8 @@ use mintswarm_runner::tool::landing_facts;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     address, artefact, check, commit, decomposition_floor, gate_launch, gate_paths, gate_select,
-    glossary, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, render_agents, run_gates,
-    save_output, ship, size,
+    glossary, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, readiness, render_agents,
+    run_gates, save_output, ship, size,
 };
 
 /// The mintswarm runner
@@ -334,6 +334,18 @@ enum Tool {
     )]
     RenderAgents {
         /// `[--check]`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Report which pipeline features the repository is missing at a ref: the port of
+    /// `readiness/check.py`
+    #[command(
+        name = "readiness",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool readiness --ref REF [--json PATH] [--run-gates]"
+    )]
+    Readiness {
+        /// `--ref REF [--json PATH] [--run-gates]`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -671,6 +683,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::RenderAgents { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             render_agents::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Readiness { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            readiness::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),
