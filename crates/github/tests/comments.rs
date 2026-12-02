@@ -567,9 +567,57 @@ async fn a_blank_unkeyed_body_is_refused_before_any_request() {
     for body in ["", " \n\r\n\t"] {
         assert_eq!(
             client.post_unkeyed(&token(), IssueNumber(7), body).await,
-            Err(CommentError::Unmarked),
+            Err(CommentError::Blank),
             "{body:?}"
         );
     }
     assert!(responder.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_exact_keyed_probe_needs_the_whole_body() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    // An earlier record by the bot that carries the key line but another body, then the landed
+    // comment itself with CRLF line ends.
+    let other = comment_json(
+        9210,
+        BOT,
+        &format!("{ANSWER_KEY}\nAnother answer."),
+        "2026-11-26T12:00:01Z",
+    );
+    let stored = record().replace('\n', "\r\n");
+    let landed = comment_json(9211, BOT, &stored, "2026-11-26T12:00:01Z");
+    responder.reply(200, serde_json::json!([other, landed]).to_string());
+    let (client, _) = client(&responder, two_attempts());
+    let posted = client
+        .post_keyed_exact(&token(), IssueNumber(7), ANSWER_KEY, &record())
+        .await;
+    assert_eq!(
+        posted,
+        Ok(steer_comment(9211, &stored, "2026-11-26T12:00:01Z"))
+    );
+    assert_eq!(posts(&responder.requests()), 1);
+}
+
+#[tokio::test]
+async fn an_exact_keyed_probe_that_finds_only_the_key_line_sends_again() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    let other = comment_json(
+        9212,
+        BOT,
+        &format!("{ANSWER_KEY}\nAnother answer."),
+        "2026-11-26T12:00:01Z",
+    );
+    responder.reply(200, serde_json::json!([other]).to_string());
+    responder.reply(201, CREATED_RECORD);
+    let (client, _) = client(&responder, two_attempts());
+    let posted = client
+        .post_keyed_exact(&token(), IssueNumber(7), ANSWER_KEY, &record())
+        .await;
+    assert_eq!(posted, Ok(record_comment(9101, "2026-11-26T12:00:02Z")));
+    let requests = responder.requests();
+    assert_eq!(posts(&requests), 2);
+    assert_eq!(requests.len(), 3);
 }

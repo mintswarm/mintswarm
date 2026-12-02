@@ -11,6 +11,7 @@
 //! its mark, as the landed attempt. A probe that cannot read the comments ends the call rather
 //! than risk a duplicate.
 //!
+//! [`CommentClient::post_keyed_exact`] probes for the key line and the whole body together.
 //! [`CommentClient::post_unkeyed`] posts a body with no key line, such as a plain steer: its
 //! probe takes the newest comment by the client's own login since the call started whose body
 //! equals the one sent, both with CRLF read as LF and trailing whitespace trimmed.
@@ -47,6 +48,9 @@ pub enum CommentError {
         "the body does not carry its key line, or the key is no marker line, or is a kind marker"
     )]
     Unmarked,
+    /// The body is empty after trimming, so there is nothing to post. Nothing was sent.
+    #[error("the body is blank")]
+    Blank,
     /// GitHub has no such issue, or does not show it to the token.
     #[error("{endpoint}: not found")]
     NotFound {
@@ -167,9 +171,34 @@ impl CommentClient {
         .await
     }
 
+    /// Posts `body` as a comment keyed by `key` on `issue` with `token`, once, as
+    /// [`post_keyed`](CommentClient::post_keyed) does, except that the probe's find must also
+    /// have the body sent, both with CRLF read as LF and trailing whitespace trimmed, as
+    /// [`post_unkeyed`](CommentClient::post_unkeyed)'s probe compares them. A body that only
+    /// carries the key line, such as one quoting another record's marker, never stands in for
+    /// it. `key` and `body` are checked as [`post_keyed`](CommentClient::post_keyed) checks them.
+    pub async fn post_keyed_exact(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+        key: &str,
+        body: &str,
+    ) -> Result<Comment, CommentError> {
+        let key = key.trim();
+        if !is_key(key) || !has_line(body, key) {
+            return Err(CommentError::Unmarked);
+        }
+        let sent = normalised(body);
+        let sent = sent.as_str();
+        self.post(token, issue, body, &|comment: &Comment| {
+            has_line(&comment.body, key) && normalised(&comment.body) == sent
+        })
+        .await
+    }
+
     /// Posts `body`, which needs no key line, as a comment on `issue` with `token`, once.
     ///
-    /// A body that is empty after trimming is [`CommentError::Unmarked`] before any request.
+    /// A body that is empty after trimming is [`CommentError::Blank`] before any request.
     /// Each attempt is granted and paused as [`post_keyed`](CommentClient::post_keyed)'s are.
     /// After an attempt that may have landed, the probe's find is returned in place of a second
     /// post: the newest comment by `bot` since the call started whose body equals `body`, both
@@ -183,7 +212,7 @@ impl CommentClient {
     ) -> Result<Comment, CommentError> {
         let sent = normalised(body);
         if sent.is_empty() {
-            return Err(CommentError::Unmarked);
+            return Err(CommentError::Blank);
         }
         let sent = sent.as_str();
         self.post(token, issue, body, &|comment: &Comment| {

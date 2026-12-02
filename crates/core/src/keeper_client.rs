@@ -75,7 +75,7 @@ impl KeeperError {
         match self {
             Self::Mint(error) => error.before_request(),
             Self::Client(_)
-            | Self::Comment(CommentError::Unmarked)
+            | Self::Comment(CommentError::Unmarked | CommentError::Blank)
             | Self::Read(RepoReadError::InvalidRev | RepoReadError::InvalidPath) => true,
             Self::Comment(_) | Self::Read(_) | Self::Author { .. } | Self::UnknownCommit { .. } => {
                 false
@@ -156,9 +156,10 @@ impl KeeperClient {
     /// Posts `body` on `issue` (an issue or a pull request) as the keeper, once.
     ///
     /// A body with a key line, as the tracker keys its comments, is posted with
-    /// [`CommentClient::post_keyed`], and any other with [`CommentClient::post_unkeyed`], whose
-    /// probe matches the whole body. A body that is blank is [`CommentError::Unmarked`] before
-    /// any request. The posted comment's author must be [`bot`](KeeperClient::bot), compared
+    /// [`CommentClient::post_keyed_exact`], and any other with [`CommentClient::post_unkeyed`];
+    /// either probe matches the whole body, so a body that quotes another record's marker line
+    /// never takes that record for its own. A body that is blank is [`CommentError::Blank`]
+    /// before any request. The posted comment's author must be [`bot`](KeeperClient::bot), compared
     /// ASCII case-insensitively, or the call is [`KeeperError::Author`], which carries the
     /// comment's URL: it was posted, and must not be posted again.
     pub async fn post_comment(
@@ -167,11 +168,15 @@ impl KeeperClient {
         body: &str,
     ) -> Result<Comment, KeeperError> {
         if body.trim().is_empty() {
-            return Err(CommentError::Unmarked.into());
+            return Err(CommentError::Blank.into());
         }
         let token = self.token(&Self::write_permissions()).await?;
         let comment = match comment_key(body) {
-            Some(key) => self.comments.post_keyed(&token, issue, &key, body).await?,
+            Some(key) => {
+                self.comments
+                    .post_keyed_exact(&token, issue, &key, body)
+                    .await?
+            }
             None => self.comments.post_unkeyed(&token, issue, body).await?,
         };
         if !comment.author.0.eq_ignore_ascii_case(&self.bot.0) {
@@ -250,6 +255,7 @@ mod tests {
             KeeperError::Mint(MintError::Token(TokenError::NoPermissions)),
             KeeperError::Client(ClientError::Client),
             KeeperError::Comment(CommentError::Unmarked),
+            KeeperError::Comment(CommentError::Blank),
             KeeperError::Read(RepoReadError::InvalidRev),
             KeeperError::Read(RepoReadError::InvalidPath),
         ];
