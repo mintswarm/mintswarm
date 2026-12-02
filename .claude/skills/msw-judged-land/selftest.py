@@ -664,8 +664,13 @@ FAKE_GITHUB = {
     "watch-plan-approvals.py": "import sys\n\n\ndef keeper_login():\n    return 'keeper'\n\n\n"
     "if __name__ == '__main__':\n    sys.exit('WATCHER-RAN')\n",
     "ancestor-decisions.py": "BEE_CUTOVER = '2026-01-01T00:00:00Z'\n",
-    # msw-state.py's heading scan: the indices of the `## ` headings (the fixtures hold no fences).
-    "reclassify.py": "def scan(lines):\n    return [i for i, line in enumerate(lines) if line.startswith('## ')], None\n",
+    # `msw-state.py short-title read ANALYSIS` in its documented form: the section's one line
+    # `short title: NAME` and exit 0, or exit 1 when the analysis has none.
+    "msw-state.py": "import sys\n\n"
+    "text = open(sys.argv[3]).read()\n"
+    "lines = [line for line in text.partition('## Short title\\n')[2].splitlines() if line.strip()]\n"
+    "if not lines:\n    sys.exit('msw-state.py: no short title')\n"
+    "print(lines[0])\n",
 }
 
 
@@ -676,7 +681,6 @@ def stubbed(tmp: Path) -> tuple:
         f.write(STUBS)
     github = repo / ".mintswarm" / "dogfood" / "github"
     github.mkdir(parents=True)
-    shutil.copy(ROOT / ".mintswarm/dogfood/github/msw-state.py", github / "msw-state.py")
     for name, text in FAKE_GITHUB.items():
         (github / name).write_text(text)
     job = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x" / ".mintswarm" / "job"
