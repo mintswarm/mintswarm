@@ -1,6 +1,6 @@
 # Dogfooding tools
 
-The scripts here run mintswarm's pipeline by hand while the Rust runner is being built. Each is a transient stand-in for a `mintswarm-runner tool <name>` command, a `mintswarm-server` subcommand, or a step that retires it: "Ported tools" lists the runner tools, and "Plane-side scripts" maps every entry under `github/`.
+The scripts here run mintswarm's pipeline by hand while the Rust runner is being built. Most are transient stand-ins for a `mintswarm-runner tool <name>` command or a `mintswarm-server` subcommand, some retire without a port, and a few are not stand-ins at all: "Ported tools" lists the runner tools, and "Plane-side scripts" maps every entry under `github/`.
 
 ## Project setup
 
@@ -55,7 +55,7 @@ Ported tools:
 
 ## Plane-side scripts
 
-The table maps every entry under `github/` to the subcommand that replaces it, with the issue that brings it, or to the issue or condition that retires it, or says why it is not a stand-in for the plane. Switched is `yes` when the session procedures (`github/README.md`, `landing/README.md`, `plan-approval/README.md`) call the replacement for every use, `no` otherwise, and `—` for an entry that is not a stand-in; each child of #840 flips its own row.
+The table maps every entry under `github/` to the subcommand that replaces it, with the issue that brings it, or to the issue or condition that retires it, or says why it is not a stand-in for the plane. Switched is `yes` when the session procedures (`github/README.md`, `landing/README.md`, `plan-approval/README.md`) call the replacement for every use, `no` otherwise, and `—` for an entry that is not a stand-in. Whichever change ports, switches or retires an entry under `github/` updates its row in the same PR, and a change that adds or ports a runner tool updates both this table and "Ported tools".
 
 | Script | Replacement | Switched |
 | --- | --- | --- |
