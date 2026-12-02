@@ -270,13 +270,13 @@ Every refusal prints a `refused: <code>` line to stderr, then a human message, a
 | `protected-path` | the change or the plan's footprint touches a protected path, renames included | `preconditions.py` |
 | `unanswered-question` | a `blocking-questions` hit no keeper Q&A record answers word for word | `preconditions.py` |
 | `watcher-failed` | `watch-plan-approvals.py` exited non-zero | `preconditions.py` |
-| `no-approval-line` | `watch-plan-approvals.py` printed no matching `approve` or `hand-set` line | `preconditions.py` |
+| `no-approval-line` | `watch-plan-approvals.py` printed no matching `hand-set` line | `preconditions.py` |
 | `approver-not-owner` | the approving comment is not by the issue's owner | `preconditions.py` |
 | `approver-bot` | the approving comment is by a bot | `preconditions.py` |
 | `approver-no-write` | the owner has no write, maintain or admin permission | `preconditions.py` |
 | `comment-edited` | the approving comment was edited | `preconditions.py` |
 | `comment-before-package` | the approving comment predates the latest package | `preconditions.py` |
-| `not-approve` | the approving comment's first line is not `approve` | `preconditions.py` |
+| `not-approve` | the approving comment's first line is not `approve` (or, for a plan, `/approve-plan`) | `preconditions.py` |
 | `unreadable-input` | an input the check cannot read; every check fails closed on it | `preconditions.py`, and `msw_check` when a check printed no code |
 | `usage` | the check's arguments are wrong | `preconditions.py` |
 
