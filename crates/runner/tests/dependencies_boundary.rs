@@ -20,9 +20,13 @@
 //! modules and runner modules, none of them an HTTP client, and so do `archive.rs` and its tests,
 //! and so do the prefetch sources (`prefetch.rs`, `prefetch/registry.rs` and `prefetch/select.rs`),
 //! whose needles run on their raw text as every other file's do, and their tests; of `std::os`,
-//! these name only `std::os::unix::fs`. The archive tests' own scan names processes and the dogfood
-//! tree as string data, so their needles run on their comment- and string-free copy; so do the
-//! prefetch tests', whose strings hold sample Rust and JS text, with no include exempt. Exactly one
+//! these name only `std::os::unix::fs`. The screen sources (`screen.rs`, `screen/record.rs` and
+//! `screen/review.rs`), whose needles run on their raw text, have an allowlist of their own: the
+//! rules' and the domain's crates, the file system, I/O, path and argument std modules, the argument
+//! parser, and no `std::os`; their tests add `tempfile` and `std::os::unix::fs`. The archive tests'
+//! own scan names processes and the dogfood tree as string data, so their needles run on their
+//! comment- and string-free copy; so do the prefetch and screen tests', whose strings hold sample
+//! text, with no include exempt. Exactly one
 //! `include_str!("../../archive.rs")` is exempt, and only when the lexed text, strings kept, holds
 //! it once as code; `dependencies.rs` may name the dogfood tree in its doc. Only the transport may
 //! name `reqwest` and `tokio`; its own test module is exempt from the path rules and the needles,
@@ -151,6 +155,29 @@ const PREFETCH_CRATE_PATHS: [&str; 2] = ["tool::atomic_write", "tool::plan_args:
 /// sample archives.
 const PREFETCH_TESTS_CRATES: [&str; 5] = ["tempfile", "tar", "flate2", "sha2", "base64"];
 
+/// The further crates the screen sources may name: the rules' exit helpers and the domain's
+/// calendar dates. None is an HTTP client.
+const SCREEN_CRATES: [&str; 2] = ["mintswarm_rules", "mintswarm_domain"];
+
+/// The further std modules the screen sources and their tests may name, for the output directory,
+/// the metadata files and the arguments.
+const SCREEN_STD_MODULES: [&str; 4] = ["ffi", "fs", "io", "path"];
+
+/// The further names the screen sources may use as a path root: the argument parser and the
+/// screen's own two modules.
+const SCREEN_MODULES: [&str; 3] = ["plan_args", "record", "review"];
+
+/// The `crate::` paths outside `crate::tool::dependencies::` that the screen sources may name.
+const SCREEN_CRATE_PATHS: [&str; 1] = ["tool::plan_args::"];
+
+/// The further crate the screen tests may name beside the screen sources' crates, for their
+/// temporary directories.
+const SCREEN_TESTS_CRATES: [&str; 1] = ["tempfile"];
+
+/// The std paths, after `std::`, the screen tests may name beside their std modules: the Unix
+/// symlinks and file modes, and nothing else of `std::os`.
+const SCREEN_TESTS_STD_PATHS: [&str; 1] = ["os::unix::fs"];
+
 /// The `crate::` paths outside `crate::tool::dependencies::` that `new_packages.rs` may name.
 const NEW_PACKAGES_CRATE_PATHS: [&str; 3] =
     ["exec::git::", "tool::atomic_write", "tool::plan_args::"];
@@ -210,6 +237,14 @@ enum Kind {
     /// needles and path rules run on its comment- and string-free copy, with no include exempt,
     /// so the same text written as code still fails.
     PrefetchTests,
+    /// `dependencies/screen.rs`, `dependencies/screen/record.rs` and
+    /// `dependencies/screen/review.rs`, the screen tool, with an allowlist of their own for the
+    /// output directory, the metadata files, the calendar dates and the arguments. Their needles
+    /// run on the raw text.
+    Screen,
+    /// `dependencies/screen/tests/mod.rs`, whose strings hold sample registry metadata. Its
+    /// needles and path rules run on its comment- and string-free copy, with no include exempt.
+    ScreenTests,
     /// `dependencies/archive/tests/mod.rs`, whose own scan of `archive.rs` names processes, the
     /// file system and the dogfood tree as data. Its needles and path rules run on its comment-
     /// and string-free copy, so they lift only what its comments and string literals hold, and
@@ -537,7 +572,7 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     // code; it is replaced there by a space, and only then are the strings blanked.
     let lexed = if kind == Kind::ArchiveTests {
         exempt_archive_include(text).and_then(|code| strip_comments_and_strings(&code))
-    } else if kind == Kind::PrefetchTests {
+    } else if matches!(kind, Kind::PrefetchTests | Kind::ScreenTests) {
         strip_comments_and_strings(text)
     } else {
         strip_comments(text)
@@ -548,10 +583,12 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     };
     for needle in NEEDLES {
         // `dependencies.rs` names the scripts its tools port in its doc, so its `dogfood` needle
-        // runs on the comment-free copy; the archive and prefetch tests' needles run on the
-        // comment- and string-free copy.
-        let checked = if matches!(kind, Kind::ArchiveTests | Kind::PrefetchTests)
-            || (kind == Kind::Root && needle == "dogfood")
+        // runs on the comment-free copy; the archive, prefetch and screen tests' needles run on
+        // the comment- and string-free copy.
+        let checked = if matches!(
+            kind,
+            Kind::ArchiveTests | Kind::PrefetchTests | Kind::ScreenTests
+        ) || (kind == Kind::Root && needle == "dogfood")
         {
             &code
         } else {
@@ -568,12 +605,15 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
     let archive_tests = kind == Kind::ArchiveTests;
     let prefetch = kind == Kind::Prefetch;
     let prefetch_tests = kind == Kind::PrefetchTests;
+    let screen = kind == Kind::Screen;
+    let screen_tests = kind == Kind::ScreenTests;
     let std_module = |name: &str| {
         STD_MODULES.contains(&name)
             || (transport && TRANSPORT_STD_MODULES.contains(&name))
             || (new_packages && NEW_PACKAGES_STD_MODULES.contains(&name))
             || ((archive || archive_tests) && ARCHIVE_STD_MODULES.contains(&name))
             || ((prefetch || prefetch_tests) && PREFETCH_STD_MODULES.contains(&name))
+            || ((screen || screen_tests) && SCREEN_STD_MODULES.contains(&name))
     };
     let allowed_crate = |name: &str| {
         BASE_CRATES.contains(&name)
@@ -583,6 +623,8 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
             || (archive_tests && ARCHIVE_TESTS_CRATES.contains(&name))
             || (prefetch && PREFETCH_CRATES.contains(&name))
             || (prefetch_tests && PREFETCH_TESTS_CRATES.contains(&name))
+            || ((screen || screen_tests) && SCREEN_CRATES.contains(&name))
+            || (screen_tests && SCREEN_TESTS_CRATES.contains(&name))
     };
     let root = |name: &str| {
         BASE_ROOTS.contains(&name)
@@ -592,6 +634,7 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
             || (new_packages && NEW_PACKAGES_MODULES.contains(&name))
             || (archive && ARCHIVE_MODULES.contains(&name))
             || (prefetch && PREFETCH_MODULES.contains(&name))
+            || (screen && SCREEN_MODULES.contains(&name))
     };
     for (at, before, name) in segments(&code) {
         let lower = name.to_lowercase();
@@ -610,11 +653,14 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
         if ["std", "core", "alloc"].contains(&name.as_str()) {
             let second: String = rest.chars().take_while(|c| ident(*c)).collect();
             // A std path allowed whole, ending at a segment boundary.
-            let std_path = (prefetch || prefetch_tests)
-                && PREFETCH_STD_PATHS.iter().any(|path| {
+            let whole = |paths: &[&str]| {
+                paths.iter().any(|path| {
                     rest.strip_prefix(path)
                         .is_some_and(|tail| !tail.starts_with(ident))
-                });
+                })
+            };
+            let std_path = ((prefetch || prefetch_tests) && whole(&PREFETCH_STD_PATHS))
+                || (screen_tests && whole(&SCREEN_TESTS_STD_PATHS));
             if !second.is_empty() && !std_module(&second) && !std_path {
                 found.push(Violation::StdModule(second));
             }
@@ -627,7 +673,8 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
             || (prefetch
                 && PREFETCH_CRATE_PATHS
                     .iter()
-                    .any(|path| rest.starts_with(path)));
+                    .any(|path| rest.starts_with(path)))
+            || (screen && SCREEN_CRATE_PATHS.iter().any(|path| rest.starts_with(path)));
         if name == "crate" && !crate_path {
             found.push(Violation::CratePath);
         }
@@ -752,6 +799,17 @@ fn kind_of(relative: &Path) -> Kind {
         Kind::Prefetch
     } else if relative == Path::new("dependencies/prefetch/tests/mod.rs") {
         Kind::PrefetchTests
+    } else if [
+        "dependencies/screen.rs",
+        "dependencies/screen/record.rs",
+        "dependencies/screen/review.rs",
+    ]
+    .iter()
+    .any(|path| relative == Path::new(path))
+    {
+        Kind::Screen
+    } else if relative == Path::new("dependencies/screen/tests/mod.rs") {
+        Kind::ScreenTests
     } else {
         Kind::Other
     }
@@ -851,6 +909,10 @@ fn only_the_transport_builds_a_client() {
         "dependencies/prefetch/registry.rs",
         "dependencies/prefetch/select.rs",
         "dependencies/prefetch/tests/mod.rs",
+        "dependencies/screen.rs",
+        "dependencies/screen/record.rs",
+        "dependencies/screen/review.rs",
+        "dependencies/screen/tests/mod.rs",
     ] {
         assert!(
             relative.iter().any(|path| path == Path::new(expected)),
@@ -874,6 +936,8 @@ fn only_the_transport_builds_a_client() {
         .chain(&ARCHIVE_TESTS_CRATES)
         .chain(&PREFETCH_CRATES)
         .chain(&PREFETCH_TESTS_CRATES)
+        .chain(&SCREEN_CRATES)
+        .chain(&SCREEN_TESTS_CRATES)
     {
         let name = (*name).to_owned();
         assert!(!renamed.contains(&name), "{name} renames its package");
@@ -1282,6 +1346,71 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             Violation::Root("reqwest".to_owned()),
         ),
         (
+            "let c = reqwest::Client::new();",
+            Kind::Screen,
+            Violation::Root("reqwest".to_owned()),
+        ),
+        (
+            "let c = std::process::Command::new(\"python3\");",
+            Kind::Screen,
+            Violation::Needle("Command"),
+        ),
+        (
+            "let c = std::process::Command::new(\"python3\");",
+            Kind::Screen,
+            Violation::StdModule("process".to_owned()),
+        ),
+        (
+            "let v = std::env::var(\"SSL_CERT_FILE\");",
+            Kind::Screen,
+            Violation::StdModule("env".to_owned()),
+        ),
+        (
+            "let s = std::net::TcpStream::connect(a);",
+            Kind::Screen,
+            Violation::StdModule("net".to_owned()),
+        ),
+        (
+            "let p = \"../../dogfood/dependencies/screen.py\";",
+            Kind::Screen,
+            Violation::Needle("dogfood"),
+        ),
+        (
+            "let names = crate::popular_names::embedded();",
+            Kind::Screen,
+            Violation::CratePath,
+        ),
+        (
+            "crate::tool::atomic_write::write(p, b)",
+            Kind::Screen,
+            Violation::CratePath,
+        ),
+        (
+            "std::os::unix::fs::symlink(a, b)",
+            Kind::Screen,
+            Violation::StdModule("os".to_owned()),
+        ),
+        (
+            "let n = prefetch::load(p, s);",
+            Kind::Screen,
+            Violation::Root("prefetch".to_owned()),
+        ),
+        (
+            "use reqwest::Client;",
+            Kind::ScreenTests,
+            Violation::Root("reqwest".to_owned()),
+        ),
+        (
+            "let c = Command::new(\"sh\");",
+            Kind::ScreenTests,
+            Violation::Needle("Command"),
+        ),
+        (
+            "let s = std::os::unix::net::UnixStream::connect(p);",
+            Kind::ScreenTests,
+            Violation::StdModule("os".to_owned()),
+        ),
+        (
             "let s = \"never closed;",
             Kind::Other,
             Violation::Unterminated,
@@ -1392,5 +1521,19 @@ fn the_scanner_passes_what_stays_inside() {
                           let dir = tempfile::tempdir().unwrap(); use flate2::Compression; \
                           std::os::unix::fs::symlink(a, b).unwrap();";
     let found = violations(prefetch_tests, Kind::PrefetchTests, &sample_dependencies());
+    assert!(found.is_empty(), "{found:?}");
+    let screen = "use crate::tool::plan_args::{self, Spec};\n\
+                  use mintswarm_domain::time::days_from_civil;\n\
+                  use mintswarm_rules::exit::Outcome;\n\
+                  fn f(p: &std::path::Path) -> std::io::Result<std::fs::Metadata> { \
+                  std::fs::symlink_metadata(p) }\n\
+                  fn g(a: &[std::ffi::OsString]) { let _ = plan_args::parse(a, &SPEC); }";
+    let found = violations(screen, Kind::Screen, &sample_dependencies());
+    assert!(found.is_empty(), "{found:?}");
+    let screen_tests = "let samples = [\"Command::new(\\\"sh\\\")\", \"dogfood\"]; \
+                        let dir = tempfile::tempdir().unwrap(); \
+                        std::os::unix::fs::symlink(a, b).unwrap(); \
+                        let today = mintswarm_domain::time::days_from_civil(2026, 12, 1);";
+    let found = violations(screen_tests, Kind::ScreenTests, &sample_dependencies());
     assert!(found.is_empty(), "{found:?}");
 }

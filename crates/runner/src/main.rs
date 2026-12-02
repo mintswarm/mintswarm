@@ -11,9 +11,10 @@ use clap::{Parser, Subcommand};
 use mintswarm_github::GITHUB_API;
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
+use mintswarm_runner::popular_names;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::ancestor_decisions;
-use mintswarm_runner::tool::dependencies::{new_packages, prefetch};
+use mintswarm_runner::tool::dependencies::{new_packages, prefetch, screen};
 use mintswarm_runner::tool::field;
 use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::landing_facts;
@@ -232,6 +233,19 @@ enum Tool {
     )]
     Prefetch {
         /// The arguments of `prefetch.py`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Screen the packages prefetch fetched, from their registry metadata, the OSV advisories
+    /// and the typosquat rule, for the review stage's dependency verdict: the port of
+    /// `dependencies/screen.py review`
+    #[command(
+        name = "screen",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool screen review --dir DIR"
+    )]
+    Screen {
+        /// The arguments of `screen.py`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -640,6 +654,18 @@ fn main() -> ExitCode {
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
                 &*prefetch::live_transport(),
+            )
+        }
+        Command::Tool(Tool::Screen { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            screen::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+                &*screen::live_transport(),
+                popular_names::embedded(),
+                screen::today(),
             )
         }
         Command::Tool(Tool::LandingFacts { .. }) => {

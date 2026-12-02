@@ -40,8 +40,9 @@
 //! [`dependencies`] holds the dependency tools: [`dependencies::new_packages`] is the port of
 //! `dependencies/new-packages.py`, which lists the packages a change adds or upgrades,
 //! [`dependencies::prefetch`] is the port of `dependencies/prefetch.py`, which fetches their
-//! registry metadata and build or install code, and [`dependencies::archive`] is the bounded
-//! in-memory reader for crate and npm tarballs. Beside
+//! registry metadata and build or install code, [`dependencies::screen`] is the port of
+//! `dependencies/screen.py review`, which screens them and flags what needs a closer look, and
+//! [`dependencies::archive`] is the bounded in-memory reader for crate and npm tarballs. Beside
 //! them sit the dependency transport, their only HTTP client, and the advisory source over it,
 //! with OSV as its first implementation.
 //!

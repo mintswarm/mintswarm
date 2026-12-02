@@ -8,6 +8,10 @@
 //! the build or install code of those packages over the transport, narrowed to the registry
 //! hosts, for the same verdict.
 //!
+//! [`screen`] is the port of `dependencies/screen.py review`: it screens those packages from the
+//! metadata [`prefetch`] left, the advisory source and the typosquat rule, and records each
+//! screened or unscreened with its flags, for the same verdict.
+//!
 //! [`archive`] is the bounded in-memory reader for crate and npm tarballs that [`prefetch`] reads
 //! packages through.
 //!
@@ -23,5 +27,6 @@ pub mod advisories;
 pub mod archive;
 pub mod new_packages;
 pub mod prefetch;
+pub mod screen;
 pub mod transport;
 pub mod typosquat;
