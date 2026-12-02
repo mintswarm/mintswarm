@@ -357,7 +357,8 @@ fn exists(path: &Path) -> bool {
 
 /// `--rounds DIR`, rebuilt from its components, once it is checked to be absolute, not a
 /// symbolic link, and inside neither the working directory, the worktree nor the main checkout.
-fn check_rounds_location(
+/// `landing-facts assemble` checks its `--rounds` with it too, word for word.
+pub(crate) fn check_rounds_location(
     value: &Path,
     cwd: &Path,
     checkout: &Checkout,

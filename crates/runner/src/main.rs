@@ -16,6 +16,7 @@ use mintswarm_runner::tool::ancestor_decisions;
 use mintswarm_runner::tool::dependencies::new_packages;
 use mintswarm_runner::tool::field;
 use mintswarm_runner::tool::keep_round;
+use mintswarm_runner::tool::landing_facts;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     address, artefact, check, commit, decomposition_floor, gate_launch, gate_paths, gate_select,
@@ -219,6 +220,21 @@ enum Tool {
     )]
     NewPackages {
         /// The arguments of `new-packages.py`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Build a pull request's landing facts from its saved pages and kept rounds, the port of
+    /// `landing/collect-facts.py assemble`
+    #[command(
+        name = "landing-facts",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool landing-facts assemble --responses DIR --pr N \
+                          --issue N --head REF --base REF --approver LOGIN --approved-at TIME \
+                          [--approval-url URL] [--approval-id ID] [--decision PATH] \
+                          [--kickoff-floor PATH] [--assessment PATH] --rounds DIR"
+    )]
+    LandingFacts {
+        /// `assemble` and its arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -574,6 +590,16 @@ fn main() -> ExitCode {
             new_packages::run(
                 &argv,
                 &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::LandingFacts { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            landing_facts::run(
+                &argv,
+                &cwd,
+                &|name| std::env::var_os(name),
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )

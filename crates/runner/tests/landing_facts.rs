@@ -1,0 +1,698 @@
+//! `mintswarm-runner tool landing-facts assemble` through the built binary, on temporary git
+//! repositories with no `.mintswarm/dogfood/`, the saved landing pages of
+//! `mintswarm_rules::test_fixtures` with their placeholder head replaced by the repository's, and
+//! rounds kept outside the repository. Each repository has its own `HOME` and no system or global
+//! git config, and `MSW_KEEPER_CONFIG` names a full keeper config with slug `acme-keeper`.
+//! Failures are checked by exit class and the tool's own wording only.
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use mintswarm_domain::records::{Band, FactsRecord, Json, SteerVia};
+use mintswarm_rules::binding::digest;
+use mintswarm_rules::json;
+use mintswarm_rules::test_fixtures::{LANDING_PAGES, LANDING_PLACEHOLDER_HEAD};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
+const FACTS: &str = ".mintswarm/job/inputs/landing/facts.json";
+const RESPONSES: &str = ".mintswarm/job/landing/responses";
+const APPROVED_AT: &str = "2026-11-22T12:00:00Z";
+const APPROVAL_URL: &str = "https://github.com/mintswarm/mintswarm/pull/52#issuecomment-9001";
+const MARKER: &str = "<!-- mintswarm: steer -->";
+
+const REVIEW: &str = "# Review round 1: x
+
+## Findings
+
+```yaml
+findings:
+  - id: F1
+    severity: minor
+```
+
+## Verdict
+
+changes_required
+";
+
+const ENVELOPE: &str = "```json\n{\"confidence\": 88, \"band\": \"likely-safe\", \"hard_triggers\": [], \
+                        \"reason\": \"y\", \"doubts\": [{\"statement\": \"s\", \"consequence\": \"c\", \
+                        \"resolution\": \"r\"}]}\n```\n";
+
+/// What a run gave.
+#[derive(Debug)]
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// A repository with a base and a head commit, the saved pages, kept rounds and a keeper config.
+struct Fixture {
+    repo: TempDir,
+    home: TempDir,
+    outside: TempDir,
+    head: String,
+    base: String,
+}
+
+/// Runs git with no system or global config and `HOME` at `home`, in `dir`; its trimmed stdout.
+fn git_in(dir: &Path, home: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", home)
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A report whose every gate passed, for the input [`gates_input`] writes.
+fn passing_report() -> Vec<u8> {
+    serde_json::to_vec_pretty(&json!({
+        "reportFormat": "CTRF",
+        "results": {
+            "tool": {"name": "mintswarm-gates"},
+            "summary": {"tests": 1, "passed": 1, "failed": 0, "skipped": 0, "pending": 0, "other": 0},
+            "tests": [{"name": "whitespace", "status": "passed", "duration": 1}],
+        },
+    }))
+    .expect("the report serialises")
+}
+
+fn gates_input() -> Vec<u8> {
+    b"{\"gates\": [{\"name\": \"whitespace\", \"command\": \"true\"}]}\n".to_vec()
+}
+
+/// Keeps a round under `rounds` as `keep-round` keeps it.
+fn keep(rounds: &Path, kind: &str, number: u32, head: &str, files: &[(&str, Vec<u8>)]) {
+    let dir = rounds.join(format!("{kind}-{number}"));
+    fs::create_dir_all(&dir).expect("the round's directory");
+    let mut listed: Vec<Value> = Vec::new();
+    for (name, bytes) in files {
+        fs::write(dir.join(name), bytes).expect("a kept file");
+        listed.push(json!({"name": name, "sha256": digest(bytes)}));
+    }
+    listed.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let record = format!(
+        "{{\"tool\": \"mintswarm-keep-round\", \"version\": 2, \"kind\": \"{kind}\", \"round\": \
+         {number}, \"head\": \"{head}\", \"kept_at\": \"2026-11-22T13:00:00Z\", \"files\": {}}}\n",
+        serde_json::to_string(&listed).expect("the files serialise")
+    );
+    fs::write(dir.join("round.json"), record).expect("round.json");
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        let repo = TempDir::new().expect("a repository");
+        let home = TempDir::new().expect("a home");
+        let outside = TempDir::new().expect("a place outside");
+        let git = |args: &[&str]| git_in(repo.path(), home.path(), args);
+        git(&["init", "-q"]);
+        fs::write(repo.path().join(".gitignore"), ".mintswarm/job/\n").expect("the ignore file");
+        fs::write(repo.path().join("a.txt"), "hi\n").expect("a file");
+        git(&["add", ".gitignore", "a.txt"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "head"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let fixture = Fixture {
+            repo,
+            home,
+            outside,
+            head,
+            base,
+        };
+        fixture.save_pages(&fixture.responses(), |text| text.to_owned());
+        let rounds = fixture.rounds();
+        keep(
+            &rounds,
+            "gates",
+            1,
+            &fixture.head,
+            &[
+                ("gates.ctrf.json", passing_report()),
+                ("gates.input.json", gates_input()),
+            ],
+        );
+        keep(
+            &rounds,
+            "review",
+            1,
+            &fixture.head,
+            &[("review.md", REVIEW.as_bytes().to_vec())],
+        );
+        fixture.keeper_config("acme-keeper");
+        fixture
+    }
+
+    fn path(&self) -> &Path {
+        self.repo.path()
+    }
+
+    fn responses(&self) -> PathBuf {
+        self.path().join(RESPONSES)
+    }
+
+    fn rounds(&self) -> PathBuf {
+        self.outside.path().join("rounds")
+    }
+
+    fn keeper_path(&self) -> PathBuf {
+        self.outside.path().join("keeper-app.json")
+    }
+
+    /// A full keeper config with `slug`.
+    fn keeper_config(&self, slug: &str) {
+        let config = json!({
+            "app_id": 8, "slug": slug, "client_id": "Iv23keeper", "keychain_service": "acme-keeper",
+            "key_store": "file", "bot_user_id": 8,
+        });
+        fs::write(self.keeper_path(), config.to_string()).expect("the keeper config");
+    }
+
+    /// Saves the pages into `dir`, the placeholder head replaced by the repository's and then
+    /// `edit` applied to each text.
+    fn save_pages(&self, dir: &Path, edit: impl Fn(&str) -> String) {
+        fs::create_dir_all(dir).expect("the responses directory");
+        for (name, text) in LANDING_PAGES {
+            let text = edit(&text.replace(LANDING_PLACEHOLDER_HEAD, &self.head));
+            fs::write(dir.join(name), text).expect("a page");
+        }
+    }
+
+    /// The arguments with `replace` applied (`None` leaves an option out) and `extra` appended.
+    fn args(&self, replace: &[(&str, Option<OsString>)], extra: &[&str]) -> Vec<OsString> {
+        let mut args: Vec<(&str, Option<OsString>)> = vec![
+            ("--responses", Some(RESPONSES.into())),
+            ("--pr", Some("52".into())),
+            ("--issue", Some("47".into())),
+            ("--head", Some("HEAD".into())),
+            ("--base", Some("HEAD~1".into())),
+            ("--approver", Some("zmij".into())),
+            ("--approved-at", Some(APPROVED_AT.into())),
+            ("--approval-url", Some(APPROVAL_URL.into())),
+            ("--rounds", Some(self.rounds().into())),
+        ];
+        for (name, value) in replace {
+            match args.iter_mut().find(|(n, _)| n == name) {
+                Some(entry) => entry.1.clone_from(value),
+                None => args.push((name, value.clone())),
+            }
+        }
+        let mut out: Vec<OsString> = vec!["assemble".into()];
+        for (name, value) in args {
+            if let Some(value) = value {
+                out.push(name.into());
+                out.push(value);
+            }
+        }
+        out.extend(extra.iter().map(OsString::from));
+        out
+    }
+
+    /// The binary in `cwd` with `args`, `MSW_KEEPER_CONFIG` at `keeper` and `PATH` at `path`.
+    fn run_with(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        keeper: &Path,
+        path: Option<&OsString>,
+    ) -> Ran {
+        let mut command = Command::new(BIN);
+        command
+            .arg("tool")
+            .arg("landing-facts")
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("HOME", self.home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("MSW_KEEPER_CONFIG", keeper);
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let output = command.output().expect("the binary runs");
+        Ran {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    fn run(&self, args: &[OsString]) -> Ran {
+        self.run_with(self.path(), args, &self.keeper_path(), None)
+    }
+
+    /// Writes a stale facts file under `cwd`.
+    fn stale(cwd: &Path) {
+        let facts = cwd.join(FACTS);
+        fs::create_dir_all(facts.parent().expect("a parent")).expect("the facts directory");
+        fs::write(facts, "{\"stale\": true}\n").expect("the stale facts");
+    }
+
+    /// A run that must exit 0; the facts it wrote.
+    #[track_caller]
+    fn facts(&self, args: &[OsString]) -> FactsRecord {
+        Fixture::stale(self.path());
+        let ran = self.run(args);
+        assert_eq!(ran.code, Some(0), "{ran:?}");
+        assert!(ran.stdout.starts_with("facts: "), "{ran:?}");
+        let text = fs::read_to_string(self.path().join(FACTS)).expect("the facts");
+        serde_json::from_str(&text).expect("the facts are a FactsRecord")
+    }
+
+    /// A run from `cwd` over a stale facts file there that must exit 2 with a `landing-facts: `
+    /// line holding `fragment` and leave no facts file.
+    #[track_caller]
+    fn refused_in(&self, cwd: &Path, args: &[OsString], keeper: &Path, fragment: &str) {
+        Fixture::stale(cwd);
+        let ran = self.run_with(cwd, args, keeper, None);
+        assert_eq!(ran.code, Some(2), "{fragment}: {ran:?}");
+        assert!(
+            ran.stderr.starts_with("landing-facts: ") && ran.stderr.lines().count() == 1,
+            "{fragment}: {ran:?}"
+        );
+        assert!(ran.stderr.contains(fragment), "{fragment}: {ran:?}");
+        assert!(
+            !cwd.join(FACTS).exists(),
+            "{fragment}: a facts file is left"
+        );
+    }
+
+    #[track_caller]
+    fn refused(&self, args: &[OsString], fragment: &str) {
+        self.refused_in(self.path(), args, &self.keeper_path(), fragment);
+    }
+}
+
+fn some(value: impl Into<OsString>) -> Option<OsString> {
+    Some(value.into())
+}
+
+// --- criterion 1: the facts are written ----------------------------------------------------------
+
+#[test]
+fn a_full_run_writes_the_facts_and_exits_0() {
+    let fixture = Fixture::new();
+    let facts = fixture.facts(&fixture.args(&[], &[]));
+    assert_eq!(
+        (
+            facts.tool.as_str(),
+            facts.version,
+            facts.pr.0,
+            facts.issue.0
+        ),
+        ("mintswarm-landing-facts", 3, 52, 47)
+    );
+    assert_eq!(
+        (facts.head.0.clone(), facts.base.0.clone()),
+        (fixture.head.clone(), fixture.base.clone())
+    );
+    assert_eq!(facts.checks.len(), 4);
+    assert_eq!(facts.steers.len(), 9);
+    assert_eq!(
+        facts
+            .steers
+            .iter()
+            .filter(|s| s.via == SteerVia::Marker)
+            .count(),
+        3
+    );
+    assert_eq!(facts.gate_rounds.len(), 1);
+    assert!(facts.gate_rounds[0].current && facts.gate_rounds[0].reason.is_none());
+    assert_eq!(facts.review_rounds[0].findings.minor, 1);
+    let text = fs::read_to_string(fixture.path().join(FACTS)).expect("the facts");
+    let Json::Object(entries) = json::read(&text).expect("the facts are JSON") else {
+        panic!("the facts are an object");
+    };
+    let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "tool",
+            "version",
+            "pr",
+            "issue",
+            "head",
+            "base",
+            "fetched_at",
+            "checks",
+            "gate_rounds",
+            "review_rounds",
+            "steers",
+            "review_requests",
+            "approval"
+        ]
+    );
+}
+
+#[test]
+fn the_approval_variants_exit_0() {
+    let fixture = Fixture::new();
+    let facts = fixture.facts(&fixture.args(
+        &[("--approval-url", None), ("--approval-id", some("9001"))],
+        &[],
+    ));
+    assert_eq!(facts.approval.approval_ref.as_deref(), Some("9001"));
+    let facts = fixture.facts(&fixture.args(&[("--approval-url", None)], &[]));
+    assert_eq!(facts.approval.approval_ref, None);
+    assert_eq!(facts.steers.len(), 10);
+
+    let records = fixture.outside.path();
+    fs::write(
+        records.join("decision.json"),
+        "{\"tool\": \"mintswarm-approval-decision\", \"decision\": \"auto\"}\n",
+    )
+    .expect("the decision");
+    fs::write(
+        records.join("floor.json"),
+        "{\"tool\": \"mintswarm-plan-floor\", \"verdict\": \"clean\"}\n",
+    )
+    .expect("the floor");
+    fs::write(
+        records.join("assessment.md"),
+        format!("# Assessment: x\n\n88 confidence: y\n\n{ENVELOPE}"),
+    )
+    .expect("the assessment");
+    let path = |name: &str| records.join(name).to_str().expect("UTF-8").to_owned();
+    let (decision, floor, assessment) = (
+        path("decision.json"),
+        path("floor.json"),
+        path("assessment.md"),
+    );
+    let facts = fixture.facts(&fixture.args(
+        &[],
+        &[
+            "--decision",
+            &decision,
+            "--kickoff-floor",
+            &floor,
+            "--assessment",
+            &assessment,
+        ],
+    ));
+    let approval = facts.approval;
+    assert!(approval.decision.is_some() && approval.kickoff_floor.is_some());
+    let assessed = approval.assessment.expect("the assessment");
+    assert_eq!(
+        (assessed.confidence, assessed.band),
+        (Some(88), Some(Band::LikelySafe))
+    );
+}
+
+// --- criterion 2: unusable input -----------------------------------------------------------------
+
+#[test]
+fn bad_arguments_exit_2_with_no_facts_file() {
+    let fixture = Fixture::new();
+    let mut unknown = fixture.args(&[], &[]);
+    unknown.extend(["--bogus".into(), "x".into()]);
+    fixture.refused(&unknown, "unknown argument '--bogus'");
+    fixture.refused(&fixture.args(&[], &["--pr", "52"]), "--pr is given twice");
+    fixture.refused(&fixture.args(&[("--base", None)], &[]), "missing --base");
+    fixture.refused(
+        &fixture.args(&[], &["--decision"]),
+        "--decision needs a value",
+    );
+    let not_utf8 = OsString::from_vec(b"zmij\xff".to_vec());
+    fixture.refused(
+        &fixture.args(&[("--approver", Some(not_utf8))], &[]),
+        "is not UTF-8 text",
+    );
+    fixture.refused(
+        &fixture.args(&[("--base", some("no-such-ref"))], &[]),
+        "--base 'no-such-ref' does not resolve to a commit",
+    );
+    fixture.refused(
+        &fixture.args(&[("--base", some("--all"))], &[]),
+        "--base must not start with '-'",
+    );
+}
+
+#[test]
+fn another_command_exits_2() {
+    let fixture = Fixture::new();
+    let ran = fixture.run(&["fetch".into()]);
+    assert_eq!(ran.code, Some(2), "{ran:?}");
+    assert!(ran.stderr.starts_with("landing-facts: usage: "), "{ran:?}");
+    let ran = fixture.run(&[]);
+    assert_eq!(ran.code, Some(2), "{ran:?}");
+}
+
+#[test]
+fn malformed_pages_exit_2_with_no_facts_file() {
+    let fixture = Fixture::new();
+    let cases: [(&str, &str, Option<&str>, &str); 5] = [
+        ("not JSON", "reviews.1.json", Some("{"), "is not JSON"),
+        (
+            "wrong shape",
+            "status.1.json",
+            Some("[]"),
+            "is not of the expected shape",
+        ),
+        ("missing", "pull.1.json", None, "pull.1.json is missing"),
+        (
+            "a gap",
+            "issue-comments.2.json",
+            None,
+            "the pages of issue-comments are not numbered 1 to k",
+        ),
+        (
+            "truncated",
+            "issue-comments.2.json",
+            None,
+            "the listing is truncated",
+        ),
+    ];
+    for (what, name, content, fragment) in cases {
+        let dir = fixture.outside.path().join(format!("responses-{what}"));
+        fixture.save_pages(&dir, str::to_owned);
+        match content {
+            Some(content) => fs::write(dir.join(name), content).expect("the page"),
+            None if what == "a gap" => {
+                fs::rename(dir.join(name), dir.join("issue-comments.3.json")).expect("the move");
+            }
+            None => fs::remove_file(dir.join(name)).expect("the removal"),
+        }
+        let args = fixture.args(&[("--responses", some(dir))], &[]);
+        fixture.refused(&args, fragment);
+    }
+}
+
+#[test]
+fn rounds_in_the_wrong_place_exit_2_with_no_facts_file() {
+    let fixture = Fixture::new();
+    fixture.refused(
+        &fixture.args(&[("--rounds", some("rounds"))], &[]),
+        "--rounds must be an absolute path",
+    );
+    let link = fixture.outside.path().join("rounds-link");
+    symlink(fixture.rounds(), &link).expect("the link");
+    fixture.refused(
+        &fixture.args(&[("--rounds", some(&link))], &[]),
+        "is a symbolic link",
+    );
+    let inside = fixture.path().join(".mintswarm/job/rounds");
+    copy_dir(&fixture.rounds(), &inside);
+    fixture.refused(
+        &fixture.args(&[("--rounds", some(&inside))], &[]),
+        "is inside the working directory",
+    );
+    if case_insensitive(fixture.outside.path()) {
+        let name = fixture
+            .path()
+            .file_name()
+            .expect("a name")
+            .to_string_lossy();
+        let variant = fixture
+            .path()
+            .with_file_name(name.to_uppercase())
+            .join(".mintswarm/job/rounds");
+        fixture.refused(
+            &fixture.args(&[("--rounds", some(variant))], &[]),
+            "kept rounds live in runner state",
+        );
+    }
+    let file = fixture.outside.path().join("not-a-dir");
+    fs::write(&file, "").expect("a file");
+    fixture.refused(
+        &fixture.args(&[("--rounds", some(&file))], &[]),
+        "is not a directory of kept rounds",
+    );
+}
+
+#[test]
+fn rounds_inside_the_main_checkout_from_a_nested_worktree_exit_2() {
+    let fixture = Fixture::new();
+    let nested = fixture.path().join("nested");
+    git_in(
+        fixture.path(),
+        fixture.home.path(),
+        &["worktree", "add", "-q", "--detach", "nested"],
+    );
+    let in_main = fixture.path().join("state/rounds");
+    copy_dir(&fixture.rounds(), &in_main);
+    let responses = some(fixture.responses());
+    let args = fixture.args(
+        &[
+            ("--responses", responses.clone()),
+            ("--rounds", some(&in_main)),
+        ],
+        &[],
+    );
+    fixture.refused_in(&nested, &args, &fixture.keeper_path(), "the main checkout");
+    // rounds in runner state are read from the nested worktree
+    let args = fixture.args(&[("--responses", responses)], &[]);
+    Fixture::stale(&nested);
+    let ran = fixture.run_with(&nested, &args, &fixture.keeper_path(), None);
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert!(nested.join(FACTS).exists());
+}
+
+#[test]
+fn unusable_keeper_configs_exit_2_with_no_facts_file() {
+    let fixture = Fixture::new();
+    let args = fixture.args(&[], &[]);
+    let missing = fixture.outside.path().join("no-keeper-app.json");
+    fixture.refused_in(
+        fixture.path(),
+        &args,
+        &missing,
+        "cannot read the keeper's config",
+    );
+    let slugless = fixture.outside.path().join("slugless.json");
+    fs::write(
+        &slugless,
+        "{\"app_id\": 8, \"client_id\": \"Iv23keeper\", \"keychain_service\": \"acme-keeper\"}",
+    )
+    .expect("the config");
+    fixture.refused_in(
+        fixture.path(),
+        &args,
+        &slugless,
+        "cannot read the keeper's config",
+    );
+    fixture.keeper_config("acme keeper");
+    fixture.refused(&args, "has no usable slug ('acme keeper'");
+}
+
+#[test]
+fn the_keeper_config_is_read_only_when_a_marked_bot_item_is_met() {
+    let fixture = Fixture::new();
+    let dir = fixture.outside.path().join("responses-plain");
+    fixture.save_pages(&dir, |text| text.replace(MARKER, "a steer"));
+    let missing = fixture.outside.path().join("no-keeper-app.json");
+    let args = fixture.args(&[("--responses", some(dir))], &[]);
+    Fixture::stale(fixture.path());
+    let ran = fixture.run_with(fixture.path(), &args, &missing, None);
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert!(fixture.path().join(FACTS).exists());
+}
+
+// --- criteria 5 and 6: git only, and no dogfood directory -----------------------------------------
+
+#[test]
+fn only_git_runs() {
+    let fixture = Fixture::new();
+    let markers = TempDir::new().expect("a marker place");
+    let marker = markers.path().join("ran");
+    let stubs = TempDir::new().expect("a stub place");
+    for name in ["python3", "yq", "gh", "bash"] {
+        let stub = stubs.path().join(name);
+        fs::write(
+            &stub,
+            format!("#!/bin/sh\necho {name} >> '{}'\nexit 1\n", marker.display()),
+        )
+        .expect("the stub");
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("the mode");
+    }
+    let mut path = stubs.path().as_os_str().to_owned();
+    if let Some(rest) = std::env::var_os("PATH") {
+        path.push(":");
+        path.push(rest);
+    }
+    let assessment = fixture.outside.path().join("assessment.md");
+    fs::write(
+        &assessment,
+        format!("# Assessment: x\n\n88 confidence: y\n\n{ENVELOPE}"),
+    )
+    .expect("the assessment");
+    let args = fixture.args(&[], &["--assessment", assessment.to_str().expect("UTF-8")]);
+    let ran = fixture.run_with(fixture.path(), &args, &fixture.keeper_path(), Some(&path));
+    assert_eq!(ran.code, Some(0), "{ran:?}");
+    assert!(
+        !marker.exists(),
+        "a stub ran: {:?}",
+        fs::read_to_string(&marker)
+    );
+    let text = fs::read_to_string(fixture.path().join(FACTS)).expect("the facts");
+    let facts: FactsRecord = serde_json::from_str(&text).expect("a FactsRecord");
+    assert!(facts.steers.iter().any(|s| s.via == SteerVia::Marker));
+    assert_eq!(facts.review_rounds.len(), 1);
+}
+
+#[test]
+fn it_works_without_a_dogfood_directory() {
+    let fixture = Fixture::new();
+    assert!(!fixture.path().join(".mintswarm/dogfood").exists());
+    let assessment = fixture.outside.path().join("assessment.md");
+    fs::write(
+        &assessment,
+        format!("# Assessment: x\n\n88 confidence: y\n\n{ENVELOPE}"),
+    )
+    .expect("the assessment");
+    let facts =
+        fixture.facts(&fixture.args(&[], &["--assessment", assessment.to_str().expect("UTF-8")]));
+    let assessed = facts.approval.assessment.expect("the assessment");
+    assert_eq!(
+        (assessed.confidence, assessed.band),
+        (Some(88), Some(Band::LikelySafe))
+    );
+}
+
+// --- helpers -------------------------------------------------------------------------------------
+
+/// Copies the directory tree `from` to `to`.
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("the copy");
+    for entry in fs::read_dir(from).expect("the source") {
+        let entry = entry.expect("an entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("a type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).expect("a copied file");
+        }
+    }
+}
+
+/// Whether the temporary file system ignores case.
+fn case_insensitive(dir: &Path) -> bool {
+    fs::write(dir.join("CaseProbe"), "").expect("the probe");
+    dir.join("caseprobe").exists()
+}

@@ -32,6 +32,10 @@
 //!
 //! [`keep_round`] is the port of `landing/keep-round.py`: it keeps one gates or review round's
 //! documents under its round number in the job's runner state, at the commit the round judged.
+//! [`landing_facts`] is the port of `landing/collect-facts.py assemble`: it builds a pull
+//! request's landing facts from its saved GitHub pages, those kept rounds and the session's
+//! arguments, over [`mintswarm_rules::landing_facts`], checking `--rounds` with `keep_round`'s
+//! check.
 //!
 //! [`dependencies`] holds the dependency tools: [`dependencies::new_packages`] is the port of
 //! `dependencies/new-packages.py`, which lists the packages a change adds or upgrades.
@@ -89,6 +93,7 @@ pub mod gate_paths;
 pub mod gate_select;
 pub mod glossary;
 pub mod keep_round;
+pub mod landing_facts;
 pub mod msw_vcs;
 pub mod plan_args;
 pub mod plan_decision;
