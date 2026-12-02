@@ -7,7 +7,7 @@
 //! Its needle checks run on each file's raw text, comments included. Its path rules run on a
 //! comment-free copy, made by a small lexer that copies literals unchanged and fails closed on
 //! an unterminated literal or comment, with all whitespace next to every `::` removed. A file
-//! that starts with a shebang line, which rustc skips but the lexer would read, fails. Every
+//! that starts with a byte order mark, or with `#!` not followed at once by `[`, fails. Every
 //! path root must come from an allowlist, so any crate a later module adds, an HTTP client crate
 //! or `mintswarm_github` among them, fails there, as do `std::fs`, `std::path`, `std::env` and
 //! `std::process`. The scan takes a crate's name in code to be its manifest key, renamed or not:
@@ -192,9 +192,11 @@ enum Kind {
 enum Violation {
     /// The lexer could not finish: an unterminated literal or comment.
     Unterminated,
-    /// The text starts with a shebang line, which rustc skips but the lexer would read as code:
-    /// a `#!` not followed, after whitespace and comments, by the `[` of an inner attribute.
+    /// The text starts with `#!` not followed at once by `[`: a shebang line, which rustc skips
+    /// but the lexer would read as code, or anything the scan does not try to tell from one.
     Shebang,
+    /// The text starts with a byte order mark, which the scan does not read past.
+    Bom,
     /// A path root outside the file's allowlist.
     Root(String),
     /// A std module outside the file's allowlist.
@@ -468,22 +470,15 @@ fn starts_path(before: [Option<char>; 2]) -> bool {
     }
 }
 
-/// Whether `text` starts with a shebang line: a `#!` that whitespace and comments do not lead to
-/// the `[` of an inner attribute. A rest that cannot be lexed counts as one, so the check fails
-/// closed.
-fn shebang(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix("#!") else {
-        return false;
-    };
-    !strip_comments(rest).is_some_and(|code| code.trim_start().starts_with('['))
-}
-
 /// Every rule `text`, a file of kind `kind`, breaks. `dependencies` are the crate's dependency
 /// keys, with `-` mapped to `_`: a segment equal to one in any case that the file's allowlist
 /// does not hold is a violation, so a crate cannot hide behind an upper-case key.
 fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation> {
     let mut found = Vec::new();
-    if shebang(text) {
+    if text.starts_with('\u{feff}') {
+        found.push(Violation::Bom);
+    }
+    if text.starts_with("#!") && !text.starts_with("#![") {
         found.push(Violation::Shebang);
     }
     if kind == Kind::Transport {
@@ -989,6 +984,26 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             Violation::Shebang,
         ),
         (
+            "#! /* an inner attribute after a comment */\n[allow(dead_code)]\nuse std::fmt;",
+            Kind::Other,
+            Violation::Shebang,
+        ),
+        (
+            "#! /** x */ [ \"\nlet c = Command::new(\"sh\");\n// \"",
+            Kind::ArchiveTests,
+            Violation::Shebang,
+        ),
+        (
+            "\u{feff}#!/x \"\nlet c = Command::new(\"sh\");\n// \"",
+            Kind::ArchiveTests,
+            Violation::Bom,
+        ),
+        (
+            "#!\u{a0}[ \"\nlet c = Command::new(\"sh\");\n// \"",
+            Kind::ArchiveTests,
+            Violation::Shebang,
+        ),
+        (
             "let a = include_str!(\"../../transport.rs\");",
             Kind::ArchiveTests,
             Violation::Needle("include_str"),
@@ -1191,7 +1206,6 @@ fn the_scanner_passes_what_stays_inside() {
         "let u = \"https://api.osv.dev/v1/querybatch\"; super::transport::Method::Get",
         "let a = '\"'; let b = '/'; let c = super::transport::QUERYBATCH;",
         "#![allow(dead_code)]\nuse std::fmt;",
-        "#! /* an inner attribute after a comment */\n[allow(dead_code)]\nuse std::fmt;",
         "fn f<T:fmt::Debug>(t: T) { let r = 0..u8::MAX; let s = x.y.collect::<Vec<_>>(); }",
         "fn f<'a>(x: &'a str) -> &'static str { 'outer: loop { break 'outer; } \
          let r#type = br#\"/*\"#; \"\" }",
