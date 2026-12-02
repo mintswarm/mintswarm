@@ -1183,6 +1183,34 @@ fn an_inconsistent_diff_is_unusable() {
 }
 
 #[test]
+fn a_malformed_mode_or_blob_is_unusable() {
+    let mut case = Case::new();
+    case.diff[0].new_mode = MARKER.into();
+    let message = case.unusable();
+    assert_eq!(
+        message,
+        "the diff has an entry whose mode is not six octal digits"
+    );
+    assert!(!message.contains(MARKER));
+    let mut case = Case::new();
+    case.diff[0].old_mode = "100648".into();
+    assert_eq!(
+        case.unusable(),
+        "the diff has an entry whose mode is not six octal digits"
+    );
+    for blob in [MARKER.to_owned(), "A".repeat(40), BLOB_A[..39].to_owned()] {
+        let mut case = Case::new();
+        case.diff[0].old_blob = blob.clone();
+        let message = case.unusable();
+        assert_eq!(
+            message,
+            "the diff has an entry whose blob is not a full lowercase hex id"
+        );
+        assert!(!message.contains(&blob));
+    }
+}
+
+#[test]
 fn a_plan_that_is_not_utf8_is_unusable() {
     let case = Case::new();
     let mut bundle = case.bundle();

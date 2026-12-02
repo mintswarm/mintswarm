@@ -282,7 +282,13 @@ fn items(bundle: &Bundle) -> [(&'static str, &Item); 3] {
     ]
 }
 
-/// The diff's own consistency: no path twice, every added path changed, a probe for every blob
+/// Whether `mode` is a git file mode as `git diff --raw` writes it: six octal digits.
+fn is_mode(mode: &str) -> bool {
+    mode.len() == 6 && mode.bytes().all(|b| matches!(b, b'0'..=b'7'))
+}
+
+/// The diff's own consistency: no path twice, every mode six octal digits and every blob a full
+/// lowercase hex id, every added path changed, a probe for every blob
 /// [`probe_blobs`] names, and a listing for every tree [`github_trees`] names.
 fn check_diff(bundle: &Bundle) -> Result<(), Unusable> {
     let mut changed = BTreeSet::new();
@@ -292,6 +298,16 @@ fn check_diff(bundle: &Bundle) -> Result<(), Unusable> {
         }
         if !changed.insert(entry.path.as_str()) {
             return Err(Unusable::new("the diff names a path twice"));
+        }
+        if !is_mode(&entry.old_mode) || !is_mode(&entry.new_mode) {
+            return Err(Unusable::new(
+                "the diff has an entry whose mode is not six octal digits",
+            ));
+        }
+        if !facts::is_hash(&entry.old_blob) || !facts::is_hash(&entry.new_blob) {
+            return Err(Unusable::new(
+                "the diff has an entry whose blob is not a full lowercase hex id",
+            ));
         }
     }
     if bundle
