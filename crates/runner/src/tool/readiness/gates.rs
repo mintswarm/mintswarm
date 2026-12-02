@@ -2,7 +2,10 @@
 //! `bash -c <command>` in a fresh detached worktree of the commit.
 //!
 //! The worktree is added under a new temporary directory with
-//! [`GitStore::add_detached_worktree`], with hooks off, and removed right after the gate: owner
+//! [`GitStore::add_detached_worktree`], with hooks off and the rest of the neutral git
+//! environment, except that the commit's `.gitattributes` apply: the repository's configured
+//! filters (smudge and process), eol conversions and encodings run on the checkout, as they do on
+//! a plain checkout, which the static signals never do. It is removed right after the gate: owner
 //! write permission is restored on the tree, then `git worktree remove --force --force` runs,
 //! then the directory is removed. The gate runs in its own process group, with its standard
 //! streams on the null device and the environment the tool was started with, minus git's
@@ -11,9 +14,11 @@
 //!
 //! Whether the gate exits, times out or a signal arrives, its whole process group is killed with
 //! the gate runner's `kill_group` before its leader is reaped, so nothing it started in the
-//! background outlives it; a process that starts its own session escapes this. Signal `gates gate:<name>` passes on
-//! exit 0 and otherwise gives `exit code N` or `timed out after N s`. With no config, or no gate
-//! gates-run accepts, one signal `gates gate-run` fails.
+//! background outlives it; a process that starts its own session escapes this.
+//!
+//! Signal `gates gate:<name>` passes on exit 0 and otherwise gives `exit code N` or
+//! `timed out after N s`. With no config, or no gate gates-run accepts, one signal
+//! `gates gate-run` fails.
 //!
 //! SIGTERM, SIGINT and SIGHUP are caught from the first gate on, through [`Terminate`]: one that
 //! arrives while a gate runs ends the gate's process group, and after its worktree is removed the

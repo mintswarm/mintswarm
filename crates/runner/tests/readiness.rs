@@ -153,6 +153,7 @@ struct Fixture {
     config: Option<Value>,
     after_render: Vec<(String, Option<File>)>,
     raw_paths: Vec<Vec<u8>>,
+    git_config: Vec<(String, String)>,
 }
 
 impl Fixture {
@@ -176,6 +177,7 @@ impl Fixture {
             config: Some(config()),
             after_render: Vec::new(),
             raw_paths: Vec::new(),
+            git_config: Vec::new(),
         }
     }
 
@@ -223,6 +225,12 @@ impl Fixture {
         self
     }
 
+    /// A setting of the repository's own config, made right after `git init`.
+    fn git_config(mut self, key: &str, value: &str) -> Fixture {
+        self.git_config.push((key.to_owned(), value.to_owned()));
+        self
+    }
+
     /// A tracked path given as raw bytes, added to the index only.
     fn raw_path(mut self, path: &[u8]) -> Fixture {
         self.raw_paths.push(path.to_vec());
@@ -255,6 +263,9 @@ impl Fixture {
             repo.put(path, file.as_ref());
         }
         repo.git(&["init", "-q", "-b", "main"]);
+        for (key, value) in &self.git_config {
+            repo.git(&["config", key, value]);
+        }
         repo.git(&["add", "-A"]);
         for path in &self.raw_paths {
             let blob = repo.git(&["hash-object", "-w", "tests/run.sh"]);
@@ -1401,6 +1412,28 @@ fn run_gates_leave_no_process_worktree_or_directory() {
     assert!(!Path::new(worktree.trim()).exists(), "{worktree}");
     assert_eq!(worktrees(&repo), 1);
     assert!(empty(tmp.path()));
+}
+
+#[test]
+fn run_gates_check_out_with_the_repository_filters() {
+    let repo = Fixture::new()
+        .text(".gitattributes", "f.txt filter=up\n")
+        .text("f.txt", "abc\n")
+        .git_config("filter.up.smudge", "tr a-z A-Z")
+        .config(setting(
+            "pipeline/gates/run",
+            json!([{"name": "smudged", "command": "grep -q ABC f.txt"}]),
+        ))
+        .build();
+    assert_eq!(repo.git(&["show", "HEAD:f.txt"]), "abc");
+    let tmp = TempDir::new().unwrap();
+    let (verdict, _) = repo.verdict_with(&["--run-gates"], &[("TMPDIR", tmp.path().as_os_str())]);
+    assert_eq!(
+        gate_signals(&verdict),
+        vec![("gate:smudged".to_owned(), "pass".to_owned(), vec![])]
+    );
+    assert!(empty(tmp.path()));
+    assert_eq!(worktrees(&repo), 1);
 }
 
 #[test]

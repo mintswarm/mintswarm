@@ -264,9 +264,11 @@ impl GitStore {
 
     /// Add a detached worktree of the commit `rev` at `path`, which must not exist yet, with the
     /// neutral command: hooks off, and no `GIT_WORK_TREE`, `GIT_INDEX_FILE` or `GIT_PREFIX` from
-    /// the environment.
+    /// the environment. Unlike the store's other commands it has no `GIT_ATTR_SOURCE`, so the
+    /// commit's `.gitattributes` apply to the checkout, with the filters (smudge and process),
+    /// eol conversions and encodings the repository configures, as a plain checkout gives.
     pub fn add_detached_worktree(&self, path: &Path, rev: &RevId) -> Result<(), GitError> {
-        let command = self.command([
+        let mut command = self.command([
             OsStr::new("worktree"),
             OsStr::new("add"),
             OsStr::new("--detach"),
@@ -274,6 +276,7 @@ impl GitStore {
             path.as_os_str(),
             OsStr::new(rev.0.as_str()),
         ]);
+        command.env_remove("GIT_ATTR_SOURCE");
         success("worktree", self.output(command, "worktree")?).map(drop)
     }
 
