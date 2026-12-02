@@ -25,8 +25,9 @@ if [ -n "${PLAN_NAME:-}" ] && [ -d "$job/held/artefacts" ]; then
     cp "$job/inputs/artefacts/plan.md" "$job/held/artefacts/plan.md"
 fi
 plan_publish "$issue" "$slug"
-IFS='|' read -r confidence _ why < <(python3 -I "$(msw_helper package.py)" band "$job/outputs/assessment.md")
-hits="$(python3 -I "$(msw_helper package.py)" hits "$job/outputs/floor-run1.json")"
+package="$(msw_helper package.py)"
+IFS='|' read -r confidence _ why < <(python3 -I "$package" band "$job/outputs/assessment.md")
+hits="$(python3 -I "$package" hits "$job/outputs/floor-run1.json")"
 read -r mode decision < <(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["mode"], d["decision"])' \
     "$job/outputs/decision.json")
 sha="$(shasum -a 256 "$job/inputs/artefacts/plan.md" | cut -c1-64)"
