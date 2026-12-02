@@ -61,6 +61,11 @@ const PRIMITIVES: [&str; 8] = ["char", "u8", "u16", "u32", "u64", "usize", "i64"
 /// The further crates the transport may name.
 const TRANSPORT_CRATES: [&str; 2] = ["reqwest", "tokio"];
 
+/// The crates every scanned file may name that are also dependency keys of the manifest. Any
+/// other key, even one that matches an allowed root such as a std module or a sibling module,
+/// is a violation wherever a segment names it.
+const BASE_CRATES: [&str; 3] = ["serde", "serde_json", "thiserror"];
+
 /// The text no scanned file but the transport's tests may hold: a process, the dogfood tree, or
 /// source pulled in from outside the tree.
 const NEEDLES: [&str; 7] = [
@@ -370,9 +375,11 @@ fn violations(text: &str, kind: Kind, dependencies: &[String]) -> Vec<Violation>
             || std_module(name)
             || (transport && TRANSPORT_CRATES.contains(&name))
     };
+    let allowed_crate =
+        |name: &str| BASE_CRATES.contains(&name) || (transport && TRANSPORT_CRATES.contains(&name));
     for (at, before, name) in segments(&code) {
         let lower = name.to_lowercase();
-        if dependencies.contains(&lower) && !root(&name) {
+        if dependencies.contains(&lower) && !allowed_crate(&name) {
             found.push(Violation::Dependency(name.clone()));
         }
         let first = starts_path(before) && name.starts_with(|c: char| c.is_lowercase() || c == '_');
@@ -501,26 +508,46 @@ fn kind_of(relative: &Path) -> Kind {
     }
 }
 
-/// The dependency keys of the manifest `text`, in every dependency table, the `[target.*]`
-/// ones included, with `-` mapped to `_` and lower-cased.
-fn dependency_keys(text: &str) -> Vec<String> {
+/// The entries of every dependency table of the manifest `text`, the `[target.*]` ones
+/// included: each key, with `-` mapped to `_` and lower-cased, and whether it renames its
+/// package with `package = …`.
+fn dependency_entries(text: &str) -> Vec<(String, bool)> {
     let manifest: toml::Table = text.parse().unwrap();
     let mut scopes = vec![&manifest];
     if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
         scopes.extend(targets.values().filter_map(toml::Value::as_table));
     }
-    let mut keys = Vec::new();
+    let mut entries = Vec::new();
     for scope in scopes {
         for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            if let Some(entries) = scope.get(table).and_then(toml::Value::as_table) {
-                keys.extend(
-                    entries
-                        .keys()
-                        .map(|key| key.replace('-', "_").to_lowercase()),
-                );
+            if let Some(table) = scope.get(table).and_then(toml::Value::as_table) {
+                entries.extend(table.iter().map(|(key, value)| {
+                    let renamed = value.get("package").is_some();
+                    (key.replace('-', "_").to_lowercase(), renamed)
+                }));
             }
         }
     }
+    entries
+}
+
+/// The dependency keys of the manifest `text`, sorted and without duplicates.
+fn dependency_keys(text: &str) -> Vec<String> {
+    let mut keys: Vec<String> = dependency_entries(text)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// The keys of the manifest `text` that rename their package, sorted and without duplicates.
+fn renamed_keys(text: &str) -> Vec<String> {
+    let mut keys: Vec<String> = dependency_entries(text)
+        .into_iter()
+        .filter_map(|(key, renamed)| renamed.then_some(key))
+        .collect();
     keys.sort();
     keys.dedup();
     keys
@@ -535,6 +562,7 @@ fn sample_dependencies() -> Vec<String> {
         "mintswarm_github",
         "serde_json",
         "transport",
+        "fmt",
     ]
     .iter()
     .map(|key| (*key).to_owned())
@@ -564,11 +592,19 @@ fn only_the_transport_builds_a_client() {
     }
     // gate-inputs: none
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let dependencies = dependency_keys(&std::fs::read_to_string(manifest).unwrap());
+    let manifest = std::fs::read_to_string(manifest).unwrap();
+    let dependencies = dependency_keys(&manifest);
     assert!(
         dependencies.iter().any(|key| key == "reqwest"),
         "{dependencies:?}"
     );
+    let renamed = renamed_keys(&manifest);
+    for name in BASE_CRATES.iter().chain(&TRANSPORT_CRATES) {
+        assert!(
+            !renamed.iter().any(|key| key == name),
+            "{name} renames its package"
+        );
+    }
     for (path, relative) in paths.iter().zip(&relative) {
         let text = std::fs::read_to_string(path).unwrap();
         let found = violations(&text, kind_of(relative), &dependencies);
@@ -623,6 +659,11 @@ fn the_scanner_rejects_what_leaves_the_boundary() {
             "let c = Transport::Client::new();",
             Kind::Other,
             Violation::Dependency("Transport".to_owned()),
+        ),
+        (
+            "let c = fmt::Client::new();",
+            Kind::Other,
+            Violation::Dependency("fmt".to_owned()),
         ),
         (
             "let P: ::std::path::PathBuf = x;",
@@ -787,6 +828,18 @@ linux-build = "1"
 }
 
 #[test]
+fn renamed_keys_are_found_in_every_table() {
+    let manifest = r#"
+[dependencies]
+serde = { package = "other", version = "1" }
+plain = "1"
+[target.'cfg(unix)'.dev-dependencies]
+Tokio = { package = "tokio-fork", version = "1" }
+"#;
+    assert_eq!(renamed_keys(manifest), vec!["serde", "tokio"]);
+}
+
+#[test]
 fn the_scanner_passes_what_stays_inside() {
     let passed = [
         "use std::collections::BTreeMap;\nuse serde_json::Value;\n\
@@ -798,8 +851,14 @@ fn the_scanner_passes_what_stays_inside() {
         "fn f<'a>(x: &'a str) -> &'static str { 'outer: loop { break 'outer; } \
          let r#type = br#\"/*\"#; \"\" }",
     ];
+    // The rejection samples' keys without `transport` and `fmt`, which these samples name as
+    // the sibling module and the std module they are.
+    let keys: Vec<String> = sample_dependencies()
+        .into_iter()
+        .filter(|key| key != "transport" && key != "fmt")
+        .collect();
     for sample in passed {
-        let found = violations(sample, Kind::Other, &sample_dependencies());
+        let found = violations(sample, Kind::Other, &keys);
         assert!(found.is_empty(), "{sample:?}: {found:?}");
     }
 }
