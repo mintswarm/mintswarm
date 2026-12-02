@@ -10,22 +10,32 @@
 //! [`KeeperClient::post_comment`] posts a comment once, keyed or not, and checks that the keeper
 //! wrote it. [`KeeperClient::read_file_at`] is the shared base-ref reader: a file's text at a
 //! commit, read through the tracker and never from a worktree.
+//!
+//! For the waits on an issue's owner, [`KeeperClient::read_issue`] reads an issue, and the client
+//! is a tracker: [`Collaborators`] for the owner walk and [`Assignments`] for the assignment and
+//! its release, through the same GitHub helpers as the plane's tracker. Its own logins, whose
+//! assignments a release removes, are the keeper's bot login and the bot login of each bee
+//! config that loads.
 
 use std::ffi::OsString;
 use std::sync::Arc;
 
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, RevId};
-use mintswarm_domain::tracker::{Comment, Login};
+use mintswarm_domain::tracker::{
+    AssignmentReason, Assignments, Collaborators, Comment, Issue, Login, ParentIssue, RepoRole,
+    TrackerBase,
+};
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_github::{
     ClientError, Clock, CommentClient, CommentError, ContentLimiter, GitHubReads, GitHubRepoReads,
-    KeyStoreEnv, KeyStoreError, Kinds, Permissions, Token, TokenClient, is_commit_id,
+    IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, Permissions, Token, TokenClient, is_commit_id,
     is_readable_path,
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
-use crate::tracker::github::comment_key;
+use crate::tracker::github::{GitHubTrackerError, assign_missing, comment_key, release_own};
+use crate::watch::bee_configs;
 
 /// Why the keeper could not post or read. No variant carries a token.
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +52,9 @@ pub enum KeeperError {
     /// The file could not be read.
     #[error(transparent)]
     Read(#[from] RepoReadError),
+    /// An issue, parent or role read, or an assignment or its release, failed.
+    #[error(transparent)]
+    Tracker(#[from] GitHubTrackerError),
     /// The comment was posted, but by another login than the keeper's bot.
     #[error(
         "the comment was posted at {url} by {}, not {}: the keeper App config's slug \
@@ -77,9 +90,11 @@ impl KeeperError {
             Self::Client(_)
             | Self::Comment(CommentError::Unmarked | CommentError::Blank)
             | Self::Read(RepoReadError::InvalidRev | RepoReadError::InvalidPath) => true,
-            Self::Comment(_) | Self::Read(_) | Self::Author { .. } | Self::UnknownCommit { .. } => {
-                false
-            }
+            Self::Comment(_)
+            | Self::Read(_)
+            | Self::Tracker(_)
+            | Self::Author { .. }
+            | Self::UnknownCommit { .. } => false,
         }
     }
 }
@@ -92,9 +107,14 @@ pub struct KeeperClient {
     bot: Login,
     tokens: TokenClient,
     comments: CommentClient,
-    /// Serves file reads only: its kinds and trusted logins are placeholders, so no issue is
-    /// read through it.
+    /// Assignee changes; it shares the [`ContentLimiter`] of `comments`.
+    writes: IssueWrites,
+    /// File, issue, parent, role and assignee reads. Its kinds and trusted logins are
+    /// placeholders, so an issue read through it has no type and its comments no marks.
     reads: GitHubReads,
+    /// The logins whose assignments a release removes: the keeper's bot login, then each bee
+    /// config's.
+    own_logins: Vec<Login>,
 }
 
 impl KeeperClient {
@@ -103,7 +123,8 @@ impl KeeperClient {
     /// `lookup` reads the environment for the keeper's config path, and `key_env` is the key
     /// store's environment, whose home directory the default config paths are below. The config
     /// is checked once, and refused before any key is read or request sent; its bot login is the
-    /// author every comment must have.
+    /// author every comment must have. Only once it passes are the bee configs read, from the
+    /// same paths the check compares against, for the logins a release counts as the plane's.
     pub fn new(
         owner: &str,
         repo: &str,
@@ -111,18 +132,30 @@ impl KeeperClient {
         lookup: impl Fn(&str) -> Option<OsString>,
         key_env: Result<KeyStoreEnv, KeyStoreError>,
     ) -> Result<Self, KeeperError> {
-        let (tokens, config) = keeper_token_client(source, lookup, key_env)?;
+        let env = key_env.map_err(MintError::from)?;
+        let home = env.home.clone();
+        let (tokens, config) = keeper_token_client(source, &lookup, Ok(env))?;
         let bot = config.bot_login();
+        let own_logins = std::iter::once(bot.clone())
+            .chain(
+                bee_configs(&lookup, &home)
+                    .iter()
+                    .map(mintswarm_github::AppConfig::bot_login),
+            )
+            .collect();
         let clock = Clock::system();
+        let limiter = Arc::new(ContentLimiter::new(clock.clone()));
         let comments = CommentClient::new(
             &source.api_base,
             owner,
             repo,
             bot.clone(),
-            Arc::new(ContentLimiter::new(clock.clone())),
+            Arc::clone(&limiter),
             clock,
         )?
         .with_retry(source.retry);
+        let writes =
+            IssueWrites::new(&source.api_base, owner, repo, limiter)?.with_retry(source.retry);
         let reads = GitHubReads::new(
             &source.api_base,
             owner,
@@ -138,7 +171,9 @@ impl KeeperClient {
             bot,
             tokens,
             comments,
+            writes,
             reads,
+            own_logins,
         })
     }
 
@@ -170,7 +205,7 @@ impl KeeperClient {
         if body.trim().is_empty() {
             return Err(CommentError::Blank.into());
         }
-        let token = self.token(&Self::write_permissions()).await?;
+        let token = self.write_token().await?;
         let comment = match comment_key(body) {
             Some(key) => {
                 self.comments
@@ -216,12 +251,74 @@ impl KeeperClient {
         }
     }
 
+    /// `issue` as the keeper reads it, with a token for [`write_permissions`](Self::write_permissions):
+    /// the issue itself, its author and whether a bot filed it, read through the tracker.
+    pub async fn read_issue(&self, issue: IssueNumber) -> Result<Issue, KeeperError> {
+        let token = self.write_token().await?;
+        let read = self
+            .reads
+            .read_issue(&token, issue, None)
+            .await
+            .map_err(GitHubTrackerError::from)?;
+        Ok(read.issue)
+    }
+
+    /// A keeper token for [`write_permissions`](Self::write_permissions).
+    async fn write_token(&self) -> Result<Token, KeeperError> {
+        self.token(&Self::write_permissions()).await
+    }
+
     /// A keeper token for the repository with `permissions` only.
     async fn token(&self, permissions: &Permissions) -> Result<Token, KeeperError> {
         self.tokens
             .token(&self.owner, &self.repo, permissions)
             .await
             .map_err(|error| KeeperError::Mint(error.into()))
+    }
+}
+
+impl TrackerBase for KeeperClient {
+    type Error = KeeperError;
+}
+
+impl Collaborators for KeeperClient {
+    async fn read_permission(&self, login: Login) -> Result<RepoRole, Self::Error> {
+        let token = self.write_token().await?;
+        Ok(self
+            .reads
+            .read_permission(&token, &login)
+            .await
+            .map_err(GitHubTrackerError::from)?)
+    }
+
+    async fn read_parent(&self, issue: IssueNumber) -> Result<Option<ParentIssue>, Self::Error> {
+        let token = self.write_token().await?;
+        Ok(self
+            .reads
+            .read_parent(&token, issue)
+            .await
+            .map_err(GitHubTrackerError::from)?)
+    }
+}
+
+impl Assignments for KeeperClient {
+    /// Assigns the logins of `who` that `issue` is not assigned to yet, as the plane's tracker
+    /// does; the reason changes nothing.
+    async fn assign(
+        &self,
+        issue: IssueNumber,
+        who: Vec<Login>,
+        _reason: AssignmentReason,
+    ) -> Result<(), Self::Error> {
+        let token = self.write_token().await?;
+        Ok(assign_missing(&self.reads, &self.writes, &token, issue, who).await?)
+    }
+
+    /// Removes the assignments the keeper or a bee made, by login or App, and keeps those a
+    /// person made, as the plane's tracker does.
+    async fn release(&self, issue: IssueNumber) -> Result<(), Self::Error> {
+        let token = self.write_token().await?;
+        Ok(release_own(&self.reads, &self.writes, &token, issue, &self.own_logins).await?)
     }
 }
 
@@ -237,6 +334,7 @@ mod tests {
 
     use super::{KeeperClient, KeeperError};
     use crate::mint::MintError;
+    use crate::tracker::github::GitHubTrackerError;
     use crate::watch::KeeperConfigError;
 
     #[test]
@@ -286,6 +384,10 @@ mod tests {
             KeeperError::UnknownCommit {
                 rev: RevId("a".repeat(40)),
             },
+            KeeperError::Tracker(GitHubTrackerError::AssigneesUnchanged {
+                logins: vec![Login("alice".to_owned())],
+            }),
+            KeeperError::Tracker(GitHubTrackerError::Token(TokenError::NoPermissions)),
         ];
         for error in &after {
             assert!(!error.before_request(), "{error:?}");
