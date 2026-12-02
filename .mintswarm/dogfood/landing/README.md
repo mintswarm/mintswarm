@@ -17,7 +17,15 @@ Under landing `human` no landing floor, landing stage or landing decision runs: 
 
 ## The landing sequence
 
-**Collect the facts.** After the round is kept with `runner-at-base.sh keep-round review N --head SHA --rounds DIR --no-address` (see "Running a ported tool" in the [dogfood README](../README.md)), `collect-facts.py fetch` reads the PR from GitHub and `runner-at-base.sh landing-facts assemble` writes `.mintswarm/job/inputs/landing/facts.json`: the checks on the head, the kept gate and review rounds, the steers, the pending re-requested reviews and the plan's approval, with its decision record when one is given. Right after it, `tool ancestor-decisions fetch` then `assemble`, run through the work-branch checkout's `runner-at-base.sh --head origin/<work branch>` as step 17 of the [GitHub README](../github/README.md) runs them, write `.mintswarm/job/inputs/ancestors.md`: the maintainer decisions and steers recorded on the issue's ancestors, which the landing stage reads to judge a criterion as the nearest decision rereads it.
+**Collect the facts.** After the round is kept with `runner-at-base.sh keep-round review N --head SHA --rounds DIR --no-address` (see "Running a ported tool" in the [dogfood README](../README.md)), the session runs `git fetch origin <work branch>` and then `runner-at-base.sh landing-facts fetch` through the work-branch checkout, as step 17 of the [GitHub README](../github/README.md) runs `ancestor-decisions fetch`, with a bee token in `MSW_TOKEN`. It reads the PR from GitHub and saves its pages under `.mintswarm/job/landing/responses`:
+
+```
+MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"pull_requests":"read","issues":"read","checks":"read","statuses":"read","metadata":"read"}')" \
+  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
+  landing-facts fetch --repo <repo> --pr N --issue N --head SHA
+```
+
+Then `runner-at-base.sh landing-facts assemble` writes `.mintswarm/job/inputs/landing/facts.json`: the checks on the head, the kept gate and review rounds, the steers, the pending re-requested reviews and the plan's approval, with its decision record when one is given. Right after it, `tool ancestor-decisions fetch` then `assemble`, run through the work-branch checkout's `runner-at-base.sh --head origin/<work branch>` as step 17 of the [GitHub README](../github/README.md) runs them, write `.mintswarm/job/inputs/ancestors.md`: the maintainer decisions and steers recorded on the issue's ancestors, which the landing stage reads to judge a criterion as the nearest decision rereads it.
 
 **Run the floor.** `floor.py` checks the change against its approved plan, with git alone, from a base-ref copy of `.mintswarm/dogfood/`. It writes `.mintswarm/job/outputs/landing-floor.json`; every hit sends the change to a human. A diff over a line limit, floor(`estimated_lines` × `lines_factor`) in total or floor(`production_lines` × `lines_factor`) in production lines, is recorded under the verdict's `evidence` and is not a hit: the landing judge weighs it as a doubt.
 

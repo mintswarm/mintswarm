@@ -33,8 +33,11 @@ as they are:
 
 1. keep the round with `runner-at-base.sh keep-round review N --head SHA
    --rounds DIR --no-address`;
-2. collect the facts: `landing/collect-facts.py fetch`, then
-   `runner-at-base.sh landing-facts assemble`, which writes
+2. collect the facts: after `git fetch origin <work branch>`,
+   `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh
+   --head origin/<work branch> landing-facts fetch --repo <repo> --pr N
+   --issue N --head SHA` with a bee token in MSW_TOKEN, which saves the PR's
+   pages, then `runner-at-base.sh landing-facts assemble`, which writes
    .mintswarm/job/inputs/landing/facts.json; right after it,
    `tool ancestor-decisions fetch`, then `assemble`, through
    `runner-at-base.sh --head origin/<work branch>`, which writes
