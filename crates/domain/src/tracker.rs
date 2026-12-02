@@ -26,6 +26,61 @@ pub enum IssueType {
     Implementation,
 }
 
+/// Where an issue's kind is read, from `tracker.kinds`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KindSource {
+    /// GitHub's issue type, by its name.
+    IssueTypes,
+    /// A label.
+    Labels,
+}
+
+/// How an issue's GitHub type or labels map to its kind, built from `tracker.kinds`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kinds {
+    source: KindSource,
+    names: Vec<(IssueType, String)>,
+}
+
+impl Kinds {
+    /// Kinds read from GitHub's issue type, each kind with its type's name.
+    pub fn issue_types(names: impl IntoIterator<Item = (IssueType, String)>) -> Self {
+        Self {
+            source: KindSource::IssueTypes,
+            names: names.into_iter().collect(),
+        }
+    }
+
+    /// Kinds read from labels, each kind with its label.
+    pub fn labels(names: impl IntoIterator<Item = (IssueType, String)>) -> Self {
+        Self {
+            source: KindSource::Labels,
+            names: names.into_iter().collect(),
+        }
+    }
+
+    /// Where the kind is read.
+    pub fn source(&self) -> KindSource {
+        self.source
+    }
+
+    fn kind_of(&self, name: &str) -> Option<IssueType> {
+        self.names
+            .iter()
+            .find(|(_, known)| known.eq_ignore_ascii_case(name))
+            .map(|(kind, _)| *kind)
+    }
+
+    /// The kind of an issue with GitHub type `type_name` and `labels`: the type's in issue-types
+    /// mode, the first matching label's in labels mode, and `None` without a match.
+    pub fn resolve(&self, type_name: Option<&str>, labels: &[String]) -> Option<IssueType> {
+        match self.source {
+            KindSource::IssueTypes => type_name.and_then(|name| self.kind_of(name)),
+            KindSource::Labels => labels.iter().find_map(|label| self.kind_of(label)),
+        }
+    }
+}
+
 /// A login's role on a repository, as GitHub's collaborator permission read names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

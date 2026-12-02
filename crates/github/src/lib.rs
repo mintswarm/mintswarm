@@ -92,11 +92,12 @@ pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use merges::{MergeClient, MergeError};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
+pub use mintswarm_domain::tracker::{KindSource, Kinds};
 pub use pull_writes::{OpenedPull, PullWriteError, PullWrites};
 pub use pulls::{PullState, PullSummary};
 pub use reads::{
-    GitHubReads, IssueList, IssueQuery, IssueState, IssueSummary, KindSource, Kinds, MAX_PAGES,
-    NOTE_MARKER, PER_PAGE, ReadError, STEER_MARKER, comment_mark,
+    GitHubReads, IssueList, IssueQuery, IssueState, IssueSummary, MAX_PAGES, NOTE_MARKER, PER_PAGE,
+    ReadError, STEER_MARKER, comment_mark,
 };
 pub use repo::{GitHubRepoReads, is_commit_id};
 pub use rest::ClientError;

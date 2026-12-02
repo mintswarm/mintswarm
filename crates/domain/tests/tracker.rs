@@ -3,8 +3,8 @@
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Artifacts, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, Dependency,
-    Direction, Fields, Issue, Issues, LinkKind, Links, Login, Merges, PullLinks, Reactions,
-    Reviews, Statuses, Tracker, TrackerBase, is_bot,
+    Direction, Fields, Issue, IssueType, Issues, KindSource, Kinds, LinkKind, Links, Login, Merges,
+    PullLinks, Reactions, Reviews, Statuses, Tracker, TrackerBase, is_bot,
 };
 
 // Checked at compile time: any type with every capability is a `Tracker`, and a `Tracker` has
@@ -155,4 +155,57 @@ fn dependency_and_direction_round_trip() {
             direction
         );
     }
+}
+
+fn names(pairs: &[(IssueType, &str)]) -> Vec<(IssueType, String)> {
+    pairs
+        .iter()
+        .map(|(kind, name)| (*kind, (*name).to_owned()))
+        .collect()
+}
+
+fn labels(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[test]
+fn issue_type_kinds_match_the_type_ignoring_ascii_case() {
+    let kinds = Kinds::issue_types(names(&[
+        (IssueType::Design, "Design"),
+        (IssueType::Plan, "Plan"),
+        (IssueType::Implementation, "Task"),
+    ]));
+    assert_eq!(kinds.source(), KindSource::IssueTypes);
+    assert_eq!(kinds.resolve(Some("design"), &[]), Some(IssueType::Design));
+    assert_eq!(kinds.resolve(Some("PLAN"), &[]), Some(IssueType::Plan));
+    assert_eq!(
+        kinds.resolve(Some("Task"), &labels(&["Design"])),
+        Some(IssueType::Implementation)
+    );
+    assert_eq!(kinds.resolve(Some("Idea"), &[]), None);
+    assert_eq!(kinds.resolve(None, &labels(&["Design"])), None);
+}
+
+#[test]
+fn label_kinds_take_the_first_matching_label() {
+    let kinds = Kinds::labels(names(&[
+        (IssueType::Design, "kind:design"),
+        (IssueType::Implementation, "kind:task"),
+    ]));
+    assert_eq!(kinds.source(), KindSource::Labels);
+    assert_eq!(
+        kinds.resolve(None, &labels(&["other", "KIND:TASK", "kind:design"])),
+        Some(IssueType::Implementation)
+    );
+    assert_eq!(
+        kinds.resolve(Some("kind:design"), &labels(&["other"])),
+        None
+    );
+    assert_eq!(kinds.resolve(None, &[]), None);
+}
+
+#[test]
+fn empty_kinds_resolve_nothing() {
+    let kinds = Kinds::issue_types([]);
+    assert_eq!(kinds.resolve(Some("Design"), &[]), None);
 }
