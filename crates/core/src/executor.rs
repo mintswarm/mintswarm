@@ -20,17 +20,20 @@
 //!   at once, even when the renewals hang.
 //! - **Expiry tick.** Every [`Timings::expiry_tick`] it takes back every expired lease, whoever
 //!   held it, and reports each job the lost attempt exhausted.
-//! - **Attempt-log pruning.** At start it plans the plane-wide `prune_attempts` job once: a
-//!   duplicate coalesce key means another instance has already planned it. Its handler is in
-//!   [`prune`]. No escalation can be raised for a plane-wide job, so when its retries run out
-//!   the executor re-opens it for its next run instead, [`PRUNE_INTERVAL`] later, whether the
-//!   last attempt failed or lost its lease: when it fails the job for the last time, when an
-//!   expiry reports an exhausted job, and, at once, at start. A task of its own makes the
-//!   re-opening, trying again every [`Timings::poll`] until the queue answers.
+//! - **Repeating plane-wide jobs.** At start it plans each of its [`RepeatingJob`]s once, each
+//!   under its own coalesce key: a duplicate key means another instance has already planned
+//!   that one. They are the attempt-log prune, `prune_attempts` ([`prune`], every
+//!   [`PRUNE_INTERVAL`]), and the GitHub status poll, `github_status_poll` ([`github_status`],
+//!   every configured interval). No escalation can be raised for a plane-wide job, so when one's
+//!   retries run out the executor re-opens it for its next run instead, its own interval later,
+//!   whether the last attempt failed or lost its lease: when it fails the job for the last
+//!   time, when an expiry reports an exhausted job, and, at once, at start. A task of its own
+//!   makes the re-opening, trying again every [`Timings::poll`] until the queue answers.
 //!
 //! Dropping the [`PlaneExecutor`] aborts every task, handlers included; an aborted job's lease
 //! lapses and the expiry pass of any instance takes it back as `lost`.
 
+pub mod github_status;
 pub mod listen;
 pub mod prune;
 
@@ -60,6 +63,55 @@ use self::prune::PRUNE_INTERVAL;
 
 /// The coalesce key of the one `prune_attempts` job.
 pub const PRUNE_ATTEMPTS_KEY: &str = "prune_attempts";
+
+/// The coalesce key of the one `github_status_poll` job.
+pub const GITHUB_STATUS_POLL_KEY: &str = "github_status_poll";
+
+/// A plane-wide job that plans itself again: planned once at start under its coalesce key, and
+/// re-opened `interval` later when its retries run out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepeatingJob {
+    /// The job's kind, a plane-wide one.
+    pub kind: JobKind,
+    /// The coalesce key that keeps the job to one.
+    pub key: &'static str,
+    /// How long after the job's retries run out it is re-opened.
+    pub interval: Duration,
+}
+
+impl RepeatingJob {
+    /// The attempt-log prune, under [`PRUNE_ATTEMPTS_KEY`], every [`PRUNE_INTERVAL`].
+    pub const fn prune_attempts() -> Self {
+        Self {
+            kind: JobKind::PruneAttempts,
+            key: PRUNE_ATTEMPTS_KEY,
+            interval: PRUNE_INTERVAL,
+        }
+    }
+
+    /// The GitHub status poll, under [`GITHUB_STATUS_POLL_KEY`], every `interval`.
+    pub const fn github_status_poll(interval: Duration) -> Self {
+        Self {
+            kind: JobKind::GithubStatusPoll,
+            key: GITHUB_STATUS_POLL_KEY,
+            interval,
+        }
+    }
+
+    /// The job to plan: plane-wide, under the entry's key, due at once.
+    pub fn new_job(&self) -> NewJob {
+        NewJob {
+            scope: NewJobScope::Plane,
+            kind: Kind::Job(self.kind),
+            executor: Executor::Plane,
+            requirements: Value::Object(serde_json::Map::new()),
+            payload: Value::Object(serde_json::Map::new()),
+            priority: 0,
+            delay: Duration::ZERO,
+            coalesce_key: Some(self.key.to_owned()),
+        }
+    }
+}
 
 /// How a handled job ended well: the usage to log and what [`JobQueue::complete`] writes.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -124,7 +176,7 @@ impl Timings {
 /// Which of the executor's steps failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Planning the `prune_attempts` job at start.
+    /// Planning or re-opening a repeating plane-wide job.
     Plan,
     /// A take pass.
     Take,
@@ -222,9 +274,11 @@ struct Shared {
     holder: Holder,
     report: Report,
     running: RunningJobs,
-    /// Asks the re-open task to re-open an exhausted `prune_attempts` job. A request made while
-    /// the task is busy is kept, so none is lost.
-    reopen_prune: Notify,
+    /// The repeating plane-wide jobs.
+    repeating: Vec<RepeatingJob>,
+    /// Asks the re-open task to re-open the exhausted repeating jobs. A request made while the
+    /// task is busy is kept, so none is lost.
+    reopen_repeating: Notify,
 }
 
 /// A running executor. Dropping it aborts every task it started, handlers included.
@@ -243,15 +297,16 @@ impl std::fmt::Debug for PlaneExecutor {
 }
 
 impl PlaneExecutor {
-    /// Starts an executor on `queue` under a fresh holder `plane:<uuid>`. It plans the
-    /// `prune_attempts` job once, then takes the jobs of the kinds of `handlers`, runs each under
-    /// its handler and ends it under `retries`, with the timings of `timings`. It listens for
+    /// Starts an executor on `queue` under a fresh holder `plane:<uuid>`. It plans each of the
+    /// `repeating` jobs once, then takes the jobs of the kinds of `handlers`, runs each under its
+    /// handler and ends it under `retries`, with the timings of `timings`. It listens for
     /// `NOTIFY msw_jobs` on a connection of its own to the database of `listen`. Every failure is
     /// given to `report`, and the step tried again.
     pub fn start(
         queue: PgJobQueue,
         listen: Config,
         handlers: Handlers,
+        repeating: Vec<RepeatingJob>,
         retries: RetrySettings,
         timings: Timings,
         report: impl Fn(&ExecutorReport<'_>) + Send + Sync + 'static,
@@ -265,7 +320,8 @@ impl PlaneExecutor {
             holder: holder.clone(),
             report: Arc::new(report),
             running: Arc::default(),
-            reopen_prune: Notify::new(),
+            repeating,
+            reopen_repeating: Notify::new(),
         });
         let notify = Arc::new(Notify::new());
         let mut tasks = JoinSet::new();
@@ -276,7 +332,7 @@ impl PlaneExecutor {
         tasks.spawn(take_loop(Arc::clone(&shared), Arc::clone(&notify)));
         tasks.spawn(renew_loop(Arc::clone(&shared)));
         tasks.spawn(overdue_loop(Arc::clone(&shared)));
-        tasks.spawn(reopen_loop(Arc::clone(&shared)));
+        tasks.spawn(reopen_repeating(Arc::clone(&shared)));
         tasks.spawn(expiry_loop(shared));
         Self { holder, tasks }
     }
@@ -287,54 +343,39 @@ impl PlaneExecutor {
     }
 }
 
-/// The `prune_attempts` job, plane-wide, under [`PRUNE_ATTEMPTS_KEY`].
-pub fn prune_attempts_job() -> NewJob {
-    NewJob {
-        scope: NewJobScope::Plane,
-        kind: Kind::Job(JobKind::PruneAttempts),
-        executor: Executor::Plane,
-        requirements: Value::Object(serde_json::Map::new()),
-        payload: Value::Object(serde_json::Map::new()),
-        priority: 0,
-        delay: Duration::ZERO,
-        coalesce_key: Some(PRUNE_ATTEMPTS_KEY.to_owned()),
-    }
-}
-
-/// Plans the `prune_attempts` job unless a job already holds its key, and re-opens it at once
-/// when it holds it exhausted, trying again every `poll` until the queue answers.
-async fn plan_prune(shared: &Shared) {
-    loop {
-        match shared
-            .queue
-            .insert(vec![prune_attempts_job()], Vec::new())
-            .await
-        {
-            Ok(_) => return,
-            Err(PgJobQueueError::DuplicateCoalesceKey(_)) => {
-                if repeat_exhausted_prune(shared, Duration::ZERO).await {
-                    return;
+/// Plans each repeating job unless a job already holds its key, and re-opens one at once when
+/// it holds it exhausted, each entry on its own, so one already planned never keeps another
+/// from being planned. Tries each entry again every `poll` until the queue answers.
+async fn plan_repeating(shared: &Shared) {
+    for entry in &shared.repeating {
+        loop {
+            match shared.queue.insert(vec![entry.new_job()], Vec::new()).await {
+                Ok(_) => break,
+                Err(PgJobQueueError::DuplicateCoalesceKey(_)) => {
+                    if repeat_exhausted(shared, entry, Duration::ZERO).await {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    (shared.report)(&ExecutorReport::QueueFailed {
+                        step: Step::Plan,
+                        error: &error,
+                    });
                 }
             }
-            Err(error) => {
-                (shared.report)(&ExecutorReport::QueueFailed {
-                    step: Step::Plan,
-                    error: &error,
-                });
-            }
+            tokio::time::sleep(shared.timings.poll).await;
         }
-        tokio::time::sleep(shared.timings.poll).await;
     }
 }
 
-/// Re-opens the `prune_attempts` job, `after` from the plane's clock, when its retries have run
-/// out, as no escalation can be raised for it. Returns false, after reporting, when the queue
-/// failed.
-async fn repeat_exhausted_prune(shared: &Shared, after: Duration) -> bool {
-    let retries = shared.retries.for_kind(Kind::Job(JobKind::PruneAttempts));
+/// Re-opens the repeating job `entry`, `after` from the plane's clock, when its retries have run
+/// out, as no escalation can be raised for it; a job that is not exhausted is left alone.
+/// Returns false, after reporting, when the queue failed.
+async fn repeat_exhausted(shared: &Shared, entry: &RepeatingJob, after: Duration) -> bool {
+    let retries = shared.retries.for_kind(Kind::Job(entry.kind));
     match shared
         .queue
-        .repeat_exhausted(PRUNE_ATTEMPTS_KEY, retries, after)
+        .repeat_exhausted(entry.key, retries, after)
         .await
     {
         Ok(_) => true,
@@ -348,23 +389,25 @@ async fn repeat_exhausted_prune(shared: &Shared, after: Duration) -> bool {
     }
 }
 
-/// On each request, re-opens an exhausted `prune_attempts` job [`PRUNE_INTERVAL`] from the
-/// plane's clock, trying again every `timings.poll` until the queue answers, so a failed call
-/// never stops the pruning. A task of its own, so neither a handler nor the expiry tick waits on
+/// On each request, re-opens every exhausted repeating job its own interval from the plane's
+/// clock, trying each again every `timings.poll` until the queue answers, so a failed call never
+/// stops a repeating job. A task of its own, so neither a handler nor the expiry tick waits on
 /// it.
-async fn reopen_loop(shared: Arc<Shared>) {
+async fn reopen_repeating(shared: Arc<Shared>) {
     loop {
-        shared.reopen_prune.notified().await;
-        while !repeat_exhausted_prune(&shared, PRUNE_INTERVAL).await {
-            tokio::time::sleep(shared.timings.poll).await;
+        shared.reopen_repeating.notified().await;
+        for entry in &shared.repeating {
+            while !repeat_exhausted(&shared, entry, entry.interval).await {
+                tokio::time::sleep(shared.timings.poll).await;
+            }
         }
     }
 }
 
-/// Plans `prune_attempts`, then takes and runs jobs until aborted. The handler tasks live in
+/// Plans the repeating jobs, then takes and runs jobs until aborted. The handler tasks live in
 /// this task's set, so aborting it aborts them too.
 async fn take_loop(shared: Arc<Shared>, notify: Arc<Notify>) {
-    plan_prune(&shared).await;
+    plan_repeating(&shared).await;
     let kinds: Vec<Kind> = shared.handlers.keys().copied().collect();
     let mut jobs: JoinSet<()> = JoinSet::new();
     loop {
@@ -501,9 +544,12 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                         decision,
                     });
                     if decision == RetryDecision::Escalate
-                        && kind == Kind::Job(JobKind::PruneAttempts)
+                        && shared
+                            .repeating
+                            .iter()
+                            .any(|entry| kind == Kind::Job(entry.kind))
                     {
-                        shared.reopen_prune.notify_one();
+                        shared.reopen_repeating.notify_one();
                     }
                 }
                 Ok(Fenced::Stale) => (shared.report)(&ExecutorReport::Stale(&id)),
@@ -627,9 +673,9 @@ async fn expiry_loop(shared: Arc<Shared>) {
                     (shared.report)(&ExecutorReport::Exhausted(&expired.job));
                     exhausted = true;
                 }
-                // The exhausted job may be `prune_attempts`, which no escalation can restart.
+                // The exhausted job may be a repeating one, which no escalation can restart.
                 if exhausted {
-                    shared.reopen_prune.notify_one();
+                    shared.reopen_repeating.notify_one();
                 }
             }
             Err(error) => (shared.report)(&ExecutorReport::QueueFailed {

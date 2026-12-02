@@ -17,7 +17,7 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::executor::prune::{ATTEMPT_LOG_RETENTION, PRUNE_INTERVAL, PruneAttempts};
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PRUNE_ATTEMPTS_KEY, PlaneExecutor,
-    PlaneJobHandler, Timings,
+    PlaneJobHandler, RepeatingJob, Timings,
 };
 use mintswarm_core::migrations;
 use mintswarm_core::plane;
@@ -105,6 +105,7 @@ fn executor_with(
         queue_on(db),
         db.config().clone(),
         handlers,
+        vec![RepeatingJob::prune_attempts()],
         retries,
         timings,
         |_: &ExecutorReport<'_>| {},
@@ -439,6 +440,7 @@ async fn a_lease_whose_renewals_hang_is_abandoned_before_it_lapses() {
         queue_on(&db),
         db.config().clone(),
         effect_handlers(handler),
+        vec![RepeatingJob::prune_attempts()],
         RetrySettings::default(),
         timings,
         {
