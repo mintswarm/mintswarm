@@ -14,10 +14,12 @@ mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-github = { path = "../github" }
 mintswarm-glossary = { path = "../glossary" }
+# `tool fact append` encodes journal lines with `proto::otlp`.
+mintswarm-proto = { path = "../proto" }
 mintswarm-rules = { path = "../rules" }
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["fs", "process", "system"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
@@ -37,6 +39,9 @@ uuid = { workspace = true }
 # The repository config snapshot, for the harness tests and `tests/plan_approval.rs`; the lib's
 # in-crate tests get the feature too.
 mintswarm-config = { path = "../config", features = ["test-fixtures"] }
+# The fact id fixture and the golden journal lines, for `tests/fact_append.rs`.
+mintswarm-domain = { path = "../domain", features = ["test-fixtures"] }
+mintswarm-proto = { path = "../proto", features = ["test-fixtures"] }
 # The scripted GitHub responder and recorded replies, for `tests/tracker_writes.rs`, which drives
 # the tracker write tools from blocking threads of a multi-thread test runtime.
 mintswarm-github = { path = "../github", features = ["test-fixtures"] }

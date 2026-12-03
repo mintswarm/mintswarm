@@ -1346,6 +1346,7 @@ dependencies = [
  "mintswarm-domain",
  "mintswarm-github",
  "mintswarm-glossary",
+ "mintswarm-proto",
  "mintswarm-rules",
  "reqwest",
  "rusqlite",
