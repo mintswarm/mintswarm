@@ -24,8 +24,10 @@ tracker:
     status: issue_status             # issue_status (the GitHub issue status of the value's options entry) | off
     # The values, in lifecycle order; the field's options and labels are matched by exact name,
     # not by position. A value without status leaves the issue status alone. none, queued,
-    # blocked, planning, awaiting approval, plan approved, awaiting merge and done must be
-    # listed.
+    # blocked, planning, awaiting approval, implementing, in review, awaiting merge, escalated
+    # and done must be listed: they are the ten values the state projection derives, and it
+    # derives no other. plan approved is still written by the approval write until #815, and
+    # analysing, designing and plan approved stay listed for the dogfood scripts.
     options:
       - { name: none }                                    # not a mintswarm job, or its job was rejected, cancelled or dropped
       - { name: queued, status: Todo }                    # picked up, waiting for a runner

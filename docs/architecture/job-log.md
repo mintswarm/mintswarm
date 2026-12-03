@@ -6,7 +6,7 @@ The job log is the control plane's append-only log of job events, from runners a
 
 - [`crates/core/src/job_log.rs`](../../crates/core/src/job_log.rs): `PgJobLog`, the store in Postgres, with every SQL text it sends, `NewEvent`, `Source`, `Appended`, `Pruned`, `Notification` and `PgJobLogError`.
 - [`crates/core/src/executor/prune.rs`](../../crates/core/src/executor/prune.rs): the `prune_job_log` handler and `JOB_LOG_RETENTION`.
-- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261206000000_job_log.up.sql`, which also widens the `jobs` CHECKs for `prune_job_log`.
+- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`, whose `jobs_service_kind` and `jobs_scope` CHECKs on `jobs` admit `prune_job_log`, a job with neither a work item nor a project.
 - [`crates/core/tests/job_log_pg.rs`](../../crates/core/tests/job_log_pg.rs): the Postgres tests.
 
 ## The tables

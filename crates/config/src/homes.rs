@@ -4,13 +4,19 @@
 //! A project keeps two kinds of content, each at a location of its own ([`LocationKind`]):
 //! factory definitions shape the code the factory produces, and factory settings control how the
 //! factory behaves. Each kind is split into documents ([`DocumentKind`]) at project, repository
-//! or tracker scope ([`Scope`]), and [`HOMES`] gives each key path its document. A key found in
+//! or mapping scope ([`Scope`]), and [`HOMES`] gives each key path its document. A key found in
 //! any other document is refused with an error naming its home ([`check_homes`]), and today's
-//! single `config.yaml` is split into the documents through the same table ([`split`]).
+//! single `config.yaml` is split into the documents through the same table ([`split`]). The keys
+//! of [`RECORD_HOMES`] are homed in the project record, outside every document, and are refused
+//! in each.
 //!
 //! A row's pattern is a key path whose segments are keys, `<name>` for any component name or
 //! `<stage>` for any [`Stage::name`](crate::Stage::name). A key at a row's path is a home leaf:
 //! everything below it belongs to that document, and the document's own checks look inside.
+//! Paths are `config.yaml` paths: a document holds its keys under its [`DocumentKind::prefix`]
+//! left out, so the `tracker.kinds` row is `kinds` at the root of a tracker mapping. In a
+//! document without a prefix, a key with no home of its own that has one under `tracker` is a
+//! mapping section or a `tracker` key set at the wrong level, and the home check names its home.
 //! The keys above the home leaves are of two sorts:
 //!
 //! - the fixed-name levels `pipeline`, `pipeline.<stage>`, `tracker` and `metrics`, which hold
@@ -68,8 +74,8 @@ pub enum Scope {
     Project,
     /// One code repository: one document per repository.
     Repository,
-    /// One tracker: one document per tracker.
-    Tracker,
+    /// One tracker mapping: one document per mapping name, shared by the trackers that name it.
+    Mapping,
 }
 
 /// One of the YAML documents keys are homed in (§5.1).
@@ -81,8 +87,8 @@ pub enum DocumentKind {
     Repository,
     /// `settings.yaml`: the project's factory settings.
     Settings,
-    /// `trackers/<tracker-key>.yaml`: one tracker's factory settings.
-    Tracker,
+    /// `mappings/<mapping-name>.yaml`: one tracker mapping, a factory setting.
+    Mapping,
 }
 
 impl DocumentKind {
@@ -91,14 +97,14 @@ impl DocumentKind {
         DocumentKind::Definitions,
         DocumentKind::Repository,
         DocumentKind::Settings,
-        DocumentKind::Tracker,
+        DocumentKind::Mapping,
     ];
 
     /// The kind of location the document is kept at.
     pub fn location_kind(self) -> LocationKind {
         match self {
             DocumentKind::Definitions | DocumentKind::Repository => LocationKind::Definitions,
-            DocumentKind::Settings | DocumentKind::Tracker => LocationKind::Settings,
+            DocumentKind::Settings | DocumentKind::Mapping => LocationKind::Settings,
         }
     }
 
@@ -107,18 +113,27 @@ impl DocumentKind {
         match self {
             DocumentKind::Definitions | DocumentKind::Settings => Scope::Project,
             DocumentKind::Repository => Scope::Repository,
-            DocumentKind::Tracker => Scope::Tracker,
+            DocumentKind::Mapping => Scope::Mapping,
         }
     }
 
-    /// The document's name under its location's path, with `<repo-key>` or `<tracker-key>` for
-    /// the key of a repository or a tracker.
+    /// The document's name under its location's path, with `<repo-key>` for the key of a
+    /// repository or `<mapping-name>` for the name of a tracker mapping.
     pub fn template(self) -> &'static str {
         match self {
             DocumentKind::Definitions => "definitions.yaml",
             DocumentKind::Repository => "repositories/<repo-key>.yaml",
             DocumentKind::Settings => "settings.yaml",
-            DocumentKind::Tracker => "trackers/<tracker-key>.yaml",
+            DocumentKind::Mapping => "mappings/<mapping-name>.yaml",
+        }
+    }
+
+    /// The keys a document's home paths start with, which the document leaves out: `tracker`
+    /// for a tracker mapping, whose sections sit at its root, and none for the other documents.
+    pub fn prefix(self) -> &'static [&'static str] {
+        match self {
+            DocumentKind::Mapping => &["tracker"],
+            DocumentKind::Definitions | DocumentKind::Repository | DocumentKind::Settings => &[],
         }
     }
 }
@@ -154,7 +169,7 @@ const fn row(pattern: &'static str, document: DocumentKind) -> Home {
     Home { pattern, document }
 }
 
-use DocumentKind::{Definitions as D, Repository as R, Settings as S, Tracker as T};
+use DocumentKind::{Definitions as D, Mapping as M, Repository as R, Settings as S};
 
 /// The home table: every key path the documents may hold, with its document.
 pub const HOMES: &[Home] = &[
@@ -191,21 +206,25 @@ pub const HOMES: &[Home] = &[
     row("tracker.ingest", S),
     row("tracker.actions", S),
     row("metrics.activity", S),
-    row("tracker.kind", T),
-    row("tracker.kinds", T),
-    row("tracker.components", T),
-    row("tracker.state", T),
-    row("tracker.plan_verdict", T),
-    row("tracker.decomp_verdict", T),
-    row("tracker.short_title", T),
-    row("tracker.fields", T),
+    row("tracker.kinds", M),
+    row("tracker.components", M),
+    row("tracker.state", M),
+    row("tracker.plan_verdict", M),
+    row("tracker.decomp_verdict", M),
+    row("tracker.short_title", M),
+    row("tracker.fields", M),
 ];
+
+/// The key paths homed in the project record, outside every document: refused in each.
+pub const RECORD_HOMES: &[&str] = &["tracker.kind"];
 
 /// What [`home_of`] finds for a key path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lookup {
     /// The path is a home leaf of this document.
     Home(DocumentKind),
+    /// The path is homed in the project record ([`RECORD_HOMES`]).
+    Record,
     /// Some home lies below the path.
     Prefix,
     /// No home is at or below the path.
@@ -221,11 +240,19 @@ fn segment_matches(pattern: &str, key: &str) -> bool {
     }
 }
 
-/// The home of the key path `path`, given as its keys.
+/// The home of the key path `path`, given as its keys, a `config.yaml` path.
 pub fn home_of(path: &[&str]) -> Lookup {
     let mut prefix = false;
-    for home in HOMES {
-        let pattern: Vec<&str> = home.pattern.split('.').collect();
+    let rows = HOMES
+        .iter()
+        .map(|home| (home.pattern, Lookup::Home(home.document)))
+        .chain(
+            RECORD_HOMES
+                .iter()
+                .map(|pattern| (*pattern, Lookup::Record)),
+        );
+    for (pattern, lookup) in rows {
+        let pattern: Vec<&str> = pattern.split('.').collect();
         if pattern.len() < path.len() {
             continue;
         }
@@ -235,7 +262,7 @@ pub fn home_of(path: &[&str]) -> Lookup {
             .all(|(pattern, key)| segment_matches(pattern, key))
         {
             if pattern.len() == path.len() {
-                return Lookup::Home(home.document);
+                return lookup;
             }
             prefix = true;
         }
@@ -259,14 +286,23 @@ pub fn has_home_under(path: &[&str], document: DocumentKind) -> bool {
 /// Why a document fails the home check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HomeError {
-    /// A key homed in another document.
+    /// A key homed in another document, or set at the wrong level of its own.
     Misplaced {
         /// The document the key was found in.
         found: DocumentKind,
-        /// The key path.
+        /// The key path as written in that document.
         key: String,
         /// The document the key is homed in.
         home: DocumentKind,
+        /// The key path as written in the home document.
+        home_key: String,
+    },
+    /// A key homed in the project record ([`RECORD_HOMES`]).
+    Record {
+        /// The document the key was found in.
+        found: DocumentKind,
+        /// The key path as written in that document.
+        key: String,
     },
     /// A key with no home, or a fixed-name level that is not a mapping.
     Schema(Error),
@@ -275,18 +311,43 @@ pub enum HomeError {
 impl fmt::Display for HomeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            HomeError::Misplaced { found, key, home } => write!(
-                f,
-                "{found}: {key} is a {noun}: its home is {home} at {location}",
-                noun = home.location_kind().noun(),
-                location = home.location_kind().location(),
-            ),
+            HomeError::Misplaced {
+                found,
+                key,
+                home,
+                home_key,
+            } => f.write_str(&misplaced_text(&found.to_string(), key, *home, home_key)),
+            HomeError::Record { found, key } => f.write_str(&record_text(&found.to_string(), key)),
             HomeError::Schema(error) => error.fmt(f),
         }
     }
 }
 
 impl std::error::Error for HomeError {}
+
+/// The text of a key `key` found in `found` whose home is `home_key` in `home`.
+pub(crate) fn misplaced_text(found: &str, key: &str, home: DocumentKind, home_key: &str) -> String {
+    format!(
+        "{found}: {key} is a {noun}: its home is {home} at {location}, as {home_key}",
+        noun = home.location_kind().noun(),
+        location = home.location_kind().location(),
+    )
+}
+
+/// The text of a key `key` found in `found` whose home is the project record.
+pub(crate) fn record_text(found: &str, key: &str) -> String {
+    format!(
+        "{found}: {key} is part of the project record: its home is the project record, not a \
+         document"
+    )
+}
+
+/// `path`, a `config.yaml` key path, as written in `document`: without its prefix.
+fn as_written(path: &[&str], document: DocumentKind) -> String {
+    let prefix = document.prefix();
+    let keys = path.strip_prefix(prefix).unwrap_or(path);
+    keys.join(".")
+}
 
 /// Whether `value` is null or an empty mapping, a block that holds no key.
 fn is_empty_block(value: &Value) -> bool {
@@ -297,11 +358,25 @@ fn is_empty_block(value: &Value) -> bool {
     }
 }
 
+/// Where a key found in a document without a prefix, with no home of its own, is homed once it
+/// is read under `tracker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shifted {
+    /// A home leaf of this document.
+    Home(DocumentKind),
+    /// The project record.
+    Record,
+}
+
 /// The position of a key in the walk over a document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
     /// A home leaf of this document.
     Home(DocumentKind),
+    /// A key homed in the project record.
+    Record,
+    /// A key with no home of its own that has one under `tracker`.
+    Shifted(Shifted),
     /// A fixed-name level: `pipeline`, `pipeline.<stage>`, `tracker` or `metrics`.
     Fixed,
     /// `components`.
@@ -312,8 +387,9 @@ enum Level {
     Unknown,
 }
 
-/// The level of the key path `keys`.
-fn level(keys: &[&str]) -> Level {
+/// The level of the `config.yaml` key path `keys`; `shift` looks a key with no home of its own
+/// up again under `tracker`.
+fn level(keys: &[&str], shift: bool) -> Level {
     match keys {
         ["components"] => return Level::Components,
         ["components", _] => return Level::Declaration,
@@ -321,12 +397,23 @@ fn level(keys: &[&str]) -> Level {
     }
     match home_of(keys) {
         Lookup::Home(document) => Level::Home(document),
+        Lookup::Record => Level::Record,
         Lookup::Prefix => Level::Fixed,
+        Lookup::None if shift => {
+            let mut shifted = vec!["tracker"];
+            shifted.extend_from_slice(keys);
+            match home_of(&shifted) {
+                Lookup::Home(document) => Level::Shifted(Shifted::Home(document)),
+                Lookup::Record => Level::Shifted(Shifted::Record),
+                Lookup::Prefix | Lookup::None => Level::Unknown,
+            }
+        }
         Lookup::None => Level::Unknown,
     }
 }
 
-/// What the walk does at each key it reaches.
+/// What the walk does at each key it reaches. Every key path it passes is a `config.yaml`
+/// path, the found document's prefix included.
 trait Visitor {
     /// A home leaf of `document` at `keys`, holding `value`.
     fn home(
@@ -335,6 +422,12 @@ trait Visitor {
         document: DocumentKind,
         value: &Value,
     ) -> Result<(), HomeError>;
+
+    /// A key homed in the project record, at `keys`.
+    fn record(&mut self, keys: &[&str]) -> Result<(), HomeError>;
+
+    /// A key at `keys` with no home of its own whose path under `tracker` is homed at `home`.
+    fn shifted(&mut self, keys: &[&str], home: Shifted) -> Result<(), HomeError>;
 
     /// `components` holding something other than a mapping.
     fn components(&mut self, value: &Value) -> Result<(), HomeError>;
@@ -352,29 +445,33 @@ fn path_of(keys: &[&str]) -> Path {
     keys.iter().fold(Path::root(), |path, key| path.key(key))
 }
 
-/// Walks `map` at `keys`, a mapping level, calling `visitor` at each key.
+/// Walks `map` at `keys`, a mapping level of a document whose prefix is the first `prefix` of
+/// `keys`, calling `visitor` at each key. Error paths leave the prefix out.
 fn walk(
     map: &Map<String, Value>,
     keys: &[&str],
+    prefix: usize,
     visitor: &mut dyn Visitor,
 ) -> Result<(), HomeError> {
     for (key, value) in map {
         let mut child = keys.to_vec();
         child.push(key.as_str());
-        match level(&child) {
+        match level(&child, prefix == 0) {
             Level::Home(document) => visitor.home(&child, document, value)?,
+            Level::Record => visitor.record(&child)?,
+            Level::Shifted(home) => visitor.shifted(&child, home)?,
             Level::Unknown => {
                 return Err(HomeError::Schema(Error::schema(
-                    &path_of(&child),
+                    &path_of(&child[prefix..]),
                     "unknown key",
                 )));
             }
             Level::Fixed => match value {
-                Value::Object(inner) => walk(inner, &child, visitor)?,
+                Value::Object(inner) => walk(inner, &child, prefix, visitor)?,
                 Value::Null => {}
                 other => {
                     return Err(HomeError::Schema(Error::schema(
-                        &path_of(&child),
+                        &path_of(&child[prefix..]),
                         format!("must be a mapping, not {}", kind(other)),
                     )));
                 }
@@ -382,7 +479,7 @@ fn walk(
             Level::Components => match value {
                 Value::Object(inner) => {
                     visitor.components_mapping();
-                    walk(inner, &child, visitor)?;
+                    walk(inner, &child, prefix, visitor)?;
                 }
                 other => visitor.components(other)?,
             },
@@ -391,12 +488,22 @@ fn walk(
                 if let (true, Value::Object(inner)) = (descend, value)
                     && !inner.is_empty()
                 {
-                    walk(inner, &child, visitor)?;
+                    walk(inner, &child, prefix, visitor)?;
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Walks the root of a document of kind `document`, under its prefix.
+fn walk_document(
+    value: &Value,
+    document: DocumentKind,
+    visitor: &mut dyn Visitor,
+) -> Result<(), HomeError> {
+    let prefix = document.prefix();
+    walk(root_mapping(value)?, prefix, prefix.len(), visitor)
 }
 
 /// The root of a document as a mapping.
@@ -409,16 +516,24 @@ fn root_mapping(value: &Value) -> Result<&Map<String, Value>, HomeError> {
     })
 }
 
-/// The home check of one document: refuses the first key homed in another document as
-/// [`HomeError::Misplaced`], and the first key with no home as `unknown key` at its path.
+/// The `unknown key` error at `keys`, a path in a document without a prefix.
+fn unknown_key(keys: &[&str]) -> HomeError {
+    HomeError::Schema(Error::schema(&path_of(keys), "unknown key"))
+}
+
+/// The home check of one document: refuses the first key homed in another document, or set at
+/// the wrong level, as [`HomeError::Misplaced`], the first key homed in the project record as
+/// [`HomeError::Record`], and the first key with no home as `unknown key` at its path. Keys are
+/// named as written in the found document and in the home document.
 pub fn check_homes(value: &Value, document: DocumentKind) -> Result<(), HomeError> {
     struct Check(DocumentKind);
     impl Check {
-        fn misplaced(&self, keys: &[&str], home: DocumentKind) -> HomeError {
+        fn misplaced(&self, keys: &[&str], home: DocumentKind, home_path: &[&str]) -> HomeError {
             HomeError::Misplaced {
                 found: self.0,
-                key: keys.join("."),
+                key: as_written(keys, self.0),
                 home,
+                home_key: as_written(home_path, home),
             }
         }
     }
@@ -427,7 +542,25 @@ pub fn check_homes(value: &Value, document: DocumentKind) -> Result<(), HomeErro
             if home == self.0 {
                 Ok(())
             } else {
-                Err(self.misplaced(keys, home))
+                Err(self.misplaced(keys, home, keys))
+            }
+        }
+
+        fn record(&mut self, keys: &[&str]) -> Result<(), HomeError> {
+            Err(HomeError::Record {
+                found: self.0,
+                key: as_written(keys, self.0),
+            })
+        }
+
+        fn shifted(&mut self, keys: &[&str], home: Shifted) -> Result<(), HomeError> {
+            match home {
+                Shifted::Home(home) => {
+                    let mut home_path = vec!["tracker"];
+                    home_path.extend_from_slice(keys);
+                    Err(self.misplaced(keys, home, &home_path))
+                }
+                Shifted::Record => self.record(keys),
             }
         }
 
@@ -435,7 +568,7 @@ pub fn check_homes(value: &Value, document: DocumentKind) -> Result<(), HomeErro
             if self.0 == DocumentKind::Repository {
                 Ok(())
             } else {
-                Err(self.misplaced(&["components"], DocumentKind::Repository))
+                Err(self.misplaced(&["components"], DocumentKind::Repository, &["components"]))
             }
         }
 
@@ -445,11 +578,14 @@ pub fn check_homes(value: &Value, document: DocumentKind) -> Result<(), HomeErro
             }
             match value {
                 Value::Object(map) if !map.is_empty() => Ok(true),
-                _ => Err(self.misplaced(&["components", name], DocumentKind::Repository)),
+                _ => {
+                    let keys = ["components", name];
+                    Err(self.misplaced(&keys, DocumentKind::Repository, &keys))
+                }
             }
         }
     }
-    walk(root_mapping(value)?, &[], &mut Check(document))
+    walk_document(value, document, &mut Check(document))
 }
 
 /// Inserts `value` into `target` at the key path `keys`, creating the mappings on the way.
@@ -499,8 +635,8 @@ pub struct SplitDocuments {
     pub repository: Value,
     /// `settings.yaml`.
     pub settings: Value,
-    /// The tracker file.
-    pub tracker: Value,
+    /// The tracker mapping, its sections at its root.
+    pub mapping: Value,
 }
 
 impl SplitDocuments {
@@ -510,16 +646,17 @@ impl SplitDocuments {
             DocumentKind::Definitions => &self.definitions,
             DocumentKind::Repository => &self.repository,
             DocumentKind::Settings => &self.settings,
-            DocumentKind::Tracker => &self.tracker,
+            DocumentKind::Mapping => &self.mapping,
         }
     }
 }
 
-/// Splits today's single config into its documents through the home table: each home leaf, and
-/// each `components.<name>` declaration (empty or null included), goes to its document at the
-/// same path, and `components` itself to the repository file. Null and empty blocks at the
-/// fixed-name levels give nothing to any document, and a key with no home is refused as
-/// [`check_homes`] refuses it.
+/// Splits today's single config into its documents through the home table: each home leaf goes
+/// to its document at its path without the document's prefix, each `components.<name>`
+/// declaration (empty or null included) to the repository file, and `components` itself too.
+/// Keys homed in the project record ([`RECORD_HOMES`]) go to no document, nor do null and empty
+/// blocks at the fixed-name levels. A key with no home of its own is refused as `unknown key` at
+/// its path, even one that has a home under `tracker`.
 pub fn split(value: &Value) -> Result<SplitDocuments, HomeError> {
     #[derive(Default)]
     struct Split {
@@ -541,8 +678,17 @@ pub fn split(value: &Value) -> Result<SplitDocuments, HomeError> {
             document: DocumentKind,
             value: &Value,
         ) -> Result<(), HomeError> {
+            let keys = keys.strip_prefix(document.prefix()).unwrap_or(keys);
             insert_at(self.of(document), keys, value.clone());
             Ok(())
+        }
+
+        fn record(&mut self, _: &[&str]) -> Result<(), HomeError> {
+            Ok(())
+        }
+
+        fn shifted(&mut self, keys: &[&str], _: Shifted) -> Result<(), HomeError> {
+            Err(unknown_key(keys))
         }
 
         fn components(&mut self, value: &Value) -> Result<(), HomeError> {
@@ -571,23 +717,33 @@ pub fn split(value: &Value) -> Result<SplitDocuments, HomeError> {
         }
     }
     let mut split = Split::default();
-    walk(root_mapping(value)?, &[], &mut split)?;
-    let [definitions, repository, settings, tracker] = split.documents.map(Value::Object);
+    walk(root_mapping(value)?, &[], 0, &mut split)?;
+    let [definitions, repository, settings, mapping] = split.documents.map(Value::Object);
     Ok(SplitDocuments {
         definitions,
         repository,
         settings,
-        tracker,
+        mapping,
     })
 }
 
-/// The home-leaf paths a document holds, `.`-joined, counting an empty, null or non-mapping
-/// `components.<name>` as the path `components.<name>`. Keys with no home are not listed.
-pub fn leaf_paths(value: &Value) -> BTreeSet<String> {
+/// The home-leaf paths a document of kind `document` holds, as `.`-joined `config.yaml` paths,
+/// its prefix included, counting an empty, null or non-mapping `components.<name>` as the path
+/// `components.<name>`. Keys with no home of their own, and keys homed in the project record, are
+/// not listed.
+pub fn leaf_paths(value: &Value, document: DocumentKind) -> BTreeSet<String> {
     struct Leaves(BTreeSet<String>);
     impl Visitor for Leaves {
         fn home(&mut self, keys: &[&str], _: DocumentKind, _: &Value) -> Result<(), HomeError> {
             self.0.insert(keys.join("."));
+            Ok(())
+        }
+
+        fn record(&mut self, _: &[&str]) -> Result<(), HomeError> {
+            Ok(())
+        }
+
+        fn shifted(&mut self, _: &[&str], _: Shifted) -> Result<(), HomeError> {
             Ok(())
         }
 
@@ -603,9 +759,9 @@ pub fn leaf_paths(value: &Value) -> BTreeSet<String> {
         }
     }
     let mut leaves = Leaves(BTreeSet::new());
-    if let Value::Object(root) = value {
+    if value.is_object() {
         // An unknown key ends the walk early; the paths found before it are kept.
-        let _ = walk(root, &[], &mut leaves);
+        let _ = walk_document(value, document, &mut leaves);
     }
     leaves.0
 }
@@ -617,7 +773,10 @@ mod tests {
     use crate::schema::{COMPONENT_KEYS, SHARED_KEYS, TOP_KEYS, TRACKER_KEYS, block_keys};
 
     fn placed(path: &[&str]) -> bool {
-        matches!(home_of(path), Lookup::Home(_) | Lookup::Prefix)
+        matches!(
+            home_of(path),
+            Lookup::Home(_) | Lookup::Record | Lookup::Prefix
+        )
     }
 
     #[test]

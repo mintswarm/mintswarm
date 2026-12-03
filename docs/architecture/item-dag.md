@@ -7,7 +7,7 @@ The work-item DAG is the control plane's record of the tracker issues it tracks 
 - [`crates/domain/src/item_dag.rs`](../../crates/domain/src/item_dag.rs): the model, `ItemKey`, `Depth`, `ItemRow`, `TrackedItem`, `RowWrite`, the pure `diff` that compares a row with a fresh read of its issue, and the coalesce keys and payloads of the `reconcile` and `replan` jobs.
 - [`crates/domain/src/item_graph.rs`](../../crates/domain/src/item_graph.rs): `ItemState`, `EdgeKind`, `Edge` and the edge rules.
 - [`crates/core/src/item_dag/`](../../crates/core/src/item_dag/): the `TrackedItems`, `LockedItems` and `ItemDag` traits, `PgItemDag`, the store in Postgres, with every SQL text of its own in `sql.rs`, and `MemoryItemDag`, the store in memory.
-- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261202000000_item_dag.up.sql`.
+- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`.
 - [`crates/core/src/testing/item_dag.rs`](../../crates/core/src/testing/item_dag.rs): the specification both stores pass.
 - [`crates/core/src/executor/reconcile.rs`](../../crates/core/src/executor/reconcile.rs): the `reconcile` handler, with its GitHub reads in `executor/reconcile/github.rs`; [`crates/core/src/executor/replan.rs`](../../crates/core/src/executor/replan.rs): the `replan` stub handler. `crates/core/tests/reconcile_pg.rs` runs them against Postgres.
 

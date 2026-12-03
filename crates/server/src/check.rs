@@ -11,7 +11,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::load_repo_config;
+use mintswarm_config::{ESCALATED, load_repo_config};
 use mintswarm_core::state_sync::rule::{
     BlockerChange, BlockerChangeKind, Cause, Facts, decide, open_blockers,
 };
@@ -35,9 +35,6 @@ pub const FRONTMATTER_SCHEMAS: &str = "frontmatter-schemas";
 
 /// The suffix of every file in the frontmatter schema directory.
 const SCHEMA_SUFFIX: &str = ".schema.json";
-
-/// A configured state name the pipeline sets with no constant of its own.
-pub const ESCALATED: &str = "escalated";
 
 /// The service whose every method the authentication doc names.
 pub const AUTH_SERVICE: &str = "mintswarm.auth.v1.AuthService";

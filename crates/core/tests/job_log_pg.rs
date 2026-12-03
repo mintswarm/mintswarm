@@ -1,8 +1,7 @@
 //! The job log against a real database: dedupe on the runner's outbox position, the whole-log
 //! UUIDv7 `item_seq` in commit order under the head lock, the READ COMMITTED check, the
 //! acknowledgement watermark that never covers a rolled-back event, `NOTIFY msw_job_log` on
-//! commit only, the fold of old attempts into summaries, the plane-wide `prune_job_log` job, and
-//! the migration's revert.
+//! commit only, the fold of old attempts into summaries and the plane-wide `prune_job_log` job.
 //!
 //! Every wait is bounded. Runs only with `--features pg-tests` and a local Postgres or container
 //! image.
@@ -47,17 +46,6 @@ const QUIET: Duration = Duration::from_millis(500);
 
 /// One day.
 const DAY: Duration = Duration::from_secs(86_400);
-
-/// The migration this child adds, for the revert test.
-const UP: &str = include_str!("../migrations/mintswarm/migrations/20261206000000_job_log.up.sql");
-const DOWN: &str =
-    include_str!("../migrations/mintswarm/migrations/20261206000000_job_log.down.sql");
-/// The later migration that widens `jobs_service_kind` again: the revert test reverts it before
-/// this one and reapplies it after, since each sets the list it knew.
-const EVALUATE_UP: &str =
-    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.up.sql");
-const EVALUATE_DOWN: &str =
-    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.down.sql");
 
 fn pool_on(db: &TestDatabase) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -774,68 +762,4 @@ async fn several_instances_leave_one_prune_job_log_job() {
     let usage: Value = serde_json::from_str(&usage).expect("usage is JSON");
     assert_eq!(usage, serde_json::json!({"deleted": 0, "summaries": 0}));
     drop(executors);
-}
-
-#[tokio::test]
-async fn migration_reverts() {
-    let (db, admin) = setup().await;
-    let executor = executor_on(&db);
-    until("the fold to run", async || {
-        succeeded_folds(&admin).await >= 1
-    })
-    .await;
-    drop(executor);
-    admin
-        .batch_execute(&format!(
-            "SET search_path TO mintswarm; BEGIN; {EVALUATE_DOWN} {DOWN} COMMIT;"
-        ))
-        .await
-        .expect("the down migrations apply");
-    let tables: i64 = scalar(
-        &admin,
-        "SELECT count(*) FROM pg_tables WHERE schemaname = 'mintswarm' \
-         AND tablename IN ('job_log', 'job_log_head', 'job_log_acks', 'job_log_summaries')",
-    )
-    .await;
-    assert_eq!(tables, 0);
-    let left: i64 = scalar(
-        &admin,
-        "SELECT (SELECT count(*) FROM mintswarm.jobs WHERE kind = 'prune_job_log') \
-              + (SELECT count(*) FROM mintswarm.job_attempts WHERE kind = 'prune_job_log')",
-    )
-    .await;
-    assert_eq!(left, 0);
-    let checks: Vec<String> = admin
-        .query(
-            "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
-             WHERE conrelid = 'mintswarm.jobs'::regclass \
-             AND conname IN ('jobs_scope', 'jobs_service_kind')",
-            &[],
-        )
-        .await
-        .unwrap()
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    assert_eq!(checks.len(), 2);
-    for check in &checks {
-        assert!(!check.contains("prune_job_log"), "{check}");
-        assert!(check.contains("github_status_poll"), "{check}");
-    }
-    let refused = PgJobQueue::new(pool_on(&db))
-        .insert(vec![RepeatingJob::prune_job_log().new_job()], vec![])
-        .await;
-    assert!(refused.is_err(), "the reverted CHECKs refuse the kind");
-    admin
-        .batch_execute(&format!("BEGIN; {UP} {EVALUATE_UP} COMMIT;"))
-        .await
-        .expect("the up migrations apply again");
-    PgJobQueue::new(pool_on(&db))
-        .schema_ready()
-        .await
-        .expect("the schema is ready");
-    log_on(&db)
-        .append(plane_event(1, None, "k"))
-        .await
-        .expect("the tables work");
 }

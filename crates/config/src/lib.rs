@@ -6,8 +6,9 @@
 //!
 //! The project's factory definitions and factory settings, split into the documents of design
 //! #892 §5.1 ([`DefinitionsDocument`], [`RepositoryDocument`], [`SettingsDocument`],
-//! [`TrackerDocument`]) with one home per key ([`HOMES`]), are read from the project's two
-//! locations by [`load_project_config`], over a [`LocationReader`].
+//! [`MappingDocument`]) with one home per key ([`HOMES`]), are read from the project's two
+//! locations by [`load_project_config`], over a [`LocationReader`], and one tracker's mapping
+//! alone by [`load_tracker_mapping`].
 //!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
 //! it, and the repository config is then checked as the dogfood floors check it.
@@ -31,15 +32,15 @@ use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
 pub use documents::{
-    AgentBlock, DefinitionsDocument, DesignSettings, GatesSettings, LandingSettings, PlanSettings,
-    RepositoryComponent, RepositoryDocument, RepositoryGates, RepositoryPipeline, ReviewSettings,
-    SettingsComponent, SettingsDocument, SettingsMetrics, SettingsPipeline, SettingsTracker,
-    TrackerDocument, TrackerMapping,
+    AgentBlock, DefinitionsDocument, DesignSettings, GatesSettings, LandingSettings,
+    MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument, RepositoryGates,
+    RepositoryPipeline, ReviewSettings, SettingsComponent, SettingsDocument, SettingsMetrics,
+    SettingsPipeline, SettingsTracker,
 };
 pub use homes::{
     CONFIG_FILE, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError, LocationKind, Lookup,
-    SINGLE_FILES, STAGES_FILE, Scope, SplitDocuments, TENETS_FILE, check_homes, has_home_under,
-    home_of, leaf_paths, normalise, split,
+    RECORD_HOMES, SINGLE_FILES, STAGES_FILE, Scope, SplitDocuments, TENETS_FILE, check_homes,
+    has_home_under, home_of, leaf_paths, normalise, split,
 };
 pub use plane::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
@@ -53,7 +54,7 @@ pub use probes::{
 };
 pub use project_config::{
     Document, DocumentSource, FileEntry, LocationReader, Pins, ProjectConfig, ProjectConfigError,
-    SingleFile, load_project_config,
+    SingleFile, load_project_config, load_tracker_mapping,
 };
 pub use record::DEFAULT_MEMORY_BRANCH;
 pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
@@ -66,8 +67,9 @@ pub use schema::{
 pub use setup::load_project_setup;
 pub use shlex::{SplitError, shlex_split};
 pub use state::{
-    AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, NONE, PLAN_APPROVED, PLANNING, QUEUED,
-    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, TrackerField,
+    AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,
+    PLAN_APPROVED, PLANNING, QUEUED, REQUIRED_OPTIONS, StateEntry, StateOption, StateSection,
+    StateSettings, StatusMode, TrackerField,
 };
 pub use trust::{Action, ActionTable, ActionTrust, People, Trust, TrustMatch};
 pub use yaml::parse_yaml;

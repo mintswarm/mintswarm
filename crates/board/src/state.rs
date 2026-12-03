@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::item_graph::{ItemGraph, ItemRef, ItemState};
+use mintswarm_domain::projection::{
+    AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, ESCALATED, NONE, QUEUED,
+};
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_github::{PullState, PullSummary};
 
@@ -20,11 +23,11 @@ use crate::view::{
 };
 
 /// The states whose entry hands an item to a person, each one leg.
-pub const HANDOFF_STATES: [&str; 3] = ["awaiting approval", "escalated", "awaiting merge"];
+pub const HANDOFF_STATES: [&str; 3] = [AWAITING_APPROVAL, ESCALATED, AWAITING_MERGE];
 
 /// The states in which an item seen for the first time starts its legs at 0, as does one with
 /// no state; any other first state leaves its legs `null`.
-pub const START_STATES: [&str; 3] = ["none", "queued", "blocked"];
+pub const START_STATES: [&str; 3] = [NONE, QUEUED, BLOCKED];
 
 /// What the board keeps of one item between refreshes.
 #[derive(Clone, Debug)]

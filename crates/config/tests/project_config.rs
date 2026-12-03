@@ -1,22 +1,25 @@
-//! `load_project_config` over a fake `LocationReader`: the home refusals, unique component names,
-//! required and optional documents, the sources recorded, and the transitional path that splits
-//! today's `config.yaml`, checked against the documents built from it.
+//! `load_project_config` and `load_tracker_mapping` over a fake `LocationReader`: the home
+//! refusals, unique component names, required and optional documents, the sources recorded, the
+//! tracker mappings each tracker names, read once per name at the pinned settings commit, and
+//! the transitional path that splits today's `config.yaml`, checked against the documents built
+//! from it.
 
 #![cfg(test)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, ready};
 use std::pin::pin;
+use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
 use mintswarm_config::{
-    DocumentKind, LocationKind, LocationReader, Pins, ProjectConfig, ProjectConfigError,
-    STAGES_FILE, TENETS_FILE, leaf_paths, load_project_config, load_project_setup, normalise,
-    parse_yaml, split,
+    Document, DocumentKind, LocationKind, LocationReader, MappingDocument, Pins, ProjectConfig,
+    ProjectConfigError, RECORD_HOMES, REQUIRED_OPTIONS, STAGES_FILE, TENETS_FILE, leaf_paths,
+    load_project_config, load_project_setup, load_tracker_mapping, normalise, parse_yaml, split,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
-use mintswarm_domain::ids::{RepoKey, RevId};
+use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
 use mintswarm_domain::project::{Location, ProjectRecord};
 use mintswarm_domain::vcs::RepoPath;
 use serde_json::{Map, Value};
@@ -26,11 +29,14 @@ const CONFIG_YAML: &str = include_str!("conformance/repo-config.yaml");
 
 const DEFINITIONS_PIN: &str = "1111111111111111111111111111111111111111";
 const SETTINGS_PIN: &str = "2222222222222222222222222222222222222222";
+/// An older settings commit a `ReadPoint` pins.
+const PINNED_SETTINGS: &str = "3333333333333333333333333333333333333333";
 
-/// Files by repository, commit and path.
+/// Files by repository, commit and path, counting the reads of each path.
 #[derive(Default)]
 struct FakeReader {
     files: BTreeMap<(String, String, String), Vec<u8>>,
+    reads: Mutex<BTreeMap<String, usize>>,
 }
 
 impl FakeReader {
@@ -45,6 +51,12 @@ impl FakeReader {
             text.as_bytes().to_vec(),
         );
     }
+
+    /// How many times `path` was read, at any commit.
+    fn reads_of(&self, path: &str) -> usize {
+        let reads = self.reads.lock().expect("the read counts");
+        reads.get(path).copied().unwrap_or_default()
+    }
 }
 
 impl LocationReader for FakeReader {
@@ -55,6 +67,12 @@ impl LocationReader for FakeReader {
         path: &RepoPath,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send {
         let path = String::from_utf8(path.0.clone()).expect("a UTF-8 path");
+        *self
+            .reads
+            .lock()
+            .expect("the read counts")
+            .entry(path.clone())
+            .or_default() += 1;
         ready(Ok(self
             .files
             .get(&(location.repository.clone(), commit.0.clone(), path))
@@ -80,18 +98,36 @@ fn pins() -> Pins {
     }
 }
 
-/// A project with `repos` repositories, keyed `a`, `b`…, one tracker keyed `issues`, and its
-/// two locations at `definitions` and `settings`, each `(repo, path)`.
+/// A project with `repos` repositories, keyed `a`, `b`…, one tracker keyed `issues` naming the
+/// mapping `default`, and its two locations at `definitions` and `settings`, each `(repo, path)`.
 fn project(repos: &[&str], definitions: (&str, &str), settings: (&str, &str)) -> ProjectRecord {
+    project_with_trackers(repos, &[("issues", "default")], definitions, settings)
+}
+
+/// A project with `repos` repositories, the tracking trackers `trackers`, each
+/// `(tracker_key, mapping)`, the first the decision tracker, and its two locations at
+/// `definitions` and `settings`, each `(repo, path)`.
+fn project_with_trackers(
+    repos: &[&str],
+    trackers: &[(&str, &str)],
+    definitions: (&str, &str),
+    settings: (&str, &str),
+) -> ProjectRecord {
     let repositories: String = repos
         .iter()
         .map(|key| format!("  - {{ repo_key: {key}, repo: o/{key}, work_branch: main }}\n"))
         .collect();
+    let tracker_entries: String = trackers
+        .iter()
+        .map(|(key, mapping)| {
+            format!("  - {{ tracker_key: {key}, repo: o/t-{key}, mapping: {mapping} }}\n")
+        })
+        .collect();
     let text = format!(
-        "project: p\nrepositories:\n{repositories}trackers:\n  - {{ tracker_key: issues, repo: o/issues }}\n\
+        "project: p\nrepositories:\n{repositories}trackers:\n{tracker_entries}\
          locations:\n  definitions: {{ repo: {}, ref: main, path: \"{}\" }}\n  settings: {{ repo: {}, ref: main, path: \"{}\" }}\n\
-         memories: {{ backend: github-branch, repo: o/s, branch: mem }}\ndecision_tracker: issues\n",
-        definitions.0, definitions.1, settings.0, settings.1
+         memories: {{ backend: github-branch, repo: o/s, branch: mem }}\ndecision_tracker: {}\n",
+        definitions.0, definitions.1, settings.0, settings.1, trackers[0].0
     );
     load_project_setup(&text)
         .expect("a valid setup")
@@ -106,10 +142,10 @@ fn one_repo() -> ProjectRecord {
 
 const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
 const REPOSITORY: &str = "components:\n  api:\n    paths: [\"api/**\"]\n";
-const TRACKER: &str = "tracker:\n  kind: github\n";
+const MAPPING: &str = "kinds:\n  source: labels\n";
 
 /// A reader with every document of `project`: `definitions.yaml` empty, the repository files
-/// from `repositories` by key, `settings.yaml` from `settings` and the tracker file.
+/// from `repositories` by key, `settings.yaml` from `settings` and `mappings/default.yaml`.
 fn documents(project: &ProjectRecord, repositories: &[(&str, &str)], settings: &str) -> FakeReader {
     let mut reader = FakeReader::default();
     reader.put(
@@ -130,10 +166,39 @@ fn documents(project: &ProjectRecord, repositories: &[(&str, &str)], settings: &
     reader.put(
         project.settings(),
         SETTINGS_PIN,
-        "trackers/issues.yaml",
-        TRACKER,
+        "mappings/default.yaml",
+        MAPPING,
     );
     reader
+}
+
+fn tracker(key: &str) -> TrackerKey {
+    TrackerKey::new(key).expect("a tracker key")
+}
+
+fn mapping_name(name: &str) -> MappingName {
+    MappingName::new(name).expect("a mapping name")
+}
+
+/// The mapping the tracker keyed `key` names.
+fn mapping_of<'a>(config: &'a ProjectConfig, key: &str) -> &'a Document<MappingDocument> {
+    config
+        .mapping_of(&tracker(key))
+        .expect("the tracker's mapping")
+}
+
+fn load_mapping(
+    reader: &FakeReader,
+    project: &ProjectRecord,
+    key: &str,
+    settings: &str,
+) -> Result<Document<MappingDocument>, ProjectConfigError> {
+    block_on(load_tracker_mapping(
+        reader,
+        project,
+        &tracker(key),
+        &RevId(settings.to_owned()),
+    ))
 }
 
 fn load(reader: &FakeReader, project: &ProjectRecord) -> Result<ProjectConfig, ProjectConfigError> {
@@ -205,7 +270,7 @@ fn one_location_for_both_kinds_loads() {
         config.definitions().source(),
         config.repositories()[0].1.source(),
         config.settings().source(),
-        config.trackers()[0].1.source(),
+        mapping_of(&config, "issues").source(),
     ];
     let names: BTreeSet<&str> = sources.iter().map(|source| source.name.as_str()).collect();
     let paths: BTreeSet<&RepoPath> = sources.iter().map(|source| &source.path).collect();
@@ -232,7 +297,7 @@ fn one_location_for_both_kinds_loads() {
         config.definitions().source(),
         config.repositories()[0].1.source(),
         config.settings().source(),
-        config.trackers()[0].1.source(),
+        mapping_of(&config, "issues").source(),
     ];
     let names: BTreeSet<&str> = sources.iter().map(|source| source.name.as_str()).collect();
     assert_eq!(names.len(), 4);
@@ -268,7 +333,7 @@ fn sources_record_location_commit_and_sha256() {
         (config.definitions().source(), "{}\n"),
         (config.repositories()[0].1.source(), REPOSITORY),
         (config.settings().source(), SETTINGS),
-        (config.trackers()[0].1.source(), TRACKER),
+        (mapping_of(&config, "issues").source(), MAPPING),
     ];
     for (source, text) in served {
         let (location, pin) = match source.kind {
@@ -457,8 +522,8 @@ fn transitional_config_matches_split_documents() {
     ordinary.put(
         project.settings(),
         SETTINGS_PIN,
-        "trackers/issues.yaml",
-        &text(DocumentKind::Tracker),
+        "mappings/default.yaml",
+        &text(DocumentKind::Mapping),
     );
     let from_documents = load(&ordinary, &project).expect("the documents load");
 
@@ -488,31 +553,466 @@ fn transitional_config_matches_split_documents() {
         from_documents.settings().typed()
     );
     assert_eq!(
-        normalise(from_config.trackers()[0].1.value()),
-        normalise(from_documents.trackers()[0].1.value())
+        normalise(mapping_of(&from_config, "issues").value()),
+        normalise(mapping_of(&from_documents, "issues").value())
     );
     assert_eq!(
-        from_config.trackers()[0].1.typed(),
-        from_documents.trackers()[0].1.typed()
+        mapping_of(&from_config, "issues").typed(),
+        mapping_of(&from_documents, "issues").typed()
     );
 
-    // Nothing is dropped or duplicated.
+    // Nothing is dropped or duplicated, but the keys homed in the project record.
+    let mapping = mapping_of(&from_documents, "issues").value().clone();
     let values = [
-        from_documents.definitions().value(),
-        from_documents.repositories()[0].1.value(),
-        from_documents.settings().value(),
-        from_documents.trackers()[0].1.value(),
+        (
+            DocumentKind::Definitions,
+            from_documents.definitions().value().clone(),
+        ),
+        (
+            DocumentKind::Repository,
+            from_documents.repositories()[0].1.value().clone(),
+        ),
+        (
+            DocumentKind::Settings,
+            from_documents.settings().value().clone(),
+        ),
+        (DocumentKind::Mapping, mapping.clone()),
     ];
     let mut seen = BTreeSet::new();
-    for value in values {
-        for path in leaf_paths(value) {
+    for (kind, value) in &values {
+        for path in leaf_paths(value, *kind) {
             assert!(seen.insert(path.clone()), "{path} is in two documents");
         }
     }
-    assert!(!seen.is_empty());
+    assert!(seen.contains("tracker.kinds"));
     let mut merged = Value::Object(Map::new());
-    for value in values {
-        deep_merge(&mut merged, &normalise(value));
+    for (kind, value) in &values {
+        let value = match kind {
+            DocumentKind::Mapping => {
+                Value::Object(Map::from_iter([("tracker".to_owned(), value.clone())]))
+            }
+            _ => normalise(value),
+        };
+        deep_merge(&mut merged, &value);
     }
-    assert_eq!(merged, normalise(&file));
+    let mut expected = normalise(&file);
+    for path in RECORD_HOMES {
+        let keys: Vec<&str> = path.split('.').collect();
+        let (last, parents) = keys.split_last().expect("a key path");
+        let parent = parents
+            .iter()
+            .try_fold(&mut expected, |value, key| value.get_mut(*key))
+            .and_then(Value::as_object_mut)
+            .expect("the record key's parent");
+        assert!(parent.remove(*last).is_some(), "{path} is in config.yaml");
+    }
+    assert_eq!(merged, expected);
+}
+
+/// A reader with `definitions.yaml`, the repository file `a` and `settings.yaml` of `project`,
+/// and the mappings `mappings`, each `(name, text)`, at the settings pin.
+fn with_mappings(project: &ProjectRecord, mappings: &[(&str, &str)]) -> FakeReader {
+    let mut reader = documents(project, &[("a", REPOSITORY)], SETTINGS);
+    reader
+        .files
+        .retain(|(_, _, path), _| !path.starts_with("mappings/"));
+    for (name, text) in mappings {
+        reader.put(
+            project.settings(),
+            SETTINGS_PIN,
+            &format!("mappings/{name}.yaml"),
+            text,
+        );
+    }
+    reader
+}
+
+#[test]
+fn shared_mapping_is_read_once() {
+    let project = project_with_trackers(
+        &["a"],
+        &[("one", "default"), ("two", "default"), ("three", "other")],
+        ("o/a", ".mintswarm"),
+        ("o/s", ""),
+    );
+    let other = "kinds:\n  source: issue_types\n";
+    let reader = with_mappings(&project, &[("default", MAPPING), ("other", other)]);
+    let config = load(&reader, &project).expect("the documents load");
+    let expected = parse_yaml(MAPPING).expect("YAML");
+    for key in ["one", "two"] {
+        let mapping = mapping_of(&config, key);
+        assert_eq!(mapping.value(), &expected, "{key}");
+        assert_eq!(mapping.source().name, "mappings/default.yaml", "{key}");
+    }
+    assert_eq!(reader.reads_of("mappings/default.yaml"), 1);
+    assert_eq!(reader.reads_of("mappings/other.yaml"), 1);
+    let names: Vec<&str> = config
+        .mappings()
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["default", "other"]);
+}
+
+#[test]
+fn trackers_naming_different_mappings_get_their_own() {
+    let project = project_with_trackers(
+        &["a"],
+        &[("one", "a"), ("two", "b")],
+        ("o/a", ".mintswarm"),
+        ("o/s", ""),
+    );
+    let a = "kinds:\n  source: labels\n";
+    let b = "kinds:\n  source: issue_types\n";
+    let reader = with_mappings(&project, &[("a", a), ("b", b)]);
+    let config = load(&reader, &project).expect("the documents load");
+    for (key, name, text) in [("one", "a", a), ("two", "b", b)] {
+        let mapping = mapping_of(&config, key);
+        assert_eq!(mapping.value(), &parse_yaml(text).expect("YAML"), "{key}");
+        assert_eq!(mapping.source().name, format!("mappings/{name}.yaml"));
+        assert_eq!(
+            config.mapping(&mapping_name(name)).map(Document::value),
+            Some(mapping.value())
+        );
+    }
+}
+
+#[test]
+fn mapping_refuses_keys_homed_elsewhere() {
+    let project = one_repo();
+
+    let reader = with_mappings(&project, &[("default", "kind: github\n")]);
+    let error = load(&reader, &project).expect_err("kind is refused");
+    assert_eq!(
+        error,
+        ProjectConfigError::InRecord {
+            document: "mappings/default.yaml".to_owned(),
+            key: "kind".to_owned(),
+        }
+    );
+    assert!(error.to_string().contains("the project record"), "{error}");
+
+    for (text, key) in [
+        ("ingest:\n  match: any\n", "ingest"),
+        ("actions: {}\n", "actions"),
+    ] {
+        let reader = with_mappings(&project, &[("default", text)]);
+        let error = load(&reader, &project).expect_err("a misplaced key is refused");
+        let ProjectConfigError::Misplaced {
+            document,
+            key: found_key,
+            home,
+            home_key,
+            ..
+        } = &error
+        else {
+            panic!("not Misplaced: {error}");
+        };
+        assert_eq!(document, "mappings/default.yaml");
+        assert_eq!(found_key, key);
+        assert_eq!(*home, DocumentKind::Settings);
+        assert_eq!(home_key, &format!("tracker.{key}"));
+        let message = error.to_string();
+        assert!(message.contains("its home is settings.yaml"), "{message}");
+        assert!(message.ends_with(&format!("as tracker.{key}")), "{message}");
+    }
+
+    for (text, home, home_key) in [
+        ("kinds:\n  source: labels\n", DocumentKind::Mapping, "kinds"),
+        (
+            "ingest:\n  match: any\n",
+            DocumentKind::Settings,
+            "tracker.ingest",
+        ),
+    ] {
+        let settings = format!("{SETTINGS}{text}");
+        let reader = documents(&project, &[("a", REPOSITORY)], &settings);
+        let error = load(&reader, &project).expect_err("a misplaced key is refused");
+        let ProjectConfigError::Misplaced {
+            document,
+            key,
+            home: found_home,
+            home_key: found_home_key,
+            ..
+        } = &error
+        else {
+            panic!("not Misplaced: {error}");
+        };
+        assert_eq!(document, "settings.yaml");
+        assert_eq!(Some(key.as_str()), text.split(':').next());
+        assert_eq!(*found_home, home);
+        assert_eq!(found_home_key, home_key);
+        let message = error.to_string();
+        assert!(message.contains(&home.to_string()), "{message}");
+        assert!(message.ends_with(&format!("as {home_key}")), "{message}");
+    }
+}
+
+#[test]
+fn empty_mapping_loads() {
+    let project = one_repo();
+    // An empty mapping and a null document; a file with no YAML document is refused for every
+    // document alike.
+    for text in ["{}\n", "~\n"] {
+        let reader = with_mappings(&project, &[("default", text)]);
+        let config = load(&reader, &project).expect("an empty mapping loads");
+        assert_eq!(
+            mapping_of(&config, "issues").typed(),
+            &MappingDocument::default()
+        );
+    }
+}
+
+#[test]
+fn pinned_settings_commit_gives_its_mapping() {
+    let project = one_repo();
+    let mut reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    let pinned = "kinds:\n  source: issue_types\n";
+    reader.put(
+        project.settings(),
+        PINNED_SETTINGS,
+        "settings.yaml",
+        SETTINGS,
+    );
+    reader.put(
+        project.settings(),
+        PINNED_SETTINGS,
+        "mappings/default.yaml",
+        pinned,
+    );
+    for (commit, text) in [(SETTINGS_PIN, MAPPING), (PINNED_SETTINGS, pinned)] {
+        let pins = Pins {
+            definitions: RevId(DEFINITIONS_PIN.to_owned()),
+            settings: RevId(commit.to_owned()),
+        };
+        let config =
+            block_on(load_project_config(&reader, &project, &pins)).expect("the documents load");
+        let expected = parse_yaml(text).expect("YAML");
+        let mapping = mapping_of(&config, "issues");
+        assert_eq!(mapping.value(), &expected, "{commit}");
+        assert_eq!(mapping.source().commit.0, commit);
+        let alone = load_mapping(&reader, &project, "issues", commit).expect("the mapping loads");
+        assert_eq!(alone.value(), &expected, "{commit}");
+        assert_eq!(alone.source().commit.0, commit);
+    }
+}
+
+/// Asserts `error` is a missing mapping `mapping` named by `tracker`, naming both.
+fn assert_missing_mapping(error: &ProjectConfigError, tracker_key: &str, mapping: &str) {
+    let ProjectConfigError::MissingMapping {
+        tracker: found_tracker,
+        mapping: found_mapping,
+        path,
+    } = error
+    else {
+        panic!("not MissingMapping: {error}");
+    };
+    assert_eq!(found_tracker, &tracker(tracker_key));
+    assert_eq!(found_mapping, &mapping_name(mapping));
+    assert_eq!(path, &format!("mappings/{mapping}.yaml"));
+    let text = error.to_string();
+    assert!(text.contains(&format!("tracker {tracker_key} ")), "{text}");
+    assert!(text.contains(&format!("mapping {mapping},")), "{text}");
+}
+
+#[test]
+fn missing_mapping_names_tracker_and_mapping() {
+    // A document set.
+    let project = project_with_trackers(
+        &["a"],
+        &[("one", "default"), ("two", "other"), ("three", "other")],
+        ("o/a", ".mintswarm"),
+        ("o/s", ""),
+    );
+    let reader = with_mappings(&project, &[("default", MAPPING)]);
+    let error = load(&reader, &project).expect_err("a missing mapping is refused");
+    assert_missing_mapping(&error, "two", "other");
+
+    // The transitional split, which yields the mapping default only.
+    let project = project_with_trackers(
+        &["a"],
+        &[("issues", "other")],
+        ("o/a", ".mintswarm"),
+        ("o/s", ""),
+    );
+    let mut reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    reader
+        .files
+        .retain(|(repository, _, _), _| repository != "o/s");
+    reader.put(project.settings(), SETTINGS_PIN, "config.yaml", CONFIG_YAML);
+    let error = load(&reader, &project).expect_err("a missing mapping is refused");
+    assert_missing_mapping(&error, "issues", "other");
+    let error = load_mapping(&reader, &project, "issues", SETTINGS_PIN)
+        .expect_err("a missing mapping is refused");
+    assert_missing_mapping(&error, "issues", "other");
+}
+
+/// The seven mapping sections.
+const SECTIONS: [&str; 7] = [
+    "kinds",
+    "components",
+    "state",
+    "plan_verdict",
+    "decomp_verdict",
+    "short_title",
+    "fields",
+];
+
+/// A reader holding the conformance `config.yaml` alone at both locations of `project`.
+fn config_only(project: &ProjectRecord) -> FakeReader {
+    let mut reader = FakeReader::default();
+    reader.put(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        "config.yaml",
+        CONFIG_YAML,
+    );
+    reader.put(project.settings(), SETTINGS_PIN, "config.yaml", CONFIG_YAML);
+    reader
+}
+
+#[test]
+fn transitional_split_yields_default_mapping() {
+    let file = parse_yaml(CONFIG_YAML).expect("the config is YAML");
+    let tracker_block = file
+        .get("tracker")
+        .and_then(Value::as_object)
+        .expect("a tracker block");
+    let expected: Map<String, Value> = SECTIONS
+        .iter()
+        .map(|key| {
+            let value = tracker_block.get(*key).expect("the section is set");
+            ((*key).to_owned(), value.clone())
+        })
+        .collect();
+    let expected = Value::Object(expected);
+
+    assert_eq!(split(&file).expect("the config splits").mapping, expected);
+
+    let project = one_repo();
+    let config = load(&config_only(&project), &project).expect("config.yaml loads");
+    let mapping = mapping_of(&config, "issues");
+    assert_eq!(mapping.value(), &expected);
+    assert_eq!(mapping.source().name, "mappings/default.yaml");
+    assert_eq!(mapping.source().path, RepoPath(b"config.yaml".to_vec()));
+    assert_eq!(
+        config.mappings().len(),
+        1,
+        "the split yields one mapping, default"
+    );
+    assert_eq!(config.mappings()[0].0, mapping_name("default"));
+}
+
+/// A state block's location keys in labels mode.
+const STATE_LOCATION: &str = "state:\n  source: labels\n  label: \"s:{option}\"\n  status: off\n";
+
+#[test]
+fn mapping_state_takes_either_form() {
+    let project = one_repo();
+    let options: String = REQUIRED_OPTIONS
+        .iter()
+        .map(|name| format!("    - {{ name: {name} }}\n"))
+        .collect();
+    let flat = format!("{STATE_LOCATION}  options:\n{options}");
+    let sectioned = format!(
+        "{STATE_LOCATION}  states:\n    queued: {{ option: waiting, status: Todo }}\n  extra:\n    - {{ name: plan approved }}\n"
+    );
+    for text in [&flat, &sectioned] {
+        let reader = with_mappings(&project, &[("default", text)]);
+        load(&reader, &project).expect("the state form loads");
+    }
+
+    for (text, path, words) in [
+        (
+            format!("{sectioned}  options:\n{options}"),
+            "state",
+            "both forms",
+        ),
+        (
+            format!("{sectioned}  bogus: 1\n"),
+            "state.bogus",
+            "unknown key",
+        ),
+    ] {
+        let reader = with_mappings(&project, &[("default", &text)]);
+        let error = load(&reader, &project).expect_err("the state block is refused");
+        let ProjectConfigError::Document { document, error } = &error else {
+            panic!("not Document: {error}");
+        };
+        assert_eq!(document, "mappings/default.yaml");
+        assert_eq!(error.path(), path);
+        assert!(error.message().contains(words), "{error}");
+    }
+}
+
+#[test]
+fn bad_mapping_section_names_the_mapping() {
+    let project = one_repo();
+    let reader = with_mappings(&project, &[("default", "kinds:\n  source: nonsense\n")]);
+    let error = load(&reader, &project).expect_err("a bad section is refused");
+    let ProjectConfigError::Document { document, error } = &error else {
+        panic!("not Document: {error}");
+    };
+    assert_eq!(document, "mappings/default.yaml");
+    assert_eq!(error.path(), "kinds.source");
+}
+
+#[test]
+fn tracker_mapping_from_config_yaml() {
+    let project = one_repo();
+    let reader = config_only(&project);
+    let config = load(&reader, &project).expect("config.yaml loads");
+    let alone = load_mapping(&reader, &project, "issues", SETTINGS_PIN).expect("the mapping loads");
+    let mapping = mapping_of(&config, "issues");
+    assert_eq!(alone.value(), mapping.value());
+    assert_eq!(alone.typed(), mapping.typed());
+    assert_eq!(alone.source(), mapping.source());
+}
+
+#[test]
+fn tracker_mapping_missing_names_tracker_and_mapping() {
+    let project = project_with_trackers(
+        &["a"],
+        &[("issues", "absent")],
+        ("o/a", ".mintswarm"),
+        ("o/s", ""),
+    );
+    let reader = with_mappings(&project, &[("default", MAPPING)]);
+    let error = load_mapping(&reader, &project, "issues", SETTINGS_PIN)
+        .expect_err("a missing mapping is refused");
+    assert_missing_mapping(&error, "issues", "absent");
+}
+
+#[test]
+fn tracker_mapping_unknown_tracker() {
+    let project = one_repo();
+    let reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    let error = load_mapping(&reader, &project, "elsewhere", SETTINGS_PIN)
+        .expect_err("an unknown tracker is refused");
+    assert_eq!(
+        error,
+        ProjectConfigError::UnknownTracker {
+            tracker: tracker("elsewhere"),
+        }
+    );
+    assert!(error.to_string().contains("elsewhere"), "{error}");
+}
+
+#[test]
+fn entry_points_agree_without_settings() {
+    let project = one_repo();
+    let mut reader = config_only(&project);
+    reader.put(
+        project.settings(),
+        SETTINGS_PIN,
+        "mappings/default.yaml",
+        MAPPING,
+    );
+    let config = load(&reader, &project).expect("config.yaml loads");
+    let alone = load_mapping(&reader, &project, "issues", SETTINGS_PIN).expect("the mapping loads");
+    let mapping = mapping_of(&config, "issues");
+    assert_eq!(alone.value(), mapping.value());
+    assert_eq!(alone.source(), mapping.source());
+    assert_eq!(alone.source().path, RepoPath(b"config.yaml".to_vec()));
+    assert_ne!(alone.value(), &parse_yaml(MAPPING).expect("YAML"));
 }

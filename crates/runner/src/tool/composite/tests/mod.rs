@@ -70,6 +70,7 @@ tracker:
       - {{ name: implementing }}
       - {{ name: in review }}
       - {{ name: awaiting merge }}
+      - {{ name: escalated }}
       - {{ name: done }}
   plan_verdict:
     source: field

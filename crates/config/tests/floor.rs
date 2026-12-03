@@ -538,7 +538,10 @@ fn tracker_state_values() {
                 {"name": "planning", "status": "In progress"},
                 {"name": "awaiting approval", "status": "In review"},
                 {"name": "plan approved", "status": "In progress"},
+                {"name": "implementing", "status": "In progress"},
+                {"name": "in review", "status": "In review"},
                 {"name": "awaiting merge", "status": "In review"},
+                {"name": "escalated", "status": "In review"},
                 {"name": "done", "status": "Done"},
             ],
         })

@@ -51,22 +51,6 @@ const DEADLINE: Duration = Duration::from_secs(15);
 /// The interval of the poll job in the tests that run it through an executor.
 const INTERVAL: Duration = Duration::from_secs(1);
 
-/// The migration this child adds, for the revert test.
-const UP: &str =
-    include_str!("../migrations/mintswarm/migrations/20261204000000_github_status.up.sql");
-const DOWN: &str =
-    include_str!("../migrations/mintswarm/migrations/20261204000000_github_status.down.sql");
-/// The later migrations that widen the jobs' CHECKs again: the revert test reverts them before
-/// this one and reapplies them after it, in migration order, since each sets the lists it knew.
-const JOB_LOG_UP: &str =
-    include_str!("../migrations/mintswarm/migrations/20261206000000_job_log.up.sql");
-const JOB_LOG_DOWN: &str =
-    include_str!("../migrations/mintswarm/migrations/20261206000000_job_log.down.sql");
-const EVALUATE_UP: &str =
-    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.up.sql");
-const EVALUATE_DOWN: &str =
-    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.down.sql");
-
 fn pool_on(db: &TestDatabase) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
         .max_size(8)
@@ -824,34 +808,4 @@ async fn actions_through_an_unreachable_span_closes_its_outage_on_the_first_good
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].ended_at, Some(actions.last_polled_at));
     assert!(gap(actions.last_polled_at, all[0].began_at) < DEADLINE);
-}
-
-#[tokio::test]
-async fn the_migration_reverts_and_applies_again() {
-    let (db, admin) = setup().await;
-    admin
-        .batch_execute(&format!(
-            "SET search_path TO mintswarm; BEGIN; {EVALUATE_DOWN} {JOB_LOG_DOWN} {DOWN} COMMIT;"
-        ))
-        .await
-        .expect("the down migrations apply");
-    let tables: i64 = scalar(
-        &admin,
-        "SELECT count(*) FROM pg_tables WHERE schemaname = 'mintswarm' \
-         AND tablename IN ('github_status_components', 'github_outages')",
-    )
-    .await;
-    assert_eq!(tables, 0);
-    admin
-        .batch_execute(&format!("BEGIN; {UP} {JOB_LOG_UP} {EVALUATE_UP} COMMIT;"))
-        .await
-        .expect("the up migrations apply again");
-    PgJobQueue::new(pool_on(&db))
-        .schema_ready()
-        .await
-        .expect("the schema is ready");
-    store_on(&db)
-        .record(&readings("operational"))
-        .await
-        .expect("the tables work");
 }

@@ -1,0 +1,83 @@
+# Checks, on a scratch pair of public repositories, which reference forms written on a fork
+# create a cross-reference event on the upstream issue they name: code spans plain, as a URL, as
+# markdown link text and in a task-list item, on issue bodies, comments, pull request titles and
+# bodies and commit messages, each beside a raw-reference control. It runs only when dispatched
+# by hand; the report is the job summary and the xref-verify-report artefact.
+#
+# Operator setup, once, before the first dispatch:
+# - a public upstream repository and its public fork, with issues turned on on both;
+# - a GitHub environment named xref-verify in this repository, holding
+#   - the secret XREF_VERIFY_TOKEN: a token scoped to that pair alone, with issues, pull
+#     requests and contents write on both repositories. It is never one of this project's App
+#     credentials. A fine-grained token covers one owner, so a pair under two owners needs a
+#     classic token or both repositories under one owner;
+#   - the variables XREF_VERIFY_UPSTREAM and XREF_VERIFY_FORK, each owner/repo;
+#   - the deployment branch rule "Protected branches only", so that only a run from master,
+#     whose workflows have passed review, can use the environment; a required reviewer may be
+#     added on top.
+# Any workflow in this repository may name the environment, so it is the deployment branch rule,
+# not this file, that keeps the token from unreviewed code. Within this job, only the step that
+# runs the check receives the token.
+name: xref-verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      wait_seconds:
+        description: Seconds to wait for timeline events, at most 2400 (inside the job timeout)
+        type: number
+        required: false
+        default: 600
+
+permissions: {}
+
+concurrency: xref-verify
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    environment: xref-verify
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustc --version
+          cargo --version
+      - name: Build mintswarm-xtask
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p mintswarm-xtask
+      - name: Verify cross-references on the scratch pair
+        env:
+          XREF_VERIFY_TOKEN: ${{ secrets.XREF_VERIFY_TOKEN }}
+          UPSTREAM: ${{ vars.XREF_VERIFY_UPSTREAM }}
+          FORK: ${{ vars.XREF_VERIFY_FORK }}
+          WAIT: ${{ inputs.wait_seconds }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          build/target/debug/mintswarm-xtask xref-verify \
+            --api "$GITHUB_API_URL" \
+            --upstream "$UPSTREAM" \
+            --fork "$FORK" \
+            --run-tag "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --wait "$WAIT" \
+            --report build/xref-verify/report.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xref-verify-report
+          path: build/xref-verify/report.json
+          if-no-files-found: warn

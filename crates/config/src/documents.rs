@@ -1,5 +1,5 @@
 //! The typed documents of design #892 §5.1, one per YAML document: [`DefinitionsDocument`],
-//! [`RepositoryDocument`], [`SettingsDocument`] and [`TrackerDocument`].
+//! [`RepositoryDocument`], [`SettingsDocument`] and [`MappingDocument`].
 //!
 //! Each refuses unknown keys at every level down to the home leaves of [`HOMES`](crate::HOMES),
 //! and derives its JSON Schema. A home leaf is a string, a string list, the tenet settings or a
@@ -275,29 +275,20 @@ pub struct SettingsMetrics {
     pub activity: Option<Value>,
 }
 
-/// `trackers/<tracker-key>.yaml`: one tracker's factory settings.
+/// `mappings/<mapping-name>.yaml`: one tracker mapping, a factory setting each tracker names by
+/// its mapping name, so the trackers that name one share it. Its sections sit at its root and are
+/// all optional, so an empty document maps nothing. The tracker's kind is in the project record,
+/// and intake trust and the action table are in `settings.yaml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct TrackerDocument {
-    /// The tracker's mapping.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tracker: Option<TrackerMapping>,
-}
-
-/// `tracker` in a tracker file: how mintswarm's state maps onto the tracker.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TrackerMapping {
-    /// The tracker's kind, such as `github`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
+pub struct MappingDocument {
     /// How an issue's kind is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kinds: Option<Value>,
     /// How an issue's components are read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub components: Option<Value>,
-    /// Where an issue's state is kept.
+    /// Where an issue's lifecycle state is kept, and the option name and status of each state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<Value>,
     /// Where the plan assessment's band is kept.
