@@ -546,12 +546,15 @@ pub(super) const PRESENCE_HEARTBEAT: &str = concat!(
      FROM changed c"
 );
 
-/// The presence row of runner `$1`, with whether it is throttled at `statement_timestamp()`.
+/// The presence row of runner `$1`, with whether it is throttled and whether its budget is used
+/// up at `statement_timestamp()`.
 pub(super) const RUNNER_ROW: &str = concat!(
     "SELECT r.runner_id, r.connected_instance, r.last_seen, r.project_id, r.mode, r.state, \
      r.workers_free, r.workers_total, r.load::text, r.suspended_kept, r.throttled_until, \
      r.budget::text, r.capabilities::text, ",
     runner_throttled!(statement),
+    ", ",
+    runner_budget_exhausted!(statement),
     " FROM mintswarm.runners r WHERE r.runner_id = $1"
 );
 
@@ -582,10 +585,25 @@ pub(super) const LIVE_RUNNERS: &str = concat!(
     " ORDER BY r.runner_id"
 );
 
-/// Each runner's assignments not yet claimed: its `open` and `failed` runner jobs.
-pub(super) const PENDING_ASSIGNMENTS: &str = "SELECT j.assigned_runner, count(*) \
-     FROM mintswarm.jobs j WHERE j.executor = 'runner' AND j.status IN ('open', 'failed') \
-     AND j.assigned_runner IS NOT NULL GROUP BY j.assigned_runner";
+/// Each runner's assignments it could claim now, at the kept clock, as [`TAKE`] would grant
+/// them: its `open` and `failed` runner jobs past `not_before`, not exhausted, in a work item
+/// that is not paused and blocked by nothing; `$1` the default `max_attempts`, `$2` and `$3` the
+/// per-kind overrides' kinds and maxima.
+pub(super) const PENDING_ASSIGNMENTS: &str = concat!(
+    "WITH overrides(kind, max_attempts) AS (\
+     SELECT * FROM unnest($2::text[], $3::bigint[])) \
+     SELECT j.assigned_runner, count(*) FROM mintswarm.jobs j \
+     LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     LEFT JOIN overrides o ON o.kind = j.kind \
+     WHERE j.executor = 'runner' AND j.status IN ('open', 'failed') \
+     AND j.assigned_runner IS NOT NULL \
+     AND j.not_before <= ",
+    clock!(),
+    " AND NOT coalesce(w.paused, false) \
+     AND j.attempts < coalesce(o.max_attempts, $1::bigint) \
+     AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
+     GROUP BY j.assigned_runner"
+);
 
 /// Each of the runners `$1`'s record per job kind from the attempt log, over the attempt
 /// outcomes `$2`: its attempts, its successes and the mean length of a success in seconds.

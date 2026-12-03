@@ -53,6 +53,8 @@ pub struct StoredPresence {
     pub step_kinds: Vec<StepKind>,
     /// Whether it is throttled at the plane's clock.
     pub throttled: bool,
+    /// Whether one of its budget limits is at or above 100 % and not reset at the plane's clock.
+    pub budget_exhausted: bool,
 }
 
 /// What a presence write did.
@@ -199,6 +201,7 @@ impl PgJobQueue {
             probes,
             step_kinds,
             throttled: get(&row, 13)?,
+            budget_exhausted: get(&row, 14)?,
         }))
     }
 }

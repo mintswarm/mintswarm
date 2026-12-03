@@ -637,7 +637,7 @@ async fn claim_takes_only_own_assignments_up_to_slots() {
 }
 
 #[tokio::test]
-async fn claim_is_refused_for_observers_draining_paused_and_throttled_runners() {
+async fn claim_is_refused_for_observers_draining_paused_throttled_and_spent_runners() {
     let (db, queue, _admin) = setup().await;
     join_as(
         &queue,
@@ -671,6 +671,16 @@ async fn claim_is_refused_for_observers_draining_paused_and_throttled_runners() 
         },
     )
     .await;
+    join_as(
+        &queue,
+        PROJECT,
+        info("b", 2),
+        Heartbeat {
+            budget: vec![limit(100.0, Some("2999-01-01T00:00:00Z"))],
+            ..heartbeat("b", 2)
+        },
+    )
+    .await;
     let link = link_on(
         &db,
         &queue,
@@ -682,11 +692,34 @@ async fn claim_is_refused_for_observers_draining_paused_and_throttled_runners() 
         ("d", ClaimRefusal::Draining),
         ("p", ClaimRefusal::Paused),
         ("t", ClaimRefusal::Throttled),
+        ("b", ClaimRefusal::BudgetExhausted),
     ] {
         assert_eq!(claim(&link, name, 1).await, ClaimAnswer::Refused(refusal));
     }
     assert!(link.claim(&rid("o"), 0).await.is_err());
     assert!(link.claim(&rid("nobody"), 1).await.is_err());
+}
+
+#[tokio::test]
+async fn an_unclaimable_assignment_leaves_free_capacity_unchanged() {
+    let (_db, queue, admin) = setup().await;
+    join(&queue, "a", 1).await;
+    join(&queue, "b", 1).await;
+    // a's assignment has used up its attempts, so a cannot claim it: a still has one free worker.
+    let exhausted = insert(&queue, 1).await;
+    set_assigned(&admin, &exhausted, "a").await;
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET attempts = 1000 WHERE id = $1",
+            &[&key(&exhausted)],
+        )
+        .await
+        .expect("the test database answers");
+    let job = insert(&queue, 2).await;
+    assign(&queue).await;
+    // A tie on one free worker each goes to the lower runner id; counted, a would have none.
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("a"));
+    assert_eq!(assigned_to(&admin, &exhausted).await.as_deref(), Some("a"));
 }
 
 #[tokio::test]

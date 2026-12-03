@@ -1,8 +1,8 @@
 //! Parity between `PgJobQueue`'s SQL and the domain's pure rules: each fixture runs through the
 //! store and through `Job::ready`, `Job::grant`, `Job::expire` and `Retries::decide`, and the
-//! assigner's probe and candidates through `Job::ready`, `Job::stale`, `seen_within` and
-//! `misfit`, and the results must agree. Rows are read with a reader local to this file, so the store gains no
-//! read method.
+//! assigner's probe and candidates through `Job::ready`, `Job::stale`, `seen_within` and `misfit`,
+//! and the results must agree. Rows are read with a reader local to this file, so the store gains
+//! no read method.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 

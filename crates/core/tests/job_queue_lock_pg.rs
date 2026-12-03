@@ -1,6 +1,7 @@
-//! The job queue's one lock: every locking primitive, the assigner pass included, waits for `JOB_QUEUE_LOCK_KEY` before it
-//! touches a queue table, `renew` does not, concurrent takers never share a job, and the lock
-//! wait under contention, with a burst of `reconcile` commits, is measured.
+//! The job queue's one lock: every locking primitive, the assigner pass included, waits for
+//! `JOB_QUEUE_LOCK_KEY` before it touches a queue table, `renew` does not, concurrent takers never
+//! share a job, and the lock wait under contention, with a burst of `reconcile` commits, is
+//! measured.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 

@@ -543,7 +543,10 @@ async fn assign_in(tx: &LockedTx, params: &AssignParams) -> Result<Assigned, PgJ
         .map(rows::presence)
         .collect::<Result<Vec<_>, _>>()?;
     let pending = tx
-        .query(sql::PENDING_ASSIGNMENTS, &[])
+        .query(
+            sql::PENDING_ASSIGNMENTS,
+            &[&params.default, &params.kinds, &params.maxima],
+        )
         .await?
         .iter()
         .map(|row| {

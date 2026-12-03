@@ -3,11 +3,11 @@
 //! A stream service calls it; it holds no stream itself.
 //!
 //! - **Hello** writes the runner's presence for its project, without the lock.
-//! - **Claim** is refused for an observer, a draining, paused or throttled runner. Otherwise it
-//!   takes up to `slots` of the jobs assigned to the runner, each under a lease, and long-polls
-//!   outside the lock, up to its claim wait, when there are none. A notification on `msw_jobs`,
-//!   which an assigner pass that assigns sends, wakes every waiting claim; the poll is the
-//!   fallback when one is lost.
+//! - **Claim** is refused for an observer, a draining, paused or throttled runner, and one whose
+//!   budget is used up. Otherwise it takes up to `slots` of the jobs assigned to the runner, each
+//!   under a lease, and long-polls outside the lock, up to its claim wait, when there are none. A
+//!   notification on `msw_jobs`, which an assigner pass that assigns sends, wakes every waiting
+//!   claim; the poll is the fallback when one is lost.
 //! - **Heartbeat** renews every held attempt with [`JobQueue::renew`], then writes presence. No
 //!   presence field can stop the renewal: an unreadable `throttled_until` is stored as throttled
 //!   and listed, and a failed presence write is reported in the answer.
@@ -59,6 +59,8 @@ pub enum ClaimRefusal {
     Paused,
     /// The runner's harness account is throttled.
     Throttled,
+    /// One of the runner's budget limits is at or above 100 % and has not reset.
+    BudgetExhausted,
 }
 
 /// The answer to a claim.
@@ -272,6 +274,7 @@ impl RunnerLink {
             (_, RunnerState::Draining) => Some(ClaimRefusal::Draining),
             (_, RunnerState::Paused) => Some(ClaimRefusal::Paused),
             _ if presence.throttled => Some(ClaimRefusal::Throttled),
+            _ if presence.budget_exhausted => Some(ClaimRefusal::BudgetExhausted),
             _ => None,
         };
         if let Some(refusal) = refusal {
