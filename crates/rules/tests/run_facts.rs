@@ -1,0 +1,512 @@
+//! `mintswarm_rules::run_facts` over `output::harvest`: the spans of one stage run, built from the
+//! fixture transcripts under `tests/fixtures/run-facts/`.
+
+#![cfg(test)]
+
+use mintswarm_config::load_activity_rules;
+use mintswarm_domain::facts::catalogue::{
+    ActivitySource, Harness, OutcomeStatus, ProvenanceKind, ProvenanceSource, Run, RunOutcome,
+    Stage, Tokens, Trigger,
+};
+use mintswarm_domain::facts::ids::{self, SpanKind};
+use mintswarm_domain::facts::{Fact, Item, LogFact, SpanFact, SpanRef, kinds};
+use mintswarm_domain::tracker::IssueType;
+use mintswarm_domain::work::StageOutcome;
+use mintswarm_rules::activity::Rules;
+use mintswarm_rules::output::harvest::{Harvest, harvest};
+use mintswarm_rules::run_facts::{self, BuildError, RunInputs};
+use serde_json::{Value, json};
+
+const MULTI_BLOCK: &str = include_str!("fixtures/run-facts/multi-block.jsonl");
+const PHASES: &str = include_str!("fixtures/run-facts/phases.jsonl");
+
+const RUN_ID: &str = "a1b2c3d4e5f60718";
+
+/// 2026-12-01T10:00:00Z in Unix nanoseconds.
+const T0: u64 = 1_796_119_200_000_000_000;
+const SECOND: u64 = 1_000_000_000;
+
+fn rules() -> Rules {
+    let defaults = load_activity_rules(
+        "rules:\n  - { tool: Read, activity: reading }\n  - { command: cargo, args: [test], activity: testing }\n",
+    )
+    .unwrap();
+    Rules::new(&defaults, &[])
+}
+
+fn item() -> Item {
+    Item::new(
+        "github.com/mintswarm/mintswarm#534".parse().unwrap(),
+        IssueType::Implementation,
+        vec!["runner".into()],
+    )
+}
+
+fn outcome(status: &str, artefact: &str, kinds: &[&str]) -> StageOutcome {
+    let questions: Vec<Value> = kinds
+        .iter()
+        .enumerate()
+        .map(|(i, kind)| {
+            json!({
+                "id": format!("q{}", i + 1),
+                "kind": kind,
+                "question": "Which?",
+                "why": "Because.",
+                "shape": "open",
+            })
+        })
+        .collect();
+    serde_json::from_value(json!({
+        "status": status,
+        "artefact": artefact,
+        "round": 2,
+        "outputs": [],
+        "questions": questions,
+        "reason": if status == "failed" { "broke" } else { "" },
+        "commit": null,
+        "pr_title": null,
+    }))
+    .unwrap()
+}
+
+fn started(
+    stage: Stage,
+    round: u32,
+    trigger: Trigger,
+    time: u64,
+) -> LogFact<kinds::StageRunStarted> {
+    LogFact {
+        item: item(),
+        time,
+        concerns: Some(SpanRef {
+            span: SpanKind::StageRun,
+            local: vec![RUN_ID.into()],
+        }),
+        attributes: kinds::StageRunStarted {
+            provenance: mintswarm_domain::facts::catalogue::Provenance {
+                kind: ProvenanceKind::Live,
+                source: ProvenanceSource::Session,
+                gaps: None,
+            },
+            run: Run {
+                stage,
+                harness: Harness::Claude,
+                effort: Some("high".into()),
+                round,
+                id: RUN_ID.into(),
+                trigger,
+            },
+        },
+    }
+}
+
+fn inputs(rules: &Rules) -> RunInputs<'_> {
+    RunInputs {
+        run_id: RUN_ID.into(),
+        started: None,
+        fallback_item: Some(item()),
+        agent_type: Some("msw-implement".into()),
+        meta_model: Some("claude-opus-5-5".into()),
+        outcome: outcome("complete", "handoff", &[]),
+        rules,
+    }
+}
+
+fn build(transcript: &str, inputs: &RunInputs<'_>) -> Vec<Fact> {
+    run_facts::build(&harvest(transcript), inputs).unwrap()
+}
+
+fn run_ref() -> SpanRef {
+    SpanRef {
+        span: SpanKind::StageRun,
+        local: vec![RUN_ID.into()],
+    }
+}
+
+fn run_hex() -> String {
+    run_ref().span_id(item().key()).to_string()
+}
+
+fn stage_run(facts: &[Fact]) -> &SpanFact<kinds::StageRun> {
+    let runs: Vec<_> = facts
+        .iter()
+        .filter_map(|f| match f {
+            Fact::StageRun(run) => Some(run),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(runs.len(), 1);
+    runs[0]
+}
+
+fn turns(facts: &[Fact]) -> Vec<&SpanFact<kinds::Turn>> {
+    facts
+        .iter()
+        .filter_map(|f| match f {
+            Fact::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_calls(facts: &[Fact]) -> Vec<&SpanFact<kinds::ToolCall>> {
+    facts
+        .iter()
+        .filter_map(|f| match f {
+            Fact::ToolCall(call) => Some(call),
+            _ => None,
+        })
+        .collect()
+}
+
+fn phases(facts: &[Fact]) -> Vec<&SpanFact<kinds::Phase>> {
+    facts
+        .iter()
+        .filter_map(|f| match f {
+            Fact::Phase(phase) => Some(phase),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tokens(input: u64, output: u64, cache_read: u64, cache_creation: u64) -> Tokens {
+    Tokens {
+        input,
+        output,
+        cache_read,
+        cache_creation,
+    }
+}
+
+#[test]
+fn span_counts_and_ids() {
+    let rules = rules();
+    let facts = build(MULTI_BLOCK, &inputs(&rules));
+    let key = item().key().clone();
+    assert!(matches!(facts[0], Fact::StageRun(_)));
+    assert_eq!(
+        facts[0].span_id(),
+        ids::span_id(&key, SpanKind::StageRun, &[RUN_ID])
+    );
+    let hex = run_hex();
+    let turn_ids: Vec<&str> = turns(&facts)
+        .iter()
+        .map(|t| t.attributes.response_id.as_str())
+        .collect();
+    assert_eq!(turn_ids, ["msg_m1", "msg_m2", "msg_m3", "msg_m4", "msg_m5"]);
+    for (fact, id) in facts
+        .iter()
+        .filter(|f| matches!(f, Fact::Turn(_)))
+        .zip(&turn_ids)
+    {
+        assert_eq!(
+            fact.span_id(),
+            ids::span_id(&key, SpanKind::Turn, &[hex.as_str(), id])
+        );
+    }
+    let call_ids: Vec<&str> = tool_calls(&facts)
+        .iter()
+        .map(|c| c.attributes.call_id.as_str())
+        .collect();
+    assert_eq!(call_ids, ["toolu_t1", "toolu_t2", "toolu_t3", "toolu_t4"]);
+    for (fact, id) in facts
+        .iter()
+        .filter(|f| matches!(f, Fact::ToolCall(_)))
+        .zip(&call_ids)
+    {
+        assert_eq!(
+            fact.span_id(),
+            ids::span_id(&key, SpanKind::ToolCall, &[hex.as_str(), id])
+        );
+    }
+    assert_eq!(facts.len(), 1 + 5 + 4);
+}
+
+#[test]
+fn tokens_each_message_once() {
+    let rules = rules();
+    let facts = build(MULTI_BLOCK, &inputs(&rules));
+    let by_turn: Vec<Tokens> = turns(&facts).iter().map(|t| t.attributes.tokens).collect();
+    assert_eq!(
+        by_turn,
+        [
+            // msg_m1: its third record's usage only.
+            tokens(152, 30, 100, 50),
+            // msg_m2: <synthetic>, no usage.
+            tokens(0, 0, 0, 0),
+            tokens(203, 7, 200, 0),
+            tokens(311, 4, 300, 10),
+            tokens(301, 2, 300, 0),
+        ]
+    );
+    let sum = by_turn.iter().fold(Tokens::default(), |acc, t| Tokens {
+        input: acc.input + t.input,
+        output: acc.output + t.output,
+        cache_read: acc.cache_read + t.cache_read,
+        cache_creation: acc.cache_creation + t.cache_creation,
+    });
+    // The id-less record's 1000s and the synthetic 500s are counted nowhere.
+    assert_eq!(sum, tokens(967, 43, 900, 60));
+    assert_eq!(stage_run(&facts).attributes.tokens, sum);
+}
+
+#[test]
+fn token_classes_separate() {
+    let rules = rules();
+    let facts = build(MULTI_BLOCK, &inputs(&rules));
+    let mut usage_keys = [
+        "gen_ai.usage.input_tokens",
+        "gen_ai.usage.output_tokens",
+        "gen_ai.usage.cache_read.input_tokens",
+        "gen_ai.usage.cache_creation.input_tokens",
+    ];
+    for fact in facts
+        .iter()
+        .filter(|f| matches!(f, Fact::Turn(_) | Fact::StageRun(_)))
+    {
+        let value = serde_json::to_value(fact).unwrap();
+        let attributes = value["attributes"].as_object().unwrap();
+        let mut token_keys: Vec<&str> = attributes
+            .keys()
+            .map(String::as_str)
+            .filter(|k| k.contains("token"))
+            .collect();
+        token_keys.sort_unstable();
+        usage_keys.sort_unstable();
+        assert_eq!(token_keys, usage_keys, "{value}");
+    }
+    let first = turns(&facts)[0].attributes.tokens;
+    assert_eq!(first.input, 2 + first.cache_read + first.cache_creation);
+}
+
+#[test]
+fn phases_parent_their_spans() {
+    let rules = rules();
+    let facts = build(PHASES, &inputs(&rules));
+    let hex = run_hex();
+    let found = phases(&facts);
+    let locals: Vec<Vec<String>> = found.iter().map(|p| p.concerns.local.clone()).collect();
+    let local = |name: &str, ordinal: &str| vec![hex.clone(), name.to_owned(), ordinal.to_owned()];
+    assert_eq!(
+        locals,
+        [
+            local("build", "1"),
+            local("review", "1"),
+            local("build", "2")
+        ]
+    );
+    for phase in &found {
+        assert_eq!(phase.concerns.parent, Some(run_ref()));
+    }
+    let names: Vec<&str> = found.iter().map(|p| p.attributes.name.as_str()).collect();
+    assert_eq!(names, ["build", "review", "build"]);
+    assert_eq!(
+        (found[0].start, found[0].end),
+        (T0 + SECOND, T0 + 4 * SECOND)
+    );
+    assert_eq!(found[2].end, T0 + 10 * SECOND);
+    let phase_ref = |n: usize| SpanRef {
+        span: SpanKind::Phase,
+        local: locals[n].clone(),
+    };
+    let turn_parents: Vec<_> = turns(&facts)
+        .iter()
+        .map(|t| t.concerns.parent.clone().unwrap())
+        .collect();
+    assert_eq!(
+        turn_parents,
+        [phase_ref(0), phase_ref(1), phase_ref(2), phase_ref(2)]
+    );
+    let call_parents: Vec<_> = tool_calls(&facts)
+        .iter()
+        .map(|c| c.concerns.parent.clone().unwrap())
+        .collect();
+    assert_eq!(call_parents, [phase_ref(0), phase_ref(1), phase_ref(2)]);
+}
+
+#[test]
+fn no_phase_parents_run() {
+    let rules = rules();
+    let facts = build(MULTI_BLOCK, &inputs(&rules));
+    assert!(phases(&facts).is_empty());
+    for turn in turns(&facts) {
+        assert_eq!(turn.concerns.parent, Some(run_ref()));
+    }
+    for call in tool_calls(&facts) {
+        assert_eq!(call.concerns.parent, Some(run_ref()));
+    }
+    assert_eq!(stage_run(&facts).concerns.parent, None);
+}
+
+#[test]
+fn outcome_and_status() {
+    let rules = rules();
+    for (status, expected) in [
+        ("complete", OutcomeStatus::Complete),
+        ("needs_input", OutcomeStatus::NeedsInput),
+        ("failed", OutcomeStatus::Failed),
+    ] {
+        let mut inputs = inputs(&rules);
+        inputs.outcome = outcome(
+            status,
+            "handoff",
+            &["must_decide", "assumption", "assumption", "recommended"],
+        );
+        let facts = build(MULTI_BLOCK, &inputs);
+        let run = &stage_run(&facts).attributes;
+        assert_eq!(run.outcome, RunOutcome::Known(expected));
+        assert_eq!(run.result.questions, Some(4));
+        assert_eq!(run.result.must_decide, Some(1));
+        assert_eq!(run.result.assumptions, Some(2));
+        assert_eq!(run.result.findings_blocker, None);
+        assert_eq!(run.result.gate_verdict, None);
+    }
+}
+
+#[test]
+fn run_attributes_from_started_record_or_fallback() {
+    let rules = rules();
+    let mut with = inputs(&rules);
+    with.started = Some(started(Stage::Review, 3, Trigger::Human, T0 - 30 * SECOND));
+    with.fallback_item = None;
+    let facts = build(MULTI_BLOCK, &with);
+    let run = stage_run(&facts);
+    assert_eq!(run.attributes.run.stage, Stage::Review);
+    assert_eq!(run.attributes.run.round, 3);
+    assert_eq!(run.attributes.run.trigger, Trigger::Human);
+    assert_eq!(run.attributes.run.effort.as_deref(), Some("high"));
+    assert_eq!(run.attributes.queued_at, Some(T0 - 30 * SECOND));
+    assert_eq!(run.start, T0 - 30 * SECOND);
+    assert_eq!(run.end, T0 + 12 * SECOND);
+    assert_eq!(run.attributes.provenance.gaps, None);
+    assert_eq!(run.attributes.provenance.source, ProvenanceSource::Tool);
+
+    let facts = build(MULTI_BLOCK, &inputs(&rules));
+    let run = stage_run(&facts);
+    assert_eq!(run.attributes.run.stage, Stage::Implement);
+    assert_eq!(run.attributes.run.round, 2);
+    assert_eq!(run.attributes.run.trigger, Trigger::Pipeline);
+    assert_eq!(run.attributes.queued_at, None);
+    assert_eq!(run.start, T0);
+    assert_eq!(
+        run.attributes.provenance.gaps,
+        Some(vec!["start_unrecorded".into(), "trigger_unknown".into()])
+    );
+    assert_eq!(run.attributes.provenance.kind, ProvenanceKind::Live);
+
+    let mut no_item = inputs(&rules);
+    no_item.fallback_item = None;
+    assert_eq!(
+        run_facts::build(&harvest(MULTI_BLOCK), &no_item),
+        Err(BuildError::NoItem)
+    );
+    let mut no_stage = inputs(&rules);
+    no_stage.agent_type = Some("general-purpose".into());
+    assert_eq!(
+        run_facts::build(&harvest(MULTI_BLOCK), &no_stage),
+        Err(BuildError::NoStage)
+    );
+    assert_eq!(
+        run_facts::build(&Harvest::default(), &inputs(&rules)),
+        Err(BuildError::NoTimes)
+    );
+}
+
+#[test]
+fn activity_and_no_argument_in_any_attribute() {
+    let rules = rules();
+    let facts = build(MULTI_BLOCK, &inputs(&rules));
+    let calls = tool_calls(&facts);
+    let summary: Vec<(&str, ActivitySource, Option<&str>, Option<&str>)> = calls
+        .iter()
+        .map(|c| {
+            (
+                c.attributes.activity.as_str(),
+                c.attributes.activity_source,
+                c.attributes.program.as_deref(),
+                c.attributes.mcp_server.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("testing", ActivitySource::Default, Some("cargo"), None),
+            ("reading", ActivitySource::Default, None, None),
+            ("other", ActivitySource::None, None, Some("github")),
+            ("other", ActivitySource::None, Some("git"), None),
+        ]
+    );
+    for fact in &facts {
+        let value = serde_json::to_value(fact).unwrap();
+        assert!(
+            !value["attributes"].to_string().contains("secret"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn span_value_rules() {
+    let rules = rules();
+    // The turn's request model is the run's, its response model the message's.
+    let facts = build(MULTI_BLOCK, &inputs(&rules));
+    let run = stage_run(&facts);
+    assert_eq!(run.attributes.model.request_model, "claude-opus-5-5");
+    assert_eq!(run.attributes.model.provider, "anthropic");
+    assert_eq!(run.attributes.run.harness, Harness::Claude);
+    assert_eq!(run.attributes.agent, "msw-implement");
+    let all = turns(&facts);
+    assert_eq!(all[0].attributes.model.request_model, "claude-opus-5-5");
+    assert_eq!(
+        all[0].attributes.response_model.as_deref(),
+        Some("claude-sonnet-5-5")
+    );
+    // An all-<synthetic> message is a zero-token turn.
+    assert_eq!(
+        all[1].attributes.response_model.as_deref(),
+        Some("<synthetic>")
+    );
+    assert_eq!(all[1].attributes.tokens, Tokens::default());
+
+    // An alias in meta.json gives way to the transcript's model.
+    let mut alias = inputs(&rules);
+    alias.meta_model = Some("sonnet".into());
+    let facts = build(MULTI_BLOCK, &alias);
+    assert_eq!(
+        stage_run(&facts).attributes.model.request_model,
+        "claude-sonnet-5-5"
+    );
+    let mut none = inputs(&rules);
+    none.meta_model = None;
+    let leading_synthetic = format!(
+        "{}\n{MULTI_BLOCK}",
+        r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00.500Z","message":{"role":"assistant","id":"msg_s","model":"<synthetic>","content":[{"type":"text","text":"x"}]}}"#
+    );
+    let facts = build(&leading_synthetic, &none);
+    assert_eq!(
+        stage_run(&facts).attributes.model.request_model,
+        "claude-sonnet-5-5"
+    );
+
+    // An address run is msw-implement's, without meta.json too.
+    let mut address = inputs(&rules);
+    address.outcome = outcome("complete", "address", &[]);
+    let facts = build(MULTI_BLOCK, &address);
+    assert_eq!(stage_run(&facts).attributes.run.stage, Stage::Address);
+    assert_eq!(stage_run(&facts).attributes.agent, "msw-implement");
+    address.agent_type = None;
+    let facts = build(MULTI_BLOCK, &address);
+    assert_eq!(stage_run(&facts).attributes.agent, "msw-implement");
+
+    // A tool use without a result ends at the run's end.
+    let facts = build(MULTI_BLOCK, &inputs(&rules));
+    let calls = tool_calls(&facts);
+    assert_eq!(calls[3].start, T0 + 11 * SECOND);
+    assert_eq!(calls[3].end, stage_run(&facts).end);
+    assert_eq!(
+        (calls[0].start, calls[0].end),
+        (T0 + 3 * SECOND, T0 + 4 * SECOND)
+    );
+    assert_eq!((all[0].start, all[0].end), (T0 + SECOND, T0 + 3 * SECOND));
+}

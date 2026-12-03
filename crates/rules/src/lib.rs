@@ -47,6 +47,8 @@
 //!   approver, and whether a pull request's approvals cover its CODEOWNERS approval groups.
 //! - [`activity`]: the activity a tool call belongs to, by the default and project activity
 //!   rules, with the shell normaliser that finds a command's program.
+//! - [`run_facts`]: the spans of one stage run, built from the [`output::harvest`] of its
+//!   transcript, its started record, its outcome and the activity rules.
 //! - `test_fixtures`, behind the `test-fixtures` feature: the fixtures under `tests/fixtures/`
 //!   that other crates' tests read, such as the owner cases of the [`approver`] walk.
 //!
@@ -78,6 +80,7 @@ pub mod pr_labels;
 pub mod py;
 pub mod readiness;
 pub mod render;
+pub mod run_facts;
 pub mod size;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
