@@ -229,6 +229,148 @@ pub enum ReplanCause {
     KindChanged,
 }
 
+/// The payload key of a `reconcile` or `replan` job that names the repository of its number:
+/// the job's [`ServiceScope`](crate::queue::ServiceScope) holds only the project and the
+/// number.
+const REPOSITORY: &str = "repository";
+
+/// `<kind>:<project>:<repository>#<issue>`, the coalesce key of a per-number job.
+fn number_key(kind: &str, key: &ItemKey) -> String {
+    format!(
+        "{kind}:{}:{}#{}",
+        key.project().0,
+        key.repository(),
+        key.issue().0
+    )
+}
+
+/// The coalesce key of the `reconcile` job of `key`:
+/// `reconcile:<project>:<repository>#<issue>`.
+pub fn reconcile_key(key: &ItemKey) -> String {
+    number_key("reconcile", key)
+}
+
+/// The coalesce key of the `replan` job of `key`: `replan:<project>:<repository>#<issue>`.
+pub fn replan_key(key: &ItemKey) -> String {
+    number_key("replan", key)
+}
+
+/// The payload of the `reconcile` job of `key`: its repository, beside the project and number
+/// its scope holds.
+pub fn reconcile_payload(key: &ItemKey) -> serde_json::Map<String, serde_json::Value> {
+    let mut payload = serde_json::Map::new();
+    payload.insert(REPOSITORY.to_owned(), key.repository().into());
+    payload
+}
+
+/// The key a `reconcile` or `replan` job of `project` and `issue` serves, with the repository
+/// its `payload` names, or `None` when the payload names none.
+pub fn reconcile_target(
+    project: &ProjectId,
+    issue: &IssueNumber,
+    payload: &serde_json::Value,
+) -> Option<ItemKey> {
+    let repository = payload.get(REPOSITORY)?.as_str()?;
+    Some(ItemKey::new(project.clone(), repository, issue.clone()))
+}
+
+impl ReplanCause {
+    /// The cause's payload key; a `BlockersChanged` names its targets in keys of their own.
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Admissible => "admissible",
+            Self::Inadmissible => "inadmissible",
+            Self::Closed => "closed",
+            Self::Reopened => "reopened",
+            Self::BlockersChanged { .. } => "blockers_changed",
+            Self::BlockerStateChanged => "blocker_state_changed",
+            Self::ParentChanged => "parent_changed",
+            Self::ChildrenChanged => "children_changed",
+            Self::KindChanged => "kind_changed",
+        }
+    }
+
+    /// The payload of the `replan` job of `key` for `causes`: the repository, and one `true`
+    /// key per cause, with `blocker_added:<repository>#<issue>` and
+    /// `blocker_removed:<repository>#<issue>` for each target a `BlockersChanged` names.
+    ///
+    /// Each cause is a top-level key, so the queue's shallow coalesce merge of two such
+    /// payloads is the union of their causes.
+    pub fn payload(
+        key: &ItemKey,
+        causes: &BTreeSet<ReplanCause>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut payload = reconcile_payload(key);
+        for cause in causes {
+            payload.insert(cause.name().to_owned(), true.into());
+            if let Self::BlockersChanged { added, removed } = cause {
+                for (prefix, targets) in [(BLOCKER_ADDED, added), (BLOCKER_REMOVED, removed)] {
+                    for target in targets {
+                        let name = format!("{prefix}{}#{}", target.repository(), target.issue().0);
+                        payload.insert(name, true.into());
+                    }
+                }
+            }
+        }
+        payload
+    }
+
+    /// The causes a `replan` payload of `project` holds, as [`ReplanCause::payload`] writes
+    /// them, with every named blocker in one `BlockersChanged`; `None` when a key is neither
+    /// the repository nor a cause, or a cause's value is not `true`.
+    pub fn from_payload(
+        payload: &serde_json::Map<String, serde_json::Value>,
+        project: &ProjectId,
+    ) -> Option<BTreeSet<ReplanCause>> {
+        const SIMPLE: [ReplanCause; 8] = [
+            ReplanCause::Admissible,
+            ReplanCause::Inadmissible,
+            ReplanCause::Closed,
+            ReplanCause::Reopened,
+            ReplanCause::BlockerStateChanged,
+            ReplanCause::ParentChanged,
+            ReplanCause::ChildrenChanged,
+            ReplanCause::KindChanged,
+        ];
+        let target = |name: &str| {
+            let (repository, issue) = name.rsplit_once('#')?;
+            let issue = issue.parse().ok().map(IssueNumber)?;
+            Some(ItemKey::new(project.clone(), repository, issue))
+        };
+        let mut causes = BTreeSet::new();
+        let (mut blockers, mut added, mut removed) = (false, BTreeSet::new(), BTreeSet::new());
+        for (name, value) in payload {
+            if name == REPOSITORY {
+                continue;
+            }
+            if value != &serde_json::Value::Bool(true) {
+                return None;
+            }
+            if let Some(cause) = SIMPLE.iter().find(|cause| cause.name() == name) {
+                causes.insert(cause.clone());
+            } else if name == "blockers_changed" {
+                blockers = true;
+            } else if let Some(rest) = name.strip_prefix(BLOCKER_ADDED) {
+                added.insert(target(rest)?);
+            } else if let Some(rest) = name.strip_prefix(BLOCKER_REMOVED) {
+                removed.insert(target(rest)?);
+            } else {
+                return None;
+            }
+        }
+        if blockers || !added.is_empty() || !removed.is_empty() {
+            causes.insert(ReplanCause::BlockersChanged { added, removed });
+        }
+        Some(causes)
+    }
+}
+
+/// The payload key prefix of a blocker a `BlockersChanged` adds.
+const BLOCKER_ADDED: &str = "blocker_added:";
+
+/// The payload key prefix of a blocker a `BlockersChanged` removes.
+const BLOCKER_REMOVED: &str = "blocker_removed:";
+
 /// Whether an issue may be admitted: trusted, by the one trust predicate's answer, and of a
 /// kind mapped under `tracker.kinds` (#831, decision 1 (c)).
 pub const fn admissible(trust_answer: bool, kind: Option<IssueType>) -> bool {
@@ -1046,5 +1188,84 @@ mod tests {
         assert!(!row.admissible);
         assert!(row.admitted);
         assert_eq!(change.causes, causes([ReplanCause::Inadmissible]));
+    }
+
+    #[test]
+    fn number_keys_and_the_reconcile_payload_round_trip() {
+        let key = ItemKey::new(project(), "O/R", IssueNumber(12));
+        assert_eq!(reconcile_key(&key), "reconcile:p:o/r#12");
+        assert_eq!(replan_key(&key), "replan:p:o/r#12");
+        let payload = serde_json::Value::Object(reconcile_payload(&key));
+        assert_eq!(
+            reconcile_target(&project(), &IssueNumber(12), &payload),
+            Some(key)
+        );
+        assert_eq!(
+            reconcile_target(&project(), &IssueNumber(12), &serde_json::json!({})),
+            None
+        );
+    }
+
+    #[test]
+    fn replan_causes_round_trip() {
+        let other = ItemKey::new(project(), "other/repo", IssueNumber(5));
+        let all = causes([
+            ReplanCause::Admissible,
+            ReplanCause::Inadmissible,
+            ReplanCause::Closed,
+            ReplanCause::Reopened,
+            ReplanCause::BlockersChanged {
+                added: BTreeSet::from([key(2), other.clone()]),
+                removed: BTreeSet::from([key(3)]),
+            },
+            ReplanCause::BlockerStateChanged,
+            ReplanCause::ParentChanged,
+            ReplanCause::ChildrenChanged,
+            ReplanCause::KindChanged,
+        ]);
+        let payload = ReplanCause::payload(&key(1), &all);
+        assert_eq!(payload["repository"], REPO);
+        assert_eq!(payload["blocker_added:other/repo#5"], true);
+        assert_eq!(ReplanCause::from_payload(&payload, &project()), Some(all));
+        let empty = causes([ReplanCause::BlockersChanged {
+            added: BTreeSet::new(),
+            removed: BTreeSet::new(),
+        }]);
+        let payload = ReplanCause::payload(&key(1), &empty);
+        assert_eq!(ReplanCause::from_payload(&payload, &project()), Some(empty));
+        let mut unknown = payload;
+        unknown.insert("surprise".to_owned(), true.into());
+        assert_eq!(ReplanCause::from_payload(&unknown, &project()), None);
+    }
+
+    #[test]
+    fn a_shallow_merge_of_replan_payloads_is_the_union_of_their_causes() {
+        let first = causes([
+            ReplanCause::Admissible,
+            ReplanCause::BlockersChanged {
+                added: BTreeSet::from([key(2)]),
+                removed: BTreeSet::new(),
+            },
+        ]);
+        let second = causes([
+            ReplanCause::BlockerStateChanged,
+            ReplanCause::BlockersChanged {
+                added: BTreeSet::from([key(3)]),
+                removed: BTreeSet::from([key(4)]),
+            },
+        ]);
+        let mut merged = ReplanCause::payload(&key(1), &first);
+        merged.extend(ReplanCause::payload(&key(1), &second));
+        assert_eq!(
+            ReplanCause::from_payload(&merged, &project()),
+            Some(causes([
+                ReplanCause::Admissible,
+                ReplanCause::BlockerStateChanged,
+                ReplanCause::BlockersChanged {
+                    added: BTreeSet::from([key(2), key(3)]),
+                    removed: BTreeSet::from([key(4)]),
+                },
+            ]))
+        );
     }
 }

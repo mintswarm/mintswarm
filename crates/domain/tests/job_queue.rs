@@ -14,9 +14,10 @@ use mintswarm_domain::job::{
 };
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{
-    AttemptRecord, Coalesced, DEFAULT_BACKOFF_SECONDS, Edge, EdgeEnd, Expired, Expiry, Fenced,
-    Holder, Job, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob, NewJobScope, Retries,
-    RetryDecision, RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
+    AttemptFailure, AttemptRecord, Coalesced, DEFAULT_BACKOFF_SECONDS, Edge, EdgeEnd, Expired,
+    Expiry, Fenced, Holder, Job, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob,
+    NewJobScope, Retries, RetryDecision, RetrySettings, RuleError, ServiceScope, Successors,
+    TakeFilter, Taken,
 };
 use serde_json::Value;
 
@@ -131,6 +132,30 @@ fn failed_is_ready_only_after_its_backoff() {
     assert_eq!(job.not_before, at(35));
     assert!(!job.ready(false, false, RETRIES, at(34)));
     assert!(job.ready(false, false, RETRIES, at(35)));
+}
+
+#[test]
+fn a_host_wait_longer_than_the_backoff_sets_not_before() {
+    let (mut job, _) = leased(0);
+    let decision = job
+        .fail_after(RETRIES, Some(Duration::from_secs(3600)), at(5))
+        .unwrap();
+    assert_eq!(
+        decision,
+        RetryDecision::Retry {
+            delay: Duration::from_secs(3600)
+        }
+    );
+    assert_eq!(job.attempts, 1);
+    assert_eq!(job.not_before, at(3605));
+}
+
+#[test]
+fn a_bare_outcome_is_a_failure_with_no_wait() {
+    let failure = AttemptFailure::from(AttemptOutcome::Throttled);
+    assert_eq!(failure.outcome, AttemptOutcome::Throttled);
+    assert_eq!(failure.retry_after, None);
+    assert_eq!(AttemptFailure::failed().outcome, AttemptOutcome::Failed);
 }
 
 #[test]
@@ -477,7 +502,7 @@ impl JobQueue for Primitives {
     async fn fail(
         &self,
         _: Fence,
-        _: AttemptOutcome,
+        _: impl Into<AttemptFailure> + Send,
         _: Value,
         _: Retries,
     ) -> Result<Fenced<RetryDecision>, Self::Error> {

@@ -23,10 +23,10 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
-use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, WorkItemKind};
+use mintswarm_domain::job::{Executor, JobKind, WorkItemKind};
 use mintswarm_domain::queue::{
-    Holder, Job, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, Retries, RetrySettings,
-    TakeFilter,
+    AttemptFailure, Holder, Job, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, Retries,
+    RetrySettings, TakeFilter,
 };
 use mintswarm_github::status_page::{ComponentReading, StatusPageClient, WatchedComponent};
 use mintswarm_github::test_fixtures::responder::Responder;
@@ -401,7 +401,7 @@ struct AlwaysFails;
 
 impl PlaneJobHandler for AlwaysFails {
     fn run(&self, _job: Job) -> HandlerFuture {
-        Box::pin(async { Err(AttemptOutcome::Failed) })
+        Box::pin(async { Err(AttemptFailure::failed()) })
     }
 }
 

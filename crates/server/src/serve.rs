@@ -15,13 +15,15 @@
 //! which reads the project's trusted authors from its first code repository's work branch
 //! through the keeper App; until a project's read succeeds, its senders are SELF-only. [`spawn_executor`] waits for the job queue and then
 //! runs the instance's plane executor, on standbys and the leader alike, which prunes the
-//! attempt log and polls GitHub's status page.
+//! attempt log, polls GitHub's status page, runs `reconcile` jobs through a second keeper token
+//! client ([`keeper_tokens`]) and completes `replan` jobs.
 //!
 //! A stop shuts the health and webhook server down within [`Limits::stop_deadline`], closes
 //! the receiver's queue, and gives the host task one more [`Limits::stop_deadline`], plus
 //! [`STOP_MARGIN`], to drain the queue into the store, report what is left and stop the watch
 //! listener.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::error::Error;
 use std::ffi::OsString;
@@ -38,8 +40,12 @@ use axum::routing::get;
 use mintswarm_config::{GithubStatusSettings, PlaneConfig, Trust};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::prune::PruneAttempts;
+use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
+use mintswarm_core::executor::reconcile::{Reconcile, ReconcileReads};
+use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
 use mintswarm_core::github_status::PgGithubStatus;
+use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
 use mintswarm_core::projects::{ProjectRoutes, SharedRepository};
 use mintswarm_core::queue::PgJobQueue;
@@ -48,6 +54,8 @@ use mintswarm_core::watch::{
     TrustReport, WatchLog, WatchService, follow_head, keeper_config, prune_periodically,
     serve_grpc, trust_loop,
 };
+use mintswarm_domain::hosting::Host;
+use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::job::JobKind;
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::queue::{Kind, RetrySettings};
@@ -726,25 +734,10 @@ pub fn spawn_trust(
             chain(error)
         )));
     };
-    let key_env = match key_env {
-        Ok(key_env) => key_env,
-        Err(error) => {
-            unavailable(&error);
-            return loops;
-        }
-    };
-    let (path, keeper) = match keeper_config(lookup, &key_env.home) {
+    let (tokens, bot) = match keeper_tokens(api_base, lookup, key_env) {
         Ok(found) => found,
         Err(error) => {
-            unavailable(&error);
-            return loops;
-        }
-    };
-    let tokens = match TokenClient::new(api_base, path, Tools::default(), key_env, Clock::system())
-    {
-        Ok(tokens) => Arc::new(tokens),
-        Err(error) => {
-            unavailable(&error);
+            unavailable(&*error);
             return loops;
         }
     };
@@ -763,7 +756,7 @@ pub fn spawn_trust(
             Arc::clone(&tokens),
             &repository.repository,
             repository.setup.work_branch.clone(),
-            keeper.bot_login(),
+            bot.clone(),
         ) {
             Ok(source) => source,
             Err(error) => {
@@ -799,23 +792,80 @@ pub fn spawn_trust(
     loops
 }
 
+/// The keeper App's installation-token client on the API at `api_base`, with its bot login. Its
+/// configuration is found with [`keeper_config`], through `lookup` and the home of `key_env`.
+/// Fails when `key_env` failed, the configuration is refused or the client cannot be built.
+pub fn keeper_tokens(
+    api_base: &str,
+    lookup: impl Fn(&str) -> Option<OsString>,
+    key_env: Result<KeyStoreEnv, KeyStoreError>,
+) -> Result<(Arc<TokenClient>, Login), Box<dyn Error + Send + Sync>> {
+    let key_env = key_env?;
+    let (path, keeper) = keeper_config(lookup, &key_env.home)?;
+    let tokens = TokenClient::new(api_base, path, Tools::default(), key_env, Clock::system())?;
+    Ok((Arc::new(tokens), keeper.bot_login()))
+}
+
+/// The GitHub repository whose issues `project` tracks: the locator of its decision tracker,
+/// a tracker with the tracking role, when that tracker is on GitHub.
+fn tracked_repository(project: &ProjectRecord) -> Option<String> {
+    project
+        .trackers()
+        .iter()
+        .find(|tracker| &tracker.tracker_key == project.decision_tracker())
+        .filter(|tracker| tracker.kind == Host::Github)
+        .map(|tracker| tracker.locator.clone())
+}
+
+/// What the plane executor's `reconcile` handler needs beside the job queue: each project's
+/// loaded admission settings and senders, each project's tracked repository, and its tracker
+/// reads.
+#[derive(Debug)]
+pub struct ReconcileSetup<R> {
+    /// Each project's loaded admission settings.
+    pub admission: ProjectAdmission,
+    /// Each project's senders, which class an issue's author.
+    pub senders: ProjectSenders,
+    /// The repository whose issues each project tracks, `owner/name`.
+    pub projects: HashMap<ProjectId, String>,
+    /// The tracker reads; `None` when they cannot be had, as without the keeper App.
+    pub reads: Option<Arc<R>>,
+}
+
 /// Spawns the task that waits for `open`, the job queue, and then runs the instance's
-/// [`PlaneExecutor`] with the `prune_attempts` handler and the `github_status_poll` handler,
-/// which reads the status page with `status_page` into the queue's database every
-/// `github_status.interval`, plans both repeating jobs, and uses the default retry settings and
-/// the default timings, listening on `database`. Dropping the returned set aborts the task and,
-/// with it, the executor.
-pub fn spawn_executor(
+/// [`PlaneExecutor`] with the `prune_attempts` handler, the `github_status_poll` handler, which
+/// reads the status page with `status_page` into the queue's database every
+/// `github_status.interval`, the `replan` stub handler and, when `reconcile.reads` is set, the
+/// `reconcile` handler over the queue's database. It plans both repeating jobs, and uses the
+/// default retry settings and the default timings, listening on `database`. Without reads
+/// `reconcile` is not registered, so its jobs wait untaken and burn no attempt. Dropping the
+/// returned set aborts the task and, with it, the executor.
+pub fn spawn_executor<R: ReconcileReads + 'static>(
     open: impl Future<Output = PgJobQueue> + Send + 'static,
     database: plane::Config,
     github_status: GithubStatusSettings,
     status_page: StatusPageClient,
+    reconcile: ReconcileSetup<R>,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> JoinSet<()> {
     let mut task = JoinSet::new();
     task.spawn(async move {
         let queue = open.await;
         let mut handlers = Handlers::new();
+        handlers.insert(Kind::Job(JobKind::Replan), Arc::new(Replan));
+        if let Some(reads) = reconcile.reads {
+            handlers.insert(
+                Kind::Job(JobKind::Reconcile),
+                Arc::new(Reconcile::new(
+                    queue.clone(),
+                    PgItemDag::new(queue.pool().clone()),
+                    reads,
+                    reconcile.admission,
+                    reconcile.senders,
+                    reconcile.projects,
+                )),
+            );
+        }
         handlers.insert(
             Kind::Job(JobKind::PruneAttempts),
             Arc::new(PruneAttempts::new(queue.clone())),
@@ -857,7 +907,8 @@ pub fn spawn_executor(
 ///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
 /// [`GITHUB_API`], and the plane executor with [`spawn_executor`] once the job queue opens, which
-/// prunes the attempt log and polls GitHub's status page, and holds both until it returns.
+/// prunes the attempt log, polls GitHub's status page and runs `reconcile` and `replan` jobs,
+/// and holds both until it returns.
 ///
 /// A stop at any point returns `Ok` once the servers and the host task have stopped, within
 /// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`]. An error from the start, the server or
@@ -918,12 +969,38 @@ pub async fn run(
         KeyStoreEnv::from_process(),
         write_report,
     );
+    // A second keeper client for the `reconcile` reads; when it cannot be built, `spawn_trust`
+    // has already reported why.
+    let reads = if config.projects.is_empty() {
+        None
+    } else {
+        keeper_tokens(
+            GITHUB_API,
+            |var| std::env::var_os(var),
+            KeyStoreEnv::from_process(),
+        )
+        .ok()
+        .map(|(tokens, bot)| Arc::new(GitHubReconcileReads::new(GITHUB_API, tokens, bot)))
+    };
+    let reconcile = ReconcileSetup {
+        admission: admission.clone(),
+        senders: senders.clone(),
+        projects: config
+            .projects
+            .iter()
+            .filter_map(|project| {
+                tracked_repository(project).map(|repository| (project.id().clone(), repository))
+            })
+            .collect(),
+        reads,
+    };
     // Held until `run` returns, which aborts the executor and its running jobs.
     let _executor = spawn_executor(
         open_queue,
         database.clone(),
         config.github_status.clone(),
         status_page,
+        reconcile,
         write_report,
     );
     let mut host = tokio::spawn(host_when_open(

@@ -1320,6 +1320,7 @@ dependencies = [
  "tonic-build",
  "tonic-prost",
  "tonic-prost-build",
+ "yaml-rust2",
 ]
 
 [[package]]

@@ -895,7 +895,7 @@
         },
         {
           "name": "plane-check",
-          "command": "cargo build --locked -p mintswarm-server && build/target/debug/mintswarm-server check --config .mintswarm/config.yaml --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md --stage-result-schema api/schemas/runner/v1/stage_result.schema.json",
+          "command": "cargo build --locked -p mintswarm-server && build/target/debug/mintswarm-server check --config .mintswarm/config.yaml --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md --stage-result-schema api/schemas/runner/v1/stage_result.schema.json --frontmatter-schemas api/schemas/runner/v1/frontmatter",
           "crates": [
             "mintswarm-server"
           ],
@@ -904,7 +904,8 @@
             ".mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json",
             "docs/architecture/authentication.md",
             "docs/architecture/metrics.md",
-            "api/schemas/runner/v1/stage_result.schema.json"
+            "api/schemas/runner/v1/stage_result.schema.json",
+            "api/schemas/runner/v1/frontmatter/**"
           ]
         },
         {

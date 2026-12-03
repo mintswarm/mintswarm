@@ -2,7 +2,8 @@
 //! file it is given. [`run`] checks a repository config's state names against the state rule, a
 //! keeper App manifest's subscriptions against [`KEEPER_SUBSCRIBED`], the authentication doc
 //! against the `mintswarm.auth.v1` contract, the metrics doc's journal line against the OTLP
-//! codec, and a stage-result schema file against the descriptors, or writes that schema.
+//! codec, a stage-result schema file and a directory of frontmatter schemas against the
+//! descriptors, or writes those schemas.
 //!
 //! A rule a file breaks is a [`Finding`]; a file that cannot be read or written, a text input
 //! that is not UTF-8 or a schema that does not generate is an [`Error`].
@@ -29,6 +30,11 @@ pub const AUTHENTICATION: &str = "authentication";
 pub const METRICS: &str = "metrics";
 /// The flag of the stage-result schema check.
 pub const STAGE_RESULT_SCHEMA: &str = "stage-result-schema";
+/// The flag of the frontmatter schemas check.
+pub const FRONTMATTER_SCHEMAS: &str = "frontmatter-schemas";
+
+/// The suffix of every file in the frontmatter schema directory.
+const SCHEMA_SUFFIX: &str = ".schema.json";
 
 /// A configured state name the pipeline sets with no constant of its own.
 pub const ESCALATED: &str = "escalated";
@@ -112,6 +118,9 @@ pub struct Paths {
     pub metrics: Option<PathBuf>,
     /// The committed stage-result schema.
     pub stage_result_schema: Option<PathBuf>,
+    /// The directory of the committed frontmatter schemas, one `<kind>.schema.json` per kind
+    /// with frontmatter.
+    pub frontmatter_schemas: Option<PathBuf>,
 }
 
 /// A rule a checked file breaks.
@@ -154,8 +163,8 @@ pub enum Error {
         /// The file.
         path: PathBuf,
     },
-    /// The stage-result schema does not generate.
-    #[error("the stage-result schema does not generate: {0}")]
+    /// A schema does not generate.
+    #[error("a schema does not generate: {0}")]
     Schema(#[from] schema::Error),
     /// The embedded descriptors do not decode, or lack the auth service.
     #[error("the descriptors are unusable: {0}")]
@@ -163,8 +172,9 @@ pub enum Error {
 }
 
 /// Runs the check of every path given, in the flags' order, and gives their findings. With
-/// `write`, the stage-result schema is written to its path instead of compared, creating any
-/// missing parent directories.
+/// `write`, the stage-result schema is written to its path and the frontmatter schemas into
+/// their directory instead of compared, creating any missing directories and removing any
+/// `*.schema.json` in the frontmatter directory that no kind generates.
 ///
 /// # Errors
 ///
@@ -189,6 +199,14 @@ pub fn run(paths: &Paths, write: bool) -> Result<Vec<Finding>, Error> {
             write_schema(path, &generated)?;
         } else {
             findings.extend(check_schema(path, &read(path)?, &generated));
+        }
+    }
+    if let Some(dir) = &paths.frontmatter_schemas {
+        let generated = schema::frontmatter_schemas()?;
+        if write {
+            write_frontmatter(dir, &generated)?;
+        } else {
+            findings.extend(check_frontmatter(dir, &generated)?);
         }
     }
     Ok(findings)
@@ -505,6 +523,94 @@ fn check_schema(path: &Path, bytes: &[u8], generated: &str) -> Option<Finding> {
             ),
         )
     })
+}
+
+/// The `*.schema.json` file names in `dir`, sorted; none when `dir` does not exist.
+fn schema_files(dir: &Path) -> Result<Vec<String>, Error> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(Error::Read {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| Error::Read {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        if let Some(name) = entry.file_name().to_str()
+            && name.ends_with(SCHEMA_SUFFIX)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Each generated frontmatter schema is in `dir` with exactly its bytes, and `dir` holds no
+/// other `*.schema.json`.
+fn check_frontmatter(
+    dir: &Path,
+    generated: &[schema::FrontmatterSchema],
+) -> Result<Vec<Finding>, Error> {
+    let rewrite = format!(
+        "rewrite them with `mintswarm-server check --frontmatter-schemas {} --write`",
+        dir.display()
+    );
+    let mut findings = Vec::new();
+    for schema in generated {
+        let path = dir.join(&schema.file_name);
+        match std::fs::read(&path) {
+            Ok(bytes) if bytes == schema.text.as_bytes() => {}
+            Ok(_) => findings.push(finding(
+                FRONTMATTER_SCHEMAS,
+                format!("{} differs from the descriptors; {rewrite}", path.display()),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => findings.push(finding(
+                FRONTMATTER_SCHEMAS,
+                format!("{} is missing; {rewrite}", path.display()),
+            )),
+            Err(source) => return Err(Error::Read { path, source }),
+        }
+    }
+    for name in schema_files(dir)? {
+        if !generated.iter().any(|schema| schema.file_name == name) {
+            findings.push(finding(
+                FRONTMATTER_SCHEMAS,
+                format!(
+                    "{} is no kind's frontmatter schema; {rewrite}",
+                    dir.join(name).display()
+                ),
+            ));
+        }
+    }
+    Ok(findings)
+}
+
+/// Writes every generated frontmatter schema into `dir`, creating it, and removes every other
+/// `*.schema.json` there.
+fn write_frontmatter(dir: &Path, generated: &[schema::FrontmatterSchema]) -> Result<(), Error> {
+    std::fs::create_dir_all(dir).map_err(|source| Error::Write {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for schema in generated {
+        let path = dir.join(&schema.file_name);
+        std::fs::write(&path, &schema.text).map_err(|source| Error::Write { path, source })?;
+    }
+    for name in schema_files(dir)? {
+        if !generated.iter().any(|schema| schema.file_name == name) {
+            let path = dir.join(name);
+            std::fs::remove_file(&path).map_err(|source| Error::Write { path, source })?;
+        }
+    }
+    Ok(())
 }
 
 fn write_schema(path: &Path, generated: &str) -> Result<(), Error> {

@@ -29,6 +29,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
@@ -50,6 +51,7 @@ use mintswarm_github::{
 
 use crate::state_sync::sweep::Listing;
 use crate::tracker::github::comment_key;
+use crate::tracker::{ReadFailure, ReadFailureKind};
 
 /// The time a new fake stamps on comments until [`FakeTracker::set_now`] changes it.
 const START: &str = "2026-01-01T00:00:00Z";
@@ -159,6 +161,24 @@ pub enum FakeTrackerError {
     /// The test made listings fail.
     #[error("the listing failed")]
     ListingFailed,
+    /// The test made the issue's reads hit a rate limit, with the host's wait.
+    #[error("issue #{0} is rate limited", issue.0)]
+    RateLimited {
+        issue: IssueNumber,
+        wait: Option<Duration>,
+    },
+}
+
+impl ReadFailure for FakeTrackerError {
+    /// [`FakeTrackerError::NoSuchIssue`] is `NotFound`, [`FakeTrackerError::RateLimited`] is
+    /// `RateLimited` with its wait, and anything else is `Other`.
+    fn read_failure(&self) -> ReadFailureKind {
+        match self {
+            Self::NoSuchIssue { .. } => ReadFailureKind::NotFound,
+            Self::RateLimited { wait, .. } => ReadFailureKind::RateLimited { retry_after: *wait },
+            _ => ReadFailureKind::Other,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -171,6 +191,8 @@ struct State {
     statuses: HashMap<IssueNumber, String>,
     known_statuses: Option<Vec<String>>,
     unreadable: HashSet<IssueNumber>,
+    /// The issues whose reads hit a rate limit, with the host's wait.
+    rate_limited: HashMap<IssueNumber, Option<Duration>>,
     field_errors: HashMap<IssueNumber, FieldError>,
     /// The labels conflicts a role's field reads as, until it is written.
     conflicts: HashMap<(IssueNumber, FieldSource), Vec<String>>,
@@ -210,6 +232,10 @@ struct State {
     permission_reads: usize,
     /// How many times [`Collaborators::read_parent`] was called.
     parent_reads: usize,
+    /// How many times [`Issues::read_issue`] was called.
+    issue_reads: usize,
+    /// How many times [`Links::read_dependencies`] was called.
+    dependency_reads: usize,
     /// Every listing asked for, in order.
     listings: Vec<IssueQuery>,
     /// Whether listings fail.
@@ -217,8 +243,14 @@ struct State {
 }
 
 impl State {
-    /// The issue, unless it is unknown or unreadable.
+    /// The issue, unless it is rate limited, unknown or unreadable.
     fn issue(&self, issue: &IssueNumber) -> Result<&(Issue, Vec<Comment>), FakeTrackerError> {
+        if let Some(wait) = self.rate_limited.get(issue) {
+            return Err(FakeTrackerError::RateLimited {
+                issue: issue.clone(),
+                wait: *wait,
+            });
+        }
         if self.unreadable.contains(issue) {
             return Err(FakeTrackerError::Unreadable {
                 issue: issue.clone(),
@@ -346,6 +378,7 @@ impl FakeTracker {
                 statuses: HashMap::new(),
                 known_statuses: None,
                 unreadable: HashSet::new(),
+                rate_limited: HashMap::new(),
                 field_errors: HashMap::new(),
                 conflicts: HashMap::new(),
                 field_changes: HashMap::new(),
@@ -373,6 +406,8 @@ impl FakeTracker {
                 writes: Vec::new(),
                 permission_reads: 0,
                 parent_reads: 0,
+                issue_reads: 0,
+                dependency_reads: 0,
                 listings: Vec::new(),
                 fail_listings: false,
             }),
@@ -470,6 +505,11 @@ impl FakeTracker {
     /// Makes every read of `issue` fail.
     pub fn unreadable(&self, issue: &IssueNumber) {
         self.state().unreadable.insert(issue.clone());
+    }
+
+    /// Makes every read of `issue` hit a rate limit, with the host's `wait`.
+    pub fn rate_limited(&self, issue: &IssueNumber, wait: Duration) {
+        self.state().rate_limited.insert(issue.clone(), Some(wait));
     }
 
     /// Makes every field read and write of `issue` fail with `error`.
@@ -656,6 +696,16 @@ impl FakeTracker {
         self.state().parent_reads
     }
 
+    /// How many times [`Issues::read_issue`] was called.
+    pub fn issue_reads(&self) -> usize {
+        self.state().issue_reads
+    }
+
+    /// How many times [`Links::read_dependencies`] was called.
+    pub fn dependency_reads(&self) -> usize {
+        self.state().dependency_reads
+    }
+
     /// Every listing asked for, in order, the failed ones included.
     pub fn listings(&self) -> Vec<IssueQuery> {
         self.state().listings.clone()
@@ -763,7 +813,8 @@ impl Issues for FakeTracker {
         issue: IssueNumber,
         since: Option<Cursor>,
     ) -> Result<IssueRead, Self::Error> {
-        let state = self.state();
+        let mut state = self.state();
+        state.issue_reads += 1;
         let (read, comments) = state.issue(&issue)?;
         let comments: Vec<Comment> = comments
             .iter()
@@ -832,6 +883,7 @@ impl Links for FakeTracker {
         direction: Direction,
     ) -> Result<Vec<Dependency>, Self::Error> {
         let mut state = self.state();
+        state.dependency_reads += 1;
         state.issue(&issue)?;
         Ok(state
             .dependencies(direction)

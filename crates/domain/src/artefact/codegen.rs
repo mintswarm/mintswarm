@@ -1,5 +1,6 @@
 //! The generator of the domain [`ArtefactKind`](super::ArtefactKind): Rust source from the values
-//! of the proto `ArtefactKind` and their `artefact_class` options.
+//! of the proto `ArtefactKind` and their `artefact_class`, `artefact_data` and
+//! `artefact_without_frontmatter` options.
 //!
 //! `build.rs` reads the proto and includes this file by `#[path]`; the crate compiles it only for
 //! its tests, which feed it made-up value lists. It works on plain data, so it needs no
@@ -16,15 +17,40 @@ pub const APPROVABLE: i32 = 1;
 /// The `ArtefactClass` number of an evidence kind.
 pub const EVIDENCE: i32 = 2;
 
+/// One nonzero proto value with its options, as `build.rs` reads them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Value {
+    /// The value's name, for example `ARTEFACT_KIND_PLAN`.
+    pub name: String,
+    /// Its `artefact_class` number, if the option is set.
+    pub class: Option<i32>,
+    /// Its `artefact_data` option, the full name of its data message, if set.
+    pub data: Option<String>,
+    /// Whether its `artefact_without_frontmatter` option is set and true.
+    pub without_frontmatter: bool,
+}
+
 /// One kind, as the generated enum holds it.
 struct Kind {
     variant: String,
     serde: String,
     approvable: bool,
+    data: Option<String>,
+    without_frontmatter: bool,
 }
 
-/// Reads one value: its name and its `artefact_class` number, if set.
-fn kind(name: &str, class: Option<i32>) -> Result<Kind, String> {
+/// Whether `name` is a full proto message name: identifiers joined by single dots.
+fn is_full_name(name: &str) -> bool {
+    name.split('.').all(|part| {
+        part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Reads one value: its name and its options.
+fn kind(value: &Value) -> Result<Kind, String> {
+    let name = value.name.as_str();
+    let class = value.class;
     let rest = name
         .strip_prefix(PREFIX)
         .ok_or_else(|| format!("{name}: the name does not start with {PREFIX}"))?;
@@ -47,6 +73,18 @@ fn kind(name: &str, class: Option<i32>) -> Result<Kind, String> {
         Some(other) => return Err(format!("{name}: the artefact_class {other} is unknown")),
         None => return Err(format!("{name}: the artefact_class option is missing")),
     };
+    if let Some(data) = &value.data {
+        if value.without_frontmatter {
+            return Err(format!(
+                "{name}: artefact_data and artefact_without_frontmatter are both set"
+            ));
+        }
+        if !is_full_name(data) {
+            return Err(format!(
+                "{name}: the artefact_data `{data}` is not a full message name"
+            ));
+        }
+    }
     let variant = words
         .iter()
         .map(|word| {
@@ -59,21 +97,23 @@ fn kind(name: &str, class: Option<i32>) -> Result<Kind, String> {
         variant,
         serde: rest.to_ascii_lowercase(),
         approvable,
+        data: value.data.clone(),
+        without_frontmatter: value.without_frontmatter,
     })
 }
 
 /// The Rust source of the domain `ArtefactKind`, from the nonzero values of the proto enum in
-/// their order, each with its `artefact_class` number if the option is set.
+/// their order, each with its options.
 ///
 /// The name after [`PREFIX`] in lower case is the serde name, and its CamelCase form the
 /// variant: `ARTEFACT_KIND_FOO_BAR` gives `FooBar` and `foo_bar`. [`APPROVABLE`] marks an
-/// approvable kind and [`EVIDENCE`] an evidence one. A value without the prefix, without the
-/// option, with it unspecified or with an unknown number is an error naming the value.
-pub fn generate(values: &[(String, Option<i32>)]) -> Result<String, String> {
-    let kinds = values
-        .iter()
-        .map(|(name, class)| kind(name, *class))
-        .collect::<Result<Vec<_>, _>>()?;
+/// approvable kind and [`EVIDENCE`] an evidence one. A value's `artefact_data` becomes its
+/// `data_message`, and `artefact_without_frontmatter` makes its `has_frontmatter` false. A value
+/// without the prefix, without the class option, with it unspecified or with an unknown number,
+/// with a data name that is not a full message name, or with both frontmatter options set is an
+/// error naming the value.
+pub fn generate(values: &[Value]) -> Result<String, String> {
+    let kinds = values.iter().map(kind).collect::<Result<Vec<_>, _>>()?;
     if kinds.is_empty() {
         return Err("ArtefactKind has no value besides the unspecified one".to_owned());
     }
@@ -144,19 +184,65 @@ pub fn generate(values: &[(String, Option<i32>)]) -> Result<String, String> {
     out.push_str(
         "    /// Whether an artefact of this kind is evidence: its `artefact_class` is\n    \
          /// `ARTEFACT_CLASS_EVIDENCE`.\n    \
-         pub const fn is_evidence(self) -> bool {\n        !self.is_approvable()\n    }\n}\n",
+         pub const fn is_evidence(self) -> bool {\n        !self.is_approvable()\n    }\n\n",
+    );
+
+    out.push_str(
+        "    /// The full proto name of the message whose fields are this kind's frontmatter data\n    \
+         /// keys: its `artefact_data` option. `None` for a kind with the header keys only, and\n    \
+         /// for a kind without frontmatter.\n    \
+         pub const fn data_message(self) -> Option<&'static str> {\n        match self {\n",
+    );
+    for kind in &kinds {
+        let data = kind
+            .data
+            .as_ref()
+            .map_or_else(|| "None".to_owned(), |data| format!("Some(\"{data}\")"));
+        let _ = writeln!(out, "            Self::{} => {data},", kind.variant);
+    }
+    out.push_str("        }\n    }\n\n");
+
+    let without: Vec<String> = kinds
+        .iter()
+        .filter(|kind| kind.without_frontmatter)
+        .map(|kind| format!("Self::{}", kind.variant))
+        .collect();
+    let body = if without.is_empty() {
+        "let _ = self;\n        true".to_owned()
+    } else {
+        format!("!matches!(self, {})", without.join(" | "))
+    };
+    let _ = writeln!(
+        out,
+        "    /// Whether a document of this kind opens with frontmatter: its\n    \
+         /// `artefact_without_frontmatter` option is not set.\n    \
+         pub const fn has_frontmatter(self) -> bool {{\n        {body}\n    }}\n}}"
     );
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{APPROVABLE, EVIDENCE, generate};
+    use super::{APPROVABLE, EVIDENCE, Value, generate};
 
-    fn values(list: &[(&str, Option<i32>)]) -> Vec<(String, Option<i32>)> {
+    fn values(list: &[(&str, Option<i32>)]) -> Vec<Value> {
         list.iter()
-            .map(|(name, class)| ((*name).to_owned(), *class))
+            .map(|(name, class)| Value {
+                name: (*name).to_owned(),
+                class: *class,
+                ..Value::default()
+            })
             .collect()
+    }
+
+    /// An evidence value named `name` with the two frontmatter options.
+    fn with_options(name: &str, data: Option<&str>, without_frontmatter: bool) -> Value {
+        Value {
+            name: name.to_owned(),
+            class: Some(EVIDENCE),
+            data: data.map(str::to_owned),
+            without_frontmatter,
+        }
     }
 
     #[test]
@@ -233,5 +319,57 @@ mod tests {
         let source = generate(&values(&[("ARTEFACT_KIND_ONE", Some(EVIDENCE))]))
             .expect("a valid list generates");
         assert!(source.contains("let _ = self;\n        false"));
+    }
+
+    #[test]
+    fn data_message_follows_the_options() {
+        let source = generate(&[
+            with_options("ARTEFACT_KIND_ONE", Some("test.v1.OneData"), false),
+            with_options("ARTEFACT_KIND_TWO", None, false),
+        ])
+        .expect("a valid list generates");
+        assert!(source.contains("            Self::One => Some(\"test.v1.OneData\"),\n"));
+        assert!(source.contains("            Self::Two => None,\n"));
+    }
+
+    #[test]
+    fn has_frontmatter_follows_the_options() {
+        let source = generate(&[
+            with_options("ARTEFACT_KIND_ONE", None, false),
+            with_options("ARTEFACT_KIND_TWO", None, true),
+            with_options("ARTEFACT_KIND_THREE", None, true),
+        ])
+        .expect("a valid list generates");
+        assert!(source.contains("!matches!(self, Self::Two | Self::Three)"));
+
+        let all = generate(&[with_options("ARTEFACT_KIND_ONE", None, false)])
+            .expect("a valid list generates");
+        assert!(all.contains("let _ = self;\n        true"));
+    }
+
+    #[test]
+    fn both_frontmatter_options_fail() {
+        let error = generate(&[with_options(
+            "ARTEFACT_KIND_ONE",
+            Some("test.v1.OneData"),
+            true,
+        )])
+        .expect_err("both options fail");
+        assert!(error.starts_with("ARTEFACT_KIND_ONE:"), "{error}");
+    }
+
+    #[test]
+    fn a_malformed_data_name_fails() {
+        for data in [
+            "",
+            "test..OneData",
+            "test.v1.",
+            "1test.OneData",
+            "test.v1.One-Data",
+        ] {
+            let error = generate(&[with_options("ARTEFACT_KIND_ONE", Some(data), false)])
+                .expect_err("a malformed data name fails");
+            assert!(error.starts_with("ARTEFACT_KIND_ONE:"), "{data}: {error}");
+        }
     }
 }

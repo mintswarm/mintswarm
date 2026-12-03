@@ -1,14 +1,15 @@
 # Work-item DAG
 
-The work-item DAG is the control plane's record of the tracker issues it tracks and the parent and blocked-by edges between them, which the planner reads instead of the tracker. This document describes its tables, its full and stub rows, the write and deletion rules, the lock, and the reads of its store. The design is in [#831](https://github.com/mintswarm/mintswarm/issues/831).
+The work-item DAG is the control plane's record of the tracker issues it tracks and the parent and blocked-by edges between them, which the planner reads instead of the tracker. This document describes its tables, its full and stub rows, the write and deletion rules, the lock, the reads of its store, and the `reconcile` job that writes it from the tracker. The design is in [#831](https://github.com/mintswarm/mintswarm/issues/831).
 
 ## Where it lives
 
-- [`crates/domain/src/item_dag.rs`](../../crates/domain/src/item_dag.rs): the model, `ItemKey`, `Depth`, `ItemRow`, `TrackedItem`, `RowWrite`, and the pure `diff` that compares a row with a fresh read of its issue.
+- [`crates/domain/src/item_dag.rs`](../../crates/domain/src/item_dag.rs): the model, `ItemKey`, `Depth`, `ItemRow`, `TrackedItem`, `RowWrite`, the pure `diff` that compares a row with a fresh read of its issue, and the coalesce keys and payloads of the `reconcile` and `replan` jobs.
 - [`crates/domain/src/item_graph.rs`](../../crates/domain/src/item_graph.rs): `ItemState`, `EdgeKind`, `Edge` and the edge rules.
 - [`crates/core/src/item_dag/`](../../crates/core/src/item_dag/): the `TrackedItems`, `LockedItems` and `ItemDag` traits, `PgItemDag`, the store in Postgres, with every SQL text of its own in `sql.rs`, and `MemoryItemDag`, the store in memory.
 - The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261202000000_item_dag.up.sql`.
 - [`crates/core/src/testing/item_dag.rs`](../../crates/core/src/testing/item_dag.rs): the specification both stores pass.
+- [`crates/core/src/executor/reconcile.rs`](../../crates/core/src/executor/reconcile.rs): the `reconcile` handler, with its GitHub reads in `executor/reconcile/github.rs`; [`crates/core/src/executor/replan.rs`](../../crates/core/src/executor/replan.rs): the `replan` stub handler. `crates/core/tests/reconcile_pg.rs` runs them against Postgres.
 
 ## The tables
 
@@ -69,3 +70,30 @@ Both reads come in two forms:
 
 - **Locked**, on a `LockedItems` handle, for a caller inside a locked transaction, such as the planner. They see the transaction's own writes.
 - **Lock-free**, on the `ItemDag` itself, for a caller outside one. They take no lock and see the last committed state: in Postgres, one `REPEATABLE READ READ ONLY` snapshot on a pooled connection, so a row is never read with another moment's edges; in memory, the committed state. A lock-free read can be stale once it returns, so a caller that writes on its strength reads again under the lock.
+
+## Reconciliation
+
+The `reconcile` job writes the DAG from the tracker, one number at a time. It is a plane-executor service job with no work item, in `crates/core/src/executor/reconcile.rs`.
+
+- **Keys and payload.** The job of a key is coalesced under `reconcile:<project>:<repository>#<issue>` (`item_dag::reconcile_key`). Its scope holds the project and the number, and its payload names the repository (`item_dag::reconcile_payload`, read back by `item_dag::reconcile_target`). The `replan` jobs it enqueues are keyed `replan:<project>:<repository>#<issue>` (`item_dag::replan_key`). Their payload names the repository and holds one `true` key per cause (`ReplanCause::payload`): `admissible`, `closed`, `blocker_state_changed` and so on, with `blocker_added:<repository>#<issue>` and `blocker_removed:<repository>#<issue>` for each target a changed blocker list names. The queue's coalesce merge is shallow, so two such payloads merge into the union of their causes (`ReplanCause::from_payload` reads them back).
+- **Settings.** A run takes the project's loaded admission settings from `ProjectAdmission`: `tracker.ingest`, `tracker.kinds` and the commit they were read at. Until they load, it fails its attempt as transient before any read or write, so a project is never judged without them and never written `admissible = false` for want of them (D4). The failure carries a host wait of `TRANSIENT_RETRY_MIN` (30 s), the least wait of the trust loop's own retry, so the job's retries outlast a load that is lagging on this instance. Until #802's handling of transient failures lands, the failure still consumes an attempt like any other, so a project whose settings stay unloaded for longer than its retries exhausts the job.
+- **Reads.** Every tracker read happens before the lock, through a `ReconcileReads` source; on GitHub, `GitHubReconcileReads` keeps one client per repository until the settings' commit changes and asks the keeper App for a read-only token. A project's repository here is the one whose issues it tracks: the GitHub locator of its decision tracker, as its [project record](projects.md) gives it. For a number in that repository, a run reads:
+  - the issue itself, keeping its fields and dropping its comments;
+  - its blockers (`blocked_by` dependencies), possibly in other repositories;
+  - its parent, and, when the lock-free `item` read finds no row for the parent, one more issue read for the parent's state.
+
+  It never reads the issues it blocks or its children. A lock-free read can be stale; it only decides which extra tracker reads to make, and everything the write depends on is read again under the lock.
+- **Errors.** A tracker rate limit fails the attempt as `throttled`, carrying the host's wait, which the queue turns into the job's `not_before` (see [Retries](job-queue.md#retries)). Any other tracker error fails it as `failed`. Both happen before the transaction, so the DAG and the queue are unchanged.
+- **Gone issues.** When the tracker does not find the issue itself, the run reads nothing more and writes its row with the state `gone`, as a state-only read; a full row keeps its depth and edges, and an admitted one gets a `replan` with `Closed`. Any other error on that read fails the attempt, so a token fault never demotes a row.
+- **Keys in other repositories.** The project's tracker cannot read an issue in another repository, so a run for such a key reads the blockers of the lowest-keyed row in the project's repository that its stub blocks, and takes the state from that listing. With no such row, or when the listing no longer names it, the run stamps only the stub's `reconciled_at`.
+- **Owner and judgement.** Under the lock, the run re-reads the row and its parent row, and resolves the owner with `rules::approver::item_owner` (D5). The author counts as the plane's own App when `ProjectSenders` classes it as SELF, and the surface is then `plane`, else `tracker`. For such an issue, the owner is the parent row's owner when that row is full, and otherwise the owner the rule gives the author of the parent read; any other bot gives no owner. A parent read reaches one level only. The trust answer is `Trust::trusts_owner` over the labels and that owner, and `diff` judges `admissible` as a trust answer and a mapped kind, with `has_queue_item` from the queue: a work item of the project with the number, counted only when the key is in the project's repository, since a work item holds no repository.
+- **The write.** One `LockedTx` of the job queue holds the whole write and ends through `finish`: an error rolls everything back and keeps a healthy connection, and success sends `NOTIFY msw_jobs` and commits. In order, it:
+  1. writes the row as `diff` gives it, with its new edges, the states of the stubs it creates (each blocker's from its dependency listing, a new parent's from its read) and its bookkeeping: `judged_with` is the settings' commit on a full row, and `inadmissible_since` is stamped when an admitted row stops being admissible, cleared while it is admissible, and kept otherwise;
+  2. refreshes each existing stub in another repository whose state its blockers listing shows changed;
+  3. merges the causes per number: the row's own causes from `diff`; `BlockerStateChanged` for each admitted row whose `parent` or `blocked_by` edge points at the row when its open state changed, and for each admitted row pointing at a refreshed foreign stub whose open state changed; and `ChildrenChanged` for the old and the new parent when the row's parent changed, each one that is admitted;
+  4. coalesces one `replan` per number with its causes, through the queue's coalesce in the same transaction.
+
+  So a blocker's close and the `replan` of the rows it blocks commit together (D7). A `replan` upsert the queue refuses, such as a key held by another kind, rolls the DAG write back.
+- **Nothing changed.** A read that changes neither the row nor its edges commits only the row's `reconciled_at` and `judged_with` stamp, keeps its version, and enqueues nothing. A read of an issue that is neither trusted, admitted nor an edge's far end writes nothing at all.
+- **Coalescing.** Two `reconcile` upserts for one number while its job is leased set `rerun` once, so it runs exactly once more, and that run's read is the one the row keeps.
+- **The `replan` stub.** Until the `replan` rules land, the executor's `replan` handler (`crates/core/src/executor/replan.rs`) completes every `replan` job with no other effect.
