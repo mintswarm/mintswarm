@@ -22,7 +22,9 @@ use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::FakeTracker;
-use mintswarm_core::watch::{AdmissionSettings, ProjectAdmission, ProjectSenders, Senders};
+use mintswarm_core::watch::{
+    AdmissionSettings, ProjectAdmission, ProjectSenders, Senders, TRANSIENT_RETRY_MIN,
+};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
 use mintswarm_domain::item_dag::{
     Depth, ItemKey, ItemState, ReplanCause, Surface, reconcile_key, reconcile_payload,
@@ -535,6 +537,7 @@ async fn unloaded_settings_fail_transient_and_change_nothing() {
     let handler = fx.handler_with(&fx.tracker, ProjectAdmission::default());
     let failure = fx.run_with(&handler, &key(1)).await.unwrap_err();
     assert_eq!(failure.outcome, AttemptOutcome::Failed);
+    assert_eq!(failure.retry_after, Some(TRANSIENT_RETRY_MIN));
     assert_eq!(fx.tracker.issue_reads(), reads);
     let after = fx.row(&key(1)).await.unwrap();
     assert_eq!(after.version, before.version);

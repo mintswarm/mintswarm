@@ -8,8 +8,8 @@
 //!   fallback when notifications are lost.
 //! - **Handlers.** Each taken job runs in its own task under its kind's [`PlaneJobHandler`].
 //!   [`Done`] completes the job with its successors; an [`AttemptFailure`] or a panic fails it
-//!   under the kind's [`Retries`], waiting at least the failure's host wait before a retry; a [`Fenced::Stale`] answer means another holder owns the job, and is
-//!   reported and dropped.
+//!   under the kind's [`Retries`], waiting at least the failure's host wait before a retry; a
+//!   [`Fenced::Stale`] answer means another holder owns the job, and is reported and dropped.
 //! - **Renewer.** Every [`Timings::renew`] it renews every running lease without the lock. A
 //!   revoked fence aborts its handler at once. A renewal that has not answered within
 //!   [`Timings::renew`] is given up and counts as failed, so a hanging call never holds up the

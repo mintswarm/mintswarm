@@ -6,7 +6,8 @@
 //! ([`item_dag::reconcile_payload`]). A run:
 //!
 //! 1. **Settings.** Takes the project's loaded [`AdmissionSettings`]. Until they load it fails
-//!    as transient, before any read or write, so a project is never judged without them (D4).
+//!    as transient, waiting at least [`TRANSIENT_RETRY_MIN`], before any read or write, so a
+//!    project is never judged without them (D4).
 //! 2. **Reads, outside any lock.** For a number in the project's repository: the issue itself,
 //!    then its blockers and its parent, and the parent's state when the DAG has no row for it.
 //!    An issue the tracker does not find is `gone`. For a number in another repository, which
@@ -54,6 +55,7 @@ use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
 use crate::tracker::{ReadFailure, ReadFailureKind};
 use crate::watch::{
     AdmissionLookup, AdmissionSettings, ProjectAdmission, ProjectSenders, SenderClasses,
+    TRANSIENT_RETRY_MIN,
 };
 
 /// The tracker reads a `reconcile` run makes, for the repository it names, with the project's
@@ -214,7 +216,12 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             .get(project)
             .ok_or_else(AttemptFailure::failed)?;
         let AdmissionLookup::Loaded(settings) = self.admission.get(project) else {
-            return Err(AttemptFailure::failed());
+            // Transient: the trust loop retries the load at least this often, so the attempts
+            // outlast a lagging load.
+            return Err(AttemptFailure {
+                outcome: AttemptOutcome::Failed,
+                retry_after: Some(TRANSIENT_RETRY_MIN),
+            });
         };
         let read = self.read(&key, own, &settings).await?;
         let tx = self
