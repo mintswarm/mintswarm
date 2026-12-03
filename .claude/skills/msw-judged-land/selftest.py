@@ -241,13 +241,21 @@ def test_plan(tmp: Path):
 
     question = "Which store keeps the keys?"
     keeper, bee, cutover = "keeper-app[bot]", "bee-app[bot]", "2026-12-01T00:00:00Z"
-    analysis = write(tmp, "analysis.md", "# Analysis\n")
 
     def case(
-        name, refusal=None, hits=("require-human-paths",), confidence=92, text=None, comments=(), sha=None, base=BASE
+        name,
+        refusal=None,
+        hits=("require-human-paths",),
+        confidence=92,
+        text=None,
+        comments=(),
+        sha=None,
+        base=BASE,
+        analysis_text="# Analysis\n",
     ):
         text = plan_text(question) if text is None else text
         plan = write(tmp, "plan.md", text)
+        analysis = write(tmp, "analysis.md", analysis_text)
         digest = sha or hashlib.sha256(text.encode()).hexdigest()
         rec = {
             "tool": P.PLAN_TOOL,
@@ -280,6 +288,24 @@ def test_plan(tmp: Path):
     )
     paraphrase = record.replace(question, "Where are the keys kept?")
     case("a paraphrased question refuses", "unanswered-question", hits=blocking, comments=[qa(keeper, paraphrase)])
+    asked = plan_text(question).split("## Questions")[1]
+    quiet = plan_text(question).replace(asked, "\n")
+    in_analysis = "# Analysis\n\n## Questions" + asked
+    case(
+        "an analysis question a keeper record answers passes",
+        hits=blocking,
+        text=quiet,
+        analysis_text=in_analysis,
+        comments=[qa(keeper, record)],
+    )
+    case(
+        "an unanswered analysis question refuses",
+        "unanswered-question",
+        hits=blocking,
+        text=quiet,
+        analysis_text=in_analysis,
+    )
+    case("no question in either document refuses", "unanswered-question", hits=blocking, text=quiet)
     case("another plan's digest refuses", "digest-mismatch", sha="0" * 64)
     case("another base refuses", "base-mismatch", base="c" * 40)
     case("confidence 79 refuses", "low-confidence", confidence=79)

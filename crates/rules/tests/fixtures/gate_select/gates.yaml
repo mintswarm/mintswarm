@@ -111,8 +111,8 @@ pipeline:
         command: "cargo test --doc {lib_packages}"
         crates: workspace
       - name: rust-test-postgres
-        command: "cargo nextest run -p mintswarm-core --features pg-tests"
-        crates: [mintswarm-core]
+        command: "cargo nextest run -p mintswarm-core -p mintswarm-server --features mintswarm-core/pg-tests,mintswarm-server/pg-tests"
+        crates: [mintswarm-core, mintswarm-server]
         cache: false
       - name: schemas-drift
         command: "cargo xtask schemas --check --api api --attributes .gitattributes --vendor-script api/proto/opentelemetry/vendor.py"

@@ -10,16 +10,17 @@
 #![cfg(test)]
 
 use mintswarm_proto::common::v1::Secret;
+use mintswarm_proto::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest;
 use mintswarm_proto::runner::v1::{
     Ack, ArtefactKind, Assignment, BlobPurpose, CancelClaim, CapabilitiesUpdate, Checkpoint,
     CheckpointFile, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult, ConnectRequest,
     ConnectResponse, Directive, EventBatch, GoAway, GoAwayReason, Goodbye, GoodbyeReason, Harness,
     Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected,
-    HelloRejectionStatus, HelloRepository, HostMetrics, InputFile, Lease, LeaseState, LoadSummary,
-    NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, ProjectRepository,
-    Reauthenticate, Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits,
-    SessionTimings, StageJob, StepJob, StepKind, SuspendReason, assignment, claim_result,
-    connect_request, connect_response, directive, hello_ack, lease_state, probe_result, usage,
+    HelloRejectionStatus, HelloRepository, InputFile, Lease, LeaseState, LoadSummary, NeedBlobs,
+    NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, ProjectRepository, Reauthenticate,
+    Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
+    StepJob, StepKind, SuspendReason, Telemetry, assignment, claim_result, connect_request,
+    connect_response, directive, hello_ack, lease_state, probe_result, usage,
 };
 use prost::Message;
 use std::collections::BTreeMap;
@@ -90,7 +91,7 @@ fn hello() -> Hello {
     Hello {
         runner_version: "0.1.0".to_owned(),
         protocol_minor: 0,
-        features: vec!["step_jobs".to_owned(), "host_metrics".to_owned()],
+        features: vec!["step_jobs".to_owned(), "progress_events".to_owned()],
         step_kinds: vec![StepKind::Prepare.into(), StepKind::Gates.into()],
         outbox_epoch: "0f1e2d3c4b5a69788796a5b4c3d2e1f0".to_owned(),
         first_unacked_seq: 41,
@@ -278,12 +279,11 @@ fn request_bodies() -> Vec<connect_request::Body> {
             capabilities: vec![probe()],
             harnesses: vec![harness()],
         }),
-        connect_request::Body::Metrics(HostMetrics {
-            observed_at: at(1_800_000_030),
-            load: Some(load()),
-        }),
         connect_request::Body::Goodbye(Goodbye {
             reason: GoodbyeReason::Drained.into(),
+        }),
+        connect_request::Body::Telemetry(Telemetry {
+            metrics: Some(ExportMetricsServiceRequest::default()),
         }),
     ]
 }
@@ -341,8 +341,8 @@ fn request_number(body: &connect_request::Body) -> u8 {
         connect_request::Body::Events(_) => 5,
         connect_request::Body::Reauthenticate(_) => 7,
         connect_request::Body::Capabilities(_) => 8,
-        connect_request::Body::Metrics(_) => 9,
         connect_request::Body::Goodbye(_) => 10,
+        connect_request::Body::Telemetry(_) => 11,
     }
 }
 
@@ -371,7 +371,7 @@ fn first_tag(encoded: &[u8]) -> u8 {
 fn connect_request_cases_have_the_design_numbers() {
     let bodies = request_bodies();
     let numbers: Vec<u8> = bodies.iter().map(request_number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 7, 8, 9, 10]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 7, 8, 10, 11]);
     for body in bodies {
         let n = request_number(&body);
         let request = ConnectRequest { body: Some(body) };
@@ -752,6 +752,61 @@ fn claim_result_field_2_is_repeated_assignment() {
         .map(|field| field.name().to_owned())
         .collect();
     assert_eq!(lease, ["epoch", "expires_at"]);
+}
+
+/// The message type of `field`.
+fn message_type(field: &prost_reflect::FieldDescriptor) -> String {
+    let prost_reflect::Kind::Message(kind) = field.kind() else {
+        panic!("{} is a message", field.name());
+    };
+    kind.full_name().to_owned()
+}
+
+#[test]
+fn telemetry_is_case_11_and_heartbeat_alone_holds_the_load() {
+    let request = message("ConnectRequest");
+    let field = request.get_field(11).expect("ConnectRequest has field 11");
+    assert_eq!(field.name(), "telemetry");
+    assert_eq!(
+        field
+            .containing_oneof()
+            .map(|oneof| oneof.name().to_owned()),
+        Some("body".to_owned())
+    );
+    assert_eq!(message_type(&field), "mintswarm.runner.v1.Telemetry");
+    assert!(request.get_field(9).is_none());
+    assert_eq!(request.reserved_ranges().count(), 0);
+    assert_eq!(request.reserved_names().count(), 0);
+
+    let telemetry = message("Telemetry");
+    let fields: Vec<String> = telemetry
+        .fields()
+        .map(|field| field.name().to_owned())
+        .collect();
+    assert_eq!(fields, ["metrics"]);
+    let metrics = telemetry.get_field(1).expect("Telemetry has field 1");
+    assert_eq!(metrics.name(), "metrics");
+    assert_eq!(
+        message_type(&metrics),
+        "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest"
+    );
+
+    // Only `Heartbeat.load` holds a `LoadSummary`: no other message reports
+    // the host's load.
+    let holders: Vec<String> = pool()
+        .all_messages()
+        .flat_map(|message| message.fields().collect::<Vec<_>>())
+        .filter(|field| {
+            matches!(field.kind(), prost_reflect::Kind::Message(kind)
+                if kind.full_name() == "mintswarm.runner.v1.LoadSummary")
+        })
+        .map(|field| field.full_name().to_owned())
+        .collect();
+    assert_eq!(holders, ["mintswarm.runner.v1.Heartbeat.load"]);
+    let comment =
+        mintswarm_proto::leading_comment("mintswarm.runner.v1.SessionTimings.metrics_seconds")
+            .expect("metrics_seconds is documented");
+    assert!(comment.contains("Telemetry"), "{comment}");
 }
 
 #[test]

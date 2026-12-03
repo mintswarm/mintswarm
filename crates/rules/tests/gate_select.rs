@@ -542,7 +542,6 @@ fn the_curated_fixture_loads_with_every_key() {
 fn the_rust_gates_declare_their_crates() {
     let config = fixture_config();
     let runner = Crates::List(vec!["mintswarm-runner".to_owned()]);
-    let core = Crates::List(vec!["mintswarm-core".to_owned()]);
     let xtask = Crates::List(vec!["mintswarm-xtask".to_owned()]);
     let tenets = Crates::List(vec!["mintswarm-tenets".to_owned()]);
     let server = Crates::List(vec!["mintswarm-server".to_owned()]);
@@ -550,7 +549,13 @@ fn the_rust_gates_declare_their_crates() {
         ("rust-lint", Crates::Workspace),
         ("rust-test", Crates::Workspace),
         ("rust-doctest", Crates::Workspace),
-        ("rust-test-postgres", core),
+        (
+            "rust-test-postgres",
+            Crates::List(vec![
+                "mintswarm-core".to_owned(),
+                "mintswarm-server".to_owned(),
+            ]),
+        ),
         ("save-output-selftest-rust", runner.clone()),
         ("msw-vcs-selftest-rust", runner.clone()),
         ("plan-approval-selftest-rust", runner.clone()),

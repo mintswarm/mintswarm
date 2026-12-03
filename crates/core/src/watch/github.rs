@@ -7,17 +7,21 @@
 //! and its [`v1::IssueDependency`] names the blocked and the blocking issue with their
 //! repositories. A completed `check_suite` names its pull requests by number in the `detail`
 //! key `pull_requests`, since it has no subject number. [`Senders`] says who the sender is,
-//! and [`ProjectSenders`] says it per project, by the event's repository.
+//! and [`ProjectSenders`] says it per project, resolving the event's repository to its project
+//! through the [`ProjectRoutes`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use mintswarm_config::Trust;
+use mintswarm_domain::hosting::Host;
+use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::tracker::{Login, is_bot};
 use mintswarm_proto::watch::v1;
 use serde_json::{Map, Value};
 
 use super::WatchError;
+use crate::projects::{ProjectRoutes, Route};
 
 /// The kind of the events [`normalise`] builds.
 pub const WEBHOOK_KIND: &str = "github.webhook";
@@ -84,45 +88,55 @@ impl SenderClasses for Senders {
     }
 }
 
-/// The senders of each project, by repository, shared between the trust loops that set them and
-/// the ingest that reads them. A clone is a handle on the same table.
+/// The senders of each project, shared between the trust loops that set them and the ingest that
+/// reads them, with the routes that map an event's repository to its project. A clone is a
+/// handle on the same table.
 ///
-/// A repository with no entry, an event without a repository, and every project until its trust
-/// is loaded are classed with the base senders, which name the plane's own logins only.
+/// A repository no project names, an event without a repository, and every project until its
+/// trust is loaded are classed with the base senders, which name the plane's own logins only.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectSenders {
     base: Senders,
-    projects: Arc<RwLock<HashMap<String, Senders>>>,
+    routes: Arc<ProjectRoutes>,
+    projects: Arc<RwLock<HashMap<ProjectId, Senders>>>,
 }
 
 impl ProjectSenders {
-    /// A table with no project entry, classing every event with `base`.
-    pub fn new(base: Senders) -> Self {
+    /// A table with no project entry, classing every event with `base`, and resolving an
+    /// event's repository to its project through `routes`.
+    pub fn new(base: Senders, routes: ProjectRoutes) -> Self {
         Self {
             base,
+            routes: Arc::new(routes),
             projects: Arc::default(),
         }
     }
 
-    /// Sets the senders of `repository` (`owner/name`, in any case) to the authors `trust` names,
-    /// with the base's own logins, replacing any earlier entry.
-    pub fn set(&self, repository: &str, trust: &Trust) {
+    /// The routes the table resolves repositories with.
+    pub fn routes(&self) -> &ProjectRoutes {
+        &self.routes
+    }
+
+    /// Sets the senders of `project` to the authors `trust` names, with the base's own logins,
+    /// replacing any earlier entry.
+    pub fn set(&self, project: &ProjectId, trust: &Trust) {
         let senders = Senders::new(trust, self.base.own.clone());
         // A writer only inserts one entry, so a poisoned table is still consistent.
         self.projects
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(repository.to_ascii_lowercase(), senders);
+            .insert(project.clone(), senders);
     }
 }
 
 impl SenderClasses for ProjectSenders {
-    /// The class by the senders of `repository`'s project, compared ASCII case-insensitively,
-    /// or by the base senders when it has none.
+    /// The class by the senders of the project that `repository`, a GitHub `owner/name`,
+    /// routes to, compared ASCII case-insensitively, or by the base senders when it routes to
+    /// none or its project's trust is not loaded.
     fn class_of(&self, repository: &str, login: &str, bot: bool) -> v1::ActorClass {
-        if !repository.is_empty() {
+        if let Route::Project(project) = self.routes.route(Host::Github, repository) {
             let projects = self.projects.read().unwrap_or_else(PoisonError::into_inner);
-            if let Some(senders) = projects.get(&repository.to_ascii_lowercase()) {
+            if let Some(senders) = projects.get(project) {
                 return senders.classify(login, bot);
             }
         }
@@ -498,29 +512,54 @@ fn identifier(value: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use mintswarm_config::Trust;
+    use mintswarm_domain::ids::ProjectId;
     use mintswarm_domain::tracker::Login;
     use mintswarm_proto::watch::v1::ActorClass;
 
     use super::{ProjectSenders, SenderClasses, Senders};
+    use crate::projects::ProjectRoutes;
+    use crate::testing::project::record;
 
     fn login(name: &str) -> Login {
         Login(name.to_owned())
     }
 
+    fn widgets() -> ProjectId {
+        ProjectId("widgets".to_owned())
+    }
+
+    /// Routes of project `widgets`, with code repository `Acme/Widgets` and tracker
+    /// `acme/issues`, and of `gadgets`, with `acme/gadgets`.
+    fn routes() -> ProjectRoutes {
+        ProjectRoutes::new(&[
+            record("widgets", &[("Acme/Widgets", "main")], "acme/issues"),
+            record("gadgets", &[("acme/gadgets", "main")], "acme/gadgets"),
+        ])
+        .expect("no repository is shared")
+    }
+
     fn table() -> ProjectSenders {
-        let senders = ProjectSenders::new(Senders::new(&Trust::default(), vec![login("plane")]));
+        let senders = ProjectSenders::new(
+            Senders::new(&Trust::default(), vec![login("plane")]),
+            routes(),
+        );
         let trust = Trust {
             authors: vec![login("alice")],
             ..Trust::default()
         };
-        senders.set("Acme/Widgets", &trust);
+        senders.set(&widgets(), &trust);
         senders
     }
 
     #[test]
-    fn a_project_is_looked_up_by_its_repository_in_any_case() {
+    fn a_project_is_looked_up_by_any_of_its_repositories_in_any_case() {
         let senders = table();
-        for repository in ["acme/widgets", "ACME/WIDGETS", "Acme/Widgets"] {
+        for repository in [
+            "acme/widgets",
+            "ACME/WIDGETS",
+            "Acme/Widgets",
+            "acme/issues",
+        ] {
             assert_eq!(
                 senders.class_of(repository, "alice", false),
                 ActorClass::Maintainer,
@@ -535,9 +574,9 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_or_empty_repository_falls_back_to_the_base() {
+    fn an_unknown_or_empty_repository_or_an_unloaded_project_falls_back_to_the_base() {
         let senders = table();
-        for repository in ["acme/other", ""] {
+        for repository in ["acme/other", "", "acme/gadgets"] {
             assert_eq!(
                 senders.class_of(repository, "alice", false),
                 ActorClass::Person,
@@ -558,13 +597,13 @@ mod tests {
 
     #[test]
     fn a_clone_shares_the_table() {
-        let senders = ProjectSenders::new(Senders::default());
+        let senders = ProjectSenders::new(Senders::default(), routes());
         let handle = senders.clone();
         let trust = Trust {
             authors: vec![login("bob")],
             ..Trust::default()
         };
-        handle.set("acme/gadgets", &trust);
+        handle.set(&ProjectId("gadgets".to_owned()), &trust);
         assert_eq!(
             senders.class_of("acme/gadgets", "bob", false),
             ActorClass::Maintainer

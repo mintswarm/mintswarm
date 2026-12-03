@@ -1,17 +1,25 @@
 //! [`Ingest`], which brings one verified GitHub delivery into the watch log: it normalises the
-//! delivery, appends it in one store call, retrying a [`StoreFailure::Retry`] error for a bounded
-//! time, and moves the head watch forward (design 6.2, 6.3).
+//! delivery, resolves its repository to the project that names it, appends it in one store call,
+//! retrying a [`StoreFailure::Retry`] error for a bounded time, and moves the head watch forward
+//! (design 6.2, 6.3).
+//!
+//! A delivery whose repository no project names is dropped, never stored, and returned as
+//! [`IngestError::Unrouted`] for its caller to log; one that names no repository, such as a
+//! `ping` or an `installation` event, is stored as any other. The repository is resolved through
+//! the routes of the [`ProjectSenders`], the one map from an event's repository to its project.
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use mintswarm_domain::hosting::Host;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::service::advance;
 use super::store::{AppendOutcome, StoreFailure, WatchLog};
 use super::{Cursor, ProjectSenders, WatchError, normalise};
+use crate::projects::Route;
 
 /// How long [`Ingest::ingest`] waits between two tries of an append that failed with a
 /// [`StoreFailure::Retry`] error.
@@ -26,6 +34,12 @@ pub enum IngestError<E: std::error::Error + 'static> {
     /// The delivery has no delivery id or event name, or its body is not a JSON object.
     #[error(transparent)]
     Payload(WatchError),
+    /// No project names the delivery's repository, so it was dropped.
+    #[error("no project names the repository {repository:?}; the delivery is dropped")]
+    Unrouted {
+        /// The delivery's repository, as its payload gives it.
+        repository: String,
+    },
     /// The store failed permanently, or still failed when the retries ran out.
     #[error("the watch log store failed")]
     Store(#[source] E),
@@ -64,7 +78,9 @@ impl<S: WatchLog> Ingest<S> {
 
     /// Stores the delivery `delivery` of `event` with the verified raw `body`, received at `at`.
     ///
-    /// It normalises once, then appends, retrying a [`StoreFailure::Retry`] error every
+    /// It normalises once, then resolves the event's repository through the senders' routes: an
+    /// unknown one gives [`IngestError::Unrouted`] and stores nothing, and an empty or resolved
+    /// one goes on to the append. It appends, retrying a [`StoreFailure::Retry`] error every
     /// [`APPEND_RETRY_INTERVAL`] for up to [`APPEND_RETRY_FOR`]. `deadline` is the drain
     /// deadline of a stop, `None` before it: each try and each wait races it, and when it wins
     /// the result is [`IngestError::Undrained`]. A dropped append either never committed, and
@@ -80,6 +96,16 @@ impl<S: WatchLog> Ingest<S> {
     ) -> Result<AppendOutcome, IngestError<S::Error>> {
         let normalised =
             normalise(delivery, event, body, &self.senders).map_err(IngestError::Payload)?;
+        let repository = normalised
+            .event
+            .subject
+            .as_ref()
+            .map_or("", |subject| subject.repository.as_str());
+        if self.senders.routes().route(Host::Github, repository) == Route::Unknown {
+            return Err(IngestError::Unrouted {
+                repository: repository.to_owned(),
+            });
+        }
         let give_up = Instant::now() + APPEND_RETRY_FOR;
         loop {
             let attempt = self.store.append(

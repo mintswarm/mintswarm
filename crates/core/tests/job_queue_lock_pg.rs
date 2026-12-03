@@ -64,8 +64,7 @@ async fn setup(pool_size: usize) -> (TestDatabase, PgJobQueue, Client) {
     admin
         .execute(
             "INSERT INTO mintswarm.projects \
-             (project_id, repo, host, installation_id, weight, row_version) \
-             VALUES ($1, 'o/r', 'github.com', 1, 1, 1)",
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
             &[&PROJECT],
         )
         .await

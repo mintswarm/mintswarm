@@ -1,6 +1,6 @@
 //! `Ingest` and `follow_head` over `MemoryWatchLog` and a scripted store, under paused tokio
-//! time: sender classes, the head that only moves forward, append retries, the drain deadline
-//! and a recreated store.
+//! time: sender classes, routing by repository, the head that only moves forward, append
+//! retries, the drain deadline and a recreated store.
 
 #![cfg(test)]
 
@@ -9,10 +9,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_config::Trust;
+use mintswarm_core::projects::ProjectRoutes;
+use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
     APPEND_RETRY_FOR, AppendOutcome, Cursor, Filter, Ingest, IngestError, MemoryWatchLog, Page,
     ProjectSenders, Pruned, Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, follow_head,
 };
+use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
 use mintswarm_proto::watch::v1::{ActorClass, WatchEvent, WatchFilter};
 use serde_json::json;
@@ -126,13 +129,20 @@ fn senders() -> Senders {
     Senders::new(&Trust::default(), vec![Login(KEEPER.to_owned())])
 }
 
+/// The routes of one project whose code repository and tracker are `owner/name`, the repository
+/// of every [`body`].
+fn routes() -> ProjectRoutes {
+    ProjectRoutes::new(&[record("project", &[("owner/name", "main")], "owner/name")])
+        .expect("one project")
+}
+
 /// A head watch and the ingest over `store` that moves it.
 fn ingest<S: WatchLog>(store: &Arc<S>) -> (Ingest<S>, watch::Receiver<Option<Cursor>>) {
     let (head, watched) = watch::channel(None);
     let ingest = Ingest::new(
         Arc::clone(store),
         Arc::new(head),
-        ProjectSenders::new(senders()),
+        ProjectSenders::new(senders(), routes()),
     );
     (ingest, watched)
 }
@@ -219,7 +229,7 @@ async fn a_duplicate_leaves_the_head_and_the_head_never_moves_back() {
     let ingest = Ingest::new(
         Arc::clone(&store),
         Arc::clone(&head),
-        ProjectSenders::new(senders()),
+        ProjectSenders::new(senders(), routes()),
     );
 
     let Ok(AppendOutcome::Appended(first)) = deliver(&ingest, "d-1", None).await else {
@@ -366,5 +376,106 @@ async fn follow_head_returns_a_recreated_error() {
     assert!(
         matches!(ended, Err(Scripted(StoreFailure::Recreated))),
         "{ended:?}"
+    );
+}
+
+/// Project `widgets`: code repository `acme/widgets`, tracker `acme/issues`, and its settings
+/// location on `acme/settings`, which is neither.
+fn widgets() -> ProjectRecord {
+    let mut parts = parts("widgets", &[("acme/widgets", "main")], "acme/issues");
+    parts.settings.repository = "acme/settings".to_owned();
+    ProjectRecord::new(parts).expect("a valid record")
+}
+
+/// An `issue_comment` body on `repository` sent by the user `login`.
+fn body_on(repository: &str, login: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "action": "created",
+        "sender": { "login": login, "type": "User" },
+        "repository": { "full_name": repository },
+    }))
+    .expect("the body serialises")
+}
+
+/// Ingest over `store` with the routes of [`widgets`], whose trust names `alice`.
+fn widgets_ingest(store: &Arc<MemoryWatchLog>) -> Ingest<MemoryWatchLog> {
+    let record = widgets();
+    let senders = ProjectSenders::new(
+        senders(),
+        ProjectRoutes::new(std::slice::from_ref(&record)).expect("one project"),
+    );
+    let trust = Trust {
+        authors: vec![Login("alice".to_owned())],
+        ..Trust::default()
+    };
+    senders.set(record.id(), &trust);
+    let (head, _) = watch::channel(None);
+    Ingest::new(Arc::clone(store), Arc::new(head), senders)
+}
+
+#[tokio::test]
+async fn an_event_from_a_location_repository_routes_to_its_project() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let ingest = widgets_ingest(&store);
+    let outcome = ingest
+        .ingest(
+            "d-1",
+            "issue_comment",
+            body_on("Acme/Settings", "alice"),
+            SystemTime::now(),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
+    );
+    let page = store
+        .read_after(None, &webhooks(), 10, false)
+        .await
+        .expect("the store reads");
+    let classes: Vec<i32> = page
+        .events
+        .iter()
+        .map(|event| event.actor.as_ref().expect("an actor").class)
+        .collect();
+    assert_eq!(
+        classes,
+        [i32::from(ActorClass::Maintainer)],
+        "classed by the project's trust"
+    );
+}
+
+#[tokio::test]
+async fn an_event_from_an_unknown_repository_is_refused_and_not_stored() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let ingest = widgets_ingest(&store);
+    let outcome = ingest
+        .ingest(
+            "d-1",
+            "issue_comment",
+            body_on("acme/unknown", "alice"),
+            SystemTime::now(),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(&outcome, Err(IngestError::Unrouted { repository }) if repository == "acme/unknown"),
+        "{outcome:?}"
+    );
+    assert_eq!(store.head().await.expect("the store reads"), None);
+}
+
+#[tokio::test]
+async fn an_event_without_a_repository_is_stored() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let ingest = widgets_ingest(&store);
+    let ping = serde_json::to_vec(&json!({ "zen": "Keep it simple." })).expect("serialises");
+    let outcome = ingest
+        .ingest("d-1", "ping", ping, SystemTime::now(), None)
+        .await;
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
     );
 }

@@ -5,7 +5,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::artefact::ArtefactKind;
-use crate::facts::catalogue::Tokens;
 use crate::ids::{AttemptId, IssueNumber, JobId, RevId};
 use crate::question::{Question, QuestionViolation, repeated};
 
@@ -221,7 +220,6 @@ pub struct Limit {
 /// Usage of an attempt, normalised into #3's shape.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
-    pub tokens: Tokens,
     pub cost: Option<Cost>,
     pub limits: Vec<Limit>,
     /// Where the figures come from, for example the harness's stream.
