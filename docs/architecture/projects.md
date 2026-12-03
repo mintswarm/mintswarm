@@ -1,6 +1,6 @@
 # The project record
 
-A project is what the plane serves: one or more code repositories, the trackers its work lives on, the hosting App installations they use, where its factory definitions and settings are kept, its memory store and its decision tracker. This document describes the record, the tables that keep it, how `mintswarm.yaml` is reconciled into them, and how an event's repository is routed to its project. The design is in [#892](https://github.com/mintswarm/mintswarm/issues/892), §4, with the trackers' targets and mappings and the App roles in [#900](https://github.com/mintswarm/mintswarm/issues/900), §5.
+A project is what the plane serves: one or more code repositories, the trackers its work lives on, the hosting App installations they use, where its factory definitions and settings are kept, its memory store and its decision tracker. This document describes the record, the tables that keep it, how `mintswarm.yaml` is reconciled into them, and how an event's repository is routed to its project. The design is in [#892](https://github.com/mintswarm/mintswarm/issues/892), §4, with the trackers' targets and mappings and the App roles in [#900](https://github.com/mintswarm/mintswarm/issues/900), §5. The trackers' roles, their mapping documents and where those are read are described in [The project's trackers](project-trackers.md).
 
 ## Where it lives
 
