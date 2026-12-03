@@ -4,8 +4,9 @@
 //!
 //! It also generates the eight vendored OTLP packages under `api/proto/opentelemetry/`:
 //! `opentelemetry.proto.{common,resource,trace,logs,metrics}.v1` and
-//! `opentelemetry.proto.collector.{trace,logs,metrics}.v1`, at [`opentelemetry`]. Only
-//! [`otlp`] uses them.
+//! `opentelemetry.proto.collector.{trace,logs,metrics}.v1`, at [`opentelemetry`]. The
+//! runner protocol's `Facts` and `Telemetry` carry their export requests, and [`otlp`]
+//! encodes and decodes them.
 //!
 //! `build.rs` compiles every `.proto` there into `OUT_DIR`; nothing generated
 //! is committed. The messages carry prost's binary encoding; their proto3 JSON
@@ -17,92 +18,99 @@
 /// they are the same types that [`json`] serialises.
 pub use prost_reflect::prost_types;
 
-/// The `mintswarm.common.v1` package.
-pub mod common {
-    /// Version 1 of the types the other packages share: `Secret`
-    /// (`secret.proto`), which `runner::v1` and `auth::v1` hold.
-    pub mod v1 {
-        tonic::include_proto!("mintswarm.common.v1");
+/// The `mintswarm.*` packages, mounted at their package path so the generated
+/// paths to the OTLP packages resolve; each is re-exported at the crate root.
+mod mintswarm {
+    /// The `mintswarm.common.v1` package.
+    pub mod common {
+        /// Version 1 of the types the other packages share: `Secret`
+        /// (`secret.proto`), which `runner::v1` and `auth::v1` hold.
+        pub mod v1 {
+            tonic::include_proto!("mintswarm.common.v1");
 
-        /// Prints `Secret(<redacted>)`, never the value (the runner protocol
-        /// design on #156, §9.5).
-        ///
-        /// `build.rs` skips prost's derived `Debug` for `Secret`, so every
-        /// message that contains one redacts it through its own derived
-        /// `Debug`.
-        impl std::fmt::Debug for Secret {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("Secret(<redacted>)")
+            /// Prints `Secret(<redacted>)`, never the value (the runner protocol
+            /// design on #156, §9.5).
+            ///
+            /// `build.rs` skips prost's derived `Debug` for `Secret`, so every
+            /// message that contains one redacts it through its own derived
+            /// `Debug`.
+            impl std::fmt::Debug for Secret {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("Secret(<redacted>)")
+                }
             }
+        }
+    }
+
+    /// The `mintswarm.runner.v1` package.
+    pub mod runner {
+        /// Version 1 of the runner protocol: `RunnerService` and its messages
+        /// (`runner.proto`), with the generated tonic client and server; the
+        /// `Connect` stream's envelopes, `ConnectRequest` and `ConnectResponse`,
+        /// and the messages they carry (`connect.proto`); `StepKind`
+        /// (`steps.proto`); the runner events, `RunnerEvent` and `EventBatch`
+        /// (`events.proto`); and the artefact kinds, `ArtefactKind` and the
+        /// `ArtefactClass` of its `artefact_class` value option (`artefact.proto`),
+        /// from which `mintswarm-domain` generates its own `ArtefactKind`. Its
+        /// secrets are `common::v1::Secret`.
+        ///
+        /// The client has no `connect(dst)` constructor, since it would clash
+        /// with the `Connect` RPC's method: build one with
+        /// `RunnerServiceClient::new(channel)`.
+        pub mod v1 {
+            tonic::include_proto!("mintswarm.runner.v1");
+        }
+    }
+
+    /// The `mintswarm.job.v1` package.
+    pub mod job {
+        /// Version 1 of the job vocabulary: `WorkItemKind`, `JobState`, `Event`,
+        /// `EscalationCause`, `AssignReason`, `JobKind`, `InteractionKind`,
+        /// `Executor`, `JobStatus` and `BlockReason` (`job.proto`).
+        ///
+        /// `Event` is a generic name; use it qualified, as `job::v1::Event`.
+        pub mod v1 {
+            tonic::include_proto!("mintswarm.job.v1");
+        }
+    }
+
+    /// The `mintswarm.watch.v1` package.
+    pub mod watch {
+        /// Version 1 of the watch protocol: `WatchService`, with the generated
+        /// tonic client and server, the `WatchEvent` envelope, the `WatchFilter`
+        /// and the stream's marks (`watch.proto`); the `github.webhook` body,
+        /// `GitHubWebhook`, with `IssueDependency` and `UntrustedText`
+        /// (`github.proto`); and `ItemRef`, which both use (`common.proto`).
+        ///
+        /// Like every client in this crate, the client has no `connect(dst)`
+        /// constructor: build one with `WatchServiceClient::new(channel)`.
+        pub mod v1 {
+            tonic::include_proto!("mintswarm.watch.v1");
+        }
+    }
+
+    /// The `mintswarm.auth.v1` package.
+    pub mod auth {
+        /// Version 1 of the authentication contract (design #634, §13): the
+        /// availability types, `ActionAvailability` with `ActionKind`,
+        /// `AvailabilityState` and `AvailabilityReason` (`availability.proto`);
+        /// and `AuthService`, its messages, `ClientKind` and `LinkState`
+        /// (`auth.proto`), with the generated tonic client and server. Its
+        /// secrets are `common::v1::Secret`.
+        ///
+        /// Like every client in this crate, the client has no `connect(dst)`
+        /// constructor: build one with `AuthServiceClient::new(channel)`.
+        pub mod v1 {
+            tonic::include_proto!("mintswarm.auth.v1");
         }
     }
 }
 
-/// The `mintswarm.runner.v1` package.
-pub mod runner {
-    /// Version 1 of the runner protocol: `RunnerService` and its messages
-    /// (`runner.proto`), with the generated tonic client and server; the
-    /// `Connect` stream's envelopes, `ConnectRequest` and `ConnectResponse`,
-    /// and the messages they carry (`connect.proto`); `StepKind`
-    /// (`steps.proto`); the runner events, `RunnerEvent` and `EventBatch`
-    /// (`events.proto`); and the artefact kinds, `ArtefactKind` and the
-    /// `ArtefactClass` of its `artefact_class` value option (`artefact.proto`),
-    /// from which `mintswarm-domain` generates its own `ArtefactKind`. Its
-    /// secrets are `common::v1::Secret`.
-    ///
-    /// The client has no `connect(dst)` constructor, since it would clash
-    /// with the `Connect` RPC's method: build one with
-    /// `RunnerServiceClient::new(channel)`.
-    pub mod v1 {
-        tonic::include_proto!("mintswarm.runner.v1");
-    }
-}
-
-/// The `mintswarm.job.v1` package.
-pub mod job {
-    /// Version 1 of the job vocabulary: `WorkItemKind`, `JobState`, `Event`,
-    /// `EscalationCause`, `AssignReason`, `JobKind`, `InteractionKind`,
-    /// `Executor`, `JobStatus` and `BlockReason` (`job.proto`).
-    ///
-    /// `Event` is a generic name; use it qualified, as `job::v1::Event`.
-    pub mod v1 {
-        tonic::include_proto!("mintswarm.job.v1");
-    }
-}
-
-/// The `mintswarm.watch.v1` package.
-pub mod watch {
-    /// Version 1 of the watch protocol: `WatchService`, with the generated
-    /// tonic client and server, the `WatchEvent` envelope, the `WatchFilter`
-    /// and the stream's marks (`watch.proto`); the `github.webhook` body,
-    /// `GitHubWebhook`, with `IssueDependency` and `UntrustedText`
-    /// (`github.proto`); and `ItemRef`, which both use (`common.proto`).
-    ///
-    /// Like every client in this crate, the client has no `connect(dst)`
-    /// constructor: build one with `WatchServiceClient::new(channel)`.
-    pub mod v1 {
-        tonic::include_proto!("mintswarm.watch.v1");
-    }
-}
-
-/// The `mintswarm.auth.v1` package.
-pub mod auth {
-    /// Version 1 of the authentication contract (design #634, §13): the
-    /// availability types, `ActionAvailability` with `ActionKind`,
-    /// `AvailabilityState` and `AvailabilityReason` (`availability.proto`);
-    /// and `AuthService`, its messages, `ClientKind` and `LinkState`
-    /// (`auth.proto`), with the generated tonic client and server. Its
-    /// secrets are `common::v1::Secret`.
-    ///
-    /// Like every client in this crate, the client has no `connect(dst)`
-    /// constructor: build one with `AuthServiceClient::new(channel)`.
-    pub mod v1 {
-        tonic::include_proto!("mintswarm.auth.v1");
-    }
-}
+pub use mintswarm::{auth, common, job, runner, watch};
 
 /// The vendored OTLP packages, `opentelemetry.proto.*`, mounted at their package path so the
-/// generated cross-package paths resolve. Only [`otlp`] uses them; no other crate names them.
+/// generated cross-package paths resolve. `runner::v1` holds their export requests in `Facts`
+/// and `Telemetry`, and [`otlp`] encodes and decodes them.
 pub mod opentelemetry {
     /// The `opentelemetry.proto` packages.
     pub mod proto {

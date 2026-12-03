@@ -1,6 +1,8 @@
 //! Drives the health routes of `serve` in-process, its refusal of a listen address that is
-//! not loopback, and its watch: `serve::routes` served by axum and `serve::host` over a
-//! `MemoryWatchLog` or a scripted store, each on its own loopback socket, with a gRPC client.
+//! not loopback or of projects sharing a repository, and its watch: `serve::routes` served by
+//! axum and `serve::host` over a `MemoryWatchLog` or a scripted store, each on its own loopback
+//! socket, with a gRPC client. With `--features pg-tests`, the built binary's `serve` reconciles
+//! a `mintswarm.yaml` in the project record's shape into a test database.
 
 use std::future::IntoFuture;
 use std::net::SocketAddr;
@@ -10,16 +12,17 @@ use std::time::{Duration, SystemTime};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
-use mintswarm_config::{Host, ProjectEntry, load_plane_config};
+use mintswarm_config::load_plane_config;
 use mintswarm_core::plane::Readiness;
+use mintswarm_core::projects::ProjectRoutes;
+use mintswarm_core::testing::project::record;
 use mintswarm_core::watch::{
     AppendOutcome, BEE_CONFIG_VAR, Cursor, Filter, KEEPER_CONFIG_VAR, MemoryWatchLog, Page,
     ProjectAdmission, ProjectSenders, Pruned, Retention, SenderClasses, Senders, StoreFailure,
     WEBHOOK_KIND, WatchLog,
 };
-use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
-use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{AppConfig, KeyStoreEnv};
 use mintswarm_proto::watch::v1::ActorClass;
 use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
@@ -208,6 +211,15 @@ struct Plane {
 }
 
 async fn plane<S: WatchLog + 'static>(store: Arc<S>, limits: Limits) -> Plane {
+    routed_plane(store, limits, ProjectRoutes::default()).await
+}
+
+/// [`plane`], routing deliveries with `routes`.
+async fn routed_plane<S: WatchLog + 'static>(
+    store: Arc<S>,
+    limits: Limits,
+    project_routes: ProjectRoutes,
+) -> Plane {
     let (receiver, deliveries) = Receiver::channel(secret(), limits);
     let webhook_listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -222,7 +234,7 @@ async fn plane<S: WatchLog + 'static>(store: Arc<S>, limits: Limits) -> Plane {
     let reports = Reports::default();
     let host = tokio::spawn(host(
         store,
-        ProjectSenders::new(Senders::default()),
+        ProjectSenders::new(Senders::default(), project_routes),
         deliveries,
         watch_listener,
         retention(),
@@ -240,6 +252,18 @@ async fn plane<S: WatchLog + 'static>(store: Arc<S>, limits: Limits) -> Plane {
 /// Posts a delivery over TCP to `path` with `signature`, and gives the status code.
 async fn post(addr: SocketAddr, path: &str, delivery: &str, signature: &str) -> u16 {
     let body = br#"{"action":"opened","sender":{"login":"someone","type":"User"}}"#;
+    post_body(addr, path, delivery, body, signature).await
+}
+
+/// Posts the `issues` delivery `delivery` with `body` over TCP to `path` with `signature`, and
+/// gives the status code.
+async fn post_body(
+    addr: SocketAddr,
+    path: &str,
+    delivery: &str,
+    body: &[u8],
+    signature: &str,
+) -> u16 {
     let mut stream = TcpStream::connect(addr)
         .await
         .expect("the receiver accepts");
@@ -506,7 +530,7 @@ async fn a_close_before_the_store_opens_reports_the_queue_as_undrained() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let task = tokio::spawn(host_when_open(
         std::future::pending::<MemoryWatchLog>(),
-        ProjectSenders::new(Senders::default()),
+        ProjectSenders::new(Senders::default(), ProjectRoutes::default()),
         deliveries,
         listener,
         retention(),
@@ -546,15 +570,10 @@ fn app_config(app_id: u64, slug: &str) -> String {
     )
 }
 
-fn project(id: &str) -> ProjectEntry {
-    ProjectEntry {
-        project_id: ProjectId(id.to_owned()),
-        repo: format!("acme/{id}"),
-        host: Host::Github,
-        installation_id: 1,
-        weight: 1,
-        work_branch: BranchName("trunk".to_owned()),
-    }
+/// Project `id` whose one code repository, `acme/<id>`, has the work branch `trunk`.
+fn project(id: &str) -> ProjectRecord {
+    let repository = format!("acme/{id}");
+    record(id, &[(&repository, "trunk")], &repository)
 }
 
 /// A loopback API base whose port was bound and then closed, so nothing answers it.
@@ -574,15 +593,19 @@ fn trust_with(
         .iter()
         .map(|(name, path)| ((*name).to_owned(), path.as_os_str().to_owned()))
         .collect();
-    let senders = ProjectSenders::new(Senders::new(
-        &mintswarm_config::Trust::default(),
-        vec![Login("plane[bot]".to_owned())],
-    ));
+    let projects = [project("widgets"), project("gadgets")];
+    let senders = ProjectSenders::new(
+        Senders::new(
+            &mintswarm_config::Trust::default(),
+            vec![Login("plane[bot]".to_owned())],
+        ),
+        ProjectRoutes::new(&projects).expect("no repository is shared"),
+    );
     let reports = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&reports);
     let loops = spawn_trust(
         &closed_api_base(),
-        &[project("widgets"), project("gadgets")],
+        &projects,
         &senders,
         &ProjectAdmission::default(),
         move |name| {
@@ -663,4 +686,363 @@ async fn a_keeper_config_of_its_own_starts_one_loop_per_project() {
     assert_eq!(loops.len(), 2);
     loops.abort_all();
     while loops.join_next().await.is_some() {}
+}
+
+/// A signed `issues` delivery body on `repository`.
+fn on_repository(repository: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "action": "opened",
+        "sender": { "login": "someone", "type": "User" },
+        "repository": { "full_name": repository },
+    }))
+    .expect("the body serialises")
+}
+
+/// The dropped deliveries among `reports`, as their report lines.
+fn dropped(reports: &Reports) -> Vec<String> {
+    reports
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|report| matches!(report, Report::Dropped { .. }))
+        .map(Report::line)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_delivery_from_an_unknown_repository_is_reported_and_not_stored() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let routes = ProjectRoutes::new(&[project("widgets")]).expect("one project");
+    let plane = routed_plane(Arc::clone(&store), Limits::default(), routes).await;
+    let mut stream = subscribe(plane.watch).await;
+    for (delivery, repository) in [("d-1", "acme/unknown"), ("d-2", "acme/widgets")] {
+        let body = on_repository(repository);
+        let signed = signature(&body);
+        assert_eq!(
+            post_body(
+                plane.webhook,
+                "/github/webhook/keeper",
+                delivery,
+                &body,
+                &signed
+            )
+            .await,
+            202
+        );
+    }
+    let event = next_event(&mut stream).await;
+    assert_eq!(
+        delivery_of(&event),
+        "d-2",
+        "only the routed delivery is stored"
+    );
+    let page = store
+        .read_after(
+            None,
+            &Filter::new(WatchFilter {
+                kinds: vec![WEBHOOK_KIND.to_owned()],
+                ..WatchFilter::default()
+            })
+            .expect("a filter"),
+            10,
+            false,
+        )
+        .await
+        .expect("the store reads");
+    assert_eq!(page.events.len(), 1);
+
+    let lines = dropped(&plane.reports);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let mut line: serde_json::Value = serde_json::from_str(&lines[0]).expect("JSON");
+    let received = line
+        .as_object_mut()
+        .and_then(|object| object.remove("received_at"))
+        .expect("a received_at key");
+    assert!(received.is_string(), "{line}");
+    assert_eq!(
+        line,
+        serde_json::json!({
+            "dropped": "unknown_repository",
+            "repository": "acme/unknown",
+            "app": "keeper",
+            "delivery": "d-1",
+            "event": "issues",
+        })
+    );
+    assert!(undrained(&plane.reports).is_empty());
+}
+
+#[tokio::test]
+async fn run_refuses_projects_that_share_a_repository_before_binding() {
+    let entry = |id: &str| {
+        format!(
+            "  - project_id: {id}
+    repositories:
+      - repo_key: shared
+        repo: acme/shared
+        work_branch: main
+    trackers:
+      - tracker_key: {id}
+        repo: acme/{id}
+        mapping: default
+    locations:
+      definitions:
+        repo: acme/{id}
+        ref: main
+        path: .mintswarm
+      settings:
+        repo: acme/{id}
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: {id}
+"
+        )
+    };
+    let text = format!(
+        "listen: 127.0.0.1:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\nprojects:\n{}{}",
+        entry("widgets"),
+        entry("gadgets")
+    );
+    let config = load_plane_config(&text, |_| None).expect("each entry is valid on its own");
+    let settings = ServeSettings {
+        watch_listen: "127.0.0.1:0".parse().expect("an address"),
+        retention: retention(),
+        secret: SecretSource::Env {
+            var: "MSW_TEST_UNSET_SECRET".to_owned(),
+        },
+        limits: Limits::default(),
+        self_logins: Vec::new(),
+    };
+    let result = run(config, settings, std::future::pending()).await;
+    let Err(ServeError::Projects(shared)) = &result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(
+        (shared.first.0.as_str(), shared.second.0.as_str()),
+        ("widgets", "gadgets")
+    );
+}
+
+#[cfg(feature = "pg-tests")]
+mod pg_tests {
+    use std::net::SocketAddr;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
+
+    use mintswarm_core::testing::pg;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_postgres::config::Host;
+    use tokio_postgres::{Config, NoTls};
+
+    const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-server");
+
+    /// How long `serve` may take to report ready.
+    const READY_WITHIN: Duration = Duration::from_secs(30);
+
+    /// A `serve` child, killed when dropped, and the thread that collects its stderr.
+    struct Serving {
+        child: Child,
+        stderr: Option<std::thread::JoinHandle<String>>,
+    }
+
+    impl Serving {
+        /// Spawns `command`, its stderr piped and drained by a thread so that it never blocks.
+        fn spawn(command: &mut Command) -> Self {
+            let mut child = command
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("serve starts");
+            let mut pipe = child.stderr.take().expect("stderr is piped");
+            let stderr = std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
+                text
+            });
+            Self {
+                child,
+                stderr: Some(stderr),
+            }
+        }
+
+        /// The exit status and stderr when the child has exited, or `None` while it runs.
+        fn exited(&mut self) -> Option<(ExitStatus, String)> {
+            let status = self.child.try_wait().expect("the child's status is read")?;
+            Some((status, self.stderr()))
+        }
+
+        /// Kills the child and returns what it wrote to stderr.
+        fn kill(&mut self) -> String {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.stderr()
+        }
+
+        /// All the child's stderr, once it has exited.
+        fn stderr(&mut self) -> String {
+            self.stderr
+                .take()
+                .map(|thread| thread.join().unwrap_or_default())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for Serving {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// A loopback port nothing listens on.
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        listener.local_addr().expect("bound").port()
+    }
+
+    /// `config` as a key-value connection string, every value quoted.
+    fn connection_string(config: &Config) -> String {
+        let quote = |value: &str| format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"));
+        let mut parts = Vec::new();
+        for host in config.get_hosts() {
+            let host = match host {
+                Host::Tcp(name) => name.clone(),
+                Host::Unix(path) => path.display().to_string(),
+            };
+            parts.push(format!("host={}", quote(&host)));
+        }
+        for port in config.get_ports() {
+            parts.push(format!("port={port}"));
+        }
+        if let Some(user) = config.get_user() {
+            parts.push(format!("user={}", quote(user)));
+        }
+        if let Some(password) = config.get_password() {
+            let password = std::str::from_utf8(password).expect("a UTF-8 password");
+            parts.push(format!("password={}", quote(password)));
+        }
+        if let Some(dbname) = config.get_dbname() {
+            parts.push(format!("dbname={}", quote(dbname)));
+        }
+        parts.join(" ")
+    }
+
+    /// The status of `GET <path>` on `addr`, or `None` when nothing answers.
+    async fn status(addr: SocketAddr, path: &str) -> Option<u16> {
+        let mut stream = TcpStream::connect(addr).await.ok()?;
+        let request = format!("GET {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.ok()?;
+        String::from_utf8_lossy(&response)
+            .split(' ')
+            .nth(1)?
+            .parse()
+            .ok()
+    }
+
+    #[tokio::test]
+    async fn serve_reconciles_a_mintswarm_yaml_in_the_project_record_shape() {
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let text = format!(
+            "listen: {listen}
+database:
+  url: \"{url}\"
+github_status:
+  endpoint: http://127.0.0.1:{closed}/components.json
+projects:
+  - project_id: widgets
+    repositories:
+      - repo_key: acme--widgets
+        repo: acme/widgets
+        work_branch: main
+      - repo_key: acme--widgets-cli
+        repo: acme/widgets-cli
+        work_branch: trunk
+    trackers:
+      - tracker_key: acme--widgets
+        repo: acme/widgets
+        mapping: default
+    locations:
+      definitions:
+        repo: acme/widgets
+        ref: main
+        path: .mintswarm
+      settings:
+        repo: acme/settings
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: acme--widgets
+",
+            url = connection_string(db.config()).replace('"', "\\\""),
+            closed = free_port(),
+        );
+        let config = dir.path().join("mintswarm.yaml");
+        std::fs::write(&config, text).expect("the settings are written");
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(dir.path())
+            .args(["serve", "--watch-listen", "127.0.0.1:0", "--config"])
+            .arg(&config)
+            .env("HOME", dir.path())
+            .env("MSW_KEEPER_CONFIG", dir.path().join("absent-keeper.json"))
+            .env("MSW_APP_CONFIG", dir.path().join("absent-bee.json"))
+            .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        for name in [
+            "MINTSWARM_LISTEN",
+            "MINTSWARM_LISTEN_FILE",
+            "MINTSWARM_DATABASE_URL",
+            "MINTSWARM_DATABASE_URL_FILE",
+            "MINTSWARM_DATABASE_PASSWORD",
+            "MINTSWARM_DATABASE_PASSWORD_FILE",
+        ] {
+            command.env_remove(name);
+        }
+        let mut serving = Serving::spawn(&mut command);
+
+        let started = Instant::now();
+        loop {
+            if status(listen, "/readyz").await == Some(200) {
+                break;
+            }
+            if let Some((status, stderr)) = serving.exited() {
+                panic!("serve exited with {status} before it was ready; stderr:\n{stderr}");
+            }
+            if started.elapsed() >= READY_WITHIN {
+                let stderr = serving.kill();
+                panic!("serve is not ready within {READY_WITHIN:?}; stderr:\n{stderr}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let (client, connection) = db
+            .config()
+            .connect(NoTls)
+            .await
+            .expect("the test database accepts connections");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut counts = Vec::new();
+        for table in ["projects", "project_repositories", "project_trackers"] {
+            let count: i64 = client
+                .query_one(&format!("SELECT count(*) FROM mintswarm.{table}"), &[])
+                .await
+                .expect("the table reads")
+                .get(0);
+            counts.push((table, count));
+        }
+        assert_eq!(
+            counts,
+            [
+                ("projects", 1),
+                ("project_repositories", 2),
+                ("project_trackers", 1)
+            ]
+        );
+    }
 }

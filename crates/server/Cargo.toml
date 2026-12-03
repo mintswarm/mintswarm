@@ -8,6 +8,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Tests against short-lived Postgres instances, through `mintswarm_core::testing::pg`; enabled
+# only explicitly, as in mintswarm-core.
+pg-tests = ["mintswarm-core/pg-tests"]
+
 [lib]
 path = "src/lib.rs"
 
@@ -35,6 +40,7 @@ mintswarm-github = { path = "../github", features = ["test-fixtures"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "io-util", "test-util"] }
+tokio-postgres = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tower = { workspace = true }

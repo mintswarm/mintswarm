@@ -1,5 +1,6 @@
 //! Each project's admission settings, read from `.mintswarm/config.yaml` at the head of its work
-//! branch, through the keeper App (design 5.3, 6.2): its trust (`tracker.ingest`), with the
+//! branch, through the keeper App (design 5.3, 6.2). A project's work branch is that of its first
+//! code repository, as its record gives it. The settings are its trust (`tracker.ingest`), with the
 //! trusted authors its events' senders are classed by, its [`Kinds`] (`tracker.kinds`), its
 //! de-admission grace (`pipeline.deadmission_grace_seconds`) and the commit they were read at.
 //!
@@ -29,7 +30,7 @@ use std::time::Duration;
 
 use mintswarm_config::{Trust, load_repo_config};
 use mintswarm_domain::hosting::{RepoReadError, RepoReads};
-use mintswarm_domain::ids::RevId;
+use mintswarm_domain::ids::{ProjectId, RevId};
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
@@ -317,32 +318,32 @@ pub enum AdmissionLookup {
     Loaded(Arc<AdmissionSettings>),
 }
 
-/// Each project's loaded admission settings, keyed by repository; shared by the trust loops
-/// that set them and whatever judges admission. A clone is a handle on the same table.
+/// Each project's loaded admission settings, keyed by project; shared by the trust loops that
+/// set them and whatever judges admission. A clone is a handle on the same table.
 ///
 /// Unlike [`ProjectSenders`], it has no fallback: a project with no entry is
 /// [`AdmissionLookup::NotLoaded`].
 #[derive(Debug, Clone, Default)]
 pub struct ProjectAdmission {
-    projects: Arc<RwLock<HashMap<String, Arc<AdmissionSettings>>>>,
+    projects: Arc<RwLock<HashMap<ProjectId, Arc<AdmissionSettings>>>>,
 }
 
 impl ProjectAdmission {
-    /// Sets the settings of `repository` (`owner/name`, in any case), replacing any earlier entry.
-    pub fn set(&self, repository: &str, settings: AdmissionSettings) {
+    /// Sets the settings of `project`, replacing any earlier entry.
+    pub fn set(&self, project: &ProjectId, settings: AdmissionSettings) {
         // A writer only inserts one entry, so a poisoned table is still consistent.
         self.projects
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(repository.to_ascii_lowercase(), Arc::new(settings));
+            .insert(project.clone(), Arc::new(settings));
     }
 
-    /// The settings of `repository` (`owner/name`), compared ASCII case-insensitively.
-    pub fn get(&self, repository: &str) -> AdmissionLookup {
+    /// The settings of `project`.
+    pub fn get(&self, project: &ProjectId) -> AdmissionLookup {
         self.projects
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&repository.to_ascii_lowercase())
+            .get(project)
             .map_or(AdmissionLookup::NotLoaded, |settings| {
                 AdmissionLookup::Loaded(Arc::clone(settings))
             })
@@ -366,7 +367,7 @@ pub enum TrustReport {
     },
 }
 
-/// Loads `source` until it succeeds, then sets `repository`'s entry in `senders` from the loaded
+/// Loads `source` until it succeeds, then sets `project`'s entry in `senders` from the loaded
 /// trust and its entry in `admission` to the loaded settings, and ends.
 ///
 /// After a failed try it waits [`TrustError::wait`]. It reports [`TrustReport::Failing`] only
@@ -374,7 +375,7 @@ pub enum TrustReport {
 /// success.
 pub async fn trust_loop(
     source: impl TrustSource,
-    repository: &str,
+    project: &ProjectId,
     senders: &ProjectSenders,
     admission: &ProjectAdmission,
     mut report: impl FnMut(TrustReport),
@@ -383,9 +384,9 @@ pub async fn trust_loop(
     loop {
         match source.load().await {
             Ok(settings) => {
-                senders.set(repository, &settings.trust);
+                senders.set(project, &settings.trust);
                 let authors = settings.trust.authors.len();
-                admission.set(repository, settings);
+                admission.set(project, settings);
                 report(TrustReport::Loaded { authors });
                 return;
             }
