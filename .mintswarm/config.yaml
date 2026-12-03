@@ -463,7 +463,9 @@ tenets:
         integration-tests-in-tests-dir: { strength: "must" }
     - pack: "@mintswarm/tenets:engineering"
       from: "git+https://github.com/mintswarm/tenets"
-      tag: "engineering/v0.1.0"
+      tag: "engineering/v0.1.1"
+      tenets:
+        comments-current-state: { strength: "must" }
     - pack: "@mintswarm/tenets:typescript"
       from: "git+https://github.com/mintswarm/tenets"
       tag: "typescript/v0.1.2"
