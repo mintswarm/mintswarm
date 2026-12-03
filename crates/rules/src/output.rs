@@ -18,9 +18,14 @@
 //! stage: the `artefact`, the `outputs` and a `failed` outcome's `reason`. The runner calls it
 //! after [`capture`].
 //!
+//! [`harvest`] reads the same transcripts for the run harvest: each message's model, times and
+//! usage, the tool uses and the declared phases, from which [`crate::run_facts`] builds a stage
+//! run's spans.
+//!
 //! Writing the files, the exit codes and the command line belong to the caller.
 
 mod block;
+pub mod harvest;
 mod pyjson;
 mod transcript;
 
