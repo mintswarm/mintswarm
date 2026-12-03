@@ -369,21 +369,26 @@ fn unknown_keys_are_refused() {
 }
 
 #[test]
-fn entering_plans_prepare_and_release() {
+fn entering_plans_pin_prepare_and_release() {
     let item = WorkItem::new(WorkItemKind::Plan);
     let planned = enter(item);
     let kinds: Vec<_> = planned.jobs.iter().map(|j| j.kind).collect();
     assert_eq!(
         kinds,
-        [Kind::Job(JobKind::Prepare), Kind::Job(JobKind::Release)]
+        [
+            Kind::Job(JobKind::Pin),
+            Kind::Job(JobKind::Prepare),
+            Kind::Job(JobKind::Release)
+        ]
     );
+    assert_eq!(planned.jobs[0].executor, Executor::Plane);
+    assert_eq!(planned.jobs[1].executor, Executor::Runner);
     assert_eq!(
         planned.edges,
-        [edge(
-            PlanEnd::Job(1),
-            PlanEnd::Job(0),
-            BlockReason::Pipeline
-        )]
+        [
+            edge(PlanEnd::Job(1), PlanEnd::Job(0), BlockReason::Pipeline),
+            edge(PlanEnd::Job(2), PlanEnd::Job(1), BlockReason::Pipeline),
+        ]
     );
     assert_eq!(planned.item, item);
     assert!(planned.effects.is_empty());
@@ -424,7 +429,8 @@ fn file_children_plans_children_and_edges() {
     for (child, filed) in planned.children.iter().zip(&children) {
         assert_eq!(child.issue, filed.issue);
         assert_eq!(child.kind, filed.kind);
-        assert_eq!(child.entry.kind, Kind::Job(JobKind::Prepare));
+        assert_eq!(child.entry.kind, Kind::Job(JobKind::Pin));
+        assert_eq!(child.prepare.kind, Kind::Job(JobKind::Prepare));
         assert_eq!(child.release.kind, Kind::Job(JobKind::Release));
     }
     let of_reason = |reason| {
@@ -460,13 +466,23 @@ fn file_children_plans_children_and_edges() {
             ),
         ]
     );
-    for i in 0..3 {
-        assert!(planned.edges.contains(&edge(
-            PlanEnd::ChildRelease(i),
-            PlanEnd::ChildEntry(i),
-            BlockReason::Pipeline
-        )));
-    }
+    assert_eq!(
+        of_reason(BlockReason::Pipeline),
+        (0..3)
+            .flat_map(|i| [
+                edge(
+                    PlanEnd::ChildPrepare(i),
+                    PlanEnd::ChildEntry(i),
+                    BlockReason::Pipeline
+                ),
+                edge(
+                    PlanEnd::ChildRelease(i),
+                    PlanEnd::ChildPrepare(i),
+                    BlockReason::Pipeline
+                ),
+            ])
+            .collect::<Vec<_>>()
+    );
     assert!(planned.jobs.is_empty());
 
     // A child that names itself is refused.
@@ -995,6 +1011,29 @@ fn exhaustion_plans_one_escalation_blocking_the_job() {
     // Not admitted: nothing.
     let planned = exhausted(analyse(), item, counters, false, &facts).unwrap();
     assert!(planned.jobs.is_empty());
+}
+
+#[test]
+fn an_exhausted_pin_plans_no_escalation() {
+    let facts = Facts::new(MAX_ROUNDS, Mode::Shadow, Mode::Shadow);
+    let item = WorkItem::new(WorkItemKind::Implementation);
+    let counters = JobCounters {
+        attempts: ATTEMPT_CAP,
+        gate_rounds: 0,
+    };
+    let planned = exhausted(Kind::Job(JobKind::Pin), item, counters, true, &facts).unwrap();
+    assert!(planned.jobs.is_empty());
+    assert!(planned.edges.is_empty());
+    assert!(planned.effects.is_empty());
+    assert_eq!(planned.row, None);
+    assert_eq!(planned.item, item);
+    // `pin` has no row of the pipeline table: its outcome is the executor's.
+    assert!(
+        table()
+            .iter()
+            .all(|row| row.from != Kind::Job(JobKind::Pin))
+    );
+    assert!(!JobKind::Pin.is_step() && !JobKind::Pin.is_stage());
 }
 
 #[test]

@@ -253,8 +253,7 @@ enum AssignReason {
 enum JobKind {
   // Not set; never sent.
   JOB_KIND_UNSPECIFIED = 0;
-  // Step `prepare`: pins the base commit and writes the inputs; a work item's
-  // entry job.
+  // Step `prepare`: writes the inputs at the pinned commits.
   JOB_KIND_PREPARE = 1;
   // Stage `analyse`.
   JOB_KIND_ANALYSE = 2;
@@ -343,6 +342,9 @@ enum JobKind {
   // deletes the runners offline for more than 14 days, then plans itself
   // again.
   JOB_KIND_PRUNE_RUNNERS = 37;
+  // The plane step that pins a work item's commits and reads its definitions
+  // and settings at them; a work item's entry job, ahead of `prepare`.
+  JOB_KIND_PIN = 38;
 }
 
 // The kind of an interaction job: a job that waits for a person, completed by

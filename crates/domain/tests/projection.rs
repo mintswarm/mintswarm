@@ -17,6 +17,7 @@ use KindProjection::{ByReviewRound, NotProjected, Release, Value};
 
 /// Step 1's table, written out kind by kind.
 const TABLE: &[(Kind, KindProjection)] = &[
+    (Kind::Job(JobKind::Pin), Value(PLANNING)),
     (Kind::Job(JobKind::Prepare), Value(PLANNING)),
     (Kind::Job(JobKind::Analyse), Value(PLANNING)),
     (Kind::Job(JobKind::Reclassify), Value(PLANNING)),
@@ -152,7 +153,7 @@ fn the_kind_table_covers_every_job_and_interaction_kind_exactly() {
         )
         .collect();
     assert_eq!(listed, all);
-    assert_eq!(TABLE.len(), 46);
+    assert_eq!(TABLE.len(), 47);
     for (kind, row) in TABLE {
         if let Value(value) = row {
             assert!(VALUES.contains(value), "{}", kind.as_str());
@@ -422,6 +423,71 @@ fn a_fresh_prepare_is_queued_and_a_started_one_planning() {
         ..job("p", j(JobKind::Prepare))
     };
     assert_eq!(project(&open(0, vec![retried], vec![])), PLANNING);
+}
+
+/// A work item as it enters work: `pin`, then `prepare`, then `release`, through `pipeline`
+/// edges.
+fn entered(pin: JobView) -> ItemView {
+    open(
+        0,
+        vec![
+            pin,
+            job("p", j(JobKind::Prepare)),
+            job("r", j(JobKind::Release)),
+        ],
+        vec![
+            edge("p", "n", BlockReason::Pipeline),
+            edge("r", "p", BlockReason::Pipeline),
+        ],
+    )
+}
+
+#[test]
+fn a_frontier_pin_is_queued() {
+    assert_eq!(project(&entered(job("n", j(JobKind::Pin)))), QUEUED);
+    assert_eq!(
+        project(&open(0, vec![job("n", j(JobKind::Pin))], vec![])),
+        QUEUED
+    );
+}
+
+#[test]
+fn a_failed_pin_with_attempts_stays_queued() {
+    assert_eq!(project(&entered(leased("n", j(JobKind::Pin)))), QUEUED);
+    let exhausted = JobView {
+        attempts: 7,
+        ..leased("n", j(JobKind::Pin))
+    };
+    assert_eq!(project(&entered(exhausted)), QUEUED);
+}
+
+#[test]
+fn a_pin_held_only_by_blocked_by_edges_is_blocked() {
+    let mut view = entered(job("n", j(JobKind::Pin)));
+    if let Some(item) = view.item.as_mut() {
+        item.edges.push(edge("n", "x1", BlockReason::BlockedBy));
+    }
+    assert_eq!(project(&view), BLOCKED);
+}
+
+#[test]
+fn a_fresh_prepare_after_pin_is_queued() {
+    // `pin` completed and is gone: the fresh `prepare` is the frontier.
+    let view = open(
+        0,
+        vec![job("p", j(JobKind::Prepare)), job("r", j(JobKind::Release))],
+        vec![edge("r", "p", BlockReason::Pipeline)],
+    );
+    assert_eq!(project(&view), QUEUED);
+    let started = open(
+        0,
+        vec![
+            leased("p", j(JobKind::Prepare)),
+            job("r", j(JobKind::Release)),
+        ],
+        vec![edge("r", "p", BlockReason::Pipeline)],
+    );
+    assert_eq!(project(&started), PLANNING);
 }
 
 #[test]

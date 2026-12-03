@@ -94,7 +94,10 @@ named_enum! {
     /// stands in the old loop; a job kind names one unit of work, and a work item has many jobs
     /// at once. The model of a queued job is in `crate::queue`.
     pub enum JobKind {
-        /// Step `prepare`: pins the base commit and writes the inputs; a work item's entry job.
+        /// The plane step that pins a work item's commits and reads its definitions and
+        /// settings at them; a work item's entry job, ahead of `prepare`.
+        Pin => "pin",
+        /// Step `prepare`: writes the inputs at the pinned commits.
         Prepare => "prepare",
         /// Stage `analyse`.
         Analyse => "analyse",

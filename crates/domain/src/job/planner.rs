@@ -129,8 +129,11 @@ pub enum PlanEnd {
     Finished,
     /// The job [`Planned::resume`] names.
     Resumed,
-    /// The entry job of the child at this index of [`Planned::children`].
+    /// The entry job, `pin`, of the child at this index of [`Planned::children`].
     ChildEntry(usize),
+    /// The `prepare` job of the child at this index of [`Planned::children`], which its entry
+    /// job blocks.
+    ChildPrepare(usize),
     /// The release job of the child at this index of [`Planned::children`].
     ChildRelease(usize),
     /// The release job of this issue's work item, which the store resolves.
@@ -166,15 +169,17 @@ pub struct Resume {
     pub counters: JobCounterWrite,
 }
 
-/// A child work item to plan, with its entry and release jobs.
+/// A child work item to plan, with its entry, prepare and release jobs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlannedChild {
     /// The child's issue number.
     pub issue: IssueNumber,
     /// The child's kind.
     pub kind: WorkItemKind,
-    /// Its entry job, `prepare`.
+    /// Its entry job, `pin`.
     pub entry: PlannedJob,
+    /// Its `prepare` job, which the entry job blocks.
+    pub prepare: PlannedJob,
     /// Its release job.
     pub release: PlannedJob,
 }
@@ -249,7 +254,8 @@ impl Planned {
 
 /// Who takes a job of `kind`: a person for an interaction; a runner for a stage, the steps that
 /// work in the job's worktree (`prepare`, `commit`, `gates`, `push`), the delegated landing steps
-/// and `interpret`; an observed fact for the `await_*` jobs; and the plane for every other job.
+/// and `interpret`; an observed fact for the `await_*` jobs; and the plane for every other job,
+/// `pin` among them.
 pub const fn executor_of(kind: Kind) -> Executor {
     match kind {
         Kind::Interaction(_) => Executor::Interactive,
@@ -272,7 +278,8 @@ pub const fn executor_of(kind: Kind) -> Executor {
             | JobKind::Resolve
             | JobKind::Interpret => Executor::Runner,
             JobKind::AwaitClosed | JobKind::AwaitMerged => Executor::External,
-            JobKind::Reclassify
+            JobKind::Pin
+            | JobKind::Reclassify
             | JobKind::FileChildren
             | JobKind::PlanFloor
             | JobKind::DecidePlan
@@ -304,16 +311,19 @@ fn new_job(kind: Kind, counters: JobCounters) -> PlannedJob {
     }
 }
 
-/// The jobs `item` gets as it enters or re-enters work: its entry job `prepare` (index 0) and its
-/// release job (index 1), with `release` blocked by `prepare` through a `pipeline` edge. The
-/// item's `blocked_by` edges go on the entry job; the store places them.
+/// The jobs `item` gets as it enters or re-enters work: its entry job `pin` (index 0), its
+/// `prepare` job (index 1) and its release job (index 2), with `prepare` blocked by `pin` and
+/// `release` by `prepare`, each through a `pipeline` edge. The item's `blocked_by` edges go on
+/// the entry job; the store places them.
 pub fn enter(item: WorkItem) -> Planned {
     let mut planned = Planned::empty(item);
     planned.jobs = vec![
+        new_job(Kind::Job(JobKind::Pin), JobCounters::default()),
         new_job(Kind::Job(JobKind::Prepare), JobCounters::default()),
         new_job(Kind::Job(JobKind::Release), JobCounters::default()),
     ];
     planned.edge(PlanEnd::Job(1), PlanEnd::Job(0), BlockReason::Pipeline);
+    planned.edge(PlanEnd::Job(2), PlanEnd::Job(1), BlockReason::Pipeline);
     planned
 }
 
@@ -342,6 +352,9 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Planned, PlanError> {
 /// no such row, `release` among them, gets the same actions. The failed job stays, blocked by the
 /// escalation; its counted failure was already written by the store, so its counter write keeps
 /// both counters.
+///
+/// An exhausted `pin` gets an empty plan, with no escalation: the plane's executor re-opens the
+/// job, so the work item stays `queued` until its commits can be pinned.
 pub fn exhausted(
     kind: Kind,
     item: WorkItem,
@@ -349,7 +362,7 @@ pub fn exhausted(
     admitted: bool,
     facts: &Facts,
 ) -> Result<Planned, PlanError> {
-    if !admitted {
+    if !admitted || kind == Kind::Job(JobKind::Pin) {
         return Ok(Planned::empty(item));
     }
     let row = super::table().iter().enumerate().find(|(_, row)| {
@@ -689,19 +702,26 @@ fn block_with_interaction(planned: &mut Planned, index: usize, keeps: bool, rele
     planned.edge(PlanEnd::Release, PlanEnd::Job(index), BlockReason::Pipeline);
 }
 
-/// Plans each filed child with its entry and release jobs, the parent's `children` edges, the
-/// children's `blocked_by` edges, and the parent's release write.
+/// Plans each filed child with its entry, prepare and release jobs and their `pipeline` edges,
+/// the parent's `children` edges, the children's `blocked_by` edges, and the parent's release
+/// write.
 fn plan_children(planned: &mut Planned, children: &[FiledChild]) -> Result<(), PlanError> {
     for (index, child) in children.iter().enumerate() {
         planned.children.push(PlannedChild {
             issue: child.issue.clone(),
             kind: child.kind,
-            entry: new_job(Kind::Job(JobKind::Prepare), JobCounters::default()),
+            entry: new_job(Kind::Job(JobKind::Pin), JobCounters::default()),
+            prepare: new_job(Kind::Job(JobKind::Prepare), JobCounters::default()),
             release: new_job(Kind::Job(JobKind::Release), JobCounters::default()),
         });
         planned.edge(
-            PlanEnd::ChildRelease(index),
+            PlanEnd::ChildPrepare(index),
             PlanEnd::ChildEntry(index),
+            BlockReason::Pipeline,
+        );
+        planned.edge(
+            PlanEnd::ChildRelease(index),
+            PlanEnd::ChildPrepare(index),
             BlockReason::Pipeline,
         );
         planned.edge(
