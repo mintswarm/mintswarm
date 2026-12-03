@@ -232,6 +232,47 @@ impl Retries {
             delay: Duration::from_secs(self.backoff_seconds.saturating_mul(factor)),
         }
     }
+
+    /// [`Retries::decide`] with the host's wait: a retry waits the larger of the backoff and
+    /// `retry_after`, and an exhausted job escalates as it does without one.
+    pub fn decide_after(self, attempts: u32, retry_after: Option<Duration>) -> RetryDecision {
+        match self.decide(attempts) {
+            RetryDecision::Retry { delay } => RetryDecision::Retry {
+                delay: retry_after.map_or(delay, |wait| delay.max(wait)),
+            },
+            RetryDecision::Escalate => RetryDecision::Escalate,
+        }
+    }
+}
+
+/// How an attempt failed: its outcome and, when the host asked for one, how long to wait before
+/// the next attempt, such as a tracker's rate-limit wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttemptFailure {
+    /// The outcome the attempt is logged with.
+    pub outcome: AttemptOutcome,
+    /// The host's wait; a retry waits at least this long.
+    pub retry_after: Option<Duration>,
+}
+
+impl AttemptFailure {
+    /// A plain failure: [`AttemptOutcome::Failed`] with no host wait.
+    pub const fn failed() -> Self {
+        Self {
+            outcome: AttemptOutcome::Failed,
+            retry_after: None,
+        }
+    }
+}
+
+impl From<AttemptOutcome> for AttemptFailure {
+    /// `outcome` with no host wait.
+    fn from(outcome: AttemptOutcome) -> Self {
+        Self {
+            outcome,
+            retry_after: None,
+        }
+    }
 }
 
 /// The retry settings of every job kind, already resolved from `pipeline.retries` and
@@ -462,20 +503,34 @@ impl Job {
         })
     }
 
-    /// Records a counted failure of the leased job and applies the retry rule under `retries`.
+    /// Records a failure of the leased job and applies the retry rule under `retries`:
+    /// [`Job::fail_after`] with no host wait.
+    pub fn fail(&mut self, retries: Retries, now: SystemTime) -> Result<RetryDecision, RuleError> {
+        self.fail_after(retries, None, now)
+    }
+
+    /// Records a failure of the leased job and applies the retry rule under `retries`, waiting at
+    /// least the host's `retry_after` before a retry.
     ///
-    /// It is for the outcomes that count as an attempt ([`AttemptOutcome::counts_as_attempt`]).
+    /// Every failure of a job counts as an attempt, [`AttemptOutcome::Throttled`] included, as
+    /// design §5.4 sets ("tracker errors fail the attempt under `pipeline.retries`").
+    /// [`AttemptOutcome::counts_as_attempt`] is the stage table's rule, not the queue's.
     /// `attempts` grows by one, the job becomes `failed` and its lease is cleared; the job stays
     /// and keeps blocking. On [`RetryDecision::Retry`], `not_before` moves to `now` plus the
-    /// backoff. On [`RetryDecision::Escalate`], `not_before` is left alone and the job is not
-    /// ready from then on, because [`Job::ready`] refuses an exhausted job. On an error nothing
-    /// changes.
-    pub fn fail(&mut self, retries: Retries, now: SystemTime) -> Result<RetryDecision, RuleError> {
+    /// larger of the backoff and `retry_after`. On [`RetryDecision::Escalate`], `not_before` is
+    /// left alone and the job is not ready from then on, because [`Job::ready`] refuses an
+    /// exhausted job. On an error nothing changes.
+    pub fn fail_after(
+        &mut self,
+        retries: Retries,
+        retry_after: Option<Duration>,
+        now: SystemTime,
+    ) -> Result<RetryDecision, RuleError> {
         if self.status != JobStatus::Leased {
             return Err(RuleError::NotLeased(self.status));
         }
         let attempts = self.attempts.saturating_add(1);
-        let decision = retries.decide(attempts);
+        let decision = retries.decide_after(attempts, retry_after);
         if let RetryDecision::Retry { delay } = decision {
             self.not_before = now.checked_add(delay).ok_or(RuleError::TimeOverflow)?;
         }
@@ -783,12 +838,13 @@ pub trait JobQueue: Send + Sync {
         successors: Successors,
     ) -> impl Future<Output = Result<Fenced<Vec<JobId>>, Self::Error>> + Send;
 
-    /// Fails the fenced attempt under [`Job::fail`] with `retries`, and logs it with `outcome`
-    /// and `usage` in the same transaction.
+    /// Fails the fenced attempt under [`Job::fail_after`] with `retries` and the failure's host
+    /// wait, and logs it with the failure's outcome and `usage` in the same transaction. A bare
+    /// [`AttemptOutcome`] is a failure with no host wait.
     fn fail(
         &self,
         fence: Fence,
-        outcome: AttemptOutcome,
+        outcome: impl Into<AttemptFailure> + Send,
         usage: Value,
         retries: Retries,
     ) -> impl Future<Output = Result<Fenced<RetryDecision>, Self::Error>> + Send;
@@ -820,4 +876,52 @@ pub trait JobQueue: Send + Sync {
         &self,
         record: AttemptRecord,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{Retries, RetryDecision};
+
+    const RETRIES: Retries = Retries {
+        max_attempts: 3,
+        backoff_seconds: 30,
+    };
+
+    fn retry(seconds: u64) -> RetryDecision {
+        RetryDecision::Retry {
+            delay: Duration::from_secs(seconds),
+        }
+    }
+
+    #[test]
+    fn decide_after_with_no_wait_is_decide() {
+        assert_eq!(RETRIES.decide_after(1, None), retry(30));
+        assert_eq!(RETRIES.decide_after(2, None), RETRIES.decide(2));
+    }
+
+    #[test]
+    fn a_shorter_wait_keeps_the_backoff() {
+        assert_eq!(
+            RETRIES.decide_after(2, Some(Duration::from_secs(10))),
+            retry(60)
+        );
+    }
+
+    #[test]
+    fn a_longer_wait_replaces_the_backoff() {
+        assert_eq!(
+            RETRIES.decide_after(1, Some(Duration::from_secs(3600))),
+            retry(3600)
+        );
+    }
+
+    #[test]
+    fn an_exhausted_job_escalates_whatever_the_wait() {
+        assert_eq!(
+            RETRIES.decide_after(3, Some(Duration::from_secs(3600))),
+            RetryDecision::Escalate
+        );
+    }
 }

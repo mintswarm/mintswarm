@@ -7,8 +7,8 @@
 //!   a `NOTIFY msw_jobs` (`listen.rs`), on a finished job, or every [`Timings::poll`] as the
 //!   fallback when notifications are lost.
 //! - **Handlers.** Each taken job runs in its own task under its kind's [`PlaneJobHandler`].
-//!   [`Done`] completes the job with its successors; an error or a panic fails it under the
-//!   kind's [`Retries`]; a [`Fenced::Stale`] answer means another holder owns the job, and is
+//!   [`Done`] completes the job with its successors; an [`AttemptFailure`] or a panic fails it
+//!   under the kind's [`Retries`], waiting at least the failure's host wait before a retry; a [`Fenced::Stale`] answer means another holder owns the job, and is
 //!   reported and dropped.
 //! - **Renewer.** Every [`Timings::renew`] it renews every running lease without the lock. A
 //!   revoked fence aborts its handler at once. A renewal that has not answered within
@@ -36,6 +36,8 @@
 pub mod github_status;
 pub mod listen;
 pub mod prune;
+pub mod reconcile;
+pub mod replan;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -47,8 +49,8 @@ use mintswarm_domain::ids::JobId;
 use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{
-    Expiry, Fenced, Holder, Job, JobQueue, Kind, LoggedOutcome, NewJob, NewJobScope, Retries,
-    RetryDecision, RetrySettings, Successors, TakeFilter,
+    AttemptFailure, Expiry, Fenced, Holder, Job, JobQueue, Kind, LoggedOutcome, NewJob,
+    NewJobScope, Retries, RetryDecision, RetrySettings, Successors, TakeFilter,
 };
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -122,8 +124,9 @@ pub struct Done {
     pub successors: Successors,
 }
 
-/// The future a [`PlaneJobHandler`] returns: [`Done`], or the outcome the job fails with.
-pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Done, AttemptOutcome>> + Send>>;
+/// The future a [`PlaneJobHandler`] returns: [`Done`], or how the job fails: its outcome and,
+/// when the host asked for one, the wait before its next attempt.
+pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Done, AttemptFailure>> + Send>>;
 
 /// Runs plane jobs of one kind.
 pub trait PlaneJobHandler: Send + Sync {
@@ -505,7 +508,7 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
         Ok(result) => result,
         Err(error) if error.is_panic() => {
             (shared.report)(&ExecutorReport::Panicked(&id));
-            Err(AttemptOutcome::Failed)
+            Err(AttemptFailure::failed())
         }
         // Aborted from outside: the lease is no longer ours to end.
         Err(_) => return,
@@ -530,11 +533,12 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                 }),
             }
         }
-        Err(outcome) => {
+        Err(failure) => {
             let retries: Retries = shared.retries.for_kind(kind);
+            let outcome = failure.outcome;
             match shared
                 .queue
-                .fail(fence, outcome, Value::Null, retries)
+                .fail(fence, failure, Value::Null, retries)
                 .await
             {
                 Ok(Fenced::Accepted(decision)) => {

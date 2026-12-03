@@ -158,8 +158,8 @@ named_enum! {
         Sweep => "sweep",
         /// A service job: stores a sweep's checkpoint once every evaluation of it has completed.
         SweepCommit => "sweep_commit",
-        /// A per-number service job, which has no work item: brings a tracker number's work
-        /// items and jobs in line with the tracker (#831).
+        /// A per-number service job, which has no work item: re-reads a tracker number into the
+        /// work-item DAG and enqueues the `replan` jobs the change calls for (#831).
         Reconcile => "reconcile",
         /// A per-number service job, which has no work item: plans a tracker number's jobs again
         /// (#831).
@@ -566,7 +566,11 @@ impl AttemptOutcome {
         }
     }
 
-    /// Whether the outcome is counted against [`ATTEMPT_CAP`]: only the failures that retry.
+    /// Whether the outcome raises the stage's `attempt_failed` event and counts against
+    /// [`ATTEMPT_CAP`] in the stage table: only the failures that retry.
+    ///
+    /// It is the stage table's rule. The job queue's `fail` counts every failure it is given
+    /// against `max_attempts`, `throttled` included.
     pub const fn counts_as_attempt(self) -> bool {
         matches!(
             self,

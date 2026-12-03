@@ -4,8 +4,7 @@
 
 use std::time::Duration;
 
-use mintswarm_domain::job::AttemptOutcome;
-use mintswarm_domain::queue::{Job, Successors};
+use mintswarm_domain::queue::{AttemptFailure, Job, Successors};
 use serde_json::json;
 
 use super::{Done, HandlerFuture, PlaneJobHandler};
@@ -37,7 +36,7 @@ impl PlaneJobHandler for PruneAttempts {
             let deleted = queue
                 .prune_attempts(ATTEMPT_LOG_RETENTION)
                 .await
-                .map_err(|_| AttemptOutcome::Failed)?;
+                .map_err(|_| AttemptFailure::failed())?;
             Ok(Done {
                 usage: json!({ "deleted": deleted }),
                 successors: Successors {

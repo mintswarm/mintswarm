@@ -26,8 +26,8 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
 use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, WorkItemKind};
 use mintswarm_domain::queue::{
-    Holder, Job, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, Retries, RetrySettings,
-    TakeFilter,
+    AttemptFailure, Holder, Job, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, Retries,
+    RetrySettings, TakeFilter,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -634,8 +634,68 @@ struct AlwaysFails;
 
 impl PlaneJobHandler for AlwaysFails {
     fn run(&self, _job: Job) -> HandlerFuture {
-        Box::pin(async { Err(AttemptOutcome::Failed) })
+        Box::pin(async { Err(AttemptFailure::failed()) })
     }
+}
+
+/// Fails every job as throttled, with the host asking for an hour's wait.
+struct ThrottledForAnHour;
+
+impl PlaneJobHandler for ThrottledForAnHour {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        Box::pin(async {
+            Err(AttemptFailure {
+                outcome: AttemptOutcome::Throttled,
+                retry_after: Some(Duration::from_secs(3600)),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_handler_wait_longer_than_the_backoff_sets_not_before() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![effect(1)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let _executor = executor(&db, effect_handlers(ThrottledForAnHour), TIMINGS);
+    until("the throttled run", async || {
+        scalar::<String>(
+            &admin,
+            "SELECT status FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+            == "failed"
+    })
+    .await;
+    let attempts: i32 = scalar(
+        &admin,
+        "SELECT attempts FROM mintswarm.jobs WHERE id = $1",
+        &[&key(&id)],
+    )
+    .await;
+    assert_eq!(attempts, 1);
+    // The default backoff is 30 s; the host's hour wins, from the clock the failure ended at.
+    let waits_the_hour: bool = scalar(
+        &admin,
+        "SELECT j.not_before >= a.ended_at + interval '3600 seconds' \
+         FROM mintswarm.jobs j JOIN mintswarm.job_attempts a ON a.job_id = j.id \
+         WHERE j.id = $1",
+        &[&key(&id)],
+    )
+    .await;
+    assert!(waits_the_hour);
+    let outcome: String = scalar(
+        &admin,
+        "SELECT outcome FROM mintswarm.job_attempts WHERE job_id = $1",
+        &[&key(&id)],
+    )
+    .await;
+    assert_eq!(outcome, "throttled");
 }
 
 /// The status, counted failures and `not_before` of the one `prune_attempts` job.

@@ -1,0 +1,987 @@
+//! The `reconcile` handler against Postgres: the work-item DAG row, edges and stubs it writes from
+//! a [`FakeTracker`], the `replan` jobs it coalesces in the same transaction, and the `replan`
+//! stub handler.
+//!
+//! Runs only with `--features pg-tests` and a local Postgres or container image.
+
+#![cfg(all(test, feature = "pg-tests"))]
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_config::{Trust, TrustMatch};
+use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
+use mintswarm_core::executor::replan::Replan;
+use mintswarm_core::executor::{Done, PlaneJobHandler};
+use mintswarm_core::item_dag::{ItemDag, PgItemDag, StoredItem};
+use mintswarm_core::migrations;
+use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::testing::tracker::FakeTracker;
+use mintswarm_core::watch::{AdmissionSettings, ProjectAdmission, ProjectSenders, Senders};
+use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
+use mintswarm_domain::item_dag::{
+    Depth, ItemKey, ItemState, ReplanCause, Surface, reconcile_key, reconcile_payload,
+};
+use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, WorkItemKind};
+use mintswarm_domain::queue::{
+    AttemptFailure, Coalesced, Holder, JobQueue, Kind, LoggedOutcome, NewJob, NewJobScope,
+    NewWorkItem, RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
+};
+use mintswarm_domain::tracker::{
+    Dependency, Direction, Issue, IssueType, Kinds, Link, LinkKind, Login,
+};
+use serde_json::{Value, json};
+use tokio_postgres::{Client, NoTls};
+
+const PROJECT: &str = "p";
+const REPO: &str = "o/r";
+const TRUSTED_LABEL: &str = "trusted";
+const MAINTAINER: &str = "zmij";
+const BEE: &str = "mintswarm-dev-bee[bot]";
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn project() -> ProjectId {
+    ProjectId(PROJECT.to_owned())
+}
+
+fn key(issue: u64) -> ItemKey {
+    ItemKey::new(project(), REPO, IssueNumber(issue))
+}
+
+fn login(name: &str) -> Login {
+    Login(name.to_owned())
+}
+
+fn trust(r#match: TrustMatch) -> Trust {
+    Trust {
+        labels: vec![TRUSTED_LABEL.to_owned()],
+        authors: vec![login(MAINTAINER)],
+        r#match,
+    }
+}
+
+fn settings(r#match: TrustMatch) -> AdmissionSettings {
+    AdmissionSettings {
+        trust: trust(r#match),
+        kinds: Kinds::issue_types([]),
+        grace: Duration::from_secs(600),
+        commit: RevId(COMMIT.to_owned()),
+    }
+}
+
+/// An open issue `number` in [`REPO`].
+fn issue(number: u64, labels: &[&str], kind: Option<IssueType>, author: &str) -> Issue {
+    Issue {
+        number: IssueNumber(number),
+        title: format!("Issue {number}"),
+        body: String::new(),
+        state: "open".to_owned(),
+        labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+        issue_type: kind,
+        author: login(author),
+        author_is_bot: author.ends_with("[bot]"),
+        url: format!("https://github.com/{REPO}/issues/{number}"),
+        sub_issues: 0,
+        blocked_by: 0,
+    }
+}
+
+/// A trusted, typed open issue by the maintainer.
+fn trusted(number: u64) -> Issue {
+    issue(number, &[], Some(IssueType::Implementation), MAINTAINER)
+}
+
+/// An untrusted, typed open issue by another person.
+fn untrusted(number: u64) -> Issue {
+    issue(number, &[], Some(IssueType::Implementation), "alice")
+}
+
+fn closed(mut issue: Issue) -> Issue {
+    issue.state = "closed".to_owned();
+    issue
+}
+
+fn dependency(repository: &str, number: u64, open: bool) -> Dependency {
+    Dependency {
+        repository: repository.to_owned(),
+        number: IssueNumber(number),
+        open,
+    }
+}
+
+async fn admin(db: &TestDatabase) -> Client {
+    let (client, connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    tokio::spawn(connection);
+    client
+}
+
+/// A migrated database holding project [`PROJECT`] on [`REPO`], the queue and DAG on it, a fake
+/// tracker, and the project's loaded settings and senders.
+struct Fixture {
+    _db: TestDatabase,
+    admin: Client,
+    queue: PgJobQueue,
+    dag: PgItemDag,
+    tracker: Arc<FakeTracker>,
+    admission: ProjectAdmission,
+    senders: ProjectSenders,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::with_match(TrustMatch::Any).await
+    }
+
+    async fn with_match(r#match: TrustMatch) -> Self {
+        let (db, _) = pg::migrated_database(migrations::embedded())
+            .await
+            .expect("the test database is migrated");
+        let admin = admin(&db).await;
+        admin
+            .execute(
+                "INSERT INTO mintswarm.projects \
+                 (project_id, repo, host, installation_id, weight, row_version) \
+                 VALUES ($1, $2, 'github.com', 1, 1, 1)",
+                &[&PROJECT, &REPO],
+            )
+            .await
+            .expect("the test database answers");
+        let pool = Pool::builder(Manager::new(db.config().clone(), NoTls))
+            .max_size(8)
+            .wait_timeout(Some(Duration::from_secs(5)))
+            .runtime(Runtime::Tokio1)
+            .build()
+            .expect("the pool settings are valid");
+        let admission = ProjectAdmission::default();
+        admission.set(REPO, settings(r#match));
+        let senders = ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]));
+        senders.set(REPO, &trust(r#match));
+        Self {
+            _db: db,
+            admin,
+            queue: PgJobQueue::new(pool.clone()),
+            dag: PgItemDag::new(pool),
+            tracker: Arc::new(FakeTracker::new(login(BEE))),
+            admission,
+            senders,
+        }
+    }
+
+    /// The handler over `tracker` and `admission`.
+    fn handler_with(
+        &self,
+        tracker: &Arc<FakeTracker>,
+        admission: ProjectAdmission,
+    ) -> Reconcile<TrackerReads<FakeTracker>> {
+        Reconcile::new(
+            self.queue.clone(),
+            self.dag.clone(),
+            Arc::new(TrackerReads::new(Arc::clone(tracker))),
+            admission,
+            self.senders.clone(),
+            HashMap::from([(project(), REPO.to_owned())]),
+        )
+    }
+
+    fn handler(&self) -> Reconcile<TrackerReads<FakeTracker>> {
+        self.handler_with(&self.tracker, self.admission.clone())
+    }
+
+    /// Coalesces the `reconcile` job of `key`.
+    async fn plan(&self, key: &ItemKey) -> Coalesced {
+        self.queue
+            .coalesce(reconcile_job(key))
+            .await
+            .expect("the test store answers")
+    }
+
+    /// Takes the one ready job of `kind`.
+    async fn take(&self, kind: JobKind) -> Taken {
+        let filter = TakeFilter {
+            executor: Executor::Plane,
+            runner: None,
+            kinds: Some(vec![Kind::Job(kind)]),
+            limit: 1,
+            retries: RetrySettings::default(),
+        };
+        let mut taken = self
+            .queue
+            .take(
+                filter,
+                Holder::Plane("test".to_owned()),
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("the test store answers");
+        assert_eq!(taken.len(), 1, "one ready {kind} job");
+        taken.remove(0)
+    }
+
+    /// Plans, takes and runs the `reconcile` job of `key` under `handler`, then completes it on
+    /// success and deletes it on failure.
+    async fn run_with(
+        &self,
+        handler: &Reconcile<TrackerReads<FakeTracker>>,
+        key: &ItemKey,
+    ) -> Result<Done, AttemptFailure> {
+        self.plan(key).await;
+        let taken = self.take(JobKind::Reconcile).await;
+        let id = taken.job.id.clone();
+        let result = handler.run(taken.job).await;
+        match &result {
+            Ok(done) => {
+                self.complete(taken.fence, done.clone()).await;
+            }
+            Err(_) => self
+                .queue
+                .delete(vec![id])
+                .await
+                .expect("the test store answers"),
+        }
+        result
+    }
+
+    async fn run(&self, number: u64) -> Result<Done, AttemptFailure> {
+        self.run_with(&self.handler(), &key(number)).await
+    }
+
+    async fn complete(&self, fence: mintswarm_domain::plane::Fence, done: Done) {
+        self.queue
+            .complete(
+                fence,
+                LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+                done.usage,
+                done.successors,
+            )
+            .await
+            .expect("the test store answers");
+    }
+
+    async fn row(&self, key: &ItemKey) -> Option<StoredItem> {
+        self.dag.item(key).await.expect("the test store answers")
+    }
+
+    /// Marks the row of `key` admitted, as a `replan` would.
+    async fn admit(&self, key: &ItemKey) {
+        self.admin
+            .execute(
+                "UPDATE mintswarm.item_dag_nodes SET admitted = true \
+                 WHERE project_id = $1 AND repository = $2 AND issue = $3",
+                &[&PROJECT, &key.repository(), &(key.issue().0 as i64)],
+            )
+            .await
+            .expect("the test store answers");
+    }
+
+    /// Every `replan` job's key, with the causes its payload holds.
+    async fn replans(&self) -> Vec<(String, BTreeSet<ReplanCause>)> {
+        self.admin
+            .query(
+                "SELECT coalesce_key, payload::text FROM mintswarm.jobs \
+                 WHERE kind = 'replan' ORDER BY coalesce_key",
+                &[],
+            )
+            .await
+            .expect("the test store answers")
+            .iter()
+            .map(|row| {
+                let payload: Value =
+                    serde_json::from_str(row.get::<_, &str>(1)).expect("the test store answers");
+                let causes = ReplanCause::from_payload(
+                    payload.as_object().expect("the test store answers"),
+                    &project(),
+                )
+                .expect("the test store answers");
+                (row.get(0), causes)
+            })
+            .collect()
+    }
+
+    async fn clear_replans(&self) {
+        self.admin
+            .execute("DELETE FROM mintswarm.jobs WHERE kind = 'replan'", &[])
+            .await
+            .expect("the test store answers");
+    }
+
+    async fn count(&self, table: &str) -> i64 {
+        self.admin
+            .query_one(&format!("SELECT count(*) FROM mintswarm.{table}"), &[])
+            .await
+            .expect("the test store answers")
+            .get(0)
+    }
+
+    /// Every node row and edge, as text, for comparing the DAG before and after.
+    async fn snapshot(&self) -> (Vec<String>, Vec<String>) {
+        let rows = |sql: &'static str| async move {
+            self.admin
+                .query(sql, &[])
+                .await
+                .expect("the test store answers")
+                .iter()
+                .map(|row| row.get::<_, String>(0))
+                .collect::<Vec<_>>()
+        };
+        (
+            rows("SELECT n::text FROM mintswarm.item_dag_nodes n ORDER BY n::text").await,
+            rows("SELECT e::text FROM mintswarm.item_dag_edges e ORDER BY e::text").await,
+        )
+    }
+}
+
+/// The `reconcile` job of `key`.
+fn reconcile_job(key: &ItemKey) -> NewJob {
+    NewJob {
+        scope: NewJobScope::Service(ServiceScope {
+            project: key.project().clone(),
+            issue: Some(key.issue().clone()),
+        }),
+        kind: Kind::Job(JobKind::Reconcile),
+        executor: Executor::Plane,
+        requirements: json!({}),
+        payload: Value::Object(reconcile_payload(key)),
+        priority: 0,
+        delay: Duration::ZERO,
+        coalesce_key: Some(reconcile_key(key)),
+    }
+}
+
+fn causes<const N: usize>(causes: [ReplanCause; N]) -> BTreeSet<ReplanCause> {
+    BTreeSet::from(causes)
+}
+
+#[tokio::test]
+async fn trusted_typed_open_issue_gets_a_full_admissible_row_and_one_replan() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    fx.run(1).await.unwrap();
+
+    let stored = fx.row(&key(1)).await.expect("a row");
+    let row = &stored.item.row;
+    assert_eq!(row.depth, Depth::Full);
+    assert_eq!(row.state, ItemState::Open);
+    assert_eq!(row.kind, Some(IssueType::Implementation));
+    assert!(row.labels.is_empty());
+    let provenance = row.provenance.as_ref().expect("provenance");
+    assert_eq!(provenance.author, login(MAINTAINER));
+    assert!(!provenance.author_is_bot);
+    assert_eq!(provenance.surface, Surface::Tracker);
+    assert_eq!(provenance.owner, Some(login(MAINTAINER)));
+    assert!(row.admissible);
+    assert!(!row.admitted);
+    assert_eq!(stored.judged_with.as_deref(), Some(COMMIT));
+    assert_eq!(
+        fx.replans().await,
+        [(
+            "replan:p:o/r#1".to_owned(),
+            causes([ReplanCause::Admissible])
+        )]
+    );
+}
+
+#[tokio::test]
+async fn untrusted_unadmitted_unpointed_issue_writes_nothing() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(untrusted(1));
+    fx.run(1).await.unwrap();
+    assert_eq!(fx.count("item_dag_nodes").await, 0);
+    assert_eq!(fx.count("item_dag_edges").await, 0);
+    assert_eq!(fx.count("jobs").await, 0);
+}
+
+#[tokio::test]
+async fn trusted_idea_and_untyped_issue_get_full_rows_not_admissible() {
+    let fx = Fixture::new().await;
+    // An Idea's type is not mapped under `tracker.kinds`, so it reads as no kind, as an untyped
+    // issue does; one is trusted by its label, the other by its author.
+    fx.tracker
+        .add_issue(issue(1, &[TRUSTED_LABEL], None, "alice"));
+    fx.tracker.add_issue(issue(2, &[], None, MAINTAINER));
+    for number in [1, 2] {
+        fx.run(number).await.unwrap();
+        let stored = fx.row(&key(number)).await.expect("a row");
+        assert_eq!(stored.item.row.depth, Depth::Full);
+        assert_eq!(stored.item.row.kind, None);
+        assert!(!stored.item.row.admissible);
+    }
+    assert!(fx.replans().await.is_empty());
+}
+
+#[tokio::test]
+async fn stub_upgraded_in_place_keeps_incoming_edges() {
+    let fx = Fixture::new().await;
+    let mut blocked = trusted(1);
+    blocked.blocked_by = 1;
+    fx.tracker.add_issue(blocked);
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![dependency(REPO, 2, true)],
+    );
+    fx.tracker.add_issue(untrusted(2));
+    fx.run(1).await.unwrap();
+    assert_eq!(fx.row(&key(2)).await.unwrap().item.row.depth, Depth::Stub);
+
+    fx.tracker
+        .add_issue(issue(2, &[TRUSTED_LABEL], Some(IssueType::Plan), "alice"));
+    fx.run(2).await.unwrap();
+    let stub = fx.row(&key(2)).await.unwrap();
+    assert_eq!(stub.item.row.depth, Depth::Full);
+    assert_eq!(stub.item.row.kind, Some(IssueType::Plan));
+    assert!(stub.item.row.admissible);
+    assert_eq!(stub.item.blocking, BTreeSet::from([key(1)]));
+    let blocked = fx.row(&key(1)).await.unwrap();
+    assert_eq!(blocked.item.blockers.len(), 1);
+    assert_eq!(blocked.item.blockers[0].key, key(2));
+}
+
+#[tokio::test]
+async fn self_filed_issue_takes_parent_owner_other_bot_none() {
+    let fx = Fixture::new().await;
+    // (1) The plane files #11 under #10, whose row is present.
+    fx.tracker
+        .add_issue(issue(10, &[], Some(IssueType::Design), MAINTAINER));
+    fx.run(10).await.unwrap();
+    fx.tracker
+        .add_issue(issue(11, &[], Some(IssueType::Implementation), BEE));
+    fx.tracker.set_links(
+        &IssueNumber(11),
+        vec![Link {
+            kind: LinkKind::Parent,
+            number: 10,
+        }],
+    );
+    fx.run(11).await.unwrap();
+    let row = fx.row(&key(11)).await.unwrap().item.row;
+    let provenance = row.provenance.expect("provenance");
+    assert_eq!(provenance.owner, Some(login(MAINTAINER)));
+    assert_eq!(provenance.surface, Surface::Plane);
+    assert!(row.admissible);
+
+    // (2) The plane files #21 under #20, which has no row: the owner comes from the parent read.
+    fx.tracker.add_issue(issue(20, &[], None, MAINTAINER));
+    fx.tracker
+        .add_issue(issue(21, &[], Some(IssueType::Implementation), BEE));
+    fx.tracker.set_links(
+        &IssueNumber(21),
+        vec![Link {
+            kind: LinkKind::Parent,
+            number: 20,
+        }],
+    );
+    fx.run(21).await.unwrap();
+    let stored = fx.row(&key(21)).await.unwrap();
+    let provenance = stored.item.row.provenance.clone().expect("provenance");
+    assert_eq!(provenance.owner, Some(login(MAINTAINER)));
+    assert!(stored.item.row.admissible);
+    assert_eq!(stored.item.parent, Some(key(20)));
+    let parent = fx.row(&key(20)).await.unwrap();
+    assert_eq!(parent.item.row.depth, Depth::Stub);
+    assert_eq!(parent.item.row.state, ItemState::Open);
+
+    // (3) Another bot's issue with the trusted label, under `match: any`: a full row, no owner.
+    fx.tracker.add_issue(issue(
+        30,
+        &[TRUSTED_LABEL],
+        Some(IssueType::Implementation),
+        "other-app[bot]",
+    ));
+    fx.run(30).await.unwrap();
+    let row = fx.row(&key(30)).await.unwrap().item.row;
+    assert_eq!(row.depth, Depth::Full);
+    assert_eq!(row.provenance.expect("provenance").owner, None);
+
+    // (4) The same issue under `match: all` fails the author half: it is not trusted, so it is
+    // neither admissible nor given a row.
+    let all = Fixture::with_match(TrustMatch::All).await;
+    all.tracker.add_issue(issue(
+        30,
+        &[TRUSTED_LABEL],
+        Some(IssueType::Implementation),
+        "other-app[bot]",
+    ));
+    all.run(30).await.unwrap();
+    assert!(
+        all.row(&key(30))
+            .await
+            .is_none_or(|stored| !stored.item.row.admissible)
+    );
+    assert!(all.replans().await.is_empty());
+}
+
+#[tokio::test]
+async fn unloaded_settings_fail_transient_and_change_nothing() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    fx.run(1).await.unwrap();
+    fx.clear_replans().await;
+    let before = fx.row(&key(1)).await.unwrap();
+    let reads = fx.tracker.issue_reads();
+
+    fx.tracker
+        .add_issue(issue(1, &[], Some(IssueType::Implementation), "alice"));
+    let handler = fx.handler_with(&fx.tracker, ProjectAdmission::default());
+    let failure = fx.run_with(&handler, &key(1)).await.unwrap_err();
+    assert_eq!(failure.outcome, AttemptOutcome::Failed);
+    assert_eq!(fx.tracker.issue_reads(), reads);
+    let after = fx.row(&key(1)).await.unwrap();
+    assert_eq!(after.version, before.version);
+    assert!(after.item.row.admissible);
+    assert_eq!(fx.count("jobs").await, 0);
+}
+
+#[tokio::test]
+async fn rate_limited_read_fails_throttled_with_retry_after() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    fx.tracker
+        .rate_limited(&IssueNumber(1), Duration::from_secs(120));
+    let failure = fx.run(1).await.unwrap_err();
+    assert_eq!(failure.outcome, AttemptOutcome::Throttled);
+    assert_eq!(failure.retry_after, Some(Duration::from_secs(120)));
+    assert_eq!(fx.count("item_dag_nodes").await, 0);
+    assert_eq!(fx.count("jobs").await, 0);
+}
+
+#[tokio::test]
+async fn blockers_and_parent_become_edges_with_stub_states_and_stale_edges_go() {
+    let fx = Fixture::new().await;
+    let mut blocked = trusted(1);
+    blocked.blocked_by = 2;
+    fx.tracker.add_issue(blocked.clone());
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![
+            dependency(REPO, 2, true),
+            dependency("Other/Repo", 5, false),
+        ],
+    );
+    fx.tracker.set_links(
+        &IssueNumber(1),
+        vec![Link {
+            kind: LinkKind::Parent,
+            number: 3,
+        }],
+    );
+    fx.tracker.add_issue(untrusted(2));
+    fx.tracker.add_issue(untrusted(3));
+    fx.run(1).await.unwrap();
+
+    let stored = fx.row(&key(1)).await.unwrap();
+    let foreign = ItemKey::new(project(), "other/repo", IssueNumber(5));
+    let blockers: Vec<_> = stored
+        .item
+        .blockers
+        .iter()
+        .map(|blocker| (blocker.key.clone(), blocker.state, blocker.depth))
+        .collect();
+    assert_eq!(
+        blockers,
+        [
+            (key(2), ItemState::Open, Depth::Stub),
+            (foreign.clone(), ItemState::Closed, Depth::Stub),
+        ]
+    );
+    assert_eq!(stored.item.parent, Some(key(3)));
+    assert_eq!(
+        fx.row(&key(3)).await.unwrap().item.row.state,
+        ItemState::Open
+    );
+    assert_eq!(stored.item.row.unread_blockers, 0);
+
+    blocked.blocked_by = 1;
+    fx.tracker.add_issue(blocked);
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![dependency("other/repo", 5, false)],
+    );
+    fx.run(1).await.unwrap();
+    let stored = fx.row(&key(1)).await.unwrap();
+    assert_eq!(stored.item.blockers.len(), 1);
+    assert_eq!(stored.item.blockers[0].key, foreign);
+    assert!(fx.row(&key(2)).await.is_none());
+}
+
+#[tokio::test]
+async fn inadmissible_since_set_on_admitted_row_and_cleared_on_return() {
+    let fx = Fixture::new().await;
+    let labelled = issue(
+        1,
+        &[TRUSTED_LABEL],
+        Some(IssueType::Implementation),
+        "alice",
+    );
+    fx.tracker.add_issue(labelled.clone());
+    fx.run(1).await.unwrap();
+    fx.admit(&key(1)).await;
+    fx.clear_replans().await;
+
+    fx.tracker
+        .add_issue(issue(1, &[], Some(IssueType::Implementation), "alice"));
+    fx.run(1).await.unwrap();
+    let stored = fx.row(&key(1)).await.unwrap();
+    assert!(stored.item.row.admitted);
+    assert!(!stored.item.row.admissible);
+    assert!(stored.inadmissible_since.is_some());
+    assert_eq!(
+        fx.replans().await,
+        [(
+            "replan:p:o/r#1".to_owned(),
+            causes([ReplanCause::Inadmissible])
+        )]
+    );
+
+    fx.tracker.add_issue(labelled);
+    fx.run(1).await.unwrap();
+    let stored = fx.row(&key(1)).await.unwrap();
+    assert!(stored.item.row.admissible);
+    assert_eq!(stored.inadmissible_since, None);
+}
+
+#[tokio::test]
+async fn unchanged_read_stamps_reconciled_at_only() {
+    let fx = Fixture::new().await;
+    let mut blocked = trusted(1);
+    blocked.blocked_by = 1;
+    fx.tracker.add_issue(blocked);
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![dependency(REPO, 2, true)],
+    );
+    fx.tracker.add_issue(untrusted(2));
+    fx.run(1).await.unwrap();
+    let before = fx.row(&key(1)).await.unwrap();
+    let replans = fx.replans().await;
+    let jobs = fx.count("jobs").await;
+    let edges = fx.snapshot().await.1;
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    fx.run(1).await.unwrap();
+    let after = fx.row(&key(1)).await.unwrap();
+    assert_eq!(after.version, before.version);
+    assert_eq!(after.item, before.item);
+    assert!(after.reconciled_at > before.reconciled_at);
+    assert_eq!(fx.snapshot().await.1, edges);
+    assert_eq!(fx.replans().await, replans);
+    assert_eq!(fx.count("jobs").await, jobs);
+}
+
+#[tokio::test]
+async fn blocker_close_replans_admitted_blocked_row_label_change_does_not() {
+    let fx = Fixture::new().await;
+    let mut blocked = trusted(1);
+    blocked.blocked_by = 1;
+    fx.tracker.add_issue(blocked.clone());
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![dependency(REPO, 2, true)],
+    );
+    fx.tracker.add_issue(untrusted(2));
+    fx.run(1).await.unwrap();
+    fx.admit(&key(1)).await;
+    fx.clear_replans().await;
+
+    fx.tracker.add_issue(closed(untrusted(2)));
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![dependency(REPO, 2, false)],
+    );
+    fx.run(2).await.unwrap();
+    assert_eq!(
+        fx.row(&key(2)).await.unwrap().item.row.state,
+        ItemState::Closed
+    );
+    assert_eq!(
+        fx.replans().await,
+        [(
+            "replan:p:o/r#1".to_owned(),
+            causes([ReplanCause::BlockerStateChanged])
+        )]
+    );
+
+    fx.clear_replans().await;
+    blocked.labels = vec!["extra".to_owned()];
+    fx.tracker.add_issue(blocked);
+    fx.run(1).await.unwrap();
+    assert_eq!(fx.row(&key(1)).await.unwrap().item.row.labels, ["extra"]);
+    assert!(fx.replans().await.is_empty());
+}
+
+#[tokio::test]
+async fn open_state_change_with_external_work_item_replans() {
+    let fx = Fixture::new().await;
+    let mut blocked = trusted(1);
+    blocked.blocked_by = 1;
+    fx.tracker.add_issue(blocked);
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![dependency(REPO, 2, true)],
+    );
+    fx.tracker.add_issue(untrusted(2));
+    fx.run(1).await.unwrap();
+    fx.clear_replans().await;
+    fx.queue
+        .insert(
+            vec![NewJob {
+                scope: NewJobScope::Item(NewWorkItem {
+                    project: project(),
+                    issue: IssueNumber(2),
+                    kind: WorkItemKind::External,
+                    parent: None,
+                }),
+                kind: Kind::Job(JobKind::Effect),
+                executor: Executor::External,
+                requirements: json!({}),
+                payload: json!({}),
+                priority: 0,
+                delay: Duration::ZERO,
+                coalesce_key: None,
+            }],
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    fx.tracker.add_issue(closed(untrusted(2)));
+    fx.run(2).await.unwrap();
+    assert_eq!(
+        fx.replans().await,
+        [(
+            "replan:p:o/r#2".to_owned(),
+            causes([ReplanCause::BlockerStateChanged])
+        )]
+    );
+}
+
+#[tokio::test]
+async fn two_upserts_while_leased_give_one_rerun_and_last_read_wins() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    assert!(matches!(fx.plan(&key(1)).await, Coalesced::Inserted(_)));
+    let taken = fx.take(JobKind::Reconcile).await;
+    assert!(matches!(fx.plan(&key(1)).await, Coalesced::Rerun(_)));
+    assert!(matches!(fx.plan(&key(1)).await, Coalesced::Rerun(_)));
+    let handler = fx.handler();
+    let done = handler.run(taken.job).await.unwrap();
+    fx.complete(taken.fence, done).await;
+    assert_eq!(fx.count("jobs WHERE kind = 'reconcile'").await, 1);
+
+    fx.tracker.add_issue(issue(
+        1,
+        &["last"],
+        Some(IssueType::Implementation),
+        MAINTAINER,
+    ));
+    let taken = fx.take(JobKind::Reconcile).await;
+    let done = handler.run(taken.job).await.unwrap();
+    fx.complete(taken.fence, done).await;
+    assert_eq!(fx.count("jobs WHERE kind = 'reconcile'").await, 0);
+    assert_eq!(fx.row(&key(1)).await.unwrap().item.row.labels, ["last"]);
+}
+
+#[tokio::test]
+async fn failure_before_commit_leaves_dag_and_queue_unchanged() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    fx.queue
+        .insert(
+            vec![NewJob {
+                scope: NewJobScope::Service(ServiceScope {
+                    project: project(),
+                    issue: None,
+                }),
+                kind: Kind::Job(JobKind::Sweep),
+                executor: Executor::Plane,
+                requirements: json!({}),
+                payload: json!({}),
+                priority: 0,
+                delay: Duration::ZERO,
+                coalesce_key: Some("replan:p:o/r#1".to_owned()),
+            }],
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let failure = fx.run(1).await.unwrap_err();
+    assert_eq!(failure.outcome, AttemptOutcome::Failed);
+    assert_eq!(fx.count("item_dag_nodes").await, 0);
+    assert_eq!(fx.count("item_dag_edges").await, 0);
+    assert!(fx.replans().await.is_empty());
+
+    // A tracker read that fails before the transaction changes nothing either.
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    fx.run(1).await.unwrap();
+    fx.clear_replans().await;
+    let before = fx.snapshot().await;
+    fx.tracker.set_links(
+        &IssueNumber(1),
+        vec![Link {
+            kind: LinkKind::Parent,
+            number: 99,
+        }],
+    );
+    let failure = fx.run(1).await.unwrap_err();
+    assert_eq!(failure.outcome, AttemptOutcome::Failed);
+    assert_eq!(fx.snapshot().await, before);
+    assert!(fx.replans().await.is_empty());
+}
+
+#[tokio::test]
+async fn gone_issue_marks_admitted_row_gone_with_closed() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    fx.run(1).await.unwrap();
+    fx.admit(&key(1)).await;
+    fx.clear_replans().await;
+
+    let empty = Arc::new(FakeTracker::new(login(BEE)));
+    let handler = fx.handler_with(&empty, fx.admission.clone());
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    assert_eq!(empty.issue_reads(), 1);
+    assert_eq!(empty.dependency_reads(), 0);
+    assert_eq!(empty.parent_reads(), 0);
+    assert_eq!(
+        fx.row(&key(1)).await.unwrap().item.row.state,
+        ItemState::Gone
+    );
+    assert_eq!(
+        fx.replans().await,
+        [("replan:p:o/r#1".to_owned(), causes([ReplanCause::Closed]))]
+    );
+}
+
+#[tokio::test]
+async fn foreign_stub_takes_its_state_from_a_pointing_row() {
+    let fx = Fixture::new().await;
+    let mut blocked = trusted(1);
+    blocked.blocked_by = 1;
+    fx.tracker.add_issue(blocked);
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![dependency("other/repo", 5, true)],
+    );
+    fx.run(1).await.unwrap();
+    fx.admit(&key(1)).await;
+    fx.clear_replans().await;
+
+    let foreign = ItemKey::new(project(), "other/repo", IssueNumber(5));
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![dependency("other/repo", 5, false)],
+    );
+    fx.run_with(&fx.handler(), &foreign).await.unwrap();
+    assert_eq!(
+        fx.row(&foreign).await.unwrap().item.row.state,
+        ItemState::Closed
+    );
+    assert_eq!(
+        fx.replans().await,
+        [(
+            "replan:p:o/r#1".to_owned(),
+            causes([ReplanCause::BlockerStateChanged])
+        )]
+    );
+}
+
+#[tokio::test]
+async fn replan_job_completes_without_effects() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(trusted(1));
+    fx.run(1).await.unwrap();
+    let dag = fx.snapshot().await;
+    let taken = fx.take(JobKind::Replan).await;
+    let id: JobId = taken.job.id.clone();
+    let done = Replan.run(taken.job).await.unwrap();
+    assert_eq!(done, Done::default());
+    assert_eq!(done.successors, Successors::default());
+    fx.complete(taken.fence, done).await;
+    let left: i64 = fx
+        .admin
+        .query_one(
+            "SELECT count(*) FROM mintswarm.jobs WHERE id = $1",
+            &[&id.0.parse::<i64>().unwrap()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(left, 0);
+    assert_eq!(fx.count("jobs").await, 0);
+    assert_eq!(fx.snapshot().await, dag);
+}
+
+#[tokio::test]
+async fn a_parent_change_replans_the_admitted_old_and_new_parents() {
+    let fx = Fixture::new().await;
+    for parent in [10, 20] {
+        fx.tracker.add_issue(trusted(parent));
+        fx.run(parent).await.unwrap();
+        fx.admit(&key(parent)).await;
+    }
+    fx.tracker.add_issue(trusted(1));
+    fx.tracker.set_links(
+        &IssueNumber(1),
+        vec![Link {
+            kind: LinkKind::Parent,
+            number: 10,
+        }],
+    );
+    fx.clear_replans().await;
+    fx.run(1).await.unwrap();
+    assert_eq!(
+        fx.replans().await,
+        [
+            (
+                "replan:p:o/r#1".to_owned(),
+                causes([ReplanCause::Admissible, ReplanCause::ParentChanged])
+            ),
+            (
+                "replan:p:o/r#10".to_owned(),
+                causes([ReplanCause::ChildrenChanged])
+            ),
+        ]
+    );
+
+    fx.clear_replans().await;
+    fx.tracker.set_links(
+        &IssueNumber(1),
+        vec![Link {
+            kind: LinkKind::Parent,
+            number: 20,
+        }],
+    );
+    fx.run(1).await.unwrap();
+    assert_eq!(
+        fx.replans().await,
+        [
+            (
+                "replan:p:o/r#1".to_owned(),
+                causes([ReplanCause::ParentChanged])
+            ),
+            (
+                "replan:p:o/r#10".to_owned(),
+                causes([ReplanCause::ChildrenChanged])
+            ),
+            (
+                "replan:p:o/r#20".to_owned(),
+                causes([ReplanCause::ChildrenChanged])
+            ),
+        ]
+    );
+}
