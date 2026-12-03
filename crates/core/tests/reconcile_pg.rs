@@ -186,13 +186,24 @@ impl Fixture {
         tracker: &Arc<FakeTracker>,
         admission: ProjectAdmission,
     ) -> Reconcile<TrackerReads<FakeTracker>> {
+        self.handler_on(tracker, admission, REPO)
+    }
+
+    /// The handler over `tracker` and `admission`, with the project tracking `repository` as
+    /// configured, in any case.
+    fn handler_on(
+        &self,
+        tracker: &Arc<FakeTracker>,
+        admission: ProjectAdmission,
+        repository: &str,
+    ) -> Reconcile<TrackerReads<FakeTracker>> {
         Reconcile::new(
             self.queue.clone(),
             self.dag.clone(),
             Arc::new(TrackerReads::new(Arc::clone(tracker))),
             admission,
             self.senders.clone(),
-            HashMap::from([(project(), REPO.to_owned())]),
+            HashMap::from([(project(), repository.to_owned())]),
         )
     }
 
@@ -990,5 +1001,59 @@ async fn a_parent_change_replans_the_admitted_old_and_new_parents() {
                 causes([ReplanCause::ChildrenChanged])
             ),
         ]
+    );
+}
+
+#[tokio::test]
+async fn a_mixed_case_tracked_repository_reads_own_issues_as_own() {
+    let fx = Fixture::new().await;
+    let handler = fx.handler_on(&fx.tracker, fx.admission.clone(), "O/R");
+    let mut blocked = trusted(1);
+    blocked.blocked_by = 1;
+    fx.tracker.add_issue(blocked);
+    fx.tracker.set_dependencies(
+        &IssueNumber(1),
+        Direction::BlockedBy,
+        vec![dependency("O/R", 2, true)],
+    );
+    fx.tracker.add_issue(untrusted(2));
+    fx.run_with(&handler, &key(1)).await.unwrap();
+
+    let stored = fx.row(&key(1)).await.expect("a full row for an own issue");
+    assert_eq!(stored.item.row.depth, Depth::Full);
+    assert!(stored.item.row.admissible);
+    assert_eq!(stored.item.blockers.len(), 1);
+    assert_eq!(stored.item.blockers[0].key, key(2));
+    assert_eq!(
+        fx.replans().await,
+        [(
+            "replan:p:o/r#1".to_owned(),
+            causes([
+                ReplanCause::Admissible,
+                ReplanCause::BlockersChanged {
+                    added: BTreeSet::from([key(2)]),
+                    removed: BTreeSet::new(),
+                },
+            ])
+        )]
+    );
+
+    // The same-repository blocker is read as an own issue, not through a pointing row: its own
+    // run reads it, and closing it replans the admitted row it blocks.
+    fx.admit(&key(1)).await;
+    fx.clear_replans().await;
+    let reads = fx.tracker.issue_reads();
+    fx.tracker.add_issue(closed(untrusted(2)));
+    fx.run_with(&handler, &key(2)).await.unwrap();
+    assert_eq!(fx.tracker.issue_reads(), reads + 1);
+    let stub = fx.row(&key(2)).await.expect("the blocker's stub");
+    assert_eq!(stub.item.row.depth, Depth::Stub);
+    assert_eq!(stub.item.row.state, ItemState::Closed);
+    assert_eq!(
+        fx.replans().await,
+        [(
+            "replan:p:o/r#1".to_owned(),
+            causes([ReplanCause::BlockerStateChanged])
+        )]
     );
 }

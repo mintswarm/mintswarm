@@ -177,7 +177,10 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
     /// The handler that writes `dag` and `queue`, which share one database, reading the tracker
     /// through `reads`. `admission` gives each project's loaded settings, `senders` classes
     /// authors by the project their repository routes to, and `repositories` names the
-    /// repository whose issues each project tracks (`owner/name`).
+    /// repository whose issues each project tracks (`owner/name`, in any case).
+    ///
+    /// Each repository is folded to ASCII lower case here, once, as an [`ItemKey`]'s repository
+    /// is, so every comparison of a key with the project's repository sees one spelling.
     pub fn new(
         queue: PgJobQueue,
         dag: PgItemDag,
