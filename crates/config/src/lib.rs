@@ -67,8 +67,8 @@ pub use setup::load_project_setup;
 pub use shlex::{SplitError, shlex_split};
 pub use state::{
     AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,
-    PLAN_APPROVED, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
-    TrackerField,
+    PLAN_APPROVED, PLANNING, QUEUED, REQUIRED_OPTIONS, StateEntry, StateOption, StateSection,
+    StateSettings, StatusMode, TrackerField,
 };
 pub use trust::{Action, ActionTable, ActionTrust, People, Trust, TrustMatch};
 pub use yaml::parse_yaml;
