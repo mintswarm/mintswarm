@@ -4,9 +4,10 @@
 //! in-memory GitHub and a clock that advances when slept on. [`ReqwestTransport`] is the
 //! production transport: async `reqwest` on its own current-thread `tokio` runtime.
 //!
-//! [`Client`] spaces content-creating writes (every `POST`) one second apart on the clock, and
+//! [`Client`] spaces writes (every request but a `GET`) one second apart on the clock. It
 //! retries a request GitHub refuses for a rate limit (a 403 or 429 with `retry-after`, or with
-//! `x-ratelimit-remaining: 0`) at most [`RETRIES`] times.
+//! `x-ratelimit-remaining: 0`), and a `GET` that meets a 5xx or a transport error, at most
+//! [`RETRIES`] times.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -18,6 +19,9 @@ pub const WRITE_GAP: Duration = Duration::from_secs(1);
 
 /// How many times a rate-limited request is retried before the run fails.
 pub const RETRIES: usize = 3;
+
+/// The wait before retrying a `GET` that met a 5xx or a transport error.
+pub const TRANSIENT_WAIT: Duration = Duration::from_secs(5);
 
 /// The wait after a rate-limit refusal that names no `retry-after`.
 pub const LIMIT_WAIT: Duration = Duration::from_secs(60);
@@ -232,39 +236,47 @@ impl<'a> Client<'a> {
         self.last_write.set(Some(self.clock.now()));
     }
 
-    /// Sends one request, pacing a `POST` and retrying a rate-limit refusal, and returns the
-    /// body of a 2xx response.
+    /// Sends one request and returns the body of a 2xx response. A write (any method but `GET`)
+    /// is paced. A rate-limit refusal is retried, and so is a `GET` that meets a 5xx or a
+    /// transport error, each at most [`RETRIES`] times.
     fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, String> {
         let mut retries = 0;
         loop {
-            if method == Method::Post {
+            if method != Method::Get {
                 self.pace();
             }
-            let response = self.transport.request(method, path, body)?;
-            if (200..300).contains(&response.status) {
-                return Ok(response.body);
-            }
-            if let Some(wait) = limit_wait(&response) {
-                if retries < RETRIES {
-                    retries += 1;
-                    self.clock.sleep(wait);
-                    continue;
-                }
+            let wait = match self.transport.request(method, path, body) {
+                Ok(response) if (200..300).contains(&response.status) => return Ok(response.body),
+                Ok(response) => match limit_wait(&response) {
+                    Some(wait) => (wait, "still rate-limited".to_owned()),
+                    None if method == Method::Get && response.status >= 500 => {
+                        (TRANSIENT_WAIT, format!("status {}", response.status))
+                    }
+                    None => {
+                        let message = response
+                            .body
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        return Err(format!(
+                            "{} {path}: status {}: {message}",
+                            method.name(),
+                            response.status
+                        ));
+                    }
+                },
+                Err(error) if method == Method::Get => (TRANSIENT_WAIT, error),
+                Err(error) => return Err(error),
+            };
+            let (wait, last) = wait;
+            if retries == RETRIES {
                 return Err(format!(
-                    "{} {path}: still rate-limited after {RETRIES} retries",
+                    "{} {path}: {last} after {RETRIES} retries",
                     method.name()
                 ));
             }
-            let message = response
-                .body
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            return Err(format!(
-                "{} {path}: status {}: {message}",
-                method.name(),
-                response.status
-            ));
+            retries += 1;
+            self.clock.sleep(wait);
         }
     }
 

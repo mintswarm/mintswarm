@@ -64,6 +64,9 @@ struct Fake {
     failures: Vec<(Method, String, u16)>,
     /// How many `POST`s are refused with a `retry-after` before they succeed.
     throttle: usize,
+    /// How the next timeline reads fail, in order: with a status, or `None` for a transport
+    /// error.
+    glitches: RefCell<Vec<Option<u16>>>,
     state: RefCell<State>,
 }
 
@@ -109,6 +112,7 @@ impl Fake {
             policy,
             failures: Vec::new(),
             throttle: 0,
+            glitches: RefCell::new(Vec::new()),
             state: RefCell::new(state),
         }
     }
@@ -327,6 +331,15 @@ impl Transport for Fake {
                     headers: vec![("retry-after".to_owned(), "7".to_owned())],
                     body: json!({"message": "secondary rate limit"}),
                 });
+            }
+        }
+        if path.contains("/timeline") {
+            let mut glitches = self.glitches.borrow_mut();
+            if !glitches.is_empty() {
+                return match glitches.remove(0) {
+                    Some(status) => Ok(reply(status, json!({"message": "unavailable"}))),
+                    None => Err(format!("GET {path}: connection reset")),
+                };
             }
         }
         for (failing, prefix, status) in &self.failures {
@@ -839,13 +852,54 @@ fn writes_are_paced() {
         .iter()
         .filter(|d| **d == github::WRITE_GAP)
         .count();
+    let writes = run.fake.writes();
+    assert!(writes.iter().any(|(method, _, _)| *method == Method::Patch));
+    assert!(
+        writes
+            .iter()
+            .any(|(method, _, _)| *method == Method::Delete)
+    );
+    // Every write after the first, cleanup's closes and deletes included, waits its gap: the
+    // poll ends at once, so no other sleep separates them.
+    assert_eq!(gaps, writes.len() - 1);
+}
+
+#[test]
+fn transient_read_failures_retry_bounded() {
+    // Three failed reads of one timeline, then success: the run reaches its report.
+    let run = Run::new(Box::new(|_, _| Some(Duration::ZERO)));
+    *run.fake.glitches.borrow_mut() = vec![Some(502), None, Some(503)];
+    assert_eq!(run.go(), Ok(Verdict::Conclusive));
+    let waits = run
+        .clock
+        .sleeps
+        .borrow()
+        .iter()
+        .filter(|d| **d == github::TRANSIENT_WAIT)
+        .count();
+    assert_eq!(waits, 3);
+    assert_eq!(run.report()["verdict"], "conclusive");
+
+    // Four in a row: the retries run out and the run fails, after cleanup.
+    let run = Run::new(Box::new(|_, _| Some(Duration::ZERO)));
+    *run.fake.glitches.borrow_mut() = vec![Some(502), None, Some(502), None];
+    let error = run.go().unwrap_err();
+    assert!(error.contains("after 3 retries"), "{error}");
+    assert!(run.fake.state.borrow().issues.values().all(|i| !i.open));
+
+    // A write is never retried on a 5xx.
+    let mut run = Run::new(Box::new(|_, _| Some(Duration::ZERO)));
+    run.fake
+        .failures
+        .push((Method::Post, format!("/repos/{UPSTREAM}/issues"), 502));
+    assert!(run.go().is_err());
     let posts = run
         .fake
         .writes()
         .iter()
         .filter(|(method, _, _)| *method == Method::Post)
         .count();
-    assert_eq!(gaps, posts - 1);
+    assert_eq!(posts, 1);
 }
 
 #[test]
