@@ -53,10 +53,13 @@
 //!   the content column of the list item it sits in), an indented code block (four spaces or a
 //!   tab beyond that column, after a blank line or at the start) or a code span. An unclosed
 //!   code span runs on to the next lines until its closing backticks, a blank line or a fence
-//!   opener, so a stray backtick makes the rest of its paragraph content.
+//!   opener, so a stray backtick makes the rest of its paragraph content. The Markdown lexing
+//!   lives in `mintswarm_domain::markup`.
 //! - Every other file, JSON included, has no comments: [`comment_only`] gives `None`.
 
 use std::collections::VecDeque;
+
+use mintswarm_domain::markup::{Class, MarkupLexer};
 
 /// The comment family of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,8 +131,8 @@ pub fn comment_only(path: &str, text: &str) -> Option<Vec<bool>> {
         Family::Hash => run(&mut LineStart { semicolon: false }, &chars),
         Family::HashSemicolon => run(&mut LineStart { semicolon: true }, &chars),
         Family::Sql => run(&mut Sql::default(), &chars),
-        Family::Markdown => run(&mut Markup::new(true), &chars),
-        Family::Markup => run(&mut Markup::new(false), &chars),
+        Family::Markdown => run(&mut MarkupMarks(MarkupLexer::new(true)), &chars),
+        Family::Markup => run(&mut MarkupMarks(MarkupLexer::new(false)), &chars),
     };
     if family.hashes() && lines.first().is_some_and(|line| line.starts_with("#!")) {
         flags[0] = false;
@@ -234,18 +237,6 @@ fn run(lexer: &mut impl Lexer, lines: &[Vec<char>]) -> Vec<bool> {
 
 fn is_ident(c: Option<char>) -> bool {
     c.is_some_and(|c| c.is_alphanumeric() || c == '_')
-}
-
-/// Whether `line` holds `pattern` at `at`.
-fn holds(line: &[char], at: usize, pattern: &str) -> bool {
-    let mut i = at;
-    for p in pattern.chars() {
-        if line.get(i) != Some(&p) {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 // --- C-like ---------------------------------------------------------------------------------
@@ -923,194 +914,19 @@ impl Lexer for Sql {
 
 // --- markup ---------------------------------------------------------------------------------
 
-/// `<!-- -->` comments; in Markdown, none inside fenced and indented code blocks or code spans.
-struct Markup {
-    markdown: bool,
-    comment: bool,
-    /// The open fence's character, length and the content column of its container.
-    fence: Option<(char, usize, usize)>,
-    /// Whether the previous line was blank, or there was none.
-    after_blank: bool,
-    /// Whether the previous non-blank line was in an indented code block.
-    indented: bool,
-    /// The backtick run of a code span left open at the end of the previous line.
-    span: Option<usize>,
-    /// The content column of the list item the current lines belong to.
-    list: Option<usize>,
-}
+/// The comment rule's view of [`MarkupLexer`]: comment characters mark comment, every other
+/// class marks code.
+struct MarkupMarks(MarkupLexer);
 
-impl Markup {
-    fn new(markdown: bool) -> Self {
-        Markup {
-            markdown,
-            comment: false,
-            fence: None,
-            after_blank: true,
-            indented: false,
-            span: None,
-            list: None,
-        }
-    }
-
-    /// Lexes `s` for comments, and in Markdown for code spans, from the current comment and
-    /// code span state.
-    fn inline(&mut self, s: &[char], m: &mut Marks) {
-        let mut i = 0;
-        while i < s.len() {
-            let c = s[i];
-            if let Some(run) = self.span {
-                let end = closing(s, i, run).map_or(s.len(), |k| {
-                    self.span = None;
-                    k + run
-                });
-                m.codes(&s[i..end]);
-                i = end;
-                continue;
-            }
-            if self.comment {
-                if holds(s, i, "-->") {
-                    m.comments(&s[i..i + 3]);
-                    self.comment = false;
-                    i += 3;
-                } else {
-                    m.comment(c);
-                    i += 1;
-                }
-                continue;
-            }
-            if holds(s, i, "<!--") {
-                m.comments(&s[i..i + 4]);
-                self.comment = true;
-                i += 4;
-                continue;
-            }
-            if self.markdown && c == '`' {
-                let run = s[i..].iter().take_while(|c| **c == '`').count();
-                m.codes(&s[i..i + run]);
-                self.span = Some(run);
-                i += run;
-                continue;
-            }
-            m.code(c);
-            i += 1;
-        }
-    }
-
-    /// A Markdown line outside a comment and a fence.
-    fn block(&mut self, s: &[char], m: &mut Marks) {
-        let indent = indentation(s);
-        if let Some(column) = list_item(s) {
-            self.list = Some(column);
-        } else if self.list.is_some_and(|column| indent < column) && self.after_blank {
-            self.list = None;
-        }
-        let base = self.list.unwrap_or(0);
-        let opener =
-            |base: usize| fence(s, base).filter(|(c, _, rest)| *c == '~' || !rest.contains(&'`'));
-        let nested = opener(base).map(|(c, run, _)| (c, run, base));
-        let top = || opener(0).map(|(c, run, _)| (c, run, 0));
-        // A fence opener interrupts the paragraph, and ends a code span left open in it.
-        if let Some((c, run, base)) = nested.or_else(top) {
-            m.codes(s);
-            self.span = None;
-            if base == 0 {
-                self.list = None;
-            }
-            self.fence = Some((c, run, base));
-            self.indented = false;
-        } else if (self.after_blank || self.indented)
-            && self.span.is_none()
-            && ((base == 0 && s.first() == Some(&'\t')) || indent >= base + 4)
-        {
-            m.codes(s);
-            self.indented = true;
-        } else {
-            self.indented = false;
-            self.inline(s, m);
-        }
-    }
-}
-
-/// Where a closing run of exactly `run` backticks starts in `s`, at `from` or after it.
-fn closing(s: &[char], from: usize, run: usize) -> Option<usize> {
-    (from..s.len()).find(|k| {
-        s[*k] == '`'
-            && (*k == 0 || s[*k - 1] != '`')
-            && s[*k..].iter().take_while(|c| **c == '`').count() == run
-    })
-}
-
-/// The content column of a list item a line opens: after its indentation, a `-`, `*` or `+`
-/// bullet, or up to nine digits and `.` or `)`, followed by spaces or the line's end.
-fn list_item(s: &[char]) -> Option<usize> {
-    let indent = indentation(s);
-    let rest = &s[indent..];
-    let marker = match rest.first()? {
-        '-' | '*' | '+' => 1,
-        c if c.is_ascii_digit() => {
-            let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
-            if digits > 9 || !matches!(rest.get(digits), Some('.' | ')')) {
-                return None;
-            }
-            digits + 1
-        }
-        _ => return None,
-    };
-    let spaces = rest[marker..].iter().take_while(|c| **c == ' ').count();
-    if spaces == 0 && marker < rest.len() {
-        return None;
-    }
-    let spaces = if spaces == 0 || spaces > 4 { 1 } else { spaces };
-    Some(indent + marker + spaces)
-}
-
-/// The fence a line opens or closes, after up to three spaces beyond the content column `base`
-/// of its container: its character, length and what follows it.
-fn fence(s: &[char], base: usize) -> Option<(char, usize, &[char])> {
-    let indent = indentation(s);
-    if indent < base || indent - base > 3 {
-        return None;
-    }
-    let c = *s.get(indent)?;
-    if c != '`' && c != '~' {
-        return None;
-    }
-    let run = s[indent..].iter().take_while(|x| **x == c).count();
-    (run >= 3).then(|| (c, run, &s[indent + run..]))
-}
-
-impl Lexer for Markup {
+impl Lexer for MarkupMarks {
     fn line(&mut self, s: &[char], m: &mut Marks) {
-        let blank = s.iter().all(|c| c.is_whitespace());
-        if !self.markdown || self.comment {
-            self.inline(s, m);
-            self.after_blank = blank;
-            return;
-        }
-        if let Some((c, run, base)) = self.fence {
-            if blank || base == 0 || indentation(s) >= base {
-                m.codes(s);
-                if let Some((close, length, rest)) = fence(s, base)
-                    && close == c
-                    && length >= run
-                    && rest.iter().all(|c| c.is_whitespace())
-                {
-                    self.fence = None;
-                }
-                self.after_blank = blank;
-                return;
+        let mut classes = Vec::with_capacity(s.len());
+        self.0.line(s, &mut classes);
+        for (c, class) in s.iter().zip(classes) {
+            match class {
+                Class::Comment => m.comment(*c),
+                Class::Text | Class::Code | Class::Unsettled => m.code(*c),
             }
-            // A line less indented than the list item ends the item, and the fence with it.
-            self.fence = None;
-            self.list = None;
         }
-        if blank {
-            // A blank line ends a paragraph and its open code span, and keeps an indented code
-            // block open.
-            self.span = None;
-        } else {
-            self.block(s, m);
-        }
-        self.after_blank = blank;
     }
 }
