@@ -838,7 +838,8 @@ pub trait JobQueue: Send + Sync {
     /// `cancelled` job is left unchanged. An `open` holder's `not_before` becomes the earlier of
     /// its own and the store's clock plus `job.delay`, so a new hand-off never waits behind a
     /// later repeat; a `failed` holder's stays, so its retry backoff and any host `retry_after`
-    /// hold. Otherwise only the payload merges: the holder's kind, scope and priority stay. Refuses a job with no key, and a key held by a job of another kind.
+    /// hold. Otherwise only the payload merges: the holder's kind, scope and priority stay.
+    /// Refuses a job with no key, and a key held by a job of another kind.
     fn coalesce(&self, job: NewJob) -> impl Future<Output = Result<Coalesced, Self::Error>> + Send;
 
     /// Adds a blocking edge; refuses one that would close a cycle.
