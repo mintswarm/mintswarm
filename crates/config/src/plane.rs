@@ -14,16 +14,20 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 pub use mintswarm_domain::hosting::Host;
-use mintswarm_domain::ids::{GitHubUserId, InstallationId, ProjectId, RepoKey, TrackerKey};
+use mintswarm_domain::ids::{GitHubUserId, InstallationId, ProjectId};
 use mintswarm_domain::project::{
-    CodeRepository, Installation, Location, MemoryBackend, MemoryStore, Owner, OwnerKind,
-    ProjectMode, ProjectParts, ProjectRecord, Tracker, TrackerRole,
+    CodeRepository, Installation, MemoryBackend, MemoryStore, Owner, OwnerKind, ProjectMode,
+    ProjectParts, ProjectRecord, Tracker, TrackerRole,
 };
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
 use serde_json::{Map, Value};
 
+use crate::record::{
+    DEFAULT_MEMORY_BRANCH, field, host, location, mapping, memories, only_keys,
+    optional_installation, owner_and_name, positive, repo_key, sequence, string, tracker_key,
+};
 use crate::{Error, Path, parse_yaml};
 
 /// The variable that overrides `listen`.
@@ -387,14 +391,15 @@ const PROJECT_KEYS: &[&str] = &[
     "decision_tracker",
 ];
 
-/// The memory store's branch when `memories.branch` is absent.
-pub const DEFAULT_MEMORY_BRANCH: &str = "mintswarm-memories";
+/// The keys of a `locations` entry.
+const LOCATION_KEYS: &[&str] = &["repo", "host", "ref", "path", "installation_id"];
+
+/// The keys of `memories`.
+const MEMORY_KEYS: &[&str] = &["backend", "repo", "host", "branch", "installation_id"];
 
 /// The `projects` sequence at `path`.
 fn projects(value: &Value, path: &Path) -> Result<Vec<ProjectRecord>, Error> {
-    let items = value
-        .as_array()
-        .ok_or_else(|| Error::schema(path, "must be a sequence"))?;
+    let items = sequence(value, path)?;
     let mut records: Vec<ProjectRecord> = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let record = project_record(item, &path.index(index))?;
@@ -500,10 +505,12 @@ pub(crate) fn project_record(value: &Value, path: &Path) -> Result<ProjectRecord
     let definitions = location(
         field(locations, &locations_path, "definitions")?,
         &locations_path.key("definitions"),
+        LOCATION_KEYS,
     )?;
     let settings = location(
         field(locations, &locations_path, "settings")?,
         &locations_path.key("settings"),
+        LOCATION_KEYS,
     )?;
     let memories = match map.get("memories") {
         None => MemoryStore {
@@ -513,19 +520,9 @@ pub(crate) fn project_record(value: &Value, path: &Path) -> Result<ProjectRecord
             branch: BranchName(DEFAULT_MEMORY_BRANCH.to_owned()),
             installation_id: settings.installation_id.clone(),
         },
-        Some(value) => memories(value, &path.key("memories"), &settings)?,
+        Some(value) => memories(value, &path.key("memories"), MEMORY_KEYS, Some(&settings))?,
     };
-    let decision_path = path.key("decision_tracker");
-    let decision_tracker = TrackerKey::new(string(
-        field(map, path, "decision_tracker")?,
-        &decision_path,
-    )?)
-    .map_err(|error| {
-        Error::schema(
-            &decision_path,
-            format!("is not a tracker key: {}", error.message),
-        )
-    })?;
+    let decision_tracker = tracker_key(map, path, "decision_tracker")?;
     ProjectRecord::new(ProjectParts {
         id,
         name,
@@ -588,11 +585,7 @@ fn repository(value: &Value, path: &Path) -> Result<CodeRepository, Error> {
         path,
         &["repo_key", "repo", "host", "installation_id", "work_branch"],
     )?;
-    let key_path = path.key("repo_key");
-    let repo_key =
-        RepoKey::new(string(field(map, path, "repo_key")?, &key_path)?).map_err(|error| {
-            Error::schema(&key_path, format!("is not a repo key: {}", error.message))
-        })?;
+    let repo_key = repo_key(map, path)?;
     let repository = owner_and_name(field(map, path, "repo")?, &path.key("repo"))?;
     let branch_path = path.key("work_branch");
     let setup = ProjectSetup::new(BranchName(
@@ -624,14 +617,7 @@ fn tracker(value: &Value, path: &Path) -> Result<Tracker, Error> {
             "mapping",
         ],
     )?;
-    let key_path = path.key("tracker_key");
-    let tracker_key = TrackerKey::new(string(field(map, path, "tracker_key")?, &key_path)?)
-        .map_err(|error| {
-            Error::schema(
-                &key_path,
-                format!("is not a tracker key: {}", error.message),
-            )
-        })?;
+    let tracker_key = tracker_key(map, path, "tracker_key")?;
     let locator = owner_and_name(field(map, path, "repo")?, &path.key("repo"))?;
     let field_account = match map.get("field_account") {
         None => None,
@@ -669,166 +655,4 @@ fn tracker(value: &Value, path: &Path) -> Result<Tracker, Error> {
         role,
         mapping: mapping_name.to_owned(),
     })
-}
-
-/// A `locations` entry at `path`.
-fn location(value: &Value, path: &Path) -> Result<Location, Error> {
-    let map = mapping(value, path)?;
-    only_keys(
-        map,
-        path,
-        &["repo", "host", "ref", "path", "installation_id"],
-    )?;
-    let repository = owner_and_name(field(map, path, "repo")?, &path.key("repo"))?;
-    let git_ref = branch(field(map, path, "ref")?, &path.key("ref"))?;
-    let dir_path = path.key("path");
-    let dir = string(field(map, path, "path")?, &dir_path)?;
-    if !is_location_path(dir) {
-        return Err(Error::schema(
-            &dir_path,
-            "is not empty or a relative path without empty, `.` or `..` segments",
-        ));
-    }
-    Ok(Location {
-        host: host(map, path, "host")?,
-        repository,
-        git_ref,
-        path: dir.to_owned(),
-        installation_id: optional_installation(map, path)?,
-    })
-}
-
-/// `memories` at `path`, each omitted key but `installation_id` taken from `settings` or the
-/// default branch.
-fn memories(value: &Value, path: &Path, settings: &Location) -> Result<MemoryStore, Error> {
-    let map = mapping(value, path)?;
-    only_keys(
-        map,
-        path,
-        &["backend", "repo", "host", "branch", "installation_id"],
-    )?;
-    let backend = match map.get("backend") {
-        None => MemoryBackend::GithubBranch,
-        Some(value) => {
-            let backend_path = path.key("backend");
-            let backend = string(value, &backend_path)?;
-            MemoryBackend::ALL
-                .iter()
-                .copied()
-                .find(|known| known.as_str() == backend)
-                .ok_or_else(|| Error::schema(&backend_path, "must be github-branch"))?
-        }
-    };
-    let repository = match map.get("repo") {
-        None => settings.repository.clone(),
-        Some(value) => owner_and_name(value, &path.key("repo"))?,
-    };
-    let host = match map.get("host") {
-        None => settings.host,
-        Some(_) => host(map, path, "host")?,
-    };
-    let branch = match map.get("branch") {
-        None => BranchName(DEFAULT_MEMORY_BRANCH.to_owned()),
-        Some(value) => branch(value, &path.key("branch"))?,
-    };
-    Ok(MemoryStore {
-        backend,
-        host,
-        repository,
-        branch,
-        installation_id: optional_installation(map, path)?,
-    })
-}
-
-/// The host under `key` of `map`, `github` when absent.
-fn host(map: &Map<String, Value>, path: &Path, key: &str) -> Result<Host, Error> {
-    match map.get(key) {
-        None => Ok(Host::Github),
-        Some(Value::String(host)) if host == Host::Github.name() => Ok(Host::Github),
-        Some(_) => Err(Error::schema(&path.key(key), "must be github")),
-    }
-}
-
-/// `installation_id` of `map`, when given: a positive integer.
-fn optional_installation(
-    map: &Map<String, Value>,
-    path: &Path,
-) -> Result<Option<InstallationId>, Error> {
-    map.get("installation_id")
-        .map(|value| positive(value, &path.key("installation_id")).map(InstallationId))
-        .transpose()
-}
-
-/// A positive integer within `i64`.
-fn positive(value: &Value, path: &Path) -> Result<i64, Error> {
-    value
-        .as_i64()
-        .filter(|&number| number > 0)
-        .ok_or_else(|| Error::schema(path, "must be a positive integer"))
-}
-
-/// The value of `key` in `map`, refused at `path.key` when it is missing.
-fn field<'a>(map: &'a Map<String, Value>, path: &Path, key: &str) -> Result<&'a Value, Error> {
-    map.get(key)
-        .ok_or_else(|| Error::schema(&path.key(key), "is missing"))
-}
-
-fn mapping<'a>(value: &'a Value, path: &Path) -> Result<&'a Map<String, Value>, Error> {
-    value
-        .as_object()
-        .ok_or_else(|| Error::schema(path, "must be a mapping"))
-}
-
-fn sequence<'a>(value: &'a Value, path: &Path) -> Result<&'a Vec<Value>, Error> {
-    value
-        .as_array()
-        .ok_or_else(|| Error::schema(path, "must be a sequence"))
-}
-
-fn string<'a>(value: &'a Value, path: &Path) -> Result<&'a str, Error> {
-    value
-        .as_str()
-        .ok_or_else(|| Error::schema(path, "must be a string"))
-}
-
-fn only_keys(map: &Map<String, Value>, path: &Path, keys: &[&str]) -> Result<(), Error> {
-    match map.keys().find(|key| !keys.contains(&key.as_str())) {
-        Some(key) => Err(Error::schema(&path.key(key), "unknown key")),
-        None => Ok(()),
-    }
-}
-
-fn branch(value: &Value, path: &Path) -> Result<BranchName, Error> {
-    let name = string(value, path)?;
-    if !BranchName::is_valid(name) {
-        return Err(Error::schema(path, "is not a valid branch name"));
-    }
-    Ok(BranchName(name.to_owned()))
-}
-
-/// A repository locator: `owner/name`.
-fn owner_and_name(value: &Value, path: &Path) -> Result<String, Error> {
-    match value {
-        Value::String(repo) if is_owner_and_name(repo) => Ok(repo.clone()),
-        _ => Err(Error::schema(path, "must be a repository as owner/name")),
-    }
-}
-
-/// Whether `path` names a directory of a repository: empty for its root, or `/`-separated
-/// segments none of which is empty, `.` or `..`.
-fn is_location_path(path: &str) -> bool {
-    path.is_empty()
-        || path
-            .split('/')
-            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
-}
-
-/// Whether `repo` is `owner/name`: two non-empty parts without whitespace, split by one `/`.
-pub(crate) fn is_owner_and_name(repo: &str) -> bool {
-    match repo.split_once('/') {
-        Some((owner, name)) => [owner, name]
-            .iter()
-            .all(|part| !part.is_empty() && !part.contains(['/', ' ', '\t', '\n', '\r'])),
-        None => false,
-    }
 }
