@@ -35,6 +35,9 @@ tonic-prost = { workspace = true }
 mintswarm-proto = { path = ".", features = ["fakes"] }
 # The fact id fixture, whose example facts `tests/otlp.rs` encodes.
 mintswarm-domain = { path = "../domain", features = ["test-fixtures"] }
+# Reads the YAML samples of `tests/frontmatter.rs`, the contract tests of the frontmatter
+# schemas against the domain `Frontmatter`.
+yaml-rust2 = { workspace = true }
 
 [build-dependencies]
 protox = { workspace = true }

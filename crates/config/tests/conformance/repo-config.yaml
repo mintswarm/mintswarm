@@ -290,8 +290,8 @@ pipeline:
         command: "cargo test --doc {lib_packages}"
         crates: workspace
       - name: rust-test-postgres
-        command: "cargo nextest run -p mintswarm-core --features pg-tests"
-        crates: [mintswarm-core]
+        command: "cargo nextest run -p mintswarm-core -p mintswarm-server --features mintswarm-core/pg-tests,mintswarm-server/pg-tests"
+        crates: [mintswarm-core, mintswarm-server]
         cache: false
       - name: schemas-drift
         command: "cargo xtask schemas --check --api api --attributes .gitattributes --vendor-script api/proto/opentelemetry/vendor.py"
@@ -386,9 +386,9 @@ pipeline:
         crates: [mintswarm-runner]
         paths: [".mintswarm/stages.md", ".mintswarm/stages/**", ".claude/agents/**", "crates/runner/**", ".dockerignore"]
       - name: plane-check
-        command: "cargo build --locked -p mintswarm-server && build/target/debug/mintswarm-server check --config .mintswarm/config.yaml --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md --stage-result-schema api/schemas/runner/v1/stage_result.schema.json"
+        command: "cargo build --locked -p mintswarm-server && build/target/debug/mintswarm-server check --config .mintswarm/config.yaml --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md --stage-result-schema api/schemas/runner/v1/stage_result.schema.json --frontmatter-schemas api/schemas/runner/v1/frontmatter"
         crates: [mintswarm-server]
-        paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json", "docs/architecture/authentication.md", "docs/architecture/metrics.md", "api/schemas/runner/v1/stage_result.schema.json"]
+        paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json", "docs/architecture/authentication.md", "docs/architecture/metrics.md", "api/schemas/runner/v1/stage_result.schema.json", "api/schemas/runner/v1/frontmatter/**"]
       - name: gate-paths
         command: "cargo build --locked -p mintswarm-runner && build/target/debug/mintswarm-runner tool gate-paths --config .mintswarm/config.yaml"
         crates: [mintswarm-runner]

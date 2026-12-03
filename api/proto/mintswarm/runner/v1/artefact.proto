@@ -22,6 +22,17 @@ enum ArtefactClass {
 extend google.protobuf.EnumValueOptions {
   // The class of an `ArtefactKind` value.
   ArtefactClass artefact_class = 50100;
+  // The full name of the message whose fields are an `ArtefactKind` value's
+  // data keys in its frontmatter, for example
+  // `mintswarm.runner.v1.PlanData`. A kind without it has the header keys
+  // only: the `StageResult` fields but `outputs` and `round`.
+  // `crates/proto/src/schema.rs` generates each kind's frontmatter schema
+  // from the header and this message.
+  string artefact_data = 50101;
+  // Set on an `ArtefactKind` value whose documents carry no frontmatter, such
+  // as the decision records scripts write; such a kind sets no
+  // `artefact_data` and gets no frontmatter schema.
+  bool artefact_without_frontmatter = 50102;
 }
 
 // The closed set of documents the pipeline writes for a work item.
@@ -54,5 +65,8 @@ enum ArtefactKind {
   // The landing stage's report.
   ARTEFACT_KIND_LANDING = 10 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
   // A decision record.
-  ARTEFACT_KIND_DECISION = 11 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  ARTEFACT_KIND_DECISION = 11 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_without_frontmatter) = true
+  ];
 }

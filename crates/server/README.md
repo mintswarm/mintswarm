@@ -19,7 +19,7 @@ mintswarm-server serve --config mintswarm.yaml
 7. reconciles `projects:` in the settings into the project tables (see [The settings](#the-settings));
 8. starts the readiness probe.
 
-Beside these steps, once the leader's migrations have made the job queue's tables, every instance runs the plane executor, which plans and runs the attempt-log prune and the GitHub status poll. The poll reads `github_status.endpoint` every `github_status.interval` and records each GitHub component's state, and the outages it finds, in Postgres.
+Beside these steps, once the leader's migrations have made the job queue's tables, every instance runs the plane executor, which plans and runs the attempt-log prune, the job-log fold and the GitHub status poll. The fold, once a day, turns each attempt whose job-log events are all older than 90 days into one summary row. The poll reads `github_status.endpoint` every `github_status.interval` and records each GitHub component's state, and the outages it finds, in Postgres.
 
 Only one instance leads at a time. A second `serve` against the same database is a standby: it tries for the lock every second and answers `/readyz` with `503` until the leader's database session ends, then takes over and goes through steps 6 to 8. A standby still takes part in steps 3 and 4: it receives webhooks, and ingests and serves the watch once the leader's migrations have made the watch log's tables. Until they exist, verified deliveries wait in the receiver's queue and watch calls wait for the listener to start serving. While the database cannot be reached, `serve` keeps trying every second instead of exiting. A leader whose lock session ends or stops answering exits 1, so it must run under a supervisor that restarts it, such as compose with a restart policy; it comes back as a standby.
 
@@ -134,10 +134,11 @@ It applies the migrations built into the binary to the database of the settings,
 mintswarm-server check --config .mintswarm/config.yaml \
   --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json \
   --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md \
-  --stage-result-schema api/schemas/runner/v1/stage_result.schema.json
+  --stage-result-schema api/schemas/runner/v1/stage_result.schema.json \
+  --frontmatter-schemas api/schemas/runner/v1/frontmatter
 ```
 
-Each flag names one file and runs its own check, which reads only that file; at least one is required.
+Each flag names one file, or for `--frontmatter-schemas` one directory, and runs its own check, which reads only that path; at least one is required.
 
 | Flag | The file must |
 | --- | --- |
@@ -146,10 +147,11 @@ Each flag names one file and runs its own check, which reads only that file; at 
 | `--authentication` | map every `ActionKind` value to its design row, name every `AuthService` method and the contract's enums and messages, and name no edge route or behaviour that is not built |
 | `--metrics` | show in its "Journal lines" section one line that the OTLP codec decodes and writes back byte for byte, and link the codec without restating its rules |
 | `--stage-result-schema` | hold, byte for byte, the schema the descriptors generate |
+| `--frontmatter-schemas` | hold, as a directory, one `<kind>.schema.json` per artefact kind with frontmatter, each byte for byte the schema the descriptors generate, and no other `*.schema.json` |
 
 Each finding is one line on stdout, `<flag>: <message>`, and the run exits 1. With no finding it prints nothing and exits 0. A file that cannot be read, a text input that is not UTF-8, or a schema that does not generate exits 2 with the reason on stderr, as do usage errors.
 
-`--stage-result-schema PATH --write` writes the generated schema to `PATH` instead of checking it, creating any missing directories; it takes none of the other flags. The `plane-check` gate in `.mintswarm/config.yaml` runs the check on the repository's files.
+`--write` writes the generated schemas instead of checking them, creating any missing directories: `--stage-result-schema PATH` to `PATH`, and `--frontmatter-schemas DIR` into `DIR`, removing any `*.schema.json` there that no kind generates. It needs at least one of the two schema flags and takes none of the other flags. The `plane-check` gate in `.mintswarm/config.yaml` runs the check on the repository's files.
 
 ## Minting an installation token
 

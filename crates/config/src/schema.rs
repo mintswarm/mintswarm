@@ -337,8 +337,33 @@ const NON_PRODUCTION: [&str; 9] = [
 const DEFAULT_GATE_TIMEOUT_S: u64 = 1800;
 /// The report formats with a built-in converter, besides `ctrf`.
 const BUILT_IN_FORMATS: [&str; 1] = ["junit"];
+/// The top-level keys of the config.
+pub(crate) const TOP_KEYS: [&str; 6] = [
+    "tracker",
+    "components",
+    "shared",
+    "pipeline",
+    "metrics",
+    "tenets",
+];
+/// The keys of a `components.<name>` entry.
+pub(crate) const COMPONENT_KEYS: [&str; 5] =
+    ["description", "paths", "reviewers", "system", "domain"];
+/// The keys of `tracker`.
+pub(crate) const TRACKER_KEYS: [&str; 10] = [
+    "kind",
+    "kinds",
+    "components",
+    "state",
+    "plan_verdict",
+    "decomp_verdict",
+    "short_title",
+    "fields",
+    "ingest",
+    "actions",
+];
 /// The `pipeline` keys owned by no stage. No [`Stage`] is named after one of them.
-const SHARED_KEYS: [&str; 6] = [
+pub(crate) const SHARED_KEYS: [&str; 6] = [
     "agent",
     "clear",
     "reviewers",
@@ -352,7 +377,7 @@ pub const DEFAULT_DEADMISSION_GRACE: Duration = Duration::from_secs(600);
 const AGENT_KEYS: [&str; 3] = ["harness", "model", "effort"];
 
 /// The keys `pipeline.<stage>` allows: `agent` and the stage's own keys.
-fn block_keys(stage: Stage) -> &'static [&'static str] {
+pub(crate) fn block_keys(stage: Stage) -> &'static [&'static str] {
     match stage {
         Stage::Analyse => &["agent"],
         Stage::Design => &["agent", "store"],
@@ -409,18 +434,7 @@ impl RepoConfig {
     ) -> Result<Self, Error> {
         let root = Path::root();
         let top = mapping(&value, &root)?;
-        known(
-            top,
-            &root,
-            &[
-                "tracker",
-                "components",
-                "shared",
-                "pipeline",
-                "metrics",
-                "tenets",
-            ],
-        )?;
+        known(top, &root, &TOP_KEYS)?;
         let Tracker {
             trust,
             kinds,
@@ -932,7 +946,7 @@ fn check_metrics(value: Option<&Value>, path: &Path) -> Result<Vec<ActivityRule>
 }
 
 /// What `tracker` gives the typed config; every part is empty when `tracker` is absent.
-struct Tracker {
+pub(crate) struct Tracker {
     trust: Trust,
     kinds: Kinds,
     state: Option<StateSettings>,
@@ -952,28 +966,13 @@ impl Default for Tracker {
     }
 }
 
-fn check_tracker(
+pub(crate) fn check_tracker(
     value: &Value,
     path: &Path,
     roles: &[&dyn RoleDescriptor],
 ) -> Result<Tracker, Error> {
     let tracker = mapping(value, path)?;
-    known(
-        tracker,
-        path,
-        &[
-            "kind",
-            "kinds",
-            "components",
-            "state",
-            "plan_verdict",
-            "decomp_verdict",
-            "short_title",
-            "fields",
-            "ingest",
-            "actions",
-        ],
-    )?;
+    known(tracker, path, &TRACKER_KEYS)?;
     if let Some(kind) = tracker.get("kind") {
         string(kind, &path.key("kind"))?;
     }
@@ -1428,11 +1427,7 @@ fn check_components<'a>(
     for (name, spec) in components {
         let spec_path = path.key(name);
         let map = mapping(spec, &spec_path)?;
-        known(
-            map,
-            &spec_path,
-            &["description", "paths", "reviewers", "system", "domain"],
-        )?;
+        known(map, &spec_path, &COMPONENT_KEYS)?;
         if let Some(description) = map.get("description") {
             string(description, &spec_path.key("description"))?;
         }

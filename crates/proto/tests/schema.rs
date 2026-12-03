@@ -5,6 +5,7 @@
 #![cfg(test)]
 
 mod common;
+mod subset;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -21,6 +22,7 @@ use mintswarm_proto::runner::v1::{
 use mintswarm_proto::schema::{self, Error};
 use prost_reflect::DescriptorPool;
 use serde_json::Value;
+use subset::problems;
 
 /// The keywords the generated schema may use.
 const KEYWORDS: [&str; 7] = [
@@ -179,56 +181,6 @@ fn full_stage_result_matches_the_schema() {
     for (name, list, expected) in lists {
         assert_eq!(list.as_array(), Some(&expected), "{name}");
     }
-}
-
-/// Collects into `problems` where `value` breaks `schema`, read through the
-/// keyword subset.
-fn validate(value: &Value, schema: &Value, at: &str, problems: &mut Vec<String>) {
-    let fits = match schema["type"].as_str() {
-        Some("object") => value.is_object(),
-        Some("array") => value.is_array(),
-        Some("string") => value.is_string(),
-        Some("boolean") => value.is_boolean(),
-        Some("integer") => value.as_u64().is_some_and(|n| {
-            schema["minimum"].as_u64().is_none_or(|min| n >= min)
-                && schema["maximum"].as_u64().is_none_or(|max| n <= max)
-        }),
-        other => {
-            problems.push(format!("{at}: unknown type {other:?}"));
-            return;
-        }
-    };
-    if !fits {
-        problems.push(format!("{at}: {value} is not {}", schema["type"]));
-        return;
-    }
-    if let Some(names) = schema.get("enum").and_then(Value::as_array)
-        && !names.contains(value)
-    {
-        problems.push(format!("{at}: {value} is not in the enum"));
-    }
-    if let Some(object) = value.as_object() {
-        let closed = schema.get("additionalProperties") == Some(&Value::Bool(false));
-        for (key, field) in object {
-            match schema["properties"].get(key) {
-                Some(property) => validate(field, property, &format!("{at}.{key}"), problems),
-                None if closed => problems.push(format!("{at}: unknown key {key}")),
-                None => {}
-            }
-        }
-    }
-    if let Some(items) = value.as_array() {
-        for (index, item) in items.iter().enumerate() {
-            validate(item, &schema["items"], &format!("{at}[{index}]"), problems);
-        }
-    }
-}
-
-/// The problems `value` has against `schema`.
-fn problems(value: &Value, schema: &Value) -> Vec<String> {
-    let mut problems = Vec::new();
-    validate(value, schema, "$", &mut problems);
-    problems
 }
 
 #[test]

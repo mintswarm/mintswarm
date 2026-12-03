@@ -1,0 +1,334 @@
+//! The frontmatter schemas `schema::frontmatter_schemas` generates and the domain `Frontmatter`
+//! agree: for every kind with frontmatter, both accept the same YAML samples and refuse the same
+//! mutations, unknown keys inside a question and its options included, the schema holds the
+//! header keys with their serde names and the kind's data keys, and the domain `Header` has the
+//! fields of `StageResult` but the saver-filled ones.
+
+#![cfg(test)]
+
+mod subset;
+
+use std::collections::BTreeSet;
+
+use mintswarm_domain::{ArtefactKind, Frontmatter, FrontmatterError, Header, NoData};
+use mintswarm_proto::prost_types::field_descriptor_proto::{Label, Type};
+use mintswarm_proto::prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorProto};
+use mintswarm_proto::schema::{self, Error, FrontmatterSchema, SAVER_FIELDS, SINGLE_LINE};
+use prost_reflect::DescriptorPool;
+use serde_json::{Map, Number, Value};
+use subset::problems;
+use yaml_rust2::{Yaml, YamlLoader};
+
+/// The header keys, as the criteria name them.
+const HEADER: [&str; 6] = [
+    "status",
+    "artefact",
+    "questions",
+    "reason",
+    "commit",
+    "pr_title",
+];
+
+fn pool() -> &'static DescriptorPool {
+    mintswarm_proto::descriptor_pool().expect("the embedded descriptor set decodes")
+}
+
+fn schemas() -> Vec<FrontmatterSchema> {
+    schema::frontmatter_schemas().expect("the frontmatter schemas generate")
+}
+
+/// The kinds with frontmatter, each with its parsed schema.
+fn kinds() -> Vec<(ArtefactKind, Value)> {
+    schemas()
+        .into_iter()
+        .map(|generated| {
+            let kind: ArtefactKind = serde_json::from_value(Value::from(generated.kind.clone()))
+                .expect("the schema's kind is a domain kind");
+            let value = serde_json::from_str(&generated.text).expect("the schema is JSON");
+            (kind, value)
+        })
+        .collect()
+}
+
+/// A YAML node as JSON; panics on anything a frontmatter cannot hold.
+fn to_json(yaml: &Yaml) -> Value {
+    match yaml {
+        Yaml::Hash(entries) => {
+            let mut map = Map::new();
+            for (key, value) in entries {
+                let Yaml::String(key) = key else {
+                    panic!("a mapping key is not a string: {key:?}");
+                };
+                map.insert(key.clone(), to_json(value));
+            }
+            Value::Object(map)
+        }
+        Yaml::Array(items) => Value::Array(items.iter().map(to_json).collect()),
+        Yaml::String(text) => Value::String(text.clone()),
+        Yaml::Integer(number) => Value::Number(Number::from(*number)),
+        Yaml::Boolean(flag) => Value::Bool(*flag),
+        Yaml::Null => Value::Null,
+        other => panic!("a frontmatter cannot hold {other:?}"),
+    }
+}
+
+/// The one document of `text`, as JSON.
+fn yaml(text: &str) -> Value {
+    let documents = YamlLoader::load_from_str(text).expect("the sample is YAML");
+    let [document] = documents.as_slice() else {
+        panic!("the sample holds {} documents", documents.len());
+    };
+    to_json(document)
+}
+
+/// The minimal sample for `kind`: no `questions` key, and `commit` null.
+fn minimal(kind: ArtefactKind) -> String {
+    format!(
+        "status: complete\nartefact: {}\nreason: \"\"\npr_title: \"feat(api): a title\"\ncommit: null\n",
+        kind.as_str()
+    )
+}
+
+/// The minimal sample for `kind` with one assumption.
+fn with_questions(kind: ArtefactKind) -> String {
+    minimal(kind)
+        + "questions:\n\
+           \x20 - id: q1\n\
+           \x20   kind: assumption\n\
+           \x20   question: Which one?\n\
+           \x20   why: It decides the layout.\n\
+           \x20   shape: one\n\
+           \x20   options:\n\
+           \x20     - { id: a, label: First, consequence: One way, trade_off: Slower }\n\
+           \x20     - { id: b, label: Second, consequence: Another way }\n\
+           \x20   recommendation: { choice: [a], reason: Simpler }\n\
+           \x20   references:\n\
+           \x20     - { kind: file, target: crates/proto/src/schema.rs, lines: \"1-10\" }\n"
+}
+
+/// Whether the domain reads `value` as a `kind` frontmatter.
+fn domain(kind: ArtefactKind, value: &Value) -> Result<Frontmatter, FrontmatterError> {
+    Frontmatter::<NoData>::from_value(kind, value.clone())
+}
+
+#[test]
+fn each_kind_with_frontmatter_has_one_schema() {
+    let generated: Vec<String> = schemas().into_iter().map(|s| s.kind).collect();
+    let expected: Vec<String> = ArtefactKind::ALL
+        .iter()
+        .filter(|kind| kind.has_frontmatter())
+        .map(|kind| kind.as_str().to_owned())
+        .collect();
+    assert_eq!(generated, expected);
+    for generated in schemas() {
+        assert_eq!(
+            generated.file_name,
+            format!("{}.schema.json", generated.kind)
+        );
+        assert!(generated.text.ends_with("}\n"), "{}", generated.kind);
+    }
+}
+
+/// Every string schema under `schema` that lists no enum carries [`SINGLE_LINE`], and every
+/// enum value is lower case.
+fn check_strings(schema: &Value, at: &str) {
+    let is_string = match &schema["type"] {
+        Value::String(name) => name == "string",
+        Value::Array(names) => names.contains(&Value::from("string")),
+        _ => false,
+    };
+    if let Some(names) = schema.get("enum").and_then(Value::as_array) {
+        for name in names.iter().filter_map(Value::as_str) {
+            assert_eq!(name, name.to_ascii_lowercase(), "{at}");
+        }
+    } else if is_string {
+        assert_eq!(schema["pattern"], SINGLE_LINE, "{at}");
+    }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (key, property) in properties {
+            check_strings(property, &format!("{at}.{key}"));
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        check_strings(items, &format!("{at}[]"));
+    }
+}
+
+#[test]
+fn each_schema_holds_the_header_and_the_data_keys() {
+    for (kind, schema) in kinds() {
+        let mut expected: BTreeSet<String> = HEADER.iter().map(|&key| key.to_owned()).collect();
+        if let Some(data) = kind.data_message() {
+            let message = pool()
+                .get_message_by_name(data)
+                .expect("the data message is defined");
+            expected.extend(message.fields().map(|field| field.name().to_owned()));
+        }
+        let keys: BTreeSet<String> = schema["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(keys, expected, "{kind:?}");
+        assert_eq!(schema["additionalProperties"], false, "{kind:?}");
+        assert_eq!(
+            schema["properties"]["artefact"]["enum"],
+            serde_json::json!([kind.as_str()]),
+            "{kind:?}"
+        );
+        check_strings(&schema, kind.as_str());
+        let status = &schema["properties"]["status"]["enum"];
+        assert!(
+            status
+                .as_array()
+                .expect("status enum")
+                .contains(&Value::from("complete"))
+        );
+        let question_kind = &schema["properties"]["questions"]["items"]["properties"]["kind"];
+        assert!(
+            question_kind["enum"]
+                .as_array()
+                .expect("question kind enum")
+                .contains(&Value::from("must_decide"))
+        );
+    }
+}
+
+#[test]
+fn both_readers_accept_the_samples() {
+    for (kind, schema) in kinds() {
+        for sample in [minimal(kind), with_questions(kind)] {
+            let value = yaml(&sample);
+            assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
+            domain(kind, &value).unwrap_or_else(|error| panic!("{sample}: {error}"));
+        }
+    }
+}
+
+/// A named change to the minimal sample of a kind.
+type Mutation = (&'static str, fn(&mut Map<String, Value>, ArtefactKind));
+
+#[test]
+fn both_readers_refuse_the_mutations() {
+    let mutations: [Mutation; 8] = [
+        ("an unknown key", |object, _| {
+            object.insert("unknown".to_owned(), Value::Bool(true));
+        }),
+        ("a missing artefact", |object, _| {
+            object.remove("artefact");
+        }),
+        ("another kind's artefact", |object, kind| {
+            let other = ArtefactKind::ALL
+                .into_iter()
+                .find(|other| *other != kind && other.has_frontmatter())
+                .expect("another kind");
+            object.insert("artefact".to_owned(), Value::from(other.as_str()));
+        }),
+        ("prTitle", |object, _| {
+            let title = object.remove("pr_title").expect("pr_title");
+            object.insert("prTitle".to_owned(), title);
+        }),
+        ("an upper-case enum value", |object, _| {
+            object.insert("status".to_owned(), Value::from("COMPLETE"));
+        }),
+        ("a line break", |object, _| {
+            object.insert("reason".to_owned(), Value::from("one\ntwo"));
+        }),
+        ("an unknown key inside a question", |object, kind| {
+            let mut sample = yaml(&with_questions(kind));
+            sample["questions"][0]["extra"] = Value::Bool(true);
+            object.insert("questions".to_owned(), sample["questions"].clone());
+        }),
+        ("an unknown key inside an option", |object, kind| {
+            let mut sample = yaml(&with_questions(kind));
+            sample["questions"][0]["options"][0]["extra"] = Value::Bool(true);
+            object.insert("questions".to_owned(), sample["questions"].clone());
+        }),
+    ];
+    for (kind, schema) in kinds() {
+        for (name, mutate) in mutations {
+            let mut value = yaml(&minimal(kind));
+            mutate(value.as_object_mut().expect("a mapping"), kind);
+            assert!(
+                !problems(&value, &schema).is_empty(),
+                "{kind:?}: the schema accepts {name}"
+            );
+            let error = domain(kind, &value).expect_err(name);
+            let expected = match name {
+                "an unknown key"
+                | "prTitle"
+                | "an unknown key inside a question"
+                | "an unknown key inside an option" => {
+                    matches!(error, FrontmatterError::UnknownKey { .. })
+                }
+                "a missing artefact" | "an upper-case enum value" => {
+                    matches!(error, FrontmatterError::Header(_))
+                }
+                "another kind's artefact" => matches!(error, FrontmatterError::WrongKind { .. }),
+                _ => matches!(error, FrontmatterError::LineBreak { .. }),
+            };
+            assert!(expected, "{kind:?}: {name} gave {error:?}");
+        }
+    }
+}
+
+#[test]
+fn the_domain_header_is_stage_result_without_the_saver_fields() {
+    let stage_result = pool()
+        .get_message_by_name("mintswarm.runner.v1.StageResult")
+        .expect("StageResult is defined");
+    let expected: BTreeSet<String> = stage_result
+        .fields()
+        .map(|field| field.name().to_owned())
+        .filter(|name| !SAVER_FIELDS.contains(&name.as_str()))
+        .collect();
+    let domain: BTreeSet<String> = Header::field_names()
+        .iter()
+        .map(|&name| name.to_owned())
+        .collect();
+    assert_eq!(domain, expected);
+}
+
+/// A string field named `name`.
+fn string_field(name: &str) -> FieldDescriptorProto {
+    FieldDescriptorProto {
+        name: Some(name.to_owned()),
+        number: Some(1),
+        label: Some(Label::Optional.into()),
+        r#type: Some(Type::String.into()),
+        ..FieldDescriptorProto::default()
+    }
+}
+
+#[test]
+fn a_data_field_named_like_a_header_field_fails_generation() {
+    let mut pool = pool().clone();
+    pool.add_file_descriptor_proto(FileDescriptorProto {
+        name: Some("test/clash.proto".to_owned()),
+        package: Some("test".to_owned()),
+        syntax: Some("proto3".to_owned()),
+        message_type: vec![DescriptorProto {
+            name: Some("ClashData".to_owned()),
+            field: vec![string_field("reason")],
+            ..DescriptorProto::default()
+        }],
+        ..FileDescriptorProto::default()
+    })
+    .expect("the test file builds");
+    let header = pool
+        .get_message_by_name("mintswarm.runner.v1.StageResult")
+        .expect("StageResult is defined");
+    let kind = pool
+        .get_enum_by_name("mintswarm.runner.v1.ArtefactKind")
+        .and_then(|kinds| kinds.get_value_by_name("ARTEFACT_KIND_PLAN"))
+        .expect("ARTEFACT_KIND_PLAN is defined");
+    let data = pool
+        .get_message_by_name("test.ClashData")
+        .expect("ClashData is defined");
+    assert!(matches!(
+        schema::frontmatter_schema(&header, &kind, Some(&data)),
+        Err(Error::HeaderClash { .. })
+    ));
+    assert!(schema::frontmatter_schema(&header, &kind, None).is_ok());
+}

@@ -2,9 +2,12 @@
 //! approvable or evidence.
 //!
 //! The proto `ArtefactKind` in `api/proto/mintswarm/runner/v1/artefact.proto` is the one list of
-//! kinds. `build.rs` generates [`ArtefactKind`] from it, with its serde names and its
-//! approvable/evidence split from each value's `artefact_class` option; no variant is written
-//! here. This set is not the selection axis of the tenets, [`crate::tenets::Kind`].
+//! kinds. `build.rs` generates [`ArtefactKind`] from it, with its serde names, its
+//! approvable/evidence split from each value's `artefact_class` option, and its frontmatter
+//! mapping from the `artefact_data` and `artefact_without_frontmatter` options:
+//! [`ArtefactKind::data_message`] and [`ArtefactKind::has_frontmatter`]. No variant and no
+//! mapping is written here. This set is not the selection axis of the tenets,
+//! [`crate::tenets::Kind`].
 
 include!(concat!(env!("OUT_DIR"), "/artefact_kind.rs"));
 
@@ -57,5 +60,17 @@ mod tests {
         for kind in ArtefactKind::ALL {
             assert_ne!(kind.is_approvable(), kind.is_evidence(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn only_decision_has_no_frontmatter() {
+        for kind in ArtefactKind::ALL {
+            assert_eq!(
+                kind.has_frontmatter(),
+                kind != ArtefactKind::Decision,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(ArtefactKind::Decision.data_message(), None);
     }
 }

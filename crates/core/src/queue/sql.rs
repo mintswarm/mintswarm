@@ -383,12 +383,14 @@ pub(super) const PRUNE_ATTEMPTS: &str = "WITH pruned AS (\
 
 /// Whether the queue's schema has the plane-wide jobs' `jobs_scope` constraint, which the
 /// `20261203000000_plane_jobs` migration adds, the GitHub status table, which the
-/// `20261204000000_github_status` migration adds with the status poll's kind, and the
+/// `20261204000000_github_status` migration adds with the status poll's kind, the job log,
+/// which the `20261206000000_job_log` migration adds with the `prune_job_log` kind, and the
 /// `jobs_service_kind` constraint as the `20261207000000_evaluate_jobs` migration widens it to
 /// `evaluate` and `sweep_commit`: false until the leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
      AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
+     AND to_regclass('mintswarm.job_log') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%sweep_commit%')";

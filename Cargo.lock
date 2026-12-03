@@ -1228,6 +1228,8 @@ name = "mintswarm-config"
 version = "0.1.0"
 dependencies = [
  "mintswarm-domain",
+ "schemars",
+ "serde",
  "serde_json",
  "thiserror",
  "yaml-rust2",
@@ -1318,6 +1320,7 @@ dependencies = [
  "tonic-build",
  "tonic-prost",
  "tonic-prost-build",
+ "yaml-rust2",
 ]
 
 [[package]]

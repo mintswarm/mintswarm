@@ -56,10 +56,16 @@ const UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261204000000_github_status.up.sql");
 const DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261204000000_github_status.down.sql");
-/// The later migration that widens `jobs_service_kind` again, which the revert test reapplies
-/// after this one, since this one's up migration sets the list it knew.
+/// The later migrations that widen the jobs' CHECKs again: the revert test reverts them before
+/// this one and reapplies them after it, in migration order, since each sets the lists it knew.
+const JOB_LOG_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261206000000_job_log.up.sql");
+const JOB_LOG_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261206000000_job_log.down.sql");
 const EVALUATE_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.up.sql");
+const EVALUATE_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.down.sql");
 
 fn pool_on(db: &TestDatabase) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -825,10 +831,10 @@ async fn the_migration_reverts_and_applies_again() {
     let (db, admin) = setup().await;
     admin
         .batch_execute(&format!(
-            "SET search_path TO mintswarm; BEGIN; {DOWN} COMMIT;"
+            "SET search_path TO mintswarm; BEGIN; {EVALUATE_DOWN} {JOB_LOG_DOWN} {DOWN} COMMIT;"
         ))
         .await
-        .expect("the down migration applies");
+        .expect("the down migrations apply");
     let tables: i64 = scalar(
         &admin,
         "SELECT count(*) FROM pg_tables WHERE schemaname = 'mintswarm' \
@@ -837,7 +843,7 @@ async fn the_migration_reverts_and_applies_again() {
     .await;
     assert_eq!(tables, 0);
     admin
-        .batch_execute(&format!("BEGIN; {UP} {EVALUATE_UP} COMMIT;"))
+        .batch_execute(&format!("BEGIN; {UP} {JOB_LOG_UP} {EVALUATE_UP} COMMIT;"))
         .await
         .expect("the up migrations apply again");
     PgJobQueue::new(pool_on(&db))
