@@ -504,6 +504,26 @@ fn bare_numbers_in_raw_html_are_rewritten() {
             "<details>\nhttps://example.com/x,GH-1\n</details>".to_owned(),
             format!("<details>\nhttps://example.com/x,{m}\n</details>"),
         ),
+        (
+            "- <div>\n  https://example.com/x,#1\n  </div>".to_owned(),
+            format!("- <div>\n  https://example.com/x,{m}\n  </div>"),
+        ),
+        (
+            "1. <details>\n   https://example.com/x,#1\n   </details>".to_owned(),
+            format!("1. <details>\n   https://example.com/x,{m}\n   </details>"),
+        ),
+        (
+            "* <table>\n  (www.example.com/x,#1)\n".to_owned(),
+            format!("* <table>\n  (www.example.com/x,{m})\n"),
+        ),
+        (
+            "> - <div>\n>   https://example.com/x,GH-1\n".to_owned(),
+            format!("> - <div>\n>   https://example.com/x,{m}\n"),
+        ),
+        (
+            "+ <p>\n  https://example.com/x,#1".to_owned(),
+            format!("+ <p>\n  https://example.com/x,{m}"),
+        ),
     ] {
         assert_rendered(&text, &source, FindingKind::SourceReference, &expected);
     }
@@ -580,5 +600,33 @@ fn escaped_and_encoded_references_are_rewritten() {
     let text = "a \\# b &amp; c &#35;x";
     for surface in Surface::ALL {
         assert_eq!(neutralise(text, surface, &source, &refs()).as_str(), text);
+    }
+}
+
+#[test]
+fn fj_ligature_references_are_rewritten() {
+    let refs = SourceRefs::new(vec![SourceRepo {
+        locator: locator("fjord/fjx"),
+        forks: Vec::new(),
+    }]);
+    let other = locator("owner/other");
+    let m = DROP_MARKER;
+    for (text, expected) in [
+        ("&fjlig;ord/fjx#1", m.to_owned()),
+        ("fjord/&fjlig;x#1", m.to_owned()),
+        ("https://github.com/&fjlig;ord/fjx/issues/1", m.to_owned()),
+        (
+            "[x](https://github.com/fjord/&fjlig;x/pull/2)",
+            format!("x {m}"),
+        ),
+    ] {
+        for surface in MARKDOWN_SURFACES {
+            let findings = find(text, surface, &other, &refs);
+            assert_eq!(findings.len(), 1, "{surface:?} {text:?}");
+            assert!(findings[0].forbidden);
+            let out = neutralise(text, surface, &other, &refs);
+            assert_eq!(out.as_str(), expected, "{surface:?} {text:?}");
+            assert_eq!(neutralise(out.as_str(), surface, &other, &refs), out);
+        }
     }
 }

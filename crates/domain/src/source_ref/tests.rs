@@ -318,6 +318,7 @@ fn prefix_texts(count: usize) -> Vec<String> {
             "&period;",
             "&lpar;",
             "&NewLine;",
+            "&fjlig;",
         ]
         .map(str::to_owned),
     );
@@ -390,8 +391,20 @@ fn prefix_texts(count: usize) -> Vec<String> {
         .map(|_| {
             let mut text = String::new();
             for _ in 0..pick(3) + 1 {
-                // A quarter of the segments sit in raw HTML.
-                let wrap = ["", "", "", "<div>\n", "<td>", "<details>\n"][pick(6)];
+                // Some segments sit in raw HTML, in a list item or a block quote too.
+                let wrap = [
+                    "",
+                    "",
+                    "",
+                    "",
+                    "<div>\n",
+                    "<td>",
+                    "<details>\n",
+                    "- <div>\n  ",
+                    "1. <details>\n   ",
+                    "> - <div>\n>   ",
+                    "+ <p>\n  ",
+                ][pick(11)];
                 text.push_str(wrap);
                 text.push_str(&around[pick(around.len())]);
                 text.push_str(prefixes[pick(prefixes.len())]);

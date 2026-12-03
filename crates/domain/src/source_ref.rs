@@ -1038,7 +1038,8 @@ fn percent_decode(text: &str) -> String {
     out
 }
 
-/// The named character references that decode to an ASCII character or a no-break space.
+/// The named character references that decode to ASCII characters, or to a no-break space;
+/// `&fjlig;`, which decodes to two, is handled by [`decode`].
 const ENTITIES: &[(&str, char)] = &[
     ("Tab", '\t'),
     ("NewLine", '\n'),
@@ -1127,6 +1128,13 @@ fn decode(text: &str) -> (String, Vec<Range<usize>>) {
     let mut at = 0;
     while let Some(c) = text[at..].chars().next() {
         let next = text[at + c.len_utf8()..].chars().next();
+        // `&fjlig;` is the one named reference that decodes to two ASCII characters.
+        if text[at..].starts_with("&fjlig;") {
+            out.push_str("fj");
+            spans.extend([at..at + 7, at..at + 7]);
+            at += 7;
+            continue;
+        }
         let (decoded, length) = match c {
             '\\' if next.is_some_and(|n| n.is_ascii_punctuation()) => (next.unwrap_or('\\'), 2),
             '&' => reference(&text[at..]).unwrap_or(('&', 1)),
@@ -1139,21 +1147,22 @@ fn decode(text: &str) -> (String, Vec<Range<usize>>) {
     (out, spans)
 }
 
-/// For each byte of `text`, whether it lies in raw HTML, where cmark-gfm autolinks nothing: on
-/// a line that opens an HTML block with a tag, up to the next blank line, or on a line that
-/// holds a tag anywhere.
+/// For each byte of `text`, whether it may lie in raw HTML, where cmark-gfm autolinks nothing:
+/// from any line that holds a tag up to the next blank line.
 fn html(text: &str) -> Vec<bool> {
     let mut marks = Vec::with_capacity(text.len());
     let mut block = false;
     for line in text.split_inclusive('\n') {
+        let inline = line.match_indices('<').any(|(k, _)| tag(&line[k..]));
         if line.trim().is_empty() {
             block = false;
         } else {
+            // A tag anywhere on the line may open a block, as after a list marker or a quote
+            // marker, so it opens one up to the next blank line.
             let start = line.trim_start_matches([' ', '\t', '>']);
-            block |= tag(start);
+            block |= tag(start) || inline;
         }
-        let inline = line.match_indices('<').any(|(k, _)| tag(&line[k..]));
-        marks.extend(std::iter::repeat_n(block || inline, line.len()));
+        marks.extend(std::iter::repeat_n(block, line.len()));
     }
     marks
 }
