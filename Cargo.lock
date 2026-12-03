@@ -1416,9 +1416,11 @@ version = "0.1.0"
 dependencies = [
  "mintswarm-domain",
  "mintswarm-tenets",
+ "reqwest",
  "schemars",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

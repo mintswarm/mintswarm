@@ -12,6 +12,11 @@
 //! - `tenet-imports --config C --clones D` validates the tenet packs the config `C` imports from
 //!   other repositories, at their pins, with this workspace's validator, keeping bare clones
 //!   under `D`.
+//! - `xref-verify --api URL --upstream O/R --fork O/R --run-tag T --wait S --report F --summary M`
+//!   checks which reference forms written on the fork `--fork` create cross-reference events on
+//!   the upstream `--upstream`, through the REST API at `URL`, with the token from
+//!   `XREF_VERIFY_TOKEN`; it writes the JSON report to `F` and appends a table to `M`. It runs
+//!   only from the manually dispatched `xref-verify` workflow.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,10 +25,13 @@ mod attributes;
 mod schemas;
 mod tenet_imports;
 mod vendored;
+mod xref_verify;
 
 const USAGE: &str = "usage: cargo xtask schemas --api <dir>
        cargo xtask schemas --check --api <dir> --attributes <file> --vendor-script <file>
        cargo xtask tenet-imports --config <file> --clones <dir>
+       cargo xtask xref-verify --api <url> --upstream <owner/repo> --fork <owner/repo> \
+           --run-tag <tag> --wait <seconds> --report <file> --summary <file>
 regenerate this repository's schemas with: cargo xtask schemas --api api";
 
 /// One task, with every path it reads or writes.
@@ -39,6 +47,8 @@ enum Task {
     },
     /// Validate the pinned tenet imports.
     TenetImports { config: PathBuf, clones: PathBuf },
+    /// Verify cross-reference events on a scratch repository pair.
+    XrefVerify(xref_verify::Options),
 }
 
 /// The command line does not name one task with all its arguments.
@@ -82,6 +92,15 @@ fn required(found: &[(&str, &str)], flag: &str) -> Result<PathBuf, UsageError> {
         .ok_or(UsageError)
 }
 
+/// The value of `flag`, which must be present, as a string.
+fn required_str(found: &[(&str, &str)], flag: &str) -> Result<String, UsageError> {
+    found
+        .iter()
+        .find(|(name, _)| *name == flag)
+        .map(|(_, value)| (*value).to_owned())
+        .ok_or(UsageError)
+}
+
 /// The task the arguments name.
 fn parse(args: &[&str]) -> Result<Task, UsageError> {
     match args {
@@ -111,7 +130,48 @@ fn parse(args: &[&str]) -> Result<Task, UsageError> {
                 clones: required(&found, "--clones")?,
             })
         }
+        ["xref-verify", rest @ ..] => {
+            let found = flags(
+                rest,
+                &[
+                    "--api",
+                    "--upstream",
+                    "--fork",
+                    "--run-tag",
+                    "--wait",
+                    "--report",
+                    "--summary",
+                ],
+                &[],
+            )?;
+            Ok(Task::XrefVerify(xref_verify::Options {
+                api: required_str(&found, "--api")?,
+                upstream: required_str(&found, "--upstream")?,
+                fork: required_str(&found, "--fork")?,
+                run_tag: required_str(&found, "--run-tag")?,
+                wait: required_str(&found, "--wait")?
+                    .parse()
+                    .map_err(|_| UsageError)?,
+                report: required(&found, "--report")?,
+                summary: required(&found, "--summary")?,
+            }))
+        }
         _ => Err(UsageError),
+    }
+}
+
+/// Runs `xref-verify` with the token from its own variable, the system clock and a `reqwest`
+/// transport; an inconclusive run is an error, after its report is written.
+fn xref_verify(options: &xref_verify::Options) -> Result<(), String> {
+    let token = xref_verify::token(&|name| std::env::var(name).ok())?;
+    let transport = xref_verify::github::ReqwestTransport::new(&options.api, token)?;
+    let clock = xref_verify::github::SystemClock::new();
+    match xref_verify::run(options, &transport, &clock)? {
+        xref_verify::Verdict::Conclusive => Ok(()),
+        xref_verify::Verdict::Inconclusive => Err(format!(
+            "inconclusive: a surface's raw control produced no event; see {}",
+            options.report.display()
+        )),
     }
 }
 
@@ -136,6 +196,7 @@ fn main() -> ExitCode {
             vendored::FILES,
         ),
         Task::TenetImports { config, clones } => tenet_imports::check(&config, &clones),
+        Task::XrefVerify(options) => xref_verify(&options),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -276,6 +337,83 @@ mod tests {
         );
         assert_eq!(parse(&["schema", "--api", "a"]), Err(UsageError));
         assert_eq!(parse(&[]), Err(UsageError));
+    }
+
+    const XREF: [&str; 14] = [
+        "--api",
+        "https://api.example",
+        "--upstream",
+        "o/u",
+        "--fork",
+        "f/u",
+        "--run-tag",
+        "7-1",
+        "--wait",
+        "600",
+        "--report",
+        "r.json",
+        "--summary",
+        "s.md",
+    ];
+
+    fn xref(args: &[&str]) -> Result<Task, UsageError> {
+        let mut all = vec!["xref-verify"];
+        all.extend_from_slice(args);
+        parse(&all)
+    }
+
+    fn xref_options() -> Task {
+        Task::XrefVerify(xref_verify::Options {
+            api: "https://api.example".into(),
+            upstream: "o/u".into(),
+            fork: "f/u".into(),
+            run_tag: "7-1".into(),
+            wait: 600,
+            report: "r.json".into(),
+            summary: "s.md".into(),
+        })
+    }
+
+    #[test]
+    fn xref_verify_takes_its_flags_in_any_order() {
+        assert_eq!(xref(&XREF), Ok(xref_options()));
+        let reversed: Vec<&str> = XREF
+            .chunks(2)
+            .rev()
+            .flat_map(|pair| pair.iter().copied())
+            .collect();
+        assert_eq!(xref(&reversed), Ok(xref_options()));
+    }
+
+    #[test]
+    fn xref_verify_needs_each_flag() {
+        for pair in XREF.chunks(2) {
+            let args: Vec<&str> = XREF
+                .chunks(2)
+                .filter(|other| *other != pair)
+                .flat_map(|other| other.iter().copied())
+                .collect();
+            assert_eq!(xref(&args), Err(UsageError), "without {}", pair[0]);
+        }
+    }
+
+    #[test]
+    fn xref_verify_wait_is_a_number() {
+        let mut args = XREF;
+        args[9] = "ten";
+        assert_eq!(xref(&args), Err(UsageError));
+        args[9] = "-1";
+        assert_eq!(xref(&args), Err(UsageError));
+    }
+
+    #[test]
+    fn xref_verify_refuses_a_repeated_flag() {
+        let mut args = XREF.to_vec();
+        args.extend_from_slice(&["--fork", "g/u"]);
+        assert_eq!(xref(&args), Err(UsageError));
+        let mut args = XREF.to_vec();
+        args.extend_from_slice(&["--token", "t"]);
+        assert_eq!(xref(&args), Err(UsageError));
     }
 
     #[test]
