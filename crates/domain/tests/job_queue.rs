@@ -14,8 +14,9 @@ use mintswarm_domain::job::{
 };
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{
-    AttemptRecord, Coalesced, DEFAULT_BACKOFF_SECONDS, Edge, EdgeEnd, Expired, Expiry, Fenced,
-    Holder, Job, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob, NewJobScope, Retries,
+    AssignSettings, Assigned, AttemptRecord, Coalesced, DEFAULT_ASSIGNMENT_TIMEOUT,
+    DEFAULT_BACKOFF_SECONDS, Edge, EdgeEnd, Expired, Expiry, Fenced, Holder, Job, JobQueue,
+    JobScope, Kind, LoggedOutcome, MoveReason, NewEdge, NewJob, NewJobScope, Retries,
     RetryDecision, RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
 };
 use serde_json::Value;
@@ -437,8 +438,8 @@ fn logged_outcomes_take_the_attempt_names() {
     assert_eq!(LoggedOutcome::Reassigned.to_string(), "reassigned");
 }
 
-/// A store that declares exactly the storage primitives. It compiles only while `JobQueue` has
-/// no other required method.
+/// A store that declares exactly the storage primitives and the assigner pass. It compiles only
+/// while `JobQueue` has no other required method.
 struct Primitives;
 
 impl JobQueue for Primitives {
@@ -497,6 +498,10 @@ impl JobQueue for Primitives {
     }
 
     async fn log_attempt(&self, _: AttemptRecord) -> Result<(), Self::Error> {
+        unimplemented!()
+    }
+
+    async fn assign(&self, _: AssignSettings) -> Result<Assigned, Self::Error> {
         unimplemented!()
     }
 }
@@ -583,6 +588,15 @@ fn retries_default_to_the_attempt_cap_and_thirty_seconds() {
     for kind in JobKind::ALL {
         assert_eq!(settings.for_kind(Kind::Job(*kind)), Retries::default());
     }
+}
+
+#[test]
+fn the_assignment_timeout_defaults_to_two_minutes() {
+    assert_eq!(DEFAULT_ASSIGNMENT_TIMEOUT, Duration::from_secs(120));
+    assert!(Assigned::default().is_empty());
+    assert_eq!(MoveReason::Timeout.to_string(), "timeout");
+    assert_eq!(MoveReason::Unseen.as_str(), "unseen");
+    assert_eq!(MoveReason::Misfit.as_str(), "misfit");
 }
 
 #[test]

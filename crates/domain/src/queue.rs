@@ -702,6 +702,81 @@ pub struct AttemptRecord {
     pub usage: Value,
 }
 
+/// `queue.assignment_timeout` when absent: how long an assigned runner has to claim a job
+/// before the assigner pass may move it to another runner.
+pub const DEFAULT_ASSIGNMENT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What an assigner pass runs under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssignSettings {
+    /// How long an assigned runner has to claim a job before it is stale
+    /// ([`DEFAULT_ASSIGNMENT_TIMEOUT`] unless configured).
+    pub assignment_timeout: Duration,
+    /// The window a runner must have been seen within to be live: the lease's length.
+    pub liveness: Duration,
+    /// The retry settings, so the pass skips exhausted jobs as [`Job::ready`] does.
+    pub retries: RetrySettings,
+}
+
+/// Why an assigner pass moved an assignment to another runner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MoveReason {
+    /// The assigned runner did not claim the job within the assignment timeout.
+    Timeout,
+    /// The assigned runner was not seen within the liveness window.
+    Unseen,
+    /// The assigned runner is live but no longer fits the job.
+    Misfit,
+}
+
+impl MoveReason {
+    /// The reason's stable snake_case name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Unseen => "unseen",
+            Self::Misfit => "misfit",
+        }
+    }
+}
+
+impl fmt::Display for MoveReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A job an assigner pass gave to a runner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssignedJob {
+    /// The job.
+    pub job: JobId,
+    /// The runner it is assigned to now.
+    pub runner: RunnerId,
+    /// The runner it moved from and why, when it was assigned before.
+    pub moved: Option<(RunnerId, MoveReason)>,
+}
+
+/// What an assigner pass did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Assigned {
+    /// The jobs it assigned or moved, the moves logged as `reassigned`.
+    pub assigned: Vec<AssignedJob>,
+    /// The jobs no runner fits that it blocked with a new `capacity` job.
+    pub capacity_raised: Vec<JobId>,
+    /// The `capacity` jobs it deleted because a runner fits their job now.
+    pub capacity_deleted: Vec<JobId>,
+}
+
+impl Assigned {
+    /// Whether the pass changed nothing.
+    pub fn is_empty(&self) -> bool {
+        self.assigned.is_empty()
+            && self.capacity_raised.is_empty()
+            && self.capacity_deleted.is_empty()
+    }
+}
+
 /// A store of the job queue: the storage primitives that both the plane's Postgres store and
 /// the standalone runner's store implement.
 ///
@@ -716,8 +791,8 @@ pub struct AttemptRecord {
 /// History goes to the attempt log, which is never read for readiness.
 ///
 /// The behaviour operations are added by the work that needs them: `cancel`, `resume`, `drop`
-/// and `restart` for the lifecycle, `assign` for runner assignment, and `suspend` and `answer`
-/// for interaction jobs.
+/// and `restart` for the lifecycle, and `suspend` and `answer` for interaction jobs. `assign`,
+/// the assigner pass, is the first of them.
 pub trait JobQueue: Send + Sync {
     /// The store's error.
     type Error: std::error::Error + Send + Sync + 'static;
@@ -820,4 +895,17 @@ pub trait JobQueue: Send + Sync {
         &self,
         record: AttemptRecord,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// The assigner pass, under the lock rule: reads the ready runner jobs that are unassigned,
+    /// blocked only by their own `capacity` job, or whose assignment may move, with the live
+    /// runners' presence, decides with [`crate::assignment::decide`], and writes the result in
+    /// one transaction. A job gets the best-scoring fitting runner; an assignment moves, logged
+    /// as `reassigned`, when its runner is not live, no longer fits, or has left it unclaimed past
+    /// `settings.assignment_timeout`, and another runner fits. A job no runner fits gets exactly
+    /// one `capacity` job, keyed `capacity:<job>`, which the first pass that finds a fitting
+    /// runner deletes. A pass that decides nothing writes nothing.
+    fn assign(
+        &self,
+        settings: AssignSettings,
+    ) -> impl Future<Output = Result<Assigned, Self::Error>> + Send;
 }

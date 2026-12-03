@@ -1,0 +1,577 @@
+//! The assigner pass's pure rules: `fits` and `misfit`, `score`, `decide`, `seen_within` and the
+//! work a payload gives.
+
+#![cfg(test)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, SystemTime};
+
+use mintswarm_domain::assignment::{
+    Candidate, Misfit, Requirements, RunnerPresence, RunnerStats, WorkPayloadError, capacity_key,
+    decide, fits, misfit, score, seen_within, work_from_payload,
+};
+use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId};
+use mintswarm_domain::job::{Executor, JobKind, JobStatus};
+use mintswarm_domain::plane::{Fence, HarnessInfo, ProbeSummary, RunnerMode, RunnerState, Work};
+use mintswarm_domain::queue::{
+    AssignedJob, DEFAULT_ASSIGNMENT_TIMEOUT, Holder, Job, JobScope, Kind, MoveReason, Retries,
+};
+use mintswarm_domain::work::StepKind;
+use serde_json::{Value, json};
+
+fn t0() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+}
+
+fn project() -> ProjectId {
+    ProjectId("p".into())
+}
+
+fn rid(name: &str) -> RunnerId {
+    RunnerId(name.into())
+}
+
+fn job(id: &str) -> Job {
+    Job {
+        id: JobId(id.into()),
+        scope: JobScope::Item(WorkItemId("7".into())),
+        kind: Kind::Job(JobKind::Implement),
+        executor: Executor::Runner,
+        status: JobStatus::Open,
+        requirements: json!({}),
+        payload: json!({}),
+        priority: 0,
+        not_before: t0(),
+        open_since: t0(),
+        created_at: t0(),
+        attempts: 0,
+        gate_rounds: 0,
+        coalesce_key: None,
+        rerun: false,
+        assigned_runner: None,
+        assigned_at: None,
+        last_executor: None,
+        lease: None,
+        lease_epoch: LeaseEpoch(0),
+    }
+}
+
+/// A fitting worker runner of the project, with harness `claude` and model `opus`, probe `git`
+/// passed and step kind `gates`.
+fn presence(name: &str) -> RunnerPresence {
+    RunnerPresence {
+        runner: rid(name),
+        project: Some(project()),
+        mode: RunnerMode::Worker,
+        state: RunnerState::Online,
+        workers_free: 2,
+        workers_total: 2,
+        load: 0.0,
+        suspended_kept: vec![],
+        harnesses: vec![HarnessInfo {
+            id: "claude".into(),
+            version: "2.0".into(),
+            models: vec!["opus".into()],
+        }],
+        probes: vec![
+            ProbeSummary {
+                id: "git".into(),
+                passed: true,
+            },
+            ProbeSummary {
+                id: "docker".into(),
+                passed: false,
+            },
+        ],
+        step_kinds: vec![StepKind::Gates],
+        throttled: false,
+        budget_exhausted: false,
+    }
+}
+
+fn candidate(job: Job) -> Candidate {
+    Candidate {
+        job,
+        project: Some(project()),
+        issue: None,
+        stale: false,
+        capacity: None,
+    }
+}
+
+fn read(value: Value) -> Option<Requirements> {
+    Requirements::read(&value)
+}
+
+#[test]
+fn requirements_read_strictly() {
+    assert_eq!(read(json!({})), Some(Requirements::default()));
+    assert_eq!(read(Value::Null), Some(Requirements::default()));
+    let full = read(
+        json!({"work": {"kind": "step", "step": "gates"}, "harness": "claude",
+                           "model": "opus", "probes": ["git"]}),
+    )
+    .expect("reads");
+    assert_eq!(full.harness.as_deref(), Some("claude"));
+    assert!(read(json!({"needs": 1})).is_none());
+    assert!(read(json!({"work": {"kind": "step", "step": "gates", "extra": 1}})).is_none());
+    assert!(read(json!({"work": {"kind": "lunch"}})).is_none());
+    assert!(read(json!({"probes": "git"})).is_none());
+    assert!(read(json!([])).is_none());
+}
+
+#[test]
+fn every_misfit_is_found_and_never_fits() {
+    let reqs = |value: Value| read(value).expect("reads");
+    let p = project();
+    let cases: Vec<(Option<Requirements>, RunnerPresence, Misfit)> = vec![
+        (
+            Some(reqs(json!({}))),
+            RunnerPresence {
+                mode: RunnerMode::Observer,
+                ..presence("a")
+            },
+            Misfit::Observer,
+        ),
+        (
+            Some(reqs(json!({}))),
+            RunnerPresence {
+                state: RunnerState::Draining,
+                ..presence("a")
+            },
+            Misfit::NotOnline {
+                state: RunnerState::Draining,
+            },
+        ),
+        (
+            Some(reqs(json!({}))),
+            RunnerPresence {
+                state: RunnerState::Paused,
+                ..presence("a")
+            },
+            Misfit::NotOnline {
+                state: RunnerState::Paused,
+            },
+        ),
+        (
+            Some(reqs(json!({}))),
+            RunnerPresence {
+                project: Some(ProjectId("q".into())),
+                ..presence("a")
+            },
+            Misfit::OtherProject,
+        ),
+        (
+            Some(reqs(json!({}))),
+            RunnerPresence {
+                project: None,
+                ..presence("a")
+            },
+            Misfit::OtherProject,
+        ),
+        (
+            Some(reqs(json!({}))),
+            RunnerPresence {
+                throttled: true,
+                ..presence("a")
+            },
+            Misfit::Throttled,
+        ),
+        (
+            Some(reqs(json!({}))),
+            RunnerPresence {
+                budget_exhausted: true,
+                ..presence("a")
+            },
+            Misfit::BudgetExhausted,
+        ),
+        (None, presence("a"), Misfit::UnreadableRequirements),
+        (
+            Some(reqs(json!({"work": {"kind": "step", "step": "push"}}))),
+            presence("a"),
+            Misfit::MissingStep {
+                step: StepKind::Push,
+            },
+        ),
+        (
+            Some(reqs(json!({"work": {"kind": "stage", "stage": "review"}}))),
+            RunnerPresence {
+                harnesses: vec![],
+                ..presence("a")
+            },
+            Misfit::MissingHarness { harness: None },
+        ),
+        (
+            Some(reqs(json!({"harness": "codex"}))),
+            presence("a"),
+            Misfit::MissingHarness {
+                harness: Some("codex".into()),
+            },
+        ),
+        (
+            Some(reqs(json!({"model": "sonnet"}))),
+            presence("a"),
+            Misfit::MissingModel {
+                model: "sonnet".into(),
+            },
+        ),
+        (
+            Some(reqs(json!({"probes": ["git", "docker"]}))),
+            presence("a"),
+            Misfit::MissingProbe {
+                probe: "docker".into(),
+            },
+        ),
+    ];
+    for (requirements, runner, expected) in cases {
+        assert_eq!(
+            misfit(requirements.as_ref(), Some(&p), &runner),
+            Some(expected.clone())
+        );
+        assert!(
+            !fits(requirements.as_ref(), Some(&p), &runner),
+            "{expected}"
+        );
+        let mut candidate = candidate(job("1"));
+        candidate.job.requirements = match &requirements {
+            Some(requirements) => serde_json::to_value(requirements).expect("serialises"),
+            None => json!({"needs": 1}),
+        };
+        let decision = decide(&[candidate], &[runner], &BTreeMap::new(), &HashMap::new());
+        assert!(decision.assign.is_empty(), "{expected}");
+        assert_eq!(decision.raise.len(), 1, "{expected}");
+    }
+    let all = reqs(
+        json!({"work": {"kind": "step", "step": "gates"}, "harness": "claude",
+                          "model": "opus", "probes": ["git"]}),
+    );
+    assert!(fits(Some(&all), Some(&p), &presence("a")));
+    let stage = reqs(json!({"work": {"kind": "stage", "stage": "review"}}));
+    assert!(fits(Some(&stage), Some(&p), &presence("a")));
+}
+
+#[test]
+fn score_ranks_kept_then_free_then_load_then_record_then_id() {
+    let mut j = job("1");
+    j.last_executor = Some(Holder::Runner(rid("b")));
+    let a = presence("a");
+    let kept = RunnerPresence {
+        suspended_kept: vec![JobId("1".into())],
+        ..presence("b")
+    };
+    // A kept last executor wins even with less free capacity.
+    assert!(score(&j, &kept, 0, None) > score(&j, &a, 5, None));
+    // Listing the job is not enough without being its last executor.
+    let listed_other = RunnerPresence {
+        suspended_kept: vec![JobId("1".into())],
+        ..presence("c")
+    };
+    assert!(score(&j, &listed_other, 1, None) < score(&j, &a, 2, None));
+    // Free capacity, then load.
+    assert!(score(&j, &a, 2, None) > score(&j, &presence("c"), 1, None));
+    let loaded = RunnerPresence {
+        load: 0.9,
+        ..presence("a")
+    };
+    assert!(score(&j, &presence("c"), 1, None) > score(&j, &loaded, 1, None));
+    // Then the smoothed success rate, then the shorter mean duration.
+    let good = RunnerStats {
+        attempts: 10,
+        successes: 9,
+        mean_success_seconds: Some(100.0),
+    };
+    let poor = RunnerStats {
+        attempts: 10,
+        successes: 2,
+        mean_success_seconds: Some(10.0),
+    };
+    assert!(score(&j, &presence("c"), 1, Some(&good)) > score(&j, &presence("a"), 1, Some(&poor)));
+    let fast = RunnerStats {
+        mean_success_seconds: Some(50.0),
+        ..good
+    };
+    assert!(score(&j, &presence("c"), 1, Some(&fast)) > score(&j, &presence("a"), 1, Some(&good)));
+    // Then the runner id, lower first: the order is total.
+    assert!(score(&j, &presence("a"), 1, None) > score(&j, &presence("c"), 1, None));
+    assert_ne!(
+        score(&j, &presence("a"), 1, None),
+        score(&j, &presence("c"), 1, None)
+    );
+}
+
+#[test]
+fn stale_after_default_timeout() {
+    let mut j = job("1");
+    j.assigned_runner = Some(rid("a"));
+    j.assigned_at = Some(t0());
+    let retries = Retries::default();
+    let at = |s| t0() + Duration::from_secs(s);
+    assert!(!j.stale(false, false, retries, at(120), DEFAULT_ASSIGNMENT_TIMEOUT));
+    assert!(j.stale(false, false, retries, at(121), DEFAULT_ASSIGNMENT_TIMEOUT));
+}
+
+#[test]
+fn seen_within_is_strict() {
+    let window = Duration::from_secs(60);
+    let now = t0() + Duration::from_secs(1000);
+    assert!(seen_within(now - Duration::from_secs(59), now, window));
+    assert!(!seen_within(now - Duration::from_secs(60), now, window));
+    assert!(seen_within(
+        SystemTime::UNIX_EPOCH,
+        SystemTime::UNIX_EPOCH,
+        Duration::MAX
+    ));
+}
+
+#[test]
+fn an_unassigned_job_goes_to_the_best_fitting_runner() {
+    let busy = RunnerPresence {
+        workers_free: 0,
+        ..presence("a")
+    };
+    let decision = decide(
+        &[candidate(job("1"))],
+        &[busy, presence("b")],
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    assert_eq!(
+        decision.assign,
+        [AssignedJob {
+            job: JobId("1".into()),
+            runner: rid("b"),
+            moved: None,
+        }]
+    );
+    assert!(decision.raise.is_empty() && decision.delete.is_empty());
+}
+
+fn assigned(to: &str, stale: bool) -> Candidate {
+    let mut j = job("1");
+    j.assigned_runner = Some(rid(to));
+    j.assigned_at = Some(t0());
+    Candidate {
+        stale,
+        ..candidate(j)
+    }
+}
+
+#[test]
+fn each_move_reason_moves_to_another_fitting_runner() {
+    let none = BTreeMap::new();
+    let stats = HashMap::new();
+    let moved = |decision: mintswarm_domain::assignment::Decision| {
+        decision
+            .assign
+            .into_iter()
+            .next()
+            .map(|a| (a.runner, a.moved))
+    };
+    // Unseen: the assigned runner is not among the live ones.
+    assert_eq!(
+        moved(decide(
+            &[assigned("gone", false)],
+            &[presence("b")],
+            &none,
+            &stats
+        )),
+        Some((rid("b"), Some((rid("gone"), MoveReason::Unseen))))
+    );
+    // Misfit: live but draining.
+    let draining = RunnerPresence {
+        state: RunnerState::Draining,
+        ..presence("a")
+    };
+    assert_eq!(
+        moved(decide(
+            &[assigned("a", false)],
+            &[draining, presence("b")],
+            &none,
+            &stats
+        )),
+        Some((rid("b"), Some((rid("a"), MoveReason::Misfit))))
+    );
+    // Timeout: live and fitting, but stale.
+    assert_eq!(
+        moved(decide(
+            &[assigned("a", true)],
+            &[presence("a"), presence("b")],
+            &none,
+            &stats
+        )),
+        Some((rid("b"), Some((rid("a"), MoveReason::Timeout))))
+    );
+    // Fresh and fitting: nothing.
+    assert!(
+        decide(
+            &[assigned("a", false)],
+            &[presence("a"), presence("b")],
+            &none,
+            &stats
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_stale_assignment_with_no_other_fitting_runner_stays() {
+    let decision = decide(
+        &[assigned("a", true)],
+        &[presence("a")],
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    assert!(decision.is_empty());
+}
+
+#[test]
+fn free_capacity_goes_down_within_a_pass() {
+    // a has two free workers but one pending assignment; b has one free worker.
+    let a = presence("a");
+    let b = RunnerPresence {
+        workers_free: 1,
+        ..presence("b")
+    };
+    let pending = BTreeMap::from([(rid("a"), 1)]);
+    let jobs: Vec<Candidate> = ["1", "2", "3"]
+        .iter()
+        .map(|id| candidate(job(id)))
+        .collect();
+    let decision = decide(&jobs, &[a, b], &pending, &HashMap::new());
+    let runners: Vec<RunnerId> = decision.assign.iter().map(|a| a.runner.clone()).collect();
+    // 1 → a (tie on free 1, lower id), 2 → b (a now 0, b 1), 3 → a (both 0, lower id).
+    assert_eq!(runners, [rid("a"), rid("b"), rid("a")]);
+}
+
+#[test]
+fn candidates_go_by_priority_then_age() {
+    let mut low = job("1");
+    low.priority = 0;
+    let mut high = job("2");
+    high.priority = 5;
+    let mut older = job("3");
+    older.open_since = t0() - Duration::from_secs(10);
+    let one = RunnerPresence {
+        workers_free: 1,
+        ..presence("a")
+    };
+    let decision = decide(
+        &[candidate(low), candidate(older), candidate(high)],
+        &[
+            one,
+            RunnerPresence {
+                workers_free: 0,
+                ..presence("b")
+            },
+        ],
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    let order: Vec<(&str, &str)> = decision
+        .assign
+        .iter()
+        .map(|a| (a.job.0.as_str(), a.runner.0.as_str()))
+        .collect();
+    assert_eq!(order, [("2", "a"), ("3", "a"), ("1", "a")]);
+}
+
+#[test]
+fn capacity_is_raised_once_and_deleted_on_a_fit() {
+    let observer = RunnerPresence {
+        mode: RunnerMode::Observer,
+        ..presence("o")
+    };
+    let decision = decide(
+        &[candidate(job("1"))],
+        std::slice::from_ref(&observer),
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    assert_eq!(decision.raise.len(), 1);
+    assert_eq!(decision.raise[0].job, JobId("1".into()));
+    assert_eq!(
+        decision.raise[0].payload,
+        json!({"job": "1", "requirements": {}, "misfits": [{"misfit": "observer", "runner": "o"}]})
+    );
+    // With its capacity job already there, nothing more.
+    let blocked = Candidate {
+        capacity: Some(JobId("9".into())),
+        ..candidate(job("1"))
+    };
+    assert!(
+        decide(
+            std::slice::from_ref(&blocked),
+            &[observer],
+            &BTreeMap::new(),
+            &HashMap::new()
+        )
+        .is_empty()
+    );
+    // A fitting runner appears: assigned, and the capacity job deleted.
+    let decision = decide(
+        &[blocked],
+        &[presence("a")],
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    assert_eq!(decision.delete, [JobId("9".into())]);
+    assert_eq!(decision.assign.len(), 1);
+    assert_eq!(capacity_key(&JobId("1".into())), "capacity:1");
+}
+
+#[test]
+fn kept_last_executor_ranks_first() {
+    let mut j = job("1");
+    j.last_executor = Some(Holder::Runner(rid("b")));
+    let b = RunnerPresence {
+        workers_free: 1,
+        suspended_kept: vec![JobId("1".into())],
+        ..presence("b")
+    };
+    let a = RunnerPresence {
+        workers_free: 4,
+        ..presence("a")
+    };
+    let decision = decide(
+        &[candidate(j.clone())],
+        &[a.clone(), b.clone()],
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    assert_eq!(decision.assign[0].runner, rid("b"));
+    let b = RunnerPresence {
+        suspended_kept: vec![],
+        ..b
+    };
+    let decision = decide(&[candidate(j)], &[a, b], &BTreeMap::new(), &HashMap::new());
+    assert_eq!(decision.assign[0].runner, rid("a"));
+}
+
+#[test]
+fn work_reads_from_the_payload_with_the_job_and_attempt() {
+    let mut j = job("42");
+    j.payload = json!({"work": {"kind": "step", "job": {
+        "step": "gates", "base": "a".repeat(40), "head": null, "inputs": []}}});
+    let fence = Fence {
+        attempt: AttemptId("att-1".into()),
+        lease_epoch: LeaseEpoch(1),
+    };
+    match work_from_payload(&j, &fence).expect("reads") {
+        Work::Step(step) => {
+            assert_eq!(step.job, JobId("42".into()));
+            assert_eq!(step.attempt, AttemptId("att-1".into()));
+            assert_eq!(step.step, StepKind::Gates);
+        }
+        other => panic!("{other:?}"),
+    }
+    j.payload = json!({});
+    assert_eq!(
+        work_from_payload(&j, &fence),
+        Err(WorkPayloadError::Missing)
+    );
+    j.payload = json!({"work": {"kind": "step", "job": {"step": "lunch"}}});
+    assert!(matches!(
+        work_from_payload(&j, &fence),
+        Err(WorkPayloadError::Unreadable(_))
+    ));
+}
