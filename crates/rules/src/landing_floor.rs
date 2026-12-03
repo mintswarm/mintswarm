@@ -130,7 +130,8 @@ pub struct DiffEntry {
     /// The path; a rename counts as its old and its new path.
     pub path: String,
     /// The added and deleted lines, `None` where numstat writes `-` (binary to git, for example
-    /// through attributes).
+    /// through attributes). They mark the entry measurable, and size it only when it carries no
+    /// hunks; an entry with hunks is sized by its hunks.
     pub counts: Option<(u64, u64)>,
     /// The mode on the merge base's side, six octal digits.
     pub old_mode: String,
@@ -447,10 +448,9 @@ fn check_diff<S: AsRef<str>>(bundle: &Bundle, non_production: &[S]) -> Result<()
     Ok(())
 }
 
-/// An entry's hunks are consistent when the entry has numstat counts, the hunks' deleted and
-/// added totals are those counts, the bundle holds the contents of each of its blobs `needed`
-/// names, no hunk runs past its blob's lines, and the hunks are an edit script between its
-/// blobs ([`check_edit`]).
+/// An entry's hunks are consistent when the entry has numstat counts, the bundle holds the
+/// contents of each of its blobs `needed` names, no hunk runs past its blob's lines, and the
+/// hunks are an edit script between its blobs ([`check_edit`]).
 fn check_hunks(
     bundle: &Bundle,
     entry: &DiffEntry,
@@ -460,19 +460,9 @@ fn check_hunks(
         return Ok(());
     };
     let path = &entry.path;
-    let Some((added, deleted)) = entry.counts else {
+    if entry.counts.is_none() {
         return Err(Unusable::new(format!(
             "the diff gives hunks for {path}, which numstat does not measure"
-        )));
-    };
-    let total = |lines: fn(&Hunk) -> u64| {
-        hunks
-            .iter()
-            .fold(0u64, |sum, hunk| sum.saturating_add(lines(hunk)))
-    };
-    if total(|h| h.old_lines) != deleted || total(|h| h.new_lines) != added {
-        return Err(Unusable::new(format!(
-            "the hunks of {path} do not add up to its numstat counts"
         )));
     }
     if let Some(blob) = entry_blobs(entry)

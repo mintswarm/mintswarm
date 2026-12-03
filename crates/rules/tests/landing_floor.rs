@@ -1450,13 +1450,24 @@ fn hunks_on_an_entry_numstat_does_not_measure_are_unusable() {
 }
 
 #[test]
-fn hunks_that_disagree_with_numstat_are_unusable() {
-    let mut case = Case::new().edit(LIB, Some("a\nb\n"), "a\nc\n", vec![hunk(2, 1, 2, 1)]);
-    case.diff[0].counts = Some((2, 1));
-    assert_eq!(
-        case.unusable(),
-        format!("the hunks of {LIB} do not add up to its numstat counts")
-    );
+fn hunks_that_disagree_with_numstat_are_measured_by_hunks() {
+    // Git's numstat and its zero-context hunks can disagree either way for the same path.
+    for counts in [(82, 74), (0, 1)] {
+        let case = |estimated: u64| {
+            let mut case = Case::new()
+                .edit(LIB, Some("a\nb\n"), "a\nc\n", vec![hunk(2, 1, 2, 1)])
+                .footprint(json!({ "estimated_lines": estimated, "production_lines": estimated }));
+            case.diff[0].counts = Some(counts);
+            case
+        };
+        assert_eq!(
+            case(1).run().record().evidence,
+            [
+                "the diff counts 2 lines, over the limit of 1 (estimated_lines 1 × lines_factor 1.15)"
+            ]
+        );
+        assert!(case(2).run().record().evidence.is_empty());
+    }
 }
 
 #[test]
@@ -1492,7 +1503,7 @@ fn a_hunk_past_the_end_of_its_blob_is_unusable() {
 #[test]
 fn duplicated_or_overlapping_hunks_are_unusable() {
     let disorder = format!("the hunks of {LIB} are not in ascending order without overlap");
-    // Twice the same added comment line: the totals match numstat (2, 0), the order does not.
+    // Twice the same added comment line: each hunk fits its blob, the order does not.
     let duplicated = Case::new().edit(
         LIB,
         Some("fn a() {}\n"),

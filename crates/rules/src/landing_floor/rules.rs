@@ -127,10 +127,17 @@ fn unmeasurable(bundle: &Bundle) -> Unmeasurable {
     Unmeasurable { paths, gitlinks }
 }
 
-/// The added plus deleted lines of `entry`, `None` when it is unmeasurable.
+/// The added plus deleted lines of `entry`, `None` when it is unmeasurable: the deleted and
+/// added lines of its hunks when it carries hunks, and its numstat counts otherwise.
 fn lines(entry: &DiffEntry, unmeasurable: &Unmeasurable) -> Option<u64> {
     if unmeasurable.paths.contains(&entry.path) {
         return None;
+    }
+    if let Some(hunks) = &entry.hunks {
+        return Some(hunks.iter().fold(0u64, |sum, hunk| {
+            sum.saturating_add(hunk.old_lines)
+                .saturating_add(hunk.new_lines)
+        }));
     }
     entry
         .counts
