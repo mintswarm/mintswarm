@@ -1,6 +1,7 @@
 //! The job queue in Postgres: the migration's tables, and `PgJobQueue`'s primitives against a
 //! real database: successors written by `complete`, blocking by failed and cancelled jobs,
-//! cycles, fences, work items deleted with their last job, the attempt log and the one clock.
+//! cycles, fences, work items deleted with their last job, the attempt log, the one clock and
+//! refused jobs.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -18,8 +19,8 @@ use mintswarm_domain::job::{
     AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
 };
 use mintswarm_domain::queue::{
-    Carry, Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder, JobQueue, JobScope, Kind,
-    LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision,
+    AttemptFailure, Carry, Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder, JobQueue, JobScope,
+    Kind, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision,
     RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
 use serde_json::{Value, json};
@@ -2083,4 +2084,302 @@ async fn the_evaluate_jobs_migration_reverts_and_applies_again() {
         )
         .await
         .expect("the widened check admits it");
+}
+
+/// Job `id`'s status, attempts and `refused_at`.
+async fn refusal(admin: &Client, id: &JobId) -> (String, i32, Option<SystemTime>) {
+    let row = admin
+        .query_one(
+            "SELECT status, attempts, refused_at FROM mintswarm.jobs WHERE id = $1",
+            &[&key(id)],
+        )
+        .await
+        .expect("the test database answers");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+/// Takes the one ready plane job and fails it with the never-retry class under `retries`.
+async fn refuse_next(queue: &PgJobQueue, retries: Retries) -> JobId {
+    let taken = take(queue, 1, LEASE).await.remove(0);
+    let decision = queue
+        .fail(
+            taken.fence,
+            AttemptFailure::refused(AttemptOutcome::Failed),
+            Value::Null,
+            retries,
+        )
+        .await
+        .expect("the queue answers");
+    assert_eq!(decision, Fenced::Accepted(RetryDecision::Refuse));
+    taken.job.id
+}
+
+#[tokio::test]
+async fn a_never_retry_failure_refuses_the_job_after_one_attempt() {
+    let (_db, queue, admin) = setup().await;
+    let five = Retries {
+        max_attempts: 5,
+        ..RETRIES
+    };
+    let id = queue
+        .insert(vec![plane_job(1, JobKind::Implement)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let before = not_before(&admin, &id).await;
+    assert_eq!(refuse_next(&queue, five).await, id);
+    let (status, attempts, refused_at) = refusal(&admin, &id).await;
+    assert_eq!(status, "failed");
+    assert_eq!(attempts, 1);
+    assert!(refused_at.is_some());
+    assert_eq!(not_before(&admin, &id).await, before, "no backoff is set");
+    let outcomes: Vec<String> = admin
+        .query(
+            "SELECT outcome FROM mintswarm.job_attempts WHERE job_id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(outcomes, [AttemptOutcome::Failed.as_str()]);
+    let lease_holder: Option<String> = admin
+        .query_one(
+            "SELECT lease_holder FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(lease_holder, None);
+}
+
+#[tokio::test]
+async fn a_refused_job_is_never_taken() {
+    let (_db, queue, admin) = setup().await;
+    let id = queue
+        .insert(vec![plane_job(1, JobKind::Implement)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    refuse_next(&queue, RETRIES).await;
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET not_before = now() - interval '1 hour' WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .unwrap();
+    let (_, attempts, _) = refusal(&admin, &id).await;
+    assert!((attempts as u32) < RETRIES.max_attempts, "retries are left");
+    assert!(take(&queue, 10, LEASE).await.is_empty());
+    assert!(
+        take(&queue, 10, LEASE).await.is_empty(),
+        "nor on a later pass"
+    );
+    assert_eq!(status(&admin, &id).await, "failed");
+}
+
+#[tokio::test]
+async fn coalescing_onto_a_refused_job_leaves_it_refused() {
+    let (_db, queue, admin) = setup().await;
+    let id = queue
+        .coalesce(keyed(1, JobKind::Evaluate, "evaluate:p:1", json!({"a": 1})))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    refuse_next(&queue, RETRIES).await;
+    let before = refusal(&admin, &id).await;
+    let coalesced = queue
+        .coalesce(keyed(1, JobKind::Evaluate, "evaluate:p:1", json!({"a": 2})))
+        .await
+        .unwrap();
+    assert_eq!(coalesced, Coalesced::Unchanged(id.clone()));
+    assert_eq!(refusal(&admin, &id).await, before);
+    assert_eq!(before.0, "failed");
+    assert_eq!(before.1, 1);
+    assert!(before.2.is_some());
+    assert_eq!(payload(&admin, &id).await, (json!({"a": 1}), false));
+    assert_eq!(
+        count(
+            &admin,
+            "SELECT count(*) FROM mintswarm.jobs WHERE coalesce_key = 'evaluate:p:1'",
+            &[],
+        )
+        .await,
+        1
+    );
+    assert!(take(&queue, 10, LEASE).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_job_is_never_reopened() {
+    let (_db, queue, admin) = setup().await;
+    let twice = Retries {
+        max_attempts: 2,
+        ..RETRIES
+    };
+    let after = Duration::from_secs(3600);
+    let evaluate = Kind::Job(JobKind::Evaluate);
+    let keys = ["evaluate:p:1", "evaluate:p:2", "evaluate:p:3"];
+    let mut jobs = Vec::new();
+    for (number, key) in (1..).zip(keys) {
+        jobs.push(
+            queue
+                .insert(
+                    vec![service(
+                        JobKind::Evaluate,
+                        Some(number),
+                        Some(key),
+                        json!({}),
+                    )],
+                    vec![],
+                )
+                .await
+                .unwrap()
+                .remove(0),
+        );
+    }
+    // 0 is refused below the maximum, 1 on its last attempt; 2 is a plain exhausted control.
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET attempts = 1 WHERE id = ANY($1)",
+            &[&vec![key(&jobs[1]), key(&jobs[2])]],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET priority = 10 - id WHERE id = ANY($1)",
+            &[&jobs.iter().map(key).collect::<Vec<_>>()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(refuse_next(&queue, twice).await, jobs[0]);
+    assert_eq!(refuse_next(&queue, twice).await, jobs[1]);
+    let control = take(&queue, 1, LEASE).await.remove(0);
+    assert_eq!(control.job.id, jobs[2]);
+    let decision = queue
+        .fail(control.fence, AttemptOutcome::Failed, Value::Null, twice)
+        .await
+        .unwrap();
+    assert_eq!(decision, Fenced::Accepted(RetryDecision::Escalate));
+    let refused = [
+        refusal(&admin, &jobs[0]).await,
+        refusal(&admin, &jobs[1]).await,
+    ];
+    assert_eq!(refused[0].1, 1);
+    assert_eq!(refused[1].1, 2, "refused on its last attempt");
+
+    for key in &keys[..2] {
+        assert_eq!(
+            queue.repeat_exhausted(key, twice, after).await.unwrap(),
+            None
+        );
+    }
+    let reopened = queue
+        .repeat_exhausted_kind(evaluate, twice, after)
+        .await
+        .unwrap();
+    assert_eq!(reopened, [jobs[2].clone()], "the control is reopened");
+    assert_eq!(refusal(&admin, &jobs[2]).await.0, "open");
+
+    // A later pass, with the control exhausted again.
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'failed', attempts = 2 WHERE id = $1",
+            &[&key(&jobs[2])],
+        )
+        .await
+        .unwrap();
+    let reopened = queue
+        .repeat_exhausted_kind(evaluate, twice, after)
+        .await
+        .unwrap();
+    assert_eq!(reopened, [jobs[2].clone()]);
+    assert_eq!(
+        queue.repeat_exhausted(keys[2], twice, after).await.unwrap(),
+        None,
+        "the control is no longer exhausted"
+    );
+    for (job, before) in jobs.iter().zip(&refused) {
+        assert_eq!(&refusal(&admin, job).await, before);
+    }
+    assert_eq!(attempt_rows(&admin, &jobs[0]).await, 1);
+    assert_eq!(attempt_rows(&admin, &jobs[1]).await, 1);
+}
+
+const REFUSED_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261203193837_refused_jobs.up.sql");
+const REFUSED_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261203193837_refused_jobs.down.sql");
+
+/// How many live `refused_at` columns `mintswarm.jobs` has.
+async fn refused_columns(admin: &Client) -> i64 {
+    count(
+        admin,
+        "SELECT count(*) FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.jobs') AND attname = 'refused_at' \
+         AND NOT attisdropped",
+        &[],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_refused_jobs_migration_reverts_and_applies_again() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    let jobs = queue
+        .insert(
+            vec![
+                plane_job(1, JobKind::Implement),
+                plane_job(2, JobKind::Implement),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    queue
+        .fail(taken.fence, AttemptOutcome::Failed, Value::Null, RETRIES)
+        .await
+        .unwrap();
+    let statuses = [
+        status(&admin, &jobs[0]).await,
+        status(&admin, &jobs[1]).await,
+    ];
+    let mut sorted = statuses.clone();
+    sorted.sort();
+    assert_eq!(sorted, ["failed", "open"]);
+
+    for round in 0..2 {
+        admin
+            .batch_execute(&format!(
+                "SET search_path TO mintswarm; BEGIN; {REFUSED_DOWN} COMMIT;"
+            ))
+            .await
+            .expect("the down migration applies");
+        assert_eq!(refused_columns(&admin).await, 0, "round {round}");
+        for (id, status_before) in jobs.iter().zip(&statuses) {
+            assert_eq!(&status(&admin, id).await, status_before);
+        }
+        assert!(matches!(
+            queue.schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ));
+        admin
+            .batch_execute(&format!(
+                "SET search_path TO mintswarm; BEGIN; {REFUSED_UP} COMMIT;"
+            ))
+            .await
+            .expect("the up migration applies");
+        assert_eq!(refused_columns(&admin).await, 1, "round {round}");
+        for id in &jobs {
+            assert_eq!(refusal(&admin, id).await.2, None);
+        }
+        queue.schema_ready().await.expect("the schema is ready");
+    }
 }

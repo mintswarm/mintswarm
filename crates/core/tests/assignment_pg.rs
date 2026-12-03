@@ -723,6 +723,41 @@ async fn an_unclaimable_assignment_leaves_free_capacity_unchanged() {
 }
 
 #[tokio::test]
+async fn a_refused_assignment_is_not_claimable() {
+    let (_db, queue, admin) = setup().await;
+    let refuse = async |job: &JobId| {
+        admin
+            .execute(
+                "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1, refused_at = now() \
+                 WHERE id = $1",
+                &[&key(job)],
+            )
+            .await
+            .expect("the test database answers");
+    };
+    // An unassigned refused job is no candidate: with no runner, it raises no `capacity` job.
+    let unassigned = insert(&queue, 3).await;
+    refuse(&unassigned).await;
+    assert!(assign(&queue).await.is_empty());
+    assert_eq!(capacity_jobs(&admin).await, 0);
+
+    join(&queue, "a", 1).await;
+    join(&queue, "b", 1).await;
+    // a's assignment is refused, so a cannot claim it: a still has one free worker.
+    let refused = insert(&queue, 1).await;
+    set_assigned(&admin, &refused, "a").await;
+    refuse(&refused).await;
+    let job = insert(&queue, 2).await;
+    assign(&queue).await;
+    // A tie on one free worker each goes to the lower runner id; counted, a would have none.
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("a"));
+    assert_eq!(assigned_to(&admin, &refused).await.as_deref(), Some("a"));
+    assert_eq!(assigned_to(&admin, &unassigned).await, None);
+    assert!(capacity_of(&admin, &unassigned).await.is_empty());
+    assert_eq!(capacity_jobs(&admin).await, 0);
+}
+
+#[tokio::test]
 async fn claim_waits_then_answers_no_work() {
     let (db, queue, _admin) = setup().await;
     join(&queue, "a", 2).await;

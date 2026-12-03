@@ -1,8 +1,8 @@
 //! The plane executor against a real database: lease expiry, mutual exclusion between
 //! instances, cancellation on a revoked lease and on renewals that hang, `not_before`,
 //! attempt-log pruning, the one `prune_attempts` job and its re-opening once exhausted by a
-//! failure or a lost lease, the re-opening of exhausted jobs of a handler kind that asks for it,
-//! and the job queue's opening once the leader has migrated.
+//! failure or a lost lease, the re-opening of exhausted jobs of a handler kind that asks for it
+//! and never of a refused one, and the job queue's opening once the leader has migrated.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -27,8 +27,8 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
 use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, WorkItemKind};
 use mintswarm_domain::queue::{
-    AttemptFailure, Holder, Job, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, Retries,
-    RetrySettings, ServiceScope, TakeFilter,
+    AttemptFailure, Holder, Job, JobQueue, JobScope, Kind, NewJob, NewJobScope, NewWorkItem,
+    Retries, RetryClass, RetrySettings, ServiceScope, TakeFilter,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -647,6 +647,7 @@ impl PlaneJobHandler for ThrottledForAnHour {
             Err(AttemptFailure {
                 outcome: AttemptOutcome::Throttled,
                 retry_after: Some(Duration::from_secs(3600)),
+                class: RetryClass::Retryable,
             })
         })
     }
@@ -1062,5 +1063,136 @@ async fn an_exhausted_job_of_a_reopened_kind_is_reopened_after_its_delay() {
         (status.as_str(), attempts),
         ("failed", 1),
         "never re-opened"
+    );
+}
+
+/// Refuses the job of issue 1 with the never-retry class and fails every other job plainly, and
+/// asks for its exhausted jobs to be re-opened `after` later: one handler, since a kind has one.
+struct RefusesOrFails {
+    after: Duration,
+}
+
+impl PlaneJobHandler for RefusesOrFails {
+    fn run(&self, job: Job) -> HandlerFuture {
+        let refuse = matches!(
+            job.scope,
+            JobScope::Service(ServiceScope {
+                issue: Some(IssueNumber(1)),
+                ..
+            })
+        );
+        Box::pin(async move {
+            Err(if refuse {
+                AttemptFailure::refused(AttemptOutcome::Failed)
+            } else {
+                AttemptFailure::failed()
+            })
+        })
+    }
+
+    fn reopen_exhausted(&self) -> Option<Duration> {
+        Some(self.after)
+    }
+}
+
+/// Whether job `id` is refused.
+async fn refused(admin: &Client, id: &JobId) -> bool {
+    scalar::<bool>(
+        admin,
+        "SELECT refused_at IS NOT NULL FROM mintswarm.jobs WHERE id = $1",
+        &[&key(id)],
+    )
+    .await
+}
+
+/// Job `id`'s attempt rows, with outcome `outcome` when one is given.
+async fn attempts_logged(admin: &Client, id: &JobId, outcome: Option<&str>) -> i64 {
+    scalar::<i64>(
+        admin,
+        "SELECT count(*) FROM mintswarm.job_attempts \
+         WHERE job_id = $1 AND ($2::text IS NULL OR outcome = $2::text)",
+        &[&key(id), &outcome],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_refused_job_of_a_reopened_kind_is_never_reopened() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let after = Duration::from_secs(3600);
+    let once = Retries {
+        max_attempts: 1,
+        backoff_seconds: 30,
+    };
+    let retries = RetrySettings {
+        default: once,
+        ..RetrySettings::default()
+    };
+    let refused_id = queue
+        .insert(vec![evaluate(1)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let mut handlers = Handlers::new();
+    handlers.insert(
+        Kind::Job(JobKind::Evaluate),
+        Arc::new(RefusesOrFails { after }),
+    );
+    let executor = executor_with(&db, handlers, retries.clone(), TIMINGS);
+    until("the refusal", async || {
+        attempts_logged(&admin, &refused_id, None).await == 1 && refused(&admin, &refused_id).await
+    })
+    .await;
+    // The control's escalation wakes a re-open pass, which begins after the refusal committed.
+    let control_id = queue
+        .insert(vec![evaluate(2)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    until("the control's re-opening", async || {
+        attempts_logged(&admin, &control_id, None).await == 1 && {
+            let (status, attempts, _) = row_of(&admin, &control_id).await;
+            status == "open" && attempts == 0
+        }
+    })
+    .await;
+    let (status, attempts, _) = row_of(&admin, &refused_id).await;
+    assert_eq!(
+        (status.as_str(), attempts),
+        ("failed", 1),
+        "never re-opened"
+    );
+    assert!(refused(&admin, &refused_id).await);
+    assert_eq!(attempts_logged(&admin, &refused_id, None).await, 1);
+    drop(executor);
+
+    // Both are left exhausted from before; the re-opening at start takes only the control,
+    // whose run is due only because that re-opening has no delay.
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1 WHERE id = ANY($1)",
+            &[&vec![key(&control_id), key(&refused_id)]],
+        )
+        .await
+        .unwrap();
+    let mut handlers = Handlers::new();
+    handlers.insert(
+        Kind::Job(JobKind::Evaluate),
+        Arc::new(SucceedsAndReopens { after }),
+    );
+    let restarted = executor_with(&db, handlers, retries, TIMINGS);
+    until(
+        "the control's run after the re-opening at start",
+        async || attempts_logged(&admin, &control_id, Some("succeeded")).await == 1,
+    )
+    .await;
+    drop(restarted);
+    let (status, attempts, _) = row_of(&admin, &refused_id).await;
+    assert_eq!((status.as_str(), attempts), ("failed", 1), "still refused");
+    assert!(refused(&admin, &refused_id).await);
+    assert_eq!(
+        attempts_logged(&admin, &refused_id, Some("succeeded")).await,
+        0
     );
 }

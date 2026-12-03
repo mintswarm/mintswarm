@@ -1,5 +1,5 @@
 //! Parity between `PgJobQueue`'s SQL and the domain's pure rules: each fixture runs through the
-//! store and through `Job::ready`, `Job::grant`, `Job::expire`, `Retries::decide` and
+//! store and through `Job::ready`, `Job::grant`, `Job::expire`, `Retries::decide_failure` and
 //! `Carry::payload`, and the assigner's probe and candidates through `Job::ready`, `Job::stale`,
 //! `seen_within` and `misfit`, and the results must agree. Rows are read with a reader local to
 //! this file, so the store gains no read method.
@@ -24,9 +24,9 @@ use mintswarm_domain::job::{
 };
 use mintswarm_domain::plane::{Heartbeat, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::queue::{
-    AssignSettings, Carry, EdgeEnd, Expiry, Fenced, Holder, Job, JobQueue, JobScope, Kind, Lease,
-    LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision,
-    RetrySettings, ServiceScope, Successors, TakeFilter,
+    AssignSettings, AttemptFailure, Carry, EdgeEnd, Expiry, Fenced, Holder, Job, JobQueue,
+    JobScope, Kind, Lease, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, Retries,
+    RetryDecision, RetrySettings, ServiceScope, Successors, TakeFilter,
 };
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -144,7 +144,7 @@ async fn read(admin: &Client, id: &JobId) -> Read {
              j.assigned_runner, j.assigned_at, j.last_executor, j.lease_holder, j.lease_attempt, \
              j.lease_expires_at, j.lease_epoch, j.lease_granted_at, \
              EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id), \
-             coalesce(w.paused, false) \
+             coalesce(w.paused, false), j.refused_at \
              FROM mintswarm.jobs j LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
              WHERE j.id = $1",
             &[&key(id)],
@@ -207,6 +207,7 @@ async fn read(admin: &Client, id: &JobId) -> Read {
         last_executor: row.get::<_, Option<String>>(18).map(holder_of),
         lease,
         lease_epoch: LeaseEpoch(row.get::<_, i64>(22) as u64),
+        refused_at: row.get(26),
     };
     Read {
         job,
@@ -223,6 +224,7 @@ async fn ready_selection_matches_job_ready() {
     // 0: open and due. 1: open, due later. 2: failed and due. 3: failed below the review
     // override but at the default. 4: open at the default maximum. 5: blocked. 6: on a paused
     // item. 7: cancelled. 8: leased. 9: a sweep with no work item. 10: the blocker of 5.
+    // 11: failed, due and below the maximum, but refused.
     for (issue, kind) in [
         (1, JobKind::Implement),
         (2, JobKind::Implement),
@@ -235,6 +237,7 @@ async fn ready_selection_matches_job_ready() {
         (9, JobKind::Implement),
         (10, JobKind::Sweep),
         (11, JobKind::Implement),
+        (12, JobKind::Implement),
     ] {
         fixtures.push(job_of(issue, kind));
     }
@@ -272,7 +275,14 @@ async fn ready_selection_matches_job_ready() {
         let id = key(&ids[id]);
         async move { admin.execute(sql, &[&id]).await.unwrap() }
     };
-    for (id, not_before) in [(0, now), (1, later), (2, now), (3, now), (4, now)] {
+    for (id, not_before) in [
+        (0, now),
+        (1, later),
+        (2, now),
+        (3, now),
+        (4, now),
+        (11, now),
+    ] {
         admin
             .execute(
                 "UPDATE mintswarm.jobs SET not_before = $2 WHERE id = $1",
@@ -301,6 +311,12 @@ async fn ready_selection_matches_job_ready() {
     set(
         "UPDATE mintswarm.jobs SET status = 'cancelled' WHERE id = $1",
         7,
+    )
+    .await;
+    set(
+        "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1, refused_at = now() \
+         WHERE id = $1",
+        11,
     )
     .await;
 
@@ -421,7 +437,14 @@ async fn expiry_at_the_last_attempt_matches_job_expire() {
 #[tokio::test]
 async fn fail_matches_retries_decide() {
     let (_db, queue, admin) = setup().await;
-    for (issue, attempts) in [(1u64, 0i32), (2, 1), (3, 2)] {
+    let refused = AttemptFailure::refused(AttemptOutcome::Failed);
+    for (issue, attempts, failure) in [
+        (1u64, 0i32, AttemptFailure::failed()),
+        (2, 1, AttemptFailure::failed()),
+        (3, 2, AttemptFailure::failed()),
+        (4, 0, refused),
+        (5, 2, refused),
+    ] {
         let id = queue
             .insert(vec![job_of(issue, JobKind::Implement)], vec![])
             .await
@@ -441,15 +464,10 @@ async fn fail_matches_retries_decide() {
             .remove(0);
         let before = read(&admin, &id).await.job;
         let decision = queue
-            .fail(
-                taken.fence,
-                AttemptOutcome::Failed,
-                serde_json::Value::Null,
-                DEFAULT,
-            )
+            .fail(taken.fence, failure, serde_json::Value::Null, DEFAULT)
             .await
             .unwrap();
-        let expected = DEFAULT.decide(attempts as u32 + 1);
+        let expected = DEFAULT.decide_failure(attempts as u32 + 1, failure);
         assert_eq!(decision, Fenced::Accepted(expected));
         let after = read(&admin, &id).await.job;
         let ended: SystemTime = admin
@@ -461,13 +479,16 @@ async fn fail_matches_retries_decide() {
             .unwrap()
             .get(0);
         let mut rule = before.clone();
-        assert_eq!(rule.fail(DEFAULT, ended).unwrap(), expected);
+        assert_eq!(rule.fail_after(DEFAULT, failure, ended).unwrap(), expected);
         assert_eq!(after, rule);
+        assert_eq!(after.refused_at.is_some(), failure == refused);
         match expected {
             RetryDecision::Retry { delay } => {
                 assert_eq!(after.not_before.duration_since(ended).unwrap(), delay);
             }
-            RetryDecision::Escalate => assert_eq!(after.not_before, before.not_before),
+            RetryDecision::Escalate | RetryDecision::Refuse => {
+                assert_eq!(after.not_before, before.not_before)
+            }
         }
     }
 }
