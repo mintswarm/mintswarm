@@ -66,6 +66,11 @@ const CORPUS: &[&str] = &[
     "www.(owner/source#43)",
     "see github.com/x,owner/source#44",
     "github.com/foo...owner/source#45",
+    "https://,https://github.com/owner/source/issues/46",
+    "www.,https://github.com/owner/source/issues/47",
+    "www.(https://github.com/owner/source/pull/48)",
+    "https://**https://github.com/owner/source/issues/49**",
+    "www.,[x](https://github.com/owner/source/issues/50)",
     "Spread [over\nlines](https://github.com/owner/source/issues/37) and GH-38https://github.com/owner/source/pull/39",
 ];
 
@@ -288,6 +293,36 @@ fn locators_compare_in_lower_case() {
 }
 
 #[test]
+fn bare_numbers_in_tokens_github_does_not_autolink_are_rewritten() {
+    let source = locator("owner/source");
+    for surface in Surface::ALL {
+        for (text, expected) in [
+            ("www.,#1", "www.,(source reference removed)"),
+            ("www.,GH-1", "www.,(source reference removed)"),
+            ("https://,#1", "https://,(source reference removed)"),
+        ] {
+            let findings = find(text, surface, &source, &refs());
+            assert_eq!(findings.len(), 1, "{text:?}");
+            assert_eq!(findings[0].kind, FindingKind::SourceReference);
+            assert!(findings[0].forbidden);
+            let out = neutralise(text, surface, &source, &refs());
+            assert_eq!(out.as_str(), expected, "{surface:?}");
+            assert_eq!(neutralise(out.as_str(), surface, &source, &refs()), out);
+        }
+    }
+    let fork = locator("owner/fork");
+    for surface in COMMIT_SURFACES {
+        let findings = find("www.,#1", surface, &fork, &refs());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, FindingKind::UnqualifiedBare);
+        assert!(findings[0].forbidden);
+        let out = neutralise("www.,#1", surface, &fork, &refs());
+        assert_eq!(out.as_str(), "www.,owner/fork#1");
+        assert_eq!(neutralise(out.as_str(), surface, &fork, &refs()), out);
+    }
+}
+
+#[test]
 fn references_in_tokens_github_does_not_autolink_are_dropped() {
     let cases = [
         ("www.,owner/source#1", "www.,(source reference removed)"),
@@ -307,6 +342,26 @@ fn references_in_tokens_github_does_not_autolink_are_dropped() {
         (
             "github.com/foo...owner/source#1",
             "github.com/foo...(source reference removed)",
+        ),
+        (
+            "https://,https://github.com/owner/source/issues/1",
+            "https://,(source reference removed)",
+        ),
+        (
+            "www.,https://github.com/owner/source/issues/1",
+            "www.,(source reference removed)",
+        ),
+        (
+            "www.(https://github.com/owner/source/pull/1)",
+            "www.((source reference removed))",
+        ),
+        (
+            "https://**https://github.com/owner/source/issues/1**",
+            "https://**(source reference removed)**",
+        ),
+        (
+            "www.,[x](https://github.com/owner/source/issues/1)",
+            "www.,x (source reference removed)",
         ),
     ];
     for landing in landings() {

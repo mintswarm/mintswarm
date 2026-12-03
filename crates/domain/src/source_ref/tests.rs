@@ -131,6 +131,10 @@ fn wrapped() -> Vec<(String, String)> {
             format!("{B}https://github.com/owner/source/pull/9{B} ## x\n"),
         ),
         (
+            "[x](https://github.com/owner/source/pull/9)y\n".to_owned(),
+            format!("{B}https://github.com/owner/source/pull/9{B} x y\n"),
+        ),
+        (
             "<https://github.com/owner/source/pull/3>".to_owned(),
             format!("{B}<https://github.com/owner/source/pull/3>{B}"),
         ),

@@ -410,8 +410,9 @@ enum Candidate {
     Found(Match),
     /// A qualified reference that names no source, skipped as a whole up to this byte.
     Skip(usize),
-    /// A URL token that names no source, up to this byte: inside it only qualified references
-    /// are matched, since GitHub may not autolink it.
+    /// A URL token with a domain that names no source, up to this byte. Inside it a qualified
+    /// reference, a link, an autolink and a URL naming a source are still matched, but no bare
+    /// number, which would be part of the URL.
     Token(usize),
 }
 
@@ -499,6 +500,9 @@ impl<'a> Scanner<'a> {
                     at = m.range.end;
                     found.push(m);
                     after = true;
+                    // A rewrite ends the token: the marker holds a space and a code span a
+                    // backtick, so the rest is scanned as plain text, as a second pass sees it.
+                    token = token.min(at);
                 }
                 Some(Candidate::Skip(end)) => {
                     at = end;
@@ -518,8 +522,8 @@ impl<'a> Scanner<'a> {
         found
     }
 
-    /// What starts at `at`; `inside` when `at` lies in a URL token naming no source, where only
-    /// a qualified reference is matched.
+    /// What starts at `at`; `inside` when `at` lies in a URL token naming no source, where a URL
+    /// counts only when it names a source, and a bare number not at all.
     fn candidate(&self, at: usize, end: usize, after: bool, inside: bool) -> Option<Candidate> {
         let found = |range: Range<usize>, form: Form, kind: FindingKind, item: Item| {
             Candidate::Found(Match {
@@ -535,7 +539,7 @@ impl<'a> Scanner<'a> {
             text,
             destination,
             item,
-        }) = self.link(at, end).filter(|_| !inside)
+        }) = self.link(at, end)
         {
             let inner = self.scan(text.clone());
             let form = Form::Link {
@@ -545,7 +549,7 @@ impl<'a> Scanner<'a> {
             };
             return Some(found(range, form, FindingKind::SourceReference, item));
         }
-        if let Some((range, item)) = self.autolink(at, end).filter(|_| !inside) {
+        if let Some((range, item)) = self.autolink(at, end) {
             return Some(found(
                 range,
                 Form::Plain,
@@ -553,7 +557,10 @@ impl<'a> Scanner<'a> {
                 item,
             ));
         }
-        if let Some((token, item)) = self.url(at, end).filter(|_| !inside) {
+        if let Some((token, item)) = self
+            .url(at, end)
+            .filter(|(_, item)| !inside || item.is_some())
+        {
             return Some(match item {
                 Some(item) => found(token, Form::Plain, FindingKind::SourceReference, item),
                 None => Candidate::Token(token.end),
@@ -764,8 +771,8 @@ impl<'a> Scanner<'a> {
     }
 
     /// A URL token at `at`: its range, and the item when it is a source issue or pull URL. A
-    /// scheme-less `www.` token that names no source counts only at a word boundary, and a
-    /// scheme-less `github.com/` one not at all.
+    /// scheme-less `www.` token that names no source counts only at a word boundary, a
+    /// scheme-less `github.com/` one not at all, and one without a domain not at all.
     fn url(&self, at: usize, end: usize) -> Option<(Range<usize>, Option<Item>)> {
         let boundary = || {
             self.prev(at)
@@ -810,8 +817,28 @@ impl<'a> Scanner<'a> {
             // A scheme-less token is a URL only at a boundary, and GitHub never autolinks a
             // scheme-less `github.com/`; a source one is matched anyway.
             None if !scheme && (!boundary() || self.starts_with(at, "github.com/")) => None,
+            // Without a domain GitHub links nothing, and the text is scanned as plain text.
+            None if !self.domain(at, scheme) => None,
             None => Some((token, None)),
         }
+    }
+
+    /// Whether the URL token at `at` has a domain GitHub autolinks, by cmark-gfm's rule: after
+    /// the scheme or `www.`, a non-empty run of ASCII letters, digits, `-`, `_` and `.`, with
+    /// no `_` in its last two labels.
+    fn domain(&self, at: usize, scheme: bool) -> bool {
+        let from = if scheme {
+            at + self.text[at..].find("://").map_or(0, |k| k + 3)
+        } else {
+            at + 4
+        };
+        let length = self.bytes[from.min(self.bytes.len())..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .count();
+        let domain = &self.text[from..from + length];
+        let labels: Vec<&str> = domain.split('.').collect();
+        length > 0 && !labels.iter().rev().take(2).any(|label| label.contains('_'))
     }
 
     /// The source item a URL names: `http` or `https` (or no scheme), the host `github.com` or
@@ -891,6 +918,14 @@ impl Writer<'_> {
                     self.replacement(m.class, destination.clone(), text.start);
                     self.out.push(' ');
                     self.rewrite(text.clone(), inner);
+                    // A space in place of the `)` keeps what follows at a boundary.
+                    if self.text[m.range.end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !c.is_whitespace())
+                    {
+                        self.out.push(' ');
+                    }
                 } else {
                     self.rewrite(text.clone(), inner);
                     self.out.push(' ');
