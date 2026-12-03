@@ -408,8 +408,6 @@ struct Link {
 enum Candidate {
     /// A reference, to report.
     Found(Match),
-    /// A qualified reference that names no source, skipped as a whole up to this byte.
-    Skip(usize),
     /// A URL token with a domain that names no source, up to this byte. Inside it a qualified
     /// reference, a link, an autolink and a URL naming a source are still matched, but no bare
     /// number, which would be part of the URL.
@@ -504,10 +502,6 @@ impl<'a> Scanner<'a> {
                     // backtick, so the rest is scanned as plain text, as a second pass sees it.
                     token = token.min(at);
                 }
-                Some(Candidate::Skip(end)) => {
-                    at = end;
-                    after = false;
-                }
                 Some(Candidate::Token(end)) => {
                     token = end;
                     at += self.next(at).map_or(1, char::len_utf8);
@@ -572,19 +566,22 @@ impl<'a> Scanner<'a> {
                     .prev(at)
                     .is_none_or(|c| !(word(Some(c)) || excluded.contains(&c)))
         };
+        // A qualified reference that names no source is not skipped: the scan goes on inside
+        // it, where the boundary rules keep `owner/other#1` itself untouched.
         if boundary(&['/', '-'])
             && let Some((stop, locator, number)) = self.qualified(at, end)
+            && let Some(source) = self.refs.is_source(&locator)
         {
-            return Some(match self.refs.is_source(&locator) {
-                Some(source) => {
-                    let item = Item {
-                        repository: source.clone(),
-                        number,
-                    };
-                    found(at..stop, Form::Plain, FindingKind::SourceReference, item)
-                }
-                None => Candidate::Skip(stop),
-            });
+            let item = Item {
+                repository: source.clone(),
+                number,
+            };
+            return Some(found(
+                at..stop,
+                Form::Plain,
+                FindingKind::SourceReference,
+                item,
+            ));
         }
         if inside {
             return None;
@@ -779,30 +776,28 @@ impl<'a> Scanner<'a> {
     }
 
     /// A URL token at `at`: its range, and the item when it is a source issue or pull URL. A
-    /// source URL counts wherever it sits; a token that names no source counts only where
-    /// cmark-gfm autolinks it, by the character before it and by its domain, and a scheme-less
-    /// `github.com/` one never.
+    /// source URL counts wherever it sits. A token that names no source turns bare numbers off
+    /// inside it, so it counts only where cmark-gfm's autolink extension certainly links it (see
+    /// [`Scanner::autolinked`]); anything in doubt is scanned as plain text.
     fn url(&self, at: usize, end: usize) -> Option<(Range<usize>, Option<Item>)> {
-        // Where cmark-gfm autolinks: `www.` at the start or after whitespace, `*`, `_`, `~` or
-        // `(`, and a scheme not directly after a letter, which would join it.
-        let autolinked = |scheme: bool| match self.prev(at) {
-            None => true,
-            Some(c) if scheme => !c.is_ascii_alphabetic(),
-            Some(c) => c.is_whitespace() || matches!(c, '*' | '_' | '~' | '('),
-        };
         let scheme = self.starts_with(at, "http://") || self.starts_with(at, "https://");
         if !(scheme || self.starts_with(at, "www.") || self.starts_with(at, "github.com/")) {
             return None;
         }
-        let stop = (at..end)
-            .find(|k| {
-                let b = self.bytes[*k];
-                b.is_ascii_whitespace()
-                    || matches!(b, b'<' | b'>' | b'`' | b'"' | b'\'' | b'|' | b'\\')
-                    || self.bytes[*k..].starts_with(b"-->")
+        // The token ends at any whitespace or control character, Unicode included, where
+        // cmark-gfm ends a link at ASCII whitespace (0x09-0x0D, 0x20) or `<`. Every other stop
+        // only ends it earlier, which leaves more to the plain scan.
+        let stop = self.text[at..end]
+            .char_indices()
+            .find(|(k, c)| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '<' | '>' | '`' | '"' | '\'' | '|' | '\\')
+                    || self.bytes[at + k..].starts_with(b"-->")
             })
-            .unwrap_or(end);
-        // A `)` or `]` ends the token where it is unbalanced within it.
+            .map_or(end, |(k, _)| at + k);
+        // A `)` or `]` ends the token where it is unbalanced within it; cmark-gfm only trims
+        // unbalanced trailing `)`, so this is never longer.
         let (mut parens, mut brackets) = (0usize, 0usize);
         let mut stop_at = stop;
         for k in at..stop {
@@ -822,35 +817,67 @@ impl<'a> Scanner<'a> {
                 _ => {}
             }
         }
-        let trimmed = self.text[at..stop_at].trim_end_matches(|c| ".,:;!?*_~".contains(c));
+        let trimmed = trim_link_end(&self.text[at..stop_at]);
         let token = at..at + trimmed.len();
         match self.source_url(trimmed) {
             Some(item) => Some((token, Some(item))),
-            // A token that names no source is one only where GitHub autolinks it: after the
-            // right character, with a domain, and never as a scheme-less `github.com/`.
-            // Anything else is scanned as plain text.
-            None if !scheme && self.starts_with(at, "github.com/") => None,
-            None if !autolinked(scheme) || !self.domain(at, scheme) => None,
-            None => Some((token, None)),
+            None if self.autolinked(at, scheme) => Some((token, None)),
+            None => None,
         }
     }
 
-    /// Whether the URL token at `at` has a domain GitHub autolinks, by cmark-gfm's rule: after
-    /// the scheme or `www.`, a non-empty run of ASCII letters, digits, `-`, `_` and `.`, with
-    /// no `_` in its last two labels.
-    fn domain(&self, at: usize, scheme: bool) -> bool {
+    /// Whether cmark-gfm's autolink extension certainly links the URL-like text at `at`, by
+    /// conditions each at most as permissive as its rule, so that any doubt means plain text:
+    ///
+    /// - `www.`: `www_match` compares the bytes `www.` exactly, so the prefix is lower case.
+    /// - Before `www.`: `www_match` accepts the start of the text, `cmark_isspace` (ASCII
+    ///   0x09-0x0D and 0x20 only) or one of `*`, `_`, `~` and `(`.
+    /// - A scheme: `url_match` rewinds over the ASCII letters before `://`, and
+    ///   `sd_autolink_issafe` then accepts only a known scheme, compared without case; so no
+    ///   ASCII letter may precede `http` or `https` (`ftp` is left to the plain scan).
+    /// - The domain: `sd_autolink_issafe` needs an ASCII alphanumeric straight after `://`, and
+    ///   `check_domain` reads letters, digits, `-`, `_` and `.` and refuses a `_` in the last two
+    ///   labels. The same is required after `www.`, where `check_domain` is looser, and only
+    ///   ASCII host characters count.
+    /// - A scheme-less `github.com/` is never autolinked.
+    fn autolinked(&self, at: usize, scheme: bool) -> bool {
         let from = if scheme {
-            at + self.text[at..].find("://").map_or(0, |k| k + 3)
+            let Some(k) = self.text[at..].find("://") else {
+                return false;
+            };
+            if self.prev(at).is_some_and(|c| c.is_ascii_alphabetic()) {
+                return false;
+            }
+            at + k + 3
         } else {
+            if !self.bytes[at..].starts_with(b"www.") {
+                return false;
+            }
+            let before = self.prev(at).is_none_or(|c| {
+                matches!(
+                    c,
+                    '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '*' | '_' | '~' | '('
+                )
+            });
+            if !before {
+                return false;
+            }
             at + 4
         };
-        let length = self.bytes[from.min(self.bytes.len())..]
+        let rest = &self.bytes[from.min(self.bytes.len())..];
+        if !rest.first().is_some_and(u8::is_ascii_alphanumeric) {
+            return false;
+        }
+        let length = rest
             .iter()
             .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             .count();
         let domain = &self.text[from..from + length];
-        let labels: Vec<&str> = domain.split('.').collect();
-        length > 0 && !labels.iter().rev().take(2).any(|label| label.contains('_'))
+        !domain
+            .split('.')
+            .rev()
+            .take(2)
+            .any(|label| label.contains('_'))
     }
 
     /// The source item a URL names: `http` or `https` (or no scheme), the host `github.com` or
@@ -876,6 +903,33 @@ impl<'a> Scanner<'a> {
         let locator = RepoLocator::parse(&format!("{owner}/{name}")).ok()?;
         let repository = self.refs.is_source(&locator)?.clone();
         Some(Item { repository, number })
+    }
+}
+
+/// `token` without the trailing characters cmark-gfm's `autolink_delim` drops: `?`, `!`, `.`,
+/// `,`, `:`, `*`, `_`, `~`, quotes and `;`, and an entity such as `&amp;` at the end.
+fn trim_link_end(token: &str) -> &str {
+    let mut end = token.len();
+    loop {
+        let head = &token[..end];
+        let Some(last) = head.chars().next_back() else {
+            return head;
+        };
+        if "?!.,:*_~'\"".contains(last) {
+            end -= 1;
+        } else if last == ';' {
+            let name = head[..end - 1]
+                .bytes()
+                .rev()
+                .take_while(u8::is_ascii_alphabetic)
+                .count();
+            end -= 1;
+            if name > 0 && head[..end - name].ends_with('&') {
+                end -= name + 1;
+            }
+        } else {
+            return head;
+        }
     }
 }
 

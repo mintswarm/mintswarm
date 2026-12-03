@@ -82,6 +82,8 @@ const PLAIN: &[&str] = &[
     "https://github.com/owner/other/pull/4 and https://example.com/page#12",
     "https://en.wikipedia.org/wiki/Foo_(bar)#1",
     "(www.example.com/x,#1)",
+    "www.example.com/x,#1 and\twww.example.com/x,GH-1",
+    "https://example.com/x,#1 and 1https://example.com/x,#2",
     "*www.example.com/x,#1*",
     "&#123; and page#1 and a/#2\n",
     "# 1 heading\n\n## Title\n",
@@ -300,51 +302,68 @@ fn locators_compare_in_lower_case() {
 
 #[test]
 fn bare_numbers_in_tokens_github_does_not_autolink_are_rewritten() {
-    let source = locator("owner/source");
-    for surface in Surface::ALL {
-        for (text, expected) in [
-            ("www.,#1", "www.,(source reference removed)"),
-            ("www.,GH-1", "www.,(source reference removed)"),
-            ("https://,#1", "https://,(source reference removed)"),
-            (
-                "a,www.example.com/x,#1",
-                "a,www.example.com/x,(source reference removed)",
-            ),
-            (
-                "\"www.example.com/x,#1",
-                "\"www.example.com/x,(source reference removed)",
-            ),
-            (
-                "xhttps://example.com/x,#1",
-                "xhttps://example.com/x,(source reference removed)",
-            ),
-            (
-                "ahttp://example.com/x,GH-1",
-                "ahttp://example.com/x,(source reference removed)",
-            ),
-        ] {
-            let findings = find(text, surface, &source, &refs());
-            assert_eq!(findings.len(), 1, "{text:?}");
-            assert_eq!(findings[0].kind, FindingKind::SourceReference);
-            assert!(findings[0].forbidden);
-            let out = neutralise(text, surface, &source, &refs());
-            assert_eq!(out.as_str(), expected, "{surface:?}");
-            assert_eq!(neutralise(out.as_str(), surface, &source, &refs()), out);
-        }
+    // Each text before a bare number, where cmark-gfm autolinks nothing that would hold it.
+    let mut before: Vec<String> = [
+        "www.,",
+        "https://,",
+        "a,www.example.com/x,",
+        "\"www.example.com/x,",
+        "xhttps://example.com/x,",
+        "ahttp://example.com/x,",
+        // `www.` is matched in lower case only.
+        "WWW.example.com/x,",
+        "Www.example.com/x,",
+        "wWw.example.com/x,",
+        "a WWW.example.com/x,",
+        // A domain starts with an ASCII letter or digit.
+        "https://-example.com/x,",
+        "https://.example.com/x,",
+        "https://_a.example.com/x,",
+        "http://-/x,",
+        "HTTPS://-x/x,",
+        // A qualified reference to no source does not hide a bare number inside it.
+        "github.com/a.-",
+        "x 1/-",
+        // A vertical tab ends the link.
+        "https://example.com/x\u{0b}",
+        "https://example.com/x\u{0b},",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    // Only ASCII whitespace before `www.` lets it be autolinked.
+    for space in [
+        '\u{85}', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2003}', '\u{200a}', '\u{2028}', '\u{2029}',
+        '\u{202f}', '\u{205f}', '\u{3000}',
+    ] {
+        before.push(format!("a{space}www.example.com/x,"));
     }
+    let source = locator("owner/source");
     let fork = locator("owner/fork");
-    for surface in COMMIT_SURFACES {
-        for (text, expected) in [
-            ("www.,#1", "www.,owner/fork#1"),
-            ("a,www.example.com/x,#1", "a,www.example.com/x,owner/fork#1"),
-        ] {
-            let findings = find(text, surface, &fork, &refs());
-            assert_eq!(findings.len(), 1, "{text:?}");
-            assert_eq!(findings[0].kind, FindingKind::UnqualifiedBare);
-            assert!(findings[0].forbidden);
-            let out = neutralise(text, surface, &fork, &refs());
-            assert_eq!(out.as_str(), expected);
-            assert_eq!(neutralise(out.as_str(), surface, &fork, &refs()), out);
+    for prefix in &before {
+        for bare in ["#1", "GH-1"] {
+            let text = format!("{prefix}{bare}");
+            for surface in Surface::ALL {
+                let findings = find(&text, surface, &source, &refs());
+                assert_eq!(findings.len(), 1, "{text:?}");
+                assert_eq!(findings[0].kind, FindingKind::SourceReference);
+                assert!(findings[0].forbidden);
+                let out = neutralise(&text, surface, &source, &refs());
+                assert_eq!(
+                    out.as_str(),
+                    format!("{prefix}{DROP_MARKER}"),
+                    "{surface:?}"
+                );
+                assert_eq!(neutralise(out.as_str(), surface, &source, &refs()), out);
+            }
+            for surface in COMMIT_SURFACES {
+                let findings = find(&text, surface, &fork, &refs());
+                assert_eq!(findings.len(), 1, "{text:?}");
+                assert_eq!(findings[0].kind, FindingKind::UnqualifiedBare);
+                assert!(findings[0].forbidden);
+                let out = neutralise(&text, surface, &fork, &refs());
+                assert_eq!(out.as_str(), format!("{prefix}owner/fork#1"), "{surface:?}");
+                assert_eq!(neutralise(out.as_str(), surface, &fork, &refs()), out);
+            }
         }
     }
 }

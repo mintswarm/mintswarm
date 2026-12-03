@@ -279,3 +279,171 @@ fn span_is_idempotent() {
         }
     }
 }
+
+/// A fixed-seed generator of texts with random characters around the `www.` and scheme
+/// prefixes: Unicode whitespace, every C0 control byte, case variants and doubtful domains.
+fn prefix_texts(count: usize) -> Vec<String> {
+    let mut around: Vec<String> = [
+        "", "a", "Z", "1", ",", "\"", "(", ")", "*", "_", "~", " ", "/", ".", "-", "@", "é", "[",
+        "]", "<", ">", "`", "#", "'", "!", "|", "\\", "&", ":", ";", "?", "\n\n", "> ", "&amp;",
+        "\u{85}", "\u{a0}", "\u{1680}", "\u{2000}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}",
+        "\u{3000}", "\u{feff}", "\u{7f}",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    around.extend((0u8..0x20).map(|b| char::from(b).to_string()));
+    let prefixes = [
+        "www.",
+        "WWW.",
+        "Www.",
+        "wWw.",
+        "https://",
+        "http://",
+        "HTTPS://",
+        "hTtP://",
+        "ftp://",
+        "github.com/",
+    ];
+    let domains = [
+        "",
+        "example.com",
+        "a",
+        "x_y.z",
+        "a.b_c",
+        "-x.com",
+        ".x.com",
+        "_x.com",
+        "-",
+        "é.com",
+        "github.com",
+        "github.com/owner/source/issues/1",
+        "owner/source#1",
+    ];
+    let tails = [
+        "#1",
+        "GH-1",
+        "gh-2",
+        "owner/source#1",
+        "/x,#1",
+        "(#1)",
+        "*#1*",
+        "",
+        "owner/fork#5",
+        "https://github.com/owner/source/issues/3",
+        "[x](https://github.com/owner/source/pull/4)",
+        "<https://github.com/owner/source/pull/6>",
+    ];
+    let mut seed: u64 = 1188;
+    let mut pick = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        usize::try_from(seed >> 33).unwrap() % n
+    };
+    (0..count)
+        .map(|_| {
+            let mut text = String::new();
+            for _ in 0..pick(3) + 1 {
+                text.push_str(&around[pick(around.len())]);
+                text.push_str(prefixes[pick(prefixes.len())]);
+                text.push_str(domains[pick(domains.len())]);
+                text.push_str(&around[pick(around.len())]);
+                text.push_str(&around[pick(around.len())]);
+                text.push_str(tails[pick(tails.len())]);
+                text.push_str(&around[pick(around.len())]);
+            }
+            text
+        })
+        .collect()
+}
+
+/// Asserts that every bare number `Drop` leaves on the source landing sits in a run that
+/// certainly starts an autolink: a lower-case `www.` after the start, ASCII whitespace or one of
+/// `*`, `_`, `~` and `(`, or an http(s) scheme not after an ASCII letter, each followed by an
+/// ASCII letter or digit.
+fn assert_bare_numbers_in_autolinks(out: &str) {
+    let chars: Vec<char> = out.chars().collect();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    for i in 0..chars.len() {
+        let prev = i.checked_sub(1).map(|p| chars[p]);
+        let gh = chars
+            .get(i..i + 3)
+            .is_some_and(|head| head.iter().collect::<String>().eq_ignore_ascii_case("gh-"));
+        let (digits_at, boundary) = if chars[i] == '#' {
+            (
+                i + 1,
+                prev.is_none_or(|p| !(word(p) || matches!(p, '&' | '/' | '#'))),
+            )
+        } else if gh {
+            (i + 3, prev.is_none_or(|p| !word(p)))
+        } else {
+            continue;
+        };
+        let digits = chars[digits_at..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        let ends = chars.get(digits_at + digits).is_none_or(|c| !word(*c));
+        if !boundary || digits == 0 || !ends {
+            continue;
+        }
+        let start = (0..i)
+            .rev()
+            .find(|k| {
+                let c = chars[*k];
+                c.is_whitespace() || c.is_control() || "<>`\"'|\\".contains(c)
+            })
+            .map_or(0, |k| k + 1);
+        let certain = (start..i).any(|k| {
+            let rest: String = chars[k..digits_at + digits].iter().collect();
+            let before = k.checked_sub(1).map(|p| chars[p]);
+            let alnum = |n: usize| {
+                rest.as_bytes()
+                    .get(n)
+                    .is_some_and(u8::is_ascii_alphanumeric)
+            };
+            let www = rest.starts_with("www.")
+                && alnum(4)
+                && before.is_none_or(|c| {
+                    matches!(
+                        c,
+                        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '*' | '_' | '~' | '('
+                    )
+                });
+            let lower = rest.to_ascii_lowercase();
+            let scheme = ["http://", "https://"].iter().any(|scheme| {
+                lower.starts_with(scheme)
+                    && alnum(scheme.len())
+                    && before.is_none_or(|c| !c.is_ascii_alphabetic())
+            });
+            www || scheme
+        });
+        assert!(
+            certain,
+            "a bare number outside an autolink at {i} in {out:?}"
+        );
+    }
+}
+
+#[test]
+fn prefix_noise_keeps_neutralising_sound() {
+    for text in prefix_texts(1500) {
+        for landing in landings() {
+            for surface in [Surface::CommitMessage, Surface::IssueText] {
+                for mode in [NeutraliserMode::Drop, NeutraliserMode::Span] {
+                    let once = neutralise_in(mode, &text, surface, &landing, &refs());
+                    let twice = neutralise_in(mode, once.as_str(), surface, &landing, &refs());
+                    assert_eq!(once, twice, "{mode:?} {landing} {surface:?} {text:?}");
+                    let left = find_in(mode, once.as_str(), surface, &landing, &refs());
+                    assert!(
+                        left.iter().all(|finding| !finding.forbidden),
+                        "{mode:?} {landing} {surface:?} {text:?} gave {once:?}: {left:?}"
+                    );
+                    if mode == NeutraliserMode::Drop && landing == locator("owner/source") {
+                        assert_bare_numbers_in_autolinks(once.as_str());
+                    }
+                }
+            }
+        }
+    }
+}
