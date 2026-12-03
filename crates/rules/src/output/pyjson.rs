@@ -10,8 +10,8 @@
 //! - an error carries only where decoding stopped, in characters, from which the caller decides
 //!   whether the text was cut short. It carries no message: callers give their own.
 //!
-//! Numbers keep no value: only their type matters to the callers. Nesting deeper than
-//! [`MAX_DEPTH`] is an error at the opening bracket.
+//! A number keeps its literal text, from which [`Value::as_u64`] reads a token count; capture
+//! reads only its type. Nesting deeper than [`MAX_DEPTH`] is an error at the opening bracket.
 
 /// The deepest nesting of arrays and objects decoded.
 pub const MAX_DEPTH: usize = 512;
@@ -112,8 +112,8 @@ impl Object {
 pub enum Value {
     Null,
     Bool(bool),
-    /// Any number, `NaN` and the infinities included.
-    Number,
+    /// Any number, `NaN` and the infinities included, as its literal text.
+    Number(String),
     String(PyStr),
     Array(Vec<Value>),
     Object(Object),
@@ -125,7 +125,7 @@ impl Value {
         match self {
             Value::Null => "null",
             Value::Bool(_) => "a boolean",
-            Value::Number => "a number",
+            Value::Number(_) => "a number",
             Value::String(_) => "a string",
             Value::Array(_) => "an array",
             Value::Object(_) => "an object",
@@ -136,6 +136,15 @@ impl Value {
     pub fn as_str(&self) -> Option<&PyStr> {
         match self {
             Value::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The number, when the value is a non-negative integer literal that fits a `u64`: digits
+    /// only, without a sign, a fraction or an exponent.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::Number(text) if text.bytes().all(|b| b.is_ascii_digit()) => text.parse().ok(),
             _ => None,
         }
     }
@@ -238,9 +247,13 @@ impl Decoder<'_> {
             Some('n') if self.starts_with(i, "null") => Ok((Value::Null, i + 4)),
             Some('t') if self.starts_with(i, "true") => Ok((Value::Bool(true), i + 4)),
             Some('f') if self.starts_with(i, "false") => Ok((Value::Bool(false), i + 5)),
-            Some('N') if self.starts_with(i, "NaN") => Ok((Value::Number, i + 3)),
-            Some('I') if self.starts_with(i, "Infinity") => Ok((Value::Number, i + 8)),
-            Some('-') if self.starts_with(i, "-Infinity") => Ok((Value::Number, i + 9)),
+            Some('N') if self.starts_with(i, "NaN") => Ok((self.number_text(i, i + 3), i + 3)),
+            Some('I') if self.starts_with(i, "Infinity") => {
+                Ok((self.number_text(i, i + 8), i + 8))
+            }
+            Some('-') if self.starts_with(i, "-Infinity") => {
+                Ok((self.number_text(i, i + 9), i + 9))
+            }
             _ => self.number(i).ok_or_else(expecting),
         }
     }
@@ -279,7 +292,12 @@ impl Decoder<'_> {
                 i = k;
             }
         }
-        Some((Value::Number, i))
+        Some((self.number_text(start, i), i))
+    }
+
+    /// The number whose literal spans `start..end`.
+    fn number_text(&self, start: usize, end: usize) -> Value {
+        Value::Number(self.s[start..end].iter().collect())
     }
 
     /// Four hex digits after the `u` at `u`; the C scanner also wants a character after them.
@@ -498,7 +516,7 @@ mod tests {
         let Value::Object(object) = value else {
             panic!()
         };
-        assert_eq!(object.get("a"), Some(&Value::Number));
+        assert_eq!(object.get("a"), Some(&Value::Number("1".into())));
         let duplicates: Vec<_> = object.duplicates.iter().map(PyStr::lossy).collect();
         assert_eq!(duplicates, ["a", "b"]);
         let Value::Object(object) = loads(" {\"a\": 1, \"a\": \"x\"} \n").unwrap() else {
@@ -510,9 +528,23 @@ mod tests {
 
     #[test]
     fn loads_rules() {
-        assert_eq!(loads("NaN"), Ok(Value::Number));
+        assert_eq!(loads("NaN"), Ok(Value::Number("NaN".into())));
         assert_eq!(loads("[1] x"), Err(DecodeError { pos: 4 }));
         assert!(loads("\u{feff}[1]").is_err());
         assert!(loads("").is_err());
+    }
+
+    #[test]
+    fn as_u64_reads_only_non_negative_integers() {
+        let read = |text: &str| loads(text).unwrap().as_u64();
+        assert_eq!(read("12"), Some(12));
+        assert_eq!(read("0"), Some(0));
+        assert_eq!(read("-1"), None);
+        assert_eq!(read("1.5"), None);
+        assert_eq!(read("1e3"), None);
+        assert_eq!(read("NaN"), None);
+        assert_eq!(read("Infinity"), None);
+        assert_eq!(read("99999999999999999999"), None);
+        assert_eq!(read("\"12\""), None);
     }
 }
