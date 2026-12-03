@@ -476,6 +476,65 @@ fn candidates_go_by_priority_then_age() {
 }
 
 #[test]
+fn equal_candidates_go_by_numeric_id() {
+    // Same priority and open_since: 9 before 10, as the store's bigint key orders them, not as
+    // their text does. The first goes to b, which has more free workers, the second to a.
+    let a = RunnerPresence {
+        workers_free: 1,
+        ..presence("a")
+    };
+    let decision = decide(
+        &[candidate(job("10")), candidate(job("9"))],
+        &[a, presence("b")],
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    let order: Vec<(&str, &str)> = decision
+        .assign
+        .iter()
+        .map(|a| (a.job.0.as_str(), a.runner.0.as_str()))
+        .collect();
+    assert_eq!(order, [("9", "b"), ("10", "a")]);
+}
+
+#[test]
+fn a_move_frees_a_slot_only_for_a_claimable_assignment() {
+    // Job 1 is assigned to b, stale and blocked by its capacity job, so b cannot claim it and
+    // b's pending count of one is another job: b has 2 - 1 = 1 free worker, c has 2.
+    let b = RunnerPresence {
+        workers_free: 2,
+        ..presence("b")
+    };
+    let c = RunnerPresence {
+        workers_free: 2,
+        ..presence("c")
+    };
+    let mut blocked = job("1");
+    blocked.assigned_runner = Some(rid("b"));
+    blocked.assigned_at = Some(t0());
+    let blocked = Candidate {
+        stale: true,
+        capacity: Some(JobId("50".into())),
+        ..candidate(blocked)
+    };
+    let pending = BTreeMap::from([(rid("b"), 1)]);
+    let decision = decide(
+        &[blocked, candidate(job("2")), candidate(job("3"))],
+        &[b, c],
+        &pending,
+        &HashMap::new(),
+    );
+    let runners: Vec<(&str, &str)> = decision
+        .assign
+        .iter()
+        .map(|a| (a.job.0.as_str(), a.runner.0.as_str()))
+        .collect();
+    // 1 → c (b 1, c 1); moving it frees nothing on b. 2 → b (tie, lower id; b 0). 3 → c.
+    assert_eq!(runners, [("1", "c"), ("2", "b"), ("3", "c")]);
+    assert_eq!(decision.delete, [JobId("50".into())]);
+}
+
+#[test]
 fn capacity_is_raised_once_and_deleted_on_a_fit() {
     let observer = RunnerPresence {
         mode: RunnerMode::Observer,

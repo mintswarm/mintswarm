@@ -377,12 +377,23 @@ pub fn capacity_key(job: &JobId) -> String {
     format!("capacity:{}", job.0)
 }
 
+/// A job id's place in the store's order: a decimal id by its value, as the store's `bigint`
+/// key orders it, so `9` comes before `10`, and before any other id, which goes by its text.
+fn id_order(id: &JobId) -> (bool, u64, &str) {
+    match id.0.parse::<u64>() {
+        Ok(value) if id.0.bytes().all(|b| b.is_ascii_digit()) => (false, value, &id.0),
+        _ => (true, 0, &id.0),
+    }
+}
+
 /// What one assigner pass does with `candidates`, given the live `runners`, each runner's
-/// assignments not yet claimed in `pending`, and the statistics.
+/// assignments it could claim now in `pending` (those `take` would grant it), and the
+/// statistics.
 ///
-/// Candidates go by priority, higher first, then by `open_since`, then by id. A runner's free
-/// capacity starts at its `workers_free` less its pending assignments and goes down by one with
-/// each job the pass gives it, and up by one with each it moves away. For each candidate:
+/// Candidates go by priority, higher first, then by `open_since`, then by id, a decimal id by
+/// its value as the store orders it. A runner's free capacity starts at its `workers_free` less
+/// its pending assignments and goes down by one with each job the pass gives it, and up by one
+/// with each claimable one it moves away, one with no `capacity` blocker. For each candidate:
 ///
 /// - unassigned, it goes to the best-scoring fitting runner;
 /// - assigned, it moves to the best-scoring other fitting runner when its runner is not live
@@ -402,7 +413,7 @@ pub fn decide(
             .priority
             .cmp(&a.job.priority)
             .then(a.job.open_since.cmp(&b.job.open_since))
-            .then(a.job.id.cmp(&b.job.id))
+            .then(id_order(&a.job.id).cmp(&id_order(&b.job.id)))
     });
     let mut free: HashMap<&RunnerId, u32> = runners
         .iter()
@@ -456,6 +467,7 @@ pub fn decide(
                     *slot = slot.saturating_sub(1);
                 }
                 if let Some(current) = current
+                    && candidate.capacity.is_none()
                     && let Some(slot) = free.get_mut(current)
                 {
                     *slot = slot.saturating_add(1);
