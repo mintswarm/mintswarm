@@ -15,6 +15,7 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
 use mintswarm_core::queue::{PgJobQueue, StoredPresence};
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::assignment::{Requirements, RunnerPresence, misfit, seen_within};
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
@@ -568,10 +569,14 @@ async fn assign_candidates_match_the_domain_rules() {
     };
     let project = ProjectId(PROJECT.into());
     for runner in ["live", "draining", "dead"] {
-        queue
-            .hello_presence(&project, &runner_info(runner), "i-1", liveness)
+        register_runner(queue.pool(), &project, &RunnerId(runner.into()))
             .await
-            .unwrap();
+            .expect("the runner registers");
+        queue
+            .hello_presence(&runner_info(runner), "i-1", liveness)
+            .await
+            .unwrap()
+            .expect("the runner is registered");
     }
     queue
         .heartbeat_presence(

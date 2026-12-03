@@ -23,7 +23,8 @@
 //!   so listeners wake once the change is visible. An assigner pass that decides nothing rolls
 //!   back instead, so it wakes no one.
 //! - **Presence without the lock.** The runner presence writes and reads (`presence.rs`) are
-//!   single statements that take no lock, since presence is not queue state. They stamp
+//!   single statements on registered runners' rows that take no lock, since presence is not
+//!   queue state. They stamp
 //!   `last_seen` with `statement_timestamp()`, and notify `msw_jobs` only when an input of `fits`
 //!   changed or the runner was not live before.
 //!
@@ -40,6 +41,7 @@ use std::time::Duration;
 pub(crate) use locked::{LockBounds, LockedTx, TxError, TxFailure};
 pub use postgres::{PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
+pub(crate) use rows::{capabilities_json, holder_text};
 
 /// The transaction-level advisory lock of the job queue: `b"mswmjobq"`, distinct from the
 /// leader, migration and watch-log locks.

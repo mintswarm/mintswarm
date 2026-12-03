@@ -1,5 +1,6 @@
-//! Runner presence on [`PgJobQueue`]: the `runners` rows the instance holding a runner's stream
-//! writes on `Hello` and on each `Heartbeat`, and reads back. Presence is not queue state, so
+//! Runner presence on [`PgJobQueue`]: the registered runners' `runners` rows, which the instance
+//! holding a runner's stream writes on `Hello` and on each `Heartbeat`, and reads back. Neither
+//! write creates a row: registration ([`crate::registry`]) does. Presence is not queue state, so
 //! none of these takes the queue's lock: each is one statement on its own, which stamps
 //! `last_seen` with `statement_timestamp()` and notifies `msw_jobs` only when an input of
 //! `fits` changed or the runner was not live before. Their SQL texts are in `sql.rs`.
@@ -74,17 +75,17 @@ fn integer(value: u32, what: &str) -> Result<i32, PgJobQueueError> {
 }
 
 impl PgJobQueue {
-    /// Writes the presence of the runner `info` describes on its `Hello`, for `project`, held by
-    /// `instance`, without the lock. A new row is `online` with every worker free; an existing
-    /// one keeps its state, free workers, throttle and budget, and takes the rest. `liveness` is
-    /// the window a runner must have been seen within to count as live before.
+    /// Writes the presence of the registered runner `info` describes on its `Hello`, held by
+    /// `instance`, without the lock. The row keeps its project, state, throttle, budget and free
+    /// workers, except that its first `Hello` frees every worker, and takes the rest.
+    /// `liveness` is the window a runner must have been seen within to count as live before.
+    /// Gives `None`, having written and notified nothing, for a runner that is not registered.
     pub async fn hello_presence(
         &self,
-        project: &ProjectId,
         info: &RunnerInfo,
         instance: &str,
         liveness: Duration,
-    ) -> Result<PresenceWritten, PgJobQueueError> {
+    ) -> Result<Option<PresenceWritten>, PgJobQueueError> {
         let runner = rows::holder_text(&Holder::Runner(info.runner.clone()))?;
         let workers = integer(info.workers, "workers")?;
         let capabilities = json_text(&rows::capabilities_json(info));
@@ -94,12 +95,11 @@ impl PgJobQueue {
             .await
             .map_err(pg)?;
         let row = object
-            .query_one(
+            .query_opt(
                 &statement,
                 &[
                     &runner,
                     &instance,
-                    &project.0,
                     &info.mode.as_str(),
                     &workers,
                     &capabilities,
@@ -108,10 +108,13 @@ impl PgJobQueue {
             )
             .await
             .map_err(pg)?;
-        Ok(PresenceWritten {
-            throttle_unreadable: false,
-            notified: get(&row, 0)?,
+        row.map(|row| {
+            Ok(PresenceWritten {
+                throttle_unreadable: false,
+                notified: get(&row, 0)?,
+            })
         })
+        .transpose()
     }
 
     /// Writes the presence `hb` reports, held by `instance`, without the lock, on the runner's

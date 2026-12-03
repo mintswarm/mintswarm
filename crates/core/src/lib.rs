@@ -8,7 +8,8 @@
 //! the append-only log of job events, sequenced across the whole log, deduplicated on the
 //! runner's outbox position, notified on `msw_job_log` and folded into summaries after 90 days.
 //! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
-//! `Hello`, `Claim` and `Heartbeat` from the job queue.
+//! `Hello`, `Claim` and `Heartbeat` from the job queue. [`registry`] keeps the registered
+//! runners, their registration tokens and their capability history.
 
 pub mod approvals;
 pub mod assigner;
@@ -24,6 +25,7 @@ pub mod mint;
 pub mod plane;
 pub mod projects;
 pub mod queue;
+pub mod registry;
 pub mod runner_link;
 pub mod state_sync;
 pub mod store;

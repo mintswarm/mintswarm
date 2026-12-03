@@ -2,14 +2,15 @@
 //! watch store specification every [`WatchLog`](crate::watch::WatchLog) passes, the store
 //! specification every [`Store`](crate::store::Store) passes, the blob store specification every
 //! [`BlobStore`](crate::blob::BlobStore) passes, the work-item DAG specification every
-//! [`ItemDag`](crate::item_dag::ItemDag) passes, valid project records, and short-lived Postgres
-//! instances behind the `pg-tests` feature.
+//! [`ItemDag`](crate::item_dag::ItemDag) passes, valid project records, registered runners, and
+//! short-lived Postgres instances behind the `pg-tests` feature.
 
 pub mod blob;
 pub mod item_dag;
 #[cfg(feature = "pg-tests")]
 pub mod pg;
 pub mod project;
+pub mod registry;
 pub mod store;
 pub mod tracker;
 pub mod watch_log;

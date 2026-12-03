@@ -53,7 +53,7 @@ pub(super) fn from_bigint(value: i64, what: &str) -> Result<u64, PgJobQueueError
 
 /// A holder as its text: the runner id, or `plane:<instance>`. A runner id that would read back
 /// as a plane instance is refused.
-pub(super) fn holder_text(holder: &Holder) -> Result<String, PgJobQueueError> {
+pub(crate) fn holder_text(holder: &Holder) -> Result<String, PgJobQueueError> {
     if let Holder::Runner(runner) = holder
         && runner.0.starts_with(PLANE_PREFIX)
     {
@@ -185,7 +185,7 @@ pub(super) fn granted_at(row: &Row) -> Result<Option<SystemTime>, PgJobQueueErro
 
 /// A runner's capabilities as the presence row's `capabilities` holds them: its harnesses with
 /// their models, its probes' results and its step kinds.
-pub(super) fn capabilities_json(info: &RunnerInfo) -> Value {
+pub(crate) fn capabilities_json(info: &RunnerInfo) -> Value {
     serde_json::json!({
         "harnesses": info.harnesses,
         "probes": info.probes,

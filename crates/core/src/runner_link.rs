@@ -2,7 +2,10 @@
 //! `Heartbeat` from the job queue and the runner presence table (design §8.2 and §8.3 of #753).
 //! A stream service calls it; it holds no stream itself.
 //!
-//! - **Hello** writes the runner's presence for its project, without the lock.
+//! - **Hello** is answered only for a registered runner. Every remote it lists must be among its
+//!   project's repositories, or it is rejected with nothing written. Otherwise it writes the
+//!   runner's presence, without the lock, and records its capabilities in the registry, which
+//!   adds a history row and a runner event only when they changed.
 //! - **Claim** is refused for an observer, a draining, paused or throttled runner, and one whose
 //!   budget is used up. Otherwise it takes up to `slots` of the jobs assigned to the runner, each
 //!   under a lease, and long-polls outside the lock, up to its claim wait, when there are none. A
@@ -19,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::assignment::work_from_payload;
-use mintswarm_domain::ids::{JobId, ProjectId, RunnerId};
+use mintswarm_domain::ids::{JobId, RunnerId};
 use mintswarm_domain::job::{AttemptOutcome, Executor};
 use mintswarm_domain::plane::{
     Assignment, Fence, Heartbeat, Lease, RunnerInfo, RunnerMode, RunnerState,
@@ -33,7 +36,8 @@ use tokio::time::Instant;
 use tokio_postgres::Config;
 
 use crate::executor::listen;
-use crate::queue::{PgJobQueue, PgJobQueueError, PresenceWritten};
+use crate::queue::{PgJobQueue, PgJobQueueError, PresenceWritten, capabilities_json};
+use crate::registry::{PgRegistry, RegistryError};
 
 /// A runner link's timings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,17 +103,32 @@ pub struct HeartbeatAnswer {
     pub presence_failed: Option<PgJobQueueError>,
 }
 
+/// The answer to a `Hello`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HelloOutcome {
+    /// The runner's presence was written.
+    Accepted(PresenceWritten),
+    /// A remote the runner lists is not among its project's repositories; nothing was written.
+    RepositoryMismatch {
+        /// The remote, as the runner gave it.
+        remote: String,
+    },
+}
+
 /// Why a runner link call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerLinkError {
     /// The job queue failed.
     #[error("the job queue failed")]
     Queue(#[from] PgJobQueueError),
+    /// The runner registry failed.
+    #[error("the runner registry failed")]
+    Registry(#[source] RegistryError),
     /// A claim asked for no slots.
     #[error("a claim must ask for at least one slot")]
     NoSlots,
-    /// The runner has no presence row: it has not said hello.
-    #[error("runner {} has not said hello", .0.0)]
+    /// The runner is not registered, or, for a claim, has no presence row.
+    #[error("runner {} is not registered", .0.0)]
     UnknownRunner(RunnerId),
 }
 
@@ -137,6 +156,7 @@ pub enum LinkReport<'a> {
 /// The plane's side of runner streams, on one plane instance.
 pub struct RunnerLink {
     queue: PgJobQueue,
+    registry: PgRegistry,
     instance: String,
     settings: LinkSettings,
     retries: RetrySettings,
@@ -185,6 +205,7 @@ impl RunnerLink {
             }
         });
         Self {
+            registry: PgRegistry::new(queue.pool().clone()),
             queue,
             instance: instance.into(),
             settings,
@@ -195,16 +216,38 @@ impl RunnerLink {
         }
     }
 
-    /// Writes the presence of the runner `info` describes, registered to `project`.
+    /// Answers the `Hello` of the registered runner `info` describes, which lists the stores
+    /// it holds by their `remotes`: checks every remote against its project's repositories,
+    /// then writes its presence, then records its capabilities. A mismatch writes nothing.
+    /// [`RunnerLinkError::UnknownRunner`] for a runner that is not registered.
     pub async fn hello(
         &self,
-        project: &ProjectId,
         info: &RunnerInfo,
-    ) -> Result<PresenceWritten, RunnerLinkError> {
-        Ok(self
+        remotes: &[String],
+    ) -> Result<HelloOutcome, RunnerLinkError> {
+        let unknown = || RunnerLinkError::UnknownRunner(info.runner.clone());
+        match self.registry.check_remotes(&info.runner, remotes).await {
+            Ok(_) => {}
+            Err(RegistryError::RepositoryMismatch { remote }) => {
+                return Ok(HelloOutcome::RepositoryMismatch { remote });
+            }
+            Err(RegistryError::UnknownRunner(_)) => return Err(unknown()),
+            Err(error) => return Err(RunnerLinkError::Registry(error)),
+        }
+        let written = self
             .queue
-            .hello_presence(project, info, &self.instance, self.settings.lease)
-            .await?)
+            .hello_presence(info, &self.instance, self.settings.lease)
+            .await?
+            .ok_or_else(unknown)?;
+        match self
+            .registry
+            .record_capabilities(&info.runner, &capabilities_json(info))
+            .await
+        {
+            Ok(_) => Ok(HelloOutcome::Accepted(written)),
+            Err(RegistryError::UnknownRunner(_)) => Err(unknown()),
+            Err(error) => Err(RunnerLinkError::Registry(error)),
+        }
     }
 
     /// Renews every attempt `hb` holds, then writes its presence, and answers one lease state

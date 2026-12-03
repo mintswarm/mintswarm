@@ -15,7 +15,9 @@ use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::runner_link::{
     ClaimAnswer, ClaimRefusal, LeaseState, LinkSettings, RunnerLink,
 };
+use mintswarm_core::registry::RegistryError;
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::assignment::capacity_key;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
 use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, WorkItemKind};
@@ -126,12 +128,18 @@ fn heartbeat(runner: &str, free: u32) -> Heartbeat {
     }
 }
 
-/// Says hello as `info` for `project`, then sends `hb`.
+/// Registers `info`'s runner to `project` unless it is registered already, says hello as
+/// `info`, then sends `hb`.
 async fn join_as(queue: &PgJobQueue, project: &str, info: RunnerInfo, hb: Heartbeat) {
-    queue
-        .hello_presence(&ProjectId(project.into()), &info, "i-1", LEASE)
+    match register_runner(queue.pool(), &ProjectId(project.into()), &info.runner).await {
+        Ok(_) | Err(RegistryError::RunnerExists(_)) => {}
+        Err(error) => panic!("the runner registers: {error:?}"),
+    }
+    let written = queue
+        .hello_presence(&info, "i-1", LEASE)
         .await
         .expect("the queue answers");
+    assert!(written.is_some(), "the runner is registered");
     let written = queue
         .heartbeat_presence(&hb, "i-1", LEASE)
         .await
@@ -1120,9 +1128,10 @@ async fn budget_comes_from_latest_heartbeat() {
     );
     // A hello leaves the budget as the last heartbeat gave it.
     queue
-        .hello_presence(&project(), &info("a", 2), "i-1", LEASE)
+        .hello_presence(&info("a", 2), "i-1", LEASE)
         .await
-        .unwrap();
+        .unwrap()
+        .expect("a is registered");
     let stored = queue.runner_presence(&rid("a")).await.unwrap().unwrap();
     assert_eq!(stored.budget[0]["used_percent"], json!(100.0));
     assert!(assign(&queue).await.is_empty());
