@@ -1228,6 +1228,8 @@ name = "mintswarm-config"
 version = "0.1.0"
 dependencies = [
  "mintswarm-domain",
+ "schemars",
+ "serde",
  "serde_json",
  "thiserror",
  "yaml-rust2",

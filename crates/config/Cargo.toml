@@ -12,6 +12,8 @@ test-fixtures = []
 
 [dependencies]
 mintswarm-domain = { path = "../domain" }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 yaml-rust2 = { workspace = true }
