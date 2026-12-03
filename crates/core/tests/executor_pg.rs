@@ -1,7 +1,8 @@
 //! The plane executor against a real database: lease expiry, mutual exclusion between
 //! instances, cancellation on a revoked lease and on renewals that hang, `not_before`,
 //! attempt-log pruning, the one `prune_attempts` job and its re-opening once exhausted by a
-//! failure or a lost lease, and the job queue's opening once the leader has migrated.
+//! failure or a lost lease, the re-opening of exhausted jobs of a handler kind that asks for it,
+//! and the job queue's opening once the leader has migrated.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -26,8 +27,8 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
 use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, WorkItemKind};
 use mintswarm_domain::queue::{
-    Holder, Job, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, Retries, RetrySettings,
-    TakeFilter,
+    AttemptFailure, Holder, Job, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, Retries,
+    RetrySettings, ServiceScope, TakeFilter,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -633,8 +634,68 @@ struct AlwaysFails;
 
 impl PlaneJobHandler for AlwaysFails {
     fn run(&self, _job: Job) -> HandlerFuture {
-        Box::pin(async { Err(AttemptOutcome::Failed) })
+        Box::pin(async { Err(AttemptFailure::failed()) })
     }
+}
+
+/// Fails every job as throttled, with the host asking for an hour's wait.
+struct ThrottledForAnHour;
+
+impl PlaneJobHandler for ThrottledForAnHour {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        Box::pin(async {
+            Err(AttemptFailure {
+                outcome: AttemptOutcome::Throttled,
+                retry_after: Some(Duration::from_secs(3600)),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_handler_wait_longer_than_the_backoff_sets_not_before() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![effect(1)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let _executor = executor(&db, effect_handlers(ThrottledForAnHour), TIMINGS);
+    until("the throttled run", async || {
+        scalar::<String>(
+            &admin,
+            "SELECT status FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+            == "failed"
+    })
+    .await;
+    let attempts: i32 = scalar(
+        &admin,
+        "SELECT attempts FROM mintswarm.jobs WHERE id = $1",
+        &[&key(&id)],
+    )
+    .await;
+    assert_eq!(attempts, 1);
+    // The default backoff is 30 s; the host's hour wins, from the clock the failure ended at.
+    let waits_the_hour: bool = scalar(
+        &admin,
+        "SELECT j.not_before >= a.ended_at + interval '3600 seconds' \
+         FROM mintswarm.jobs j JOIN mintswarm.job_attempts a ON a.job_id = j.id \
+         WHERE j.id = $1",
+        &[&key(&id)],
+    )
+    .await;
+    assert!(waits_the_hour);
+    let outcome: String = scalar(
+        &admin,
+        "SELECT outcome FROM mintswarm.job_attempts WHERE job_id = $1",
+        &[&key(&id)],
+    )
+    .await;
+    assert_eq!(outcome, "throttled");
 }
 
 /// The status, counted failures and `not_before` of the one `prune_attempts` job.
@@ -852,4 +913,154 @@ async fn the_job_queue_opens_once_the_leader_has_migrated() {
     queue.schema_ready().await.expect("the schema is ready");
     let reports = reports.lock().expect("unpoisoned").clone();
     assert_eq!(reports, [true], "one report per kind of error");
+}
+
+/// Fails every run, and asks for its exhausted jobs to be re-opened `after` later.
+struct FailsAndReopens {
+    after: Duration,
+}
+
+impl PlaneJobHandler for FailsAndReopens {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        Box::pin(async { Err(AttemptFailure::failed()) })
+    }
+
+    fn reopen_exhausted(&self) -> Option<Duration> {
+        Some(self.after)
+    }
+}
+
+/// Succeeds every run, and asks for its exhausted jobs to be re-opened `after` later.
+struct SucceedsAndReopens {
+    after: Duration,
+}
+
+impl PlaneJobHandler for SucceedsAndReopens {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        Box::pin(async { Ok(Done::default()) })
+    }
+
+    fn reopen_exhausted(&self) -> Option<Duration> {
+        Some(self.after)
+    }
+}
+
+/// An `evaluate` service job of number `issue` under its own key.
+fn evaluate(issue: u64) -> NewJob {
+    NewJob {
+        scope: NewJobScope::Service(ServiceScope {
+            project: ProjectId(PROJECT.into()),
+            issue: Some(IssueNumber(issue)),
+        }),
+        kind: Kind::Job(JobKind::Evaluate),
+        coalesce_key: Some(format!("evaluate:{PROJECT}:{issue}")),
+        ..effect(issue)
+    }
+}
+
+async fn row_of(admin: &Client, id: &JobId) -> (String, i32, SystemTime) {
+    let row = admin
+        .query_one(
+            "SELECT status, attempts, not_before FROM mintswarm.jobs WHERE id = $1",
+            &[&key(id)],
+        )
+        .await
+        .expect("the job is there");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+#[tokio::test]
+async fn an_exhausted_job_of_a_reopened_kind_is_reopened_after_its_delay() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let after = Duration::from_secs(3600);
+    let evaluate_id = queue
+        .insert(vec![evaluate(1)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let effect_id = queue
+        .insert(vec![effect(2)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let mut handlers = Handlers::new();
+    handlers.insert(
+        Kind::Job(JobKind::Evaluate),
+        Arc::new(FailsAndReopens { after }),
+    );
+    handlers.insert(Kind::Job(JobKind::Effect), Arc::new(AlwaysFails));
+    let once = Retries {
+        max_attempts: 1,
+        backoff_seconds: 30,
+    };
+    let retries = RetrySettings {
+        default: once,
+        ..RetrySettings::default()
+    };
+    let executor = executor_with(&db, handlers, retries.clone(), TIMINGS);
+    until("the failed run", async || {
+        scalar::<i64>(
+            &admin,
+            "SELECT count(*) FROM mintswarm.job_attempts WHERE job_id = $1",
+            &[&key(&evaluate_id)],
+        )
+        .await
+            == 1
+    })
+    .await;
+    until("the re-opening", async || {
+        let (status, attempts, _) = row_of(&admin, &evaluate_id).await;
+        status == "open" && attempts == 0
+    })
+    .await;
+    let (_, _, not_before) = row_of(&admin, &evaluate_id).await;
+    let due = queue.plane_time().await.unwrap() + after;
+    let gap = if due > not_before {
+        due.duration_since(not_before).unwrap()
+    } else {
+        not_before.duration_since(due).unwrap()
+    };
+    assert!(gap < Duration::from_secs(60), "{gap:?}");
+    until("the effect's failure", async || {
+        row_of(&admin, &effect_id).await.0 == "failed"
+    })
+    .await;
+    let (status, attempts, _) = row_of(&admin, &effect_id).await;
+    assert_eq!((status.as_str(), attempts), ("failed", 1), "left exhausted");
+    drop(executor);
+
+    // An exhausted job left from before is re-opened at once at start: the
+    // run that succeeds is due only because that re-opening has no delay.
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1 WHERE id = $1",
+            &[&key(&evaluate_id)],
+        )
+        .await
+        .unwrap();
+    let mut handlers = Handlers::new();
+    handlers.insert(
+        Kind::Job(JobKind::Evaluate),
+        Arc::new(SucceedsAndReopens { after }),
+    );
+    let restarted = executor_with(&db, handlers, retries, TIMINGS);
+    until("the run after the re-opening at start", async || {
+        scalar::<i64>(
+            &admin,
+            "SELECT count(*) FROM mintswarm.job_attempts \
+             WHERE job_id = $1 AND outcome = 'succeeded'",
+            &[&key(&evaluate_id)],
+        )
+        .await
+            == 1
+    })
+    .await;
+    drop(restarted);
+    let (status, attempts, _) = row_of(&admin, &effect_id).await;
+    assert_eq!(
+        (status.as_str(), attempts),
+        ("failed", 1),
+        "never re-opened"
+    );
 }

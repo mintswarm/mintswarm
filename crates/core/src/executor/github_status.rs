@@ -5,8 +5,7 @@
 
 use std::time::Duration;
 
-use mintswarm_domain::job::AttemptOutcome;
-use mintswarm_domain::queue::{Job, Successors};
+use mintswarm_domain::queue::{AttemptFailure, Job, Successors};
 use mintswarm_github::status_page::StatusPageClient;
 use serde_json::json;
 
@@ -44,7 +43,7 @@ impl PlaneJobHandler for GithubStatusPoll {
                         .store
                         .record(&readings)
                         .await
-                        .map_err(|_| AttemptOutcome::Failed)?;
+                        .map_err(|_| AttemptFailure::failed())?;
                     true
                 }
                 Err(_) => {
@@ -52,7 +51,7 @@ impl PlaneJobHandler for GithubStatusPoll {
                         .store
                         .mark_unreachable()
                         .await
-                        .map_err(|_| AttemptOutcome::Failed)?;
+                        .map_err(|_| AttemptFailure::failed())?;
                     false
                 }
             };

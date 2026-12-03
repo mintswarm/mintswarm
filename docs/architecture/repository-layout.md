@@ -108,9 +108,10 @@ mintswarm/
 ├── xtask/                  # `cargo xtask` repository tasks
 │
 ├── docs/
-│   ├── architecture/       # how the system is built
+│   ├── architecture/       # approved target architecture
 │   │   ├── authentication.md     # auth contracts
 │   │   ├── item-dag.md           # the work-item DAG store
+│   │   ├── job-log.md            # the job event log
 │   │   ├── job-queue.md          # the job DAG model
 │   │   ├── metrics.md            # factory metrics and facts
 │   │   ├── projects.md           # project record and routing
@@ -130,7 +131,7 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
 
 ## Rules
 
-- **Current state only.** Documents describe the system as it is and are edited in place when it changes. Proposals, alternatives and the reasoning behind changes live in the tracker (design issues, PRs) and in git history, never as files here.
+- **Current and approved target state, never history.** Documents describe the system's approved target architecture, without historical narrative, and are edited in place when it changes. Parts not built yet are marked as planned; the marks clear as they are built. Proposals, alternatives and the reasoning behind changes live in the tracker (design issues, PRs) and in git history, never as files here.
 - **Briefs only.** Each entry in the tree above is a brief of at most five words saying what the directory or file is, never what it contains. Adding a module, type or subcommand needs no edit to this document; only a new directory, a new dependency edge or a changed rule does.
 - **Rust:** crate names are `mintswarm-<dir>`; every crate inherits `version`, `edition`, `license` and `lints` from the workspace.
 - **Dependency direction is one-way.** `A` ← `B` means `B` may depend on `A` and `A` never on `B`; `domain` holds the shared abstractions that the crates above build on or implement. These are the allowed edges between workspace crates, and a crate may also depend on whatever its allowed dependencies may; the manifests may use any subset:
@@ -165,7 +166,7 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
 - **Protos** (`api/proto/`): `buf lint` runs in CI; `buf breaking` is off until the runner–plane exchange is live (#483). Rust is generated in `build.rs` of `crates/proto`, and the domain `ArtefactKind` in `build.rs` of `crates/domain`, from `runner/v1/artefact.proto`; neither is committed. Messages exposed over HTTP are written with the proto3 JSON mapping in mind. The `runner/v1` protocol is described in [runner-protocol.md](runner-protocol.md). The `auth/v1` and `common/v1` contracts are described in [authentication.md](authentication.md). The googleapis files under `google/api/` are vendored unchanged from googleapis at commit `fc38bc195c0db21fbf363f2b6d824b191e7496d1`; `buf lint` ignores them, and no Rust is generated for them. The OTLP protos under `opentelemetry/proto/` and their Apache-2.0 `LICENSE` are vendored unchanged by `opentelemetry/vendor.py` at the tag recorded in `opentelemetry/VENDOR`; `buf lint` and the whitespace check ignore them, and only `proto::otlp` uses their generated types.
 - **HTTP routes** come from `google.api.http` annotations, never from hand-written handlers. The event stream for the browser (`text/event-stream`), if the transcoder cannot serve a server-streaming RPC as SSE, the health probes `/healthz` and `/readyz` of `mintswarm-server serve`, the webhook receiver routes `/github/webhook` and `/github/webhook/{bee,keeper,envoy}` of `mintswarm-server serve` and `mintswarm-server webhooks`, and `/api/board`, `/api/webhooks` and `/healthz` of `mintswarm-board`, whose response is defined by serde types in the crate, are the exceptions.
 - **The transcoding layer is isolated.** HTTP JSON is transcoded in process by one module in core; nothing outside it names the transcoding crate, so it can be replaced.
-- **Generated contracts are committed:** `api/openapi/` (from the protos) and `api/schemas/` (from the protos, generated in `crates/proto`, written by `mintswarm-server check --stage-result-schema PATH --write` and drift-checked by the `plane-check` gate, and from Rust types, via `cargo xtask schemas --api api`). CI regenerates both and fails on drift. TypeScript in `web/packages/api` is generated from `api/openapi/` and not committed.
+- **Generated contracts are committed:** `api/openapi/` (from the protos) and `api/schemas/` (from the protos, generated in `crates/proto`, written by `mintswarm-server check --stage-result-schema PATH --write` and `--frontmatter-schemas DIR --write` and drift-checked by the `plane-check` gate, and from Rust types, via `cargo xtask schemas --api api`). CI regenerates both and fails on drift. TypeScript in `web/packages/api` is generated from `api/openapi/` and not committed.
 - **Commercial BFF:** implements the same proto services, so the UI never gets more than the console MCP.
 - **Versioning:** a breaking change to any contract gets a new version directory (`v2/`) beside the old one until the old version is retired.
 - **Migrations are append-only.** A merged migration is never edited; fix forward.
@@ -183,4 +184,4 @@ Reasoning and rejected alternatives: [#3, repository layout](https://github.com/
 - The browser speaks HTTP JSON, transcoded in process from `google.api.http` annotations; we start with structured-proxy in embedded mode.
 - Separate `mintswarm-server` and `mintswarm` binaries, so client machines carry no server code.
 - `cargo xtask` for repository tasks.
-- No decision records in the repository: it holds the current state, the tracker holds the reasoning.
+- No decision records in the repository: it holds the current and approved target state, the tracker holds the reasoning.

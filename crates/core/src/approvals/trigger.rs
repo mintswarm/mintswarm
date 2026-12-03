@@ -1,14 +1,14 @@
 //! From a normalised delivery to the issues and pull requests approvals and the keeper
 //! evaluate, design #548 §5.
 //!
-//! The reduction is pure: it reads only the event, never the tracker. Its entries go on the
-//! state-sync queue, the one queue per repository, beside the state-sync causes
+//! The reduction is pure: it reads only the event, never the tracker. Its entries go into the
+//! number's one `evaluate` job, beside the state-sync causes
 //! [`state_sync::trigger`](crate::state_sync::trigger) gives. An issue gets an approvals cause,
 //! a pull request the PR cause; both share the repository's number space.
 //!
-//! The plane's own comments and reviews, a `SELF` sender's, queue nothing, with one exception:
-//! a newly posted approval package queues its issue with [`ApprovalCause::Opened`], so the wait
-//! opens on that delivery. Other `SELF` deliveries (labels, pushes, check suites) queue as any
+//! The plane's own comments and reviews, a `SELF` sender's, plan nothing, with one exception:
+//! a newly posted approval package plans its issue with [`ApprovalCause::Opened`], so the wait
+//! opens on that delivery. Other `SELF` deliveries (labels, pushes, check suites) plan as any
 //! sender's do.
 //!
 //! A `labeled` delivery of the `plan approved` label also carries its [`Sender`] on the entry,
@@ -76,7 +76,7 @@ fn sender(event: &v1::WatchEvent) -> Option<Sender> {
     })
 }
 
-/// The queue entries `event` gives in `repository` (`owner/name`, compared ASCII
+/// The entries `event` gives in `repository` (`owner/name`, compared ASCII
 /// case-insensitively) for approvals and the keeper; empty for any event that concerns
 /// neither there.
 ///
@@ -96,7 +96,7 @@ fn sender(event: &v1::WatchEvent) -> Option<Sender> {
 ///
 /// A `SELF` comment, review or review comment gives nothing, except an `issue_comment`
 /// `created` on an issue whose body is an approval package, current or not, which gives the
-/// issue with [`ApprovalCause::Opened`]. Number 0 is never queued.
+/// issue with [`ApprovalCause::Opened`]. Number 0 is never planned.
 pub fn reduce(
     event: &v1::WatchEvent,
     repository: &str,

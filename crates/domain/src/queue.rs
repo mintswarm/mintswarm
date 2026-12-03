@@ -44,28 +44,32 @@ impl Kind {
     }
 
     /// Whether a job of this kind may have no work item: true for the service jobs only, the
-    /// `reconcile`, `replan` and `sweep` jobs, whose [`JobScope`] is a [`ServiceScope`] instead,
-    /// and the plane-wide ones ([`Kind::plane_wide`]), whose scope is [`JobScope::Plane`].
+    /// `evaluate`, `sweep`, `sweep_commit`, `reconcile` and `replan` jobs, whose [`JobScope`] is
+    /// a [`ServiceScope`] instead, and the plane-wide ones ([`Kind::plane_wide`]), whose scope is
+    /// [`JobScope::Plane`].
     pub const fn may_lack_work_item(self) -> bool {
         matches!(
             self,
             Self::Job(
-                JobKind::Reconcile
-                    | JobKind::Replan
+                JobKind::Evaluate
                     | JobKind::Sweep
+                    | JobKind::SweepCommit
+                    | JobKind::Reconcile
+                    | JobKind::Replan
                     | JobKind::PruneAttempts
                     | JobKind::GithubStatusPoll
+                    | JobKind::PruneJobLog
             )
         )
     }
 
     /// Whether a job of this kind is a plane-wide service job, with neither a work item nor a
-    /// project: true for `prune_attempts` and `github_status_poll` alone. Its scope is always
-    /// [`JobScope::Plane`].
+    /// project: true for `prune_attempts`, `github_status_poll` and `prune_job_log` alone. Its
+    /// scope is always [`JobScope::Plane`].
     pub const fn plane_wide(self) -> bool {
         matches!(
             self,
-            Self::Job(JobKind::PruneAttempts | JobKind::GithubStatusPoll)
+            Self::Job(JobKind::PruneAttempts | JobKind::GithubStatusPoll | JobKind::PruneJobLog)
         )
     }
 
@@ -114,7 +118,8 @@ impl fmt::Display for Holder {
 pub struct ServiceScope {
     /// The project the job serves.
     pub project: ProjectId,
-    /// The tracker number it serves; `None` for a whole-project job such as a `sweep`.
+    /// The tracker number it serves; `None` for a whole-project job such as a `sweep` or a
+    /// `sweep_commit`.
     pub issue: Option<IssueNumber>,
 }
 
@@ -124,8 +129,8 @@ pub struct ServiceScope {
 pub enum JobScope {
     /// The work item the job belongs to.
     Item(WorkItemId),
-    /// A `reconcile`, `replan` or `sweep` service job's project and number
-    /// ([`Kind::may_lack_work_item`]).
+    /// An `evaluate`, `sweep`, `sweep_commit`, `reconcile` or `replan` service job's project and
+    /// number ([`Kind::may_lack_work_item`]).
     Service(ServiceScope),
     /// A plane-wide service job, such as `prune_attempts`, with neither a work item nor a
     /// project ([`Kind::plane_wide`]).
@@ -230,6 +235,47 @@ impl Retries {
         let factor = 2u64.checked_pow(doublings).unwrap_or(u64::MAX);
         RetryDecision::Retry {
             delay: Duration::from_secs(self.backoff_seconds.saturating_mul(factor)),
+        }
+    }
+
+    /// [`Retries::decide`] with the host's wait: a retry waits the larger of the backoff and
+    /// `retry_after`, and an exhausted job escalates as it does without one.
+    pub fn decide_after(self, attempts: u32, retry_after: Option<Duration>) -> RetryDecision {
+        match self.decide(attempts) {
+            RetryDecision::Retry { delay } => RetryDecision::Retry {
+                delay: retry_after.map_or(delay, |wait| delay.max(wait)),
+            },
+            RetryDecision::Escalate => RetryDecision::Escalate,
+        }
+    }
+}
+
+/// How an attempt failed: its outcome and, when the host asked for one, how long to wait before
+/// the next attempt, such as a tracker's rate-limit wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttemptFailure {
+    /// The outcome the attempt is logged with.
+    pub outcome: AttemptOutcome,
+    /// The host's wait; a retry waits at least this long.
+    pub retry_after: Option<Duration>,
+}
+
+impl AttemptFailure {
+    /// A plain failure: [`AttemptOutcome::Failed`] with no host wait.
+    pub const fn failed() -> Self {
+        Self {
+            outcome: AttemptOutcome::Failed,
+            retry_after: None,
+        }
+    }
+}
+
+impl From<AttemptOutcome> for AttemptFailure {
+    /// `outcome` with no host wait.
+    fn from(outcome: AttemptOutcome) -> Self {
+        Self {
+            outcome,
+            retry_after: None,
         }
     }
 }
@@ -462,20 +508,34 @@ impl Job {
         })
     }
 
-    /// Records a counted failure of the leased job and applies the retry rule under `retries`.
+    /// Records a failure of the leased job and applies the retry rule under `retries`:
+    /// [`Job::fail_after`] with no host wait.
+    pub fn fail(&mut self, retries: Retries, now: SystemTime) -> Result<RetryDecision, RuleError> {
+        self.fail_after(retries, None, now)
+    }
+
+    /// Records a failure of the leased job and applies the retry rule under `retries`, waiting at
+    /// least the host's `retry_after` before a retry.
     ///
-    /// It is for the outcomes that count as an attempt ([`AttemptOutcome::counts_as_attempt`]).
+    /// Every failure of a job counts as an attempt, [`AttemptOutcome::Throttled`] included, as
+    /// design §5.4 sets ("tracker errors fail the attempt under `pipeline.retries`").
+    /// [`AttemptOutcome::counts_as_attempt`] is the stage table's rule, not the queue's.
     /// `attempts` grows by one, the job becomes `failed` and its lease is cleared; the job stays
     /// and keeps blocking. On [`RetryDecision::Retry`], `not_before` moves to `now` plus the
-    /// backoff. On [`RetryDecision::Escalate`], `not_before` is left alone and the job is not
-    /// ready from then on, because [`Job::ready`] refuses an exhausted job. On an error nothing
-    /// changes.
-    pub fn fail(&mut self, retries: Retries, now: SystemTime) -> Result<RetryDecision, RuleError> {
+    /// larger of the backoff and `retry_after`. On [`RetryDecision::Escalate`], `not_before` is
+    /// left alone and the job is not ready from then on, because [`Job::ready`] refuses an
+    /// exhausted job. On an error nothing changes.
+    pub fn fail_after(
+        &mut self,
+        retries: Retries,
+        retry_after: Option<Duration>,
+        now: SystemTime,
+    ) -> Result<RetryDecision, RuleError> {
         if self.status != JobStatus::Leased {
             return Err(RuleError::NotLeased(self.status));
         }
         let attempts = self.attempts.saturating_add(1);
-        let decision = retries.decide(attempts);
+        let decision = retries.decide_after(attempts, retry_after);
         if let RetryDecision::Retry { delay } = decision {
             self.not_before = now.checked_add(delay).ok_or(RuleError::TimeOverflow)?;
         }
@@ -504,8 +564,8 @@ pub struct NewWorkItem {
 pub enum NewJobScope {
     /// The work item, inserted when its project and number have none yet.
     Item(NewWorkItem),
-    /// A `reconcile`, `replan` or `sweep` service job's project and number
-    /// ([`Kind::may_lack_work_item`]).
+    /// An `evaluate`, `sweep`, `sweep_commit`, `reconcile` or `replan` service job's project and
+    /// number ([`Kind::may_lack_work_item`]).
     Service(ServiceScope),
     /// A plane-wide service job, with neither a work item nor a project ([`Kind::plane_wide`]).
     Plane,
@@ -533,11 +593,15 @@ pub struct NewJob {
     pub coalesce_key: Option<String>,
 }
 
-/// One end of an edge to insert: an existing job, or one of the same call's new jobs.
+/// One end of an edge to insert: an existing job, a job that may be gone, or one of the same
+/// call's new jobs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EdgeEnd {
-    /// A job already in the queue.
+    /// A job already in the queue; an absent one refuses the call.
     Job(JobId),
+    /// A job that may already be gone: when it is absent, the edge is skipped, since under the
+    /// live-only rule an absent job blocks nothing.
+    Live(JobId),
     /// The new job at this index of the same call's jobs.
     New(usize),
 }
@@ -566,6 +630,39 @@ pub struct Successors {
     /// store's clock: a job that plans itself again, such as `prune_attempts`. A `rerun` takes
     /// precedence and re-opens the job at once.
     pub repeat_after: Option<Duration>,
+    /// When set, a job the `complete` re-opens, through `rerun` or `repeat_after`, gets
+    /// [`Carry::payload`] of its payload as it stands then, instead of keeping it whole.
+    pub carry: Option<Carry>,
+}
+
+/// The payload a re-opened job carries forward: what its handler chose to keep, plus whatever
+/// was coalesced into it during the attempt.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Carry {
+    /// The payload as the attempt took it.
+    pub taken: Value,
+    /// The payload the handler keeps, whatever arrived during the attempt.
+    pub base: Value,
+}
+
+impl Carry {
+    /// The carry rule: `base`, with every key of `current` whose value differs from the same
+    /// key's in `taken`, or that `taken` lacks, set over it. With no such key, the result is
+    /// `base`. A `current` or `taken` that is not an object counts as having no keys.
+    pub fn payload(&self, current: &Value) -> Value {
+        let mut out = match &self.base {
+            Value::Object(base) => base.clone(),
+            _ => serde_json::Map::new(),
+        };
+        if let Value::Object(current) = current {
+            for (key, value) in current {
+                if self.taken.get(key) != Some(value) {
+                    out.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        Value::Object(out)
+    }
 }
 
 /// What a [`JobQueue::coalesce`] did, with the id of the job that holds the key.
@@ -798,7 +895,8 @@ pub trait JobQueue: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Inserts `jobs` and `edges` in one transaction and returns the new jobs' ids, in order.
-    /// An edge's [`EdgeEnd::New`] indexes `jobs`. Refuses an edge that would close a cycle,
+    /// An edge's [`EdgeEnd::New`] indexes `jobs`, and an edge with an [`EdgeEnd::Live`] end on
+    /// a job that is absent is skipped. Refuses an edge that would close a cycle,
     /// a job with no work item whose kind is not [`Kind::may_lack_work_item`], and a job whose
     /// scope is [`NewJobScope::Plane`] exactly when its kind is not [`Kind::plane_wide`]. Each
     /// job's `not_before` is the store's clock plus its `delay`.
@@ -813,9 +911,11 @@ pub trait JobQueue: Send + Sync {
     /// merge rule applies to the job that holds it: an `open` or `failed` job has `job`'s payload
     /// merged into its own, key by key, the new values winning; a `leased` job is merged too, and
     /// its `rerun` set, so [`JobQueue::complete`] re-opens it once instead of deleting it; a
-    /// `cancelled` job is left unchanged. Only the payload merges: the holder's kind, scope,
-    /// priority and `not_before` stay. Refuses a job with no key, and a key held by a job of
-    /// another kind.
+    /// `cancelled` job is left unchanged. An `open` holder's `not_before` becomes the earlier of
+    /// its own and the store's clock plus `job.delay`, so a new hand-off never waits behind a
+    /// later repeat; a `failed` holder's stays, so its retry backoff and any host `retry_after`
+    /// hold. Otherwise only the payload merges: the holder's kind, scope and priority stay.
+    /// Refuses a job with no key, and a key held by a job of another kind.
     fn coalesce(&self, job: NewJob) -> impl Future<Output = Result<Coalesced, Self::Error>> + Send;
 
     /// Adds a blocking edge; refuses one that would close a cycle.
@@ -843,7 +943,9 @@ pub trait JobQueue: Send + Sync {
     /// does, then ends the job. When `rerun` is set the job re-opens at once, with `rerun`
     /// cleared; otherwise, when `successors.repeat_after` is set, it re-opens with the same id
     /// and key, `attempts` reset to 0 and `not_before` that long after the store's clock, so
-    /// each repeat starts with all its retries; otherwise it is deleted with its edges, its work
+    /// each repeat starts with all its retries. A job it re-opens either way gets
+    /// `successors.carry`'s [`Carry::payload`] of its current payload when `carry` is set, and
+    /// keeps its payload otherwise. A job not re-opened is deleted with its edges, its work
     /// item too when it was the item's last job, and every job it left with no blocker gets a
     /// new `open_since`. The attempt is logged with `outcome` and `usage`. Returns the
     /// successors' ids, in order.
@@ -858,12 +960,13 @@ pub trait JobQueue: Send + Sync {
         successors: Successors,
     ) -> impl Future<Output = Result<Fenced<Vec<JobId>>, Self::Error>> + Send;
 
-    /// Fails the fenced attempt under [`Job::fail`] with `retries`, and logs it with `outcome`
-    /// and `usage` in the same transaction.
+    /// Fails the fenced attempt under [`Job::fail_after`] with `retries` and the failure's host
+    /// wait, and logs it with the failure's outcome and `usage` in the same transaction. A bare
+    /// [`AttemptOutcome`] is a failure with no host wait.
     fn fail(
         &self,
         fence: Fence,
-        outcome: AttemptOutcome,
+        outcome: impl Into<AttemptFailure> + Send,
         usage: Value,
         retries: Retries,
     ) -> impl Future<Output = Result<Fenced<RetryDecision>, Self::Error>> + Send;
@@ -908,4 +1011,52 @@ pub trait JobQueue: Send + Sync {
         &self,
         settings: AssignSettings,
     ) -> impl Future<Output = Result<Assigned, Self::Error>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{Retries, RetryDecision};
+
+    const RETRIES: Retries = Retries {
+        max_attempts: 3,
+        backoff_seconds: 30,
+    };
+
+    fn retry(seconds: u64) -> RetryDecision {
+        RetryDecision::Retry {
+            delay: Duration::from_secs(seconds),
+        }
+    }
+
+    #[test]
+    fn decide_after_with_no_wait_is_decide() {
+        assert_eq!(RETRIES.decide_after(1, None), retry(30));
+        assert_eq!(RETRIES.decide_after(2, None), RETRIES.decide(2));
+    }
+
+    #[test]
+    fn a_shorter_wait_keeps_the_backoff() {
+        assert_eq!(
+            RETRIES.decide_after(2, Some(Duration::from_secs(10))),
+            retry(60)
+        );
+    }
+
+    #[test]
+    fn a_longer_wait_replaces_the_backoff() {
+        assert_eq!(
+            RETRIES.decide_after(1, Some(Duration::from_secs(3600))),
+            retry(3600)
+        );
+    }
+
+    #[test]
+    fn an_exhausted_job_escalates_whatever_the_wait() {
+        assert_eq!(
+            RETRIES.decide_after(3, Some(Duration::from_secs(3600))),
+            RetryDecision::Escalate
+        );
+    }
 }

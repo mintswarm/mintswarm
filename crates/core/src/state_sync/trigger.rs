@@ -1,7 +1,7 @@
 //! From a normalised delivery to the issues it concerns, design §6.
 //!
 //! The reduction is pure: it reads only the event, never the tracker. A close or reopen of an
-//! issue gives that issue, marked for fan-out, so the worker later reads the issues it blocks.
+//! issue gives that issue, marked for fan-out, so its evaluation reads the issues it blocks.
 //! A dependency change gives the blocked issue, with the blocker, its repository and the change
 //! as its cause, so a blocker in another repository is named as one too. Only blocked issues in
 //! the plane's own repository are kept.
@@ -13,7 +13,7 @@ use super::queue::Entry;
 use super::rule::{BlockerChange, BlockerChangeKind};
 use crate::watch::WEBHOOK_KIND;
 
-/// The queue entries `event` gives in `repository` (`owner/name`, compared ASCII
+/// The entries `event` gives in `repository` (`owner/name`, compared ASCII
 /// case-insensitively), each with its issue; empty for any event that concerns no issue there.
 ///
 /// - An `issues` event with `closed` or `reopened` on an issue gives that issue, marked for

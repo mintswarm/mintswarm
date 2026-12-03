@@ -1,24 +1,31 @@
-//! The state-sync hand-off, queue and worker: the trigger reduction, a hand-off that never
-//! calls the tracker, merged causes, arrival order, fan-out, the settle repeat and the pending
-//! set.
+//! The `evaluate` jobs' model without Postgres: the trigger reduction, merged causes, the
+//! payload whose shallow merge gives `Entry::merge`, its decoding with the settle marker, the
+//! completion's base, and the evaluator's fan-out, settle and outcome decisions, with approvals
+//! after state-sync.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{
     AWAITING_APPROVAL, Action, ActionTable, ActionTrust, BLOCKED, DONE, PLANNING, People, QUEUED,
     REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustMatch,
 };
-use mintswarm_core::state_sync::queue::{Entry, PENDING_RETRY, SETTLE};
+use mintswarm_core::approvals::trigger::{ApprovalCause, Sender, reduce as approvals_reduce};
+use mintswarm_core::state_sync::Settings;
+use mintswarm_core::state_sync::queue::{
+    Entry, Evaluated, Evaluator, SETTLE, SettleNeed, completion, evaluate_key, settle_marker,
+};
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::trigger::reduce;
-use mintswarm_core::state_sync::{Settings, StateSync, Worker};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::watch::WEBHOOK_KIND;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
-use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::queue::Carry;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits,
     Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead, IssueType, Issues, Link,
@@ -27,7 +34,7 @@ use mintswarm_domain::tracker::{
 use mintswarm_proto::watch::v1::{
     GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const REPO: &str = "mintswarm/mintswarm";
 const OTHER: &str = "someone/else";
@@ -312,14 +319,13 @@ fn dependency_events_reduce_to_the_blocked_issue() {
 fn a_merge_removes_duplicate_changes() {
     let mut ours = entry(triggered(&[(3, BlockerChangeKind::Added)]), false);
     ours.repeat = true;
-    let mut theirs = entry(
+    let theirs = entry(
         triggered(&[
             (3, BlockerChangeKind::Added),
             (4, BlockerChangeKind::Removed),
         ]),
         true,
     );
-    theirs.requeued = true;
     ours.merge(theirs);
     assert_eq!(
         ours.cause,
@@ -330,7 +336,6 @@ fn a_merge_removes_duplicate_changes() {
     );
     assert!(ours.fan_out);
     assert!(!ours.repeat);
-    assert!(ours.requeued);
 
     let mut sweep = Entry::of(Cause::Sweep);
     sweep.merge(Entry::of(Cause::Sweep));
@@ -340,16 +345,17 @@ fn a_merge_removes_duplicate_changes() {
     assert!(!sweep.repeat);
 }
 
+fn repeat(fan_out: bool) -> Entry {
+    let mut entry = entry(triggered(&[]), fan_out);
+    entry.repeat = true;
+    entry
+}
+
 #[test]
 fn a_repeat_merged_with_a_sweep_stays_a_repeat() {
-    let repeat = || {
-        let mut entry = entry(triggered(&[]), false);
-        entry.repeat = true;
-        entry
-    };
     for (mut ours, theirs) in [
-        (Entry::of(Cause::Sweep), repeat()),
-        (repeat(), Entry::of(Cause::Sweep)),
+        (Entry::of(Cause::Sweep), repeat(false)),
+        (repeat(false), Entry::of(Cause::Sweep)),
     ] {
         ours.merge(theirs);
         assert_eq!(ours.cause, Some(triggered(&[])));
@@ -357,227 +363,274 @@ fn a_repeat_merged_with_a_sweep_stays_a_repeat() {
     }
 
     // A fresh trigger still absorbs the repeat.
-    let mut ours = repeat();
+    let mut ours = repeat(false);
     ours.merge(entry(triggered(&[(3, BlockerChangeKind::Added)]), false));
     assert!(!ours.repeat);
 }
 
-#[test]
-fn merge_keeps_the_sweep_mark() {
-    let marked = |generation| {
-        let mut entry = Entry::of(Cause::Sweep);
-        entry.sweep = Some(generation);
-        entry
-    };
-    let mut ours = entry(triggered(&[(3, BlockerChangeKind::Added)]), false);
-    ours.merge(marked(2));
-    assert_eq!(ours.sweep, Some(2));
-    assert_eq!(
-        ours.cause,
-        Some(triggered(&[(3, BlockerChangeKind::Added)]))
-    );
-
-    let mut ours = marked(3);
-    ours.merge(marked(2));
-    assert_eq!(ours.sweep, Some(3));
-    ours.merge(Entry::of(Cause::Sweep));
-    assert_eq!(ours.sweep, Some(3));
-    assert_eq!(Entry::of(Cause::Sweep).sweep, None);
+/// A fixed plane time, so the tests never read the clock.
+fn now() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
 }
 
-/// A tracker every call of which is counted and then never answers.
-#[derive(Default)]
-struct Stalling {
-    calls: AtomicUsize,
-}
-
-impl Stalling {
-    async fn stall<R>(&self) -> R {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        std::future::pending().await
-    }
-
-    fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
+fn sender(login: &str) -> Sender {
+    Sender {
+        login: Login(login.to_owned()),
+        is_bot: false,
+        at: "2026-12-03T10:00:00Z".to_owned(),
     }
 }
 
-impl TrackerBase for Stalling {
-    type Error = FakeTrackerError;
-}
-
-impl Issues for Stalling {
-    async fn fetch_ready(&self) -> Result<Vec<Issue>, Self::Error> {
-        self.stall().await
-    }
-
-    async fn read_issue(
-        &self,
-        _: IssueNumber,
-        _: Option<Cursor>,
-    ) -> Result<IssueRead, Self::Error> {
-        self.stall().await
-    }
-
-    async fn create_sub_item(&self, _: IssueNumber, _: SubItem) -> Result<Issue, Self::Error> {
-        self.stall().await
-    }
-
-    async fn set_issue_type(&self, _: IssueNumber, _: IssueType) -> Result<(), Self::Error> {
-        self.stall().await
+/// The payload a hand-off writes for `entry`; a settle repeat's is its marker, due now.
+fn payload_of(entry: &Entry, hand_off: &str) -> Value {
+    if entry.repeat {
+        settle_marker(now(), entry.fan_out)
+    } else {
+        entry.to_payload(hand_off)
     }
 }
 
-impl Links for Stalling {
-    async fn read_links(&self, _: IssueNumber) -> Result<Vec<Link>, Self::Error> {
-        self.stall().await
+/// `ours` with every key of `theirs` set over it: the queue's shallow `payload || new`.
+fn shallow(ours: &Value, theirs: &Value) -> Value {
+    let mut out = ours.as_object().cloned().unwrap_or_default();
+    for (key, value) in theirs.as_object().cloned().unwrap_or_default() {
+        out.insert(key, value);
     }
-
-    async fn link_dependency(&self, _: IssueNumber, _: IssueNumber) -> Result<(), Self::Error> {
-        self.stall().await
-    }
-
-    async fn read_dependencies(
-        &self,
-        _: IssueNumber,
-        _: Direction,
-    ) -> Result<Vec<Dependency>, Self::Error> {
-        self.stall().await
-    }
+    Value::Object(out)
 }
 
-impl Statuses for Stalling {
-    async fn read_status(&self, _: IssueNumber) -> Result<Option<String>, Self::Error> {
-        self.stall().await
-    }
-
-    async fn set_status(&self, _: IssueNumber, _: String) -> Result<(), Self::Error> {
-        self.stall().await
-    }
-}
-
-impl Comments for Stalling {
-    async fn post_comment(&self, _: IssueNumber, _: String) -> Result<Comment, Self::Error> {
-        self.stall().await
-    }
-}
-
-impl Collaborators for Stalling {
-    async fn read_permission(&self, _: Login) -> Result<RepoRole, Self::Error> {
-        self.stall().await
-    }
-
-    async fn read_parent(&self, _: IssueNumber) -> Result<Option<ParentIssue>, Self::Error> {
-        self.stall().await
-    }
-}
-
-impl Fields for Stalling {
-    async fn read_field(&self, _: IssueNumber, _: &FieldRef) -> Result<FieldRead, FieldError> {
-        self.stall().await
-    }
-
-    async fn set_field(
-        &self,
-        _: IssueNumber,
-        _: &FieldRef,
-        _: Option<&str>,
-    ) -> Result<(), FieldError> {
-        self.stall().await
-    }
-}
-
-impl Assignments for Stalling {
-    async fn assign(
-        &self,
-        _: IssueNumber,
-        _: Vec<Login>,
-        _: AssignmentReason,
-    ) -> Result<(), Self::Error> {
-        self.stall().await
-    }
-
-    async fn release(&self, _: IssueNumber) -> Result<(), Self::Error> {
-        self.stall().await
-    }
-}
-
-impl Reactions for Stalling {
-    async fn react_plus_one(&self, _: u64) -> Result<(), Self::Error> {
-        self.stall().await
-    }
-}
-
-impl CommentEdits for Stalling {
-    async fn edit_comment(&self, _: u64, _: String) -> Result<Comment, Self::Error> {
-        self.stall().await
-    }
-
-    async fn update_artifact(
-        &self,
-        _: IssueNumber,
-        _: u64,
-        _: String,
-    ) -> Result<Artifact, Self::Error> {
-        self.stall().await
-    }
-}
-
-impl ArtifactReads for Stalling {
-    async fn read_artifact(&self, _: IssueNumber, _: u64) -> Result<Artifact, Self::Error> {
-        self.stall().await
-    }
-}
-
-#[test]
-fn on_delivery_never_calls_the_tracker() {
-    let tracker = Arc::new(Stalling::default());
-    let (sync, _worker) = StateSync::new(Arc::clone(&tracker), settings());
-    sync.on_delivery(&issues_event("closed", 3));
-    sync.on_delivery(&link_event("added", 6, 3));
-    sync.on_delivery(&webhook_event(
-        "issue_comment",
-        "created",
-        ItemKind::Issue,
-        side(REPO, 6),
-        None,
-    ));
-    assert_eq!(tracker.calls(), 0);
-    assert_eq!(sync.queued(), 2);
-}
-
-#[tokio::test]
-async fn a_stalled_worker_does_not_hold_the_hand_off() {
-    let tracker = Arc::new(Stalling::default());
-    let (sync, worker) = StateSync::new(Arc::clone(&tracker), settings());
-    let running = tokio::spawn(worker.run());
-    sync.on_delivery(&issues_event("closed", 3));
-    for _ in 0..100 {
-        if tracker.calls() > 0 {
-            break;
+/// `entry` with its blocker changes as a set, each repository in ASCII lower case, for a
+/// comparison that ignores their order and spelling.
+fn normal(entry: &Entry) -> (Entry, BTreeSet<(u64, String, String)>) {
+    let mut entry = entry.clone();
+    let mut changes = BTreeSet::new();
+    if let Some(Cause::Triggered { blocker_changes }) = &mut entry.cause {
+        for change in blocker_changes.drain(..) {
+            changes.insert((
+                change.blocker.0,
+                change.repository.to_ascii_lowercase(),
+                format!("{:?}", change.change),
+            ));
         }
-        tokio::task::yield_now().await;
     }
-    assert_eq!(tracker.calls(), 1, "the worker is stuck in its first call");
-    assert_eq!(sync.queued(), 0);
-
-    sync.on_delivery(&link_event("added", 6, 3));
-    sync.on_delivery(&link_event("added", 6, 4));
-    sync.on_delivery(&issues_event("closed", 3));
-    assert_eq!(sync.queued(), 2);
-    assert_eq!(tracker.calls(), 1);
-    running.abort();
+    (entry, changes)
 }
 
-/// A hand-off and worker over a fake, whose lines are kept.
-struct Plane<T> {
+/// The entries the deliveries and the sweep give, and settle repeats.
+fn hand_offs() -> Vec<Entry> {
+    let other_change = Entry::triggered(vec![BlockerChange {
+        blocker: IssueNumber(4),
+        repository: "Someone/Else".to_owned(),
+        change: BlockerChangeKind::Added,
+    }]);
+    let mut close_and_comment = entry(triggered(&[]), true);
+    close_and_comment.merge(Entry::approvals(ApprovalCause::Triggered));
+    vec![
+        Entry::of(Cause::Sweep),
+        entry(triggered(&[]), true),
+        entry(triggered(&[(3, BlockerChangeKind::Added)]), false),
+        entry(
+            triggered(&[
+                (3, BlockerChangeKind::Added),
+                (5, BlockerChangeKind::Removed),
+            ]),
+            false,
+        ),
+        entry(triggered(&[(3, BlockerChangeKind::Closed)]), false),
+        other_change,
+        Entry::approvals(ApprovalCause::Triggered),
+        Entry::approvals(ApprovalCause::Opened),
+        Entry::labeled(sender("first")),
+        Entry::labeled(sender("second")),
+        Entry::pull(),
+        close_and_comment,
+    ]
+}
+
+#[test]
+fn the_shallow_merge_of_payloads_decodes_as_entry_merge() {
+    let seconds = hand_offs();
+    let firsts: Vec<Entry> = seconds
+        .iter()
+        .cloned()
+        .chain([repeat(false), repeat(true)])
+        .collect();
+    for first in &firsts {
+        for second in &seconds {
+            let mut expected = first.clone();
+            expected.merge(second.clone());
+            let merged = shallow(&payload_of(first, "a"), &payload_of(second, "b"));
+            let decoded = Entry::from_payload(&merged, now());
+            assert_eq!(decoded.aside, None);
+            assert_eq!(
+                normal(&decoded.entry),
+                normal(&expected),
+                "{first:?} then {second:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_repeat_with_a_mark_and_a_fresh_dependency_entry_fan_out_fresh() {
+    let first = repeat(true);
+    let second = entry(triggered(&[(3, BlockerChangeKind::Added)]), false);
+    let merged = shallow(&payload_of(&first, "a"), &payload_of(&second, "b"));
+    let decoded = Entry::from_payload(&merged, now()).entry;
+    assert_eq!(
+        decoded,
+        entry(triggered(&[(3, BlockerChangeKind::Added)]), true)
+    );
+    assert!(!decoded.repeat);
+}
+
+#[test]
+fn a_hand_off_payload_round_trips() {
+    for entry in hand_offs() {
+        let payload = entry.to_payload("h");
+        assert_eq!(
+            normal(&Entry::from_payload(&payload, now()).entry),
+            normal(&entry)
+        );
+        let keys = payload.as_object().unwrap();
+        assert!(keys.values().all(|value| value["id"] == "h"), "{payload}");
+        assert!(!keys.contains_key("settle_fan_out"));
+    }
+    // A blocker change keeps the repository as given, and its key the lower-case one.
+    let other = Entry::triggered(vec![BlockerChange {
+        blocker: IssueNumber(4),
+        repository: "Someone/Else".to_owned(),
+        change: BlockerChangeKind::Added,
+    }]);
+    let payload = other.to_payload("h");
+    assert_eq!(
+        payload["blocker:someone/else#4:added"]["repository"],
+        "Someone/Else"
+    );
+    assert_eq!(Entry::from_payload(&payload, now()).entry, other);
+    assert_eq!(
+        Entry::from_payload(&json!(null), now()).entry,
+        Entry::none()
+    );
+}
+
+#[test]
+fn a_due_marker_gives_the_repeat_with_its_mark() {
+    let past = now() - Duration::from_secs(1);
+    for fan_out in [false, true] {
+        let decoded = Entry::from_payload(&settle_marker(past, fan_out), now());
+        assert_eq!(decoded.entry, repeat(fan_out));
+        assert_eq!(decoded.aside, None);
+    }
+    // Due exactly now counts as due.
+    assert_eq!(
+        Entry::from_payload(&settle_marker(now(), false), now()).entry,
+        repeat(false)
+    );
+}
+
+#[test]
+fn a_marker_not_yet_due_is_set_aside_with_its_mark() {
+    let due = now() + Duration::from_secs(30);
+    for fan_out in [false, true] {
+        let marker = settle_marker(due, fan_out);
+        let with_comment = shallow(
+            &marker,
+            &Entry::approvals(ApprovalCause::Triggered).to_payload("c"),
+        );
+        let decoded = Entry::from_payload(&with_comment, now());
+        assert_eq!(decoded.entry, Entry::approvals(ApprovalCause::Triggered));
+        assert!(!decoded.entry.fan_out, "the mark gives no fan-out yet");
+        let aside = decoded.aside.expect("the marker is set aside");
+        assert_eq!(aside.due, due);
+        assert_eq!(aside.settle_fan_out, fan_out);
+        assert_eq!(aside.payload(), marker, "it comes back unchanged");
+        let (base, after) = completion(None, Some(&aside), now(), SETTLE);
+        assert_eq!(base, marker);
+        assert_eq!(after, Some(Duration::from_secs(30)));
+    }
+    // A sweep beside a marker not yet due is evaluated as a sweep.
+    let with_sweep = shallow(
+        &settle_marker(due, true),
+        &Entry::of(Cause::Sweep).to_payload("s"),
+    );
+    let decoded = Entry::from_payload(&with_sweep, now());
+    assert_eq!(decoded.entry, Entry::of(Cause::Sweep));
+    assert!(decoded.aside.is_some());
+}
+
+#[test]
+fn completion_sets_a_new_marker_after_a_fresh_evaluation_and_nothing_otherwise() {
+    for fan_out_failed in [false, true] {
+        let (base, after) = completion(Some(SettleNeed { fan_out_failed }), None, now(), SETTLE);
+        assert_eq!(base, settle_marker(now() + SETTLE, fan_out_failed));
+        assert_eq!(after, Some(SETTLE));
+    }
+    assert_eq!(
+        completion(None, None, now(), SETTLE),
+        (Value::Object(Map::new()), None)
+    );
+}
+
+#[test]
+fn a_cause_arriving_during_the_attempt_survives_the_carry() {
+    let taken = entry(triggered(&[(3, BlockerChangeKind::Added)]), true).to_payload("a");
+    let current = shallow(
+        &taken,
+        &Entry::approvals(ApprovalCause::Triggered).to_payload("b"),
+    );
+    let (base, _) = completion(
+        Some(SettleNeed {
+            fan_out_failed: false,
+        }),
+        None,
+        now(),
+        SETTLE,
+    );
+    let carried = Carry { taken, base }.payload(&current);
+    // Before the marker is due, the run evaluates only the comment.
+    let early = Entry::from_payload(&carried, now());
+    assert_eq!(early.entry, Entry::approvals(ApprovalCause::Triggered));
+    assert!(early.aside.is_some());
+    // Once due, the repeat, without the delivery's blocker change or fan-out.
+    let late = Entry::from_payload(&carried, now() + SETTLE).entry;
+    let mut expected = repeat(false);
+    expected.approvals = Some(ApprovalCause::Triggered);
+    assert_eq!(late, expected);
+
+    // A blocker change delivered again during the attempt is a new hand-off, so it stays.
+    let taken = entry(triggered(&[(3, BlockerChangeKind::Added)]), false).to_payload("a");
+    let current = shallow(
+        &taken,
+        &entry(triggered(&[(3, BlockerChangeKind::Added)]), false).to_payload("b"),
+    );
+    let carried = Carry {
+        taken,
+        base: settle_marker(now() + SETTLE, false),
+    }
+    .payload(&current);
+    assert_eq!(
+        Entry::from_payload(&carried, now()).entry,
+        entry(triggered(&[(3, BlockerChangeKind::Added)]), false)
+    );
+}
+
+#[test]
+fn the_evaluate_key_names_the_project_and_number() {
+    assert_eq!(
+        evaluate_key(&ProjectId("p-1".into()), &IssueNumber(42)),
+        "evaluate:p-1:42"
+    );
+}
+
+/// An evaluator over `fake`, whose lines are kept.
+struct Rig<T> {
     fake: Arc<T>,
-    sync: StateSync,
-    worker: Worker<T>,
+    evaluator: Evaluator<T>,
     lines: Arc<Mutex<Vec<Value>>>,
 }
 
-fn plane<T>(fake: T) -> Plane<T>
+fn rig<T>(fake: T) -> Rig<T>
 where
     T: Issues
         + Links
@@ -593,22 +646,21 @@ where
     let fake = Arc::new(fake);
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink_lines = Arc::clone(&lines);
-    let (sync, worker) = StateSync::new(Arc::clone(&fake), settings());
-    let worker = worker.with_sink(Arc::new(move |line: &str| {
-        sink_lines
-            .lock()
-            .unwrap()
-            .push(serde_json::from_str(line).unwrap());
-    }));
-    Plane {
+    let evaluator =
+        Evaluator::new(Arc::clone(&fake), settings()).with_sink(Arc::new(move |line: &str| {
+            sink_lines
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(line).unwrap());
+        }));
+    Rig {
         fake,
-        sync,
-        worker,
+        evaluator,
         lines,
     }
 }
 
-impl<T> Plane<T> {
+impl<T> Rig<T> {
     /// State-sync's lines, in order.
     fn lines(&self) -> Vec<Value> {
         self.lines_where(|line| line["evaluator"] == "state_sync")
@@ -633,13 +685,6 @@ impl<T> Plane<T> {
     fn all_lines(&self) -> Vec<Value> {
         self.lines_where(|_| true)
     }
-
-    fn lines_of(&self, number: u64) -> Vec<Value> {
-        self.lines()
-            .into_iter()
-            .filter(|line| line["issue"] == number)
-            .collect()
-    }
 }
 
 fn tracker() -> FakeTracker {
@@ -653,19 +698,32 @@ fn posts(writes: &[FakeWrite], number: u64) -> usize {
         .count()
 }
 
+/// The entry of `number` that `events` give through both reductions, merged in order, as the
+/// hand-off merges them before planning.
+fn delivered(events: &[WatchEvent], number: u64) -> Entry {
+    let mut out = Entry::none();
+    for event in events {
+        for (issue, entry) in reduce(event, REPO)
+            .into_iter()
+            .chain(approvals_reduce(event, REPO, None))
+        {
+            if issue.0 == number {
+                out.merge(entry);
+            }
+        }
+    }
+    out
+}
+
 #[tokio::test]
-async fn two_entries_for_one_issue_make_one_evaluation() {
+async fn two_deliveries_for_one_issue_make_one_evaluation() {
     let fake = tracker();
     seed(&fake, 7, true, PLANNING, &[(3, true), (4, true)]);
-    let mut plane = plane(fake);
-    plane.sync.on_delivery(&link_event("added", 7, 3));
-    plane.sync.on_delivery(&link_event("added", 7, 4));
-    assert_eq!(plane.sync.queued(), 1);
-    plane.worker.drain().await;
-
-    let lines = plane.lines();
+    let rig = rig(fake);
+    let entry = delivered(&[link_event("added", 7, 3), link_event("added", 7, 4)], 7);
+    let evaluated = rig.evaluator.run(IssueNumber(7), &entry).await;
+    let lines = rig.lines();
     assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0]["issue"], 7);
     assert_eq!(
         lines[0]["causes"],
         json!([
@@ -673,40 +731,106 @@ async fn two_entries_for_one_issue_make_one_evaluation() {
             { "blocker": "#4", "change": "added" },
         ])
     );
-    assert_eq!(posts(&plane.fake.writes(), 7), 1);
+    assert_eq!(posts(&rig.fake.writes(), 7), 1);
+    assert_eq!(
+        evaluated,
+        Evaluated {
+            retry: false,
+            fan_out: Vec::new(),
+            settle: Some(SettleNeed {
+                fan_out_failed: false
+            }),
+        }
+    );
 }
 
 #[tokio::test]
-async fn a_sweep_entry_is_absorbed_by_a_triggered_one() {
+async fn a_close_fans_out_to_the_blocked_issues_in_the_repository() {
     let fake = tracker();
-    seed(&fake, 7, true, PLANNING, &[(3, true)]);
-    let mut plane = plane(fake);
-    plane.sync.enqueue(IssueNumber(7), Cause::Sweep);
-    plane.sync.on_delivery(&link_event("added", 7, 3));
-    plane.worker.drain().await;
-
-    let lines = plane.lines();
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0]["cause"], "triggered");
-    assert_eq!(lines[0]["reported"], true);
+    seed(&fake, 3, false, DONE, &[]);
+    seed(&fake, 5, true, BLOCKED, &[(3, false)]);
+    fake.set_dependencies(
+        &IssueNumber(3),
+        Direction::Blocking,
+        vec![dependency(REPO, 5, true), dependency(OTHER, 8, true)],
+    );
+    let rig = rig(fake);
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(3), &delivered(&[issues_event("closed", 3)], 3))
+        .await;
+    assert_eq!(
+        evaluated.fan_out,
+        vec![(
+            IssueNumber(5),
+            entry(triggered(&[(3, BlockerChangeKind::Closed)]), false)
+        )]
+    );
+    assert!(!evaluated.retry);
+    assert_eq!(
+        evaluated.settle,
+        Some(SettleNeed {
+            fan_out_failed: false
+        })
+    );
+    assert_eq!(rig.lines()[0]["fan_out"], "done");
+    // Approvals ran on the close too, after state-sync.
+    assert_eq!(rig.approvals_lines().len(), 1);
 }
 
 #[tokio::test]
-async fn entries_are_evaluated_in_arrival_order() {
+async fn a_repeat_or_a_sweep_needs_no_settle_repeat() {
     let fake = tracker();
-    seed(&fake, 9, true, PLANNING, &[]);
-    seed(&fake, 3, true, PLANNING, &[]);
-    let mut plane = plane(fake);
-    for number in [9, 3, 9] {
-        plane.sync.enqueue(IssueNumber(number), Cause::Sweep);
+    seed(&fake, 6, true, PLANNING, &[]);
+    let rig = rig(fake);
+    for entry in [repeat(false), Entry::of(Cause::Sweep)] {
+        let evaluated = rig.evaluator.run(IssueNumber(6), &entry).await;
+        assert_eq!(evaluated.settle, None, "{entry:?}");
+        assert!(!evaluated.retry);
     }
-    plane.worker.drain().await;
-    let order: Vec<Value> = plane
+    let lines = rig.lines();
+    assert_eq!(lines[0]["repeat"], true);
+    assert_eq!(lines[1]["cause"], "sweep");
+    // A pull request's cause runs no evaluator yet.
+    let evaluated = rig.evaluator.run(IssueNumber(6), &Entry::pull()).await;
+    assert_eq!(evaluated.settle, None);
+    assert_eq!(rig.all_lines().len(), 2);
+}
+
+#[tokio::test]
+async fn a_deferred_or_failed_evaluation_is_tried_again() {
+    let fake = tracker();
+    seed(&fake, 5, true, BLOCKED, &[]);
+    // The value moves on each of the evaluation's four reads.
+    let moves = [DONE, BLOCKED, DONE, BLOCKED]
+        .into_iter()
+        .map(|name| Some(name.to_owned()))
+        .collect();
+    fake.script_field_changes(&IssueNumber(5), field_source(), moves);
+    seed(&fake, 9, true, QUEUED, &[]);
+    fake.unreadable(&IssueNumber(9));
+    let rig = rig(fake);
+    let deferred = rig
+        .evaluator
+        .run(
+            IssueNumber(5),
+            &delivered(&[link_event("removed", 5, 3)], 5),
+        )
+        .await;
+    assert!(deferred.retry);
+    assert_eq!(deferred.settle, None, "a deferral settles nothing");
+    let failed = rig
+        .evaluator
+        .run(IssueNumber(9), &entry(triggered(&[]), false))
+        .await;
+    assert!(failed.retry);
+    let outcomes: Vec<Value> = rig
         .lines()
         .into_iter()
-        .map(|line| line["issue"].clone())
+        .map(|line| line["outcome"].clone())
         .collect();
-    assert_eq!(order, vec![json!(9), json!(3)]);
+    assert_eq!(outcomes, vec![json!("deferred"), json!("failed")]);
+    assert!(rig.fake.writes().is_empty());
 }
 
 /// A fake whose first read of the issues an issue blocks fails; every other call, later
@@ -862,176 +986,43 @@ impl ArtifactReads for FailFirstBlocking {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_failed_fan_out_is_retried_by_the_settle_repeat() {
+#[tokio::test]
+async fn a_failed_fan_out_keeps_its_mark_for_the_settle_repeat() {
     let inner = tracker();
     seed(&inner, 3, false, DONE, &[]);
     seed(&inner, 5, true, BLOCKED, &[(3, false)]);
     inner.set_dependencies(
         &IssueNumber(3),
         Direction::Blocking,
-        vec![dependency(REPO, 5, true), dependency(OTHER, 8, true)],
+        vec![dependency(REPO, 5, true)],
     );
-    let mut plane = plane(FailFirstBlocking {
+    let rig = rig(FailFirstBlocking {
         inner,
         failed: AtomicUsize::new(0),
     });
-    plane.sync.on_delivery(&issues_event("closed", 3));
-    plane.worker.drain().await;
-    let lines = plane.lines();
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0]["issue"], 3);
-    assert_eq!(lines[0]["fan_out"], "failed");
-
-    tokio::time::advance(SETTLE).await;
-    plane.worker.drain().await;
-    let lines = plane.lines();
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    assert_eq!(lines[1]["issue"], 3);
-    assert_eq!(lines[1]["repeat"], true);
-    assert_eq!(lines[1]["fan_out"], "done");
-    assert_eq!(lines[2]["issue"], 5);
-    assert_eq!(lines[2]["value_after"], QUEUED);
-    assert!(plane.lines_of(8).is_empty());
-
-    // The repeat after a fan-out that succeeded carries no mark.
-    tokio::time::advance(SETTLE).await;
-    plane.worker.drain().await;
-    let repeats: Vec<Value> = plane.lines_of(3);
-    assert_eq!(repeats.len(), 2);
-    let five = plane.lines_of(5);
-    assert_eq!(five.len(), 2);
-    assert_eq!(five[1]["repeat"], true);
-    assert_eq!(five[1]["fan_out"], Value::Null);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_triggered_evaluation_settles_once_without_a_report() {
-    let fake = tracker();
-    seed(&fake, 6, true, PLANNING, &[(3, true), (4, true)]);
-    let mut plane = plane(fake);
-    plane.sync.on_delivery(&link_event("added", 6, 4));
-    plane.worker.drain().await;
-    assert_eq!(plane.lines().len(), 1);
-    assert_eq!(posts(&plane.fake.writes(), 6), 1);
-
-    // A listed blocker closes without a delivery, so the open set changes.
-    plane.fake.set_dependencies(
-        &IssueNumber(6),
-        Direction::BlockedBy,
-        vec![dependency(REPO, 3, false), dependency(REPO, 4, true)],
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(3), &delivered(&[issues_event("closed", 3)], 3))
+        .await;
+    assert!(evaluated.fan_out.is_empty());
+    assert!(!evaluated.retry);
+    assert_eq!(
+        evaluated.settle,
+        Some(SettleNeed {
+            fan_out_failed: true
+        })
     );
-    tokio::time::advance(SETTLE - std::time::Duration::from_secs(1)).await;
-    plane.worker.drain().await;
-    assert_eq!(plane.lines().len(), 1, "not yet due");
+    assert_eq!(rig.lines()[0]["fan_out"], "failed");
 
-    tokio::time::advance(std::time::Duration::from_secs(1)).await;
-    plane.worker.drain().await;
-    let lines = plane.lines();
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[1]["repeat"], true);
-    assert_eq!(lines[1]["causes"], json!([]));
-    assert_eq!(lines[1]["reported"], false);
-    assert_eq!(posts(&plane.fake.writes(), 6), 1);
-
-    tokio::time::advance(SETTLE).await;
-    tokio::time::advance(SETTLE).await;
-    plane.worker.drain().await;
-    assert_eq!(plane.lines().len(), 2);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_deferred_entry_settles_once() {
-    let fake = tracker();
-    seed(&fake, 5, true, BLOCKED, &[]);
-    // The first evaluation reads the value four times and sees it move twice; it then rests at
-    // `queued`.
-    let moves = [DONE, BLOCKED, DONE, QUEUED]
-        .into_iter()
-        .map(|name| Some(name.to_owned()))
-        .collect();
-    fake.script_field_changes(&IssueNumber(5), field_source(), moves);
-    let mut plane = plane(fake);
-    plane.sync.on_delivery(&link_event("removed", 5, 3));
-    plane.worker.drain().await;
-    let outcomes: Vec<Value> = plane
-        .lines()
-        .into_iter()
-        .map(|line| line["outcome"].clone())
-        .collect();
-    assert_eq!(outcomes, vec![json!("deferred"), json!("unchanged")]);
-    assert!(plane.fake.writes().is_empty());
-
-    tokio::time::advance(SETTLE).await;
-    plane.worker.drain().await;
-    tokio::time::advance(SETTLE).await;
-    plane.worker.drain().await;
-    let lines = plane.lines();
-    assert_eq!(lines.len(), 3);
-    assert_eq!(lines[2]["repeat"], true);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_final_deferral_goes_to_the_pending_set_not_away() {
-    let fake = tracker();
-    seed(&fake, 5, true, BLOCKED, &[]);
-    // Both evaluations see the value move twice; it then rests at `blocked`.
-    let moves = [DONE, BLOCKED, DONE, BLOCKED, DONE, BLOCKED, DONE, BLOCKED]
-        .into_iter()
-        .map(|name| Some(name.to_owned()))
-        .collect();
-    fake.script_field_changes(&IssueNumber(5), field_source(), moves);
-    let mut plane = plane(fake);
-    plane.sync.on_delivery(&link_event("removed", 5, 3));
-    plane.worker.drain().await;
-    let outcomes: Vec<Value> = plane
-        .lines()
-        .into_iter()
-        .map(|line| line["outcome"].clone())
-        .collect();
-    assert_eq!(outcomes, vec![json!("deferred"), json!("deferred")]);
-    assert_eq!(plane.sync.queued(), 0);
-
-    tokio::time::advance(PENDING_RETRY - std::time::Duration::from_secs(1)).await;
-    plane.worker.drain().await;
-    assert_eq!(plane.lines().len(), 2, "not yet due");
-
-    tokio::time::advance(std::time::Duration::from_secs(1)).await;
-    plane.worker.drain().await;
-    let lines = plane.lines();
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    assert_eq!(lines[2]["cause"], "triggered");
-    assert_eq!(lines[2]["outcome"], "written");
-    assert_eq!(lines[2]["value_after"], QUEUED);
-
-    // The retry completed, so nothing is retried again.
-    tokio::time::advance(PENDING_RETRY).await;
-    plane.worker.drain().await;
-    tokio::time::advance(PENDING_RETRY).await;
-    plane.worker.drain().await;
-    let retries = plane
-        .lines()
-        .iter()
-        .filter(|line| line["repeat"] == false)
-        .count();
-    assert_eq!(retries, 3);
-}
-
-#[tokio::test(start_paused = true)]
-async fn run_hands_off_and_logs() {
-    let fake = Arc::new(tracker());
-    seed(&fake, 7, true, PLANNING, &[(3, true)]);
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let (sync, worker) = StateSync::new(Arc::clone(&fake), settings());
-    let worker = worker.with_sink(Arc::new(move |line: &str| {
-        let _ = sender.send(line.to_owned());
-    }));
-    let running = tokio::spawn(worker.run());
-    sync.on_delivery(&link_event("added", 7, 3));
-    let line: Value = serde_json::from_str(&receiver.recv().await.unwrap()).unwrap();
-    assert_eq!(line["issue"], 7);
-    assert_eq!(line["reported"], true);
-    running.abort();
+    // The repeat decodes with the mark, and its fan-out reads the blocked issues.
+    let (base, _) = completion(evaluated.settle, None, now(), SETTLE);
+    let repeat_entry = Entry::from_payload(&base, now() + SETTLE).entry;
+    assert_eq!(repeat_entry, repeat(true));
+    let again = rig.evaluator.run(IssueNumber(3), &repeat_entry).await;
+    assert_eq!(again.fan_out.len(), 1);
+    assert_eq!(again.settle, None);
+    assert_eq!(rig.lines()[1]["repeat"], true);
+    assert_eq!(rig.lines()[1]["fan_out"], "done");
 }
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1078,13 +1069,11 @@ async fn state_sync_runs_before_approvals_for_one_number() {
     fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
     fake.add_comment(&IssueNumber(4), plan_package(10, 4));
     fake.add_comment(&IssueNumber(4), comment_on(11, 4, MAINTAINER, 5, "approve"));
-    let mut plane = plane(fake);
-    plane.sync.on_delivery(&issues_event("closed", 4));
-    plane.sync.on_delivery(&comment_event(4));
-    assert_eq!(plane.sync.queued(), 1);
-    plane.worker.drain().await;
+    let rig = rig(fake);
+    let entry = delivered(&[issues_event("closed", 4), comment_event(4)], 4);
+    rig.evaluator.run(IssueNumber(4), &entry).await;
 
-    let lines: Vec<Value> = plane
+    let lines: Vec<Value> = rig
         .all_lines()
         .into_iter()
         .filter(|line| line["issue"] == 4)
@@ -1101,7 +1090,7 @@ async fn state_sync_runs_before_approvals_for_one_number() {
     assert_eq!(lines[1]["judged"][0]["verdict"], "refused");
     assert_eq!(lines[1]["judged"][0]["check"], 5);
     assert_eq!(lines[1]["wrote"], json!(["answer"]));
-    assert_eq!(posts(&plane.fake.writes(), 4), 1);
+    assert_eq!(posts(&rig.fake.writes(), 4), 1);
 }
 
 #[tokio::test]
@@ -1111,19 +1100,22 @@ async fn an_awaiting_issue_with_an_approve_writes_its_decision() {
     fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
     fake.add_comment(&IssueNumber(4), plan_package(10, 4));
     fake.add_comment(&IssueNumber(4), comment_on(11, 4, MAINTAINER, 5, "approve"));
-    let mut plane = plane(fake);
-    plane.sync.on_delivery(&comment_event(4));
-    plane.worker.drain().await;
+    let rig = rig(fake);
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(4), &delivered(&[comment_event(4)], 4))
+        .await;
+    assert_eq!(evaluated.settle, None, "approvals alone settle nothing");
 
-    assert!(plane.lines().is_empty());
-    let lines = plane.approvals_lines();
+    assert!(rig.lines().is_empty());
+    let lines = rig.approvals_lines();
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["state"], AWAITING_APPROVAL);
     assert_eq!(lines[0]["package"], plan_package(10, 4).url);
     assert_eq!(lines[0]["judged"][0]["verdict"], "approve");
     // Status is off, and the fake has no own logins, so nothing is released; the package has
     // no Mode line, so no shadow line or artefact is written.
-    let writes = plane.fake.writes();
+    let writes = rig.fake.writes();
     assert_eq!(writes.len(), 3, "{writes:?}");
     assert_eq!(writes[0], FakeWrite::React { comment: 11 });
     assert!(
@@ -1144,8 +1136,8 @@ async fn an_awaiting_issue_with_an_approve_writes_its_decision() {
     assert_eq!(lines[0]["outcome"], "judged");
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_deferred_entry_with_an_approvals_cause_is_judged_once() {
+#[tokio::test]
+async fn a_deferred_entry_with_an_approvals_cause_is_still_judged() {
     let fake = tracker();
     seed(&fake, 5, true, BLOCKED, &[]);
     // State-sync's four reads see the value move twice; the approvals step's read then finds
@@ -1155,29 +1147,22 @@ async fn a_deferred_entry_with_an_approvals_cause_is_judged_once() {
         .map(|name| Some(name.to_owned()))
         .collect();
     fake.script_field_changes(&IssueNumber(5), field_source(), moves);
-    let mut plane = plane(fake);
-    plane.sync.on_delivery(&link_event("removed", 5, 3));
-    plane.sync.on_delivery(&comment_event(5));
-    assert_eq!(plane.sync.queued(), 1);
-    plane.worker.drain().await;
+    let rig = rig(fake);
+    let entry = delivered(&[link_event("removed", 5, 3), comment_event(5)], 5);
+    let evaluated = rig.evaluator.run(IssueNumber(5), &entry).await;
+    assert!(evaluated.retry);
 
-    let outcomes: Vec<Value> = plane
+    let outcomes: Vec<Value> = rig
         .lines()
         .into_iter()
         .map(|line| line["outcome"].clone())
         .collect();
-    assert_eq!(outcomes, vec![json!("deferred"), json!("unchanged")]);
-    let approvals = plane.approvals_lines();
+    assert_eq!(outcomes, vec![json!("deferred")]);
+    let approvals = rig.approvals_lines();
     assert_eq!(approvals.len(), 1);
     assert_eq!(approvals[0]["issue"], 5);
     assert_eq!(approvals[0]["state"], QUEUED);
-    assert!(plane.fake.writes().is_empty());
-
-    // The settle repeat is state-sync's alone.
-    tokio::time::advance(SETTLE).await;
-    plane.worker.drain().await;
-    assert_eq!(plane.lines().len(), 3);
-    assert_eq!(plane.approvals_lines().len(), 1);
+    assert!(rig.fake.writes().is_empty());
 }
 
 #[tokio::test]
@@ -1209,26 +1194,24 @@ async fn the_owner_and_role_are_read_only_for_an_approve() {
     fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
     fake.add_comment(&IssueNumber(9), plan_package(10, 9));
     fake.add_comment(&IssueNumber(9), comment_on(11, 9, MAINTAINER, 5, "help"));
-    let mut plane = plane(fake);
-    plane.sync.on_delivery(&comment_event(9));
-    plane.worker.drain().await;
-    assert_eq!(plane.approvals_lines()[0]["judged"][0]["verdict"], "help");
-    assert_eq!(plane.approvals_lines()[0]["wrote"], json!(["answer"]));
-    assert_eq!(plane.fake.permission_reads(), 0);
-    assert_eq!(plane.fake.parent_reads(), 0);
+    let rig = rig(fake);
+    let entry = delivered(&[comment_event(9)], 9);
+    rig.evaluator.run(IssueNumber(9), &entry).await;
+    assert_eq!(rig.approvals_lines()[0]["judged"][0]["verdict"], "help");
+    assert_eq!(rig.approvals_lines()[0]["wrote"], json!(["answer"]));
+    assert_eq!(rig.fake.permission_reads(), 0);
+    assert_eq!(rig.fake.parent_reads(), 0);
 
-    plane
-        .fake
+    rig.fake
         .add_comment(&IssueNumber(9), comment_on(12, 9, MAINTAINER, 6, "approve"));
-    plane.sync.on_delivery(&comment_event(9));
-    plane.worker.drain().await;
-    let lines = plane.approvals_lines();
+    rig.evaluator.run(IssueNumber(9), &entry).await;
+    let lines = rig.approvals_lines();
     // The help is answered, so only the approve is judged again.
     assert_eq!(lines[1]["judged"].as_array().map(Vec::len), Some(1));
     assert_eq!(lines[1]["judged"][0]["verdict"], "approve");
     assert_eq!(lines[1]["outcome"], "judged");
-    assert_eq!(plane.fake.permission_reads(), 1);
-    assert_eq!(plane.fake.parent_reads(), 1);
+    assert_eq!(rig.fake.permission_reads(), 1);
+    assert_eq!(rig.fake.parent_reads(), 1);
 }
 
 #[test]

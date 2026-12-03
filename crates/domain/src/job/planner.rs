@@ -287,7 +287,8 @@ pub const fn executor_of(kind: Kind) -> Executor {
             | JobKind::Reconcile
             | JobKind::Replan
             | JobKind::PruneAttempts
-            | JobKind::GithubStatusPoll => Executor::Plane,
+            | JobKind::GithubStatusPoll
+            | JobKind::PruneJobLog => Executor::Plane,
         },
     }
 }

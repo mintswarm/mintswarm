@@ -4,9 +4,11 @@
 //! `mintswarm.yaml` into the database.
 //! [`keeper_client`] is the keeper's client for the tools that act as the keeper: comments posted
 //! once, and files read at a commit through the tracker. [`github_status`] stores the GitHub
-//! component states the status poll reads, and the outages it finds. [`assigner`] runs the
-//! assigner pass on every instance, and [`runner_link`] answers a runner's `Hello`, `Claim` and
-//! `Heartbeat` from the job queue.
+//! component states the status poll reads, and the outages it finds. [`job_log`] is the job log:
+//! the append-only log of job events, sequenced across the whole log, deduplicated on the
+//! runner's outbox position, notified on `msw_job_log` and folded into summaries after 90 days.
+//! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
+//! `Hello`, `Claim` and `Heartbeat` from the job queue.
 
 pub mod approvals;
 pub mod assigner;
@@ -14,6 +16,7 @@ pub mod blob;
 pub mod executor;
 pub mod github_status;
 pub mod item_dag;
+pub mod job_log;
 pub mod keeper;
 pub mod keeper_client;
 pub mod migrations;

@@ -1,19 +1,25 @@
 //! The state-sync evaluator against the in-memory tracker: duplicate and paired deliveries, out
 //! of order closes and reopens, its own writes, unreadable blockers, decomposed parents, active
-//! issues, values moving between reads, status repair and the outcome of each evaluation.
+//! issues, values moving between reads, status repair and the outcome of each evaluation. The
+//! deliveries go through the triggers and the `evaluate` payloads in memory, as the queue merges
+//! them, and each job through the `Evaluator`.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{
     ActionTable, BLOCKED, DONE, NONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption,
     StateSettings, StatusMode, Trust, TrustMatch,
 };
+use mintswarm_core::approvals::trigger::reduce as approvals_reduce;
 use mintswarm_core::state_sync::evaluate::evaluate;
+use mintswarm_core::state_sync::queue::{Entry, Evaluator};
 use mintswarm_core::state_sync::report;
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
-use mintswarm_core::state_sync::{Outcome, Settings, StateSync};
+use mintswarm_core::state_sync::trigger::reduce;
+use mintswarm_core::state_sync::{Outcome, Settings};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::watch::WEBHOOK_KIND;
 use mintswarm_domain::field::{
@@ -175,11 +181,18 @@ fn linked(side: &str, blocked: u64, blocking: u64) -> WatchEvent {
     )
 }
 
-/// A hand-off and worker over `fake`, whose lines are kept.
+/// The attempts an evaluation gets, as `pipeline.retries` gives them by default.
+const ATTEMPTS: u32 = 3;
+
+/// The deliveries' `evaluate` jobs in memory over `fake`: each number's payload merged as the
+/// queue merges them, run in arrival order through the `Evaluator`, with its fan-out planned and
+/// a failed or deferred evaluation tried again until its attempts run out. A settle repeat is not
+/// due within a drain, so a completed job is gone. The lines are kept.
 struct Plane {
     fake: Arc<FakeTracker>,
-    sync: StateSync,
-    worker: mintswarm_core::state_sync::Worker<FakeTracker>,
+    evaluator: Evaluator<FakeTracker>,
+    jobs: Vec<(IssueNumber, Value, u32)>,
+    hand_offs: u64,
     lines: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -187,22 +200,89 @@ fn plane(fake: FakeTracker, status: StatusMode) -> Plane {
     let fake = Arc::new(fake);
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink_lines = Arc::clone(&lines);
-    let (sync, worker) = StateSync::new(Arc::clone(&fake), settings(status));
-    let worker = worker.with_sink(Arc::new(move |line: &str| {
-        sink_lines
-            .lock()
-            .unwrap()
-            .push(serde_json::from_str(line).unwrap());
-    }));
+    let evaluator = Evaluator::new(Arc::clone(&fake), settings(status)).with_sink(Arc::new(
+        move |line: &str| {
+            sink_lines
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(line).unwrap());
+        },
+    ));
     Plane {
         fake,
-        sync,
-        worker,
+        evaluator,
+        jobs: Vec::new(),
+        hand_offs: 0,
         lines,
     }
 }
 
+/// `ours` with every key of `theirs` set over it: the queue's shallow merge.
+fn shallow(ours: &Value, theirs: &Value) -> Value {
+    let mut out = ours.as_object().cloned().unwrap_or_default();
+    for (key, value) in theirs.as_object().cloned().unwrap_or_default() {
+        out.insert(key, value);
+    }
+    Value::Object(out)
+}
+
 impl Plane {
+    /// Plans what `event` gives for state-sync and approvals, merged per number.
+    fn on_delivery(&mut self, event: &WatchEvent) {
+        let mut merged: Vec<(IssueNumber, Entry)> = Vec::new();
+        for (issue, entry) in reduce(event, REPO)
+            .into_iter()
+            .chain(approvals_reduce(event, REPO, None))
+        {
+            match merged.iter_mut().find(|(known, _)| *known == issue) {
+                Some((_, known)) => known.merge(entry),
+                None => merged.push((issue, entry)),
+            }
+        }
+        for (issue, entry) in merged {
+            self.plan(issue, &entry);
+        }
+    }
+
+    fn enqueue(&mut self, issue: IssueNumber, cause: Cause) {
+        self.plan(issue, &Entry::of(cause));
+    }
+
+    /// Coalesces `entry` into `issue`'s job under a fresh hand-off id.
+    fn plan(&mut self, issue: IssueNumber, entry: &Entry) {
+        self.hand_offs += 1;
+        let payload = entry.to_payload(&self.hand_offs.to_string());
+        self.merge(issue, payload, 0);
+    }
+
+    fn merge(&mut self, issue: IssueNumber, payload: Value, attempts: u32) {
+        match self.jobs.iter_mut().find(|(known, _, _)| *known == issue) {
+            Some((_, held, _)) => *held = shallow(held, &payload),
+            None => self.jobs.push((issue, payload, attempts)),
+        }
+    }
+
+    /// Runs the jobs until none is left.
+    async fn drain(&mut self) {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        while !self.jobs.is_empty() {
+            let (issue, payload, attempts) = self.jobs.remove(0);
+            let decoded = Entry::from_payload(&payload, now);
+            let evaluated = self.evaluator.run(issue.clone(), &decoded.entry).await;
+            for (blocked, entry) in evaluated.fan_out {
+                self.plan(blocked, &entry);
+            }
+            if evaluated.retry && attempts + 1 < ATTEMPTS {
+                self.merge(issue, payload, attempts + 1);
+            }
+        }
+    }
+
+    /// How many jobs are left.
+    fn queued(&self) -> usize {
+        self.jobs.len()
+    }
+
     /// State-sync's lines, in order.
     fn lines(&self) -> Vec<Value> {
         self.lines
@@ -285,12 +365,12 @@ fn closed_blocker() -> FakeTracker {
 async fn a_duplicate_delivery_writes_and_reports_once() {
     for split in [false, true] {
         let mut plane = plane(closed_blocker(), StatusMode::Off);
-        plane.sync.on_delivery(&closed(3));
+        plane.on_delivery(&closed(3));
         if split {
-            plane.worker.drain().await;
+            plane.drain().await;
         }
-        plane.sync.on_delivery(&closed(3));
-        plane.worker.drain().await;
+        plane.on_delivery(&closed(3));
+        plane.drain().await;
 
         let writes = plane.fake.writes();
         assert_eq!(
@@ -311,12 +391,12 @@ async fn the_two_deliveries_of_one_link_report_once() {
         seed(&fake, 3, true, PLANNING, &[], 0);
         seed(&fake, 6, true, PLANNING, &[(3, true)], 0);
         let mut plane = plane(fake, StatusMode::Off);
-        plane.sync.on_delivery(&linked("blocked_by", 6, 3));
+        plane.on_delivery(&linked("blocked_by", 6, 3));
         if split {
-            plane.worker.drain().await;
+            plane.drain().await;
         }
-        plane.sync.on_delivery(&linked("blocking", 6, 3));
-        plane.worker.drain().await;
+        plane.on_delivery(&linked("blocking", 6, 3));
+        plane.drain().await;
 
         let writes = plane.fake.writes();
         assert_eq!(posts(&writes, 6).len(), 1, "split {split}");
@@ -338,12 +418,12 @@ async fn close_then_reopen_out_of_order_follows_the_facts() {
             vec![dependency(6, true)],
         );
         let mut plane = plane(fake, StatusMode::Off);
-        plane.sync.on_delivery(&reopened(8));
+        plane.on_delivery(&reopened(8));
         if split {
-            plane.worker.drain().await;
+            plane.drain().await;
         }
-        plane.sync.on_delivery(&closed(8));
-        plane.worker.drain().await;
+        plane.on_delivery(&closed(8));
+        plane.drain().await;
 
         let writes = plane.fake.writes();
         assert_eq!(
@@ -394,8 +474,8 @@ async fn a_cross_repository_blocker_change_is_reported() {
     {
         blocking.repository = "other/repo".to_owned();
     }
-    plane.sync.on_delivery(&link);
-    plane.worker.drain().await;
+    plane.on_delivery(&link);
+    plane.drain().await;
 
     // The change names the blocker with its repository, in the line and in the note.
     let lines = plane.lines();
@@ -488,8 +568,8 @@ async fn a_reopen_gives_blocked_or_queued() {
         let fake = tracker();
         seed(&fake, 8, true, DONE, &blockers, 0);
         let mut plane = plane(fake, StatusMode::Off);
-        plane.sync.on_delivery(&reopened(8));
-        plane.worker.drain().await;
+        plane.on_delivery(&reopened(8));
+        plane.drain().await;
         assert_eq!(
             set_fields(&plane.fake.writes(), 8),
             vec![Some(expected.to_owned())]
@@ -538,24 +618,24 @@ async fn a_value_changed_between_read_and_write_is_kept() {
         Some(PLANNING)
     );
 
-    // The value moves on every read, through the requeue too: deferred twice, never written.
+    // The value moves on every read, through every retry too: deferred each time, never written.
     let fake = tracker();
     seed(&fake, 5, true, BLOCKED, &[], 0);
     // Each evaluation reads the value four times, and each read moves it.
     let moves = [DONE, BLOCKED]
-        .repeat(4)
+        .repeat(6)
         .into_iter()
         .map(|name| Some(name.to_owned()))
         .collect();
     fake.script_field_changes(&IssueNumber(5), field_source(), moves);
     let mut plane = plane(fake, StatusMode::Off);
-    plane.sync.enqueue(IssueNumber(5), no_change());
-    plane.worker.drain().await;
+    plane.enqueue(IssueNumber(5), no_change());
+    plane.drain().await;
     let lines = plane.lines();
     let outcomes: Vec<&Value> = lines.iter().map(|line| &line["outcome"]).collect();
-    assert_eq!(outcomes, vec!["deferred", "deferred"]);
+    assert_eq!(outcomes, vec!["deferred"; 3]);
     assert!(plane.fake.writes().is_empty());
-    assert_eq!(plane.sync.queued(), 0);
+    assert_eq!(plane.queued(), 0);
 }
 
 #[tokio::test]

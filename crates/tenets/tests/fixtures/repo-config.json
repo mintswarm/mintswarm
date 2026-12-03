@@ -679,9 +679,10 @@
         },
         {
           "name": "rust-test-postgres",
-          "command": "cargo nextest run -p mintswarm-core --features pg-tests",
+          "command": "cargo nextest run -p mintswarm-core -p mintswarm-server --features mintswarm-core/pg-tests,mintswarm-server/pg-tests",
           "crates": [
-            "mintswarm-core"
+            "mintswarm-core",
+            "mintswarm-server"
           ],
           "cache": false
         },
@@ -894,7 +895,7 @@
         },
         {
           "name": "plane-check",
-          "command": "cargo build --locked -p mintswarm-server && build/target/debug/mintswarm-server check --config .mintswarm/config.yaml --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md --stage-result-schema api/schemas/runner/v1/stage_result.schema.json",
+          "command": "cargo build --locked -p mintswarm-server && build/target/debug/mintswarm-server check --config .mintswarm/config.yaml --keeper-manifest .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md --stage-result-schema api/schemas/runner/v1/stage_result.schema.json --frontmatter-schemas api/schemas/runner/v1/frontmatter",
           "crates": [
             "mintswarm-server"
           ],
@@ -903,7 +904,8 @@
             ".mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json",
             "docs/architecture/authentication.md",
             "docs/architecture/metrics.md",
-            "api/schemas/runner/v1/stage_result.schema.json"
+            "api/schemas/runner/v1/stage_result.schema.json",
+            "api/schemas/runner/v1/frontmatter/**"
           ]
         },
         {
@@ -1051,7 +1053,12 @@
       {
         "pack": "@mintswarm/tenets:engineering",
         "from": "git+https://github.com/mintswarm/tenets",
-        "tag": "engineering/v0.1.0"
+        "tag": "engineering/v0.1.1",
+        "tenets": {
+          "comments-current-state": {
+            "strength": "must"
+          }
+        }
       },
       {
         "pack": "@mintswarm/tenets:typescript",

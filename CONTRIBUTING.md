@@ -64,7 +64,7 @@ Inside a topic branch commits can be as small as you like; the PR title is what 
 - Link the issue (`Closes #12`). Describe what changed, why, and how it was verified.
 - Required before merge: one approving review from a Code Owner (`.github/CODEOWNERS`), and all conversations resolved. The gate checks run on every PR, and keeping them green with the branch up to date with `master` is expected but not yet enforced.
 - A change to a contract (anything under `api/`, `crates/core/migrations/`, or the job MCP tool list) states its compatibility impact in the description.
-- The repository describes the current state. A change that alters how the system works updates `docs/architecture/` in the same PR; the reasoning goes in the PR description or the issue, never in a file of its own.
+- The repository holds the current and approved target state, never history. A change that alters how the system works updates `docs/architecture/` in the same PR; the reasoning goes in the PR description or the issue, never in a file of its own.
 
 ## `master` protection
 

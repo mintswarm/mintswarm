@@ -18,9 +18,9 @@ use mintswarm_domain::job::{
     AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
 };
 use mintswarm_domain::queue::{
-    Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder, JobQueue, JobScope, Kind, LoggedOutcome,
-    NewEdge, NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, ServiceScope,
-    Successors, TakeFilter, Taken,
+    Carry, Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder, JobQueue, JobScope, Kind,
+    LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision,
+    RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
 use serde_json::{Value, json};
 use tokio_postgres::error::SqlState;
@@ -281,6 +281,7 @@ async fn complete_swaps_the_job_for_its_successors() {
                 jobs: vec![plane_job(1, JobKind::Gates)],
                 edges: vec![edge(EdgeEnd::Job(r.clone()), EdgeEnd::New(0))],
                 repeat_after: None,
+                carry: None,
             },
         )
         .await
@@ -352,6 +353,7 @@ async fn complete_with_a_cycle_in_its_successors_changes_nothing() {
                     edge(EdgeEnd::New(1), EdgeEnd::New(0)),
                 ],
                 repeat_after: None,
+                carry: None,
             },
         )
         .await;
@@ -676,6 +678,7 @@ async fn complete_rolls_back_as_one_transaction() {
                 jobs: vec![plane_job(3, JobKind::Prepare)],
                 edges: vec![],
                 repeat_after: None,
+                carry: None,
             },
         )
         .await;
@@ -1571,4 +1574,513 @@ async fn a_plane_wide_job_has_no_project_and_logs_its_attempt_without_one() {
         .await
         .expect_err("a plane-wide job has no project");
     assert_eq!(raw.code(), Some(&SqlState::CHECK_VIOLATION));
+}
+
+/// An `evaluate` or `sweep_commit` service job of project [`PROJECT`].
+fn service(kind: JobKind, issue: Option<u64>, key: Option<&str>, payload: Value) -> NewJob {
+    NewJob {
+        scope: NewJobScope::Service(ServiceScope {
+            project: ProjectId(PROJECT.into()),
+            issue: issue.map(IssueNumber),
+        }),
+        payload,
+        coalesce_key: key.map(str::to_owned),
+        ..plane_job(1, kind)
+    }
+}
+
+async fn not_before(admin: &Client, id: &JobId) -> SystemTime {
+    admin
+        .query_one(
+            "SELECT not_before FROM mintswarm.jobs WHERE id = $1",
+            &[&key(id)],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+#[tokio::test]
+async fn evaluate_and_sweep_commit_are_service_jobs() {
+    let (_db, queue, _admin) = setup().await;
+    queue
+        .insert(
+            vec![
+                service(JobKind::Evaluate, Some(7), Some("evaluate:p:7"), json!({})),
+                service(JobKind::SweepCommit, None, None, json!({"since": "x"})),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let taken = take(&queue, 10, LEASE).await;
+    let mut scopes: Vec<_> = taken
+        .iter()
+        .map(|taken| (taken.job.kind, taken.job.scope.clone()))
+        .collect();
+    scopes.sort_by_key(|(kind, _)| *kind);
+    let project = ProjectId(PROJECT.into());
+    assert_eq!(
+        scopes,
+        [
+            (
+                Kind::Job(JobKind::Evaluate),
+                JobScope::Service(ServiceScope {
+                    project: project.clone(),
+                    issue: Some(IssueNumber(7)),
+                })
+            ),
+            (
+                Kind::Job(JobKind::SweepCommit),
+                JobScope::Service(ServiceScope {
+                    project,
+                    issue: None,
+                })
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn coalesce_pulls_an_open_holder_forward_and_leaves_an_earlier_one_and_a_failed_one() {
+    let (_db, queue, admin) = setup().await;
+    let hour = Duration::from_secs(3600);
+    let delayed = queue
+        .coalesce(NewJob {
+            delay: hour,
+            ..keyed(1, JobKind::Evaluate, "evaluate:p:1", json!({"a": 1}))
+        })
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let before = queue.plane_time().await.unwrap();
+    assert!(not_before(&admin, &delayed).await > before + hour / 2);
+    let merged = queue
+        .coalesce(keyed(1, JobKind::Evaluate, "evaluate:p:1", json!({"b": 1})))
+        .await
+        .unwrap();
+    assert_eq!(merged, Coalesced::Merged(delayed.clone()));
+    let after = queue.plane_time().await.unwrap();
+    let pulled = not_before(&admin, &delayed).await;
+    assert!(pulled >= before && pulled <= after, "pulled to the clock");
+    assert_eq!(take(&queue, 1, LEASE).await.len(), 1, "ready at once");
+
+    let early = queue
+        .coalesce(keyed(2, JobKind::Evaluate, "evaluate:p:2", json!({})))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let was = not_before(&admin, &early).await;
+    queue
+        .coalesce(NewJob {
+            delay: hour,
+            ..keyed(2, JobKind::Evaluate, "evaluate:p:2", json!({"c": 1}))
+        })
+        .await
+        .unwrap();
+    assert_eq!(not_before(&admin, &early).await, was, "the earlier stays");
+
+    let failed = queue
+        .coalesce(keyed(3, JobKind::Evaluate, "evaluate:p:3", json!({})))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let mut taken = take(&queue, 5, LEASE).await;
+    let taken = taken
+        .iter()
+        .position(|taken| taken.job.id == failed)
+        .map(|at| taken.swap_remove(at))
+        .expect("the failed holder is taken");
+    queue
+        .fail(taken.fence, AttemptOutcome::TimedOut, Value::Null, RETRIES)
+        .await
+        .unwrap();
+    let backoff = not_before(&admin, &failed).await;
+    assert!(backoff > queue.plane_time().await.unwrap(), "in backoff");
+    queue
+        .coalesce(keyed(3, JobKind::Evaluate, "evaluate:p:3", json!({"d": 1})))
+        .await
+        .unwrap();
+    assert_eq!(
+        not_before(&admin, &failed).await,
+        backoff,
+        "the backoff stays"
+    );
+}
+
+#[tokio::test]
+async fn a_carried_rerun_keeps_the_base_and_the_new_keys() {
+    let (_db, queue, admin) = setup().await;
+    let id = queue
+        .coalesce(keyed(
+            1,
+            JobKind::Evaluate,
+            "evaluate:p:1",
+            json!({"sweep": {"id": "1"}, "triggered": {"id": "2"}}),
+        ))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    queue
+        .coalesce(keyed(
+            1,
+            JobKind::Evaluate,
+            "evaluate:p:1",
+            json!({"triggered": {"id": "3"}, "pull": {"id": "4"}}),
+        ))
+        .await
+        .unwrap();
+    queue
+        .complete(
+            taken.fence,
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors {
+                carry: Some(Carry {
+                    taken: taken.job.payload.clone(),
+                    base: json!({"marker": 1}),
+                }),
+                ..Successors::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        payload(&admin, &id).await,
+        (
+            json!({"marker": 1, "triggered": {"id": "3"}, "pull": {"id": "4"}}),
+            false
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_carried_repeat_with_no_change_leaves_exactly_the_base() {
+    let (_db, queue, admin) = setup().await;
+    let id = queue
+        .coalesce(keyed(
+            1,
+            JobKind::Evaluate,
+            "evaluate:p:1",
+            json!({"triggered": {"id": "1"}}),
+        ))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    let base = json!({"triggered": {"repeat": true, "due": 1}});
+    queue
+        .complete(
+            taken.fence,
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors {
+                repeat_after: Some(Duration::from_secs(60)),
+                carry: Some(Carry {
+                    taken: taken.job.payload.clone(),
+                    base: base.clone(),
+                }),
+                ..Successors::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(payload(&admin, &id).await, (base, false));
+
+    // With an empty base and no change, the payload is the empty object, never NULL.
+    let other = queue
+        .coalesce(keyed(2, JobKind::Evaluate, "evaluate:p:2", json!({"a": 1})))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    assert_eq!(taken.job.id, other);
+    queue
+        .complete(
+            taken.fence,
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors {
+                repeat_after: Some(Duration::from_secs(60)),
+                carry: Some(Carry {
+                    taken: taken.job.payload.clone(),
+                    base: json!({}),
+                }),
+                ..Successors::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(payload(&admin, &other).await, (json!({}), false));
+}
+
+#[tokio::test]
+async fn a_carried_repeat_keeps_a_key_changed_during_the_attempt() {
+    let (_db, queue, admin) = setup().await;
+    let id = queue
+        .coalesce(keyed(
+            1,
+            JobKind::Evaluate,
+            "evaluate:p:1",
+            json!({"label": {"id": "1"}}),
+        ))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let taken = take(&queue, 1, LEASE).await.remove(0);
+    queue
+        .coalesce(keyed(
+            1,
+            JobKind::Evaluate,
+            "evaluate:p:1",
+            json!({"label": {"id": "2"}}),
+        ))
+        .await
+        .unwrap();
+    // The rerun takes precedence over the repeat, and the carry applies to it.
+    queue
+        .complete(
+            taken.fence,
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors {
+                repeat_after: Some(Duration::from_secs(3600)),
+                carry: Some(Carry {
+                    taken: taken.job.payload.clone(),
+                    base: json!({"b": true}),
+                }),
+                ..Successors::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        payload(&admin, &id).await,
+        (json!({"b": true, "label": {"id": "2"}}), false)
+    );
+    assert_eq!(
+        take(&queue, 1, LEASE).await.len(),
+        1,
+        "the rerun is at once"
+    );
+}
+
+#[tokio::test]
+async fn a_live_edge_end_on_a_deleted_job_is_skipped() {
+    let (_db, queue, admin) = setup().await;
+    let jobs = queue
+        .insert(
+            vec![
+                service(JobKind::Evaluate, Some(1), Some("evaluate:p:1"), json!({})),
+                service(JobKind::Evaluate, Some(2), Some("evaluate:p:2"), json!({})),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let (gone, live) = (jobs[0].clone(), jobs[1].clone());
+    queue.delete(vec![gone.clone()]).await.unwrap();
+    let commit = queue
+        .insert(
+            vec![service(JobKind::SweepCommit, None, None, json!({}))],
+            vec![
+                edge(EdgeEnd::New(0), EdgeEnd::Live(gone.clone())),
+                edge(EdgeEnd::New(0), EdgeEnd::Live(live.clone())),
+            ],
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        edges(&admin).await,
+        [(key(&commit), key(&live), "pipeline".to_owned())]
+    );
+
+    let refused = queue
+        .insert(
+            vec![service(JobKind::SweepCommit, None, None, json!({}))],
+            vec![edge(EdgeEnd::New(0), EdgeEnd::Job(gone))],
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(PgJobQueueError::UnknownJob(_))),
+        "{refused:?}"
+    );
+
+    // Once the live blocker finishes, nothing blocks the commit.
+    let taken = take(&queue, 10, LEASE).await;
+    assert_eq!(ids(&taken), std::slice::from_ref(&live), "the commit waits");
+    queue
+        .complete(
+            taken[0].fence.clone(),
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids(&take(&queue, 10, LEASE).await), [commit]);
+}
+
+#[tokio::test]
+async fn repeat_exhausted_kind_reopens_every_exhausted_job_of_the_kind() {
+    let (_db, queue, admin) = setup().await;
+    let once = Retries {
+        max_attempts: 1,
+        ..RETRIES
+    };
+    let kinds = vec![Kind::Job(JobKind::Evaluate)];
+    let filter = TakeFilter {
+        kinds: Some(kinds),
+        retries: RetrySettings {
+            default: once,
+            by_kind: BTreeMap::new(),
+        },
+        ..plane_filter(10)
+    };
+    let mut jobs = Vec::new();
+    for number in 1..=4 {
+        let key = format!("evaluate:p:{number}");
+        jobs.push(
+            queue
+                .coalesce(service(
+                    JobKind::Evaluate,
+                    Some(number),
+                    Some(&key),
+                    json!({}),
+                ))
+                .await
+                .unwrap()
+                .job()
+                .clone(),
+        );
+    }
+    let other = queue
+        .insert(
+            vec![service(JobKind::Sweep, None, Some("sweep:p"), json!({}))],
+            vec![],
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let mut taken = queue.take(filter, holder(), LEASE).await.unwrap();
+    taken.sort_by_key(|taken| key(&taken.job.id));
+    assert_eq!(taken.len(), 4);
+    let sweep = take(&queue, 1, LEASE).await.remove(0);
+    assert_eq!(sweep.job.id, other);
+    queue
+        .fail(sweep.fence, AttemptOutcome::Failed, Value::Null, once)
+        .await
+        .unwrap();
+    // 1 and 2 fail for good, 3 stays leased and 4 is cancelled after failing.
+    for taken in [&taken[0], &taken[1], &taken[3]] {
+        queue
+            .fail(
+                taken.fence.clone(),
+                AttemptOutcome::Failed,
+                Value::Null,
+                once,
+            )
+            .await
+            .unwrap();
+    }
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET status = 'cancelled' WHERE id = $1",
+            &[&key(&jobs[3])],
+        )
+        .await
+        .unwrap();
+    let after = Duration::from_secs(3600);
+    let mut reopened = queue
+        .repeat_exhausted_kind(Kind::Job(JobKind::Evaluate), once, after)
+        .await
+        .unwrap();
+    reopened.sort_by_key(key);
+    assert_eq!(reopened, [jobs[0].clone(), jobs[1].clone()]);
+    assert_eq!(status(&admin, &jobs[0]).await, "open");
+    assert_eq!(status(&admin, &jobs[2]).await, "leased");
+    assert_eq!(status(&admin, &jobs[3]).await, "cancelled");
+    assert_eq!(status(&admin, &other).await, "failed", "another kind");
+}
+
+const EVALUATE_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.up.sql");
+const EVALUATE_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.down.sql");
+
+#[tokio::test]
+async fn the_evaluate_jobs_migration_reverts_and_applies_again() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    let jobs = queue
+        .insert(
+            vec![
+                service(JobKind::Evaluate, Some(1), Some("evaluate:p:1"), json!({})),
+                service(JobKind::SweepCommit, None, None, json!({})),
+                plane_job(5, JobKind::Evaluate),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let taken = take(&queue, 10, LEASE).await;
+    for taken in taken {
+        queue
+            .fail(taken.fence, AttemptOutcome::Failed, Value::Null, RETRIES)
+            .await
+            .unwrap();
+    }
+    admin
+        .batch_execute(&format!(
+            "SET search_path TO mintswarm; BEGIN; {EVALUATE_DOWN} COMMIT;"
+        ))
+        .await
+        .expect("the down migration applies");
+    for id in &jobs[..2] {
+        assert_eq!(job_count(&admin, id).await, 0);
+        assert_eq!(attempt_rows(&admin, id).await, 0);
+    }
+    assert_eq!(
+        job_count(&admin, &jobs[2]).await,
+        1,
+        "a work item's evaluate stays"
+    );
+    assert_eq!(attempt_rows(&admin, &jobs[2]).await, 1);
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    for kind in ["evaluate", "sweep_commit"] {
+        let raw = admin
+            .execute(
+                "INSERT INTO mintswarm.jobs (project_id, kind, executor) VALUES ($1, $2, 'plane')",
+                &[&PROJECT, &kind],
+            )
+            .await
+            .expect_err("the old check refuses it");
+        assert_eq!(raw.code(), Some(&SqlState::CHECK_VIOLATION), "{kind}");
+    }
+    admin
+        .batch_execute(&format!(
+            "SET search_path TO mintswarm; BEGIN; {EVALUATE_UP} COMMIT;"
+        ))
+        .await
+        .expect("the up migration applies again");
+    queue.schema_ready().await.expect("the schema is ready");
+    queue
+        .insert(
+            vec![service(JobKind::SweepCommit, None, None, json!({}))],
+            vec![],
+        )
+        .await
+        .expect("the widened check admits it");
 }

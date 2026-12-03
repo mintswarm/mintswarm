@@ -1,24 +1,46 @@
 //! JSON Schemas generated from the compiled descriptors (design §12.4,
-//! "Generated, never maintained by hand"): today the stage result block's,
-//! [`stage_result_schema`], committed at [`STAGE_RESULT_SCHEMA`].
+//! "Generated, never maintained by hand"): the stage result block's,
+//! [`stage_result_schema`], committed at [`STAGE_RESULT_SCHEMA`], and each
+//! artefact kind's frontmatter schema, [`frontmatter_schemas`], committed under
+//! [`FRONTMATTER_SCHEMAS`].
 //!
 //! The walker reads every property and enum value from the descriptors, so
-//! nothing here names a field. It writes the proto3 JSON mapping's output
-//! shape and only a small keyword subset: `type`, `enum`, `properties`,
-//! `additionalProperties` (always `false`), `items`, and `minimum` and
-//! `maximum`. Keys are the lowerCamel JSON names, sorted, enums list their
-//! value names without the zero value, a `uint32` or `fixed32` is an integer
-//! from 0 to `u32::MAX`, a proto3 `optional` field is its plain type, and no
-//! message has a `required` list. Field kinds the subset cannot say exactly,
-//! such as maps, real oneofs, well-known types, signed and 64-bit integers,
-//! floats and bytes, enums with negative values, and recursive messages are
-//! refused with an [`Error`], so a proto change that needs more keywords
-//! fails generation instead of drifting.
+//! nothing here names a field but the two saver-filled [`SAVER_FIELDS`]. It
+//! writes only a small keyword subset: `type`, `enum`, `properties`,
+//! `additionalProperties` (always `false`), `items`, `minimum` and `maximum`,
+//! and in the [`Naming::Serde`] mode also `required` and `pattern`. A
+//! `uint32` or `fixed32` is an integer from 0 to `u32::MAX`, and enums list
+//! their value names without the zero value. Field kinds the subset cannot
+//! say exactly, such as maps, real oneofs, well-known types, signed and 64-bit
+//! integers, floats and bytes, enums with negative values, and recursive
+//! messages are refused with an [`Error`], so a proto change that needs more
+//! keywords fails generation instead of drifting.
+//!
+//! The two [`Naming`] modes:
+//!
+//! - [`Naming::ProtoJson`], the stage result's: the proto3 JSON mapping's
+//!   output shape. Keys are the lowerCamel JSON names, enum values their full
+//!   names, a proto3 `optional` field is its plain type, and no message has a
+//!   `required` list.
+//! - [`Naming::Serde`], the frontmatter's, as the domain types serialise: keys
+//!   are the proto field names (snake_case), an enum value is its name after
+//!   the `<ENUM_NAME>_` prefix in lower case, and a string field carries the
+//!   [`SINGLE_LINE`] pattern. A singular field that is neither a message nor
+//!   proto3 `optional` is `required`; a repeated, message or proto3 `optional`
+//!   field may be absent or `null`.
+//!
+//! A kind's frontmatter schema holds the header, every `StageResult` field but
+//! the [`SAVER_FIELDS`], and the fields of the message its `artefact_data`
+//! option names, all at the top level, with any other key refused and the
+//! header's `artefact` field accepting only the kind's own name. A kind with
+//! `artefact_without_frontmatter` gets no schema.
 
 use std::collections::BTreeMap;
 
 use prost::Name as _;
-use prost_reflect::{FieldDescriptor, Kind, MessageDescriptor};
+use prost_reflect::{
+    DescriptorPool, EnumDescriptor, EnumValueDescriptor, FieldDescriptor, Kind, MessageDescriptor,
+};
 use serde::ser::{Serialize, SerializeMap as _, SerializeSeq as _, Serializer};
 use serde_json::{Map, Value, json};
 
@@ -26,6 +48,26 @@ use crate::runner::v1::StageResult;
 
 /// Where the `StageResult` schema is committed, relative to the workspace root.
 pub const STAGE_RESULT_SCHEMA: &str = "api/schemas/runner/v1/stage_result.schema.json";
+
+/// The directory the frontmatter schemas are committed in, relative to the
+/// workspace root: one `<kind>.schema.json` per kind with frontmatter.
+pub const FRONTMATTER_SCHEMAS: &str = "api/schemas/runner/v1/frontmatter";
+
+/// The `StageResult` fields the saver fills, which the frontmatter header
+/// leaves out. Generation fails when one is not a `StageResult` field.
+pub const SAVER_FIELDS: [&str; 2] = ["outputs", "round"];
+
+/// The pattern of every string in [`Naming::Serde`]: no line break.
+pub const SINGLE_LINE: &str = "^[^\r\n]*$";
+
+/// The full name of the enum of the artefact kinds.
+const ARTEFACT_KIND: &str = "mintswarm.runner.v1.ArtefactKind";
+
+/// The full name of the option naming a kind's data message.
+const ARTEFACT_DATA: &str = "mintswarm.runner.v1.artefact_data";
+
+/// The full name of the option marking a kind without frontmatter.
+const WITHOUT_FRONTMATTER: &str = "mintswarm.runner.v1.artefact_without_frontmatter";
 
 /// The package of the well-known types, which the subset cannot describe.
 const WELL_KNOWN_PACKAGE: &str = "google.protobuf";
@@ -47,6 +89,40 @@ pub enum Error {
         /// The full name of the message met again.
         message: String,
     },
+    /// A [`SAVER_FIELDS`] entry is not a field of the header message.
+    SaverFieldMissing {
+        /// The missing field's name.
+        field: String,
+    },
+    /// A data field is named like a field of the header message.
+    HeaderClash {
+        /// The data field's full name.
+        field: String,
+    },
+    /// A kind's `artefact_data` names no message in the pool.
+    DataMessageMissing {
+        /// The kind's value name.
+        kind: String,
+        /// The name the option holds.
+        message: String,
+    },
+    /// An enum value does not start with its enum's `<ENUM_NAME>_` prefix,
+    /// so it has no serde name.
+    EnumPrefix {
+        /// The value's name.
+        value: String,
+    },
+    /// The header has not exactly one singular field of the kind's enum type
+    /// to pin.
+    ArtefactField {
+        /// The header message's full name.
+        header: String,
+    },
+    /// A kind sets both `artefact_data` and `artefact_without_frontmatter`.
+    ConflictingOptions {
+        /// The kind's value name.
+        kind: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -62,6 +138,26 @@ impl std::fmt::Display for Error {
             Self::Recursion { message } => {
                 write!(f, "{message} contains itself and cannot be inlined")
             }
+            Self::SaverFieldMissing { field } => {
+                write!(f, "the saver-filled field {field} is not in the header")
+            }
+            Self::HeaderClash { field } => {
+                write!(f, "{field} is named like a header field")
+            }
+            Self::DataMessageMissing { kind, message } => {
+                write!(f, "{kind}: the data message {message} is not defined")
+            }
+            Self::EnumPrefix { value } => {
+                write!(f, "{value} does not start with its enum's prefix")
+            }
+            Self::ArtefactField { header } => write!(
+                f,
+                "{header} has not exactly one singular field of the artefact kind enum"
+            ),
+            Self::ConflictingOptions { kind } => write!(
+                f,
+                "{kind} sets both artefact_data and artefact_without_frontmatter"
+            ),
         }
     }
 }
@@ -76,11 +172,191 @@ pub fn stage_result_schema() -> Result<String, Error> {
     let message = pool
         .get_message_by_name(&name)
         .ok_or_else(|| Error::DescriptorsMissing(format!("no descriptor for {name}")))?;
-    let schema = message_schema(&message)?;
-    let mut text = serde_json::to_string_pretty(&Sorted(&schema))
+    pretty(&message_schema(&message)?)
+}
+
+/// One kind's generated frontmatter schema.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontmatterSchema {
+    /// The kind's serde name, for example `plan`.
+    pub kind: String,
+    /// The schema's file name in [`FRONTMATTER_SCHEMAS`], `<kind>.schema.json`.
+    pub file_name: String,
+    /// The schema, pretty-printed with sorted keys and a trailing newline.
+    pub text: String,
+}
+
+/// The frontmatter schema of every `ArtefactKind` value with frontmatter, in
+/// the order of the values: the header from `StageResult` and the fields of
+/// the message the value's `artefact_data` names.
+pub fn frontmatter_schemas() -> Result<Vec<FrontmatterSchema>, Error> {
+    let pool = crate::json::pool().map_err(Error::DescriptorsMissing)?;
+    frontmatter_schemas_in(pool)
+}
+
+/// [`frontmatter_schemas`] over `pool`.
+fn frontmatter_schemas_in(pool: &DescriptorPool) -> Result<Vec<FrontmatterSchema>, Error> {
+    let missing = |name: &str| Error::DescriptorsMissing(format!("no descriptor for {name}"));
+    let name = StageResult::full_name();
+    let header = pool
+        .get_message_by_name(&name)
+        .ok_or_else(|| missing(&name))?;
+    let kinds = pool
+        .get_enum_by_name(ARTEFACT_KIND)
+        .ok_or_else(|| missing(ARTEFACT_KIND))?;
+    let data_option = pool
+        .get_extension_by_name(ARTEFACT_DATA)
+        .ok_or_else(|| missing(ARTEFACT_DATA))?;
+    let without_option = pool
+        .get_extension_by_name(WITHOUT_FRONTMATTER)
+        .ok_or_else(|| missing(WITHOUT_FRONTMATTER))?;
+
+    let mut schemas = Vec::new();
+    for kind in kinds.values().filter(|value| value.number() != 0) {
+        let options = kind.options();
+        let data = options
+            .has_extension(&data_option)
+            .then(|| {
+                options
+                    .get_extension(&data_option)
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let without = options.has_extension(&without_option)
+            && options.get_extension(&without_option).as_bool() == Some(true);
+        let data = match (data, without) {
+            (Some(_), true) => {
+                return Err(Error::ConflictingOptions {
+                    kind: kind.name().to_owned(),
+                });
+            }
+            (None, true) => continue,
+            (None, false) => None,
+            (Some(message), false) => {
+                Some(pool.get_message_by_name(&message).ok_or_else(|| {
+                    Error::DataMessageMissing {
+                        kind: kind.name().to_owned(),
+                        message,
+                    }
+                })?)
+            }
+        };
+        let serde = serde_name(&kind)?;
+        schemas.push(FrontmatterSchema {
+            file_name: format!("{serde}.schema.json"),
+            text: frontmatter_schema(&header, &kind, data.as_ref())?,
+            kind: serde,
+        });
+    }
+    Ok(schemas)
+}
+
+/// The frontmatter schema of `kind`, pretty-printed with sorted keys and a
+/// trailing newline: `header`'s fields but the [`SAVER_FIELDS`], with its one
+/// singular field of `kind`'s enum type accepting only `kind`'s serde name,
+/// and `data`'s fields, all in [`Naming::Serde`] at the top level.
+///
+/// # Errors
+///
+/// [`Error::SaverFieldMissing`] when `header` lacks a saver field,
+/// [`Error::HeaderClash`] when a `data` field is named like any `header`
+/// field, [`Error::ArtefactField`] when `header` has not exactly one field to
+/// pin, and the walker's errors for the fields themselves.
+pub fn frontmatter_schema(
+    header: &MessageDescriptor,
+    kind: &EnumValueDescriptor,
+    data: Option<&MessageDescriptor>,
+) -> Result<String, Error> {
+    for field in SAVER_FIELDS {
+        if header.get_field_by_name(field).is_none() {
+            return Err(Error::SaverFieldMissing {
+                field: field.to_owned(),
+            });
+        }
+    }
+    let header_fields: Vec<FieldDescriptor> = header
+        .fields()
+        .filter(|field| !SAVER_FIELDS.contains(&field.name()))
+        .collect();
+    let kind_enum = kind.parent_enum();
+    let pinned: Vec<&FieldDescriptor> = header_fields
+        .iter()
+        .filter(|field| {
+            !field.is_list() && matches!(field.kind(), Kind::Enum(ref e) if e == kind_enum)
+        })
+        .collect();
+    let [artefact] = pinned.as_slice() else {
+        return Err(Error::ArtefactField {
+            header: header.full_name().to_owned(),
+        });
+    };
+    let artefact = artefact.name().to_owned();
+    let data_fields: Vec<FieldDescriptor> = data.map(|d| d.fields().collect()).unwrap_or_default();
+    if let Some(clash) = data_fields
+        .iter()
+        .find(|field| header.get_field_by_name(field.name()).is_some())
+    {
+        return Err(Error::HeaderClash {
+            field: clash.full_name().to_owned(),
+        });
+    }
+
+    let mut stack = vec![header.full_name().to_owned()];
+    if let Some(data) = data {
+        stack.push(data.full_name().to_owned());
+    }
+    let fields = header_fields.into_iter().chain(data_fields);
+    let mut schema = object_schema(fields, Naming::Serde, &mut stack)?;
+    schema["properties"][&artefact] = json!({
+        "type": "string",
+        "enum": [serde_name(kind)?],
+    });
+    pretty(&schema)
+}
+
+/// `schema` pretty-printed with sorted keys and a trailing newline.
+fn pretty(schema: &Value) -> Result<String, Error> {
+    let mut text = serde_json::to_string_pretty(&Sorted(schema))
         .map_err(|error| Error::DescriptorsMissing(error.to_string()))?;
     text.push('\n');
     Ok(text)
+}
+
+/// How the walker names keys and enum values; see the module documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Naming {
+    /// The proto3 JSON mapping: lowerCamel keys and full enum value names.
+    ProtoJson,
+    /// The domain's serde names: snake_case keys and lower-case enum values
+    /// after their prefix, with `required`, `null` and [`SINGLE_LINE`].
+    Serde,
+}
+
+/// The `<ENUM_NAME>_` prefix of `descriptor`'s values: its name in upper snake
+/// case, for example `QUESTION_KIND_` for `QuestionKind`.
+fn enum_prefix(descriptor: &EnumDescriptor) -> String {
+    let mut prefix = String::new();
+    for (index, c) in descriptor.name().chars().enumerate() {
+        if c.is_ascii_uppercase() && index > 0 {
+            prefix.push('_');
+        }
+        prefix.push(c.to_ascii_uppercase());
+    }
+    prefix.push('_');
+    prefix
+}
+
+/// The serde name of `value`: its name after its enum's prefix, in lower case.
+fn serde_name(value: &EnumValueDescriptor) -> Result<String, Error> {
+    value
+        .name()
+        .strip_prefix(&enum_prefix(value.parent_enum()))
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| Error::EnumPrefix {
+            value: value.name().to_owned(),
+        })
 }
 
 /// Serialises a [`Value`] with every object's keys sorted, whether or not
@@ -112,30 +388,72 @@ impl Serialize for Sorted<'_> {
 
 /// The schema of `message`'s proto3 JSON form, with nested messages inlined.
 pub fn message_schema(message: &MessageDescriptor) -> Result<Value, Error> {
-    walk_message(message, &mut Vec::new())
+    walk_message(message, Naming::ProtoJson, &mut Vec::new())
 }
 
 /// The schema of `message`; `stack` holds the messages being walked.
-fn walk_message(message: &MessageDescriptor, stack: &mut Vec<String>) -> Result<Value, Error> {
+fn walk_message(
+    message: &MessageDescriptor,
+    naming: Naming,
+    stack: &mut Vec<String>,
+) -> Result<Value, Error> {
     let name = message.full_name().to_owned();
     if stack.contains(&name) {
         return Err(Error::Recursion { message: name });
     }
     stack.push(name);
-    let mut properties = Map::new();
-    for field in message.fields() {
-        properties.insert(field.json_name().to_owned(), field_schema(&field, stack)?);
-    }
+    let schema = object_schema(message.fields(), naming, stack)?;
     stack.pop();
-    Ok(json!({
+    Ok(schema)
+}
+
+/// The closed object schema of `fields`, with a sorted `required` list in
+/// [`Naming::Serde`] when any field is required.
+fn object_schema(
+    fields: impl Iterator<Item = FieldDescriptor>,
+    naming: Naming,
+    stack: &mut Vec<String>,
+) -> Result<Value, Error> {
+    let mut properties = Map::new();
+    let mut required = Vec::new();
+    for field in fields {
+        let key = match naming {
+            Naming::ProtoJson => field.json_name(),
+            Naming::Serde => field.name(),
+        };
+        if naming == Naming::Serde && !nullable(&field) {
+            required.push(key.to_owned());
+        }
+        properties.insert(key.to_owned(), field_schema(&field, naming, stack)?);
+    }
+    let mut schema = json!({
         "type": "object",
         "additionalProperties": false,
         "properties": properties,
-    }))
+    });
+    if !required.is_empty() {
+        required.sort();
+        schema["required"] = json!(required);
+    }
+    Ok(schema)
 }
 
-/// The schema of `field`'s JSON value.
-fn field_schema(field: &FieldDescriptor, stack: &mut Vec<String>) -> Result<Value, Error> {
+/// Whether `field` may be absent or `null` in [`Naming::Serde`]: a repeated,
+/// message or proto3 `optional` field.
+fn nullable(field: &FieldDescriptor) -> bool {
+    field.is_list()
+        || matches!(field.kind(), Kind::Message(_))
+        || field
+            .containing_oneof()
+            .is_some_and(|oneof| oneof.is_synthetic())
+}
+
+/// The schema of `field`'s value in `naming`.
+fn field_schema(
+    field: &FieldDescriptor,
+    naming: Naming,
+    stack: &mut Vec<String>,
+) -> Result<Value, Error> {
     let unsupported = |kind| Error::UnsupportedKind {
         field: field.full_name().to_owned(),
         kind,
@@ -150,24 +468,30 @@ fn field_schema(field: &FieldDescriptor, stack: &mut Vec<String>) -> Result<Valu
         return Err(unsupported("oneof"));
     }
     let single = match field.kind() {
-        Kind::String => json!({ "type": "string" }),
+        Kind::String => match naming {
+            Naming::ProtoJson => json!({ "type": "string" }),
+            Naming::Serde => json!({ "type": "string", "pattern": SINGLE_LINE }),
+        },
         Kind::Bool => json!({ "type": "boolean" }),
         Kind::Enum(descriptor) => {
             if descriptor.values().any(|value| value.number() < 0) {
                 return Err(unsupported("negative enum value"));
             }
-            let names: Vec<String> = descriptor
+            let names = descriptor
                 .values()
                 .filter(|value| value.number() > 0)
-                .map(|value| value.name().to_owned())
-                .collect();
+                .map(|value| match naming {
+                    Naming::ProtoJson => Ok(value.name().to_owned()),
+                    Naming::Serde => serde_name(&value),
+                })
+                .collect::<Result<Vec<String>, Error>>()?;
             json!({ "type": "string", "enum": names })
         }
         Kind::Message(descriptor) => {
             if descriptor.package_name() == WELL_KNOWN_PACKAGE {
                 return Err(unsupported("well-known type"));
             }
-            walk_message(&descriptor, stack)?
+            walk_message(&descriptor, naming, stack)?
         }
         Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => return Err(unsupported("int32")),
         Kind::Uint32 | Kind::Fixed32 => {
@@ -179,9 +503,17 @@ fn field_schema(field: &FieldDescriptor, stack: &mut Vec<String>) -> Result<Valu
         Kind::Double => return Err(unsupported("double")),
         Kind::Bytes => return Err(unsupported("bytes")),
     };
-    Ok(if field.is_list() {
+    let mut schema = if field.is_list() {
         json!({ "type": "array", "items": single })
     } else {
         single
-    })
+    };
+    if naming == Naming::Serde && nullable(field) {
+        let kind = schema["type"].clone();
+        schema["type"] = json!([kind, "null"]);
+        if let Some(names) = schema.get_mut("enum").and_then(Value::as_array_mut) {
+            names.push(Value::Null);
+        }
+    }
+    Ok(schema)
 }

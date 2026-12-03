@@ -11,6 +11,7 @@ pub mod ctrf;
 pub mod digest;
 pub mod facts;
 pub mod field;
+pub mod frontmatter;
 pub mod glossary;
 pub mod hosting;
 pub mod ids;
@@ -37,6 +38,7 @@ pub mod vcs;
 pub mod work;
 
 pub use artefact::ArtefactKind;
+pub use frontmatter::{Frontmatter, FrontmatterError, Header, NoData};
 pub use question::{
     Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
     Reference, ReferenceKind,

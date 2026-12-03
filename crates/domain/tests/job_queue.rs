@@ -14,12 +14,12 @@ use mintswarm_domain::job::{
 };
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{
-    AssignSettings, Assigned, AttemptRecord, Coalesced, DEFAULT_ASSIGNMENT_TIMEOUT,
-    DEFAULT_BACKOFF_SECONDS, Edge, EdgeEnd, Expired, Expiry, Fenced, Holder, Job, JobQueue,
-    JobScope, Kind, LoggedOutcome, MoveReason, NewEdge, NewJob, NewJobScope, Retries,
-    RetryDecision, RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
+    AssignSettings, Assigned, AttemptFailure, AttemptRecord, Carry, Coalesced,
+    DEFAULT_ASSIGNMENT_TIMEOUT, DEFAULT_BACKOFF_SECONDS, Edge, EdgeEnd, Expired, Expiry, Fenced,
+    Holder, Job, JobQueue, JobScope, Kind, LoggedOutcome, MoveReason, NewEdge, NewJob, NewJobScope,
+    Retries, RetryDecision, RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const RETRIES: Retries = Retries {
     max_attempts: 3,
@@ -132,6 +132,30 @@ fn failed_is_ready_only_after_its_backoff() {
     assert_eq!(job.not_before, at(35));
     assert!(!job.ready(false, false, RETRIES, at(34)));
     assert!(job.ready(false, false, RETRIES, at(35)));
+}
+
+#[test]
+fn a_host_wait_longer_than_the_backoff_sets_not_before() {
+    let (mut job, _) = leased(0);
+    let decision = job
+        .fail_after(RETRIES, Some(Duration::from_secs(3600)), at(5))
+        .unwrap();
+    assert_eq!(
+        decision,
+        RetryDecision::Retry {
+            delay: Duration::from_secs(3600)
+        }
+    );
+    assert_eq!(job.attempts, 1);
+    assert_eq!(job.not_before, at(3605));
+}
+
+#[test]
+fn a_bare_outcome_is_a_failure_with_no_wait() {
+    let failure = AttemptFailure::from(AttemptOutcome::Throttled);
+    assert_eq!(failure.outcome, AttemptOutcome::Throttled);
+    assert_eq!(failure.retry_after, None);
+    assert_eq!(AttemptFailure::failed().outcome, AttemptOutcome::Failed);
 }
 
 #[test]
@@ -478,7 +502,7 @@ impl JobQueue for Primitives {
     async fn fail(
         &self,
         _: Fence,
-        _: AttemptOutcome,
+        _: impl Into<AttemptFailure> + Send,
         _: Value,
         _: Retries,
     ) -> Result<Fenced<RetryDecision>, Self::Error> {
@@ -542,17 +566,20 @@ fn only_the_service_jobs_may_lack_a_work_item() {
     assert_eq!(
         lacking,
         [
+            Kind::Job(JobKind::Evaluate),
             Kind::Job(JobKind::Sweep),
+            Kind::Job(JobKind::SweepCommit),
             Kind::Job(JobKind::Reconcile),
             Kind::Job(JobKind::Replan),
             Kind::Job(JobKind::PruneAttempts),
             Kind::Job(JobKind::GithubStatusPoll),
+            Kind::Job(JobKind::PruneJobLog),
         ]
     );
 }
 
 #[test]
-fn only_the_prune_and_the_status_poll_are_plane_wide() {
+fn only_the_prunes_and_the_status_poll_are_plane_wide() {
     let plane_wide: Vec<_> = JobKind::ALL
         .iter()
         .map(|kind| Kind::Job(*kind))
@@ -568,6 +595,7 @@ fn only_the_prune_and_the_status_poll_are_plane_wide() {
         [
             Kind::Job(JobKind::PruneAttempts),
             Kind::Job(JobKind::GithubStatusPoll),
+            Kind::Job(JobKind::PruneJobLog),
         ]
     );
     assert!(plane_wide.iter().all(|kind| kind.may_lack_work_item()));
@@ -618,6 +646,7 @@ fn successors_default_to_none() {
     assert!(none.jobs.is_empty());
     assert!(none.edges.is_empty());
     assert_eq!(none.repeat_after, None);
+    assert_eq!(none.carry, None);
 
     // A service job's successor, released at once and blocking an existing job.
     let reconcile = NewJob {
@@ -641,6 +670,70 @@ fn successors_default_to_none() {
             reason: BlockReason::Pipeline,
         }],
         repeat_after: None,
+        carry: None,
     };
     assert_ne!(successors, Successors::default());
+}
+
+#[test]
+fn a_live_edge_end_is_its_own_variant() {
+    let id = JobId("1".into());
+    assert_ne!(EdgeEnd::Live(id.clone()), EdgeEnd::Job(id));
+}
+
+fn carry(taken: Value, base: Value) -> Carry {
+    Carry { taken, base }
+}
+
+#[test]
+fn carry_keeps_the_keys_set_during_the_attempt() {
+    let rule = carry(json!({"sweep": {"id": "a"}}), json!({}));
+    assert_eq!(
+        rule.payload(&json!({"sweep": {"id": "a"}, "triggered": {"id": "b"}})),
+        json!({"triggered": {"id": "b"}})
+    );
+}
+
+#[test]
+fn carry_keeps_a_key_whose_value_changed() {
+    let rule = carry(json!({"triggered": {"id": "a"}}), json!({}));
+    assert_eq!(
+        rule.payload(&json!({"triggered": {"id": "b"}})),
+        json!({"triggered": {"id": "b"}})
+    );
+}
+
+#[test]
+fn carry_drops_the_unchanged_keys_and_gives_the_base() {
+    let base = json!({"triggered": {"repeat": true, "due": 60}});
+    let rule = carry(
+        json!({"triggered": {"id": "a"}, "pull": {"id": "c"}}),
+        base.clone(),
+    );
+    assert_eq!(
+        rule.payload(&json!({"triggered": {"id": "a"}, "pull": {"id": "c"}})),
+        base
+    );
+}
+
+#[test]
+fn carry_sets_new_values_over_the_base() {
+    let rule = carry(
+        json!({"label": {"id": "a"}}),
+        json!({"triggered": {"repeat": true}, "commit": "x"}),
+    );
+    assert_eq!(
+        rule.payload(&json!({"label": {"id": "a"}, "triggered": {"id": "b"}})),
+        json!({"triggered": {"id": "b"}, "commit": "x"})
+    );
+}
+
+#[test]
+fn carry_reads_a_non_object_as_no_keys() {
+    let rule = carry(Value::Null, json!({"a": 1}));
+    assert_eq!(rule.payload(&Value::Null), json!({"a": 1}));
+    assert_eq!(
+        carry(Value::Null, Value::Null).payload(&json!({"b": 2})),
+        json!({"b": 2})
+    );
 }

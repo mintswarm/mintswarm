@@ -13,12 +13,13 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::assignment::{self, Candidate, StatsTable, capacity_key};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
+use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor, InteractionKind, JobStatus};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{
-    AssignSettings, Assigned, AttemptRecord, Coalesced, Edge, EdgeEnd, Expired, Expiry, Fenced,
-    Holder, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob, NewJobScope, Retries,
-    RetryDecision, RetrySettings, Successors, TakeFilter, Taken,
+    AssignSettings, Assigned, AttemptFailure, AttemptRecord, Coalesced, Edge, EdgeEnd, Expired,
+    Expiry, Fenced, Holder, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob, NewJobScope,
+    Retries, RetryDecision, RetrySettings, Successors, TakeFilter, Taken,
 };
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
@@ -200,9 +201,10 @@ impl PgJobQueue {
         get(&row, 0)
     }
 
-    /// Succeeds once the database holds the queue's schema, plane-wide jobs and the
-    /// `20261204000000_github_status` migration's tables included, and fails with
-    /// [`PgJobQueueError::NotMigrated`] before that.
+    /// Succeeds once the database holds the queue's schema, plane-wide jobs, the tables of the
+    /// `20261204000000_github_status` and `20261206000000_job_log` migrations, and the
+    /// `evaluate` and `sweep_commit` service kinds of `20261207000000_evaluate_jobs` included,
+    /// and fails with [`PgJobQueueError::NotMigrated`] before that.
     pub async fn schema_ready(&self) -> Result<(), PgJobQueueError> {
         let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
         let row = object.query_one(sql::SCHEMA_READY, &[]).await.map_err(pg)?;
@@ -254,6 +256,96 @@ impl PgJobQueue {
             row.map(|row| get::<i64>(&row, 0).map(job_id)).transpose()
         })
         .await
+    }
+
+    /// Re-opens every job of `kind` that `retries` reads as exhausted, as
+    /// [`PgJobQueue::repeat_exhausted`] does for one key, and returns their ids. Leased and
+    /// cancelled jobs are left alone. This keeps a project's service jobs, which no escalation
+    /// can be raised for, running.
+    pub async fn repeat_exhausted_kind(
+        &self,
+        kind: Kind,
+        retries: Retries,
+        after: Duration,
+    ) -> Result<Vec<JobId>, PgJobQueueError> {
+        let max_attempts = i64::from(retries.max_attempts);
+        self.locked(async |tx| {
+            tx.query(
+                sql::REPEAT_EXHAUSTED_KIND,
+                &[&kind.as_str(), &max_attempts, &seconds(after)],
+            )
+            .await?
+            .iter()
+            .map(|row| get::<i64>(row, 0).map(job_id))
+            .collect()
+        })
+        .await
+    }
+
+    /// Begins a [`LockedTx`] with the queue's lock wait and idle limit, for a caller that writes
+    /// the queue and another store under the lock in one transaction and ends it with
+    /// [`LockedTx::finish`].
+    pub(crate) async fn begin_locked(&self) -> Result<LockedTx, PgJobQueueError> {
+        Ok(LockedTx::begin(&self.pool, &self.bounds).await?)
+    }
+
+    /// [`JobQueue::coalesce`] in the caller's locked transaction `tx`, whose end writes it: no
+    /// lock or notification of its own.
+    pub(crate) async fn coalesce_in(
+        tx: &LockedTx,
+        job: NewJob,
+    ) -> Result<Coalesced, PgJobQueueError> {
+        let Some(key) = job.coalesce_key.clone() else {
+            return Err(PgJobQueueError::NoCoalesceKey(job.kind));
+        };
+        let payload = json_text(&job.payload);
+        let Some(row) = tx.query_opt(sql::COALESCE_FIND, &[&key]).await? else {
+            let ids = insert_in(tx, vec![job], Vec::new()).await?;
+            let id = ids
+                .into_iter()
+                .next()
+                .ok_or_else(|| PgJobQueueError::OutOfRange("an insert gave no id".to_owned()))?;
+            return Ok(Coalesced::Inserted(id));
+        };
+        let held_key: i64 = get(&row, 0)?;
+        let held = rows::kind(&get::<String>(&row, 1)?)?;
+        if held != job.kind {
+            return Err(PgJobQueueError::CoalesceKind { key, held });
+        }
+        let id = job_id(held_key);
+        let status = rows::status(&get::<String>(&row, 2)?)?;
+        if status == JobStatus::Cancelled {
+            return Ok(Coalesced::Unchanged(id));
+        }
+        tx.execute(
+            sql::COALESCE_MERGE,
+            &[&held_key, &payload, &seconds(job.delay)],
+        )
+        .await?;
+        Ok(if status == JobStatus::Leased {
+            Coalesced::Rerun(id)
+        } else {
+            Coalesced::Merged(id)
+        })
+    }
+
+    /// Whether the number of `key` has a work item on the queue, read in the caller's locked
+    /// transaction `tx`. A work item has a project and a number but no repository, so the
+    /// answer is true only when `key`'s repository is `own`, the repository whose issues the
+    /// project tracks, compared in ASCII lower case.
+    pub(crate) async fn has_work_item_in(
+        tx: &LockedTx,
+        key: &ItemKey,
+        own: &str,
+    ) -> Result<bool, PgJobQueueError> {
+        if !key.repository().eq_ignore_ascii_case(own) {
+            return Ok(false);
+        }
+        let issue = to_bigint(key.issue().0, "issue")?;
+        let row = tx
+            .query_one(sql::HAS_WORK_ITEM, &[&key.project().0, &issue])
+            .await?;
+        get(&row, 0)
     }
 
     /// Runs `body` in one [`LockedTx`]: the prologue, the lock as the first statement that
@@ -354,14 +446,34 @@ async fn insert_in(
             })?;
         keys.push(get::<i64>(&row, 0)?);
     }
-    let end = |end: &EdgeEnd| match end {
-        EdgeEnd::Job(id) => job_key(id),
-        EdgeEnd::New(index) => Ok(keys[*index]),
-    };
     for edge in &edges {
-        link_in(tx, end(&edge.blocked)?, end(&edge.blocker)?, edge.reason).await?;
+        let (Some(blocked), Some(blocker)) = (
+            edge_end(tx, &keys, &edge.blocked).await?,
+            edge_end(tx, &keys, &edge.blocker).await?,
+        ) else {
+            continue;
+        };
+        link_in(tx, blocked, blocker, edge.reason).await?;
     }
     Ok(keys.into_iter().map(job_id).collect())
+}
+
+/// The key of an edge's end, with `keys` the call's new jobs, or `None` for an
+/// [`EdgeEnd::Live`] end whose job is absent, read in the open transaction.
+async fn edge_end(
+    tx: &LockedTx,
+    keys: &[i64],
+    end: &EdgeEnd,
+) -> Result<Option<i64>, PgJobQueueError> {
+    match end {
+        EdgeEnd::Job(id) => job_key(id).map(Some),
+        EdgeEnd::New(index) => Ok(Some(keys[*index])),
+        EdgeEnd::Live(id) => {
+            let key = job_key(id)?;
+            let row = tx.query_one(sql::JOB_EXISTS, &[&key]).await?;
+            Ok(get::<bool>(&row, 0)?.then_some(key))
+        }
+    }
 }
 
 /// Adds the edge "`blocked` blocked by `blocker`" in the open transaction, refusing a cycle.
@@ -701,37 +813,11 @@ impl JobQueue for PgJobQueue {
     }
 
     async fn coalesce(&self, job: NewJob) -> Result<Coalesced, PgJobQueueError> {
-        let Some(key) = job.coalesce_key.clone() else {
+        if job.coalesce_key.is_none() {
             return Err(PgJobQueueError::NoCoalesceKey(job.kind));
-        };
-        let payload = json_text(&job.payload);
-        self.locked(async |tx| {
-            let Some(row) = tx.query_opt(sql::COALESCE_FIND, &[&key]).await? else {
-                let ids = insert_in(tx, vec![job], Vec::new()).await?;
-                let id = ids.into_iter().next().ok_or_else(|| {
-                    PgJobQueueError::OutOfRange("an insert gave no id".to_owned())
-                })?;
-                return Ok(Coalesced::Inserted(id));
-            };
-            let held_key: i64 = get(&row, 0)?;
-            let held = rows::kind(&get::<String>(&row, 1)?)?;
-            if held != job.kind {
-                return Err(PgJobQueueError::CoalesceKind { key, held });
-            }
-            let id = job_id(held_key);
-            let status = rows::status(&get::<String>(&row, 2)?)?;
-            if status == JobStatus::Cancelled {
-                return Ok(Coalesced::Unchanged(id));
-            }
-            tx.execute(sql::COALESCE_MERGE, &[&held_key, &payload])
-                .await?;
-            Ok(if status == JobStatus::Leased {
-                Coalesced::Rerun(id)
-            } else {
-                Coalesced::Merged(id)
-            })
-        })
-        .await
+        }
+        self.locked(async |tx| Self::coalesce_in(tx, job).await)
+            .await
     }
 
     async fn link(&self, edge: Edge) -> Result<(), PgJobQueueError> {
@@ -837,15 +923,25 @@ impl JobQueue for PgJobQueue {
                 return Ok(Fenced::Stale);
             };
             let ids = insert_in(tx, successors.jobs, successors.edges).await?;
-            match successors.repeat_after {
+            let reopened = match successors.repeat_after {
                 _ if job.rerun => {
                     tx.execute(sql::RERUN, &[&job.key]).await?;
+                    true
                 }
                 Some(delay) => {
                     tx.execute(sql::REPEAT, &[&job.key, &seconds(delay)])
                         .await?;
+                    true
                 }
-                None => delete_in(tx, &[job.key]).await?,
+                None => {
+                    delete_in(tx, &[job.key]).await?;
+                    false
+                }
+            };
+            if reopened && let Some(carry) = &successors.carry {
+                let base = json_text(&carry.base);
+                let taken = json_text(&carry.taken);
+                tx.execute(sql::CARRY, &[&job.key, &base, &taken]).await?;
             }
             log_ended_in(tx, &job, &fence, outcome, &usage).await?;
             Ok(Fenced::Accepted(ids))
@@ -856,15 +952,19 @@ impl JobQueue for PgJobQueue {
     async fn fail(
         &self,
         fence: Fence,
-        outcome: AttemptOutcome,
+        outcome: impl Into<AttemptFailure> + Send,
         usage: Value,
         retries: Retries,
     ) -> Result<Fenced<RetryDecision>, PgJobQueueError> {
+        let AttemptFailure {
+            outcome,
+            retry_after,
+        } = outcome.into();
         self.locked(async |tx| {
             let Some(job) = fenced_in(tx, &fence).await? else {
                 return Ok(Fenced::Stale);
             };
-            let decision = retries.decide(job.attempts.saturating_add(1));
+            let decision = retries.decide_after(job.attempts.saturating_add(1), retry_after);
             match decision {
                 RetryDecision::Retry { delay } => {
                     tx.execute(sql::FAIL_RETRY, &[&job.key, &seconds(delay)])

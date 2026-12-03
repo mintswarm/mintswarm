@@ -147,7 +147,8 @@ named_enum! {
         AwaitClosed => "await_closed",
         /// An external job, completed when its PR is observed merged.
         AwaitMerged => "await_merged",
-        /// A service job: one evaluation of a tracker number, at most one per number.
+        /// A per-number service job, which has no work item: one evaluation of a tracker number,
+        /// at most one per number under `evaluate:<project>:<number>`.
         Evaluate => "evaluate",
         /// A service job: one idempotent action with I/O, such as a tracker write.
         Effect => "effect",
@@ -156,10 +157,11 @@ named_enum! {
         /// A per-project service job, which has no work item: plans one evaluation per listed
         /// issue of a project.
         Sweep => "sweep",
-        /// A service job: stores a sweep's checkpoint once every evaluation of it has completed.
+        /// A per-project service job, which has no work item: stores a sweep's checkpoint once
+        /// every evaluation it planned has completed.
         SweepCommit => "sweep_commit",
-        /// A per-number service job, which has no work item: brings a tracker number's work
-        /// items and jobs in line with the tracker (#831).
+        /// A per-number service job, which has no work item: re-reads a tracker number into the
+        /// work-item DAG and enqueues the `replan` jobs the change calls for (#831).
         Reconcile => "reconcile",
         /// A per-number service job, which has no work item: plans a tracker number's jobs again
         /// (#831).
@@ -170,6 +172,9 @@ named_enum! {
         /// A plane-wide service job, which has neither a work item nor a project: reads
         /// GitHub's status page into the store, then plans itself again.
         GithubStatusPoll => "github_status_poll",
+        /// A plane-wide service job, which has neither a work item nor a project: folds each
+        /// attempt's old job-log events into one summary row, then plans itself again.
+        PruneJobLog => "prune_job_log",
     }
 }
 
@@ -288,7 +293,8 @@ named_enum! {
     /// Why one job blocks another: the reason of a blocking edge.
     pub enum BlockReason {
         /// Order inside one work item, including a work item's `release` waiting on every other
-        /// job of its own, and an `evaluate` waiting on the `interpret` jobs of its number.
+        /// job of its own, an `evaluate` waiting on the `interpret` jobs of its number, and a
+        /// `sweep_commit` waiting on the `evaluate` jobs its sweep planned.
         Pipeline => "pipeline",
         /// A tracker dependency: this item's entry job waits on the blocker item's `release`.
         BlockedBy => "blocked_by",
@@ -566,7 +572,11 @@ impl AttemptOutcome {
         }
     }
 
-    /// Whether the outcome is counted against [`ATTEMPT_CAP`]: only the failures that retry.
+    /// Whether the outcome raises the stage's `attempt_failed` event and counts against
+    /// [`ATTEMPT_CAP`] in the stage table: only the failures that retry.
+    ///
+    /// It is the stage table's rule. The job queue's `fail` counts every failure it is given
+    /// against `max_attempts`, `throttled` included.
     pub const fn counts_as_attempt(self) -> bool {
         matches!(
             self,
