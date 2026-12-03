@@ -153,6 +153,11 @@ struct WebhooksArgs {
 /// The `check` options: at least one file, each checked by its own rule.
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("files").required(true).multiple(true)))]
+#[command(group(
+    ArgGroup::new("schemas")
+        .args(["stage_result_schema", "frontmatter_schemas"])
+        .multiple(true)
+))]
 struct CheckArgs {
     /// A repository config, whose state names the state rule must settle
     #[arg(long, value_name = "FILE", group = "files")]
@@ -169,11 +174,16 @@ struct CheckArgs {
     /// The stage-result schema, which must be the one the descriptors generate
     #[arg(long, value_name = "FILE", group = "files")]
     stage_result_schema: Option<PathBuf>,
-    /// Write the stage-result schema to its file, creating its directories, instead of checking
-    /// it; checks nothing else
+    /// The frontmatter schema directory, whose `<kind>.schema.json` files must be the ones the
+    /// descriptors generate, and no others
+    #[arg(long, value_name = "DIR", group = "files")]
+    frontmatter_schemas: Option<PathBuf>,
+    /// Write the stage-result schema to its file and the frontmatter schemas into their
+    /// directory, creating directories and removing stray `*.schema.json`, instead of checking
+    /// them; checks nothing else
     #[arg(
         long,
-        requires = "stage_result_schema",
+        requires = "schemas",
         conflicts_with_all = ["config", "keeper_manifest", "authentication", "metrics"]
     )]
     write: bool,
@@ -480,6 +490,7 @@ fn run_check(args: CheckArgs) -> ExitCode {
         authentication: args.authentication,
         metrics: args.metrics,
         stage_result_schema: args.stage_result_schema,
+        frontmatter_schemas: args.frontmatter_schemas,
     };
     match check::run(&paths, args.write) {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,

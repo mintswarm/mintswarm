@@ -1,12 +1,12 @@
 //! Runs `mintswarm-server check` on fixtures written into a temporary directory: each of the
-//! five checks passing, each broken in turn, `--write`, and the inputs it cannot use.
+//! six checks passing, each broken in turn, `--write`, and the inputs it cannot use.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use mintswarm_config::test_fixtures::REPO_CONFIG;
-use mintswarm_proto::schema::stage_result_schema;
+use mintswarm_proto::schema::{frontmatter_schemas, stage_result_schema};
 use mintswarm_server::check::{
     ACTION_KIND_HEADER, CODEC_LINK, CONTRACT_NAMES, JOURNAL_HEADING, SECTION_12, auth_methods,
 };
@@ -24,7 +24,7 @@ const UNUSABLE: i32 = 2;
 /// The golden journal line of the `pr_merged` example.
 const PR_MERGED: &str = r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"mintswarm-session"}},{"key":"service.version","value":{"stringValue":"0.1.0"}},{"key":"service.instance.id","value":{"stringValue":"00000000-0000-4000-8000-000000000001"}},{"key":"host.name","value":{"stringValue":"host.example"}}]},"scopeLogs":[{"logRecords":[{"attributes":[{"key":"mintswarm.item.tracker","value":{"stringValue":"github.com"}},{"key":"mintswarm.item.repository","value":{"stringValue":"mintswarm/mintswarm"}},{"key":"mintswarm.item.number","value":{"intValue":"412"}},{"key":"mintswarm.item.kind","value":{"stringValue":"implementation"}},{"key":"mintswarm.item.components","value":{"arrayValue":{"values":[{"stringValue":"domain"},{"stringValue":"api"}]}}},{"key":"mintswarm.fact.id","value":{"stringValue":"db63123d3cce46e88f34b2ad5b9da373"}},{"key":"mintswarm.provenance","value":{"stringValue":"live"}},{"key":"mintswarm.provenance.source","value":{"stringValue":"session"}},{"key":"mintswarm.pr.number","value":{"intValue":"531"}},{"key":"mintswarm.pr.authored_by","value":{"stringValue":"factory"}}],"eventName":"mintswarm.pr.merged","spanId":"37918123b9c931f3","timeUnixNano":"1764151200000000000","traceId":"fb343d9dee5c0c0dde897ba9e839efff"}],"schemaUrl":"https://opentelemetry.io/schemas/1.40.0","scope":{"name":"mintswarm.facts","version":"1"}}]}]}"#;
 
-/// The five inputs, each passing unless a test replaces it.
+/// The six inputs, each passing unless a test replaces it.
 struct Fixtures {
     dir: TempDir,
 }
@@ -42,6 +42,10 @@ impl Fixtures {
             "schema.json",
             stage_result_schema().expect("the schema generates"),
         );
+        std::fs::create_dir(fixtures.path("frontmatter")).expect("the directory is created");
+        for schema in frontmatter_schemas().expect("the frontmatter schemas generate") {
+            fixtures.put(&format!("frontmatter/{}", schema.file_name), schema.text);
+        }
         fixtures
     }
 
@@ -53,7 +57,7 @@ impl Fixtures {
         std::fs::write(self.path(name), content).expect("the fixture writes");
     }
 
-    /// Runs the check with all five flags.
+    /// Runs the check with all six flags.
     fn run_all(&self) -> Output {
         let args = [
             ("--config", "config.yaml"),
@@ -61,6 +65,7 @@ impl Fixtures {
             ("--authentication", "authentication.md"),
             ("--metrics", "metrics.md"),
             ("--stage-result-schema", "schema.json"),
+            ("--frontmatter-schemas", "frontmatter"),
         ];
         let mut command = Command::new(BIN);
         command.arg("check");
@@ -218,6 +223,86 @@ fn write_creates_the_schema_which_then_passes() {
     assert!(output.stdout.is_empty());
 }
 
+/// The file names of the generated frontmatter schemas, sorted.
+fn frontmatter_names() -> Vec<String> {
+    let mut names: Vec<String> = frontmatter_schemas()
+        .expect("the frontmatter schemas generate")
+        .into_iter()
+        .map(|schema| schema.file_name)
+        .collect();
+    names.sort();
+    names
+}
+
+/// The file names in `dir`, sorted.
+fn listed(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("the directory reads")
+        .map(|entry| {
+            entry
+                .expect("a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_changed_frontmatter_schema_byte_is_a_finding() {
+    let fixtures = Fixtures::new();
+    let name = format!("frontmatter/{}", frontmatter_names()[0]);
+    let mut schema = std::fs::read(fixtures.path(&name)).expect("the schema reads");
+    let at = schema.len() / 2;
+    schema[at] = schema[at].wrapping_add(1);
+    fixtures.put(&name, schema);
+    assert_finding(&fixtures.run_all(), "frontmatter-schemas");
+}
+
+#[test]
+fn a_missing_frontmatter_schema_is_a_finding() {
+    let fixtures = Fixtures::new();
+    let name = format!("frontmatter/{}", frontmatter_names()[0]);
+    std::fs::remove_file(fixtures.path(&name)).expect("the schema is removed");
+    assert_finding(&fixtures.run_all(), "frontmatter-schemas");
+}
+
+#[test]
+fn a_stray_frontmatter_schema_is_a_finding() {
+    let fixtures = Fixtures::new();
+    fixtures.put("frontmatter/decision.schema.json", "{}\n");
+    assert_finding(&fixtures.run_all(), "frontmatter-schemas");
+}
+
+#[test]
+fn write_creates_the_frontmatter_schemas_which_then_pass() {
+    let dir = TempDir::new().expect("a temporary directory");
+    let schemas = dir.path().join("a/frontmatter");
+    std::fs::create_dir_all(&schemas).expect("the directory is created");
+    std::fs::write(schemas.join("stray.schema.json"), "{}\n").expect("the stray file writes");
+    std::fs::write(schemas.join("notes.txt"), "kept\n").expect("the other file writes");
+    let output = check(&[
+        "--frontmatter-schemas".as_ref(),
+        schemas.as_os_str(),
+        "--write".as_ref(),
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    let mut expected = frontmatter_names();
+    expected.push("notes.txt".to_owned());
+    expected.sort();
+    assert_eq!(listed(&schemas), expected);
+    for schema in frontmatter_schemas().expect("the frontmatter schemas generate") {
+        let written =
+            std::fs::read_to_string(schemas.join(&schema.file_name)).expect("the schema reads");
+        assert_eq!(written, schema.text);
+    }
+    let output = check(&["--frontmatter-schemas".as_ref(), schemas.as_os_str()]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+}
+
 fn assert_unusable(args: &[&std::ffi::OsStr]) {
     let output = check(args);
     assert_eq!(output.status.code(), Some(UNUSABLE), "{args:?}");
@@ -237,6 +322,14 @@ fn unusable_runs_exit_2() {
         schema.as_os_str(),
         "--config".as_ref(),
         config.as_os_str(),
+    ]);
+    let frontmatter = fixtures.path("frontmatter");
+    assert_unusable(&[
+        "--write".as_ref(),
+        "--frontmatter-schemas".as_ref(),
+        frontmatter.as_os_str(),
+        "--metrics".as_ref(),
+        fixtures.path("metrics.md").as_os_str(),
     ]);
     let missing = fixtures.path("missing.yaml");
     assert_unusable(&["--config".as_ref(), missing.as_os_str()]);
