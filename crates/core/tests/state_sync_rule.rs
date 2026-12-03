@@ -7,15 +7,15 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use mintswarm_config::test_fixtures::REPO_CONFIG;
-use mintswarm_config::{AWAITING_APPROVAL, BLOCKED, DONE, NONE, QUEUED, load_repo_config};
+use mintswarm_config::{
+    AWAITING_APPROVAL, BLOCKED, DONE, ESCALATED, NONE, QUEUED, load_repo_config,
+};
 use mintswarm_core::state_sync::rule::{
     BlockerChange, BlockerChangeKind, Cause, Decision, Facts, decide, open_blockers,
 };
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::Dependency;
 
-/// A configured value the pipeline sets with no constant of its own.
-const ESCALATED: &str = "escalated";
 /// A value a later config may add; the rule must treat it as active.
 const LATER_VALUE: &str = "a value added later";
 
@@ -313,7 +313,10 @@ fn rule_source_is_pure() {
         "PLANNING",
         "AWAITING_APPROVAL",
         "PLAN_APPROVED",
+        "IMPLEMENTING",
+        "IN_REVIEW",
         "AWAITING_MERGE",
+        "ESCALATED",
         "REQUIRED_OPTIONS",
     ] {
         assert!(!code.contains(constant), "rule.rs names {constant}");

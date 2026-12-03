@@ -1,42 +1,30 @@
 //! `tracker.state`: the `msw-state` values and the issue status each one maps to, design §5.2.
 //!
-//! The values live in `tracker.state.options` only. The eight names the pipeline itself sets
-//! are the constants here, the only Rust copy of any value; there is no enum of the values.
-//! [`TrackerField`] maps the field names `tool field` takes to the `tracker` blocks they write.
+//! The values live in `tracker.state.options` only. The required set is the ten values the
+//! state projection derives ([`mintswarm_domain::projection`]), whose constants are re-exported
+//! here as the only Rust copy of each name; a project may configure further values for its own
+//! tools. [`PLAN_APPROVED`] is not required and the projection never derives it; it stays for the
+//! approval write until #815. There is no enum of the values. [`TrackerField`] maps the field
+//! names `tool field` takes to the `tracker` blocks they write.
 
 use mintswarm_domain::field::{FieldRef, FieldSource};
+use mintswarm_domain::projection;
 use serde_json::Value;
 
 use crate::schema::{kind, known, mapping};
 use crate::{Error, Path};
 
-/// The value of an issue mintswarm has not touched.
-pub const NONE: &str = "none";
-/// The value of an issue waiting for a runner.
-pub const QUEUED: &str = "queued";
-/// The value of an issue waiting on another one.
-pub const BLOCKED: &str = "blocked";
-/// The value of an issue a runner is planning.
-pub const PLANNING: &str = "planning";
-/// The value of an issue whose plan waits for an approval.
-pub const AWAITING_APPROVAL: &str = "awaiting approval";
-/// The value of an issue whose plan is approved.
+pub use mintswarm_domain::projection::{
+    AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,
+    PLANNING, QUEUED,
+};
+
+/// The value the approval write sets on an issue whose plan is approved; not required, and
+/// never derived by the state projection.
 pub const PLAN_APPROVED: &str = "plan approved";
-/// The value of an issue whose pull request waits to be merged.
-pub const AWAITING_MERGE: &str = "awaiting merge";
-/// The value of an issue whose work has landed.
-pub const DONE: &str = "done";
-/// The names `tracker.state.options` must list, matched exactly, in lifecycle order.
-pub const REQUIRED_OPTIONS: [&str; 8] = [
-    NONE,
-    QUEUED,
-    BLOCKED,
-    PLANNING,
-    AWAITING_APPROVAL,
-    PLAN_APPROVED,
-    AWAITING_MERGE,
-    DONE,
-];
+/// The names `tracker.state.options` must list, matched exactly: the state projection's ten
+/// values, in lifecycle order.
+pub const REQUIRED_OPTIONS: [&str; 10] = projection::VALUES;
 
 /// `tracker.state.status`: whether setting a value also sets the issue status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,8 +107,9 @@ impl TrackerField {
     }
 }
 
-/// `tracker.state.options`, checked as `msw-state.py` `settings` checks it, in the same order,
-/// failing at the first error.
+/// `tracker.state.options`, with the same shape checks as `msw-state.py` `settings`, in the same
+/// order, failing at the first error, but with a different required set: the ten values of
+/// [`REQUIRED_OPTIONS`] here against the script's eight.
 pub(crate) fn check_options(value: Option<&Value>, path: &Path) -> Result<Vec<StateOption>, Error> {
     let items = match value {
         Some(Value::Array(items)) => items,

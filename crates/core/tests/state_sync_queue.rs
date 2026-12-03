@@ -61,8 +61,10 @@ fn settings() -> Settings {
         state: StateSettings {
             source: field_source(),
             status: StatusMode::Off,
+            // `target_of` still writes `plan approved`, which is not required.
             options: REQUIRED_OPTIONS
                 .iter()
+                .chain(&[mintswarm_config::PLAN_APPROVED])
                 .map(|name| StateOption {
                     name: (*name).to_owned(),
                     status: None,

@@ -78,7 +78,9 @@ fn config(modes: Modes) -> String {
       - {{ name: awaiting approval, status: In review }}
       - {{ name: plan approved, status: In progress }}
       - {{ name: implementing, status: In progress }}
+      - {{ name: in review, status: In review }}
       - {{ name: awaiting merge, status: In review }}
+      - {{ name: escalated, status: In review }}
       - {{ name: done, status: Done }}
   plan_verdict:
     source: field

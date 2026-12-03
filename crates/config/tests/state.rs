@@ -4,8 +4,8 @@
 #![cfg(test)]
 
 use mintswarm_config::{
-    AWAITING_APPROVAL, AWAITING_MERGE, PLAN_APPROVED, PLANNING, REQUIRED_OPTIONS, RepoConfig,
-    StateOption, StatusMode, TrackerField, load_repo_config,
+    AWAITING_APPROVAL, AWAITING_MERGE, ESCALATED, IMPLEMENTING, IN_REVIEW, PLANNING,
+    REQUIRED_OPTIONS, RepoConfig, StateOption, StatusMode, TrackerField, load_repo_config,
 };
 use mintswarm_domain::field::FieldSource;
 use serde_json::{Value, json};
@@ -29,7 +29,7 @@ fn state(config: &mut Value) -> &mut serde_json::Map<String, Value> {
         .expect("tracker.state is a mapping")
 }
 
-/// The real config with `options` set to the eight required names, then `extra` appended.
+/// The real config with `options` set to the ten required names, then `extra` appended.
 fn with_options(extra: Value) -> Result<RepoConfig, mintswarm_config::Error> {
     variant(|c| {
         let mut options = vec![
@@ -38,8 +38,10 @@ fn with_options(extra: Value) -> Result<RepoConfig, mintswarm_config::Error> {
             json!({"name": "blocked", "status": "Todo"}),
             json!({"name": "planning", "status": "In progress"}),
             json!({"name": "awaiting approval", "status": "In review"}),
-            json!({"name": "plan approved", "status": "In progress"}),
+            json!({"name": "implementing", "status": "In progress"}),
+            json!({"name": "in review", "status": "In review"}),
             json!({"name": "awaiting merge", "status": "In review"}),
+            json!({"name": "escalated", "status": "In review"}),
             json!({"name": "done", "status": "Done"}),
         ];
         options.extend(extra.as_array().expect("a list").iter().cloned());
@@ -120,11 +122,34 @@ fn the_required_names() {
             "blocked",
             "planning",
             "awaiting approval",
-            "plan approved",
+            "implementing",
+            "in review",
             "awaiting merge",
+            "escalated",
             "done"
         ]
     );
+}
+
+#[test]
+fn exactly_the_ten_required_names_load() {
+    let config = with_options(json!([])).expect("the ten load");
+    let settings = config.state().expect("tracker.state is present");
+    let names: Vec<&str> = settings.options.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, REQUIRED_OPTIONS);
+}
+
+#[test]
+fn values_outside_the_ten_load() {
+    let config = with_options(json!([
+        {"name": "plan approved", "status": "In progress"},
+        {"name": "parked"}
+    ]))
+    .expect("the ten with extras load");
+    let settings = config.state().expect("tracker.state is present");
+    assert_eq!(settings.options.len(), 12);
+    assert!(settings.option("plan approved").is_some());
+    assert!(settings.option("parked").is_some());
 }
 
 #[test]
@@ -134,37 +159,37 @@ fn bad_options_are_rejected_at_their_path() {
         (
             "exact duplicate",
             json!([{"name": "parked"}, {"name": "parked"}]),
-            format!("{options}[9].name"),
+            format!("{options}[11].name"),
         ),
         (
             "duplicate in another case",
             json!([{"name": "parked"}, {"name": "PARKED"}]),
-            format!("{options}[9].name"),
+            format!("{options}[11].name"),
         ),
         (
             "empty name",
             json!([{"name": ""}]),
-            format!("{options}[8].name"),
+            format!("{options}[10].name"),
         ),
         (
             "blank name",
             json!([{"name": " \t"}]),
-            format!("{options}[8].name"),
+            format!("{options}[10].name"),
         ),
         (
             "number status",
             json!([{"name": "parked", "status": 1}]),
-            format!("{options}[8].status"),
+            format!("{options}[10].status"),
         ),
         (
             "null status",
             json!([{"name": "parked", "status": null}]),
-            format!("{options}[8].status"),
+            format!("{options}[10].status"),
         ),
         (
             "list status",
             json!([{"name": "parked", "status": ["Todo"]}]),
-            format!("{options}[8].status"),
+            format!("{options}[10].status"),
         ),
     ];
     for (label, extra, path) in cases {
@@ -190,7 +215,14 @@ fn each_required_name_is_needed() {
 
 #[test]
 fn approval_states_are_required() {
-    let approval = [AWAITING_APPROVAL, PLAN_APPROVED, PLANNING, AWAITING_MERGE];
+    let approval = [
+        AWAITING_APPROVAL,
+        PLANNING,
+        IMPLEMENTING,
+        IN_REVIEW,
+        AWAITING_MERGE,
+        ESCALATED,
+    ];
     for required in approval {
         let error = variant(|c| {
             let options = state(c)["options"].as_array_mut().expect("a list");
@@ -204,7 +236,7 @@ fn approval_states_are_required() {
         let options = state(c)["options"].as_array_mut().expect("a list");
         options.retain(|o| !approval.iter().any(|name| o["name"] == *name));
     })
-    .expect_err("all four missing");
+    .expect_err("all six missing");
     assert_eq!(error.path(), "tracker.state.options", "{error}");
     for required in approval {
         assert!(error.message().contains(required), "{required}: {error}");

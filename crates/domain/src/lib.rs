@@ -23,6 +23,7 @@ pub mod plane;
 pub mod priority;
 pub mod probe;
 pub mod project;
+pub mod projection;
 pub mod question;
 pub mod queue;
 pub mod records;

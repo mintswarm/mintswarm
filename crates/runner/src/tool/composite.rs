@@ -14,7 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use mintswarm_config::load_repo_config;
+use mintswarm_config::{IN_REVIEW, load_repo_config};
 use mintswarm_domain::ctrf::{REPORT_PATH, Report, Status};
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::records::RoundKind;
@@ -51,8 +51,6 @@ pub(crate) const GATES_JSON: &str = ".mintswarm/job/inputs/gates.json";
 pub(crate) const DIFF_PATCH: &str = ".mintswarm/job/inputs/diff.patch";
 /// The gates summary the kept round carries.
 const GATES_MD: &str = ".mintswarm/job/outputs/gates.md";
-/// The state value a completed run sets.
-pub(crate) const IN_REVIEW: &str = "in review";
 
 /// At most this many paths are named per refusal.
 const SHOWN: usize = 10;
