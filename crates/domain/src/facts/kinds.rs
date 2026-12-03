@@ -40,6 +40,8 @@ attributes! {
             provenance: Provenance,
             run: Run,
             model: Model,
+            /// The sum over the run's turns.
+            tokens: Tokens,
             result: StageResult,
         }
         fields {

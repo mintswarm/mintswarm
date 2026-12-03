@@ -1638,6 +1638,10 @@ mod tests {
         for (key, value) in [
             ("gen_ai.provider.name", json!("anthropic")),
             ("gen_ai.request.model", json!("claude-opus-4")),
+            ("gen_ai.usage.input_tokens", json!(170)),
+            ("gen_ai.usage.output_tokens", json!(20)),
+            ("gen_ai.usage.cache_read.input_tokens", json!(60)),
+            ("gen_ai.usage.cache_creation.input_tokens", json!(10)),
             ("gen_ai.operation.name", json!("invoke_agent")),
             ("gen_ai.agent.name", json!("msw-implement")),
             ("mintswarm.outcome.status", json!("complete")),
