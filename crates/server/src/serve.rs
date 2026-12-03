@@ -12,7 +12,8 @@
 //! trusted authors from its work branch through the keeper App; until a project's read
 //! succeeds, its senders are SELF-only. [`spawn_executor`] waits for the job queue and then
 //! runs the instance's plane executor, on standbys and the leader alike, which prunes the
-//! attempt log and polls GitHub's status page.
+//! attempt log and polls GitHub's status page, and the instance's assigner loop, which assigns
+//! runner jobs to runners.
 //!
 //! A stop shuts the health and webhook server down within [`Limits::stop_deadline`], closes
 //! the receiver's queue, and gives the host task one more [`Limits::stop_deadline`], plus
@@ -32,7 +33,8 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
-use mintswarm_config::{GithubStatusSettings, PlaneConfig, ProjectEntry, Trust};
+use mintswarm_config::{GithubStatusSettings, PlaneConfig, ProjectEntry, QueueSettings, Trust};
+use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::prune::PruneAttempts;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
@@ -45,7 +47,7 @@ use mintswarm_core::watch::{
     serve_grpc, trust_loop,
 };
 use mintswarm_domain::job::JobKind;
-use mintswarm_domain::queue::{Kind, RetrySettings};
+use mintswarm_domain::queue::{AssignSettings, Kind, RetrySettings};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
@@ -204,6 +206,13 @@ pub enum Report {
         /// The error, or a failed job's outcome and retry decision.
         detail: Option<String>,
     },
+    /// The assigner loop reported an event.
+    Assigner {
+        /// What happened: `queue_failed`, `listen_failed` or `assigned`.
+        event: &'static str,
+        /// The error, or what a pass changed.
+        detail: String,
+    },
 }
 
 impl Report {
@@ -248,6 +257,38 @@ impl Report {
             ExecutorReport::Exhausted(job) => event("exhausted", None, Some(job), None),
         }
     }
+
+    /// The serve report of the assigner's `report`.
+    pub fn assigner(report: &AssignerReport<'_>) -> Self {
+        match report {
+            AssignerReport::QueueFailed(error) => Self::Assigner {
+                event: "queue_failed",
+                detail: chain(*error),
+            },
+            AssignerReport::ListenFailed(error) => Self::Assigner {
+                event: "listen_failed",
+                detail: chain(*error),
+            },
+            AssignerReport::Assigned(assigned) => Self::Assigner {
+                event: "assigned",
+                detail: format!(
+                    "{} assigned, {} moved, {} capacity raised, {} capacity deleted",
+                    assigned
+                        .assigned
+                        .iter()
+                        .filter(|job| job.moved.is_none())
+                        .count(),
+                    assigned
+                        .assigned
+                        .iter()
+                        .filter(|job| job.moved.is_some())
+                        .count(),
+                    assigned.capacity_raised.len(),
+                    assigned.capacity_deleted.len(),
+                ),
+            },
+        }
+    }
 }
 
 /// A lost delivery's line.
@@ -279,6 +320,14 @@ struct ExecutorLine<'a> {
     job: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<&'a str>,
+}
+
+/// An assigner line.
+#[derive(Serialize)]
+struct AssignerLine<'a> {
+    at: String,
+    assigner: &'static str,
+    detail: &'a str,
 }
 
 /// A job queue line.
@@ -378,6 +427,11 @@ impl Report {
                 step: *step,
                 job: job.as_deref(),
                 detail: detail.as_deref(),
+            }),
+            Self::Assigner { event, detail } => serde_json::to_string(&AssignerLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                assigner: event,
+                detail,
             }),
         };
         line.expect("a struct of strings always serialises")
@@ -740,18 +794,36 @@ pub fn spawn_trust(
 /// [`PlaneExecutor`] with the `prune_attempts` handler and the `github_status_poll` handler,
 /// which reads the status page with `status_page` into the queue's database every
 /// `github_status.interval`, plans both repeating jobs, and uses the default retry settings and
-/// the default timings, listening on `database`. Dropping the returned set aborts the task and,
-/// with it, the executor.
+/// the default timings, listening on `database`. Beside it, it runs the instance's [`Assigner`]
+/// every [`ASSIGN_TICK`] and on each notification, with `queue.assignment_timeout`, the
+/// default timings' lease as the liveness window and the default retry settings. Dropping the
+/// returned set aborts the task and, with it, the executor and the assigner.
 pub fn spawn_executor(
     open: impl Future<Output = PgJobQueue> + Send + 'static,
     database: plane::Config,
     github_status: GithubStatusSettings,
+    queue_settings: QueueSettings,
     status_page: StatusPageClient,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> JoinSet<()> {
+    let report = Arc::new(report);
     let mut task = JoinSet::new();
     task.spawn(async move {
         let queue = open.await;
+        let _assigner = Assigner::start(
+            queue.clone(),
+            database.clone(),
+            AssignSettings {
+                assignment_timeout: queue_settings.assignment_timeout,
+                liveness: Timings::default().lease,
+                retries: RetrySettings::default(),
+            },
+            ASSIGN_TICK,
+            {
+                let report = Arc::clone(&report);
+                move |event: &AssignerReport<'_>| report(&Report::assigner(event))
+            },
+        );
         let mut handlers = Handlers::new();
         handlers.insert(
             Kind::Job(JobKind::PruneAttempts),
@@ -793,7 +865,8 @@ pub fn spawn_executor(
 ///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
 /// [`GITHUB_API`], and the plane executor with [`spawn_executor`] once the job queue opens, which
-/// prunes the attempt log and polls GitHub's status page, and holds both until it returns.
+/// prunes the attempt log and polls GitHub's status page, beside the assigner loop under
+/// `config.queue`, and holds them until it returns.
 ///
 /// A stop at any point returns `Ok` once the servers and the host task have stopped, within
 /// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`]. An error from the start, the server or
@@ -855,6 +928,7 @@ pub async fn run(
         open_queue,
         database.clone(),
         config.github_status.clone(),
+        config.queue.clone(),
         status_page,
         write_report,
     );
@@ -1309,11 +1383,12 @@ mod tests {
     }
 
     #[test]
-    fn each_executor_and_queue_report_is_one_json_line_with_its_keys() {
+    fn each_executor_assigner_and_queue_report_is_one_json_line_with_its_keys() {
+        use mintswarm_core::assigner::AssignerReport;
         use mintswarm_core::executor::{ExecutorReport, Step};
-        use mintswarm_domain::ids::JobId;
+        use mintswarm_domain::ids::{JobId, RunnerId};
         use mintswarm_domain::job::AttemptOutcome;
-        use mintswarm_domain::queue::RetryDecision;
+        use mintswarm_domain::queue::{Assigned, AssignedJob, MoveReason, RetryDecision};
 
         let job = JobId("7".to_owned());
         let cases = [
@@ -1343,6 +1418,28 @@ mod tests {
                     decision: RetryDecision::Escalate,
                 }),
                 serde_json::json!({ "executor": "failed", "job": "7", "detail": "failed: Escalate" }),
+            ),
+            (
+                Report::assigner(&AssignerReport::Assigned(&Assigned {
+                    assigned: vec![
+                        AssignedJob {
+                            job: job.clone(),
+                            runner: RunnerId("a".to_owned()),
+                            moved: None,
+                        },
+                        AssignedJob {
+                            job: JobId("8".to_owned()),
+                            runner: RunnerId("b".to_owned()),
+                            moved: Some((RunnerId("a".to_owned()), MoveReason::Timeout)),
+                        },
+                    ],
+                    capacity_raised: vec![JobId("9".to_owned())],
+                    capacity_deleted: vec![],
+                })),
+                serde_json::json!({
+                    "assigner": "assigned",
+                    "detail": "1 assigned, 1 moved, 1 capacity raised, 0 capacity deleted",
+                }),
             ),
         ];
         for (report, expected) in cases {

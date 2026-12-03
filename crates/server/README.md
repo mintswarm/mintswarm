@@ -21,6 +21,10 @@ mintswarm-server serve --config mintswarm.yaml
 
 Beside these steps, once the leader's migrations have made the job queue's tables, every instance runs the plane executor, which plans and runs the attempt-log prune and the GitHub status poll. The poll reads `github_status.endpoint` every `github_status.interval` and records each GitHub component's state, and the outages it finds, in Postgres.
 
+Every instance also runs the assigner loop, which gives each ready runner job to a runner that fits it, on each job-queue notification and every 10 seconds (see "Assignment" in [the job queue](../../docs/architecture/job-queue.md#assignment)). An assignment its runner has not claimed within `queue.assignment_timeout` moves to another fitting runner. A job no runner fits gets one `capacity` job on the attention list. No runner stream is served yet, so until one is, every planned runner job gets one. A pass that changed something, a failed pass and a failed notification connection are each one JSON line on stderr, such as `{"at":"…","assigner":"assigned","detail":"1 assigned, 0 moved, 0 capacity raised, 0 capacity deleted"}`.
+
+The plane's database must be Postgres 16 or later: the assigner reads runner-supplied times only after checking them with `pg_input_is_valid`, which Postgres 16 added.
+
 Only one instance leads at a time. A second `serve` against the same database is a standby: it tries for the lock every second and answers `/readyz` with `503` until the leader's database session ends, then takes over and goes through steps 6 to 8. A standby still takes part in steps 3 and 4: it receives webhooks, and ingests and serves the watch once the leader's migrations have made the watch log's tables. Until they exist, verified deliveries wait in the receiver's queue and watch calls wait for the listener to start serving. While the database cannot be reached, `serve` keeps trying every second instead of exiting. A leader whose lock session ends or stops answering exits 1, so it must run under a supervisor that restarts it, such as compose with a restart policy; it comes back as a standby.
 
 It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops serving HTTP, waiting for the requests in progress for at most twice `--read-timeout`; closes the receiver's queue and drains it into the watch log, for at most twice `--read-timeout` again, after which every delivery still queued is reported on stderr as not stored; stops the watch listener, ending open `Subscribe` streams with `UNAVAILABLE`, within 2 seconds more; releases the lock and exits 0. A stop therefore takes at most four times `--read-timeout` plus 2 seconds, 42 seconds by default. It exits 1 on a settings error, a status-page client that cannot be built, a missing or empty webhook secret, a refused address or watch address, a zero retention bound, a failed migration or reconciliation, a lost lock, a watch log recreated under it, or a watch listener that fails.
@@ -65,6 +69,8 @@ projects:                       # optional: the projects the plane serves
 github_status:                  # optional: how the plane polls GitHub's status page
   interval: 60                  # optional: whole seconds between polls, from 1 to 86400 (one day), 60 by default
   endpoint: https://www.githubstatus.com/api/v2/components.json   # optional: an absolute http or https URL, this one by default
+queue:                          # optional: the job queue's settings
+  assignment_timeout: 120       # optional: whole seconds a runner has to claim an assigned job before it may move, from 1 to 86400 (one day), 120 by default
 ```
 
 Any other key is refused, and an invalid `work_branch` is refused with its name. On each start, an entry without a row is added, and a row whose `repo`, `host`, `installation_id` or `weight` changed is updated. A row whose entry was removed from the file is left as it is. `work_branch` is not stored in the `projects` table.
