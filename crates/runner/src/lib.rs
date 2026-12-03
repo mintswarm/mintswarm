@@ -12,7 +12,8 @@
 //! [`popular_names`]. The runner directory, the directory the runner is started in, is joined,
 //! opened and given a service file by [`runner_dir`]. The gate
 //! result cache's store, which `tool gate-select` reads and `tool run-gates`, the gate runner,
-//! reads, records to and evicts, is [`gate_cache`].
+//! reads, records to and evicts, is [`gate_cache`]. The fact journal's one writer, which
+//! `tool fact append` writes through, is [`journal`].
 
 /// What stays on the runner whoever owns the job loop.
 pub mod exec {
@@ -27,6 +28,8 @@ pub mod activity;
 pub mod gate_cache;
 
 pub mod harness;
+
+pub mod journal;
 
 pub mod popular_names;
 
