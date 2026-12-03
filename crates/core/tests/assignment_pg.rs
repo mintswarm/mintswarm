@@ -1,0 +1,1141 @@
+//! Runner assignment on the Postgres harness: presence, the assigner pass, stale reassignment,
+//! `capacity` jobs, and the runner link's claims and heartbeats.
+//!
+//! Runs only with `--features pg-tests` and a local Postgres or container image.
+
+#![cfg(all(test, feature = "pg-tests"))]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::migrations;
+use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::runner_link::{
+    ClaimAnswer, ClaimRefusal, LeaseState, LinkSettings, RunnerLink,
+};
+use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::assignment::capacity_key;
+use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, WorkItemKind};
+use mintswarm_domain::plane::{
+    AttemptPhase, Fence, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
+    RunnerState, Work,
+};
+use mintswarm_domain::queue::{
+    AssignSettings, DEFAULT_ASSIGNMENT_TIMEOUT, JobQueue, Kind, MoveReason, NewJob, NewJobScope,
+    NewWorkItem, Retries, RetrySettings,
+};
+use mintswarm_domain::time::format_utc_seconds;
+use mintswarm_domain::work::{Limit, StepKind};
+use serde_json::{Value, json};
+use tokio_postgres::{AsyncMessage, Client, NoTls};
+
+const PROJECT: &str = "p";
+const OTHER_PROJECT: &str = "q";
+const LEASE: Duration = Duration::from_secs(60);
+
+fn pool_on(db: &TestDatabase) -> Pool {
+    Pool::builder(Manager::new(db.config().clone(), NoTls))
+        .max_size(8)
+        .wait_timeout(Some(Duration::from_secs(10)))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid")
+}
+
+async fn connect(db: &TestDatabase) -> Client {
+    let (client, connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    tokio::spawn(connection);
+    client
+}
+
+async fn setup() -> (TestDatabase, PgJobQueue, Client) {
+    let (db, _) = pg::migrated_database(migrations::embedded())
+        .await
+        .expect("the test database is migrated");
+    let admin = connect(&db).await;
+    for project in [PROJECT, OTHER_PROJECT] {
+        admin
+            .execute(
+                "INSERT INTO mintswarm.projects \
+                 (project_id, repo, host, installation_id, weight, row_version) \
+                 VALUES ($1, 'o/r', 'github.com', 1, 1, 1)",
+                &[&project],
+            )
+            .await
+            .expect("the test database answers");
+    }
+    let queue = PgJobQueue::new(pool_on(&db));
+    (db, queue, admin)
+}
+
+fn rid(name: &str) -> RunnerId {
+    RunnerId(name.into())
+}
+
+fn project() -> ProjectId {
+    ProjectId(PROJECT.into())
+}
+
+fn key(id: &JobId) -> i64 {
+    id.0.parse().expect("a stored id is a decimal")
+}
+
+/// A worker runner with harness `claude` running `opus`, probe `git` passed and step `gates`.
+fn info(runner: &str, workers: u32) -> RunnerInfo {
+    RunnerInfo {
+        runner: rid(runner),
+        version: "0.1.0".into(),
+        host: "host".into(),
+        harnesses: vec![HarnessInfo {
+            id: "claude".into(),
+            version: "2.0".into(),
+            models: vec!["opus".into()],
+        }],
+        probes: vec![ProbeSummary {
+            id: "git".into(),
+            passed: true,
+        }],
+        account: None,
+        workers,
+        repository: "o/r".into(),
+        mode: RunnerMode::Worker,
+        features: vec![],
+        step_kinds: vec![StepKind::Gates],
+        protocol_minor: 0,
+        held_attempts: vec![],
+    }
+}
+
+fn heartbeat(runner: &str, free: u32) -> Heartbeat {
+    Heartbeat {
+        runner: rid(runner),
+        state: RunnerState::Online,
+        workers_free: free,
+        workers_total: free.max(1),
+        load: 0.0,
+        throttled_until: None,
+        held: vec![],
+        suspended_kept: vec![],
+        budget: vec![],
+    }
+}
+
+/// Says hello as `info` for `project`, then sends `hb`.
+async fn join_as(queue: &PgJobQueue, project: &str, info: RunnerInfo, hb: Heartbeat) {
+    queue
+        .hello_presence(&ProjectId(project.into()), &info, "i-1", LEASE)
+        .await
+        .expect("the queue answers");
+    let written = queue
+        .heartbeat_presence(&hb, "i-1", LEASE)
+        .await
+        .expect("the queue answers");
+    assert!(written.is_some(), "the runner said hello");
+}
+
+/// Joins a fitting runner of the project with `free` free workers.
+async fn join(queue: &PgJobQueue, runner: &str, free: u32) {
+    join_as(
+        queue,
+        PROJECT,
+        info(runner, free.max(1)),
+        heartbeat(runner, free),
+    )
+    .await;
+}
+
+fn assign_settings() -> AssignSettings {
+    AssignSettings {
+        assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
+        liveness: LEASE,
+        retries: RetrySettings::default(),
+    }
+}
+
+/// A runner `gates` job of issue `issue`, with the work a claim gives in its payload.
+fn runner_job(issue: u64) -> NewJob {
+    NewJob {
+        scope: NewJobScope::Item(NewWorkItem {
+            project: project(),
+            issue: IssueNumber(issue),
+            kind: WorkItemKind::Implementation,
+            parent: None,
+        }),
+        kind: Kind::Job(JobKind::Gates),
+        executor: Executor::Runner,
+        requirements: json!({"work": {"kind": "step", "step": "gates"}, "harness": "claude"}),
+        payload: json!({"work": {"kind": "step", "job": {
+            "step": "gates", "base": "a".repeat(40), "head": null, "inputs": []}}}),
+        priority: 0,
+        delay: Duration::ZERO,
+        coalesce_key: None,
+    }
+}
+
+async fn insert(queue: &PgJobQueue, issue: u64) -> JobId {
+    queue
+        .insert(vec![runner_job(issue)], vec![])
+        .await
+        .expect("the queue answers")
+        .remove(0)
+}
+
+async fn assign(queue: &PgJobQueue) -> mintswarm_domain::queue::Assigned {
+    queue
+        .assign(assign_settings())
+        .await
+        .expect("the queue answers")
+}
+
+async fn assigned_to(admin: &Client, job: &JobId) -> Option<String> {
+    admin
+        .query_one(
+            "SELECT assigned_runner FROM mintswarm.jobs WHERE id = $1",
+            &[&key(job)],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+async fn set_assigned(admin: &Client, job: &JobId, runner: &str) {
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET assigned_runner = $2, assigned_at = now() WHERE id = $1",
+            &[&key(job), &runner],
+        )
+        .await
+        .expect("the test database answers");
+}
+
+/// Moves the job's `assigned_at`, `open_since` and `not_before` `seconds` into the past.
+async fn age_assignment(admin: &Client, job: &JobId, seconds: f64) {
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET \
+             assigned_at = now() - make_interval(secs => $2::double precision), \
+             open_since = now() - make_interval(secs => $2::double precision), \
+             not_before = now() - make_interval(secs => $2::double precision) \
+             WHERE id = $1",
+            &[&key(job), &seconds],
+        )
+        .await
+        .expect("the test database answers");
+}
+
+/// Moves the runner's `last_seen` past the liveness window.
+async fn unsee(admin: &Client, runner: &str) {
+    admin
+        .execute(
+            "UPDATE mintswarm.runners SET last_seen = now() - interval '61 seconds' \
+             WHERE runner_id = $1",
+            &[&runner],
+        )
+        .await
+        .expect("the test database answers");
+}
+
+/// The `reassigned` rows of the job: executor, project, issue and usage.
+async fn reassigned(
+    admin: &Client,
+    job: &JobId,
+) -> Vec<(String, Option<String>, Option<i64>, Value)> {
+    admin
+        .query(
+            "SELECT executor, project_id, issue, usage::text FROM mintswarm.job_attempts \
+             WHERE job_id = $1 AND outcome = 'reassigned' ORDER BY id",
+            &[&key(job)],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| {
+            let usage: String = row.get(3);
+            (
+                row.get(0),
+                row.get(1),
+                row.get(2),
+                serde_json::from_str(&usage).expect("usage is JSON"),
+            )
+        })
+        .collect()
+}
+
+/// The `capacity` jobs and edges blocking the job: the jobs' ids and coalesce keys.
+async fn capacity_of(admin: &Client, job: &JobId) -> Vec<(i64, Option<String>)> {
+    admin
+        .query(
+            "SELECT c.id, c.coalesce_key FROM mintswarm.job_blocks b \
+             JOIN mintswarm.jobs c ON c.id = b.blocker_id \
+             WHERE b.blocked_id = $1 AND b.reason = 'capacity' AND c.kind = 'capacity'",
+            &[&key(job)],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+async fn capacity_jobs(admin: &Client) -> i64 {
+    admin
+        .query_one(
+            "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'capacity'",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+fn link_on(
+    db: &TestDatabase,
+    queue: &PgJobQueue,
+    claim_wait: Duration,
+    poll: Duration,
+) -> RunnerLink {
+    RunnerLink::start(
+        queue.clone(),
+        db.config().clone(),
+        "i-1",
+        LinkSettings {
+            lease: LEASE,
+            claim_wait,
+            poll,
+        },
+        RetrySettings::default(),
+        |_| {},
+    )
+}
+
+async fn claim(link: &RunnerLink, runner: &str, slots: u32) -> ClaimAnswer {
+    link.claim(&rid(runner), slots)
+        .await
+        .expect("the claim is answered")
+}
+
+/// Counts the `msw_jobs` notifications on a connection of its own; the client keeps it open.
+async fn listener(db: &TestDatabase) -> (Client, Arc<AtomicUsize>) {
+    let (client, mut connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&count);
+    tokio::spawn(async move {
+        while let Some(Ok(message)) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            if let AsyncMessage::Notification(_) = message {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    client
+        .batch_execute("LISTEN msw_jobs")
+        .await
+        .expect("the test database answers");
+    (client, count)
+}
+
+/// Lets notifications sent so far arrive.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+fn held(attempt: &str, epoch: u64) -> HeldAttempt {
+    HeldAttempt {
+        attempt: AttemptId(attempt.into()),
+        lease_epoch: LeaseEpoch(epoch),
+        phase: AttemptPhase::Started,
+    }
+}
+
+fn step_attempt(work: &Work) -> AttemptId {
+    match work {
+        Work::Step(step) => step.attempt.clone(),
+        Work::Stage(stage) => stage.attempt.clone(),
+    }
+}
+
+fn step_job(work: &Work) -> JobId {
+    match work {
+        Work::Step(step) => step.job.clone(),
+        Work::Stage(stage) => stage.job.clone(),
+    }
+}
+
+/// Lets the job's lease lapse and expires it.
+async fn lapse(queue: &PgJobQueue, admin: &Client, job: &JobId) {
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET lease_expires_at = now() - interval '1 second' \
+             WHERE id = $1",
+            &[&key(job)],
+        )
+        .await
+        .expect("the test database answers");
+    let expired = queue
+        .expire(RetrySettings::default())
+        .await
+        .expect("the queue answers");
+    assert_eq!(expired.len(), 1);
+}
+
+const UNREADABLE: &[&str] = &[
+    "now",
+    "yesterday",
+    "2026-12-03T10:00:00",
+    "12/03/2026 10:00:00+00",
+    "2026-13-01T00:00:00Z",
+];
+
+fn limit(used: f64, resets_at: Option<&str>) -> Limit {
+    Limit {
+        name: "five_hour".into(),
+        used_percent: used,
+        resets_at: resets_at.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn the_schema_is_ready_after_the_migration() {
+    let (_db, queue, _admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+}
+
+#[tokio::test]
+async fn assigns_only_a_fitting_runner() {
+    let (_db, queue, admin) = setup().await;
+    // Every misfit sorts before the fitting runner and has more free workers, so it would win
+    // were it taken as fitting.
+    let mut misfits: Vec<(String, RunnerInfo, Heartbeat, &str)> = Vec::new();
+    let mut add = |name: String, info: RunnerInfo, hb: Heartbeat, project: &'static str| {
+        misfits.push((name, info, hb, project));
+    };
+    add(
+        "a-observer".into(),
+        RunnerInfo {
+            mode: RunnerMode::Observer,
+            ..info("a-observer", 4)
+        },
+        heartbeat("a-observer", 4),
+        PROJECT,
+    );
+    add(
+        "a-draining".into(),
+        info("a-draining", 4),
+        Heartbeat {
+            state: RunnerState::Draining,
+            ..heartbeat("a-draining", 4)
+        },
+        PROJECT,
+    );
+    add(
+        "a-paused".into(),
+        info("a-paused", 4),
+        Heartbeat {
+            state: RunnerState::Paused,
+            ..heartbeat("a-paused", 4)
+        },
+        PROJECT,
+    );
+    add(
+        "a-other".into(),
+        info("a-other", 4),
+        heartbeat("a-other", 4),
+        OTHER_PROJECT,
+    );
+    add(
+        "a-codex".into(),
+        RunnerInfo {
+            harnesses: vec![HarnessInfo {
+                id: "codex".into(),
+                version: "1".into(),
+                models: vec![],
+            }],
+            ..info("a-codex", 4)
+        },
+        heartbeat("a-codex", 4),
+        PROJECT,
+    );
+    add(
+        "a-no-gates".into(),
+        RunnerInfo {
+            step_kinds: vec![],
+            ..info("a-no-gates", 4)
+        },
+        heartbeat("a-no-gates", 4),
+        PROJECT,
+    );
+    add(
+        "a-throttled".into(),
+        info("a-throttled", 4),
+        Heartbeat {
+            throttled_until: Some("2999-01-01T00:00:00.123456Z".into()),
+            ..heartbeat("a-throttled", 4)
+        },
+        PROJECT,
+    );
+    for (index, value) in UNREADABLE.iter().enumerate() {
+        let name = format!("a-throttle-{index}");
+        add(
+            name.clone(),
+            info(&name, 4),
+            Heartbeat {
+                throttled_until: Some((*value).to_owned()),
+                ..heartbeat(&name, 4)
+            },
+            PROJECT,
+        );
+    }
+    let resets: Vec<Option<&str>> = std::iter::once(Some("2999-01-01T00:00:00Z"))
+        .chain(std::iter::once(None))
+        .chain(UNREADABLE.iter().map(|value| Some(*value)))
+        .collect();
+    for (index, resets_at) in resets.into_iter().enumerate() {
+        let name = format!("a-budget-{index}");
+        add(
+            name.clone(),
+            info(&name, 4),
+            Heartbeat {
+                budget: vec![limit(40.0, None), limit(100.0, resets_at)],
+                ..heartbeat(&name, 4)
+            },
+            PROJECT,
+        );
+    }
+    add(
+        "a-unseen".into(),
+        info("a-unseen", 4),
+        heartbeat("a-unseen", 4),
+        PROJECT,
+    );
+    for (_, info, hb, project) in misfits {
+        join_as(&queue, project, info, hb).await;
+    }
+    unsee(&admin, "a-unseen").await;
+    join(&queue, "z-fit", 1).await;
+    let job = insert(&queue, 1).await;
+    let assigned = assign(&queue).await;
+    assert_eq!(assigned.assigned.len(), 1);
+    assert_eq!(assigned.assigned[0].runner, rid("z-fit"));
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("z-fit"));
+}
+
+#[tokio::test]
+async fn budget_resets_by_plane_time() {
+    let (_db, queue, admin) = setup().await;
+    join_as(
+        &queue,
+        PROJECT,
+        info("a", 2),
+        Heartbeat {
+            budget: vec![limit(100.0, Some("2020-01-01T00:00:00Z"))],
+            ..heartbeat("a", 2)
+        },
+    )
+    .await;
+    let job = insert(&queue, 1).await;
+    assign(&queue).await;
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("a"));
+}
+
+#[tokio::test]
+async fn live_runner_that_no_longer_fits_moves_at_once() {
+    let (_db, queue, admin) = setup().await;
+    join(&queue, "a", 2).await;
+    join(&queue, "b", 2).await;
+    let job = insert(&queue, 1).await;
+    set_assigned(&admin, &job, "a").await;
+    queue
+        .heartbeat_presence(
+            &Heartbeat {
+                state: RunnerState::Draining,
+                ..heartbeat("a", 2)
+            },
+            "i-1",
+            LEASE,
+        )
+        .await
+        .unwrap();
+    let assigned = assign(&queue).await;
+    assert_eq!(assigned.assigned.len(), 1);
+    assert_eq!(
+        assigned.assigned[0].moved,
+        Some((rid("a"), MoveReason::Misfit))
+    );
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("b"));
+    let rows = reassigned(&admin, &job).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].3, json!({"to": "b", "reason": "misfit"}));
+}
+
+#[tokio::test]
+async fn claim_takes_only_own_assignments_up_to_slots() {
+    let (db, queue, admin) = setup().await;
+    join(&queue, "a", 4).await;
+    join(&queue, "b", 4).await;
+    let mut mine = Vec::new();
+    for issue in 1..=3 {
+        let job = insert(&queue, issue).await;
+        set_assigned(&admin, &job, "a").await;
+        mine.push(job);
+    }
+    let theirs = insert(&queue, 4).await;
+    set_assigned(&admin, &theirs, "b").await;
+    let link = link_on(
+        &db,
+        &queue,
+        Duration::from_millis(100),
+        Duration::from_millis(50),
+    );
+    let ClaimAnswer::Assignments(assignments) = claim(&link, "a", 2).await else {
+        panic!("a has assignments");
+    };
+    assert_eq!(assignments.len(), 2);
+    for assignment in &assignments {
+        let job = step_job(&assignment.work);
+        assert!(mine.contains(&job));
+        let row = admin
+            .query_one(
+                "SELECT status, lease_holder, lease_epoch, lease_expires_at, lease_attempt \
+                 FROM mintswarm.jobs WHERE id = $1",
+                &[&key(&job)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "leased");
+        assert_eq!(row.get::<_, String>(1), "a");
+        assert_eq!(
+            assignment.lease.epoch,
+            LeaseEpoch(row.get::<_, i64>(2) as u64)
+        );
+        let expires: SystemTime = row.get(3);
+        let secs = expires
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(assignment.lease.expires_at, format_utc_seconds(secs));
+        assert_eq!(step_attempt(&assignment.work).0, row.get::<_, String>(4));
+        assert!(assignment.checkpoint.is_none());
+    }
+    let status: String = admin
+        .query_one(
+            "SELECT status FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&theirs)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(status, "open");
+}
+
+#[tokio::test]
+async fn claim_is_refused_for_observers_draining_paused_and_throttled_runners() {
+    let (db, queue, _admin) = setup().await;
+    join_as(
+        &queue,
+        PROJECT,
+        RunnerInfo {
+            mode: RunnerMode::Observer,
+            ..info("o", 2)
+        },
+        heartbeat("o", 2),
+    )
+    .await;
+    for (name, state) in [("d", RunnerState::Draining), ("p", RunnerState::Paused)] {
+        join_as(
+            &queue,
+            PROJECT,
+            info(name, 2),
+            Heartbeat {
+                state,
+                ..heartbeat(name, 2)
+            },
+        )
+        .await;
+    }
+    join_as(
+        &queue,
+        PROJECT,
+        info("t", 2),
+        Heartbeat {
+            throttled_until: Some("2999-01-01T00:00:00Z".into()),
+            ..heartbeat("t", 2)
+        },
+    )
+    .await;
+    let link = link_on(
+        &db,
+        &queue,
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    for (name, refusal) in [
+        ("o", ClaimRefusal::Observer),
+        ("d", ClaimRefusal::Draining),
+        ("p", ClaimRefusal::Paused),
+        ("t", ClaimRefusal::Throttled),
+    ] {
+        assert_eq!(claim(&link, name, 1).await, ClaimAnswer::Refused(refusal));
+    }
+    assert!(link.claim(&rid("o"), 0).await.is_err());
+    assert!(link.claim(&rid("nobody"), 1).await.is_err());
+}
+
+#[tokio::test]
+async fn claim_waits_then_answers_no_work() {
+    let (db, queue, _admin) = setup().await;
+    join(&queue, "a", 2).await;
+    let link = link_on(
+        &db,
+        &queue,
+        Duration::from_millis(300),
+        Duration::from_millis(50),
+    );
+    let begun = Instant::now();
+    assert_eq!(claim(&link, "a", 1).await, ClaimAnswer::NoWork);
+    assert!(begun.elapsed() >= Duration::from_millis(300));
+}
+
+#[tokio::test]
+async fn claim_wakes_on_assignment() {
+    let (db, queue, _admin) = setup().await;
+    join(&queue, "a", 2).await;
+    let link = Arc::new(link_on(
+        &db,
+        &queue,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    ));
+    let claimed = tokio::spawn({
+        let link = Arc::clone(&link);
+        async move { link.claim(&rid("a"), 1).await }
+    });
+    settle().await;
+    insert(&queue, 1).await;
+    let begun = Instant::now();
+    assign(&queue).await;
+    let answer = tokio::time::timeout(Duration::from_secs(10), claimed)
+        .await
+        .expect("the claim wakes")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(answer, ClaimAnswer::Assignments(ref a) if a.len() == 1));
+    assert!(begun.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn unclaimed_assignment_moves_after_timeout() {
+    let (_db, queue, admin) = setup().await;
+    join(&queue, "a", 2).await;
+    join(&queue, "b", 2).await;
+    let job = insert(&queue, 7).await;
+    set_assigned(&admin, &job, "a").await;
+    age_assignment(&admin, &job, 119.0).await;
+    assert!(assign(&queue).await.is_empty());
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("a"));
+    age_assignment(&admin, &job, 121.0).await;
+    let assigned = assign(&queue).await;
+    assert_eq!(
+        assigned.assigned[0].moved,
+        Some((rid("a"), MoveReason::Timeout))
+    );
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("b"));
+    let rows = reassigned(&admin, &job).await;
+    assert_eq!(
+        rows,
+        [(
+            "a".to_owned(),
+            Some(PROJECT.to_owned()),
+            Some(7),
+            json!({"to": "b", "reason": "timeout"})
+        )]
+    );
+}
+
+#[tokio::test]
+async fn unseen_runner_loses_assignment_on_next_pass() {
+    let (_db, queue, admin) = setup().await;
+    join(&queue, "a", 2).await;
+    join(&queue, "b", 2).await;
+    let job = insert(&queue, 1).await;
+    set_assigned(&admin, &job, "a").await;
+    unsee(&admin, "a").await;
+    let assigned = assign(&queue).await;
+    assert_eq!(
+        assigned.assigned[0].moved,
+        Some((rid("a"), MoveReason::Unseen))
+    );
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("b"));
+    assert_eq!(reassigned(&admin, &job).await.len(), 1);
+}
+
+#[tokio::test]
+async fn empty_pool_raises_one_capacity_job_and_clears_it() {
+    let (_db, queue, admin) = setup().await;
+    let job = insert(&queue, 1).await;
+    let first = assign(&queue).await;
+    assert_eq!(first.capacity_raised, [job.clone()]);
+    assign(&queue).await;
+    let capacity = capacity_of(&admin, &job).await;
+    assert_eq!(capacity.len(), 1);
+    assert_eq!(capacity[0].1, Some(capacity_key(&job)));
+    assert_eq!(capacity_jobs(&admin).await, 1);
+    join(&queue, "a", 2).await;
+    let assigned = assign(&queue).await;
+    assert_eq!(
+        assigned.capacity_deleted,
+        [JobId(capacity[0].0.to_string())]
+    );
+    assert_eq!(capacity_jobs(&admin).await, 0);
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("a"));
+}
+
+/// B claims the job and loses its lease; B goes unseen and the job moves to C; A joins with
+/// more free workers, B comes back, listing the job as kept when `kept`, and C's assignment
+/// goes stale. Gives the runner the next pass picks.
+async fn resume_after_suspension(kept: bool) -> String {
+    let (db, queue, admin) = setup().await;
+    join(&queue, "b", 1).await;
+    join(&queue, "c", 1).await;
+    let job = insert(&queue, 1).await;
+    set_assigned(&admin, &job, "b").await;
+    let link = link_on(
+        &db,
+        &queue,
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    assert!(matches!(
+        claim(&link, "b", 1).await,
+        ClaimAnswer::Assignments(_)
+    ));
+    lapse(&queue, &admin, &job).await;
+    unsee(&admin, "b").await;
+    assign(&queue).await;
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("c"));
+    join(&queue, "a", 4).await;
+    let hb = Heartbeat {
+        suspended_kept: if kept { vec![job.clone()] } else { vec![] },
+        ..heartbeat("b", 1)
+    };
+    queue.heartbeat_presence(&hb, "i-1", LEASE).await.unwrap();
+    age_assignment(&admin, &job, 121.0).await;
+    assign(&queue).await;
+    assigned_to(&admin, &job).await.expect("assigned")
+}
+
+#[tokio::test]
+async fn kept_last_executor_is_preferred() {
+    assert_eq!(resume_after_suspension(true).await, "b");
+    assert_eq!(resume_after_suspension(false).await, "a");
+}
+
+async fn lease_expiry(admin: &Client, job: &JobId) -> SystemTime {
+    admin
+        .query_one(
+            "SELECT lease_expires_at FROM mintswarm.jobs WHERE id = $1",
+            &[&key(job)],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+#[tokio::test]
+async fn heartbeat_renews_held_and_revokes_stale() {
+    let (db, queue, admin) = setup().await;
+    join(&queue, "a", 2).await;
+    let job = insert(&queue, 1).await;
+    set_assigned(&admin, &job, "a").await;
+    let link = link_on(
+        &db,
+        &queue,
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    let ClaimAnswer::Assignments(assignments) = claim(&link, "a", 1).await else {
+        panic!("a has an assignment");
+    };
+    let attempt = step_attempt(&assignments[0].work);
+    let epoch = assignments[0].lease.epoch.0;
+    let before = lease_expiry(&admin, &job).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let answer = link
+        .heartbeat(&Heartbeat {
+            held: vec![
+                held(&attempt.0, epoch),
+                held(&attempt.0, epoch - 1),
+                held("made-up", epoch),
+            ],
+            ..heartbeat("a", 1)
+        })
+        .await
+        .unwrap();
+    let after = lease_expiry(&admin, &job).await;
+    assert!(after > before);
+    let states: Vec<&LeaseState> = answer.leases.iter().map(|(_, state)| state).collect();
+    match states[0] {
+        LeaseState::Renewed { expires_at } => {
+            let secs = after
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            assert!(expires_at.as_str() <= format_utc_seconds(secs).as_str());
+        }
+        LeaseState::Revoked => panic!("the current fence is renewed"),
+    }
+    assert_eq!(states[1], &LeaseState::Revoked);
+    assert_eq!(states[2], &LeaseState::Revoked);
+    assert_eq!(
+        answer.leases[0].0,
+        Fence {
+            attempt,
+            lease_epoch: LeaseEpoch(epoch)
+        }
+    );
+    assert!(answer.presence_failed.is_none());
+    assert!(answer.unreadable.is_empty());
+}
+
+#[tokio::test]
+async fn heartbeat_with_fractional_throttle_still_renews() {
+    let (db, queue, admin) = setup().await;
+    join(&queue, "a", 2).await;
+    let job = insert(&queue, 1).await;
+    set_assigned(&admin, &job, "a").await;
+    let link = link_on(
+        &db,
+        &queue,
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    let ClaimAnswer::Assignments(assignments) = claim(&link, "a", 1).await else {
+        panic!("a has an assignment");
+    };
+    let attempt = step_attempt(&assignments[0].work);
+    let epoch = assignments[0].lease.epoch.0;
+    let send = |throttle: &str| Heartbeat {
+        held: vec![held(&attempt.0, epoch)],
+        throttled_until: Some(throttle.to_owned()),
+        ..heartbeat("a", 1)
+    };
+    let answer = link
+        .heartbeat(&send("2999-01-01T00:00:00.123456789Z"))
+        .await
+        .unwrap();
+    assert!(matches!(answer.leases[0].1, LeaseState::Renewed { .. }));
+    assert!(answer.unreadable.is_empty());
+    let stored = queue.runner_presence(&rid("a")).await.unwrap().unwrap();
+    let micros = stored
+        .throttled_until
+        .expect("stored")
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_micros();
+    // 2999-01-01T00:00:00Z is 32472144000 s after the epoch; Postgres keeps microseconds.
+    assert_eq!(micros, 32_472_144_000_123_457);
+    assert!(stored.throttled);
+    for value in ["now", "yesterday", "2026-12-03T10:00:00"] {
+        let answer = link.heartbeat(&send(value)).await.unwrap();
+        assert!(
+            matches!(answer.leases[0].1, LeaseState::Renewed { .. }),
+            "{value}"
+        );
+        assert_eq!(answer.unreadable, ["throttled_until"], "{value}");
+        let stored = queue.runner_presence(&rid("a")).await.unwrap().unwrap();
+        assert!(stored.throttled, "{value}");
+    }
+}
+
+#[tokio::test]
+async fn expired_job_keeps_live_runner_else_moves() {
+    let (db, queue, admin) = setup().await;
+    join(&queue, "a", 2).await;
+    join(&queue, "b", 2).await;
+    let job = insert(&queue, 1).await;
+    set_assigned(&admin, &job, "a").await;
+    let link = link_on(
+        &db,
+        &queue,
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    assert!(matches!(
+        claim(&link, "a", 1).await,
+        ClaimAnswer::Assignments(_)
+    ));
+    lapse(&queue, &admin, &job).await;
+    assert!(assign(&queue).await.is_empty());
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("a"));
+    unsee(&admin, "a").await;
+    let assigned = assign(&queue).await;
+    assert_eq!(
+        assigned.assigned[0].moved,
+        Some((rid("a"), MoveReason::Unseen))
+    );
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("b"));
+    assert_eq!(reassigned(&admin, &job).await.len(), 1);
+}
+
+#[tokio::test]
+async fn failed_job_keeps_its_assignment_after_backoff() {
+    let (db, queue, admin) = setup().await;
+    join(&queue, "a", 2).await;
+    join(&queue, "b", 2).await;
+    let job = insert(&queue, 1).await;
+    set_assigned(&admin, &job, "a").await;
+    let link = link_on(
+        &db,
+        &queue,
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    let ClaimAnswer::Assignments(assignments) = claim(&link, "a", 1).await else {
+        panic!("a has an assignment");
+    };
+    let fence = Fence {
+        attempt: step_attempt(&assignments[0].work),
+        lease_epoch: assignments[0].lease.epoch.clone(),
+    };
+    queue
+        .fail(
+            fence,
+            AttemptOutcome::Failed,
+            Value::Null,
+            Retries::default(),
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET not_before = now() - interval '1 second' WHERE id = $1",
+            &[&key(&job)],
+        )
+        .await
+        .unwrap();
+    assert!(assign(&queue).await.is_empty());
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("a"));
+    assert!(matches!(
+        claim(&link, "a", 1).await,
+        ClaimAnswer::Assignments(_)
+    ));
+}
+
+#[tokio::test]
+async fn budget_comes_from_latest_heartbeat() {
+    let (_db, queue, admin) = setup().await;
+    join_as(
+        &queue,
+        PROJECT,
+        info("a", 2),
+        Heartbeat {
+            budget: vec![limit(100.0, Some("2999-01-01T00:00:00Z"))],
+            ..heartbeat("a", 2)
+        },
+    )
+    .await;
+    let job = insert(&queue, 1).await;
+    assert_eq!(assign(&queue).await.capacity_raised, [job.clone()]);
+    // A hello leaves the budget as the last heartbeat gave it.
+    queue
+        .hello_presence(&project(), &info("a", 2), "i-1", LEASE)
+        .await
+        .unwrap();
+    let stored = queue.runner_presence(&rid("a")).await.unwrap().unwrap();
+    assert_eq!(stored.budget[0]["used_percent"], json!(100.0));
+    assert!(assign(&queue).await.is_empty());
+    queue
+        .heartbeat_presence(
+            &Heartbeat {
+                budget: vec![limit(40.0, Some("2999-01-01T00:00:00Z"))],
+                ..heartbeat("a", 2)
+            },
+            "i-1",
+            LEASE,
+        )
+        .await
+        .unwrap();
+    let assigned = assign(&queue).await;
+    assert_eq!(assigned.capacity_deleted.len(), 1);
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("a"));
+}
+
+#[tokio::test]
+async fn a_heartbeat_that_changes_nothing_notifies_no_one() {
+    let (db, queue, _admin) = setup().await;
+    let (_client, count) = listener(&db).await;
+    join(&queue, "a", 2).await;
+    settle().await;
+    assert!(count.load(Ordering::SeqCst) > 0, "a new runner notifies");
+    count.store(0, Ordering::SeqCst);
+    let written = queue
+        .heartbeat_presence(&heartbeat("a", 1), "i-1", LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!written.notified);
+    settle().await;
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let written = queue
+        .heartbeat_presence(
+            &Heartbeat {
+                state: RunnerState::Draining,
+                ..heartbeat("a", 1)
+            },
+            "i-1",
+            LEASE,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(written.notified);
+    settle().await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    // An unknown runner writes nothing.
+    assert!(
+        queue
+            .heartbeat_presence(&heartbeat("nobody", 1), "i-1", LEASE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        queue
+            .runner_presence(&rid("nobody"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_empty_pass_writes_and_notifies_nothing() {
+    let (db, queue, admin) = setup().await;
+    join(&queue, "a", 2).await;
+    let job = insert(&queue, 1).await;
+    set_assigned(&admin, &job, "a").await;
+    // Stale, so the probe finds it, but no other runner fits, so the pass decides nothing.
+    age_assignment(&admin, &job, 121.0).await;
+    let (_client, count) = listener(&db).await;
+    settle().await;
+    count.store(0, Ordering::SeqCst);
+    assert!(assign(&queue).await.is_empty());
+    settle().await;
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert_eq!(assigned_to(&admin, &job).await.as_deref(), Some("a"));
+    let attempts: i64 = admin
+        .query_one("SELECT count(*) FROM mintswarm.job_attempts", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(attempts, 0);
+}
