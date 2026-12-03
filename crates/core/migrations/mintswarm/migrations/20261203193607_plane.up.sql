@@ -1,6 +1,9 @@
 -- The plane's schema: the projects and their records, the watch log, the state-sync
 -- checkpoint, the blob store, the job queue, the work-item DAG, the GitHub status readings and
--- the job log. The sections below run in order, each building on the tables before it.
+-- the job log. The sections below run in order, each building on the tables before it. A
+-- section that drops and adds a jobs CHECK replaces the one before it: the jobs_scope CHECK of
+-- the job log section and the jobs_service_kind CHECK of the stateless evaluations section are
+-- the ones that stand. The data statements touch no row on the empty database this runs on.
 
 CREATE TABLE projects (
     project_id text PRIMARY KEY,
@@ -60,8 +63,8 @@ CREATE TABLE work_items (
     UNIQUE (project_id, issue)
 );
 
--- A job with no work item is a reconcile, replan or sweep service job, which keeps its own
--- project and number instead.
+-- A job with no work item is a service job, of a kind the final jobs_service_kind CHECK below
+-- admits; a service job with a project keeps its own project and number instead.
 CREATE TABLE jobs (
     id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     work_item_id     bigint REFERENCES work_items (id),
@@ -220,7 +223,7 @@ ALTER TABLE jobs ADD CONSTRAINT jobs_scope
 
 ALTER TABLE job_attempts ALTER COLUMN project_id DROP NOT NULL;
 
--- The GitHub status poll (#1118): a second plane-wide job, github_status_poll, which reads
+-- The GitHub status poll (#1118): the plane-wide job github_status_poll, which reads
 -- GitHub's status page, and the tables it records the readings in.
 ALTER TABLE jobs DROP CONSTRAINT jobs_service_kind;
 ALTER TABLE jobs ADD CONSTRAINT jobs_service_kind
@@ -264,12 +267,11 @@ CREATE TABLE github_outages (
 CREATE UNIQUE INDEX github_outages_open ON github_outages (component) WHERE ended_at IS NULL;
 
 -- The project record (#909, design #892 §4.7): a project's own columns on projects, and its
--- installations, code repositories, trackers and locations in tables of their own. projects is
--- altered in place, since jobs and item_dag_nodes reference it.
+-- installations, code repositories, trackers and locations in tables of their own. jobs and
+-- item_dag_nodes reference projects.
 --
--- The old repo, host and installation_id columns are kept, nullable and empty, and nothing
--- writes them: the interim narrowing rule refuses dropping a column an applied migration
--- created, so dropping them waits for migration floors.
+-- The legacy repo, host and installation_id columns of projects are nullable and empty, and
+-- nothing writes them: they go once migration floors exist.
 
 ALTER TABLE projects ADD COLUMN name text;
 UPDATE projects SET name = project_id;
@@ -294,7 +296,7 @@ CREATE TABLE installations (
 );
 
 -- A project's code repositories; a repository belongs to one project, compared in ASCII lower
--- case. work_branch is null only on a row carried over from the old projects columns.
+-- case. work_branch is nullable, though reconcile always writes it.
 CREATE TABLE project_repositories (
     project_id      text   NOT NULL REFERENCES projects (project_id) ON DELETE CASCADE,
     repo_key        text   NOT NULL,
@@ -342,7 +344,8 @@ CREATE TABLE project_locations (
                AND (kind = 'memories') = (path IS NULL))
 );
 
--- Each project's one repository becomes its first code repository, keyed <owner>--<name>.
+-- On the empty database this runs on, this INSERT carries nothing over; it is kept so the
+-- statements stay as they were joined.
 INSERT INTO project_repositories (project_id, repo_key, host, repository, installation_id)
     SELECT project_id, replace(repo, '/', '--'), host, repo, installation_id FROM projects;
 
@@ -354,7 +357,7 @@ UPDATE projects SET repo = NULL, host = NULL, installation_id = NULL;
 -- The job log (#231): one append-only log of job events, ordered by one UUIDv7 item_seq
 -- across the whole log in commit order, deduplicated on the runner's outbox position, with the
 -- runners' acknowledgement watermarks, the head row that sequences every append, the summaries
--- retention folds old attempts into, and a third plane-wide job, prune_job_log, which folds them.
+-- retention folds old attempts into, and the plane-wide job prune_job_log, which folds them.
 ALTER TABLE jobs DROP CONSTRAINT jobs_service_kind;
 ALTER TABLE jobs ADD CONSTRAINT jobs_service_kind
     CHECK (work_item_id IS NOT NULL
@@ -433,7 +436,7 @@ CREATE TABLE job_log_summaries (
 CREATE UNIQUE INDEX job_log_summaries_attempt_key
     ON job_log_summaries (job_id, (coalesce(attempt, '')));
 
--- Stateless evaluations (#1160): evaluate and sweep_commit become service jobs, with a project
+-- Stateless evaluations (#1160): evaluate and sweep_commit are service jobs, with a project
 -- and no work item, beside reconcile, replan and sweep.
 ALTER TABLE jobs DROP CONSTRAINT jobs_service_kind;
 ALTER TABLE jobs ADD CONSTRAINT jobs_service_kind
@@ -450,10 +453,10 @@ ALTER TABLE runners ADD COLUMN mode text NOT NULL DEFAULT 'worker'
 -- Tracker targets and App roles (#1174, design #900 §5): the tracking tracker a source tracker
 -- sends its work to, and the part each App installation plays for its projects.
 --
--- Both columns are nullable and nothing is backfilled: a tracking tracker names no target, and an
--- installation without a role resolves no App role. The target is not a foreign key, since
--- reconcile deletes and writes a project's trackers in one transaction, and has no CHECK, since
--- stored source trackers hold none; the project record checks both when it is built.
+-- Both columns are nullable: a tracking tracker names no target, and an installation without a
+-- role resolves no App role. The target is not a foreign key, since reconcile deletes and writes
+-- a project's trackers in one transaction, and has no CHECK; the project record checks both when
+-- it is built.
 
 ALTER TABLE project_trackers ADD COLUMN target_tracker_key text;
 ALTER TABLE installations ADD COLUMN role text
