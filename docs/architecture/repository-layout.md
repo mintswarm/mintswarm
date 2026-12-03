@@ -114,6 +114,7 @@ mintswarm/
 │   │   ├── job-log.md            # the job event log
 │   │   ├── job-queue.md          # the job DAG model
 │   │   ├── metrics.md            # factory metrics and facts
+│   │   ├── projects.md           # project record and routing
 │   │   ├── repository-layout.md  # where each thing goes
 │   │   ├── runner-protocol.md    # runner ⇄ plane protocol
 │   │   └── tenets.md             # selecting and rendering tenets

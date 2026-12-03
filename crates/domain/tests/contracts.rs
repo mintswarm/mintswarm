@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use mintswarm_domain::facts::catalogue::Tokens;
 use mintswarm_domain::ids::{
     AttemptId, DirectiveId, IssueNumber, JobId, LeaseEpoch, PrNumber, RevId, RunnerId, Seq,
 };
@@ -532,12 +531,6 @@ fn plane_types_round_trip() {
         }
     }
     let usage = Usage {
-        tokens: Tokens {
-            input: 10,
-            output: 20,
-            cache_read: 30,
-            cache_creation: 40,
-        },
         cost: Some(Cost {
             amount: 1.25,
             currency: "USD".into(),
@@ -551,6 +544,9 @@ fn plane_types_round_trip() {
         source: "harness".into(),
         observed_at: "2026-11-23T12:00:00Z".into(),
     };
+    // Token counts travel as facts, never in `Usage`.
+    let usage_json = serde_json::to_value(&usage).expect("usage serialises");
+    assert!(usage_json.get("tokens").is_none(), "{usage_json}");
     round_trip(JobEvent {
         job: JobId("job-164".into()),
         seq: Seq(8),

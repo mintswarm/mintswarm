@@ -1,5 +1,6 @@
-//! The control plane's `mintswarm.yaml`: its keys and defaults, the environment overrides and
-//! their `_FILE` forms, and that neither the database URL nor the password is ever shown.
+//! The control plane's `mintswarm.yaml`: its keys and defaults, the project entries parsed into
+//! records, the environment overrides and their `_FILE` forms, and that neither the database URL
+//! nor the password is ever shown.
 
 #![cfg(test)]
 
@@ -11,11 +12,16 @@ use std::time::Duration;
 
 use mintswarm_config::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_GITHUB_STATUS_ENDPOINT,
-    DEFAULT_GITHUB_STATUS_INTERVAL, Error, GithubStatusSettings, Host, LISTEN_ENV,
-    MAX_GITHUB_STATUS_INTERVAL, PlaneConfig, ProjectEntry, load_plane_config,
+    DEFAULT_GITHUB_STATUS_INTERVAL, DEFAULT_MEMORY_BRANCH, Error, GithubStatusSettings, Host,
+    LISTEN_ENV, MAX_GITHUB_STATUS_INTERVAL, PlaneConfig, load_plane_config,
 };
-use mintswarm_domain::ids::ProjectId;
-use mintswarm_domain::setup::SetupError;
+use mintswarm_domain::ids::{GitHubUserId, InstallationId, ProjectId, RepoKey, TrackerKey};
+use mintswarm_domain::project::{
+    CodeRepository, Installation, Location, MemoryBackend, MemoryStore, Owner, OwnerKind,
+    ProjectMode, ProjectParts, ProjectRecord, ProjectRecordError, Tracker, TrackerRole,
+};
+use mintswarm_domain::setup::{ProjectSetup, SetupError};
+use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
 
 const PLANTED: &str = "s3cr3t-plant";
@@ -27,15 +33,73 @@ database:
   password: from-the-file
 projects:
   - project_id: mintswarm
-    repo: mintswarm/mintswarm
-    host: github
-    installation_id: 4242
+    name: Mintswarm
+    owner:
+      kind: organisation
+      id: 77
     weight: 3
-    work_branch: master
+    installations:
+      - host: github
+        installation_id: 4242
+        account: mintswarm
+    repositories:
+      - repo_key: mintswarm--mintswarm
+        repo: mintswarm/mintswarm
+        host: github
+        installation_id: 4242
+        work_branch: master
+      - repo_key: mintswarm--tenets
+        repo: mintswarm/tenets
+        work_branch: main
+    trackers:
+      - tracker_key: mintswarm--mintswarm
+        kind: github
+        repo: mintswarm/mintswarm
+        field_account: mintswarm
+        installation_id: 4242
+        role: tracking
+        mapping: default
+      - tracker_key: upstream
+        repo: acme/upstream
+        role: source
+        mapping: upstream
+    locations:
+      definitions:
+        repo: mintswarm/mintswarm
+        ref: master
+        path: .mintswarm
+        installation_id: 4242
+      settings:
+        repo: mintswarm/mintswarm
+        host: github
+        ref: mintswarm-settings
+        path: ''
+        installation_id: 4242
+    memories:
+      backend: github-branch
+      repo: mintswarm/memories
+      branch: memories
+      installation_id: 4242
+    decision_tracker: mintswarm--mintswarm
   - project_id: landings
-    repo: mintswarm/landings
-    installation_id: 4242
-    work_branch: trunk
+    repositories:
+      - repo_key: landings
+        repo: mintswarm/landings
+        work_branch: trunk
+    trackers:
+      - tracker_key: landings
+        repo: mintswarm/landings
+        mapping: default
+    locations:
+      definitions:
+        repo: mintswarm/landings
+        ref: trunk
+        path: .mintswarm
+      settings:
+        repo: mintswarm/landings-settings
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: landings
 ";
 
 const MINIMAL: &str = "\
@@ -43,6 +107,41 @@ listen: 127.0.0.1:8080
 database:
   url: postgres://db/mintswarm
 ";
+
+/// The keys of a minimal valid project entry after `project_id: a`, indented as an entry's.
+const ENTRY_KEYS: &str = "    repositories:
+      - repo_key: n
+        repo: o/n
+        work_branch: main
+    trackers:
+      - tracker_key: n
+        repo: o/n
+        mapping: default
+    locations:
+      definitions:
+        repo: o/n
+        ref: main
+        path: .mintswarm
+      settings:
+        repo: o/n
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: n
+";
+
+/// A document with one minimal project entry `a`, `extra` appended to the entry.
+fn entry(extra: &str) -> String {
+    format!("{MINIMAL}projects:\n  - project_id: a\n{ENTRY_KEYS}{extra}")
+}
+
+/// [`entry`] with every line holding `needle` removed, as one whole line.
+fn entry_without(needle: &str) -> String {
+    entry("")
+        .lines()
+        .filter(|line| line.trim() != needle)
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
 
 /// A lookup over a fixed set of variables.
 fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + use<> {
@@ -78,6 +177,20 @@ fn schema_error_at(result: Result<PlaneConfig, Error>, path: &str) -> Error {
     error
 }
 
+fn branch(name: &str) -> BranchName {
+    BranchName(name.to_owned())
+}
+
+fn location(repo: &str, git_ref: &str, path: &str, installation: Option<i64>) -> Location {
+    Location {
+        host: Host::Github,
+        repository: repo.to_owned(),
+        git_ref: branch(git_ref),
+        path: path.to_owned(),
+        installation_id: installation.map(InstallationId),
+    }
+}
+
 #[test]
 fn full_document_loads() {
     let config = load(FULL).expect("loads");
@@ -93,27 +206,122 @@ fn full_document_loads() {
         config.database.password.as_ref().map(|p| p.expose()),
         Some("from-the-file")
     );
+    let mintswarm = ProjectRecord::new(ProjectParts {
+        id: ProjectId("mintswarm".to_owned()),
+        name: "Mintswarm".to_owned(),
+        owner: Some(Owner {
+            kind: OwnerKind::Organisation,
+            id: GitHubUserId(77),
+        }),
+        mode: ProjectMode::Observed,
+        weight: 3,
+        repositories: vec![
+            CodeRepository {
+                repo_key: RepoKey::new("mintswarm--mintswarm").expect("a key"),
+                host: Host::Github,
+                repository: "mintswarm/mintswarm".to_owned(),
+                installation_id: Some(InstallationId(4242)),
+                setup: ProjectSetup::new(branch("master")).expect("valid"),
+            },
+            CodeRepository {
+                repo_key: RepoKey::new("mintswarm--tenets").expect("a key"),
+                host: Host::Github,
+                repository: "mintswarm/tenets".to_owned(),
+                installation_id: None,
+                setup: ProjectSetup::new(branch("main")).expect("valid"),
+            },
+        ],
+        trackers: vec![
+            Tracker {
+                tracker_key: TrackerKey::new("mintswarm--mintswarm").expect("a key"),
+                kind: Host::Github,
+                locator: "mintswarm/mintswarm".to_owned(),
+                field_account: Some(Login("mintswarm".to_owned())),
+                installation_id: Some(InstallationId(4242)),
+                role: TrackerRole::Tracking,
+                mapping: "default".to_owned(),
+            },
+            Tracker {
+                tracker_key: TrackerKey::new("upstream").expect("a key"),
+                kind: Host::Github,
+                locator: "acme/upstream".to_owned(),
+                field_account: None,
+                installation_id: None,
+                role: TrackerRole::Source,
+                mapping: "upstream".to_owned(),
+            },
+        ],
+        installations: vec![Installation {
+            host: Host::Github,
+            id: InstallationId(4242),
+            account: Login("mintswarm".to_owned()),
+        }],
+        definitions: location("mintswarm/mintswarm", "master", ".mintswarm", Some(4242)),
+        settings: location("mintswarm/mintswarm", "mintswarm-settings", "", Some(4242)),
+        memories: MemoryStore {
+            backend: MemoryBackend::GithubBranch,
+            host: Host::Github,
+            repository: "mintswarm/memories".to_owned(),
+            branch: branch("memories"),
+            installation_id: Some(InstallationId(4242)),
+        },
+        decision_tracker: TrackerKey::new("mintswarm--mintswarm").expect("a key"),
+    })
+    .expect("a valid record");
+    assert_eq!(config.projects.len(), 2);
+    assert_eq!(config.projects[0], mintswarm);
+}
+
+#[test]
+fn an_entry_takes_the_defaults_for_what_it_omits() {
+    let config = load(FULL).expect("loads");
+    let landings = &config.projects[1];
+    assert_eq!(landings.id(), &ProjectId("landings".to_owned()));
+    assert_eq!(landings.name(), "landings", "the name is the id");
+    assert_eq!(landings.owner(), None);
+    assert_eq!(landings.mode(), ProjectMode::Observed);
+    assert_eq!(landings.weight(), 1);
+    assert!(landings.installations().is_empty());
+    assert_eq!(landings.repositories()[0].host, Host::Github);
+    assert_eq!(landings.repositories()[0].installation_id, None);
+    let tracker = &landings.trackers()[0];
     assert_eq!(
-        config.projects,
-        vec![
-            ProjectEntry {
-                project_id: ProjectId("mintswarm".to_owned()),
-                repo: "mintswarm/mintswarm".to_owned(),
-                host: Host::Github,
-                installation_id: 4242,
-                weight: 3,
-                work_branch: BranchName("master".to_owned()),
-            },
-            ProjectEntry {
-                project_id: ProjectId("landings".to_owned()),
-                repo: "mintswarm/landings".to_owned(),
-                host: Host::Github,
-                installation_id: 4242,
-                weight: 1,
-                work_branch: BranchName("trunk".to_owned()),
-            },
-        ]
+        (tracker.kind, tracker.role, &tracker.field_account),
+        (Host::Github, TrackerRole::Tracking, &None)
     );
+    assert_eq!(
+        landings.memories(),
+        &MemoryStore {
+            backend: MemoryBackend::GithubBranch,
+            host: Host::Github,
+            repository: "mintswarm/landings-settings".to_owned(),
+            branch: branch(DEFAULT_MEMORY_BRANCH),
+            installation_id: None,
+        },
+        "the memories are on the settings location's repository"
+    );
+}
+
+#[test]
+fn absent_memories_take_the_settings_installation_and_given_ones_fill_their_gaps() {
+    let text = entry("").replace(
+        "        ref: mintswarm-settings\n",
+        "        ref: mintswarm-settings\n        installation_id: 9\n",
+    );
+    let text = text.replace(
+        "    decision_tracker: n\n",
+        "    installations:\n      - installation_id: 9\n        account: o\n    decision_tracker: n\n",
+    );
+    let config = load(&text).expect("loads");
+    assert_eq!(
+        config.projects[0].memories().installation_id,
+        Some(InstallationId(9))
+    );
+    let config = load(&format!("{text}    memories:\n      branch: notes\n")).expect("loads");
+    let memories = config.projects[0].memories();
+    assert_eq!(memories.repository, "o/n");
+    assert_eq!(memories.branch, branch("notes"));
+    assert_eq!(memories.installation_id, None);
 }
 
 #[test]
@@ -233,12 +441,58 @@ fn unknown_keys_are_refused() {
         load("listen: 127.0.0.1:1\ndatabase:\n  url: u\n  user: x\n"),
         "database.user",
     );
-    schema_error_at(
-        load(&format!(
-            "{MINIMAL}projects:\n  - project_id: a\n    repo: o/n\n    installation_id: 1\n    mode: active\n"
-        )),
-        "projects[0].mode",
-    );
+    schema_error_at(load(&entry("    mode: owned\n")), "projects[0].mode");
+    let nested = [
+        (
+            entry("").replace(
+                "        work_branch: main\n",
+                "        work_branch: main\n        extra: 1\n",
+            ),
+            "projects[0].repositories[0].extra",
+        ),
+        (
+            entry("").replace(
+                "        mapping: default\n",
+                "        mapping: default\n        extra: 1\n",
+            ),
+            "projects[0].trackers[0].extra",
+        ),
+        (
+            entry("").replace(
+                "        path: .mintswarm\n",
+                "        path: .mintswarm\n        extra: 1\n",
+            ),
+            "projects[0].locations.definitions.extra",
+        ),
+        (
+            entry("    memories:\n      extra: 1\n"),
+            "projects[0].memories.extra",
+        ),
+        (
+            entry("    owner:\n      kind: person\n      id: 1\n      extra: 1\n"),
+            "projects[0].owner.extra",
+        ),
+        (
+            entry(
+                "    installations:\n      - installation_id: 1\n        account: o\n        extra: 1\n",
+            ),
+            "projects[0].installations[0].extra",
+        ),
+    ];
+    for (text, path) in nested {
+        schema_error_at(load(&text), path);
+    }
+}
+
+#[test]
+fn a_top_level_repo_or_work_branch_is_refused_as_an_unknown_key() {
+    for (extra, path) in [
+        ("    repo: o/n\n", "projects[0].repo"),
+        ("    work_branch: main\n", "projects[0].work_branch"),
+    ] {
+        let error = schema_error_at(load(&entry(extra)), path);
+        assert_eq!(error.message(), "unknown key", "{error}");
+    }
 }
 
 #[test]
@@ -247,84 +501,181 @@ fn required_keys_are_checked() {
     schema_error_at(load("listen: 127.0.0.1:1\n"), "database.url");
     schema_error_at(load("listen: 127.0.0.1:1\ndatabase: {}\n"), "database.url");
     schema_error_at(load("listen: 127.0.0.1\ndatabase:\n  url: u\n"), "listen");
-    let base = format!("{MINIMAL}projects:\n");
-    schema_error_at(
-        load(&format!("{base}  - repo: o/n\n    installation_id: 1\n")),
-        "projects[0].project_id",
+    assert!(load(&entry("")).is_ok(), "the minimal entry loads");
+    let without_id = entry("").replace("  - project_id: a\n", "  -\n");
+    schema_error_at(load(&without_id), "projects[0].project_id");
+    let cases = [
+        (
+            entry("").replace(
+                "    repositories:\n      - repo_key: n\n        repo: o/n\n        work_branch: main\n",
+                "",
+            ),
+            "projects[0].repositories",
+        ),
+        (
+            entry_without("decision_tracker: n"),
+            "projects[0].decision_tracker",
+        ),
+        (
+            entry("").replace("      - repo_key: n\n        repo: o/n\n", "      - repo: o/n\n"),
+            "projects[0].repositories[0].repo_key",
+        ),
+        (
+            entry_without("work_branch: main"),
+            "projects[0].repositories[0].work_branch",
+        ),
+        (
+            entry("").replace(
+                "      - tracker_key: n\n        repo: o/n\n",
+                "      - repo: o/n\n",
+            ),
+            "projects[0].trackers[0].tracker_key",
+        ),
+        (
+            entry_without("mapping: default"),
+            "projects[0].trackers[0].mapping",
+        ),
+        (
+            entry_without("ref: main"),
+            "projects[0].locations.definitions.ref",
+        ),
+        (
+            entry_without("path: .mintswarm"),
+            "projects[0].locations.definitions.path",
+        ),
+    ];
+    for (text, path) in cases {
+        let error = schema_error_at(load(&text), path);
+        assert_eq!(error.message(), "is missing", "{path}: {error}");
+    }
+    let without_settings = entry("").replace(
+        "      settings:\n        repo: o/n\n        ref: mintswarm-settings\n        path: ''\n",
+        "",
     );
-    schema_error_at(
-        load(&format!(
-            "{base}  - project_id: a\n    installation_id: 1\n"
-        )),
-        "projects[0].repo",
+    schema_error_at(load(&without_settings), "projects[0].locations.settings");
+    let no_trackers = entry("").replace(
+        "    trackers:\n      - tracker_key: n\n        repo: o/n\n        mapping: default\n",
+        "    trackers: []\n",
     );
-    schema_error_at(
-        load(&format!("{base}  - project_id: a\n    repo: o/n\n")),
-        "projects[0].installation_id",
-    );
+    schema_error_at(load(&no_trackers), "projects[0].trackers");
 }
 
 #[test]
 fn project_values_are_checked() {
-    let entry = |extra: &str| {
-        format!(
-            "{MINIMAL}projects:\n  - project_id: a\n    repo: o/n\n    installation_id: 1\n{extra}"
-        )
-    };
-    schema_error_at(load(&entry("    host: gitlab\n")), "projects[0].host");
-    schema_error_at(load(&entry("    weight: 0\n")), "projects[0].weight");
-    schema_error_at(
-        load(&entry("    weight: 2147483648\n")),
-        "projects[0].weight",
-    );
-    for repo in ["name", "o/n/x", "/n", "o/"] {
-        let text = format!(
-            "{MINIMAL}projects:\n  - project_id: a\n    repo: {repo}\n    installation_id: 1\n"
-        );
-        schema_error_at(load(&text), "projects[0].repo");
+    let cases = [
+        (entry("    weight: 0\n"), "projects[0].weight"),
+        (entry("    weight: 2147483648\n"), "projects[0].weight"),
+        (entry("    name: ''\n"), "projects[0].name"),
+        (
+            entry("    owner:\n      kind: team\n      id: 1\n"),
+            "projects[0].owner.kind",
+        ),
+        (
+            entry("    owner:\n      kind: person\n      id: 0\n"),
+            "projects[0].owner.id",
+        ),
+        (
+            entry("    installations:\n      - installation_id: 0\n        account: o\n"),
+            "projects[0].installations[0].installation_id",
+        ),
+        (
+            entry("    installations:\n      - installation_id: 1\n        account: ''\n"),
+            "projects[0].installations[0].account",
+        ),
+        (
+            entry("").replace(
+                "        work_branch: main\n",
+                "        work_branch: main\n        host: gitlab\n",
+            ),
+            "projects[0].repositories[0].host",
+        ),
+        (
+            entry("").replace("      - repo_key: n\n", "      - repo_key: .n\n"),
+            "projects[0].repositories[0].repo_key",
+        ),
+        (
+            entry("").replace(
+                "        mapping: default\n",
+                "        mapping: default\n        role: writer\n",
+            ),
+            "projects[0].trackers[0].role",
+        ),
+        (
+            entry("").replace("        ref: main\n", "        ref: bad..name\n"),
+            "projects[0].locations.definitions.ref",
+        ),
+        (
+            entry("").replace("        path: .mintswarm\n", "        path: ../up\n"),
+            "projects[0].locations.definitions.path",
+        ),
+        (
+            entry("    memories:\n      backend: s3\n"),
+            "projects[0].memories.backend",
+        ),
+        (
+            entry("").replace("    decision_tracker: n\n", "    decision_tracker: .n\n"),
+            "projects[0].decision_tracker",
+        ),
+    ];
+    for (text, path) in cases {
+        schema_error_at(load(&text), path);
     }
-    let text =
-        format!("{MINIMAL}projects:\n  - project_id: a\n    repo: o/n\n    installation_id: 0\n");
-    schema_error_at(load(&text), "projects[0].installation_id");
+    for repo in ["name", "o/n/x", "/n", "o/"] {
+        let text = entry("").replace(
+            "      - repo_key: n\n        repo: o/n\n",
+            &format!("      - repo_key: n\n        repo: {repo}\n"),
+        );
+        schema_error_at(load(&text), "projects[0].repositories[0].repo");
+    }
     let twice = format!(
-        "{MINIMAL}projects:\n  - project_id: a\n    repo: o/n\n    installation_id: 1\n    work_branch: main\n  - project_id: a\n    repo: o/m\n    installation_id: 1\n    work_branch: main\n"
+        "{MINIMAL}projects:\n  - project_id: a\n{ENTRY_KEYS}  - project_id: a\n{ENTRY_KEYS}"
     );
     schema_error_at(load(&twice), "projects[1].project_id");
 }
 
 #[test]
-fn the_work_branch_is_required_and_checked() {
-    let entry = |extra: &str| {
-        format!(
-            "{MINIMAL}projects:\n  - project_id: a\n    repo: o/n\n    installation_id: 1\n{extra}"
+fn a_record_error_is_reported_at_the_entry() {
+    let unknown = entry("").replace("    decision_tracker: n\n", "    decision_tracker: other\n");
+    let error = schema_error_at(load(&unknown), "projects[0]");
+    assert_eq!(
+        error.message(),
+        ProjectRecordError::UnknownDecisionTracker(TrackerKey::new("other").expect("a key"))
+            .to_string()
+    );
+    let uncovered = entry("").replace(
+        "        work_branch: main\n",
+        "        work_branch: main\n        installation_id: 5\n",
+    );
+    let error = schema_error_at(load(&uncovered), "projects[0]");
+    assert_eq!(
+        error.message(),
+        ProjectRecordError::UnknownInstallation {
+            host: Host::Github,
+            id: InstallationId(5),
+        }
+        .to_string()
+    );
+}
+
+#[test]
+fn the_work_branch_is_checked_per_repository() {
+    let path = "projects[0].repositories[0].work_branch";
+    let with = |value: &str| {
+        entry("").replace(
+            "        work_branch: main\n",
+            &format!("        work_branch: {value}\n"),
         )
     };
-    let missing = schema_error_at(load(&entry("")), "projects[0].work_branch");
-    assert!(
-        matches!(&missing, Error::Schema { message, .. } if message == "is missing"),
-        "{missing:?}"
-    );
-    let not_string = schema_error_at(
-        load(&entry("    work_branch: [main]\n")),
-        "projects[0].work_branch",
-    );
-    assert!(
-        matches!(&not_string, Error::Schema { message, .. } if message == "must be a string"),
-        "{not_string:?}"
-    );
-    let invalid = schema_error_at(
-        load(&entry("    work_branch: bad..name\n")),
-        "projects[0].work_branch",
-    );
+    let not_string = schema_error_at(load(&with("[main]")), path);
+    assert_eq!(not_string.message(), "must be a string");
+    let invalid = schema_error_at(load(&with("bad..name")), path);
     let expected = SetupError::InvalidWorkBranch("bad..name".to_owned()).to_string();
-    assert!(
-        matches!(&invalid, Error::Schema { message, .. } if *message == expected),
-        "{invalid:?}"
-    );
-    let loaded = load(&entry("    work_branch: release/2.x\n")).expect("loads");
+    assert_eq!(invalid.message(), expected);
+    let loaded = load(&with("release/2.x")).expect("loads");
+    let key = RepoKey::new("n").expect("a key");
     assert_eq!(
-        loaded.projects[0].work_branch,
-        BranchName("release/2.x".to_owned())
+        loaded.projects[0].work_branch(&key),
+        Some(&branch("release/2.x"))
     );
 }
 

@@ -240,7 +240,12 @@ pub(super) const COALESCE_MERGE: &str = "UPDATE mintswarm.jobs \
      SET payload = payload || $2::text::jsonb, rerun = rerun OR status = 'leased' \
      WHERE id = $1";
 
-/// Fails job `$1` with retries left: the backoff is `$2` seconds from the plane's clock.
+/// Whether project `$1` has a work item for number `$2`.
+pub(super) const HAS_WORK_ITEM: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.work_items w \
+     WHERE w.project_id = $1::text AND w.issue = $2::bigint)";
+
+/// Fails job `$1` with retries left: `not_before` is `$2` seconds from the plane's clock, the
+/// backoff or the host's longer wait.
 pub(super) const FAIL_RETRY: &str = concat!(
     "UPDATE mintswarm.jobs SET status = 'failed', \
      attempts = attempts + 1, lease_holder = NULL, lease_attempt = NULL, \
@@ -373,6 +378,7 @@ pub(super) const ALL: &[&str] = &[
     REPEAT_EXHAUSTED,
     COALESCE_FIND,
     COALESCE_MERGE,
+    HAS_WORK_ITEM,
     FAIL_RETRY,
     FAIL_ESCALATE,
     ANY_EXPIRED,

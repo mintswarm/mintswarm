@@ -33,6 +33,7 @@ use std::sync::{Mutex, MutexGuard};
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::retry::{Exhausted, Failure};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
@@ -49,6 +50,7 @@ use mintswarm_github::{
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
 use crate::state_sync::sweep::Listing;
+use crate::tracker::{ReadFailure, ReadFailureKind};
 
 /// The operator's step for a field whose id cannot be resolved, as the deferral log names it.
 const FIELD_IDS_STEP: &str = "set the field on one issue by hand so its values show the field's \
@@ -136,6 +138,21 @@ pub enum GitHubTrackerError {
         /// The trait method called.
         operation: &'static str,
     },
+}
+
+impl ReadFailure for GitHubTrackerError {
+    /// [`ReadError::NotFound`] is `NotFound`, a read whose retries ran out on a rate limit is
+    /// `RateLimited` with the wait GitHub named, and anything else is `Other`.
+    fn read_failure(&self) -> ReadFailureKind {
+        match self {
+            Self::Read(ReadError::NotFound { .. }) => ReadFailureKind::NotFound,
+            Self::Read(ReadError::Exhausted(Exhausted {
+                last: Failure::RateLimited { wait },
+                ..
+            })) => ReadFailureKind::RateLimited { retry_after: *wait },
+            _ => ReadFailureKind::Other,
+        }
+    }
 }
 
 /// The plane's tracker over one GitHub repository.
@@ -707,9 +724,60 @@ pub(crate) fn note_key(body: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use mintswarm_domain::retry::{Exhausted, Failure};
+    use mintswarm_github::ReadError;
     use mintswarm_rules::render::decision::refusal;
 
-    use super::{NOTE_MARKER, STEER_MARKER, comment_key, note_key};
+    use super::{GitHubTrackerError, NOTE_MARKER, STEER_MARKER, comment_key, note_key};
+    use crate::tracker::{ReadFailure, ReadFailureKind};
+
+    fn exhausted(last: Failure) -> GitHubTrackerError {
+        GitHubTrackerError::Read(ReadError::Exhausted(Exhausted {
+            endpoint: "GET /repos/o/r/issues/1".to_owned(),
+            attempts: 3,
+            last,
+        }))
+    }
+
+    #[test]
+    fn a_missing_issue_reads_as_not_found() {
+        let error = GitHubTrackerError::Read(ReadError::NotFound {
+            endpoint: "GET /repos/o/r/issues/1".to_owned(),
+        });
+        assert_eq!(error.read_failure(), ReadFailureKind::NotFound);
+    }
+
+    #[test]
+    fn a_read_exhausted_on_a_rate_limit_carries_its_wait() {
+        let wait = Some(Duration::from_secs(120));
+        assert_eq!(
+            exhausted(Failure::RateLimited { wait }).read_failure(),
+            ReadFailureKind::RateLimited { retry_after: wait }
+        );
+        assert_eq!(
+            exhausted(Failure::RateLimited { wait: None }).read_failure(),
+            ReadFailureKind::RateLimited { retry_after: None }
+        );
+    }
+
+    #[test]
+    fn any_other_failure_is_other() {
+        assert_eq!(
+            exhausted(Failure::Timeout).read_failure(),
+            ReadFailureKind::Other
+        );
+        let status = GitHubTrackerError::Read(ReadError::Status {
+            endpoint: "GET /repos/o/r/issues/1".to_owned(),
+            status: 403,
+        });
+        assert_eq!(status.read_failure(), ReadFailureKind::Other);
+        let unsupported = GitHubTrackerError::Unsupported {
+            operation: "read_issue",
+        };
+        assert_eq!(unsupported.read_failure(), ReadFailureKind::Other);
+    }
 
     #[test]
     fn a_record_or_an_answer_is_keyed_by_its_answer_line() {

@@ -63,12 +63,11 @@ mod pg_tests {
     use std::time::Duration;
 
     use deadpool_postgres::{Manager, Pool, Runtime};
-    use mintswarm_config::{Host, ProjectEntry};
     use mintswarm_core::migrations::apply;
     use mintswarm_core::plane::{self, Intervals, LEADER_LOCK_KEY, Leader, Readiness, probe};
     use mintswarm_core::testing::pg;
-    use mintswarm_domain::ids::ProjectId;
-    use mintswarm_domain::vcs::BranchName;
+    use mintswarm_core::testing::project::parts;
+    use mintswarm_domain::project::ProjectRecord;
     use tokio::sync::watch;
     use tokio_postgres::{Client, Config, NoTls};
 
@@ -130,15 +129,12 @@ mod pg_tests {
             .expect("the pool builds")
     }
 
-    fn entry(id: &str, weight: i32) -> ProjectEntry {
-        ProjectEntry {
-            project_id: ProjectId(id.to_owned()),
-            repo: format!("mintswarm/{id}"),
-            host: Host::Github,
-            installation_id: 4242,
-            weight,
-            work_branch: BranchName("master".to_owned()),
-        }
+    /// The record of project `id` on `mintswarm/<id>`, whose work branch is `master`.
+    fn entry(id: &str, weight: i32) -> ProjectRecord {
+        let repository = format!("mintswarm/{id}");
+        let mut parts = parts(id, &[(&repository, "master")], &repository);
+        parts.weight = weight;
+        ProjectRecord::new(parts).expect("a valid record")
     }
 
     /// The `projects` rows as `(project_id, weight, row_version)`, by id.

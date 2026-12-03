@@ -19,19 +19,18 @@ use std::future::Future;
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Object, Pool, Runtime};
-use mintswarm_config::{DatabaseSettings, ProjectEntry};
-use mintswarm_domain::ids::ProjectId;
+use mintswarm_config::DatabaseSettings;
+use mintswarm_domain::project::ProjectRecord;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_postgres::types::ToSql;
-use tokio_postgres::{Client, NoTls, Row};
+use tokio_postgres::{Client, NoTls};
 
 /// A database's connection config, as [`database_config`] gives it.
 pub use tokio_postgres::Config;
 
 use crate::migrations::{self, ApplyError, Outcome, plan_database, validate};
+use crate::projects::{self, ReconcileError};
 use crate::queue::{PgJobQueue, PgJobQueueError};
-use crate::store::{PgStore, Store, StoreError, Transaction, Versioned};
 use crate::watch::{PgWatchLog, PgWatchLogError, WatchLog};
 
 /// The session advisory lock key the leader holds: the ASCII bytes `mswmlead`, apart from
@@ -133,95 +132,6 @@ impl Readiness {
         .map(|(name, _)| name)
         .collect()
     }
-}
-
-/// A project as the `projects` table keeps it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Project {
-    /// The key.
-    pub project_id: ProjectId,
-    /// The repository as `owner/name`.
-    pub repo: String,
-    /// The code host, such as `github`.
-    pub host: String,
-    /// The GitHub App installation.
-    pub installation_id: i64,
-    /// The project's share of the work.
-    pub weight: i32,
-}
-
-impl From<&ProjectEntry> for Project {
-    fn from(entry: &ProjectEntry) -> Self {
-        Self {
-            project_id: entry.project_id.clone(),
-            repo: entry.repo.clone(),
-            host: entry.host.name().to_owned(),
-            installation_id: entry.installation_id,
-            weight: entry.weight,
-        }
-    }
-}
-
-impl Versioned for Project {
-    const TABLE: &'static str = "projects";
-    const KEY_COLUMN: &'static str = "project_id";
-    const COLUMNS: &'static [&'static str] = &["repo", "host", "installation_id", "weight"];
-
-    type Key = String;
-
-    fn key(&self) -> String {
-        self.project_id.0.clone()
-    }
-
-    fn values(&self) -> Vec<&(dyn ToSql + Sync)> {
-        vec![&self.repo, &self.host, &self.installation_id, &self.weight]
-    }
-
-    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
-        Ok(Self {
-            project_id: ProjectId(row.try_get("project_id")?),
-            repo: row.try_get("repo")?,
-            host: row.try_get("host")?,
-            installation_id: row.try_get("installation_id")?,
-            weight: row.try_get("weight")?,
-        })
-    }
-}
-
-/// What a reconciliation changed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Reconciled {
-    /// The projects that had no row.
-    pub inserted: usize,
-    /// The rows whose repository, host, installation or weight changed.
-    pub updated: usize,
-}
-
-/// Makes the `projects` rows match `entries`, in one transaction: a missing row is inserted,
-/// and a row that differs is updated. Rows of projects that `entries` does not name are left as
-/// they are.
-pub async fn reconcile<S: Store>(
-    store: &S,
-    entries: &[ProjectEntry],
-) -> Result<Reconciled, StoreError> {
-    let mut transaction = store.begin().await?;
-    let mut reconciled = Reconciled::default();
-    for entry in entries {
-        let project = Project::from(entry);
-        match transaction.get::<Project>(&project.key()).await? {
-            None => {
-                transaction.insert(&project).await?;
-                reconciled.inserted += 1;
-            }
-            Some(stored) if stored.record != project => {
-                transaction.update(&project, stored.version).await?;
-                reconciled.updated += 1;
-            }
-            Some(_) => {}
-        }
-    }
-    transaction.commit().await?;
-    Ok(reconciled)
 }
 
 /// The held leader lock. Dropping it ends the lock's session, which releases the lock, and
@@ -567,17 +477,17 @@ pub enum StartError {
     #[error("the database connection pool could not be built")]
     Pool,
     /// The projects could not be reconciled.
-    #[error("the projects of mintswarm.yaml could not be reconciled into the database")]
-    Reconcile(#[source] StoreError),
+    #[error(transparent)]
+    Reconcile(ReconcileError),
 }
 
 /// Starts the plane on the database of `config`: waits for the leader lock as
-/// [`Leader::acquire`] does, applies the embedded migrations, reconciles `projects` through a
-/// [`PgStore`] on a pool of its own, and starts the readiness probe, which runs until the
-/// returned [`Leader`] is dropped.
+/// [`Leader::acquire`] does, applies the embedded migrations, reconciles `projects` with
+/// [`projects::reconcile`] on a pool of its own, and starts the readiness probe, which runs until
+/// the returned [`Leader`] is dropped.
 pub async fn start(
     config: &Config,
-    projects: &[ProjectEntry],
+    projects: &[ProjectRecord],
     readiness: &watch::Sender<Readiness>,
     intervals: Intervals,
 ) -> Result<Leader, StartError> {
@@ -590,7 +500,7 @@ pub async fn start(
         .runtime(Runtime::Tokio1)
         .build()
         .map_err(|_| StartError::Pool)?;
-    reconcile(&PgStore::new(pool.clone()), projects)
+    projects::reconcile(&pool, projects)
         .await
         .map_err(StartError::Reconcile)?;
     leader.tasks.push(spawn_probe(

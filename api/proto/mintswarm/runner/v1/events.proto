@@ -4,6 +4,8 @@ package mintswarm.runner.v1;
 
 import "google/protobuf/timestamp.proto";
 import "mintswarm/runner/v1/artefact.proto";
+import "opentelemetry/proto/collector/logs/v1/logs_service.proto";
+import "opentelemetry/proto/collector/trace/v1/trace_service.proto";
 
 // A batch of runner events (design §8.1). Its events have contiguous,
 // ascending `seq` values.
@@ -37,7 +39,7 @@ message RunnerEvent {
     AttemptStartFailed start_failed = 11;
     // The attempt ended.
     AttemptOutcome outcome = 12;
-    // Token, cost and limit usage observed for the attempt.
+    // Cost and limit usage observed for the attempt.
     Usage usage = 13;
     // A progress step of the attempt.
     Progress progress = 14;
@@ -54,7 +56,19 @@ message RunnerEvent {
     // The attempt suspended, and its job checkpoint is in the plane (#753
     // design §10.1).
     AttemptSuspended suspended = 20;
+    // Facts the attempt recorded, as OTLP spans and log records. Job-fenced.
+    Facts facts = 21;
   }
+}
+
+// Facts an attempt recorded, as OTLP export requests: the messages a journal
+// line holds, decoded by the same `proto::otlp` decoder. At least one of the
+// two is set.
+message Facts {
+  // The facts recorded as spans.
+  opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest spans = 1;
+  // The facts recorded as log records.
+  opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest logs = 2;
 }
 
 // The attempt's harness session started.
@@ -163,20 +177,8 @@ enum AttemptOutcomeKind {
   ATTEMPT_OUTCOME_KIND_LOST = 9;
 }
 
-// Token, cost and limit usage observed for an attempt.
+// Cost and limit usage observed for an attempt.
 message Usage {
-  // Token counts.
-  message Tokens {
-    // Input tokens.
-    uint64 input = 1;
-    // Output tokens.
-    uint64 output = 2;
-    // Tokens read from the prompt cache.
-    uint64 cache_read = 3;
-    // Tokens written to the prompt cache.
-    uint64 cache_write = 4;
-  }
-
   // A cost.
   message Cost {
     // The amount, in `currency`.
@@ -197,8 +199,6 @@ message Usage {
     google.protobuf.Timestamp resets_at = 3;
   }
 
-  // The token counts.
-  Tokens tokens = 1;
   // The cost.
   Cost cost = 2;
   // The account's limits.
@@ -209,21 +209,10 @@ message Usage {
   google.protobuf.Timestamp observed_at = 5;
 }
 
-// A progress step of an attempt. Sent only under the `progress_events`
+// A progress step of an attempt: a change of context usage, a compaction, or
+// a gate that started or finished. Sent only under the `progress_events`
 // feature.
 message Progress {
-  // A harness turn began.
-  message Turn {
-    // The turn's number, from one.
-    uint32 number = 1;
-  }
-
-  // The harness called a tool.
-  message ToolCall {
-    // The tool's name.
-    string name = 1;
-  }
-
   // The harness's context usage changed.
   message ContextUsage {
     // How much of the context window is used, in percent.
@@ -249,10 +238,6 @@ message Progress {
 
   // What happened.
   oneof event {
-    // A harness turn began.
-    Turn turn = 1;
-    // The harness called a tool.
-    ToolCall tool_call = 2;
     // The harness's context usage changed.
     ContextUsage context_usage = 3;
     // The harness compacted its context.
