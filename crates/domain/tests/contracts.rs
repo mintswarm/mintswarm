@@ -446,7 +446,11 @@ fn plane_types_round_trip() {
         round_trip(mode);
         assert_eq!(RunnerMode::from_name(mode.as_str()), Some(mode));
     }
-    for state in [RunnerState::Online, RunnerState::Draining, RunnerState::Paused] {
+    for state in [
+        RunnerState::Online,
+        RunnerState::Draining,
+        RunnerState::Paused,
+    ] {
         round_trip(state);
         assert_eq!(RunnerState::from_name(state.as_str()), Some(state));
     }
