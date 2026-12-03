@@ -14,12 +14,12 @@ use mintswarm_domain::job::{
 };
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{
-    AttemptFailure, AttemptRecord, Coalesced, DEFAULT_BACKOFF_SECONDS, Edge, EdgeEnd, Expired,
-    Expiry, Fenced, Holder, Job, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob,
+    AttemptFailure, AttemptRecord, Carry, Coalesced, DEFAULT_BACKOFF_SECONDS, Edge, EdgeEnd,
+    Expired, Expiry, Fenced, Holder, Job, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob,
     NewJobScope, Retries, RetryDecision, RetrySettings, RuleError, ServiceScope, Successors,
     TakeFilter, Taken,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const RETRIES: Retries = Retries {
     max_attempts: 3,
@@ -562,7 +562,9 @@ fn only_the_service_jobs_may_lack_a_work_item() {
     assert_eq!(
         lacking,
         [
+            Kind::Job(JobKind::Evaluate),
             Kind::Job(JobKind::Sweep),
+            Kind::Job(JobKind::SweepCommit),
             Kind::Job(JobKind::Reconcile),
             Kind::Job(JobKind::Replan),
             Kind::Job(JobKind::PruneAttempts),
@@ -629,6 +631,7 @@ fn successors_default_to_none() {
     assert!(none.jobs.is_empty());
     assert!(none.edges.is_empty());
     assert_eq!(none.repeat_after, None);
+    assert_eq!(none.carry, None);
 
     // A service job's successor, released at once and blocking an existing job.
     let reconcile = NewJob {
@@ -652,6 +655,70 @@ fn successors_default_to_none() {
             reason: BlockReason::Pipeline,
         }],
         repeat_after: None,
+        carry: None,
     };
     assert_ne!(successors, Successors::default());
+}
+
+#[test]
+fn a_live_edge_end_is_its_own_variant() {
+    let id = JobId("1".into());
+    assert_ne!(EdgeEnd::Live(id.clone()), EdgeEnd::Job(id));
+}
+
+fn carry(taken: Value, base: Value) -> Carry {
+    Carry { taken, base }
+}
+
+#[test]
+fn carry_keeps_the_keys_set_during_the_attempt() {
+    let rule = carry(json!({"sweep": {"id": "a"}}), json!({}));
+    assert_eq!(
+        rule.payload(&json!({"sweep": {"id": "a"}, "triggered": {"id": "b"}})),
+        json!({"triggered": {"id": "b"}})
+    );
+}
+
+#[test]
+fn carry_keeps_a_key_whose_value_changed() {
+    let rule = carry(json!({"triggered": {"id": "a"}}), json!({}));
+    assert_eq!(
+        rule.payload(&json!({"triggered": {"id": "b"}})),
+        json!({"triggered": {"id": "b"}})
+    );
+}
+
+#[test]
+fn carry_drops_the_unchanged_keys_and_gives_the_base() {
+    let base = json!({"triggered": {"repeat": true, "due": 60}});
+    let rule = carry(
+        json!({"triggered": {"id": "a"}, "pull": {"id": "c"}}),
+        base.clone(),
+    );
+    assert_eq!(
+        rule.payload(&json!({"triggered": {"id": "a"}, "pull": {"id": "c"}})),
+        base
+    );
+}
+
+#[test]
+fn carry_sets_new_values_over_the_base() {
+    let rule = carry(
+        json!({"label": {"id": "a"}}),
+        json!({"triggered": {"repeat": true}, "commit": "x"}),
+    );
+    assert_eq!(
+        rule.payload(&json!({"label": {"id": "a"}, "triggered": {"id": "b"}})),
+        json!({"triggered": {"id": "b"}, "commit": "x"})
+    );
+}
+
+#[test]
+fn carry_reads_a_non_object_as_no_keys() {
+    let rule = carry(Value::Null, json!({"a": 1}));
+    assert_eq!(rule.payload(&Value::Null), json!({"a": 1}));
+    assert_eq!(
+        carry(Value::Null, Value::Null).payload(&json!({"b": 2})),
+        json!({"b": 2})
+    );
 }

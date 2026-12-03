@@ -147,7 +147,8 @@ named_enum! {
         AwaitClosed => "await_closed",
         /// An external job, completed when its PR is observed merged.
         AwaitMerged => "await_merged",
-        /// A service job: one evaluation of a tracker number, at most one per number.
+        /// A per-number service job, which has no work item: one evaluation of a tracker number,
+        /// at most one per number under `evaluate:<project>:<number>`.
         Evaluate => "evaluate",
         /// A service job: one idempotent action with I/O, such as a tracker write.
         Effect => "effect",
@@ -156,7 +157,8 @@ named_enum! {
         /// A per-project service job, which has no work item: plans one evaluation per listed
         /// issue of a project.
         Sweep => "sweep",
-        /// A service job: stores a sweep's checkpoint once every evaluation of it has completed.
+        /// A per-project service job, which has no work item: stores a sweep's checkpoint once
+        /// every evaluation it planned has completed.
         SweepCommit => "sweep_commit",
         /// A per-number service job, which has no work item: re-reads a tracker number into the
         /// work-item DAG and enqueues the `replan` jobs the change calls for (#831).
@@ -288,7 +290,8 @@ named_enum! {
     /// Why one job blocks another: the reason of a blocking edge.
     pub enum BlockReason {
         /// Order inside one work item, including a work item's `release` waiting on every other
-        /// job of its own, and an `evaluate` waiting on the `interpret` jobs of its number.
+        /// job of its own, an `evaluate` waiting on the `interpret` jobs of its number, and a
+        /// `sweep_commit` waiting on the `evaluate` jobs its sweep planned.
         Pipeline => "pipeline",
         /// A tracker dependency: this item's entry job waits on the blocker item's `release`.
         BlockedBy => "blocked_by",

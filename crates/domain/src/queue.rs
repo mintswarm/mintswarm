@@ -44,15 +44,18 @@ impl Kind {
     }
 
     /// Whether a job of this kind may have no work item: true for the service jobs only, the
-    /// `reconcile`, `replan` and `sweep` jobs, whose [`JobScope`] is a [`ServiceScope`] instead,
-    /// and the plane-wide ones ([`Kind::plane_wide`]), whose scope is [`JobScope::Plane`].
+    /// `evaluate`, `sweep`, `sweep_commit`, `reconcile` and `replan` jobs, whose [`JobScope`] is
+    /// a [`ServiceScope`] instead, and the plane-wide ones ([`Kind::plane_wide`]), whose scope is
+    /// [`JobScope::Plane`].
     pub const fn may_lack_work_item(self) -> bool {
         matches!(
             self,
             Self::Job(
-                JobKind::Reconcile
-                    | JobKind::Replan
+                JobKind::Evaluate
                     | JobKind::Sweep
+                    | JobKind::SweepCommit
+                    | JobKind::Reconcile
+                    | JobKind::Replan
                     | JobKind::PruneAttempts
                     | JobKind::GithubStatusPoll
             )
@@ -114,7 +117,8 @@ impl fmt::Display for Holder {
 pub struct ServiceScope {
     /// The project the job serves.
     pub project: ProjectId,
-    /// The tracker number it serves; `None` for a whole-project job such as a `sweep`.
+    /// The tracker number it serves; `None` for a whole-project job such as a `sweep` or a
+    /// `sweep_commit`.
     pub issue: Option<IssueNumber>,
 }
 
@@ -124,8 +128,8 @@ pub struct ServiceScope {
 pub enum JobScope {
     /// The work item the job belongs to.
     Item(WorkItemId),
-    /// A `reconcile`, `replan` or `sweep` service job's project and number
-    /// ([`Kind::may_lack_work_item`]).
+    /// An `evaluate`, `sweep`, `sweep_commit`, `reconcile` or `replan` service job's project and
+    /// number ([`Kind::may_lack_work_item`]).
     Service(ServiceScope),
     /// A plane-wide service job, such as `prune_attempts`, with neither a work item nor a
     /// project ([`Kind::plane_wide`]).
@@ -559,8 +563,8 @@ pub struct NewWorkItem {
 pub enum NewJobScope {
     /// The work item, inserted when its project and number have none yet.
     Item(NewWorkItem),
-    /// A `reconcile`, `replan` or `sweep` service job's project and number
-    /// ([`Kind::may_lack_work_item`]).
+    /// An `evaluate`, `sweep`, `sweep_commit`, `reconcile` or `replan` service job's project and
+    /// number ([`Kind::may_lack_work_item`]).
     Service(ServiceScope),
     /// A plane-wide service job, with neither a work item nor a project ([`Kind::plane_wide`]).
     Plane,
@@ -588,11 +592,15 @@ pub struct NewJob {
     pub coalesce_key: Option<String>,
 }
 
-/// One end of an edge to insert: an existing job, or one of the same call's new jobs.
+/// One end of an edge to insert: an existing job, a job that may be gone, or one of the same
+/// call's new jobs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EdgeEnd {
-    /// A job already in the queue.
+    /// A job already in the queue; an absent one refuses the call.
     Job(JobId),
+    /// A job that may already be gone: when it is absent, the edge is skipped, since under the
+    /// live-only rule an absent job blocks nothing.
+    Live(JobId),
     /// The new job at this index of the same call's jobs.
     New(usize),
 }
@@ -621,6 +629,39 @@ pub struct Successors {
     /// store's clock: a job that plans itself again, such as `prune_attempts`. A `rerun` takes
     /// precedence and re-opens the job at once.
     pub repeat_after: Option<Duration>,
+    /// When set, a job the `complete` re-opens, through `rerun` or `repeat_after`, gets
+    /// [`Carry::payload`] of its payload as it stands then, instead of keeping it whole.
+    pub carry: Option<Carry>,
+}
+
+/// The payload a re-opened job carries forward: what its handler chose to keep, plus whatever
+/// was coalesced into it during the attempt.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Carry {
+    /// The payload as the attempt took it.
+    pub taken: Value,
+    /// The payload the handler keeps, whatever arrived during the attempt.
+    pub base: Value,
+}
+
+impl Carry {
+    /// The carry rule: `base`, with every key of `current` whose value differs from the same
+    /// key's in `taken`, or that `taken` lacks, set over it. With no such key, the result is
+    /// `base`. A `current` or `taken` that is not an object counts as having no keys.
+    pub fn payload(&self, current: &Value) -> Value {
+        let mut out = match &self.base {
+            Value::Object(base) => base.clone(),
+            _ => serde_json::Map::new(),
+        };
+        if let Value::Object(current) = current {
+            for (key, value) in current {
+                if self.taken.get(key) != Some(value) {
+                    out.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        Value::Object(out)
+    }
 }
 
 /// What a [`JobQueue::coalesce`] did, with the id of the job that holds the key.
@@ -778,7 +819,8 @@ pub trait JobQueue: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Inserts `jobs` and `edges` in one transaction and returns the new jobs' ids, in order.
-    /// An edge's [`EdgeEnd::New`] indexes `jobs`. Refuses an edge that would close a cycle,
+    /// An edge's [`EdgeEnd::New`] indexes `jobs`, and an edge with an [`EdgeEnd::Live`] end on
+    /// a job that is absent is skipped. Refuses an edge that would close a cycle,
     /// a job with no work item whose kind is not [`Kind::may_lack_work_item`], and a job whose
     /// scope is [`NewJobScope::Plane`] exactly when its kind is not [`Kind::plane_wide`]. Each
     /// job's `not_before` is the store's clock plus its `delay`.
@@ -793,9 +835,10 @@ pub trait JobQueue: Send + Sync {
     /// merge rule applies to the job that holds it: an `open` or `failed` job has `job`'s payload
     /// merged into its own, key by key, the new values winning; a `leased` job is merged too, and
     /// its `rerun` set, so [`JobQueue::complete`] re-opens it once instead of deleting it; a
-    /// `cancelled` job is left unchanged. Only the payload merges: the holder's kind, scope,
-    /// priority and `not_before` stay. Refuses a job with no key, and a key held by a job of
-    /// another kind.
+    /// `cancelled` job is left unchanged. An `open` or `failed` holder's `not_before` becomes the
+    /// earlier of its own and the store's clock plus `job.delay`, so a new hand-off never waits
+    /// behind a later repeat. Otherwise only the payload merges: the holder's kind, scope and
+    /// priority stay. Refuses a job with no key, and a key held by a job of another kind.
     fn coalesce(&self, job: NewJob) -> impl Future<Output = Result<Coalesced, Self::Error>> + Send;
 
     /// Adds a blocking edge; refuses one that would close a cycle.
@@ -823,7 +866,9 @@ pub trait JobQueue: Send + Sync {
     /// does, then ends the job. When `rerun` is set the job re-opens at once, with `rerun`
     /// cleared; otherwise, when `successors.repeat_after` is set, it re-opens with the same id
     /// and key, `attempts` reset to 0 and `not_before` that long after the store's clock, so
-    /// each repeat starts with all its retries; otherwise it is deleted with its edges, its work
+    /// each repeat starts with all its retries. A job it re-opens either way gets
+    /// `successors.carry`'s [`Carry::payload`] of its current payload when `carry` is set, and
+    /// keeps its payload otherwise. A job not re-opened is deleted with its edges, its work
     /// item too when it was the item's last job, and every job it left with no blocker gets a
     /// new `open_since`. The attempt is logged with `outcome` and `usage`. Returns the
     /// successors' ids, in order.
