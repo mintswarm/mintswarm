@@ -930,6 +930,21 @@ impl PlaneJobHandler for FailsAndReopens {
     }
 }
 
+/// Succeeds every run, and asks for its exhausted jobs to be re-opened `after` later.
+struct SucceedsAndReopens {
+    after: Duration,
+}
+
+impl PlaneJobHandler for SucceedsAndReopens {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        Box::pin(async { Ok(Done::default()) })
+    }
+
+    fn reopen_exhausted(&self) -> Option<Duration> {
+        Some(self.after)
+    }
+}
+
 /// An `evaluate` service job of number `issue` under its own key.
 fn evaluate(issue: u64) -> NewJob {
     NewJob {
@@ -1015,7 +1030,8 @@ async fn an_exhausted_job_of_a_reopened_kind_is_reopened_after_its_delay() {
     assert_eq!((status.as_str(), attempts), ("failed", 1), "left exhausted");
     drop(executor);
 
-    // An exhausted job left from before is re-opened at once at start.
+    // An exhausted job left from before is re-opened at once at start: the
+    // run that succeeds is due only because that re-opening has no delay.
     admin
         .execute(
             "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1 WHERE id = $1",
@@ -1026,15 +1042,20 @@ async fn an_exhausted_job_of_a_reopened_kind_is_reopened_after_its_delay() {
     let mut handlers = Handlers::new();
     handlers.insert(
         Kind::Job(JobKind::Evaluate),
-        Arc::new(FailsAndReopens { after }),
+        Arc::new(SucceedsAndReopens { after }),
     );
     let restarted = executor_with(&db, handlers, retries, TIMINGS);
-    until("the re-opening at start", async || {
-        row_of(&admin, &evaluate_id).await.1 == 0
+    until("the run after the re-opening at start", async || {
+        scalar::<i64>(
+            &admin,
+            "SELECT count(*) FROM mintswarm.job_attempts \
+             WHERE job_id = $1 AND outcome = 'succeeded'",
+            &[&key(&evaluate_id)],
+        )
+        .await
+            == 1
     })
     .await;
-    let (_, _, not_before) = row_of(&admin, &evaluate_id).await;
-    assert!(not_before <= queue.plane_time().await.unwrap() + Duration::from_secs(1));
     drop(restarted);
     let (status, attempts, _) = row_of(&admin, &effect_id).await;
     assert_eq!(

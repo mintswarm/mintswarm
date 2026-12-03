@@ -835,10 +835,10 @@ pub trait JobQueue: Send + Sync {
     /// merge rule applies to the job that holds it: an `open` or `failed` job has `job`'s payload
     /// merged into its own, key by key, the new values winning; a `leased` job is merged too, and
     /// its `rerun` set, so [`JobQueue::complete`] re-opens it once instead of deleting it; a
-    /// `cancelled` job is left unchanged. An `open` or `failed` holder's `not_before` becomes the
-    /// earlier of its own and the store's clock plus `job.delay`, so a new hand-off never waits
-    /// behind a later repeat. Otherwise only the payload merges: the holder's kind, scope and
-    /// priority stay. Refuses a job with no key, and a key held by a job of another kind.
+    /// `cancelled` job is left unchanged. An `open` holder's `not_before` becomes the earlier of
+    /// its own and the store's clock plus `job.delay`, so a new hand-off never waits behind a
+    /// later repeat; a `failed` holder's stays, so its retry backoff and any host `retry_after`
+    /// hold. Otherwise only the payload merges: the holder's kind, scope and priority stay. Refuses a job with no key, and a key held by a job of another kind.
     fn coalesce(&self, job: NewJob) -> impl Future<Output = Result<Coalesced, Self::Error>> + Send;
 
     /// Adds a blocking edge; refuses one that would close a cycle.

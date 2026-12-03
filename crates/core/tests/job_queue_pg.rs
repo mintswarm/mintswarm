@@ -1642,7 +1642,7 @@ async fn evaluate_and_sweep_commit_are_service_jobs() {
 }
 
 #[tokio::test]
-async fn coalesce_pulls_a_delayed_holder_forward_and_leaves_an_earlier_one() {
+async fn coalesce_pulls_an_open_holder_forward_and_leaves_an_earlier_one_and_a_failed_one() {
     let (_db, queue, admin) = setup().await;
     let hour = Duration::from_secs(3600);
     let delayed = queue
@@ -1681,6 +1681,34 @@ async fn coalesce_pulls_a_delayed_holder_forward_and_leaves_an_earlier_one() {
         .await
         .unwrap();
     assert_eq!(not_before(&admin, &early).await, was, "the earlier stays");
+
+    let failed = queue
+        .coalesce(keyed(3, JobKind::Evaluate, "evaluate:p:3", json!({})))
+        .await
+        .unwrap()
+        .job()
+        .clone();
+    let mut taken = take(&queue, 5, LEASE).await;
+    let taken = taken
+        .iter()
+        .position(|taken| taken.job.id == failed)
+        .map(|at| taken.swap_remove(at))
+        .expect("the failed holder is taken");
+    queue
+        .fail(taken.fence, AttemptOutcome::TimedOut, Value::Null, RETRIES)
+        .await
+        .unwrap();
+    let backoff = not_before(&admin, &failed).await;
+    assert!(backoff > queue.plane_time().await.unwrap(), "in backoff");
+    queue
+        .coalesce(keyed(3, JobKind::Evaluate, "evaluate:p:3", json!({"d": 1})))
+        .await
+        .unwrap();
+    assert_eq!(
+        not_before(&admin, &failed).await,
+        backoff,
+        "the backoff stays"
+    );
 }
 
 #[tokio::test]

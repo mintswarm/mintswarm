@@ -236,12 +236,12 @@ pub(super) const COALESCE_FIND: &str =
 
 /// Merges payload `$2` into job `$1`'s, key by key with the new values winning, and sets
 /// `rerun` when the job is leased, so it runs once more when its attempt completes. An `open`
-/// or `failed` job's `not_before` becomes the earlier of its own and the plane's clock plus `$3`
-/// seconds; a leased job's is left alone.
+/// job's `not_before` becomes the earlier of its own and the plane's clock plus `$3` seconds; a
+/// `failed` job's keeps its retry backoff, and a leased job's is left alone.
 pub(super) const COALESCE_MERGE: &str = concat!(
     "UPDATE mintswarm.jobs \
      SET payload = payload || $2::text::jsonb, rerun = rerun OR status = 'leased', \
-     not_before = CASE WHEN status IN ('open', 'failed') THEN least(not_before, ",
+     not_before = CASE WHEN status = 'open' THEN least(not_before, ",
     clock!(),
     " + make_interval(secs => $3)) ELSE not_before END \
      WHERE id = $1"
