@@ -205,7 +205,7 @@ impl PgJobQueue {
     /// `20261204000000_github_status` and `20261206000000_job_log` migrations, the `evaluate`
     /// and `sweep_commit` service kinds of `20261207000000_evaluate_jobs`, the runners' `mode`
     /// of `20261208000000_runner_presence` and `jobs.refused_at` of
-    /// `20261203193302_refused_jobs` included, and fails with [`PgJobQueueError::NotMigrated`]
+    /// `20261203193837_refused_jobs` included, and fails with [`PgJobQueueError::NotMigrated`]
     /// before that.
     pub async fn schema_ready(&self) -> Result<(), PgJobQueueError> {
         let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;

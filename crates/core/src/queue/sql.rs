@@ -706,7 +706,7 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `jobs_service_kind` constraint as the `20261207000000_evaluate_jobs` migration widens it to
 /// `evaluate` and `sweep_commit`, the runners' `mode` column, which the
 /// `20261208000000_runner_presence` migration adds, and the jobs' `refused_at` column, which the
-/// `20261203193302_refused_jobs` migration adds: false until the leader has migrated.
+/// `20261203193837_refused_jobs` migration adds: false until the leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
      AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
