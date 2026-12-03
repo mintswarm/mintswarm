@@ -33,8 +33,8 @@ pub const ATTEMPT_CAP: u32 = 3;
 /// escalates instead of running another round (decision 5).
 pub const GATE_ROUND_CAP: u32 = 3;
 
-/// Declares a closed enum whose values have stable snake_case names, with an `ALL` list, `as_str`
-/// and a `Display` that writes the name.
+/// Declares a closed enum whose values have stable names, with an `ALL` list, `as_str` and a
+/// `Display` that writes the name.
 macro_rules! named_enum {
     (
         $(#[$meta:meta])*
@@ -52,7 +52,7 @@ macro_rules! named_enum {
             /// Every value, in declaration order.
             pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
 
-            /// The value's stable snake_case name, as the design spells it.
+            /// The value's stable name, as the design spells it.
             pub const fn as_str(self) -> &'static str {
                 match self {
                     $( Self::$variant => $text, )+
