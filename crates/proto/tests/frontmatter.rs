@@ -1,7 +1,8 @@
 //! The frontmatter schemas `schema::frontmatter_schemas` generates and the domain `Frontmatter`
 //! agree: for every kind with frontmatter, both accept the same YAML samples and refuse the same
-//! mutations, unknown keys inside a question and its options included, the schema holds the header keys with their serde names and the kind's data keys,
-//! and the domain `Header` has the fields of `StageResult` but the saver-filled ones.
+//! mutations, unknown keys inside a question and its options included, the schema holds the
+//! header keys with their serde names and the kind's data keys, and the domain `Header` has the
+//! fields of `StageResult` but the saver-filled ones.
 
 #![cfg(test)]
 

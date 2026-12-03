@@ -132,8 +132,9 @@ impl<D: DeserializeOwned> Frontmatter<D> {
     /// with a line break, [`FrontmatterError::DataNotAStruct`] and
     /// [`FrontmatterError::DataClash`] for a data type that cannot split the keys,
     /// [`FrontmatterError::UnknownKey`] for the first key in neither type, then for the first
-    /// unknown key inside `questions`, [`FrontmatterError::Header`] and [`FrontmatterError::Data`] when either part does not
-    /// deserialise, and [`FrontmatterError::WrongKind`].
+    /// unknown key inside `questions`, [`FrontmatterError::Header`] and
+    /// [`FrontmatterError::Data`] when either part does not deserialise, and
+    /// [`FrontmatterError::WrongKind`].
     pub fn from_value(kind: ArtefactKind, value: Value) -> Result<Self, FrontmatterError> {
         if !kind.has_frontmatter() {
             return Err(FrontmatterError::NoFrontmatter { kind });
