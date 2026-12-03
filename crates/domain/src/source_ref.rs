@@ -408,8 +408,11 @@ struct Link {
 enum Candidate {
     /// A reference, to report.
     Found(Match),
-    /// A form that names no source, skipped as a whole up to this byte.
+    /// A qualified reference that names no source, skipped as a whole up to this byte.
     Skip(usize),
+    /// A URL token that names no source, up to this byte: inside it only qualified references
+    /// are matched, since GitHub may not autolink it.
+    Token(usize),
 }
 
 struct Scanner<'a> {
@@ -488,8 +491,10 @@ impl<'a> Scanner<'a> {
         let mut at = range.start;
         // Whether `at` directly follows a match, where the rewritten text gives a boundary.
         let mut after = false;
+        // The end of the URL token naming no source that `at` lies in, if any.
+        let mut token = at;
         while at < range.end {
-            match self.candidate(at, range.end, after) {
+            match self.candidate(at, range.end, after, at < token) {
                 Some(Candidate::Found(m)) => {
                     at = m.range.end;
                     found.push(m);
@@ -497,6 +502,11 @@ impl<'a> Scanner<'a> {
                 }
                 Some(Candidate::Skip(end)) => {
                     at = end;
+                    after = false;
+                }
+                Some(Candidate::Token(end)) => {
+                    token = end;
+                    at += self.next(at).map_or(1, char::len_utf8);
                     after = false;
                 }
                 None => {
@@ -508,7 +518,9 @@ impl<'a> Scanner<'a> {
         found
     }
 
-    fn candidate(&self, at: usize, end: usize, after: bool) -> Option<Candidate> {
+    /// What starts at `at`; `inside` when `at` lies in a URL token naming no source, where only
+    /// a qualified reference is matched.
+    fn candidate(&self, at: usize, end: usize, after: bool, inside: bool) -> Option<Candidate> {
         let found = |range: Range<usize>, form: Form, kind: FindingKind, item: Item| {
             Candidate::Found(Match {
                 class: self.class(range.start),
@@ -523,7 +535,7 @@ impl<'a> Scanner<'a> {
             text,
             destination,
             item,
-        }) = self.link(at, end)
+        }) = self.link(at, end).filter(|_| !inside)
         {
             let inner = self.scan(text.clone());
             let form = Form::Link {
@@ -533,7 +545,7 @@ impl<'a> Scanner<'a> {
             };
             return Some(found(range, form, FindingKind::SourceReference, item));
         }
-        if let Some((range, item)) = self.autolink(at, end) {
+        if let Some((range, item)) = self.autolink(at, end).filter(|_| !inside) {
             return Some(found(
                 range,
                 Form::Plain,
@@ -541,10 +553,10 @@ impl<'a> Scanner<'a> {
                 item,
             ));
         }
-        if let Some((token, item)) = self.url(at, end) {
+        if let Some((token, item)) = self.url(at, end).filter(|_| !inside) {
             return Some(match item {
                 Some(item) => found(token, Form::Plain, FindingKind::SourceReference, item),
-                None => Candidate::Skip(token.end),
+                None => Candidate::Token(token.end),
             });
         }
         let boundary = |excluded: &[char]| {
@@ -553,7 +565,7 @@ impl<'a> Scanner<'a> {
                     .prev(at)
                     .is_none_or(|c| !(word(Some(c)) || excluded.contains(&c)))
         };
-        if boundary(&['/', '.', '-'])
+        if boundary(&['/', '-'])
             && let Some((stop, locator, number)) = self.qualified(at, end)
         {
             return Some(match self.refs.is_source(&locator) {
@@ -566,6 +578,9 @@ impl<'a> Scanner<'a> {
                 }
                 None => Candidate::Skip(stop),
             });
+        }
+        if inside {
+            return None;
         }
         let kind = self.bare?;
         let digits_from = if self.byte(at) == Some(b'#') && boundary(&['&', '/', '#']) {
@@ -749,8 +764,8 @@ impl<'a> Scanner<'a> {
     }
 
     /// A URL token at `at`: its range, and the item when it is a source issue or pull URL. A
-    /// scheme-less `www.` or `github.com/` token that names no source counts only at a word
-    /// boundary.
+    /// scheme-less `www.` token that names no source counts only at a word boundary, and a
+    /// scheme-less `github.com/` one not at all.
     fn url(&self, at: usize, end: usize) -> Option<(Range<usize>, Option<Item>)> {
         let boundary = || {
             self.prev(at)
@@ -792,8 +807,9 @@ impl<'a> Scanner<'a> {
         let token = at..at + trimmed.len();
         match self.source_url(trimmed) {
             Some(item) => Some((token, Some(item))),
-            // A scheme-less token is a URL only at a boundary; a source one is matched anyway.
-            None if !scheme && !boundary() => None,
+            // A scheme-less token is a URL only at a boundary, and GitHub never autolinks a
+            // scheme-less `github.com/`; a source one is matched anyway.
+            None if !scheme && (!boundary() || self.starts_with(at, "github.com/")) => None,
             None => Some((token, None)),
         }
     }

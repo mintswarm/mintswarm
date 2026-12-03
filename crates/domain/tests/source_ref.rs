@@ -60,6 +60,12 @@ const CORPUS: &[&str] = &[
     "[`owner/source#31`](<https://github.com/owner/source/pull/31> 'title')\n",
     "Chained owner/source#32#33, and owner/source#34.\n",
     "Scheme-less github.com/owner/source/issues/35 and x\\https://github.com/owner/source/pull/36\\|",
+    "www.,owner/source#40",
+    "https://,owner/source#41",
+    "https://**owner/source#42**",
+    "www.(owner/source#43)",
+    "see github.com/x,owner/source#44",
+    "github.com/foo...owner/source#45",
     "Spread [over\nlines](https://github.com/owner/source/issues/37) and GH-38https://github.com/owner/source/pull/39",
 ];
 
@@ -279,4 +285,40 @@ fn locators_compare_in_lower_case() {
     assert!(RepoLocator::parse("own_er/repo").is_err());
     assert!(RepoLocator::parse("owner/re po").is_err());
     assert!(RepoLocator::parse("/repo").is_err());
+}
+
+#[test]
+fn references_in_tokens_github_does_not_autolink_are_dropped() {
+    let cases = [
+        ("www.,owner/source#1", "www.,(source reference removed)"),
+        (
+            "https://,owner/source#1",
+            "https://,(source reference removed)",
+        ),
+        (
+            "https://**owner/source#1**",
+            "https://**(source reference removed)**",
+        ),
+        ("www.(owner/source#1)", "www.((source reference removed))"),
+        (
+            "see github.com/x,owner/source#1",
+            "see github.com/x,(source reference removed)",
+        ),
+        (
+            "github.com/foo...owner/source#1",
+            "github.com/foo...(source reference removed)",
+        ),
+    ];
+    for landing in landings() {
+        for surface in Surface::ALL {
+            for (text, expected) in cases {
+                let findings = find(text, surface, &landing, &refs());
+                assert_eq!(findings.len(), 1, "{text:?}");
+                assert_eq!(findings[0].kind, FindingKind::SourceReference);
+                assert!(findings[0].forbidden);
+                let out = neutralise(text, surface, &landing, &refs());
+                assert_eq!(out.as_str(), expected, "{landing} {surface:?}");
+            }
+        }
+    }
 }
