@@ -630,6 +630,7 @@ fn the_live_checks_declare_their_arguments() {
                 "docs/architecture/authentication.md",
                 "docs/architecture/metrics.md",
                 "api/schemas/runner/v1/stage_result.schema.json",
+                "api/schemas/runner/v1/frontmatter/**",
             ],
         ),
         (
