@@ -10,20 +10,21 @@ use mintswarm_proto::check::{Receive, ReceiveError, Rule};
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::prost_types::{Duration, Timestamp};
 use mintswarm_proto::runner::v1::{
-    Ack, ArtefactKind, ArtefactPut, AttemptOutcome, AttemptOutcomeKind, AttemptStartFailed,
-    AttemptStartFailedReason, AttemptStarted, AuthenticateRequest, AuthenticateResponse,
-    CancelClaim, CapabilitiesUpdate, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult,
+    Ack, ArtefactKind, ArtefactPut, Assignment, AttemptOutcome, AttemptOutcomeKind,
+    AttemptStartFailed, AttemptStartFailedReason, AttemptStarted, AttemptSuspended,
+    AuthenticateRequest, AuthenticateResponse, BlobPurpose, CancelClaim, CapabilitiesUpdate,
+    Checkpoint, CheckpointFile, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult,
     ConnectRequest, ConnectResponse, Directive, DirectiveDisposition, DirectiveReceipt, EventBatch,
     GateResult, GetBlobHeader, GetBlobRequest, GetBlobResponse, GoAway, GoAwayReason, Goodbye,
     GoodbyeReason, Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck,
-    HelloRejected, HelloRejectionStatus, HelloRepository, HostMetrics, LeaseState, LoadSummary,
-    NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
-    ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse, Reauthenticate,
+    HelloRejected, HelloRejectionStatus, HelloRepository, HostMetrics, InputFile, Lease,
+    LeaseState, LoadSummary, NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult,
+    Progress, ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse, Reauthenticate,
     Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository, Resend, RunnerEvent,
-    RunnerMode, RunnerState, SessionLimits, SessionTimings, StageResult, StageStatus,
-    StatBlobsRequest, StatBlobsResponse, StepKind, Usage, Warning, connect_request,
-    connect_response, directive, get_blob_response, hello_ack, lease_state, probe_result, progress,
-    put_blob_request, runner_event,
+    RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StageResult, StageStatus,
+    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, SuspendReason, Usage, Warning,
+    assignment, connect_request, connect_response, directive, get_blob_response, hello_ack,
+    lease_state, probe_result, progress, put_blob_request, runner_event, usage,
 };
 
 const REQUEST: &str = "mintswarm.runner.v1.ConnectRequest";
@@ -102,6 +103,7 @@ fn put_blob_header() -> PutBlobHeader {
         media_type: String::new(),
         attempt_id: "a1".to_owned(),
         lease_epoch: 1,
+        purpose: BlobPurpose::Outbox.into(),
     }
 }
 
@@ -110,6 +112,7 @@ fn get_blob_request() -> GetBlobRequest {
         sha256: sha(),
         attempt_id: "a1".to_owned(),
         lease_epoch: 1,
+        purpose: BlobPurpose::Checkpoint.into(),
     }
 }
 
@@ -299,8 +302,102 @@ fn every_event() -> Vec<RunnerEvent> {
             detail: String::new(),
         })),
         job_event(runner_event::Body::StageResult(stage_result())),
+        job_event(runner_event::Body::Suspended(suspended())),
     ]
 }
+
+fn checkpoint() -> Checkpoint {
+    Checkpoint {
+        attempt_id: "a0".to_owned(),
+        wip_ref: "refs/mintswarm/wip/j1/a0".to_owned(),
+        wip_commit: "cd".repeat(20),
+        files: vec![CheckpointFile {
+            path: "continuation.md".to_owned(),
+            sha256: sha(),
+            size: 1,
+        }],
+    }
+}
+
+fn suspended() -> AttemptSuspended {
+    AttemptSuspended {
+        reason: SuspendReason::Drain.into(),
+        checkpoint: Some(checkpoint()),
+    }
+}
+
+fn input() -> InputFile {
+    InputFile {
+        path: "issue.md".to_owned(),
+        sha256: sha(),
+    }
+}
+
+fn lease() -> Option<Lease> {
+    Some(Lease {
+        epoch: 1,
+        expires_at: at(),
+    })
+}
+
+fn stage_job() -> StageJob {
+    StageJob {
+        job_id: "j1".to_owned(),
+        attempt_id: "a1".to_owned(),
+        issue: 804,
+        components: Vec::new(),
+        stage: "implement".to_owned(),
+        harness: "claude".to_owned(),
+        model: "opus".to_owned(),
+        effort: None,
+        base: "ab".repeat(20),
+        instructions: "ab".repeat(20),
+        artefact: ArtefactKind::Handoff.into(),
+        round: 1,
+        inputs: vec![input()],
+    }
+}
+
+fn step_job() -> StepJob {
+    StepJob {
+        job_id: "j2".to_owned(),
+        attempt_id: "a2".to_owned(),
+        step: StepKind::Gates.into(),
+        base: "ab".repeat(20),
+        head: None,
+        inputs: vec![input()],
+    }
+}
+
+/// A stage assignment that resumes from a checkpoint.
+fn stage_assignment() -> Assignment {
+    Assignment {
+        work: Some(assignment::Work::Stage(stage_job())),
+        lease: lease(),
+        checkpoint: Some(checkpoint()),
+    }
+}
+
+/// A fresh step assignment.
+fn step_assignment() -> Assignment {
+    Assignment {
+        work: Some(assignment::Work::Step(step_job())),
+        lease: lease(),
+        checkpoint: None,
+    }
+}
+
+/// A `ClaimResult` that grants `assignments`.
+fn granted(assignments: Vec<Assignment>) -> ConnectResponse {
+    response(connect_response::Body::ClaimResult(ClaimResult {
+        request_id: "r1".to_owned(),
+        assignments,
+        result: None,
+    }))
+}
+
+/// The path of the first assignment of a granted `ClaimResult`.
+const FIRST: &str = "body.claim_result.assignments[0]";
 
 fn heartbeat() -> Heartbeat {
     Heartbeat {
@@ -312,6 +409,12 @@ fn heartbeat() -> Heartbeat {
         held: vec![held()],
         last_seq: 0,
         capabilities_digest: sha(),
+        suspended_kept: vec!["j0".to_owned()],
+        budget: vec![usage::Limit {
+            name: "five_hour".to_owned(),
+            used_percent: 10.0,
+            resets_at: None,
+        }],
     }
 }
 
@@ -329,7 +432,7 @@ fn every_request() -> Vec<ConnectRequest> {
         request(connect_request::Body::Hello(hello())),
         request(connect_request::Body::Claim(Claim {
             request_id: "r1".to_owned(),
-            worker_id: "w1".to_owned(),
+            slots: 2,
         })),
         request(connect_request::Body::CancelClaim(CancelClaim {
             request_id: "r1".to_owned(),
@@ -419,12 +522,15 @@ fn every_response() -> Vec<ConnectResponse> {
                 plane_version: String::new(),
             })),
         })),
+        granted(vec![stage_assignment(), step_assignment()]),
         response(connect_response::Body::ClaimResult(ClaimResult {
             request_id: "r1".to_owned(),
+            assignments: Vec::new(),
             result: Some(claim_result_refused()),
         })),
         response(connect_response::Body::ClaimResult(ClaimResult {
             request_id: "r1".to_owned(),
+            assignments: Vec::new(),
             result: Some(mintswarm_proto::runner::v1::claim_result::Result::NoWork(
                 NoWork {},
             )),
@@ -674,12 +780,12 @@ fn an_unknown_step_kind_is_kept() {
 fn an_empty_id_is_an_empty_id() {
     refused(
         request(connect_request::Body::Claim(Claim {
-            request_id: "r1".to_owned(),
-            worker_id: String::new(),
+            request_id: String::new(),
+            slots: 1,
         }))
         .receive(),
         REQUEST,
-        "body.claim.worker_id",
+        "body.claim.request_id",
         Rule::EmptyId,
     );
     let mut h = hello();
@@ -910,6 +1016,12 @@ fn each_envelope_with_a_default_body_case_returns_without_a_panic() {
         Req::Events(EventBatch {
             events: vec![RunnerEvent::default()],
         }),
+        Req::Events(EventBatch {
+            events: vec![RunnerEvent {
+                body: Some(runner_event::Body::Suspended(AttemptSuspended::default())),
+                ..RunnerEvent::default()
+            }],
+        }),
         Req::Reauthenticate(Reauthenticate::default()),
         Req::Capabilities(CapabilitiesUpdate::default()),
         Req::Metrics(HostMetrics::default()),
@@ -920,6 +1032,10 @@ fn each_envelope_with_a_default_body_case_returns_without_a_panic() {
     for body in [
         Res::HelloAck(HelloAck::default()),
         Res::ClaimResult(ClaimResult::default()),
+        Res::ClaimResult(ClaimResult {
+            assignments: vec![Assignment::default()],
+            ..ClaimResult::default()
+        }),
         Res::HeartbeatAck(HeartbeatAck::default()),
         Res::Ack(Ack::default()),
         Res::Directive(Directive::default()),
@@ -1094,4 +1210,353 @@ fn plane_sent_repository_lists_are_non_empty_and_valid() {
     self::accepted(response(connect_response::Body::HelloAck(HelloAck {
         result: Some(hello_ack::Result::Accepted(accepted)),
     })));
+}
+
+#[test]
+fn an_assignment_needs_its_work_and_lease() {
+    for valid in [stage_assignment(), step_assignment()] {
+        let mut a = valid.clone();
+        a.work = None;
+        refused(
+            granted(vec![a]).receive(),
+            RESPONSE,
+            &format!("{FIRST}.work"),
+            Rule::Missing,
+        );
+        let mut a = valid.clone();
+        a.lease = None;
+        refused(
+            granted(vec![a]).receive(),
+            RESPONSE,
+            &format!("{FIRST}.lease"),
+            Rule::Missing,
+        );
+        let mut a = valid.clone();
+        a.lease = Some(Lease {
+            epoch: 1,
+            expires_at: None,
+        });
+        refused(
+            granted(vec![a]).receive(),
+            RESPONSE,
+            &format!("{FIRST}.lease.expires_at"),
+            Rule::Missing,
+        );
+        let mut a = valid.clone();
+        a.lease = Some(Lease {
+            epoch: 0,
+            expires_at: at(),
+        });
+        refused(
+            granted(vec![a]).receive(),
+            RESPONSE,
+            &format!("{FIRST}.lease.epoch"),
+            Rule::Zero,
+        );
+        let mut a = valid.clone();
+        a.checkpoint = Some(Checkpoint {
+            wip_commit: String::new(),
+            ..checkpoint()
+        });
+        refused(
+            granted(vec![a]).receive(),
+            RESPONSE,
+            &format!("{FIRST}.checkpoint.wip_commit"),
+            Rule::Missing,
+        );
+        let mut a = valid;
+        let mut bad = checkpoint();
+        bad.files[0].sha256 = "AB".repeat(32);
+        a.checkpoint = Some(bad);
+        refused(
+            granted(vec![a]).receive(),
+            RESPONSE,
+            &format!("{FIRST}.checkpoint.files[0].sha256"),
+            Rule::MalformedSha256,
+        );
+    }
+}
+
+#[test]
+fn a_later_assignment_is_checked_too() {
+    let mut second = step_assignment();
+    second.lease = None;
+    refused(
+        granted(vec![stage_assignment(), second]).receive(),
+        RESPONSE,
+        "body.claim_result.assignments[1].lease",
+        Rule::Missing,
+    );
+}
+
+#[test]
+fn a_stage_job_keeps_its_rules() {
+    let stage = |job: StageJob| Assignment {
+        work: Some(assignment::Work::Stage(job)),
+        ..stage_assignment()
+    };
+    let path = format!("{FIRST}.work.stage");
+    refused(
+        granted(vec![stage(StageJob {
+            job_id: String::new(),
+            ..stage_job()
+        })])
+        .receive(),
+        RESPONSE,
+        &format!("{path}.job_id"),
+        Rule::EmptyId,
+    );
+    refused(
+        granted(vec![stage(StageJob {
+            round: 0,
+            ..stage_job()
+        })])
+        .receive(),
+        RESPONSE,
+        &format!("{path}.round"),
+        Rule::Zero,
+    );
+    refused(
+        granted(vec![stage(StageJob {
+            artefact: ArtefactKind::Unspecified.into(),
+            ..stage_job()
+        })])
+        .receive(),
+        RESPONSE,
+        &format!("{path}.artefact"),
+        Rule::Unspecified,
+    );
+    refused(
+        granted(vec![stage(StageJob {
+            inputs: vec![InputFile {
+                sha256: "ab".repeat(31),
+                ..input()
+            }],
+            ..stage_job()
+        })])
+        .receive(),
+        RESPONSE,
+        &format!("{path}.inputs[0].sha256"),
+        Rule::MalformedSha256,
+    );
+}
+
+#[test]
+fn a_step_job_keeps_its_rules() {
+    let step = |job: StepJob| Assignment {
+        work: Some(assignment::Work::Step(job)),
+        ..step_assignment()
+    };
+    let path = format!("{FIRST}.work.step");
+    refused(
+        granted(vec![step(StepJob {
+            job_id: String::new(),
+            ..step_job()
+        })])
+        .receive(),
+        RESPONSE,
+        &format!("{path}.job_id"),
+        Rule::EmptyId,
+    );
+    refused(
+        granted(vec![step(StepJob {
+            attempt_id: String::new(),
+            ..step_job()
+        })])
+        .receive(),
+        RESPONSE,
+        &format!("{path}.attempt_id"),
+        Rule::EmptyId,
+    );
+    refused(
+        granted(vec![step(StepJob {
+            step: StepKind::Unspecified.into(),
+            ..step_job()
+        })])
+        .receive(),
+        RESPONSE,
+        &format!("{path}.step"),
+        Rule::Unspecified,
+    );
+    refused(
+        granted(vec![step(StepJob {
+            base: String::new(),
+            ..step_job()
+        })])
+        .receive(),
+        RESPONSE,
+        &format!("{path}.base"),
+        Rule::Missing,
+    );
+    refused(
+        granted(vec![step(StepJob {
+            inputs: vec![InputFile {
+                sha256: String::new(),
+                ..input()
+            }],
+            ..step_job()
+        })])
+        .receive(),
+        RESPONSE,
+        &format!("{path}.inputs[0].sha256"),
+        Rule::MalformedSha256,
+    );
+}
+
+#[test]
+fn a_step_assignment_with_an_unknown_step_kind_is_kept() {
+    let job = StepJob {
+        step: 99,
+        ..step_job()
+    };
+    let message = granted(vec![Assignment {
+        work: Some(assignment::Work::Step(job)),
+        ..step_assignment()
+    }]);
+    accepted(message);
+}
+
+#[test]
+fn a_claim_result_has_assignments_or_a_result_case() {
+    refused(
+        response(connect_response::Body::ClaimResult(ClaimResult {
+            request_id: "r1".to_owned(),
+            assignments: vec![step_assignment()],
+            result: Some(claim_result_refused()),
+        }))
+        .receive(),
+        RESPONSE,
+        "body.claim_result.result",
+        Rule::Exclusive,
+    );
+    refused(
+        granted(Vec::new()).receive(),
+        RESPONSE,
+        "body.claim_result.result",
+        Rule::Missing,
+    );
+}
+
+#[test]
+fn a_claim_asks_for_at_least_one_slot() {
+    refused(
+        request(connect_request::Body::Claim(Claim {
+            request_id: "r1".to_owned(),
+            slots: 0,
+        }))
+        .receive(),
+        REQUEST,
+        "body.claim.slots",
+        Rule::Zero,
+    );
+}
+
+#[test]
+fn a_heartbeat_names_its_kept_jobs_and_budget_limits() {
+    refused(
+        request(connect_request::Body::Heartbeat(Heartbeat {
+            suspended_kept: vec!["j0".to_owned(), String::new()],
+            ..heartbeat()
+        }))
+        .receive(),
+        REQUEST,
+        "body.heartbeat.suspended_kept[1]",
+        Rule::EmptyId,
+    );
+    refused(
+        request(connect_request::Body::Heartbeat(Heartbeat {
+            budget: vec![usage::Limit::default()],
+            ..heartbeat()
+        }))
+        .receive(),
+        REQUEST,
+        "body.heartbeat.budget[0].name",
+        Rule::Missing,
+    );
+}
+
+#[test]
+fn a_suspension_needs_its_reason_and_checkpoint() {
+    refused(
+        events(vec![job_event(runner_event::Body::Suspended(
+            AttemptSuspended {
+                reason: SuspendReason::Unspecified.into(),
+                ..suspended()
+            },
+        ))])
+        .receive(),
+        REQUEST,
+        "body.events.events[0].body.suspended.reason",
+        Rule::Unspecified,
+    );
+    refused(
+        events(vec![job_event(runner_event::Body::Suspended(
+            AttemptSuspended {
+                checkpoint: None,
+                ..suspended()
+            },
+        ))])
+        .receive(),
+        REQUEST,
+        "body.events.events[0].body.suspended.checkpoint",
+        Rule::Missing,
+    );
+    refused(
+        events(vec![job_event(runner_event::Body::Suspended(
+            AttemptSuspended {
+                checkpoint: Some(Checkpoint {
+                    attempt_id: String::new(),
+                    ..checkpoint()
+                }),
+                ..suspended()
+            },
+        ))])
+        .receive(),
+        REQUEST,
+        "body.events.events[0].body.suspended.checkpoint.attempt_id",
+        Rule::EmptyId,
+    );
+    refused(
+        events(vec![runner_level(runner_event::Body::Suspended(
+            suspended(),
+        ))])
+        .receive(),
+        REQUEST,
+        "body.events.events[0].job_id",
+        Rule::EmptyId,
+    );
+}
+
+#[test]
+fn a_blob_call_states_its_purpose() {
+    refused(
+        PutBlobRequest {
+            part: Some(put_blob_request::Part::Header(PutBlobHeader {
+                purpose: BlobPurpose::Unspecified.into(),
+                ..put_blob_header()
+            })),
+        }
+        .receive(),
+        "mintswarm.runner.v1.PutBlobRequest",
+        "part.header.purpose",
+        Rule::Unspecified,
+    );
+    refused(
+        GetBlobRequest {
+            purpose: BlobPurpose::Unspecified.into(),
+            ..get_blob_request()
+        }
+        .receive(),
+        "mintswarm.runner.v1.GetBlobRequest",
+        "purpose",
+        Rule::Unspecified,
+    );
+}
+
+#[test]
+fn an_exclusive_rule_displays_its_wording() {
+    assert_eq!(
+        Rule::Exclusive.to_string(),
+        "is set together with a field it excludes"
+    );
 }

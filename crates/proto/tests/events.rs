@@ -1,5 +1,5 @@
 //! The `mintswarm.runner.v1` events: `RunnerEvent` has the design's fields
-//! and ten body cases, the outcome and disposition enums have exactly their
+//! and eleven body cases, the outcome and disposition enums have exactly their
 //! values, and `RecordPut` never carries the record's bytes.
 //!
 //! The struct literals are exhaustive and the matches have no wildcard, so a
@@ -13,10 +13,11 @@ use common::full_stage_result;
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
     ArtefactKind, ArtefactPut, AttemptOutcome, AttemptOutcomeKind, AttemptStartFailed,
-    AttemptStartFailedReason, AttemptStarted, DirectiveDisposition, DirectiveReceipt, EventBatch,
-    GateResult, Progress, Question, QuestionKind, QuestionOption, QuestionRecommendation,
-    QuestionReference, QuestionReferenceKind, QuestionShape, RecordPut, RunnerEvent, StageOutput,
-    StageResult, StageStatus, Usage, Warning, progress, runner_event, usage,
+    AttemptStartFailedReason, AttemptStarted, AttemptSuspended, Checkpoint, CheckpointFile,
+    DirectiveDisposition, DirectiveReceipt, EventBatch, GateResult, Progress, Question,
+    QuestionKind, QuestionOption, QuestionRecommendation, QuestionReference, QuestionReferenceKind,
+    QuestionShape, RecordPut, RunnerEvent, StageOutput, StageResult, StageStatus, SuspendReason,
+    Usage, Warning, progress, runner_event, usage,
 };
 use prost::{Message, Name};
 
@@ -130,7 +131,24 @@ fn bodies() -> Vec<runner_event::Body> {
             pr_title: None,
             round: 2,
         }),
+        runner_event::Body::Suspended(suspended()),
     ]
+}
+
+fn suspended() -> AttemptSuspended {
+    AttemptSuspended {
+        reason: SuspendReason::NeedsInput.into(),
+        checkpoint: Some(Checkpoint {
+            attempt_id: "attempt-1".to_owned(),
+            wip_ref: "refs/mintswarm/wip/job-1/attempt-1".to_owned(),
+            wip_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            files: vec![CheckpointFile {
+                path: "scrub-manifest.json".to_owned(),
+                sha256: "ab".repeat(32),
+                size: 128,
+            }],
+        }),
+    }
 }
 
 /// The oneof name of a body case; a wildcard-free match over every variant.
@@ -146,6 +164,7 @@ fn body_name(body: &runner_event::Body) -> &'static str {
         runner_event::Body::Artefact(_) => "artefact",
         runner_event::Body::Receipt(_) => "receipt",
         runner_event::Body::StageResult(_) => "stage_result",
+        runner_event::Body::Suspended(_) => "suspended",
     }
 }
 
@@ -180,12 +199,36 @@ fn runner_event_fields_and_bodies() {
             "artefact",
             "receipt",
             "stage_result",
+            "suspended",
         ]
     );
 
     let batch = EventBatch { events };
     let decoded = EventBatch::decode(batch.encode_to_vec().as_slice()).expect("decodes");
     assert_eq!(decoded, batch);
+}
+
+#[test]
+fn attempt_suspended_round_trips_with_its_fence() {
+    let event = RunnerEvent {
+        seq: 9,
+        at: at(1_800_000_000),
+        job_id: "job-1".to_owned(),
+        attempt_id: "attempt-1".to_owned(),
+        lease_epoch: 3,
+        body: Some(runner_event::Body::Suspended(suspended())),
+    };
+    let decoded = RunnerEvent::decode(event.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, event);
+    let Some(runner_event::Body::Suspended(AttemptSuspended { reason, checkpoint })) = decoded.body
+    else {
+        panic!("the body is suspended");
+    };
+    assert_eq!(reason, i32::from(SuspendReason::NeedsInput));
+    assert_eq!(
+        checkpoint.expect("the checkpoint is set").files[0].path,
+        "scrub-manifest.json"
+    );
 }
 
 #[test]

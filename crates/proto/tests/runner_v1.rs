@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
-    AuthenticateRequest, AuthenticateResponse, ConnectRequest, ConnectResponse, GetBlobHeader,
-    GetBlobRequest, GetBlobResponse, ProjectRepository, PutBlobHeader, PutBlobRequest,
-    PutBlobResponse, Reauthenticate, RegisterRequest, RegisterResponse, Repository,
+    AuthenticateRequest, AuthenticateResponse, BlobPurpose, ConnectRequest, ConnectResponse,
+    GetBlobHeader, GetBlobRequest, GetBlobResponse, ProjectRepository, PutBlobHeader,
+    PutBlobRequest, PutBlobResponse, Reauthenticate, RegisterRequest, RegisterResponse, Repository,
     StatBlobsRequest, StatBlobsResponse, connect_request, get_blob_response, put_blob_request,
     runner_service_client, runner_service_server,
 };
@@ -272,6 +272,7 @@ fn messages_carry_the_design_fields() {
             media_type: "application/json".to_owned(),
             attempt_id: "attempt-1".to_owned(),
             lease_epoch: 4,
+            purpose: BlobPurpose::Outbox.into(),
         })),
     };
     let put_chunk = PutBlobRequest {
@@ -288,8 +289,10 @@ fn messages_carry_the_design_fields() {
         sha256: digest.clone(),
         attempt_id: "attempt-1".to_owned(),
         lease_epoch: 4,
+        purpose: BlobPurpose::Checkpoint.into(),
     };
     assert_eq!(get.lease_epoch, 4);
+    assert_eq!(get.purpose, i32::from(BlobPurpose::Checkpoint));
     let get_header = GetBlobResponse {
         part: Some(get_blob_response::Part::Header(GetBlobHeader {
             sha256: digest,

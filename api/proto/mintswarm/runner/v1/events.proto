@@ -51,11 +51,61 @@ message RunnerEvent {
     DirectiveReceipt receipt = 18;
     // The stage's result block.
     StageResult stage_result = 19;
+    // The attempt suspended, and its job checkpoint is in the plane (#753
+    // design §10.1).
+    AttemptSuspended suspended = 20;
   }
 }
 
 // The attempt's harness session started.
 message AttemptStarted {}
+
+// The attempt suspended (#753 design §10, §10.1): it stopped without an outcome,
+// and its job checkpoint lets any runner resume the job.
+message AttemptSuspended {
+  // Why the attempt suspended.
+  SuspendReason reason = 1;
+  // The job checkpoint the attempt left.
+  Checkpoint checkpoint = 2;
+}
+
+// Why an attempt suspended (#753 design §10.1).
+enum SuspendReason {
+  // Not set; never sent.
+  SUSPEND_REASON_UNSPECIFIED = 0;
+  // The stage waits for a person to answer a question.
+  SUSPEND_REASON_NEEDS_INPUT = 1;
+  // The runner is draining.
+  SUSPEND_REASON_DRAIN = 2;
+}
+
+// A job checkpoint: the state of a suspended job that the plane holds so that
+// any runner can resume it (#753 design §10.1).
+//
+// The work in progress is a scrubbed commit under the WIP ref
+// `refs/mintswarm/wip/<job>/<attempt>`. The allowlisted files of the job
+// directory, the scrub manifest among them, are checkpoint blobs fenced to
+// the attempt, uploaded through `PutBlob` with the checkpoint purpose.
+message Checkpoint {
+  // The attempt that left the checkpoint.
+  string attempt_id = 1;
+  // The WIP ref, `refs/mintswarm/wip/<job>/<attempt>`.
+  string wip_ref = 2;
+  // The commit the WIP ref points at.
+  string wip_commit = 3;
+  // The job-directory files saved as checkpoint blobs.
+  repeated CheckpointFile files = 4;
+}
+
+// One job-directory file of a checkpoint, stored as a checkpoint blob.
+message CheckpointFile {
+  // The file's path under the job directory.
+  string path = 1;
+  // The lowercase hex sha256 of the file's bytes, the blob's sha256.
+  string sha256 = 2;
+  // The size of the file's bytes.
+  uint64 size = 3;
+}
 
 // The attempt could not start.
 message AttemptStartFailed {

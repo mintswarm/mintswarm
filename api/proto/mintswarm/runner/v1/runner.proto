@@ -55,7 +55,8 @@ service RunnerService {
 
   // Downloads one blob that belongs to the fenced attempt's job (design
   // §8.2): the first message is a header, every later one a chunk. Requires
-  // `authorization: Bearer <access token>`.
+  // `authorization: Bearer <access token>`. A checkpoint blob is served only
+  // under the job's current fence (#753 design §10.1).
   rpc GetBlob(GetBlobRequest) returns (stream GetBlobResponse);
 }
 
@@ -159,6 +160,20 @@ message PutBlobHeader {
   string attempt_id = 4;
   // The fence's lease epoch.
   uint64 lease_epoch = 5;
+  // What the blob is for.
+  BlobPurpose purpose = 6;
+}
+
+// What a blob is for (#753 design §10.1).
+enum BlobPurpose {
+  // Not set; never sent.
+  BLOB_PURPOSE_UNSPECIFIED = 0;
+  // The bytes an outbox item names, such as a record or an artefact
+  // revision.
+  BLOB_PURPOSE_OUTBOX = 1;
+  // A job-directory file of a job checkpoint; served only under the job's
+  // current fence.
+  BLOB_PURPOSE_CHECKPOINT = 2;
 }
 
 // The stored blob.
@@ -177,6 +192,9 @@ message GetBlobRequest {
   string attempt_id = 2;
   // The fence's lease epoch.
   uint64 lease_epoch = 3;
+  // What the blob is for; a checkpoint blob is served only under the job's
+  // current fence.
+  BlobPurpose purpose = 4;
 }
 
 // One message of a blob download.

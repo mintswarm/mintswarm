@@ -4,14 +4,15 @@
 
 use super::{At, Receive, ReceiveError, Rule, full_name, stage};
 use crate::runner::v1::{
-    AttemptStartFailedReason, AuthenticateRequest, AuthenticateResponse, ClaimRefusalReason,
-    ConnectRequest, ConnectResponse, Directive, DirectiveDisposition, GateResult, GetBlobRequest,
-    GetBlobResponse, GoAwayReason, GoodbyeReason, Harness, HeldAttempt, Hello, HelloAck,
-    HelloRejectionStatus, PlaneAttemptState, ProbeResult, ProjectRepository, PutBlobRequest,
-    PutBlobResponse, RegisterRequest, RegisterResponse, RunnerEvent, RunnerMode, RunnerState,
-    StatBlobsRequest, StatBlobsResponse, StepKind, claim_result, connect_request, connect_response,
-    directive, get_blob_response, hello_ack, lease_state, probe_result, progress, put_blob_request,
-    runner_event,
+    ArtefactKind, Assignment, AttemptStartFailedReason, AuthenticateRequest, AuthenticateResponse,
+    BlobPurpose, Checkpoint, ClaimRefusalReason, ClaimResult, ConnectRequest, ConnectResponse,
+    Directive, DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason,
+    GoodbyeReason, Harness, HeldAttempt, Hello, HelloAck, HelloRejectionStatus, InputFile,
+    PlaneAttemptState, ProbeResult, ProjectRepository, PutBlobRequest, PutBlobResponse,
+    RegisterRequest, RegisterResponse, RunnerEvent, RunnerMode, RunnerState, StageJob,
+    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, SuspendReason, assignment,
+    claim_result, connect_request, connect_response, directive, get_blob_response, hello_ack,
+    lease_state, probe_result, progress, put_blob_request, runner_event,
 };
 
 /// Implements [`Receive`] for `$message` through `$check`, which checks a
@@ -73,7 +74,9 @@ fn put_blob_request(at: &At<'_>, m: &PutBlobRequest) -> Checked {
             let at = at.child("part.header");
             at.sha256("sha256", &header.sha256)?;
             at.id("attempt_id", &header.attempt_id)?;
-            at.non_zero("lease_epoch", header.lease_epoch)
+            at.non_zero("lease_epoch", header.lease_epoch)?;
+            at.required::<BlobPurpose>("purpose", header.purpose)?;
+            Ok(())
         }
         put_blob_request::Part::Chunk(_) => Ok(()),
     }
@@ -82,7 +85,9 @@ fn put_blob_request(at: &At<'_>, m: &PutBlobRequest) -> Checked {
 fn get_blob_request(at: &At<'_>, m: &GetBlobRequest) -> Checked {
     at.sha256("sha256", &m.sha256)?;
     at.id("attempt_id", &m.attempt_id)?;
-    at.non_zero("lease_epoch", m.lease_epoch)
+    at.non_zero("lease_epoch", m.lease_epoch)?;
+    at.required::<BlobPurpose>("purpose", m.purpose)?;
+    Ok(())
 }
 
 fn connect_request(at: &At<'_>, m: &ConnectRequest) -> Checked {
@@ -95,7 +100,7 @@ fn connect_request(at: &At<'_>, m: &ConnectRequest) -> Checked {
         Body::Claim(claim) => {
             let at = at.child("body.claim");
             at.id("request_id", &claim.request_id)?;
-            at.id("worker_id", &claim.worker_id)
+            at.non_zero("slots", claim.slots.into())
         }
         Body::CancelClaim(cancel) => at
             .child("body.cancel_claim")
@@ -105,7 +110,14 @@ fn connect_request(at: &At<'_>, m: &ConnectRequest) -> Checked {
             at.required::<RunnerState>("state", heartbeat.state)?;
             at.present("load", &heartbeat.load)?;
             held_attempts(&at, "held", &heartbeat.held)?;
-            at.sha256("capabilities_digest", &heartbeat.capabilities_digest)
+            at.sha256("capabilities_digest", &heartbeat.capabilities_digest)?;
+            for (index, job_id) in heartbeat.suspended_kept.iter().enumerate() {
+                at.item("suspended_kept", index).id("", job_id)?;
+            }
+            for (index, limit) in heartbeat.budget.iter().enumerate() {
+                at.item("budget", index).text("name", &limit.name)?;
+            }
+            Ok(())
         }
         Body::Events(batch) => {
             let at = at.child("body.events");
@@ -236,6 +248,14 @@ fn runner_event(at: &At<'_>, m: &RunnerEvent) -> Checked {
     }
     match body {
         Body::Started(_) | Body::Usage(_) => Ok(()),
+        Body::Suspended(suspended) => {
+            let at = at.child("body.suspended");
+            at.required::<SuspendReason>("reason", suspended.reason)?;
+            checkpoint(
+                &at.child("checkpoint"),
+                at.present("checkpoint", &suspended.checkpoint)?,
+            )
+        }
         Body::StartFailed(failed) => {
             at.child("body.start_failed")
                 .required::<AttemptStartFailedReason>("reason", failed.reason)?;
@@ -348,18 +368,7 @@ fn connect_response(at: &At<'_>, m: &ConnectResponse) -> Checked {
     };
     match body {
         Body::HelloAck(ack) => hello_ack(&at.child("body.hello_ack"), ack),
-        Body::ClaimResult(result) => {
-            let at = at.child("body.claim_result");
-            at.id("request_id", &result.request_id)?;
-            match at.present("result", &result.result)? {
-                claim_result::Result::NoWork(_) => Ok(()),
-                claim_result::Result::Refused(refused) => {
-                    at.child("result.refused")
-                        .required::<ClaimRefusalReason>("reason", refused.reason)?;
-                    Ok(())
-                }
-            }
-        }
+        Body::ClaimResult(result) => self::claim_result(&at.child("body.claim_result"), result),
         Body::HeartbeatAck(ack) => {
             let at = at.child("body.heartbeat_ack");
             for (index, lease) in ack.leases.iter().enumerate() {
@@ -390,6 +399,90 @@ fn connect_response(at: &At<'_>, m: &ConnectResponse) -> Checked {
         }
         Body::Ack(_) | Body::Resend(_) => Ok(()),
     }
+}
+
+/// Assignments or a `result` case, never both and never neither.
+fn claim_result(at: &At<'_>, m: &ClaimResult) -> Checked {
+    at.id("request_id", &m.request_id)?;
+    match (&m.result, m.assignments.is_empty()) {
+        (Some(_), false) => return Err(at.fail("result", Rule::Exclusive)),
+        (None, true) => return Err(at.fail("result", Rule::Missing)),
+        _ => {}
+    }
+    for (index, assignment) in m.assignments.iter().enumerate() {
+        self::assignment(&at.item("assignments", index), assignment)?;
+    }
+    match &m.result {
+        None | Some(claim_result::Result::NoWork(_)) => Ok(()),
+        Some(claim_result::Result::Refused(refused)) => {
+            at.child("result.refused")
+                .required::<ClaimRefusalReason>("reason", refused.reason)?;
+            Ok(())
+        }
+    }
+}
+
+fn assignment(at: &At<'_>, m: &Assignment) -> Checked {
+    match at.present("work", &m.work)? {
+        assignment::Work::Stage(stage) => stage_job(&at.child("work.stage"), stage)?,
+        assignment::Work::Step(step) => step_job(&at.child("work.step"), step)?,
+    }
+    let lease = at.present("lease", &m.lease)?;
+    let lease_at = at.child("lease");
+    lease_at.non_zero("epoch", lease.epoch)?;
+    lease_at.present("expires_at", &lease.expires_at)?;
+    match &m.checkpoint {
+        Some(found) => checkpoint(&at.child("checkpoint"), found),
+        None => Ok(()),
+    }
+}
+
+fn stage_job(at: &At<'_>, m: &StageJob) -> Checked {
+    at.id("job_id", &m.job_id)?;
+    at.id("attempt_id", &m.attempt_id)?;
+    at.non_zero("issue", m.issue)?;
+    at.text("stage", &m.stage)?;
+    at.text("harness", &m.harness)?;
+    at.text("model", &m.model)?;
+    at.text("base", &m.base)?;
+    at.text("instructions", &m.instructions)?;
+    at.required::<ArtefactKind>("artefact", m.artefact)?;
+    at.non_zero("round", m.round.into())?;
+    input_files(at, &m.inputs)
+}
+
+fn step_job(at: &At<'_>, m: &StepJob) -> Checked {
+    at.id("job_id", &m.job_id)?;
+    at.id("attempt_id", &m.attempt_id)?;
+    // A step kind this build does not know is kept, as in `Hello.step_kinds`:
+    // the runner answers `attempt_start_failed{reason: unsupported}`.
+    if m.step == StepKind::Unspecified as i32 {
+        return Err(at.fail("step", Rule::Unspecified));
+    }
+    at.text("base", &m.base)?;
+    input_files(at, &m.inputs)
+}
+
+fn input_files(at: &At<'_>, inputs: &[InputFile]) -> Checked {
+    for (index, input) in inputs.iter().enumerate() {
+        let at = at.item("inputs", index);
+        at.text("path", &input.path)?;
+        at.sha256("sha256", &input.sha256)?;
+    }
+    Ok(())
+}
+
+/// A job checkpoint, whether a plane assigns it or a runner reports it.
+fn checkpoint(at: &At<'_>, m: &Checkpoint) -> Checked {
+    at.id("attempt_id", &m.attempt_id)?;
+    at.text("wip_ref", &m.wip_ref)?;
+    at.text("wip_commit", &m.wip_commit)?;
+    for (index, file) in m.files.iter().enumerate() {
+        let at = at.item("files", index);
+        at.text("path", &file.path)?;
+        at.sha256("sha256", &file.sha256)?;
+    }
+    Ok(())
 }
 
 fn hello_ack(at: &At<'_>, m: &HelloAck) -> Checked {

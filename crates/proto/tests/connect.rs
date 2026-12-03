@@ -11,14 +11,15 @@
 
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::runner::v1::{
-    Ack, CancelClaim, CapabilitiesUpdate, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult,
-    ConnectRequest, ConnectResponse, Directive, EventBatch, GoAway, GoAwayReason, Goodbye,
-    GoodbyeReason, Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck,
-    HelloRejected, HelloRejectionStatus, HelloRepository, HostMetrics, LeaseState, LoadSummary,
+    Ack, ArtefactKind, Assignment, BlobPurpose, CancelClaim, CapabilitiesUpdate, Checkpoint,
+    CheckpointFile, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult, ConnectRequest,
+    ConnectResponse, Directive, EventBatch, GoAway, GoAwayReason, Goodbye, GoodbyeReason, Harness,
+    Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected,
+    HelloRejectionStatus, HelloRepository, HostMetrics, InputFile, Lease, LeaseState, LoadSummary,
     NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, ProjectRepository,
     Reauthenticate, Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits,
-    SessionTimings, StepKind, claim_result, connect_request, connect_response, directive,
-    hello_ack, lease_state, probe_result,
+    SessionTimings, StageJob, StepJob, StepKind, SuspendReason, assignment, claim_result,
+    connect_request, connect_response, directive, hello_ack, lease_state, probe_result, usage,
 };
 use prost::Message;
 use std::collections::BTreeMap;
@@ -122,6 +123,69 @@ fn heartbeat() -> Heartbeat {
         held: vec![held()],
         last_seq: 57,
         capabilities_digest: "ab".repeat(32),
+        suspended_kept: vec!["job-7".to_owned()],
+        budget: vec![usage::Limit {
+            name: "five_hour".to_owned(),
+            used_percent: 42.5,
+            resets_at: at(1_800_018_000),
+        }],
+    }
+}
+
+/// A stage assignment that resumes from a checkpoint.
+fn stage_assignment() -> Assignment {
+    Assignment {
+        work: Some(assignment::Work::Stage(StageJob {
+            job_id: "job-7".to_owned(),
+            attempt_id: "attempt-2".to_owned(),
+            issue: 804,
+            components: vec!["api".to_owned(), "domain".to_owned()],
+            stage: "implement".to_owned(),
+            harness: "claude".to_owned(),
+            model: "opus".to_owned(),
+            effort: Some("high".to_owned()),
+            base: "ab".repeat(20),
+            instructions: "cd".repeat(20),
+            artefact: ArtefactKind::Handoff.into(),
+            round: 1,
+            inputs: vec![InputFile {
+                path: "issue.md".to_owned(),
+                sha256: "ef".repeat(32),
+            }],
+        })),
+        lease: Some(Lease {
+            epoch: 4,
+            expires_at: at(1_800_000_060),
+        }),
+        checkpoint: Some(Checkpoint {
+            attempt_id: "attempt-1".to_owned(),
+            wip_ref: "refs/mintswarm/wip/job-7/attempt-1".to_owned(),
+            wip_commit: "12".repeat(20),
+            files: vec![CheckpointFile {
+                path: "continuation.md".to_owned(),
+                sha256: "34".repeat(32),
+                size: 512,
+            }],
+        }),
+    }
+}
+
+/// A fresh step assignment, with no checkpoint.
+fn step_assignment() -> Assignment {
+    Assignment {
+        work: Some(assignment::Work::Step(StepJob {
+            job_id: "job-8".to_owned(),
+            attempt_id: "attempt-3".to_owned(),
+            step: StepKind::Gates.into(),
+            base: "ab".repeat(20),
+            head: Some("56".repeat(20)),
+            inputs: Vec::new(),
+        })),
+        lease: Some(Lease {
+            epoch: 1,
+            expires_at: at(1_800_000_060),
+        }),
+        checkpoint: None,
     }
 }
 
@@ -198,7 +262,7 @@ fn request_bodies() -> Vec<connect_request::Body> {
         connect_request::Body::Hello(hello()),
         connect_request::Body::Claim(Claim {
             request_id: "claim-1".to_owned(),
-            worker_id: "worker-0".to_owned(),
+            slots: 2,
         }),
         connect_request::Body::CancelClaim(CancelClaim {
             request_id: "claim-1".to_owned(),
@@ -233,6 +297,7 @@ fn response_bodies() -> Vec<connect_response::Body> {
         }),
         connect_response::Body::ClaimResult(ClaimResult {
             request_id: "claim-1".to_owned(),
+            assignments: Vec::new(),
             result: Some(claim_result::Result::NoWork(NoWork {})),
         }),
         connect_response::Body::HeartbeatAck(HeartbeatAck {
@@ -586,10 +651,12 @@ fn claim_result_is_no_work_or_refused() {
     let results = [
         ClaimResult {
             request_id: "claim-1".to_owned(),
+            assignments: Vec::new(),
             result: Some(claim_result::Result::NoWork(NoWork {})),
         },
         ClaimResult {
             request_id: "claim-2".to_owned(),
+            assignments: Vec::new(),
             result: Some(claim_result::Result::Refused(ClaimRefused {
                 reason: ClaimRefusalReason::Observer.into(),
             })),
@@ -600,6 +667,102 @@ fn claim_result_is_no_work_or_refused() {
         .filter_map(|result| result.result.as_ref().map(claim_result_name))
         .collect();
     assert_eq!(names, ["no_work", "refused"]);
+}
+
+/// The oneof name of an assignment's work; wildcard-free.
+fn work_name(work: &assignment::Work) -> &'static str {
+    match work {
+        assignment::Work::Stage(_) => "stage",
+        assignment::Work::Step(_) => "step",
+    }
+}
+
+#[test]
+fn claim_result_carries_assignments() {
+    let result = ClaimResult {
+        request_id: "claim-3".to_owned(),
+        assignments: vec![stage_assignment(), step_assignment()],
+        result: None,
+    };
+    let decoded = ClaimResult::decode(result.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, result);
+    let names: Vec<&str> = decoded
+        .assignments
+        .iter()
+        .filter_map(|assignment| assignment.work.as_ref().map(work_name))
+        .collect();
+    assert_eq!(names, ["stage", "step"]);
+    let Assignment {
+        work: _,
+        lease,
+        checkpoint,
+    } = stage_assignment();
+    let Lease { epoch, expires_at } = lease.expect("the lease is set");
+    assert_eq!(epoch, 4);
+    assert!(expires_at.is_some());
+    let Checkpoint {
+        attempt_id,
+        wip_ref,
+        wip_commit,
+        files,
+    } = checkpoint.expect("the checkpoint is set");
+    assert_eq!(attempt_id, "attempt-1");
+    assert_eq!(wip_ref, "refs/mintswarm/wip/job-7/attempt-1");
+    assert_eq!(wip_commit.len(), 40);
+    assert_eq!(files.len(), 1);
+    assert!(step_assignment().checkpoint.is_none());
+}
+
+fn pool() -> &'static prost_reflect::DescriptorPool {
+    mintswarm_proto::descriptor_pool().expect("the embedded descriptor set decodes")
+}
+
+fn message(name: &str) -> prost_reflect::MessageDescriptor {
+    pool()
+        .get_message_by_name(&format!("mintswarm.runner.v1.{name}"))
+        .unwrap_or_else(|| panic!("{name} is defined"))
+}
+
+#[test]
+fn claim_result_field_2_is_repeated_assignment() {
+    let field = message("ClaimResult")
+        .get_field(2)
+        .expect("ClaimResult has field 2");
+    assert_eq!(field.name(), "assignments");
+    assert!(field.is_list());
+    assert!(field.containing_oneof().is_none());
+    let prost_reflect::Kind::Message(kind) = field.kind() else {
+        panic!("field 2 is a message");
+    };
+    assert_eq!(kind.full_name(), "mintswarm.runner.v1.Assignment");
+
+    let assignment = message("Assignment");
+    let oneofs: Vec<String> = assignment
+        .oneofs()
+        .map(|oneof| oneof.name().to_owned())
+        .collect();
+    assert_eq!(oneofs, ["work"]);
+    let fields: Vec<String> = assignment
+        .fields()
+        .map(|field| field.name().to_owned())
+        .collect();
+    assert_eq!(fields, ["stage", "step", "lease", "checkpoint"]);
+    let lease: Vec<String> = message("Lease")
+        .fields()
+        .map(|field| field.name().to_owned())
+        .collect();
+    assert_eq!(lease, ["epoch", "expires_at"]);
+}
+
+#[test]
+fn claim_carries_slots_and_no_worker_id() {
+    let claim = message("Claim");
+    let field = claim.get_field(2).expect("Claim has field 2");
+    assert_eq!(field.name(), "slots");
+    assert!(claim.get_field_by_name("worker_id").is_none());
+    let heartbeat = message("Heartbeat");
+    assert!(heartbeat.get_field_by_name("suspended_kept").is_some());
+    assert!(heartbeat.get_field_by_name("budget").is_some());
 }
 
 #[test]
@@ -613,6 +776,8 @@ fn heartbeat_carries_the_design_fields() {
         held,
         last_seq,
         capabilities_digest,
+        suspended_kept,
+        budget,
     } = heartbeat();
     assert_eq!(state, i32::from(RunnerState::Online));
     assert!(workers_free <= workers_total);
@@ -628,6 +793,20 @@ fn heartbeat_carries_the_design_fields() {
     assert_eq!(held.len(), 1);
     assert_eq!(last_seq, 57);
     assert_eq!(capabilities_digest.len(), 64);
+    assert_eq!(suspended_kept, ["job-7"]);
+    let [
+        usage::Limit {
+            name,
+            used_percent,
+            resets_at,
+        },
+    ] = budget.as_slice()
+    else {
+        panic!("one budget limit");
+    };
+    assert_eq!(name, "five_hour");
+    assert!(*used_percent > 0.0);
+    assert!(resets_at.is_some());
 }
 
 /// The oneof name of a lease's state; wildcard-free.
@@ -934,6 +1113,34 @@ fn smaller_enums() {
             GoodbyeReason::Unspecified | GoodbyeReason::Drained => {}
         }
     }
+    for reason in [
+        SuspendReason::Unspecified,
+        SuspendReason::NeedsInput,
+        SuspendReason::Drain,
+    ] {
+        // Wildcard-free: a value added to the enum fails compilation here.
+        match reason {
+            SuspendReason::Unspecified | SuspendReason::NeedsInput | SuspendReason::Drain => {}
+        }
+    }
+    for purpose in [
+        BlobPurpose::Unspecified,
+        BlobPurpose::Outbox,
+        BlobPurpose::Checkpoint,
+    ] {
+        // Wildcard-free: a value added to the enum fails compilation here.
+        match purpose {
+            BlobPurpose::Unspecified | BlobPurpose::Outbox | BlobPurpose::Checkpoint => {}
+        }
+    }
+    assert_eq!(
+        SuspendReason::from_str_name("SUSPEND_REASON_NEEDS_INPUT"),
+        Some(SuspendReason::NeedsInput)
+    );
+    assert_eq!(
+        BlobPurpose::from_str_name("BLOB_PURPOSE_CHECKPOINT"),
+        Some(BlobPurpose::Checkpoint)
+    );
     assert_eq!(
         PlaneAttemptState::from_str_name("PLANE_ATTEMPT_STATE_ASSIGNED"),
         Some(PlaneAttemptState::Assigned)

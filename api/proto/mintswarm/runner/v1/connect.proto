@@ -5,6 +5,7 @@ package mintswarm.runner.v1;
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "mintswarm/common/v1/secret.proto";
+import "mintswarm/runner/v1/artefact.proto";
 import "mintswarm/runner/v1/events.proto";
 import "mintswarm/runner/v1/steps.proto";
 
@@ -18,7 +19,7 @@ message ConnectRequest {
   oneof body {
     // Opens the session; always the first message.
     Hello hello = 1;
-    // An idle worker asks for work.
+    // Asks for up to `slots` of the runner's assigned jobs.
     Claim claim = 2;
     // Withdraws a claim.
     CancelClaim cancel_claim = 3;
@@ -326,12 +327,13 @@ enum PlaneAttemptState {
   PLANE_ATTEMPT_STATE_STARTED = 2;
 }
 
-// An idle worker asks for work (design §7.1).
+// The runner asks for up to `slots` of its assigned jobs (design §7.1, #753
+// design §14).
 message Claim {
   // The runner's id for this claim, unique within the stream (design §5.3).
   string request_id = 1;
-  // The worker that claims.
-  string worker_id = 2;
+  // How many assigned jobs the runner can take now; never zero.
+  uint32 slots = 2;
 }
 
 // Withdraws a claim (design §7.1). If the plane has already assigned, the
@@ -342,20 +344,103 @@ message CancelClaim {
 }
 
 // Answers a claim, exactly once (design §7.1).
+//
+// A result carries either assignments or a `result` case, never both and
+// never neither.
 message ClaimResult {
   // The claim's `request_id`.
   string request_id = 1;
+  // The jobs assigned to the runner, at most the claim's `slots` (#753 design
+  // §14).
+  repeated Assignment assignments = 2;
 
-  // What the claim got.
+  // What the claim got when it got no assignment.
   oneof result {
-    // Field 2 is left unused for the assignment case, which a later change
-    // adds; it is deliberately not `reserved`.
-
     // Nothing eligible within `claim_wait_seconds`; the worker claims again.
     NoWork no_work = 3;
     // The runner may not claim now.
     ClaimRefused refused = 4;
   }
+}
+
+// One job handed to a runner under a lease (#753 design §14): the work, its
+// lease and, for a suspended job, its job checkpoint.
+message Assignment {
+  // What the runner executes.
+  oneof work {
+    // A stage job, run by a harness.
+    StageJob stage = 1;
+    // A step job.
+    StepJob step = 2;
+  }
+  // The lease the runner holds the job under.
+  Lease lease = 3;
+  // The job checkpoint to resume from, for a suspended job; absent for a
+  // fresh start.
+  Checkpoint checkpoint = 4;
+}
+
+// A lease on an assigned job (#753 design §14).
+message Lease {
+  // The lease epoch: the fence every write for the attempt carries.
+  uint64 epoch = 1;
+  // When the lease runs out unless renewed, in plane time: the plane's
+  // Postgres `now()`, the clock of `HeartbeatAck.plane_time`.
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+// One attempt at a stage, run by a harness.
+message StageJob {
+  // The job's id.
+  string job_id = 1;
+  // The attempt's id.
+  string attempt_id = 2;
+  // The issue the job works on.
+  uint64 issue = 3;
+  // The issue's components, in the issue's order.
+  repeated string components = 4;
+  // The stage's name, as in `.mintswarm/stages/<stage>.md`.
+  string stage = 5;
+  // The harness that runs the stage, for example `claude`.
+  string harness = 6;
+  // The model the harness uses.
+  string model = 7;
+  // The reasoning effort, when the stage sets one.
+  optional string effort = 8;
+  // The commit the stage's tree is materialised from.
+  string base = 9;
+  // The commit the stage definitions are read from.
+  string instructions = 10;
+  // The kind of the artefact the stage must return.
+  ArtefactKind artefact = 11;
+  // The stage round, from 1; the stage's outcome echoes it.
+  uint32 round = 12;
+  // The files written into the job's inputs.
+  repeated InputFile inputs = 13;
+}
+
+// One attempt at a step.
+message StepJob {
+  // The job's id.
+  string job_id = 1;
+  // The attempt's id.
+  string attempt_id = 2;
+  // The step to run.
+  StepKind step = 3;
+  // The commit the step starts from.
+  string base = 4;
+  // The branch head the step works on, when it has one.
+  optional string head = 5;
+  // The files written into the job's inputs.
+  repeated InputFile inputs = 6;
+}
+
+// A file written into a job's inputs, bound by its sha256.
+message InputFile {
+  // The path under `.mintswarm/job/inputs/`.
+  string path = 1;
+  // The lowercase hex sha256 of the file's bytes.
+  string sha256 = 2;
 }
 
 // Nothing eligible for a claim within `claim_wait_seconds` (design §7.1).
@@ -400,6 +485,12 @@ message Heartbeat {
   uint64 last_seq = 7;
   // The lowercase hex sha256 of the runner's current probe results.
   string capabilities_digest = 8;
+  // The jobs whose kept worker the runner still holds: a suspended job's warm
+  // worktree and agent context, which the assigner prefers (#753 design
+  // §10, §14).
+  repeated string suspended_kept = 9;
+  // The runner's harness account limits, as `Usage.limits` reports them.
+  repeated Usage.Limit budget = 10;
 }
 
 // A runner's state (design §7.3).
@@ -430,7 +521,9 @@ message LoadSummary {
 message HeartbeatAck {
   // The state of each lease the heartbeat listed.
   repeated LeaseState leases = 1;
-  // The plane's clock when it answered.
+  // The plane's clock when it answered: its Postgres `now()`, the one clock
+  // for leases, in which `Lease.expires_at` and `LeaseState.expires_at` are
+  // given (#753 design §14).
   google.protobuf.Timestamp plane_time = 2;
   // Whether the capabilities digest differs from the last update the plane
   // stored, so the runner must send its full set again.
