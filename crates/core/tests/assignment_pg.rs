@@ -783,7 +783,7 @@ async fn empty_pool_raises_one_capacity_job_and_clears_it() {
     let (_db, queue, admin) = setup().await;
     let job = insert(&queue, 1).await;
     let first = assign(&queue).await;
-    assert_eq!(first.capacity_raised, [job.clone()]);
+    assert_eq!(first.capacity_raised, std::slice::from_ref(&job));
     assign(&queue).await;
     let capacity = capacity_of(&admin, &job).await;
     assert_eq!(capacity.len(), 1);
@@ -827,7 +827,10 @@ async fn resume_after_suspension(kept: bool) -> String {
         suspended_kept: if kept { vec![job.clone()] } else { vec![] },
         ..heartbeat("b", 1)
     };
-    queue.heartbeat_presence(&hb, "i-1", LEASE).await.unwrap();
+    queue
+        .heartbeat_presence(&hb, "i-1", LEASE)
+        .await
+        .expect("the queue answers");
     age_assignment(&admin, &job, 121.0).await;
     assign(&queue).await;
     assigned_to(&admin, &job).await.expect("assigned")
@@ -1044,7 +1047,10 @@ async fn budget_comes_from_latest_heartbeat() {
     )
     .await;
     let job = insert(&queue, 1).await;
-    assert_eq!(assign(&queue).await.capacity_raised, [job.clone()]);
+    assert_eq!(
+        assign(&queue).await.capacity_raised,
+        std::slice::from_ref(&job)
+    );
     // A hello leaves the budget as the last heartbeat gave it.
     queue
         .hello_presence(&project(), &info("a", 2), "i-1", LEASE)
