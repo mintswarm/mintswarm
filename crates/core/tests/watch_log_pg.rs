@@ -779,10 +779,10 @@ async fn a_verified_delivery_goes_through_ingest_to_a_subscriber() {
     let ingest = Ingest::new(
         std::sync::Arc::clone(&store),
         head,
-        ProjectSenders::new(Senders::new(
-            &mintswarm_config::Trust::default(),
-            Vec::new(),
-        )),
+        ProjectSenders::new(
+            Senders::new(&mintswarm_config::Trust::default(), Vec::new()),
+            mintswarm_core::projects::ProjectRoutes::default(),
+        ),
     );
     let body = br#"{"action":"opened","sender":{"login":"someone","type":"User"}}"#.to_vec();
     let outcome = ingest
