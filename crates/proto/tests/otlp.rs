@@ -2,9 +2,9 @@
 //! shape, the per-kind encoding, exact decoding and the refusals.
 //!
 //! The inputs are the example facts of the domain crate's id fixture, read through
-//! `mintswarm_domain::test_fixtures::FACT_IDS`. Line *i* of `tests/fixtures/otlp/journal.jsonl` is the line of the
-//! first example of `FactKind::ALL[i]`. With `MSW_OTLP_BLESS=1` the golden test writes the file
-//! instead of comparing it.
+//! `mintswarm_domain::test_fixtures::FACT_IDS`. Line *i* of `tests/fixtures/otlp/journal.jsonl`
+//! is the line of the first example of `FactKind::ALL[i]`. With `MSW_OTLP_BLESS=1` the golden
+//! test writes the file instead of comparing it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
