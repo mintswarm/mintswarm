@@ -111,13 +111,14 @@ mintswarm/
 │   ├── architecture/       # approved target architecture
 │   │   ├── authentication.md     # auth contracts
 │   │   ├── item-dag.md           # the work-item DAG store
-│   │   ├── job-log.md            # the job event log
+│   │   ├── job-log.md            # the plane's history log
 │   │   ├── job-queue.md          # the job DAG model
 │   │   ├── metrics.md            # factory metrics and facts
 │   │   ├── project-trackers.md   # tracker roles and mappings
 │   │   ├── projects.md           # project record and routing
 │   │   ├── repository-layout.md  # where each thing goes
 │   │   ├── runner-protocol.md    # runner ⇄ plane protocol
+│   │   ├── runner-registry.md    # registered runners and tokens
 │   │   └── tenets.md             # selecting and rendering tenets
 │   ├── conventions/        # Rust, TypeScript and React conventions
 │   └── guides/             # user-facing setup and usage guides
