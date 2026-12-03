@@ -566,15 +566,16 @@ pub(super) const PRESENCE_HELLO: &str = concat!(
      FROM changed c WHERE EXISTS (SELECT 1 FROM written)"
 );
 
-/// The presence of a runner on its `Heartbeat`, without the lock, on an existing row only:
-/// `$1` the runner, `$2` the instance holding its stream, `$3` its state, `$4` and `$5` its
-/// free and total workers, `$6` its load as JSON text, `$7` its `throttled_until` as given or
-/// NULL, `$8` its kept workers' job ids, `$9` its budget as JSON text, `$10` the liveness window
-/// in seconds. A readable `throttled_until` is stored as the instant it names, an unreadable
-/// one as `infinity`, so the runner stays throttled until a readable value comes. Gives no row
-/// for an unknown runner, and otherwise whether `throttled_until` was unreadable and whether an
-/// input of `fits` changed (state, throttle, budget) or the runner was not live before, and
-/// then notifies `msw_jobs`.
+/// The presence of a runner on its `Heartbeat`, without the lock, on the existing row of a
+/// registered runner that has said hello only: `$1` the runner, `$2` the instance holding its
+/// stream, `$3` its state, `$4` and `$5` its free and total workers, `$6` its load as JSON
+/// text, `$7` its `throttled_until` as given or NULL, `$8` its kept workers' job ids, `$9` its
+/// budget as JSON text, `$10` the liveness window in seconds. A readable `throttled_until` is
+/// stored as the instant it names, an unreadable one as `infinity`, so the runner stays
+/// throttled until a readable value comes. Gives no row, writes nothing and notifies no one for
+/// an unknown runner and for a registered one that has not said hello; otherwise gives whether
+/// `throttled_until` was unreadable and whether an input of `fits` changed (state, throttle,
+/// budget) or the runner was not live before, and then notifies `msw_jobs`.
 pub(super) const PRESENCE_HEARTBEAT: &str = concat!(
     "WITH prior AS (\
      SELECT r.runner_id, r.state, ",
@@ -583,7 +584,8 @@ pub(super) const PRESENCE_HEARTBEAT: &str = concat!(
     runner_budget_exhausted!(statement),
     " AS exhausted, ",
     runner_live!(statement, "$10"),
-    " AS live FROM mintswarm.runners r WHERE r.runner_id = $1::text FOR UPDATE), \
+    " AS live FROM mintswarm.runners r \
+     WHERE r.runner_id = $1::text AND r.connected_instance IS NOT NULL FOR UPDATE), \
      written AS (\
      UPDATE mintswarm.runners r SET connected_instance = $2::text, \
      last_seen = statement_timestamp(), state = $3::text, workers_free = $4::integer, \

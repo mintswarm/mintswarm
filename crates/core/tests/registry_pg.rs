@@ -28,7 +28,9 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{ProjectId, RunnerId};
 use mintswarm_domain::job::JobKind;
-use mintswarm_domain::plane::{HarnessInfo, ProbeSummary, RunnerInfo, RunnerMode};
+use mintswarm_domain::plane::{
+    HarnessInfo, Heartbeat, ProbeSummary, RunnerInfo, RunnerMode, RunnerState,
+};
 use mintswarm_domain::queue::{JobQueue, Kind, RetrySettings};
 use mintswarm_domain::work::StepKind;
 use serde_json::Value;
@@ -428,15 +430,14 @@ async fn an_unregistered_hello_is_refused() {
 
 // Presence.
 
-#[tokio::test]
-async fn hello_presence_for_an_unregistered_runner_writes_and_notifies_nothing() {
-    let (db, _registry, admin) = setup().await;
+/// A connection listening on `msw_jobs`, with the channel of each notification on the receiver.
+async fn jobs_listener(db: &TestDatabase) -> (Client, mpsc::UnboundedReceiver<String>) {
     let (listen, mut connection) = db
         .config()
         .connect(NoTls)
         .await
         .expect("the test database accepts connections");
-    let (send, mut notes) = mpsc::unbounded_channel();
+    let (send, notes) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(Ok(message)) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
             if let AsyncMessage::Notification(note) = message
@@ -446,7 +447,24 @@ async fn hello_presence_for_an_unregistered_runner_writes_and_notifies_nothing()
             }
         }
     });
-    listen.batch_execute("LISTEN msw_jobs").await.unwrap();
+    listen
+        .batch_execute("LISTEN msw_jobs")
+        .await
+        .expect("the listener listens");
+    (listen, notes)
+}
+
+/// Asserts no notification arrives within [`QUIET`].
+async fn quiet(notes: &mut mpsc::UnboundedReceiver<String>) {
+    if let Ok(Some(channel)) = tokio::time::timeout(QUIET, notes.recv()).await {
+        panic!("an unexpected notification on {channel}");
+    }
+}
+
+#[tokio::test]
+async fn hello_presence_for_an_unregistered_runner_writes_and_notifies_nothing() {
+    let (db, _registry, admin) = setup().await;
+    let (_listen, mut notes) = jobs_listener(&db).await;
     let queue = PgJobQueue::new(pool_on(&db));
     let written = queue
         .hello_presence(&info("nobody", "1"), "i-1", LEASE)
@@ -454,9 +472,68 @@ async fn hello_presence_for_an_unregistered_runner_writes_and_notifies_nothing()
         .expect("the queue answers");
     assert_eq!(written, None);
     assert!(runners(&admin).await.is_empty());
-    if let Ok(Some(channel)) = tokio::time::timeout(QUIET, notes.recv()).await {
-        panic!("an unexpected notification on {channel}");
-    }
+    quiet(&mut notes).await;
+}
+
+/// `runner`'s row as (instance, state, free workers, last_seen as text), and whether it is
+/// live within [`LEASE`] as `runner_live` counts it.
+async fn presence_row(admin: &Client, runner: &str) -> (Option<String>, String, i32, String, bool) {
+    let row = admin
+        .query_one(
+            "SELECT connected_instance, state, workers_free, last_seen::text, \
+             connected_instance IS NOT NULL \
+             AND last_seen > statement_timestamp() - make_interval(secs => $2::double precision) \
+             FROM mintswarm.runners WHERE runner_id = $1",
+            &[&runner, &LEASE.as_secs_f64()],
+        )
+        .await
+        .expect("the test database answers");
+    (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4))
+}
+
+#[tokio::test]
+async fn a_heartbeat_before_the_first_hello_writes_and_notifies_nothing() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "a").await;
+    let before = presence_row(&admin, "a").await;
+    assert!(
+        !before.4,
+        "a registered runner is not live before its hello"
+    );
+    let (_listen, mut notes) = jobs_listener(&db).await;
+    let queue = PgJobQueue::new(pool_on(&db));
+    let heartbeat = Heartbeat {
+        runner: rid("a"),
+        state: RunnerState::Draining,
+        workers_free: 2,
+        workers_total: 2,
+        load: 0.5,
+        throttled_until: None,
+        held: vec![],
+        suspended_kept: vec![],
+        budget: vec![],
+    };
+    let written = queue
+        .heartbeat_presence(&heartbeat, "i-1", LEASE)
+        .await
+        .expect("the queue answers");
+    assert_eq!(written, None);
+    assert_eq!(
+        presence_row(&admin, "a").await,
+        before,
+        "nothing is written"
+    );
+    quiet(&mut notes).await;
+    // After its hello, the same heartbeat is written.
+    link_on(&db).hello(&info("a", "1"), &[]).await.unwrap();
+    assert!(
+        queue
+            .heartbeat_presence(&heartbeat, "i-1", LEASE)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(presence_row(&admin, "a").await.1, "draining");
 }
 
 // Capabilities.
