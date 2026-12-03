@@ -127,7 +127,7 @@ pub enum RunnerLinkError {
     /// A claim asked for no slots.
     #[error("a claim must ask for at least one slot")]
     NoSlots,
-    /// The runner is not registered, or, for a claim, has no presence row.
+    /// The runner is not registered.
     #[error("runner {} is not registered", .0.0)]
     UnknownRunner(RunnerId),
 }
