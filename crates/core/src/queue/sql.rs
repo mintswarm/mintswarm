@@ -623,7 +623,7 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// Whether the queue's schema has the plane-wide jobs' `jobs_scope` constraint, which the
 /// `20261203000000_plane_jobs` migration adds, and the GitHub status table, which the
 /// `20261204000000_github_status` migration adds with the status poll's kind, and the runners'
-/// `mode` column, which the `20261205000000_runner_presence` migration adds: false until the
+/// `mode` column, which the `20261208000000_runner_presence` migration adds: false until the
 /// leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \

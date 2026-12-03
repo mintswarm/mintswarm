@@ -10,13 +10,13 @@ mintswarm-server serve --config mintswarm.yaml
 
 `--config` defaults to `mintswarm.yaml` in the current directory; `mintswarm-server serve --help` lists the other options and their defaults. On start, `serve`:
 
-1. loads the settings and refuses a `listen` or `--watch-listen` address that is not loopback (see below), and a zero retention bound, then builds the client of GitHub's status page with the `github_status` settings;
+1. loads the settings and refuses a `listen` or `--watch-listen` address that is not loopback (see below), a zero retention bound, and two projects that name one repository, in any role, with an error naming both, then builds the client of GitHub's status page with the `github_status` settings;
 2. loads the webhook secret, as `webhooks` does (see [The webhook secret](#the-webhook-secret));
 3. binds `listen` and `--watch-listen`, and prints `mintswarm-server serve: listening on http://<addr>` and `mintswarm-server serve: serving the watch on http://<addr>` on stderr;
 4. starts receiving webhooks on `listen`, and waits for the watch log's tables, trying every second, then ingests, prunes and serves the watch (see [Webhooks and the watch](#webhooks-and-the-watch));
 5. takes the leader lock, a Postgres session advisory lock held on a connection of its own;
 6. applies the database migrations, as `migrate` does;
-7. makes the `projects` rows match `projects:` in the settings;
+7. reconciles `projects:` in the settings into the project tables (see [The settings](#the-settings));
 8. starts the readiness probe.
 
 Beside these steps, once the leader's migrations have made the job queue's tables, every instance runs the plane executor, which plans and runs the attempt-log prune and the GitHub status poll. The poll reads `github_status.endpoint` every `github_status.interval` and records each GitHub component's state, and the outages it finds, in Postgres.
@@ -27,7 +27,7 @@ The plane's database must be Postgres 16 or later: the assigner reads runner-sup
 
 Only one instance leads at a time. A second `serve` against the same database is a standby: it tries for the lock every second and answers `/readyz` with `503` until the leader's database session ends, then takes over and goes through steps 6 to 8. A standby still takes part in steps 3 and 4: it receives webhooks, and ingests and serves the watch once the leader's migrations have made the watch log's tables. Until they exist, verified deliveries wait in the receiver's queue and watch calls wait for the listener to start serving. While the database cannot be reached, `serve` keeps trying every second instead of exiting. A leader whose lock session ends or stops answering exits 1, so it must run under a supervisor that restarts it, such as compose with a restart policy; it comes back as a standby.
 
-It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops serving HTTP, waiting for the requests in progress for at most twice `--read-timeout`; closes the receiver's queue and drains it into the watch log, for at most twice `--read-timeout` again, after which every delivery still queued is reported on stderr as not stored; stops the watch listener, ending open `Subscribe` streams with `UNAVAILABLE`, within 2 seconds more; releases the lock and exits 0. A stop therefore takes at most four times `--read-timeout` plus 2 seconds, 42 seconds by default. It exits 1 on a settings error, a status-page client that cannot be built, a missing or empty webhook secret, a refused address or watch address, a zero retention bound, a failed migration or reconciliation, a lost lock, a watch log recreated under it, or a watch listener that fails.
+It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops serving HTTP, waiting for the requests in progress for at most twice `--read-timeout`; closes the receiver's queue and drains it into the watch log, for at most twice `--read-timeout` again, after which every delivery still queued is reported on stderr as not stored; stops the watch listener, ending open `Subscribe` streams with `UNAVAILABLE`, within 2 seconds more; releases the lock and exits 0. A stop therefore takes at most four times `--read-timeout` plus 2 seconds, 42 seconds by default. It exits 1 on a settings error, a status-page client that cannot be built, a missing or empty webhook secret, a refused address or watch address, projects that share a repository, a zero retention bound, a failed migration or reconciliation, a lost lock, a watch log recreated under it, or a watch listener that fails.
 
 ### Health
 
@@ -41,13 +41,14 @@ No auth provider exists yet, so nothing could check who calls the plane. `serve`
 ### Webhooks and the watch
 
 - **The receiver.** `serve` serves the same receiver as `webhooks` on `listen`, beside the health routes, with the same secret and bounds options: the role paths and `/github/webhook` (see [Receiving webhooks](#receiving-webhooks)), the signature check, `401`, `413`, `408` and `429`, and the unexpected-event warning. A verified delivery is answered `202` at once and queued; `--max-queued` bounds how many wait while the watch log opens or an append is retried.
-- **Ingest.** Each queued delivery is normalised into a `github.webhook` event and appended to the watch log in Postgres in one transaction. An append that fails on a lost connection or another transient database error is retried every second for up to 30 seconds. A delivery not stored after its `202`, because its append failed or its body is not a JSON object, is reported on stderr as one JSON line, such as `{"received_at":"…","error":"the watch log store failed: …","app":"keeper","delivery":"…","event":"…"}`, and must be redelivered by hand; a redelivery is safe, since a delivery id is stored once.
+- **Ingest.** Each queued delivery is normalised into a `github.webhook` event, routed to the project that names its repository, and appended to the watch log in Postgres in one transaction. An append that fails on a lost connection or another transient database error is retried every second for up to 30 seconds. A delivery not stored after its `202`, because its append failed or its body is not a JSON object, is reported on stderr as one JSON line, such as `{"received_at":"…","error":"the watch log store failed: …","app":"keeper","delivery":"…","event":"…"}`, and must be redelivered by hand; a redelivery is safe, since a delivery id is stored once.
+- **Routing.** A delivery's repository routes to the project that names it as a code repository, a tracker, a definitions or settings location or its memory store, compared without case. A delivery from a repository no project names is dropped, never stored, and reported as one JSON line, such as `{"received_at":"…","dropped":"unknown_repository","repository":"acme/other","app":"keeper","delivery":"…","event":"…"}`; it needs no redelivery. A delivery that names no repository, such as `ping` or `installation`, is stored as usual.
 - **Across instances.** Every instance ingests what it receives; the store's advisory lock orders the appends, and each instance reads the store's head every second, so a watch client on any instance sees what every instance ingested within about a second. Every instance also prunes, under the same lock.
-- **Senders.** Each event's sender is classed MAINTAINER when it is a trusted author of the event's project, else SELF when it is one of the `--self-login` logins, else APP for a bot and PERSON otherwise; logins and repositories are compared without case.
-  - **The trust read.** At start every instance reads `tracker.ingest.trusted.authors` from `.mintswarm/config.yaml` at the head of each project's `work_branch`, never the default branch, through the keeper App, with a token that reads contents and metadata only. It keeps the result in memory, and nothing is stored. A change on the work branch is read at the next start.
+- **Senders.** Each event's sender is classed MAINTAINER when it is a trusted author of the project its repository routes to, else SELF when it is one of the `--self-login` logins, else APP for a bot and PERSON otherwise; logins and repositories are compared without case.
+  - **The trust read.** At start every instance reads `tracker.ingest.trusted.authors` from `.mintswarm/config.yaml` of each project's first code repository, at the head of that repository's `work_branch`, never the default branch, through the keeper App, with a token that reads contents and metadata only. It keeps the result in memory, and nothing is stored. A change on the work branch is read at the next start.
   - **The keeper's config.** It is the file `MSW_KEEPER_CONFIG` names, or else `~/.config/mintswarm/keeper-app.json`, with its key in the key store it names. A config that is missing or has no usable slug (empty, or other than ASCII letters, digits and `-`), or that is the bee's, by path (`MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`), by slug, or by the bee's app id or client id, is refused.
   - **Retries.** A rate limit, a transport error, a token request whose retries ran out or a 5xx answer to it is retried after the larger of the host's `retry_after` and 30 seconds; any other error, such as a missing or invalid config, after 10 minutes. Each change of error class is one JSON line on stderr, such as `{"at":"…","project":"mintswarm","trust":"failing","class":"config_missing","error":"…"}`, and a success one `loaded` line with the number of trusted authors.
-  - **The SELF-only fallback.** Until a project's read succeeds, its events are classed as if it had no trusted author, and the other projects' events are classed and ingested as usual. When the keeper's config is refused or cannot be loaded, or the key store or token client cannot be set up, one `unavailable` line is written and every project stays SELF-only; `serve` keeps running.
+  - **The SELF-only fallback.** Until a project's read succeeds, its events are classed as if it had no trusted author, and the other projects' events are classed and ingested as usual. A project with no code repository has no read: one `failing` line of class `no_repository` is written, and it stays SELF-only. When the keeper's config is refused or cannot be loaded, or the key store or token client cannot be set up, one `unavailable` line is written and every project stays SELF-only; `serve` keeps running.
 - **The watch listener.** `--watch-listen` serves the watch service, `mintswarm.watch.v1.WatchService`, as gRPC over cleartext HTTP/2, with HTTP/2 keepalive pings every 20 seconds and a 20-second timeout. gRPC is not served on `listen`.
 - **Pruning.** The log is pruned to `--retention-age` and `--retention-events` at start and every 10 minutes. Both bounds must be positive, and there is no unlimited form.
 - **Store reports.** A failed prune, the head reads starting to fail or recovering, and the watch log not opening yet are each one JSON line on stderr, such as `{"at":"…","watch_log":"waiting_to_open","error":"…"}`. A watch log recreated under a running `serve` ends it with exit 1, so its supervisor restarts it on the new store.
@@ -61,11 +62,49 @@ database:
   password: …                   # optional: replaces the URL's password
 projects:                       # optional: the projects the plane serves
   - project_id: mintswarm       # required, unique
-    repo: mintswarm/mintswarm   # required: owner/name
-    host: github                # optional: github, the only host for now
-    installation_id: 12345678   # required: the GitHub App installation
+    name: mintswarm             # optional: the display name, the id by default
+    owner:                      # optional: who answers for the project
+      kind: organisation        # person or organisation
+      id: 12345                 # its GitHub numeric id
     weight: 1                   # optional: a positive integer, 1 by default
-    work_branch: master         # required: the branch the factory integrates into, not assumed to be the default branch
+    installations:              # optional: the GitHub App installations the project uses
+      - host: github            # optional: github, the only host for now
+        installation_id: 12345678
+        account: mintswarm      # the account the App is installed on
+    repositories:               # required: the code repositories, possibly none
+      - repo_key: mintswarm--mintswarm    # required: unique in the project, one path component
+        repo: mintswarm/mintswarm         # required: owner/name
+        host: github                      # optional: github by default
+        installation_id: 12345678         # optional: one of installations
+        work_branch: master               # required: the branch the factory integrates into, not assumed to be the default branch
+      - repo_key: mintswarm--tenets
+        repo: mintswarm/tenets
+        work_branch: main
+    trackers:                   # required: at least one, one with the tracking role
+      - tracker_key: mintswarm--mintswarm # required: unique in the project
+        repo: mintswarm/mintswarm         # required: the issues' repository, owner/name
+        kind: github                      # optional: github by default
+        role: tracking                    # optional: tracking (read and written) or source (read only), tracking by default
+        mapping: default                  # required: the name of the tracker's field mapping
+        field_account: mintswarm          # optional: the account that holds the tracker's field ids
+        installation_id: 12345678         # optional: one of installations
+    locations:                  # required: where the factory definitions and settings are kept
+      definitions:
+        repo: mintswarm/mintswarm         # required: owner/name, any repository
+        ref: master                       # required: a branch
+        path: .mintswarm                  # required: a relative directory, '' for the root
+        host: github                      # optional
+        installation_id: 12345678         # optional
+      settings:
+        repo: mintswarm/mintswarm
+        ref: mintswarm-settings
+        path: ''
+    memories:                   # optional: the memory store, the settings location's repository on mintswarm-memories by default
+      backend: github-branch            # optional: github-branch, the only backend for now
+      repo: mintswarm/mintswarm         # optional: the settings location's repository by default
+      branch: mintswarm-memories        # optional: mintswarm-memories by default
+      installation_id: 12345678         # optional
+    decision_tracker: mintswarm--mintswarm   # required: a tracker with the tracking role, where Decision issues are filed
 github_status:                  # optional: how the plane polls GitHub's status page
   interval: 60                  # optional: whole seconds between polls, from 1 to 86400 (one day), 60 by default
   endpoint: https://www.githubstatus.com/api/v2/components.json   # optional: an absolute http or https URL, this one by default
@@ -73,7 +112,9 @@ queue:                          # optional: the job queue's settings
   assignment_timeout: 120       # optional: whole seconds a runner has to claim an assigned job before it may move, from 1 to 86400 (one day), 120 by default
 ```
 
-Any other key is refused, and an invalid `work_branch` is refused with its name. On each start, an entry without a row is added, and a row whose `repo`, `host`, `installation_id` or `weight` changed is updated. A row whose entry was removed from the file is left as it is. `work_branch` is not stored in the `projects` table.
+Any other key is refused at every level, so an entry with a top-level `repo` or `work_branch`, the shape before projects had several repositories, is refused as an unknown key. An invalid `work_branch` is refused with its name, and an entry that breaks a rule of the project record, such as a decision tracker that is not one of its trackers or an installation id it does not list, with the rule. A project's mode is not a key.
+
+On each start the leader reconciles the entries into the project tables in one transaction, writing only what differs, as [the project record](../../docs/architecture/projects.md) describes. A project without a row is added as `observed`; a stored project keeps its mode. Its name, owner, weight and decision tracker are updated when they changed, its repositories, trackers and locations are added, changed and removed to match the entry, and its installations are added, a stored account taking the file's. A project whose entry was removed from the file is left as it is. Two projects naming one repository, in the file or against a stored project the file no longer names, and two entries giving one installation two accounts, stop the start with an error naming both; nothing is written.
 
 These variables override keys of the file, and a key given only by its variable need not be in the file:
 
