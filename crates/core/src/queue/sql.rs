@@ -43,6 +43,141 @@ macro_rules! clock {
     };
 }
 
+/// The clock a shared expression reads: `kept`, the locking transaction's reading, as
+/// `clock!()`, or `statement`, the lock-free statement's own `statement_timestamp()`.
+macro_rules! at_clock {
+    (kept) => {
+        clock!()
+    };
+    (statement) => {
+        "statement_timestamp()"
+    };
+}
+
+/// Whether the text `$t` is an RFC 3339 time Postgres reads as the instant it names: the
+/// pattern refuses `now`, `yesterday`, zone-less and DateStyle forms, and `pg_input_is_valid`
+/// refuses a well-formed but invalid date. A runner-supplied time is cast only under a `CASE`
+/// on this test, so an unreadable value never fails a statement.
+macro_rules! rfc3339 {
+    ($t:literal) => {
+        concat!(
+            "(",
+            $t,
+            " ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?",
+            "([Zz]|[+-][0-9]{2}:[0-9]{2})$' AND pg_input_is_valid(",
+            $t,
+            ", 'timestamptz'))"
+        )
+    };
+}
+
+/// Whether the runner `r` was seen within the liveness window of `$n` seconds at the clock.
+macro_rules! runner_live {
+    ($clock:ident, $n:literal) => {
+        concat!(
+            "r.last_seen > ",
+            at_clock!($clock),
+            " + make_interval(secs => -",
+            $n,
+            "::double precision)"
+        )
+    };
+}
+
+/// Whether the runner `r`'s harness account is throttled at the clock.
+macro_rules! runner_throttled {
+    ($clock:ident) => {
+        concat!(
+            "coalesce(r.throttled_until > ",
+            at_clock!($clock),
+            ", false)"
+        )
+    };
+}
+
+/// Whether one of the runner `r`'s budget limits is at or above 100 % and not reset at the
+/// clock: its `resets_at` is absent, unreadable, or later than the clock.
+macro_rules! runner_budget_exhausted {
+    ($clock:ident) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.budget) = 'array' \
+             THEN r.budget ELSE '[]'::jsonb END) AS l(v) \
+             WHERE CASE WHEN jsonb_typeof(l.v -> 'used_percent') = 'number' \
+             THEN (l.v ->> 'used_percent')::double precision >= 100 ELSE false END \
+             AND CASE WHEN ",
+            rfc3339!("(l.v ->> 'resets_at')"),
+            " THEN (l.v ->> 'resets_at')::timestamptz > ",
+            at_clock!($clock),
+            " ELSE true END)"
+        )
+    };
+}
+
+/// The runner jobs an assigner pass handles, at the clock, with the job aliased `j`, its work
+/// item `w` and its assigned runner's presence row `r`: `$1` the default `max_attempts`, `$2`
+/// and `$3` the per-kind overrides' kinds and maxima, `$4` the liveness window and `$5` the
+/// assignment timeout, both in seconds.
+///
+/// A job is a runner job, `open` or `failed`, past `not_before`, not exhausted, in a work item
+/// that is not paused, and blocked by nothing but its own `capacity` edge, as `Job::ready`
+/// with that edge left out. It counts when it is unassigned or has a `capacity` blocker, when
+/// its runner is not live, when its runner is live but does not fit as far as SQL sees (state,
+/// mode, project, throttle, budget), or when it is stale.
+macro_rules! assign_candidates_from {
+    ($clock:ident) => {
+        concat!(
+            "WITH overrides(kind, max_attempts) AS (\
+             SELECT * FROM unnest($2::text[], $3::bigint[])) \
+             SELECT ",
+            job_columns!(),
+            ", coalesce(j.project_id, w.project_id), coalesce(j.issue, w.issue), ",
+            assignment_stale!($clock),
+            ", (SELECT min(b.blocker_id) FROM mintswarm.job_blocks b \
+             WHERE b.blocked_id = j.id AND b.reason = 'capacity') \
+             FROM mintswarm.jobs j \
+             LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+             LEFT JOIN overrides o ON o.kind = j.kind \
+             LEFT JOIN mintswarm.runners r ON r.runner_id = j.assigned_runner \
+             WHERE j.executor = 'runner' \
+             AND j.status IN ('open', 'failed') \
+             AND j.not_before <= ",
+            at_clock!($clock),
+            " AND NOT coalesce(w.paused, false) \
+             AND j.attempts < coalesce(o.max_attempts, $1::bigint) \
+             AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b \
+             WHERE b.blocked_id = j.id AND b.reason <> 'capacity') \
+             AND (j.assigned_runner IS NULL \
+             OR EXISTS (SELECT 1 FROM mintswarm.job_blocks b \
+             WHERE b.blocked_id = j.id AND b.reason = 'capacity') \
+             OR r.runner_id IS NULL \
+             OR NOT (",
+            runner_live!($clock, "$4"),
+            ") OR r.state <> 'online' OR r.mode <> 'worker' \
+             OR r.project_id IS DISTINCT FROM coalesce(j.project_id, w.project_id) \
+             OR ",
+            runner_throttled!($clock),
+            " OR ",
+            runner_budget_exhausted!($clock),
+            " OR ",
+            assignment_stale!($clock),
+            ")"
+        )
+    };
+}
+
+/// Whether job `j`'s assignment is stale at the clock under the timeout `$5`, as `Job::stale`
+/// counts it: assigned, and the latest of `assigned_at`, `open_since` and `not_before` before
+/// the clock less the timeout.
+macro_rules! assignment_stale {
+    ($clock:ident) => {
+        concat!(
+            "(j.assigned_at IS NOT NULL AND greatest(j.assigned_at, j.open_since, j.not_before) < ",
+            at_clock!($clock),
+            " + make_interval(secs => -$5::double precision))"
+        )
+    };
+}
+
 /// Opens a locking transaction.
 pub(super) const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
@@ -336,13 +471,162 @@ pub(super) const PRUNE_ATTEMPTS: &str = "WITH pruned AS (\
      RETURNING 1) \
      SELECT count(*) FROM pruned";
 
+/// The presence of a runner on its `Hello`, without the lock: `$1` the runner, `$2` the
+/// instance holding its stream, `$3` its project, `$4` its mode, `$5` its workers, `$6` its
+/// capabilities as JSON text, `$7` the liveness window in seconds. A new row is `online` with
+/// every worker free; an existing one keeps its state, free workers, throttle and budget.
+/// `last_seen` is stamped `statement_timestamp()`. Gives whether an input of `fits` changed or
+/// the runner was not live before, and then notifies `msw_jobs`.
+pub(super) const PRESENCE_HELLO: &str = concat!(
+    "WITH prior AS (\
+     SELECT r.project_id, r.mode, r.capabilities, ",
+    runner_live!(statement, "$7"),
+    " AS live FROM mintswarm.runners r WHERE r.runner_id = $1::text FOR UPDATE), \
+     written AS (\
+     INSERT INTO mintswarm.runners (runner_id, connected_instance, last_seen, state, \
+     workers_total, workers_free, project_id, mode, capabilities) \
+     VALUES ($1::text, $2::text, statement_timestamp(), 'online', $5::integer, $5::integer, \
+     $3::text, $4::text, $6::text::jsonb) \
+     ON CONFLICT (runner_id) DO UPDATE SET connected_instance = EXCLUDED.connected_instance, \
+     last_seen = statement_timestamp(), workers_total = EXCLUDED.workers_total, \
+     project_id = EXCLUDED.project_id, mode = EXCLUDED.mode, \
+     capabilities = EXCLUDED.capabilities \
+     RETURNING 1), \
+     changed AS (\
+     SELECT NOT EXISTS (SELECT 1 FROM prior p WHERE p.live \
+     AND p.project_id IS NOT DISTINCT FROM $3::text AND p.mode = $4::text \
+     AND p.capabilities = $6::text::jsonb) AS changed \
+     FROM (SELECT count(*) FROM written) AS w) \
+     SELECT c.changed, CASE WHEN c.changed THEN pg_notify('msw_jobs', '') END \
+     FROM changed c"
+);
+
+/// The presence of a runner on its `Heartbeat`, without the lock, on an existing row only:
+/// `$1` the runner, `$2` the instance holding its stream, `$3` its state, `$4` and `$5` its
+/// free and total workers, `$6` its load as JSON text, `$7` its `throttled_until` as given or
+/// NULL, `$8` its kept workers' job ids, `$9` its budget as JSON text, `$10` the liveness window
+/// in seconds. A readable `throttled_until` is stored as the instant it names, an unreadable
+/// one as `infinity`, so the runner stays throttled until a readable value comes. Gives no row
+/// for an unknown runner, and otherwise whether `throttled_until` was unreadable and whether an
+/// input of `fits` changed (state, throttle, budget) or the runner was not live before, and
+/// then notifies `msw_jobs`.
+pub(super) const PRESENCE_HEARTBEAT: &str = concat!(
+    "WITH prior AS (\
+     SELECT r.runner_id, r.state, ",
+    runner_throttled!(statement),
+    " AS throttled, ",
+    runner_budget_exhausted!(statement),
+    " AS exhausted, ",
+    runner_live!(statement, "$10"),
+    " AS live FROM mintswarm.runners r WHERE r.runner_id = $1::text FOR UPDATE), \
+     written AS (\
+     UPDATE mintswarm.runners r SET connected_instance = $2::text, \
+     last_seen = statement_timestamp(), state = $3::text, workers_free = $4::integer, \
+     workers_total = $5::integer, load = $6::text::jsonb, \
+     throttled_until = CASE WHEN $7::text IS NULL THEN NULL WHEN ",
+    rfc3339!("$7::text"),
+    " THEN $7::text::timestamptz ELSE 'infinity'::timestamptz END, \
+     suspended_kept = $8::bigint[], budget = $9::text::jsonb \
+     FROM prior p WHERE r.runner_id = p.runner_id \
+     RETURNING r.state, ",
+    runner_throttled!(statement),
+    " AS throttled, ",
+    runner_budget_exhausted!(statement),
+    " AS exhausted), \
+     changed AS (\
+     SELECT NOT (p.live AND p.state = w.state AND p.throttled = w.throttled \
+     AND p.exhausted = w.exhausted) AS changed FROM prior p, written w) \
+     SELECT ($7::text IS NOT NULL AND NOT ",
+    rfc3339!("$7::text"),
+    "), c.changed, CASE WHEN c.changed THEN pg_notify('msw_jobs', '') END \
+     FROM changed c"
+);
+
+/// The presence row of runner `$1`, with whether it is throttled at `statement_timestamp()`.
+pub(super) const RUNNER_ROW: &str = concat!(
+    "SELECT r.runner_id, r.connected_instance, r.last_seen, r.project_id, r.mode, r.state, \
+     r.workers_free, r.workers_total, r.load::text, r.suspended_kept, r.throttled_until, \
+     r.budget::text, r.capabilities::text, ",
+    runner_throttled!(statement),
+    " FROM mintswarm.runners r WHERE r.runner_id = $1"
+);
+
+/// The lock-free probe of the assigner pass: whether any runner job counts, as
+/// `assign_candidates_from!` selects them, at `statement_timestamp()`.
+pub(super) const ANY_TO_ASSIGN: &str =
+    concat!("SELECT EXISTS (", assign_candidates_from!(statement), ")");
+
+/// The runner jobs an assigner pass handles, at the kept clock, as `assign_candidates_from!`
+/// selects them: the job columns, then the job's project, its number, whether its assignment is
+/// stale and its `capacity` blocker, by priority and then age in the open list.
+pub(super) const ASSIGN_CANDIDATES: &str = concat!(
+    assign_candidates_from!(kept),
+    " ORDER BY j.priority DESC, j.open_since, j.id"
+);
+
+/// The live runners at the kept clock, `$1` the liveness window in seconds: each one's id,
+/// project, mode, state, free and total workers, load, kept workers and capabilities, and
+/// whether it is throttled and whether its budget is used up.
+pub(super) const LIVE_RUNNERS: &str = concat!(
+    "SELECT r.runner_id, r.project_id, r.mode, r.state, r.workers_free, r.workers_total, \
+     r.load::text, r.suspended_kept, r.capabilities::text, ",
+    runner_throttled!(kept),
+    ", ",
+    runner_budget_exhausted!(kept),
+    " FROM mintswarm.runners r WHERE ",
+    runner_live!(kept, "$1"),
+    " ORDER BY r.runner_id"
+);
+
+/// Each runner's assignments not yet claimed: its `open` and `failed` runner jobs.
+pub(super) const PENDING_ASSIGNMENTS: &str = "SELECT j.assigned_runner, count(*) \
+     FROM mintswarm.jobs j WHERE j.executor = 'runner' AND j.status IN ('open', 'failed') \
+     AND j.assigned_runner IS NOT NULL GROUP BY j.assigned_runner";
+
+/// Each of the runners `$1`'s record per job kind from the attempt log, over the attempt
+/// outcomes `$2`: its attempts, its successes and the mean length of a success in seconds.
+pub(super) const RUNNER_STATS: &str = "SELECT a.executor, a.kind, count(*), \
+     count(*) FILTER (WHERE a.outcome = 'succeeded'), \
+     (avg(extract(epoch FROM a.ended_at - a.started_at)) \
+     FILTER (WHERE a.outcome = 'succeeded'))::double precision \
+     FROM mintswarm.job_attempts a \
+     WHERE a.executor = ANY($1::text[]) AND a.outcome = ANY($2::text[]) \
+     GROUP BY a.executor, a.kind";
+
+/// Assigns job `$1` to runner `$2` at the kept clock.
+pub(super) const ASSIGN_JOB: &str = concat!(
+    "UPDATE mintswarm.jobs SET assigned_runner = $2, assigned_at = ",
+    clock!(),
+    " WHERE id = $1"
+);
+
+/// Logs the move of job `$1`'s assignment away from runner `$4` as `reassigned`, before
+/// [`ASSIGN_JOB`] overwrites it: `$2` and `$3` the job's project and number, `$5` the usage,
+/// which names the new runner and the reason. The attempt is a fresh id; it started when the
+/// runner was assigned and ends at the kept clock.
+pub(super) const LOG_REASSIGNED: &str = concat!(
+    "INSERT INTO mintswarm.job_attempts \
+     (job_id, project_id, issue, kind, attempt, lease_epoch, executor, started_at, ended_at, \
+      outcome, usage) \
+     SELECT j.id, $2, $3, j.kind, gen_random_uuid()::text, j.lease_epoch, $4, \
+     coalesce(j.assigned_at, ",
+    clock!(),
+    "), ",
+    clock!(),
+    ", 'reassigned', $5::text::jsonb FROM mintswarm.jobs j WHERE j.id = $1"
+);
+
 /// Whether the queue's schema has the plane-wide jobs' `jobs_scope` constraint, which the
 /// `20261203000000_plane_jobs` migration adds, and the GitHub status table, which the
-/// `20261204000000_github_status` migration adds with the status poll's kind: false until the
+/// `20261204000000_github_status` migration adds with the status poll's kind, and the runners'
+/// `mode` column, which the `20261205000000_runner_presence` migration adds: false until the
 /// leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
-     AND to_regclass('mintswarm.github_status_components') IS NOT NULL";
+     AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+     WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'mode' \
+     AND NOT attisdropped)";
 
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
@@ -379,6 +663,16 @@ pub(super) const ALL: &[&str] = &[
     LOG_RECORD,
     RENEW,
     PRUNE_ATTEMPTS,
+    PRESENCE_HELLO,
+    PRESENCE_HEARTBEAT,
+    RUNNER_ROW,
+    ANY_TO_ASSIGN,
+    ASSIGN_CANDIDATES,
+    LIVE_RUNNERS,
+    PENDING_ASSIGNMENTS,
+    RUNNER_STATS,
+    ASSIGN_JOB,
+    LOG_REASSIGNED,
     SCHEMA_READY,
 ];
 
@@ -386,7 +680,12 @@ pub(super) const ALL: &[&str] = &[
 mod tests {
     use mintswarm_domain::job::AttemptOutcome;
 
-    use super::{ALL, ANY_EXPIRED, CLOCK, EXPIRE, PLANE_TIME, PRUNE_ATTEMPTS, RENEW};
+    use mintswarm_domain::queue::LoggedOutcome;
+
+    use super::{
+        ALL, ANY_EXPIRED, ANY_TO_ASSIGN, CLOCK, EXPIRE, LOG_REASSIGNED, PLANE_TIME,
+        PRESENCE_HEARTBEAT, PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW, RUNNER_ROW, RUNNER_STATS,
+    };
 
     /// The columns only the plane's clock may stamp or be compared with.
     const STAMPED: &[&str] = &[
@@ -395,6 +694,7 @@ mod tests {
         "open_since",
         "assigned_at",
         "lease_granted_at",
+        "last_seen",
     ];
 
     /// The reading a locking transaction keeps, as `clock!()` expands.
@@ -671,7 +971,16 @@ mod tests {
     #[test]
     fn each_statement_reads_its_own_clock() {
         for sql in ALL.iter().copied() {
-            let lock_free = [RENEW, ANY_EXPIRED, PRUNE_ATTEMPTS].contains(&sql);
+            let lock_free = [
+                RENEW,
+                ANY_EXPIRED,
+                PRUNE_ATTEMPTS,
+                PRESENCE_HELLO,
+                PRESENCE_HEARTBEAT,
+                RUNNER_ROW,
+                ANY_TO_ASSIGN,
+            ]
+            .contains(&sql);
             assert_eq!(sql.contains(STATEMENT), lock_free || sql == CLOCK, "{sql}");
             if lock_free {
                 assert!(!sql.contains(KEPT), "{sql}");
@@ -685,6 +994,29 @@ mod tests {
         let literal = format!("'{}'", AttemptOutcome::Lost.as_str());
         assert!(EXPIRE.contains(&literal), "{EXPIRE}");
         assert!(!EXPIRE.contains("'expired'"), "{EXPIRE}");
+    }
+
+    #[test]
+    fn the_assigner_logs_reassigned_and_counts_successes() {
+        let literal = format!("'{}'", LoggedOutcome::Reassigned.as_str());
+        assert!(LOG_REASSIGNED.contains(&literal), "{LOG_REASSIGNED}");
+        let succeeded = format!("'{}'", AttemptOutcome::Succeeded.as_str());
+        assert!(RUNNER_STATS.contains(&succeeded), "{RUNNER_STATS}");
+    }
+
+    /// A runner-supplied time is cast only after the RFC 3339 test, inside a `CASE`.
+    #[test]
+    fn runner_times_are_cast_only_after_the_test() {
+        for sql in ALL {
+            for (at, _) in sql.match_indices("::timestamptz") {
+                let before = &sql[..at];
+                let guarded = before.rfind("pg_input_is_valid").is_some_and(|test| {
+                    before[test..].contains(" THEN ") && before[..test].contains("CASE WHEN")
+                });
+                let literal = before.ends_with("'infinity'");
+                assert!(guarded || literal, "an unguarded cast in {sql}");
+            }
+        }
     }
 
     #[test]
@@ -806,7 +1138,10 @@ mod tests {
         let found: Vec<(String, Vec<&str>)> = [
             include_str!("postgres.rs"),
             include_str!("locked.rs"),
+            include_str!("presence.rs"),
             include_str!("../item_dag/postgres.rs"),
+            include_str!("../runner_link.rs"),
+            include_str!("../assigner.rs"),
         ]
         .into_iter()
         .flat_map(string_literals)
@@ -826,5 +1161,34 @@ mod tests {
             .flat_map(|literal| sql_words_in(literal))
             .collect();
         assert_eq!(found, ["DELETE"]);
+    }
+}
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod prepare_tests {
+    use tokio_postgres::NoTls;
+
+    use super::ALL;
+    use crate::migrations;
+    use crate::testing::pg;
+
+    /// Every text prepares on a migrated database: its tables, columns, functions and parameter
+    /// types all resolve, `pg_input_is_valid` included, which needs Postgres 16 or later.
+    #[tokio::test]
+    async fn every_text_prepares() {
+        let (db, _) = pg::migrated_database(migrations::embedded())
+            .await
+            .expect("the test database is migrated");
+        let (client, connection) = db
+            .config()
+            .connect(NoTls)
+            .await
+            .expect("the test database accepts connections");
+        tokio::spawn(connection);
+        for sql in ALL {
+            if let Err(error) = client.prepare(sql).await {
+                panic!("{sql} does not prepare: {error:?}");
+            }
+        }
     }
 }

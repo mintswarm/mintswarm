@@ -7,17 +7,18 @@
 //! of the pool and closes it, so the server rolls back and releases the lock.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Pool, PoolError};
-use mintswarm_domain::ids::JobId;
-use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor, JobStatus};
+use mintswarm_domain::assignment::{self, Candidate, StatsTable, capacity_key};
+use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
+use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor, InteractionKind, JobStatus};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{
-    AttemptRecord, Coalesced, Edge, EdgeEnd, Expired, Expiry, Fenced, Holder, JobQueue, Kind,
-    LoggedOutcome, NewEdge, NewJob, NewJobScope, Retries, RetryDecision, RetrySettings, Successors,
-    TakeFilter, Taken,
+    AssignSettings, Assigned, AttemptRecord, Coalesced, Edge, EdgeEnd, Expired, Expiry, Fenced,
+    Holder, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob, NewJobScope, Retries,
+    RetryDecision, RetrySettings, Successors, TakeFilter, Taken,
 };
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
@@ -123,7 +124,7 @@ pub(super) fn pg(error: tokio_postgres::Error) -> PgJobQueueError {
 }
 
 /// `duration` in seconds for `make_interval`, at most [`DELAY_MAX`].
-fn seconds(duration: Duration) -> f64 {
+pub(super) fn seconds(duration: Duration) -> f64 {
     duration.min(DELAY_MAX).as_secs_f64()
 }
 
@@ -475,6 +476,215 @@ async fn log_ended_in(
     Ok(())
 }
 
+/// The parameters of the assigner's candidate statements: the default `max_attempts`, the
+/// per-kind overrides' kinds and maxima, the liveness window and the assignment timeout.
+struct AssignParams {
+    default: i64,
+    kinds: Vec<String>,
+    maxima: Vec<i64>,
+    liveness: f64,
+    timeout: f64,
+}
+
+impl AssignParams {
+    fn new(settings: &AssignSettings) -> Self {
+        let (kinds, maxima, default) = overrides(&settings.retries);
+        Self {
+            default,
+            kinds,
+            maxima,
+            liveness: seconds(settings.liveness),
+            timeout: seconds(settings.assignment_timeout),
+        }
+    }
+}
+
+/// The candidates of an assigner pass, read in the open transaction.
+async fn candidates_in(
+    tx: &LockedTx,
+    params: &AssignParams,
+) -> Result<Vec<Candidate>, PgJobQueueError> {
+    tx.query(
+        sql::ASSIGN_CANDIDATES,
+        &[
+            &params.default,
+            &params.kinds,
+            &params.maxima,
+            &params.liveness,
+            &params.timeout,
+        ],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(Candidate {
+            job: rows::job(row)?,
+            project: get::<Option<String>>(row, 25)?.map(ProjectId),
+            issue: get::<Option<i64>>(row, 26)?
+                .map(|issue| from_bigint(issue, "issue").map(IssueNumber))
+                .transpose()?,
+            stale: get(row, 27)?,
+            capacity: get::<Option<i64>>(row, 28)?.map(job_id),
+        })
+    })
+    .collect()
+}
+
+/// One assigner pass in the open transaction: the reads, the decision and the writes.
+async fn assign_in(tx: &LockedTx, params: &AssignParams) -> Result<Assigned, PgJobQueueError> {
+    let candidates = candidates_in(tx, params).await?;
+    if candidates.is_empty() {
+        return Ok(Assigned::default());
+    }
+    let runners = tx
+        .query(sql::LIVE_RUNNERS, &[&params.liveness])
+        .await?
+        .iter()
+        .map(rows::presence)
+        .collect::<Result<Vec<_>, _>>()?;
+    let pending = tx
+        .query(sql::PENDING_ASSIGNMENTS, &[])
+        .await?
+        .iter()
+        .map(|row| {
+            let count = from_bigint(get(row, 1)?, "pending assignments")?;
+            Ok((
+                RunnerId(get(row, 0)?),
+                u32::try_from(count).unwrap_or(u32::MAX),
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>, PgJobQueueError>>()?;
+    let names: Vec<String> = runners.iter().map(|r| r.runner.0.clone()).collect();
+    let outcomes: Vec<&str> = AttemptOutcome::ALL.iter().map(|o| o.as_str()).collect();
+    let stats: StatsTable = tx
+        .query(sql::RUNNER_STATS, &[&names, &outcomes])
+        .await?
+        .iter()
+        .map(rows::stats)
+        .collect::<Result<_, _>>()?;
+    let decision = assignment::decide(&candidates, &runners, &pending, &stats);
+    if decision.is_empty() {
+        return Ok(Assigned::default());
+    }
+    let candidate = |job: &JobId| candidates.iter().find(|c| &c.job.id == job);
+    let deleted = decision
+        .delete
+        .iter()
+        .map(job_key)
+        .collect::<Result<Vec<_>, _>>()?;
+    if !deleted.is_empty() {
+        delete_in(tx, &deleted).await?;
+    }
+    for assigned in &decision.assign {
+        let key = job_key(&assigned.job)?;
+        if let Some((from, reason)) = &assigned.moved {
+            let (project, issue) = candidate(&assigned.job)
+                .map(|c| (c.project.clone(), c.issue.clone()))
+                .unwrap_or_default();
+            let issue = issue.map(|issue| to_bigint(issue.0, "issue")).transpose()?;
+            let usage = json_text(&serde_json::json!({
+                "to": assigned.runner.0,
+                "reason": reason.as_str(),
+            }));
+            tx.execute(
+                sql::LOG_REASSIGNED,
+                &[&key, &project.map(|p| p.0), &issue, &from.0, &usage],
+            )
+            .await?;
+        }
+        tx.execute(sql::ASSIGN_JOB, &[&key, &assigned.runner.0])
+            .await?;
+    }
+    let mut raised = Vec::new();
+    for need in &decision.raise {
+        let Some(blocked) = candidate(&need.job) else {
+            continue;
+        };
+        // A `capacity` job belongs to its job's work item; a runner job without one has none.
+        let JobScope::Item(item) = &blocked.job.scope else {
+            continue;
+        };
+        let item: i64 = item
+            .0
+            .parse()
+            .map_err(|_| PgJobQueueError::OutOfRange(format!("work item {:?}", item.0)))?;
+        let blocked_key = job_key(&need.job)?;
+        let key = capacity_key(&need.job);
+        let blocker = match tx.query_opt(sql::COALESCE_FIND, &[&key]).await? {
+            Some(row) => get::<i64>(&row, 0)?,
+            None => {
+                let kind = Kind::Interaction(InteractionKind::Capacity);
+                let row = tx
+                    .query_one(
+                        sql::INSERT_JOB,
+                        &[
+                            &Some(item),
+                            &None::<String>,
+                            &None::<i64>,
+                            &kind.as_str(),
+                            &Executor::Interactive.as_str(),
+                            &json_text(&serde_json::json!({})),
+                            &json_text(&need.payload),
+                            &blocked.job.priority,
+                            &0.0f64,
+                            &Some(key.clone()),
+                        ],
+                    )
+                    .await?;
+                get::<i64>(&row, 0)?
+            }
+        };
+        link_in(tx, blocked_key, blocker, BlockReason::Capacity).await?;
+        raised.push(need.job.clone());
+    }
+    Ok(Assigned {
+        assigned: decision.assign,
+        capacity_raised: raised,
+        capacity_deleted: decision.delete,
+    })
+}
+
+#[cfg(feature = "pg-tests")]
+impl PgJobQueue {
+    /// What the assigner's lock-free probe answers under `settings`, for the parity tests.
+    #[doc(hidden)]
+    pub async fn assign_probe(&self, settings: &AssignSettings) -> Result<bool, PgJobQueueError> {
+        let params = AssignParams::new(settings);
+        let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
+        let row = object
+            .query_one(
+                sql::ANY_TO_ASSIGN,
+                &[
+                    &params.default,
+                    &params.kinds,
+                    &params.maxima,
+                    &params.liveness,
+                    &params.timeout,
+                ],
+            )
+            .await
+            .map_err(pg)?;
+        get(&row, 0)
+    }
+
+    /// The assigner's candidates under `settings`, each with whether it is stale, read in a
+    /// locked transaction that is rolled back, for the parity tests.
+    #[doc(hidden)]
+    pub async fn assign_candidates(
+        &self,
+        settings: &AssignSettings,
+    ) -> Result<Vec<(JobId, bool)>, PgJobQueueError> {
+        let params = AssignParams::new(settings);
+        let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
+        let candidates = candidates_in(&tx, &params).await;
+        tx.rollback().await?;
+        Ok(candidates?
+            .into_iter()
+            .map(|candidate| (candidate.job.id, candidate.stale))
+            .collect())
+    }
+}
+
 impl JobQueue for PgJobQueue {
     type Error = PgJobQueueError;
 
@@ -770,6 +980,42 @@ impl JobQueue for PgJobQueue {
             Ok(())
         })
         .await
+    }
+
+    async fn assign(&self, settings: AssignSettings) -> Result<Assigned, PgJobQueueError> {
+        let params = AssignParams::new(&settings);
+        {
+            let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
+            let statement = object
+                .prepare_cached(sql::ANY_TO_ASSIGN)
+                .await
+                .map_err(pg)?;
+            let row = object
+                .query_one(
+                    &statement,
+                    &[
+                        &params.default,
+                        &params.kinds,
+                        &params.maxima,
+                        &params.liveness,
+                        &params.timeout,
+                    ],
+                )
+                .await
+                .map_err(pg)?;
+            if !get::<bool>(&row, 0)? {
+                return Ok(Assigned::default());
+            }
+        }
+        let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
+        match assign_in(&tx, &params).await {
+            // Nothing decided: rolled back, so the pass sends no notification and wakes no one.
+            Ok(assigned) if assigned.is_empty() => {
+                tx.rollback().await?;
+                Ok(assigned)
+            }
+            result => tx.finish(result).await,
+        }
     }
 }
 

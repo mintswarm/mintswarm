@@ -4,10 +4,13 @@
 
 use std::time::SystemTime;
 
+use mintswarm_domain::assignment::{RunnerPresence, RunnerStats};
 use mintswarm_domain::ids::WorkItemId;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
 use mintswarm_domain::job::{Executor, JobStatus};
+use mintswarm_domain::plane::{HarnessInfo, ProbeSummary, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::queue::{Holder, Job, JobScope, Kind, Lease, ServiceScope};
+use mintswarm_domain::work::StepKind;
 use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
@@ -173,6 +176,80 @@ pub(super) fn job(row: &Row) -> Result<Job, PgJobQueueError> {
 /// The lease grant time of a job row, the column after the job columns.
 pub(super) fn granted_at(row: &Row) -> Result<Option<SystemTime>, PgJobQueueError> {
     get(row, 24)
+}
+
+/// A runner's capabilities as the presence row's `capabilities` holds them: its harnesses with
+/// their models, its probes' results and its step kinds.
+pub(super) fn capabilities_json(info: &RunnerInfo) -> Value {
+    serde_json::json!({
+        "harnesses": info.harnesses,
+        "probes": info.probes,
+        "step_kinds": info.step_kinds,
+    })
+}
+
+/// The capabilities a presence row's `capabilities` text holds; a missing or unreadable part
+/// reads as none.
+pub(super) fn capabilities(text: &str) -> (Vec<HarnessInfo>, Vec<ProbeSummary>, Vec<StepKind>) {
+    let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let part = |key: &str| value.get(key).cloned().unwrap_or(Value::Null);
+    (
+        serde_json::from_value(part("harnesses")).unwrap_or_default(),
+        serde_json::from_value(part("probes")).unwrap_or_default(),
+        serde_json::from_value(part("step_kinds")).unwrap_or_default(),
+    )
+}
+
+/// A runner's mode from its stored name.
+pub(super) fn mode(name: &str) -> Result<RunnerMode, PgJobQueueError> {
+    RunnerMode::from_name(name).ok_or_else(|| out_of_range(format!("runner mode {name:?}")))
+}
+
+/// A runner's state from its stored name.
+pub(super) fn state(name: &str) -> Result<RunnerState, PgJobQueueError> {
+    RunnerState::from_name(name).ok_or_else(|| out_of_range(format!("runner state {name:?}")))
+}
+
+/// A load from its stored JSON text; anything but a number reads as 0.
+pub(super) fn load(text: &str) -> f64 {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| value.as_f64())
+        .unwrap_or(0.0)
+}
+
+/// A live runner from a row of `sql::LIVE_RUNNERS`.
+pub(super) fn presence(row: &Row) -> Result<RunnerPresence, PgJobQueueError> {
+    let (harnesses, probes, step_kinds) = capabilities(&get::<String>(row, 8)?);
+    Ok(RunnerPresence {
+        runner: RunnerId(get(row, 0)?),
+        project: get::<Option<String>>(row, 1)?.map(ProjectId),
+        mode: mode(&get::<String>(row, 2)?)?,
+        state: state(&get::<String>(row, 3)?)?,
+        workers_free: count(get(row, 4)?, "workers_free")?,
+        workers_total: count(get(row, 5)?, "workers_total")?,
+        load: load(&get::<String>(row, 6)?),
+        suspended_kept: get::<Vec<i64>>(row, 7)?.into_iter().map(job_id).collect(),
+        harnesses,
+        probes,
+        step_kinds,
+        throttled: get(row, 9)?,
+        budget_exhausted: get(row, 10)?,
+    })
+}
+
+/// A runner's record on one kind from a row of `sql::RUNNER_STATS`.
+pub(super) fn stats(row: &Row) -> Result<((RunnerId, Kind), RunnerStats), PgJobQueueError> {
+    let attempts = from_bigint(get(row, 2)?, "attempts")?;
+    let successes = from_bigint(get(row, 3)?, "successes")?;
+    Ok((
+        (RunnerId(get(row, 0)?), kind(&get::<String>(row, 1)?)?),
+        RunnerStats {
+            attempts,
+            successes,
+            mean_success_seconds: get(row, 4)?,
+        },
+    ))
 }
 
 #[cfg(test)]

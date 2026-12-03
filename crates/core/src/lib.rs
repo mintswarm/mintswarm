@@ -2,9 +2,12 @@
 //! adapters that the server binary wires together, and the plane's start under its leader lock.
 //! [`keeper_client`] is the keeper's client for the tools that act as the keeper: comments posted
 //! once, and files read at a commit through the tracker. [`github_status`] stores the GitHub
-//! component states the status poll reads, and the outages it finds.
+//! component states the status poll reads, and the outages it finds. [`assigner`] runs the
+//! assigner pass on every instance, and [`runner_link`] answers a runner's `Hello`, `Claim` and
+//! `Heartbeat` from the job queue.
 
 pub mod approvals;
+pub mod assigner;
 pub mod blob;
 pub mod executor;
 pub mod github_status;
@@ -15,6 +18,7 @@ pub mod migrations;
 pub mod mint;
 pub mod plane;
 pub mod queue;
+pub mod runner_link;
 pub mod state_sync;
 pub mod store;
 pub mod testing;

@@ -1,4 +1,4 @@
-//! The job queue's one lock: every locking primitive waits for `JOB_QUEUE_LOCK_KEY` before it
+//! The job queue's one lock: every locking primitive, the assigner pass included, waits for `JOB_QUEUE_LOCK_KEY` before it
 //! touches a queue table, `renew` does not, concurrent takers never share a job, and the lock
 //! wait under contention, with a burst of `reconcile` commits, is measured.
 //!
@@ -18,8 +18,9 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId};
 use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor, JobKind, WorkItemKind};
 use mintswarm_domain::queue::{
-    AttemptRecord, Edge, Holder, JobQueue, Kind, LoggedOutcome, NewJob, NewJobScope, NewWorkItem,
-    Retries, RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
+    AssignSettings, AttemptRecord, DEFAULT_ASSIGNMENT_TIMEOUT, Edge, Holder, JobQueue, Kind,
+    LoggedOutcome, NewJob, NewJobScope, NewWorkItem, Retries, RetrySettings, ServiceScope,
+    Successors, TakeFilter, Taken,
 };
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -155,6 +156,17 @@ async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
         )
         .await
         .expect("the test database answers");
+    // An unassigned runner job, so the assigner's probe finds work and the pass takes the lock.
+    queue
+        .insert(
+            vec![NewJob {
+                executor: Executor::Runner,
+                ..plane_job(5, JobKind::Implement)
+            }],
+            vec![],
+        )
+        .await
+        .expect("the test database answers");
     let completed = take(queue, 1, LEASE).await.remove(0);
     let failed = take(queue, 1, LEASE).await.remove(0);
     let lapsed = take(queue, 1, SHORT_LEASE).await.remove(0);
@@ -178,7 +190,7 @@ async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
         reason: BlockReason::Pipeline,
     };
     let q = || queue.clone();
-    let (a, b, c, d, e, f, g, h, i) = (q(), q(), q(), q(), q(), q(), q(), q(), q());
+    let (a, b, c, d, e, f, g, h, i, j) = (q(), q(), q(), q(), q(), q(), q(), q(), q(), q());
     let (blocked, blocker) = (edge.blocked.clone(), edge.blocker.clone());
     let deleted: Vec<JobId> = vec![jobs[3].clone()];
     vec![
@@ -228,6 +240,18 @@ async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
         (
             "log_attempt",
             Box::pin(async move { i.log_attempt(record).await }),
+        ),
+        (
+            "assign",
+            Box::pin(async move {
+                j.assign(AssignSettings {
+                    assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
+                    liveness: LEASE,
+                    retries: settings(),
+                })
+                .await
+                .map(drop)
+            }),
         ),
     ]
 }
