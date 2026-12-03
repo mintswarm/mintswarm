@@ -108,7 +108,7 @@ mintswarm/
 ├── xtask/                  # `cargo xtask` repository tasks
 │
 ├── docs/
-│   ├── architecture/       # how the system is built
+│   ├── architecture/       # approved target architecture
 │   │   ├── authentication.md     # auth contracts
 │   │   ├── item-dag.md           # the work-item DAG store
 │   │   ├── job-queue.md          # the job DAG model
