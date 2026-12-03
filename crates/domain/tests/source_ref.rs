@@ -1,0 +1,282 @@
+//! The neutraliser under the modes `mode_for` gives: every surface drops its source references,
+//! a fork qualifies bare numbers on the surfaces that travel upstream, and every other byte is
+//! kept.
+
+#![cfg(test)]
+
+use mintswarm_domain::source_ref::{
+    DROP_MARKER, FindingKind, NeutraliserMode, RepoLocator, SourceRefs, SourceRepo, Surface, find,
+    mode_for, neutralise,
+};
+
+fn locator(text: &str) -> RepoLocator {
+    RepoLocator::parse(text).unwrap()
+}
+
+/// One source, `owner/source`, with one fork, `owner/fork`.
+fn refs() -> SourceRefs {
+    SourceRefs::new(vec![SourceRepo {
+        locator: locator("owner/source"),
+        forks: vec![locator("owner/fork")],
+    }])
+}
+
+/// The source itself, its fork, and a repository that is neither.
+fn landings() -> [RepoLocator; 3] {
+    [
+        locator("owner/source"),
+        locator("owner/fork"),
+        locator("owner/other"),
+    ]
+}
+
+const COMMIT_SURFACES: [Surface; 3] = [
+    Surface::CommitMessage,
+    Surface::SquashTitle,
+    Surface::SquashMessage,
+];
+
+/// Texts that hold source references in every covered form and context.
+const CORPUS: &[&str] = &[
+    "See owner/source#12 for details.",
+    "A [link](https://github.com/owner/source/issues/5) here.",
+    "An image ![shot](https://github.com/owner/source/pull/6 \"title\").",
+    "Autolink <https://github.com/owner/source/pull/7>.",
+    "- [ ] owner/source#8 task\n- [x] done https://github.com/owner/source/issues/9\n",
+    "Inline `owner/source#10` and `https://github.com/owner/source/issues/11`.",
+    "```\nowner/source#12\nhttps://github.com/owner/source/pull/13\n```\n",
+    "~~~\n[x](https://github.com/owner/source/issues/14)\n~~~\n",
+    "<!-- owner/source#15 -->\n",
+    "<a href=\"https://github.com/owner/source/issues/16\">x</a>\n",
+    "## Heading owner/source#17\n> quoted https://github.com/owner/source/issues/18\n",
+    "| a | b |\n| - | - |\n| owner/source#19 | `x` |\n",
+    "a | b\n--|--\nhttps://github.com/owner/source/pull/20 | y\n",
+    "http://github.com/owner/source/issues/21 HTTPS://GitHub.com/Owner/Source/Issues/22",
+    "www.github.com/owner/source/pull/23 and https://www.github.com/owner/source/pull/24/files",
+    "https://github.com/owner/source/issues/25?x=1 or (https://github.com/owner/source/issues/26#issuecomment-1).",
+    "Mixed Owner/Source#27, OWNER/SOURCE#28 and https://en.wikipedia.org/wiki/Foo_(bar)#1.",
+    "a ` owner/source#29 after an unmatched backtick\n",
+    "[https://github.com/owner/source/issues/30](https://github.com/owner/source/issues/30)\n",
+    "[`owner/source#31`](<https://github.com/owner/source/pull/31> 'title')\n",
+    "Chained owner/source#32#33, and owner/source#34.\n",
+    "Scheme-less github.com/owner/source/issues/35 and x\\https://github.com/owner/source/pull/36\\|",
+    "Spread [over\nlines](https://github.com/owner/source/issues/37) and GH-38https://github.com/owner/source/pull/39",
+];
+
+/// Texts with no source reference.
+const PLAIN: &[&str] = &[
+    "",
+    "Nothing to see here.\n",
+    "owner/other#1 and owner/fork#2 and https://github.com/owner/other/issues/3",
+    "https://github.com/owner/other/pull/4 and https://example.com/page#12",
+    "https://en.wikipedia.org/wiki/Foo_(bar)#1",
+    "&#123; and page#1 and a/#2\n",
+    "# 1 heading\n\n## Title\n",
+    "| a | b |\n| - | - |\n| `x` | y |\n\nc | d\n--|--\ne | f\n",
+    "a ` stray backtick\n\n```\ncode\n```\n",
+    "<!-- a comment -->\n- [ ] task\n> quote\n",
+    "Text with CRLF\r\nlines\r\n",
+    "[a link](https://example.com/owner/source/issues/1) and <https://example.com>",
+];
+
+#[test]
+fn mode_for_is_drop_on_every_surface() {
+    for surface in Surface::ALL {
+        assert_eq!(mode_for(surface), NeutraliserMode::Drop, "{surface:?}");
+    }
+}
+
+#[test]
+fn drop_leaves_no_source_reference() {
+    for landing in landings() {
+        for surface in Surface::ALL {
+            for text in CORPUS {
+                let out = neutralise(text, surface, &landing, &refs());
+                let lower = out.as_str().to_ascii_lowercase();
+                for leak in [
+                    "owner/source#",
+                    "github.com/owner/source/issues/",
+                    "github.com/owner/source/pull/",
+                ] {
+                    assert!(!lower.contains(leak), "{surface:?} {text:?} gave {out:?}");
+                }
+                assert!(out.as_str().contains(DROP_MARKER), "{text:?}");
+                let left = find(out.as_str(), surface, &landing, &refs());
+                assert!(
+                    left.iter()
+                        .all(|finding| finding.kind != FindingKind::SourceReference),
+                    "{surface:?} {text:?} gave {out:?}: {left:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn drop_rewrites_each_form() {
+    let source = locator("owner/source");
+    let cases = [
+        ("See owner/source#12.", "See (source reference removed)."),
+        (
+            "A [link](https://github.com/owner/source/issues/5) here.",
+            "A link (source reference removed) here.",
+        ),
+        (
+            "An image ![shot](https://github.com/owner/source/pull/6 \"t\").",
+            "An image shot (source reference removed).",
+        ),
+        (
+            "<https://github.com/owner/source/pull/7>.",
+            "(source reference removed).",
+        ),
+        ("`owner/source#10` x", "`(source reference removed)` x"),
+        (
+            "(https://github.com/owner/source/issues/26#issuecomment-1).",
+            "((source reference removed)).",
+        ),
+        (
+            "https://en.wikipedia.org/wiki/Foo_(bar)#1 and #2",
+            "https://en.wikipedia.org/wiki/Foo_(bar)#1 and (source reference removed)",
+        ),
+        (
+            "[https://github.com/owner/source/issues/30](https://github.com/owner/source/issues/30)",
+            "(source reference removed) (source reference removed)",
+        ),
+        (
+            "owner/source#32#33",
+            "(source reference removed)(source reference removed)",
+        ),
+    ];
+    for (text, expected) in cases {
+        for surface in Surface::ALL {
+            let out = neutralise(text, surface, &source, &refs());
+            assert_eq!(out.as_str(), expected, "{surface:?} {text:?}");
+        }
+    }
+}
+
+#[test]
+fn bare_on_source_is_a_source_reference() {
+    let source = locator("owner/source");
+    let text = "Fixes #7, GH-7 and gh-7.";
+    for surface in Surface::ALL {
+        let findings = find(text, surface, &source, &refs());
+        assert_eq!(findings.len(), 3, "{surface:?}");
+        for finding in &findings {
+            assert_eq!(finding.kind, FindingKind::SourceReference);
+            assert_eq!(finding.item.repository, source);
+            assert_eq!(finding.item.number, 7);
+            assert!(finding.forbidden);
+        }
+        let out = neutralise(text, surface, &source, &refs());
+        assert_eq!(
+            out.as_str(),
+            "Fixes (source reference removed), (source reference removed) and \
+             (source reference removed).",
+            "{surface:?}"
+        );
+    }
+}
+
+#[test]
+fn fork_qualifies_bare_on_commit_surfaces() {
+    let fork = locator("owner/fork");
+    let text = "Fixes #7 and GH-8, `#9` too.\n\n```\n#10 GH-11\n```\n";
+    for surface in Surface::ALL {
+        let out = neutralise(text, surface, &fork, &refs());
+        let expected = if COMMIT_SURFACES.contains(&surface) {
+            "Fixes owner/fork#7 and owner/fork#8, `owner/fork#9` too.\n\n```\nowner/fork#10 \
+             owner/fork#11\n```\n"
+        } else {
+            text
+        };
+        assert_eq!(out.as_str(), expected, "{surface:?}");
+    }
+}
+
+#[test]
+fn fork_find_reports_unqualified_bare() {
+    let fork = locator("owner/fork");
+    for surface in Surface::ALL {
+        for text in ["see #7", "see GH-7"] {
+            let findings = find(text, surface, &fork, &refs());
+            if COMMIT_SURFACES.contains(&surface) {
+                assert_eq!(findings.len(), 1, "{surface:?} {text:?}");
+                assert_eq!(findings[0].kind, FindingKind::UnqualifiedBare);
+                assert_eq!(findings[0].range, 4..text.len());
+                assert_eq!(findings[0].item.repository, fork);
+                assert!(findings[0].forbidden);
+            } else {
+                assert!(findings.is_empty(), "{surface:?} {text:?}");
+            }
+        }
+        assert!(find("see owner/fork#7", surface, &fork, &refs()).is_empty());
+    }
+}
+
+#[test]
+fn bare_on_unrelated_landing_is_untouched() {
+    let other = locator("owner/other");
+    let text = "Fixes #7 and GH-8, `#9`.";
+    for surface in Surface::ALL {
+        assert!(
+            find(text, surface, &other, &refs()).is_empty(),
+            "{surface:?}"
+        );
+        assert_eq!(neutralise(text, surface, &other, &refs()).as_str(), text);
+    }
+}
+
+#[test]
+fn non_source_text_is_byte_identical() {
+    for landing in landings() {
+        for surface in Surface::ALL {
+            for text in PLAIN {
+                let out = neutralise(text, surface, &landing, &refs());
+                assert_eq!(
+                    out.as_str().as_bytes(),
+                    text.as_bytes(),
+                    "{landing} {surface:?}"
+                );
+                assert!(find(text, surface, &landing, &refs()).is_empty());
+            }
+        }
+    }
+    let text = "owner/source#1 and #2";
+    let none = SourceRefs::empty();
+    let landing = locator("owner/source");
+    assert_eq!(
+        neutralise(text, Surface::IssueText, &landing, &none).as_str(),
+        text
+    );
+}
+
+#[test]
+fn drop_is_idempotent() {
+    for landing in landings() {
+        for surface in Surface::ALL {
+            for text in CORPUS.iter().chain(PLAIN) {
+                let once = neutralise(text, surface, &landing, &refs());
+                let twice = neutralise(once.as_str(), surface, &landing, &refs());
+                assert_eq!(once, twice, "{landing} {surface:?} {text:?}");
+                let left = find(once.as_str(), surface, &landing, &refs());
+                assert!(
+                    left.iter().all(|finding| !finding.forbidden),
+                    "{landing} {surface:?} {text:?}: {left:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn locators_compare_in_lower_case() {
+    assert_eq!(locator("Owner/Source"), locator("owner/source"));
+    assert_eq!(locator("Owner/Source").to_string(), "Owner/Source");
+    assert_eq!(locator("a-b/c.d_e").owner(), "a-b");
+    assert_eq!(locator("a-b/c.d_e").name(), "c.d_e");
+    assert!(RepoLocator::parse("owner").is_err());
+    assert!(RepoLocator::parse("own_er/repo").is_err());
+    assert!(RepoLocator::parse("owner/re po").is_err());
+    assert!(RepoLocator::parse("/repo").is_err());
+}

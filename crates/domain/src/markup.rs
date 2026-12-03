@@ -509,13 +509,25 @@ fn underline(s: &[char]) -> bool {
     })
 }
 
-/// An HTML block start: `<` and a letter, `/`, `!` or `?`.
+/// An HTML block start: `<` and `/`, `!` or `?`, or `<` and a tag name of ASCII letters,
+/// digits and `-` ended by whitespace, `>`, `/` or the line's end (so an autolink starts none).
 fn html_start(s: &[char]) -> bool {
     leading(s).is_some_and(|rest| {
-        rest.first() == Some(&'<')
-            && rest
-                .get(1)
-                .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
+        if rest.first() != Some(&'<') {
+            return false;
+        }
+        match rest.get(1) {
+            Some('/' | '!' | '?') => true,
+            Some(c) if c.is_ascii_alphabetic() => {
+                let name = rest[1..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == '-')
+                    .count();
+                rest.get(1 + name)
+                    .is_none_or(|c| c.is_whitespace() || matches!(c, '>' | '/'))
+            }
+            _ => false,
+        }
     })
 }
 

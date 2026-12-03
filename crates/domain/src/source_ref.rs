@@ -1,0 +1,916 @@
+//! The neutraliser: it finds the source references in a text the factory is about to write, and
+//! rewrites them by the rule of the text's surface, so that no write creates a link on a source
+//! tracker.
+//!
+//! A source reference is `owner/repo#N`, or a GitHub issue or pull URL (bare, as an autolink or
+//! as a Markdown link destination), naming a source repository; or a bare `#N` or `GH-N` where
+//! bare numbers resolve to a source, because the landing repository is one. When the landing
+//! repository is a fork of a source, a bare number on the commit and squash surfaces travels
+//! upstream unqualified, so it is qualified to `owner/fork#N`.
+//!
+//! [`mode_for`] gives each surface its mode. [`NeutraliserMode::Drop`] replaces every source
+//! reference, in code or not, by [`DROP_MARKER`]. [`NeutraliserMode::Span`] puts each one GitHub
+//! would render as text into a code span, and removes it where the classifier cannot say how
+//! GitHub pairs the backticks around it.
+
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+
+use crate::markup::{Class, classify};
+
+#[cfg(test)]
+mod tests;
+
+/// What [`NeutraliserMode::Drop`] writes in place of a source reference. It holds no digit,
+/// `#`, `/`, bracket or backtick, so it never matches a covered form and never rebalances a code
+/// span.
+pub const DROP_MARKER: &str = "(source reference removed)";
+
+/// A GitHub repository, `owner/name`, kept as given and compared in ASCII lower case.
+#[derive(Clone, Debug)]
+pub struct RepoLocator {
+    text: String,
+    slash: usize,
+}
+
+/// Why a text is not a repository locator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocatorError {
+    /// The text has no `/` between an owner and a name.
+    MissingSlash(String),
+    /// The owner is empty or holds a character other than an ASCII letter, a digit or `-`.
+    InvalidOwner(String),
+    /// The name is empty or holds a character other than an ASCII letter, a digit, `.`, `_` or
+    /// `-`.
+    InvalidName(String),
+}
+
+impl fmt::Display for LocatorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LocatorError::MissingSlash(text) => write!(f, "{text:?} is not owner/name"),
+            LocatorError::InvalidOwner(text) => write!(f, "{text:?} has an invalid owner"),
+            LocatorError::InvalidName(text) => write!(f, "{text:?} has an invalid name"),
+        }
+    }
+}
+
+impl std::error::Error for LocatorError {}
+
+fn owner_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'-'
+}
+
+fn name_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')
+}
+
+impl RepoLocator {
+    /// Parses `owner/name`: the owner of ASCII letters, digits and `-`, the name of ASCII
+    /// letters, digits, `.`, `_` and `-`.
+    pub fn parse(text: &str) -> Result<RepoLocator, LocatorError> {
+        let Some(slash) = text.find('/') else {
+            return Err(LocatorError::MissingSlash(text.to_owned()));
+        };
+        let (owner, name) = (&text[..slash], &text[slash + 1..]);
+        if owner.is_empty() || !owner.bytes().all(owner_char) {
+            return Err(LocatorError::InvalidOwner(text.to_owned()));
+        }
+        if name.is_empty() || !name.bytes().all(name_char) {
+            return Err(LocatorError::InvalidName(text.to_owned()));
+        }
+        Ok(RepoLocator {
+            text: text.to_owned(),
+            slash,
+        })
+    }
+
+    /// The owner, as given.
+    pub fn owner(&self) -> &str {
+        &self.text[..self.slash]
+    }
+
+    /// The repository name, as given.
+    pub fn name(&self) -> &str {
+        &self.text[self.slash + 1..]
+    }
+}
+
+impl PartialEq for RepoLocator {
+    fn eq(&self, other: &Self) -> bool {
+        self.text.eq_ignore_ascii_case(&other.text)
+    }
+}
+
+impl Eq for RepoLocator {}
+
+impl Hash for RepoLocator {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for byte in self.text.bytes() {
+            state.write_u8(byte.to_ascii_lowercase());
+        }
+    }
+}
+
+impl fmt::Display for RepoLocator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// A source repository, with the project's code repositories that are forks of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRepo {
+    /// The source repository.
+    pub locator: RepoLocator,
+    /// The project's code repositories that are forks of the source.
+    pub forks: Vec<RepoLocator>,
+}
+
+/// The project's source repositories: the input the plane and the runner both fill.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceRefs {
+    sources: Vec<SourceRepo>,
+}
+
+impl SourceRefs {
+    /// The sources as given.
+    pub fn new(sources: Vec<SourceRepo>) -> Self {
+        SourceRefs { sources }
+    }
+
+    /// No sources: nothing is a source reference.
+    pub fn empty() -> Self {
+        SourceRefs::default()
+    }
+
+    /// The sources.
+    pub fn sources(&self) -> &[SourceRepo] {
+        &self.sources
+    }
+
+    /// The source `repository` names, as configured, if it is one.
+    fn is_source(&self, repository: &RepoLocator) -> Option<&RepoLocator> {
+        self.sources
+            .iter()
+            .map(|source| &source.locator)
+            .find(|locator| *locator == repository)
+    }
+
+    /// The source `repository` is a fork of, if any.
+    fn fork_of(&self, repository: &RepoLocator) -> Option<&SourceRepo> {
+        self.sources
+            .iter()
+            .find(|source| source.forks.contains(repository))
+    }
+}
+
+/// Where the factory writes a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Surface {
+    /// A commit message.
+    CommitMessage,
+    /// The title of a squash merge commit.
+    SquashTitle,
+    /// The message of a squash merge commit.
+    SquashMessage,
+    /// An issue's title or body.
+    IssueText,
+    /// A comment on an issue or pull request.
+    CommentText,
+    /// A pull request's title or body.
+    PrText,
+    /// An artefact.
+    Artefact,
+}
+
+impl Surface {
+    /// Every surface.
+    pub const ALL: [Surface; 7] = [
+        Surface::CommitMessage,
+        Surface::SquashTitle,
+        Surface::SquashMessage,
+        Surface::IssueText,
+        Surface::CommentText,
+        Surface::PrText,
+        Surface::Artefact,
+    ];
+
+    /// Whether the surface's text travels upstream with commits, where a bare number resolves
+    /// to the source.
+    fn travels_upstream(self) -> bool {
+        matches!(
+            self,
+            Surface::CommitMessage | Surface::SquashTitle | Surface::SquashMessage
+        )
+    }
+}
+
+/// How the neutraliser rewrites a source reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NeutraliserMode {
+    /// Replace every source reference by [`DROP_MARKER`].
+    Drop,
+    /// Put every source reference GitHub would render as text into a code span.
+    Span,
+}
+
+/// The mode for `surface`: [`NeutraliserMode::Drop`] until the verification report clears the
+/// surface for [`NeutraliserMode::Span`].
+pub fn mode_for(surface: Surface) -> NeutraliserMode {
+    match surface {
+        Surface::CommitMessage => NeutraliserMode::Drop,
+        Surface::SquashTitle => NeutraliserMode::Drop,
+        Surface::SquashMessage => NeutraliserMode::Drop,
+        Surface::IssueText => NeutraliserMode::Drop,
+        Surface::CommentText => NeutraliserMode::Drop,
+        Surface::PrText => NeutraliserMode::Drop,
+        Surface::Artefact => NeutraliserMode::Drop,
+    }
+}
+
+/// An item a reference names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Item {
+    /// The repository: the source as configured, or the landing repository for a bare number.
+    pub repository: RepoLocator,
+    /// The issue or pull request number.
+    pub number: u64,
+}
+
+/// What a finding is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FindingKind {
+    /// A reference GitHub would link to an item of a source.
+    SourceReference,
+    /// A bare `#N` or `GH-N` on a fork of a source, on a surface that travels upstream.
+    UnqualifiedBare,
+}
+
+/// One reference [`find`] reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    /// The byte range of the reference in the text: for a link, the whole link.
+    pub range: Range<usize>,
+    /// What the reference is.
+    pub kind: FindingKind,
+    /// The item it names.
+    pub item: Item,
+    /// The class of the text at the reference's start.
+    pub class: Class,
+    /// Whether the surface's mode forbids the reference as it stands.
+    pub forbidden: bool,
+}
+
+/// A text the neutraliser has rewritten for its surface. Only [`neutralise`] builds one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Neutralised(String);
+
+impl Neutralised {
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The text, owned.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for Neutralised {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Neutralised {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Every source reference in `text` written on `surface` of the `landing` repository, in text
+/// order, and on a fork of a source, on the commit and squash surfaces, every unqualified bare
+/// `#N` or `GH-N`. Each says whether [`mode_for`] the surface forbids it.
+pub fn find(
+    text: &str,
+    surface: Surface,
+    landing: &RepoLocator,
+    refs: &SourceRefs,
+) -> Vec<Finding> {
+    find_in(mode_for(surface), text, surface, landing, refs)
+}
+
+/// `text` with its findings rewritten under [`mode_for`] the surface: in
+/// [`NeutraliserMode::Drop`] each source reference becomes [`DROP_MARKER`] and a link to a
+/// source becomes its link text and the marker; in [`NeutraliserMode::Span`] each one rendered
+/// as text goes into a code span; and an unqualified bare number on a fork becomes
+/// `owner/fork#N`.
+///
+/// Every byte outside a finding is copied unchanged, so a text with no finding comes out
+/// byte-identical. The function is idempotent, and [`find`] reports nothing forbidden in its
+/// output.
+pub fn neutralise(
+    text: &str,
+    surface: Surface,
+    landing: &RepoLocator,
+    refs: &SourceRefs,
+) -> Neutralised {
+    neutralise_in(mode_for(surface), text, surface, landing, refs)
+}
+
+fn find_in(
+    mode: NeutraliserMode,
+    text: &str,
+    surface: Surface,
+    landing: &RepoLocator,
+    refs: &SourceRefs,
+) -> Vec<Finding> {
+    let scanner = Scanner::new(text, surface, landing, refs);
+    let mut findings = Vec::new();
+    flatten(&scanner.scan(0..text.len()), mode, &mut findings);
+    findings
+}
+
+fn flatten(matches: &[Match], mode: NeutraliserMode, out: &mut Vec<Finding>) {
+    for m in matches {
+        let forbidden = match (mode, m.kind) {
+            (NeutraliserMode::Drop, _) | (_, FindingKind::UnqualifiedBare) => true,
+            (NeutraliserMode::Span, FindingKind::SourceReference) => m.class != Class::Code,
+        };
+        out.push(Finding {
+            range: m.range.clone(),
+            kind: m.kind,
+            item: m.item.clone(),
+            class: m.class,
+            forbidden,
+        });
+        if let Form::Link { inner, .. } = &m.form {
+            flatten(inner, mode, out);
+        }
+    }
+}
+
+fn neutralise_in(
+    mode: NeutraliserMode,
+    text: &str,
+    surface: Surface,
+    landing: &RepoLocator,
+    refs: &SourceRefs,
+) -> Neutralised {
+    let scanner = Scanner::new(text, surface, landing, refs);
+    let matches = scanner.scan(0..text.len());
+    let mut writer = Writer {
+        text,
+        mode,
+        landing,
+        out: String::with_capacity(text.len()),
+    };
+    writer.rewrite(0..text.len(), &matches);
+    Neutralised(writer.out)
+}
+
+/// How a reference was written.
+#[derive(Debug)]
+enum Form {
+    /// A Markdown link or image to a source: its link text, the references inside it, and the
+    /// destination.
+    Link {
+        text: Range<usize>,
+        inner: Vec<Match>,
+        destination: Range<usize>,
+    },
+    /// Any other form, rewritten as a whole.
+    Plain,
+}
+
+/// A reference the scanner matched.
+#[derive(Debug)]
+struct Match {
+    range: Range<usize>,
+    form: Form,
+    kind: FindingKind,
+    item: Item,
+    class: Class,
+}
+
+/// A Markdown link or image to a source: its range, link text, destination and item.
+struct Link {
+    range: Range<usize>,
+    text: Range<usize>,
+    destination: Range<usize>,
+    item: Item,
+}
+
+/// What a candidate at one position turned out to be.
+enum Candidate {
+    /// A reference, to report.
+    Found(Match),
+    /// A form that names no source, skipped as a whole up to this byte.
+    Skip(usize),
+}
+
+struct Scanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    classes: Vec<(Range<usize>, Class)>,
+    landing: &'a RepoLocator,
+    refs: &'a SourceRefs,
+    /// What a bare `#N` or `GH-N` is on this surface and landing repository, if anything.
+    bare: Option<FindingKind>,
+}
+
+fn word(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+impl<'a> Scanner<'a> {
+    fn new(
+        text: &'a str,
+        surface: Surface,
+        landing: &'a RepoLocator,
+        refs: &'a SourceRefs,
+    ) -> Self {
+        let bare = if refs.is_source(landing).is_some() {
+            Some(FindingKind::SourceReference)
+        } else if refs.fork_of(landing).is_some() && surface.travels_upstream() {
+            Some(FindingKind::UnqualifiedBare)
+        } else {
+            None
+        };
+        Scanner {
+            text,
+            bytes: text.as_bytes(),
+            classes: classify(text),
+            landing,
+            refs,
+            bare,
+        }
+    }
+
+    fn class(&self, at: usize) -> Class {
+        let k = self.classes.partition_point(|(range, _)| range.end <= at);
+        self.classes.get(k).map_or(Class::Text, |(_, class)| *class)
+    }
+
+    /// Whether every byte of `range` is of `class`.
+    fn uniform(&self, range: Range<usize>, class: Class) -> bool {
+        let first = self.classes.partition_point(|(r, _)| r.end <= range.start);
+        self.classes[first..]
+            .iter()
+            .take_while(|(r, _)| r.start < range.end)
+            .all(|(_, was)| *was == class)
+    }
+
+    fn byte(&self, at: usize) -> Option<u8> {
+        self.bytes.get(at).copied()
+    }
+
+    fn prev(&self, at: usize) -> Option<char> {
+        self.text[..at].chars().next_back()
+    }
+
+    fn next(&self, at: usize) -> Option<char> {
+        self.text[at..].chars().next()
+    }
+
+    fn starts_with(&self, at: usize, pattern: &str) -> bool {
+        self.bytes
+            .get(at..at + pattern.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(pattern.as_bytes()))
+    }
+
+    /// The references in `range`, in order; a match consumes its bytes.
+    fn scan(&self, range: Range<usize>) -> Vec<Match> {
+        let mut found = Vec::new();
+        let mut at = range.start;
+        // Whether `at` directly follows a match, where the rewritten text gives a boundary.
+        let mut after = false;
+        while at < range.end {
+            match self.candidate(at, range.end, after) {
+                Some(Candidate::Found(m)) => {
+                    at = m.range.end;
+                    found.push(m);
+                    after = true;
+                }
+                Some(Candidate::Skip(end)) => {
+                    at = end;
+                    after = false;
+                }
+                None => {
+                    at += self.next(at).map_or(1, char::len_utf8);
+                    after = false;
+                }
+            }
+        }
+        found
+    }
+
+    fn candidate(&self, at: usize, end: usize, after: bool) -> Option<Candidate> {
+        let found = |range: Range<usize>, form: Form, kind: FindingKind, item: Item| {
+            Candidate::Found(Match {
+                class: self.class(range.start),
+                range,
+                form,
+                kind,
+                item,
+            })
+        };
+        if let Some(Link {
+            range,
+            text,
+            destination,
+            item,
+        }) = self.link(at, end)
+        {
+            let inner = self.scan(text.clone());
+            let form = Form::Link {
+                text,
+                inner,
+                destination,
+            };
+            return Some(found(range, form, FindingKind::SourceReference, item));
+        }
+        if let Some((range, item)) = self.autolink(at, end) {
+            return Some(found(
+                range,
+                Form::Plain,
+                FindingKind::SourceReference,
+                item,
+            ));
+        }
+        if let Some((token, item)) = self.url(at, end) {
+            return Some(match item {
+                Some(item) => found(token, Form::Plain, FindingKind::SourceReference, item),
+                None => Candidate::Skip(token.end),
+            });
+        }
+        let boundary = |excluded: &[char]| {
+            after
+                || self
+                    .prev(at)
+                    .is_none_or(|c| !(word(Some(c)) || excluded.contains(&c)))
+        };
+        if boundary(&['/', '.', '-'])
+            && let Some((stop, locator, number)) = self.qualified(at, end)
+        {
+            return Some(match self.refs.is_source(&locator) {
+                Some(source) => {
+                    let item = Item {
+                        repository: source.clone(),
+                        number,
+                    };
+                    found(at..stop, Form::Plain, FindingKind::SourceReference, item)
+                }
+                None => Candidate::Skip(stop),
+            });
+        }
+        let kind = self.bare?;
+        let digits_from = if self.byte(at) == Some(b'#') && boundary(&['&', '/', '#']) {
+            at + 1
+        } else if self.starts_with(at, "gh-") && boundary(&[]) {
+            at + 3
+        } else {
+            return None;
+        };
+        let (stop, number) = self.number(digits_from, end)?;
+        let item = Item {
+            repository: self.landing.clone(),
+            number,
+        };
+        Some(found(at..stop, Form::Plain, kind, item))
+    }
+
+    /// The digits at `from`, followed by a non-word character, a source URL or the end: where
+    /// they stop and their value.
+    fn number(&self, from: usize, end: usize) -> Option<(usize, u64)> {
+        let digits = self.bytes[from..end]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let stop = from + digits;
+        // A source URL right after the digits is rewritten, which leaves them at a boundary.
+        let follows = || matches!(self.url(stop, end), Some((_, Some(_))));
+        if digits == 0 || (word(self.next(stop).filter(|_| stop < end)) && !follows()) {
+            return None;
+        }
+        let number = self.text[from..stop].parse().ok()?;
+        Some((stop, number))
+    }
+
+    /// `owner/repo#N` at `at`: where it stops, the repository and the number.
+    fn qualified(&self, at: usize, end: usize) -> Option<(usize, RepoLocator, u64)> {
+        let span = |from: usize, accept: fn(u8) -> bool| {
+            from + self.bytes[from..end]
+                .iter()
+                .take_while(|b| accept(**b))
+                .count()
+        };
+        let slash = span(at, owner_char);
+        if slash == at || self.byte(slash) != Some(b'/') {
+            return None;
+        }
+        let hash = span(slash + 1, name_char);
+        if hash == slash + 1 || self.byte(hash) != Some(b'#') || hash + 1 >= end {
+            return None;
+        }
+        let (stop, number) = self.number(hash + 1, end)?;
+        let locator = RepoLocator::parse(&self.text[at..hash]).ok()?;
+        Some((stop, locator, number))
+    }
+
+    /// A Markdown link or image at `at`, on one line, whose unescaped `[` lies outside code,
+    /// whose part from `]` to `)` is of the class of the `[`, and whose destination is one source
+    /// URL token. Its link text is given without surrounding whitespace.
+    fn link(&self, at: usize, end: usize) -> Option<Link> {
+        let open = match self.byte(at)? {
+            b'[' => at,
+            b'!' if self.byte(at + 1) == Some(b'[') => at + 1,
+            _ => return None,
+        };
+        let escaped = self.bytes[..open]
+            .iter()
+            .rev()
+            .take_while(|b| **b == b'\\')
+            .count()
+            % 2
+            == 1;
+        if escaped || self.class(open) == Class::Code {
+            return None;
+        }
+        let close = self.label_end(open + 1, end)?;
+        if self.byte(close + 1) != Some(b'(') {
+            return None;
+        }
+        let mut k = self.skip_space(close + 2, end);
+        let destination = if self.byte(k) == Some(b'<') {
+            let gt = (k + 1..end).find(|j| matches!(self.bytes[*j], b'>' | b'<' | b'\n'))?;
+            if self.bytes[gt] != b'>' {
+                return None;
+            }
+            let destination = k + 1..gt;
+            k = gt + 1;
+            destination
+        } else {
+            let from = k;
+            let mut depth = 0usize;
+            while k < end {
+                match self.bytes[k] {
+                    b'\\' => k += 1,
+                    b'(' => depth += 1,
+                    b')' if depth == 0 => break,
+                    b')' => depth -= 1,
+                    b if b.is_ascii_whitespace() || b.is_ascii_control() => break,
+                    _ => {}
+                }
+                k += 1;
+            }
+            from..k.min(end)
+        };
+        k = self.skip_space(k, end);
+        if let Some(quote) = self.byte(k).filter(|b| matches!(b, b'"' | b'\'' | b'(')) {
+            let closer = if quote == b'(' { b')' } else { quote };
+            k += 1;
+            while k < end && self.bytes[k] != closer {
+                if self.bytes[k] == b'\n' {
+                    return None;
+                }
+                k += if self.bytes[k] == b'\\' { 2 } else { 1 };
+            }
+            k = self.skip_space(k + 1, end);
+        }
+        if k >= end || self.bytes[k] != b')' || !self.uniform(close..k + 1, self.class(open)) {
+            return None;
+        }
+        // The destination is the whole of one URL token, so that nothing in it escapes the
+        // scan once the link is gone.
+        let (token, item) = self.url(destination.start, destination.end)?;
+        if token != destination {
+            return None;
+        }
+        let item = item?;
+        let label = &self.text[open + 1..close];
+        let from = open + 1 + label.len() - label.trim_start().len();
+        let text = from..from + label.trim().len();
+        Some(Link {
+            range: at..k + 1,
+            text,
+            destination,
+            item,
+        })
+    }
+
+    /// The `]` closing a link label that starts at `from`, by bracket depth and backslash
+    /// escapes, on the same line.
+    fn label_end(&self, from: usize, end: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut k = from;
+        while k < end {
+            match self.bytes[k] {
+                b'\\' => k += 1,
+                b'[' => depth += 1,
+                b']' if depth == 0 => return Some(k),
+                b']' => depth -= 1,
+                b'\n' => return None,
+                _ => {}
+            }
+            k += 1;
+        }
+        None
+    }
+
+    /// Where the spaces and tabs at `from` end.
+    fn skip_space(&self, from: usize, end: usize) -> usize {
+        from + self.bytes[from.min(end)..end]
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count()
+    }
+
+    /// An autolink `<URL>` at `at`, outside code, to a source item.
+    fn autolink(&self, at: usize, end: usize) -> Option<(Range<usize>, Item)> {
+        if self.byte(at) != Some(b'<') || self.class(at) == Class::Code {
+            return None;
+        }
+        let gt = (at + 1..end).find(|k| {
+            let b = self.bytes[*k];
+            b == b'>' || b == b'<' || b.is_ascii_whitespace()
+        })?;
+        if self.bytes[gt] != b'>' {
+            return None;
+        }
+        let inner = &self.text[at + 1..gt];
+        if !(self.starts_with(at + 1, "http://") || self.starts_with(at + 1, "https://")) {
+            return None;
+        }
+        Some((at..gt + 1, self.source_url(inner)?))
+    }
+
+    /// A URL token at `at`: its range, and the item when it is a source issue or pull URL. A
+    /// scheme-less `www.` or `github.com/` token that names no source counts only at a word
+    /// boundary.
+    fn url(&self, at: usize, end: usize) -> Option<(Range<usize>, Option<Item>)> {
+        let boundary = || {
+            self.prev(at)
+                .is_none_or(|c| !(word(Some(c)) || matches!(c, '.' | '-' | '/' | '@')))
+        };
+        let scheme = self.starts_with(at, "http://") || self.starts_with(at, "https://");
+        if !(scheme || self.starts_with(at, "www.") || self.starts_with(at, "github.com/")) {
+            return None;
+        }
+        let stop = (at..end)
+            .find(|k| {
+                let b = self.bytes[*k];
+                b.is_ascii_whitespace()
+                    || matches!(b, b'<' | b'>' | b'`' | b'"' | b'\'' | b'|' | b'\\')
+                    || self.bytes[*k..].starts_with(b"-->")
+            })
+            .unwrap_or(end);
+        // A `)` or `]` ends the token where it is unbalanced within it.
+        let (mut parens, mut brackets) = (0usize, 0usize);
+        let mut stop_at = stop;
+        for k in at..stop {
+            match self.bytes[k] {
+                b'(' => parens += 1,
+                b'[' => brackets += 1,
+                b')' if parens == 0 => {
+                    stop_at = k;
+                    break;
+                }
+                b']' if brackets == 0 => {
+                    stop_at = k;
+                    break;
+                }
+                b')' => parens -= 1,
+                b']' => brackets -= 1,
+                _ => {}
+            }
+        }
+        let trimmed = self.text[at..stop_at].trim_end_matches(|c| ".,:;!?*_~".contains(c));
+        let token = at..at + trimmed.len();
+        match self.source_url(trimmed) {
+            Some(item) => Some((token, Some(item))),
+            // A scheme-less token is a URL only at a boundary; a source one is matched anyway.
+            None if !scheme && !boundary() => None,
+            None => Some((token, None)),
+        }
+    }
+
+    /// The source item a URL names: `http` or `https` (or no scheme), the host `github.com` or
+    /// `www.github.com`, then `/owner/repo/issues/N` or `/pull/N`, and anything after the number,
+    /// which is part of the reference.
+    fn source_url(&self, url: &str) -> Option<Item> {
+        let rest = strip_prefix("https://", url)
+            .or_else(|| strip_prefix("http://", url))
+            .unwrap_or(url);
+        let rest = strip_prefix("www.", rest).unwrap_or(rest);
+        let rest = strip_prefix("github.com/", rest)?;
+        let mut parts = rest.splitn(4, '/');
+        let (owner, name, kind, tail) =
+            (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        if !(kind.eq_ignore_ascii_case("issues") || kind.eq_ignore_ascii_case("pull")) {
+            return None;
+        }
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let number = tail[..digits].parse().ok()?;
+        let locator = RepoLocator::parse(&format!("{owner}/{name}")).ok()?;
+        let repository = self.refs.is_source(&locator)?.clone();
+        Some(Item { repository, number })
+    }
+}
+
+/// `s` without `prefix`, compared in ASCII lower case.
+fn strip_prefix<'s>(prefix: &str, s: &'s str) -> Option<&'s str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+/// Writes the rewritten text.
+struct Writer<'a> {
+    text: &'a str,
+    mode: NeutraliserMode,
+    landing: &'a RepoLocator,
+    out: String,
+}
+
+impl Writer<'_> {
+    /// Copies `range` with `matches`, which lie in it in order, rewritten.
+    fn rewrite(&mut self, range: Range<usize>, matches: &[Match]) {
+        let mut at = range.start;
+        for m in matches {
+            self.out.push_str(&self.text[at..m.range.start]);
+            self.replace(m);
+            at = m.range.end;
+        }
+        self.out.push_str(&self.text[at..range.end]);
+    }
+
+    fn replace(&mut self, m: &Match) {
+        if m.kind == FindingKind::UnqualifiedBare {
+            let qualified = format!("{}#{}", self.landing, m.item.number);
+            self.out.push_str(&qualified);
+            return;
+        }
+        let span = self.mode == NeutraliserMode::Span;
+        match &m.form {
+            Form::Link {
+                text,
+                inner,
+                destination,
+            } => {
+                // In `Span`, a link that starts its line puts the destination first, so that its
+                // link text cannot open a block there and change how the line is read.
+                let line = self.text[..m.range.start].rfind('\n').map_or(0, |k| k + 1);
+                let first = span
+                    && self.text[line..m.range.start]
+                        .chars()
+                        .all(|c| matches!(c, ' ' | '\t' | '>'));
+                if first {
+                    self.replacement(m.class, destination.clone(), text.start);
+                    self.out.push(' ');
+                    self.rewrite(text.clone(), inner);
+                } else {
+                    self.rewrite(text.clone(), inner);
+                    self.out.push(' ');
+                    self.replacement(m.class, destination.clone(), m.range.end);
+                }
+            }
+            Form::Plain if !span => self.out.push_str(DROP_MARKER),
+            Form::Plain => match m.class {
+                Class::Code => self.out.push_str(&self.text[m.range.clone()]),
+                Class::Text => self.wrap(m.range.clone(), m.range.end),
+                Class::Comment | Class::Unsettled => self.out.push_str(DROP_MARKER),
+            },
+        }
+    }
+
+    /// What a link's destination becomes: in `Span` and rendered as text, the destination in
+    /// a code span; otherwise the marker. `after` is where the text goes on.
+    fn replacement(&mut self, class: Class, destination: Range<usize>, after: usize) {
+        if self.mode == NeutraliserMode::Span && class == Class::Text {
+            self.wrap(destination, after);
+        } else {
+            self.out.push_str(DROP_MARKER);
+        }
+    }
+
+    /// Writes `range` in single backticks, spaced from a neighbouring backtick or a preceding
+    /// backslash; `after` is where the text goes on.
+    fn wrap(&mut self, range: Range<usize>, after: usize) {
+        if self.out.ends_with(['`', '\\']) {
+            self.out.push(' ');
+        }
+        self.out.push('`');
+        self.out.push_str(&self.text[range]);
+        self.out.push('`');
+        if self.text[after..].starts_with('`') {
+            self.out.push(' ');
+        }
+    }
+}
