@@ -20,6 +20,9 @@ pub struct HarnessInfo {
     /// `claude` or `codex`.
     pub id: String,
     pub version: String,
+    /// The models the runner can run on this harness.
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 /// A capability probe's result, as the runner reports it.
@@ -36,6 +39,54 @@ pub enum RunnerMode {
     #[default]
     Worker,
     Observer,
+}
+
+impl RunnerMode {
+    /// The mode's stable snake_case name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Observer => "observer",
+        }
+    }
+
+    /// The mode named `name`, or `None` when none has that name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Worker, Self::Observer]
+            .into_iter()
+            .find(|mode| mode.as_str() == name)
+    }
+}
+
+/// Whether a runner takes new work, as its heartbeat reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerState {
+    /// It claims and runs work.
+    #[default]
+    Online,
+    /// It finishes or suspends what it holds and claims nothing new.
+    Draining,
+    /// It claims nothing new until resumed.
+    Paused,
+}
+
+impl RunnerState {
+    /// The state's stable snake_case name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Draining => "draining",
+            Self::Paused => "paused",
+        }
+    }
+
+    /// The state named `name`, or `None` when none has that name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Online, Self::Draining, Self::Paused]
+            .into_iter()
+            .find(|state| state.as_str() == name)
+    }
 }
 
 /// How far a held attempt has got on the runner.
@@ -148,6 +199,9 @@ pub struct Assignment {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Heartbeat {
     pub runner: RunnerId,
+    /// Whether the runner takes new work.
+    #[serde(default)]
+    pub state: RunnerState,
     pub workers_free: u32,
     pub workers_total: u32,
     pub load: f64,

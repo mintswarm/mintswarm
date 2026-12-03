@@ -17,7 +17,7 @@ use mintswarm_domain::plane::{
     CredentialBinding, CredentialPurpose, CredentialRequest, Directive, DirectiveDisposition,
     DirectiveKind, DirectiveReceipt, Fence, HarnessInfo, Heartbeat, HeldAttempt, HelloAck,
     JobEvent, JobOutcome, Lease, PlaneLink, ProbeSummary, Record, RecordKind, RunnerInfo,
-    RunnerMode, StepStatus, SuspendReason, Work,
+    RunnerMode, RunnerState, StepStatus, SuspendReason, Work,
 };
 use mintswarm_domain::records::{
     AgentEntry, ApprovalInputs, ApprovalRef, BaseRef, Bound, ConfigRef, Decision, DecisionRecord,
@@ -423,6 +423,7 @@ fn plane_types_round_trip() {
         harnesses: vec![HarnessInfo {
             id: "claude".into(),
             version: "2.0".into(),
+            models: vec!["opus".into(), "sonnet".into()],
         }],
         probes: vec![ProbeSummary {
             id: "git".into(),
@@ -443,7 +444,13 @@ fn plane_types_round_trip() {
     }
     for mode in [RunnerMode::Worker, RunnerMode::Observer] {
         round_trip(mode);
+        assert_eq!(RunnerMode::from_name(mode.as_str()), Some(mode));
     }
+    for state in [RunnerState::Online, RunnerState::Draining, RunnerState::Paused] {
+        round_trip(state);
+        assert_eq!(RunnerState::from_name(state.as_str()), Some(state));
+    }
+    assert_eq!(RunnerState::default(), RunnerState::Online);
     round_trip(LeaseEpoch(u64::MAX));
     round_trip(DirectiveId("dir-1".into()));
     round_trip(HelloAck {
@@ -469,6 +476,7 @@ fn plane_types_round_trip() {
     });
     round_trip(Heartbeat {
         runner: RunnerId("r1".into()),
+        state: RunnerState::Draining,
         workers_free: 1,
         workers_total: 4,
         load: 0.5,
@@ -664,6 +672,14 @@ fn a_heartbeat_without_the_new_lists_reads_them_as_empty() {
     assert!(heartbeat.held.is_empty());
     assert!(heartbeat.suspended_kept.is_empty());
     assert!(heartbeat.budget.is_empty());
+    assert_eq!(heartbeat.state, RunnerState::Online);
+}
+
+#[test]
+fn a_harness_without_models_reads_them_as_empty() {
+    let harness: HarnessInfo = serde_json::from_str(r#"{"id": "claude", "version": "2.0"}"#)
+        .expect("older HarnessInfo JSON reads");
+    assert!(harness.models.is_empty());
 }
 
 fn held_attempt(phase: AttemptPhase) -> HeldAttempt {
