@@ -7,11 +7,14 @@
 //! only, read here with [`NoData`]. A kind whose [`ArtefactKind::has_frontmatter`] is false has
 //! no frontmatter. `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema
 //! per kind under `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a
-//! kind's frontmatter by the same rules: snake_case keys, lower-case enum values, no other key,
-//! no line break in any string, and the kind's own `artefact`.
+//! kind's frontmatter by the same rules: snake_case keys, lower-case enum values, no other key at
+//! any depth, no line break in any string, and the kind's own `artefact`.
 //!
 //! The keys are split between the header and the data by the field names serde derive gives the
-//! two types themselves, so no list of keys is written here.
+//! two types themselves, and the keys of each question, option, recommendation and reference are
+//! checked against the field names of [`Question`], [`QuestionOption`], [`Recommendation`] and
+//! [`Reference`] the same way, so no list of keys is written here. Those types do not refuse
+//! unknown keys themselves, so result blocks still read as before.
 
 use std::fmt;
 
@@ -20,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::artefact::ArtefactKind;
-use crate::question::{Question, null_as_default};
+use crate::question::{Question, QuestionOption, Recommendation, Reference, null_as_default};
 use crate::work::OutcomeStatus;
 
 /// The frontmatter header: the proto `StageResult`'s fields but `outputs` and `round`, with the
@@ -79,7 +82,9 @@ pub enum FrontmatterError {
     DataNotAStruct,
     /// A data field is named like a header field.
     DataClash { key: String },
-    /// A key is neither a header key nor a data key.
+    /// A key is neither a header key nor a data key, or a key inside `questions` is no field
+    /// of its question, option, recommendation or reference; `key` is the top-level key, or the
+    /// nested key's path, such as `$.questions[0].options[1].extra`.
     UnknownKey { key: String },
     /// The header keys do not read as a [`Header`], for example because `artefact` is missing.
     Header(String),
@@ -126,8 +131,8 @@ impl<D: DeserializeOwned> Frontmatter<D> {
     /// [`FrontmatterError::NotMapping`], [`FrontmatterError::LineBreak`] for the first string
     /// with a line break, [`FrontmatterError::DataNotAStruct`] and
     /// [`FrontmatterError::DataClash`] for a data type that cannot split the keys,
-    /// [`FrontmatterError::UnknownKey`] for the first key in neither type,
-    /// [`FrontmatterError::Header`] and [`FrontmatterError::Data`] when either part does not
+    /// [`FrontmatterError::UnknownKey`] for the first key in neither type, then for the first
+    /// unknown key inside `questions`, [`FrontmatterError::Header`] and [`FrontmatterError::Data`] when either part does not
     /// deserialise, and [`FrontmatterError::WrongKind`].
     pub fn from_value(kind: ArtefactKind, value: Value) -> Result<Self, FrontmatterError> {
         if !kind.has_frontmatter() {
@@ -158,6 +163,9 @@ impl<D: DeserializeOwned> Frontmatter<D> {
                 return Err(FrontmatterError::UnknownKey { key });
             }
         }
+        if let Some(questions) = header.get("questions") {
+            questions_unknown_key(questions)?;
+        }
         let header: Header = serde_json::from_value(Value::Object(header))
             .map_err(|error| FrontmatterError::Header(error.to_string()))?;
         let data: D = serde_json::from_value(Value::Object(data))
@@ -170,6 +178,57 @@ impl<D: DeserializeOwned> Frontmatter<D> {
         }
         Ok(Self { header, data })
     }
+}
+
+/// Refuses the first key of the object `value`, at path `at`, that is not in `fields`. A value
+/// that is not an object is left to deserialisation.
+fn unknown_key(value: &Value, fields: &[&str], at: &str) -> Result<(), FrontmatterError> {
+    match value
+        .as_object()
+        .and_then(|object| object.keys().find(|key| !fields.contains(&key.as_str())))
+    {
+        Some(key) => Err(FrontmatterError::UnknownKey {
+            key: format!("{at}.{key}"),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The items of `value` with their paths under `at`, when it is an array.
+fn items<'a>(value: Option<&'a Value>, at: &str) -> Vec<(String, &'a Value)> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (format!("{at}[{index}]"), item))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Refuses the first key inside `questions` that is no field of its [`Question`],
+/// [`QuestionOption`], [`Recommendation`] or [`Reference`], as serde derive names them.
+fn questions_unknown_key(questions: &Value) -> Result<(), FrontmatterError> {
+    // Each type derives `Deserialize` for a plain struct, so its names are always captured.
+    let question = struct_fields::<Question>().unwrap_or_default();
+    let option = struct_fields::<QuestionOption>().unwrap_or_default();
+    let recommendation = struct_fields::<Recommendation>().unwrap_or_default();
+    let reference = struct_fields::<Reference>().unwrap_or_default();
+    for (at, item) in items(Some(questions), "$.questions") {
+        unknown_key(item, question, &at)?;
+        for (at, choice) in items(item.get("options"), &format!("{at}.options")) {
+            unknown_key(choice, option, &at)?;
+        }
+        if let Some(recommended) = item.get("recommendation") {
+            unknown_key(recommended, recommendation, &format!("{at}.recommendation"))?;
+        }
+        for (at, target) in items(item.get("references"), &format!("{at}.references")) {
+            unknown_key(target, reference, &at)?;
+        }
+    }
+    Ok(())
 }
 
 /// Refuses the first string in `value`, at path `at`, that holds `\r` or `\n`.
@@ -352,6 +411,52 @@ mod tests {
         assert!(
             matches!(read(value), Err(FrontmatterError::UnknownKey { key }) if key == "prTitle")
         );
+    }
+
+    /// A change to a question.
+    type Mutation = fn(&mut Value);
+
+    #[test]
+    fn an_unknown_key_inside_questions_is_refused() {
+        let question = json!({
+            "id": "q1",
+            "kind": "assumption",
+            "question": "Which?",
+            "why": "It decides.",
+            "shape": "one",
+            "options": [
+                { "id": "a", "label": "A", "consequence": "One" },
+                { "id": "b", "label": "B", "consequence": "Two" }
+            ],
+            "recommendation": { "choice": ["a"], "reason": "Simpler" },
+            "references": [{ "kind": "url", "target": "https://example.com" }]
+        });
+        let mut value = minimal();
+        value["questions"] = json!([question.clone()]);
+        read(value).expect("a known question reads");
+
+        let cases: [(&str, Mutation); 4] = [
+            ("$.questions[0].extra", |q| q["extra"] = json!(1)),
+            ("$.questions[0].options[1].extra", |q| {
+                q["options"][1]["extra"] = json!(1);
+            }),
+            ("$.questions[0].recommendation.extra", |q| {
+                q["recommendation"]["extra"] = json!(1);
+            }),
+            ("$.questions[0].references[0].extra", |q| {
+                q["references"][0]["extra"] = json!(1);
+            }),
+        ];
+        for (path, mutate) in cases {
+            let mut changed = question.clone();
+            mutate(&mut changed);
+            let mut value = minimal();
+            value["questions"] = json!([changed]);
+            assert!(
+                matches!(read(value), Err(FrontmatterError::UnknownKey { ref key }) if key == path),
+                "{path}"
+            );
+        }
     }
 
     #[test]

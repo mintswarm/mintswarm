@@ -1,6 +1,6 @@
 //! The frontmatter schemas `schema::frontmatter_schemas` generates and the domain `Frontmatter`
 //! agree: for every kind with frontmatter, both accept the same YAML samples and refuse the same
-//! mutations, the schema holds the header keys with their serde names and the kind's data keys,
+//! mutations, unknown keys inside a question and its options included, the schema holds the header keys with their serde names and the kind's data keys,
 //! and the domain `Header` has the fields of `StageResult` but the saver-filled ones.
 
 #![cfg(test)]
@@ -210,7 +210,7 @@ type Mutation = (&'static str, fn(&mut Map<String, Value>, ArtefactKind));
 
 #[test]
 fn both_readers_refuse_the_mutations() {
-    let mutations: [Mutation; 6] = [
+    let mutations: [Mutation; 8] = [
         ("an unknown key", |object, _| {
             object.insert("unknown".to_owned(), Value::Bool(true));
         }),
@@ -234,6 +234,16 @@ fn both_readers_refuse_the_mutations() {
         ("a line break", |object, _| {
             object.insert("reason".to_owned(), Value::from("one\ntwo"));
         }),
+        ("an unknown key inside a question", |object, kind| {
+            let mut sample = yaml(&with_questions(kind));
+            sample["questions"][0]["extra"] = Value::Bool(true);
+            object.insert("questions".to_owned(), sample["questions"].clone());
+        }),
+        ("an unknown key inside an option", |object, kind| {
+            let mut sample = yaml(&with_questions(kind));
+            sample["questions"][0]["options"][0]["extra"] = Value::Bool(true);
+            object.insert("questions".to_owned(), sample["questions"].clone());
+        }),
     ];
     for (kind, schema) in kinds() {
         for (name, mutate) in mutations {
@@ -245,7 +255,10 @@ fn both_readers_refuse_the_mutations() {
             );
             let error = domain(kind, &value).expect_err(name);
             let expected = match name {
-                "an unknown key" | "prTitle" => {
+                "an unknown key"
+                | "prTitle"
+                | "an unknown key inside a question"
+                | "an unknown key inside an option" => {
                     matches!(error, FrontmatterError::UnknownKey { .. })
                 }
                 "a missing artefact" | "an upper-case enum value" => {
