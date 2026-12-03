@@ -699,11 +699,11 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
     ", 'reassigned', $5::text::jsonb FROM mintswarm.jobs j WHERE j.id = $1"
 );
 
-/// Whether the queue's schema, as the `20261203193607_plane` migration creates it, is in place:
-/// the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
-/// `jobs_service_kind` constraint admitting `evaluate` and `sweep_commit`, and the runners'
-/// `mode` column, with the jobs' `refused_at` column, which the `20261203193837_refused_jobs`
-/// migration adds. False until the leader has migrated.
+/// Whether the queue's schema, as the `20261203193607_plane`, `20261203193837_refused_jobs` and
+/// `20261203221632_runner_registry` migrations create it, is in place: the plane-wide jobs'
+/// `jobs_scope` constraint, the GitHub status table, the job log, the `jobs_service_kind`
+/// constraint admitting `evaluate` and `sweep_commit`, the runners' `mode` column, the jobs'
+/// `refused_at` column and the registration tokens table. False until the leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
      AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
@@ -716,7 +716,8 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
          AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.jobs') AND attname = 'refused_at' \
-         AND NOT attisdropped)";
+         AND NOT attisdropped) \
+     AND to_regclass('mintswarm.registration_tokens') IS NOT NULL";
 
 /// Every SQL text above, for the checks below.
 #[cfg(test)]

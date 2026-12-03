@@ -2017,6 +2017,20 @@ const PLANE_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261203193607_plane.up.sql");
 const PLANE_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261203193607_plane.down.sql");
+const REGISTRY_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261203221632_runner_registry.up.sql");
+const REGISTRY_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261203221632_runner_registry.down.sql");
+
+/// Runs migration text `sql` on `admin` in one transaction, in the `mintswarm` schema.
+async fn run_migration(admin: &Client, sql: &str, what: &str) {
+    admin
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL search_path TO mintswarm; {sql} COMMIT;"
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("{what} applies: {error:?}"));
+}
 
 /// The `mintswarm` schema as the catalog holds it: its relations, their columns, constraints
 /// and indexes, each as one line, sorted.
@@ -2076,6 +2090,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, REGISTRY_DOWN, "the registry's down migration").await;
     admin
         .batch_execute(&format!(
             "BEGIN; SET LOCAL search_path TO mintswarm; {REFUSED_DOWN} {PLANE_DOWN} COMMIT;"
@@ -2097,6 +2112,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         ))
         .await
         .expect("the up migration applies again");
+    run_migration(&admin, REGISTRY_UP, "the registry's up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -2396,5 +2412,85 @@ async fn the_refused_jobs_migration_reverts_and_applies_again() {
             assert_eq!(refusal(&admin, id).await.2, None);
         }
         queue.schema_ready().await.expect("the schema is ready");
+    }
+}
+
+/// [`catalog`] without column positions, which a column dropped and added again changes.
+async fn catalog_by_name(admin: &Client) -> Vec<String> {
+    let mut lines: Vec<String> = catalog(admin)
+        .await
+        .into_iter()
+        .map(|line| {
+            if line.starts_with("column ") {
+                let mut words: Vec<&str> = line.splitn(4, ' ').collect();
+                words.remove(2);
+                words.join(" ")
+            } else {
+                line
+            }
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+#[tokio::test]
+async fn the_runner_registry_migration_reverts_and_applies_again() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    admin
+        .batch_execute(
+            "INSERT INTO mintswarm.runners (runner_id, state, project_id, public_key) \
+             VALUES ('r', 'online', 'p', decode(repeat('ab', 32), 'hex')); \
+             INSERT INTO mintswarm.runner_capabilities (runner_id, hello_sha256, capabilities) \
+             VALUES ('r', repeat('0', 64), '{}'); \
+             INSERT INTO mintswarm.registration_tokens \
+             (project_id, token_sha256, expires_at, max_uses) \
+             VALUES ('p', repeat('1', 64), statement_timestamp() + interval '1 hour', 1); \
+             INSERT INTO mintswarm.job_log (item_seq, job_id, kind) \
+             VALUES (gen_random_uuid(), 1, 'job event'); \
+             INSERT INTO mintswarm.job_log (item_seq, runner_id, kind) \
+             VALUES (gen_random_uuid(), 'r', 'runner event'); \
+             INSERT INTO mintswarm.job_log (item_seq, job_id, runner_id, kind) \
+             VALUES (gen_random_uuid(), 2, 'r', 'plane event about a job and a runner'); \
+             INSERT INTO mintswarm.job_log \
+             (item_seq, job_id, runner_id, outbox_epoch, runner_seq, kind) \
+             VALUES (gen_random_uuid(), 3, 'r', 'e', 1, 'outbox event');",
+        )
+        .await
+        .expect("the registry rows are stored");
+    let before = catalog_by_name(&admin).await;
+    for round in 0..2 {
+        run_migration(&admin, REGISTRY_DOWN, "the registry's down migration").await;
+        assert!(
+            matches!(queue.schema_ready().await, Err(PgJobQueueError::NotMigrated)),
+            "round {round}"
+        );
+        let log: Vec<(Option<i64>, Option<String>)> = admin
+            .query(
+                "SELECT job_id, runner_id FROM mintswarm.job_log ORDER BY job_id",
+                &[],
+            )
+            .await
+            .expect("the test database answers")
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        if round == 0 {
+            assert_eq!(
+                log,
+                [(Some(1), None), (Some(2), None), (Some(3), Some("r".to_owned()))],
+                "the runner-only row goes and a plane row loses its runner"
+            );
+        }
+        run_migration(&admin, REGISTRY_UP, "the registry's up migration").await;
+        assert_eq!(catalog_by_name(&admin).await, before, "round {round}");
+        queue.schema_ready().await.expect("the schema is ready");
+        let runners: i64 = admin
+            .query_one("SELECT count(*) FROM mintswarm.runners", &[])
+            .await
+            .expect("the test database answers")
+            .get(0);
+        assert_eq!(runners, 0, "the up migration empties runners");
     }
 }
