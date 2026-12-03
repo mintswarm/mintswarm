@@ -29,6 +29,12 @@
 //!   whether the last attempt failed or lost its lease: when it fails the job for the last
 //!   time, when an expiry reports an exhausted job, and, at once, at start. A task of its own
 //!   makes the re-opening, trying again every [`Timings::poll`] until the queue answers.
+//! - **Re-opened service kinds.** A handler whose [`PlaneJobHandler::reopen_exhausted`] gives
+//!   `Some(after)` runs project service jobs, such as `evaluate`, for which no escalation can be
+//!   raised either. The same task re-opens every exhausted job of each such kind `after` from
+//!   the plane's clock, with [`PgJobQueue::repeat_exhausted_kind`], at the same moments: when
+//!   the executor fails such a job for the last time, when an expiry reports an exhausted job,
+//!   and, at once, at start.
 //!
 //! Dropping the [`PlaneExecutor`] aborts every task, handlers included; an aborted job's lease
 //! lapses and the expiry pass of any instance takes it back as `lost`.
@@ -133,6 +139,12 @@ pub trait PlaneJobHandler: Send + Sync {
     /// Runs `job`, outside the queue's lock. The future is dropped, never polled again, when the
     /// job's lease is revoked, so it must leave nothing half-written that a retry cannot redo.
     fn run(&self, job: Job) -> HandlerFuture;
+
+    /// How long after a job of this kind runs out of retries the executor re-opens it, or `None`
+    /// to leave it exhausted for its escalation. `None` by default.
+    fn reopen_exhausted(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// The handlers of an executor, by the kind each runs.
@@ -279,8 +291,10 @@ struct Shared {
     running: RunningJobs,
     /// The repeating plane-wide jobs.
     repeating: Vec<RepeatingJob>,
-    /// Asks the re-open task to re-open the exhausted repeating jobs. A request made while the
-    /// task is busy is kept, so none is lost.
+    /// The handler kinds whose exhausted jobs are re-opened, each with its delay.
+    reopened: Vec<(Kind, Duration)>,
+    /// Asks the re-open task to re-open the exhausted repeating jobs and the exhausted jobs of
+    /// the re-opened kinds. A request made while the task is busy is kept, so none is lost.
     reopen_repeating: Notify,
 }
 
@@ -315,6 +329,10 @@ impl PlaneExecutor {
         report: impl Fn(&ExecutorReport<'_>) + Send + Sync + 'static,
     ) -> Self {
         let holder = Holder::Plane(Uuid::now_v7().to_string());
+        let reopened = handlers
+            .iter()
+            .filter_map(|(kind, handler)| handler.reopen_exhausted().map(|after| (*kind, after)))
+            .collect();
         let shared = Arc::new(Shared {
             queue,
             handlers,
@@ -324,6 +342,7 @@ impl PlaneExecutor {
             report: Arc::new(report),
             running: Arc::default(),
             repeating,
+            reopened,
             reopen_repeating: Notify::new(),
         });
         let notify = Arc::new(Notify::new());
@@ -392,10 +411,42 @@ async fn repeat_exhausted(shared: &Shared, entry: &RepeatingJob, after: Duration
     }
 }
 
+/// Re-opens every exhausted job of `kind`, `after` from the plane's clock. Returns false, after
+/// reporting, when the queue failed.
+async fn repeat_exhausted_kind(shared: &Shared, kind: Kind, after: Duration) -> bool {
+    let retries = shared.retries.for_kind(kind);
+    match shared
+        .queue
+        .repeat_exhausted_kind(kind, retries, after)
+        .await
+    {
+        Ok(_) => true,
+        Err(error) => {
+            (shared.report)(&ExecutorReport::QueueFailed {
+                step: Step::Plan,
+                error: &error,
+            });
+            false
+        }
+    }
+}
+
+/// Re-opens the exhausted jobs of every re-opened kind, each `after` from the plane's clock,
+/// or at once when `at_once`, trying each kind again every `timings.poll` until the queue
+/// answers.
+async fn reopen_kinds(shared: &Shared, at_once: bool) {
+    for (kind, after) in &shared.reopened {
+        let after = if at_once { Duration::ZERO } else { *after };
+        while !repeat_exhausted_kind(shared, *kind, after).await {
+            tokio::time::sleep(shared.timings.poll).await;
+        }
+    }
+}
+
 /// On each request, re-opens every exhausted repeating job its own interval from the plane's
-/// clock, trying each again every `timings.poll` until the queue answers, so a failed call never
-/// stops a repeating job. A task of its own, so neither a handler nor the expiry tick waits on
-/// it.
+/// clock, and every exhausted job of a re-opened kind its kind's delay from it, trying each
+/// again every `timings.poll` until the queue answers, so a failed call never stops such a job.
+/// A task of its own, so neither a handler nor the expiry tick waits on it.
 async fn reopen_repeating(shared: Arc<Shared>) {
     loop {
         shared.reopen_repeating.notified().await;
@@ -404,13 +455,16 @@ async fn reopen_repeating(shared: Arc<Shared>) {
                 tokio::time::sleep(shared.timings.poll).await;
             }
         }
+        reopen_kinds(&shared, false).await;
     }
 }
 
-/// Plans the repeating jobs, then takes and runs jobs until aborted. The handler tasks live in
+/// Plans the repeating jobs and re-opens the exhausted jobs of the re-opened kinds at once, then
+/// takes and runs jobs until aborted. The handler tasks live in
 /// this task's set, so aborting it aborts them too.
 async fn take_loop(shared: Arc<Shared>, notify: Arc<Notify>) {
     plan_repeating(&shared).await;
+    reopen_kinds(&shared, true).await;
     let kinds: Vec<Kind> = shared.handlers.keys().copied().collect();
     let mut jobs: JoinSet<()> = JoinSet::new();
     loop {
@@ -548,10 +602,14 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                         decision,
                     });
                     if decision == RetryDecision::Escalate
-                        && shared
+                        && (shared
                             .repeating
                             .iter()
                             .any(|entry| kind == Kind::Job(entry.kind))
+                            || shared
+                                .reopened
+                                .iter()
+                                .any(|(reopened, _)| *reopened == kind))
                     {
                         shared.reopen_repeating.notify_one();
                     }
@@ -677,7 +735,8 @@ async fn expiry_loop(shared: Arc<Shared>) {
                     (shared.report)(&ExecutorReport::Exhausted(&expired.job));
                     exhausted = true;
                 }
-                // The exhausted job may be a repeating one, which no escalation can restart.
+                // The exhausted job may be a repeating one, or of a re-opened kind, which no
+                // escalation can restart.
                 if exhausted {
                     shared.reopen_repeating.notify_one();
                 }
