@@ -116,6 +116,7 @@ pub struct CheckpointFile {
     pub path: String,
     /// The sha256 of the file's bytes, in lower-case hex.
     pub sha256: String,
+    /// The size of the file's bytes.
     pub size: u64,
 }
 
@@ -125,8 +126,11 @@ pub struct CheckpointFile {
 pub struct Checkpoint {
     /// The attempt that left the checkpoint.
     pub attempt: AttemptId,
+    /// The WIP ref, `refs/mintswarm/wip/<job>/<attempt>`.
     pub wip_ref: String,
+    /// The commit the WIP ref points at.
     pub wip_commit: RevId,
+    /// The job-directory files saved as checkpoint blobs.
     pub files: Vec<CheckpointFile>,
 }
 

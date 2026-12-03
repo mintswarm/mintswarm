@@ -319,10 +319,15 @@ fn checkpoint() -> Checkpoint {
     }
 }
 
+/// A suspension whose checkpoint the event's attempt, `a1`, left.
 fn suspended() -> AttemptSuspended {
     AttemptSuspended {
         reason: SuspendReason::Drain.into(),
-        checkpoint: Some(checkpoint()),
+        checkpoint: Some(Checkpoint {
+            attempt_id: "a1".to_owned(),
+            wip_ref: "refs/mintswarm/wip/j1/a1".to_owned(),
+            ..checkpoint()
+        }),
     }
 }
 
@@ -1515,6 +1520,14 @@ fn a_suspension_needs_its_reason_and_checkpoint() {
         REQUEST,
         "body.events.events[0].body.suspended.checkpoint.attempt_id",
         Rule::EmptyId,
+    );
+    let mut event = job_event(runner_event::Body::Suspended(suspended()));
+    event.attempt_id = "a9".to_owned();
+    refused(
+        events(vec![event]).receive(),
+        REQUEST,
+        "body.events.events[0].body.suspended.checkpoint.attempt_id",
+        Rule::Mismatch,
     );
     refused(
         events(vec![runner_level(runner_event::Body::Suspended(

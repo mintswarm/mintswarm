@@ -251,10 +251,14 @@ fn runner_event(at: &At<'_>, m: &RunnerEvent) -> Checked {
         Body::Suspended(suspended) => {
             let at = at.child("body.suspended");
             at.required::<SuspendReason>("reason", suspended.reason)?;
-            checkpoint(
-                &at.child("checkpoint"),
-                at.present("checkpoint", &suspended.checkpoint)?,
-            )
+            let found = at.present("checkpoint", &suspended.checkpoint)?;
+            let checkpoint_at = at.child("checkpoint");
+            checkpoint(&checkpoint_at, found)?;
+            // The checkpoint is the one this attempt left.
+            if found.attempt_id != m.attempt_id {
+                return Err(checkpoint_at.fail("attempt_id", Rule::Mismatch));
+            }
+            Ok(())
         }
         Body::StartFailed(failed) => {
             at.child("body.start_failed")

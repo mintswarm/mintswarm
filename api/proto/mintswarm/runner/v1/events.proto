@@ -61,7 +61,8 @@ message RunnerEvent {
 message AttemptStarted {}
 
 // The attempt suspended (#753 design §10, §10.1): it stopped without an outcome,
-// and its job checkpoint lets any runner resume the job.
+// and its job checkpoint lets any runner resume the job. The checkpoint's
+// `attempt_id` equals the event's `attempt_id`.
 message AttemptSuspended {
   // Why the attempt suspended.
   SuspendReason reason = 1;

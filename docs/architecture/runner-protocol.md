@@ -175,6 +175,7 @@ The plane drops a fenced event whose fence is stale. A stale fence does not fail
   - `MalformedSha256`: a sha256 is not 64 lowercase hex characters;
   - `Zero`: a number that counts from one, such as `seq`, `lease_epoch`, a revision or `Claim.slots`, is zero;
   - `Exclusive`: a field is set together with a field it excludes, such as a `ClaimResult` with both `assignments` and a `result` case;
+  - `Mismatch`: a field differs from another field it must equal;
   - `PartialFence`: a `RunnerEvent` sets some of its fence fields but not all;
   - `InvalidBranch`: a branch name, such as `RegisterResponse.repositories[].work_branch`, is not a valid branch name;
   - `InvalidRepoKey`: a repo key, such as `Hello.repositories[].repo_key`, is not one path component;
@@ -185,7 +186,7 @@ The plane drops a fenced event whose fence is stale. A stale fence does not fail
 - A `ClaimResult` with neither `assignments` nor a `result` case is `Missing` on `result`; with both, it is `Exclusive` on `result`.
 - Each `Assignment` needs its `work` and its `lease`, with a non-zero `epoch` and an `expires_at`. A `StageJob` needs its job and attempt ids, a non-zero `issue` and `round`, its stage, harness, model, base and instructions, and a known `artefact`; a `StepJob` its job and attempt ids, a `step` that is not `unspecified`, and its base. Every input file needs a path and a well-formed sha256.
 - A `StepJob` keeps a `StepKind` it does not know, as `Hello.step_kinds` does: the runner answers `AttemptStartFailed` with reason `unsupported` rather than the stream closing.
-- A `Checkpoint`, in an `Assignment` or an `AttemptSuspended`, needs its `attempt_id`, `wip_ref` and `wip_commit`, and each file a path and a well-formed sha256. An `AttemptSuspended` needs its fence, a `SuspendReason` and its checkpoint.
+- A `Checkpoint`, in an `Assignment` or an `AttemptSuspended`, needs its `attempt_id`, `wip_ref` and `wip_commit`, and each file a path and a well-formed sha256. An `AttemptSuspended` needs its fence, a `SuspendReason` and its checkpoint, whose `attempt_id` must equal the event's `attempt_id` (`Mismatch` otherwise).
 - Every `suspended_kept` entry of a `Heartbeat` is an id, and every `budget` entry has a `name`. Both blob calls need a `BlobPurpose`.
 - A runner-sent repository list (`RegisterRequest.repositories`, `Hello.repositories`) may be empty; a plane-sent one (`RegisterResponse.repositories`, `HelloAccepted.repositories`) is refused when empty. Each entry needs a valid `repo_key` and a `remote`, and a plane-sent entry a valid `work_branch`.
 - The default instance of every checked message is refused, except `StatBlobsResponse`: an empty list means the plane holds every blob.

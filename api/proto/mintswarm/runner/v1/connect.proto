@@ -356,7 +356,7 @@ message ClaimResult {
 
   // What the claim got when it got no assignment.
   oneof result {
-    // Nothing eligible within `claim_wait_seconds`; the worker claims again.
+    // Nothing eligible within `claim_wait_seconds`; the runner claims again.
     NoWork no_work = 3;
     // The runner may not claim now.
     ClaimRefused refused = 4;
