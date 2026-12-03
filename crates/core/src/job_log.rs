@@ -1,6 +1,7 @@
-//! The job log (design §5.3 of #155, #231): the plane's one append-only log of job events, from
-//! runners and from the plane itself, in the `job_log` table the embedded migration tree
-//! creates.
+//! The job log (design §5.3 of #155, #231, #234): the plane's single append-only history log,
+//! in the `job_log` table the embedded migration tree creates. Every row is an event about a
+//! job, a runner or both, from a runner's outbox or from the plane itself: a job event names its
+//! job, a runner-level event names its runner and no job.
 //!
 //! - **Sequencing.** Every row's `item_seq` is a UUIDv7 from one sequence across the whole log.
 //!   Each append locks the one-row `job_log_head` `FOR UPDATE` as the last lock of its
@@ -16,8 +17,10 @@
 //!   next seq, in the transaction that commits that seq, so it never covers a rolled-back event.
 //! - **Notification.** A stored event sends `NOTIFY msw_job_log` with `<job_id>:<item_seq>`
 //!   ([`Notification`]) in the appending transaction, which Postgres delivers only on commit.
+//!   A runner-level event has no job id, so its payload is `:<item_seq>`.
 //! - **Retention.** [`PgJobLog::prune`] folds each (job, attempt) whose newest event is older
 //!   than the cut into one `job_log_summaries` row, in one statement, and deletes its events.
+//!   Runner-level events are never folded.
 
 use std::fmt;
 use std::str::FromStr;
@@ -82,9 +85,10 @@ const ACKED: &str = "SELECT acked_seq FROM mintswarm.job_log_acks \
 
 /// Folds every (job, attempt) whose newest event is older than `$1` into its summary row and
 /// deletes its events, in one statement, and gives the rows deleted and the summaries written.
-/// Only the rows the delete removes feed the summary.
+/// Only the rows the delete removes feed the summary. Runner-level rows, which have no job, are
+/// left alone.
 const PRUNE: &str = "WITH aged AS (\
-         SELECT job_id, attempt FROM mintswarm.job_log \
+         SELECT job_id, attempt FROM mintswarm.job_log WHERE job_id IS NOT NULL \
          GROUP BY job_id, attempt HAVING max(recorded_at) < $1::timestamptz), \
      del AS (\
          DELETE FROM mintswarm.job_log l USING aged a \
@@ -159,9 +163,12 @@ pub enum PgJobLogError {
     /// The event's outbox position conflicted with a row that was gone when read, twice.
     #[error("the job log's outbox position conflicts with no stored row")]
     Conflict,
-    /// A notification payload that is not `<job_id>:<item_seq>`.
+    /// A notification payload that is not `<job_id>:<item_seq>` or `:<item_seq>`.
     #[error("invalid job log notification `{0}`")]
     Payload(String),
+    /// The event names neither a job nor a runner. Refused before any statement runs.
+    #[error("a job log event must name a job or a runner")]
+    NoSubject,
 }
 
 /// Where an event comes from.
@@ -177,15 +184,18 @@ pub enum Source {
         runner_seq: u64,
     },
     /// An event the plane writes itself; never deduplicated.
-    Plane,
+    Plane {
+        /// The runner the event is about, when it is about one.
+        runner: Option<RunnerId>,
+    },
 }
 
 /// An event to append.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewEvent {
-    /// The job queue's job (`jobs.id`) the event belongs to. The log keeps it after the job is
-    /// gone.
-    pub job_id: i64,
+    /// The job queue's job (`jobs.id`) the event belongs to, or `None` for a runner-level event.
+    /// The log keeps it after the job is gone.
+    pub job_id: Option<i64>,
     /// The job's project, when it has one.
     pub project_id: Option<ProjectId>,
     /// The job's tracker number, when it has one.
@@ -241,18 +251,23 @@ pub struct Pruned {
 /// One `msw_job_log` notification: the job and the `item_seq` of a stored event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Notification {
-    /// The job the event belongs to.
-    pub job_id: i64,
+    /// The job the event belongs to, or `None` for a runner-level event.
+    pub job_id: Option<i64>,
     /// The event's place in the log.
     pub item_seq: Uuid,
 }
 
 impl Notification {
-    /// Reads a `<job_id>:<item_seq>` payload: a decimal job id and a hyphenated UUID.
+    /// Reads a `<job_id>:<item_seq>` payload: a decimal job id, empty for a runner-level event,
+    /// and a hyphenated UUID.
     pub fn parse(payload: &str) -> Result<Self, PgJobLogError> {
         let invalid = || PgJobLogError::Payload(payload.to_owned());
         let (job, seq) = payload.split_once(':').ok_or_else(invalid)?;
-        let job_id = i64::from_str(job).map_err(|_| invalid())?;
+        let job_id = if job.is_empty() {
+            None
+        } else {
+            Some(i64::from_str(job).map_err(|_| invalid())?)
+        };
         if seq.len() != 36 {
             return Err(invalid());
         }
@@ -262,9 +277,12 @@ impl Notification {
 }
 
 impl fmt::Display for Notification {
-    /// Writes the payload, `<job_id>:<item_seq>`.
+    /// Writes the payload, `<job_id>:<item_seq>`, with an empty job id when there is none.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.job_id, self.item_seq)
+        match self.job_id {
+            Some(job_id) => write!(f, "{job_id}:{}", self.item_seq),
+            None => write!(f, ":{}", self.item_seq),
+        }
     }
 }
 
@@ -365,7 +383,8 @@ impl PgJobLog {
     ///    head lock would fail whenever another append committed first, and the duplicate
     ///    check would read a stale snapshot.
     /// 2. A `runner_seq`, `issue` or `lease_epoch` above `i64::MAX`, and an empty attempt,
-    ///    return [`PgJobLogError::OutOfRange`] before any statement runs.
+    ///    return [`PgJobLogError::OutOfRange`], and an event with neither a job nor a runner
+    ///    [`PgJobLogError::NoSubject`], before any statement runs.
     /// 3. The head lock is the last lock `tx` takes. A caller that also takes the job queue's
     ///    transaction advisory lock takes that one first, then calls `append_in`, and takes no
     ///    further lock before it commits, so the lock order is always queue lock, then head
@@ -373,7 +392,7 @@ impl PgJobLog {
     /// 4. In order: the head row is locked, the next `item_seq` made after it, and the event
     ///    inserted unless its outbox position is stored; under the head lock that check sees
     ///    only committed rows. A stored event advances the head and notifies `msw_job_log`
-    ///    with `<job_id>:<item_seq>`; a duplicate reports the stored `item_seq` and leaves the
+    ///    with `<job_id>:<item_seq>`, the job id empty for a runner-level event; a duplicate reports the stored `item_seq` and leaves the
     ///    head and the channel alone. For a runner's event, stored or duplicate, the watermark
     ///    then moves to its seq if that is the next one.
     /// 5. Commit or rollback is the caller's: nothing is visible, notified or acknowledged
@@ -388,8 +407,15 @@ impl PgJobLog {
                 outbox_epoch,
                 runner_seq,
             } => Some(Position::new(runner_id, outbox_epoch, *runner_seq)?),
-            Source::Plane => None,
+            Source::Plane { .. } => None,
         };
+        let plane_runner = match &event.source {
+            Source::Plane { runner } => runner.as_ref().map(|r| r.0.as_str()),
+            Source::Runner { .. } => None,
+        };
+        if event.job_id.is_none() && position.is_none() && plane_runner.is_none() {
+            return Err(PgJobLogError::NoSubject);
+        }
         let issue = event
             .issue
             .as_ref()
@@ -410,7 +436,7 @@ impl PgJobLog {
         let attempt = event.attempt.as_ref().map(|a| a.0.as_str());
         let (runner_id, outbox_epoch, runner_seq) = match &position {
             Some(p) => (Some(p.runner_id), Some(p.outbox_epoch), Some(p.runner_seq)),
-            None => (None, None, None),
+            None => (plane_runner, None, None),
         };
         // A conflicting row deleted by a prune between the insert and the read is gone, so
         // the insert is tried once more and stores the event.
@@ -493,11 +519,11 @@ impl PgJobLog {
         Ok(appended)
     }
 
-    /// Records that the runner's event at `runner_seq` was handled without a row: fenced,
-    /// ignored or runner-level. The same contract as [`PgJobLog::append_in`]: READ COMMITTED
-    /// only, checked; `runner_seq` above `i64::MAX` refused; the head lock taken last, after
-    /// the queue's advisory lock, with no lock after it; commit left to the caller. Under the
-    /// head lock it only moves the watermark to `runner_seq` if that is the next seq.
+    /// Records that the runner's event at `runner_seq` was handled without a row: fenced or
+    /// ignored. The same contract as [`PgJobLog::append_in`]: READ COMMITTED only, checked;
+    /// `runner_seq` above `i64::MAX` refused; the head lock taken last, after the queue's
+    /// advisory lock, with no lock after it; commit left to the caller. Under the head lock it
+    /// only moves the watermark to `runner_seq` if that is the next seq.
     pub async fn mark_handled_in(
         tx: &Transaction<'_>,
         runner_id: &RunnerId,
@@ -575,11 +601,22 @@ mod tests {
     #[test]
     fn a_notification_round_trips() {
         let sent = Notification {
-            job_id: 42,
+            job_id: Some(42),
             item_seq: Uuid::now_v7(),
         };
         let payload = sent.to_string();
         assert_eq!(payload, format!("42:{}", sent.item_seq));
+        assert_eq!(Notification::parse(&payload).unwrap(), sent);
+    }
+
+    #[test]
+    fn a_runner_level_notification_has_an_empty_job_id() {
+        let sent = Notification {
+            job_id: None,
+            item_seq: Uuid::now_v7(),
+        };
+        let payload = sent.to_string();
+        assert_eq!(payload, format!(":{}", sent.item_seq));
         assert_eq!(Notification::parse(&payload).unwrap(), sent);
     }
 

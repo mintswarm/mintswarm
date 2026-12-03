@@ -1,7 +1,8 @@
 //! The job log against a real database: dedupe on the runner's outbox position, the whole-log
 //! UUIDv7 `item_seq` in commit order under the head lock, the READ COMMITTED check, the
 //! acknowledgement watermark that never covers a rolled-back event, `NOTIFY msw_job_log` on
-//! commit only, the fold of old attempts into summaries and the plane-wide `prune_job_log` job.
+//! commit only, the fold of old attempts into summaries, runner-level events that are never
+//! folded, and the plane-wide `prune_job_log` job.
 //!
 //! Every wait is bounded. Runs only with `--features pg-tests` and a local Postgres or container
 //! image.
@@ -108,7 +109,7 @@ async fn until<F: AsyncFnMut() -> bool>(what: &str, mut check: F) {
 /// A runner's event for job `job_id`, attempt `attempt`, at outbox position `seq` of `epoch`.
 fn runner_event(job_id: i64, attempt: &str, runner: &str, epoch: &str, seq: u64) -> NewEvent {
     NewEvent {
-        job_id,
+        job_id: Some(job_id),
         project_id: Some(ProjectId("p".into())),
         issue: Some(IssueNumber(7)),
         attempt: Some(AttemptId(attempt.into())),
@@ -127,12 +128,12 @@ fn runner_event(job_id: i64, attempt: &str, runner: &str, epoch: &str, seq: u64)
 /// A plane event of `kind` for job `job_id`, attempt `attempt`.
 fn plane_event(job_id: i64, attempt: Option<&str>, kind: &str) -> NewEvent {
     NewEvent {
-        job_id,
+        job_id: Some(job_id),
         project_id: None,
         issue: None,
         attempt: attempt.map(|a| AttemptId(a.into())),
         lease_epoch: None,
-        source: Source::Plane,
+        source: Source::Plane { runner: None },
         at: None,
         kind: kind.into(),
         body: Vec::new(),
@@ -522,7 +523,7 @@ async fn notify_after_commit_only() {
     assert_eq!(
         next(&mut notes).await,
         Notification {
-            job_id: 42,
+            job_id: Some(42),
             item_seq
         }
     );
@@ -762,4 +763,184 @@ async fn several_instances_leave_one_prune_job_log_job() {
     let usage: Value = serde_json::from_str(&usage).expect("usage is JSON");
     assert_eq!(usage, serde_json::json!({"deleted": 0, "summaries": 0}));
     drop(executors);
+}
+
+/// A runner-level event from `runner`'s outbox, at position `seq` of `epoch`, with no job.
+fn runner_level_event(runner: &str, epoch: &str, seq: u64) -> NewEvent {
+    NewEvent {
+        job_id: None,
+        project_id: None,
+        issue: None,
+        attempt: None,
+        lease_epoch: None,
+        source: Source::Runner {
+            runner_id: RunnerId(runner.into()),
+            outbox_epoch: epoch.into(),
+            runner_seq: seq,
+        },
+        at: Some(SystemTime::now()),
+        kind: "runner_state".into(),
+        body: b"{}".to_vec(),
+    }
+}
+
+/// A plane event of `kind` about `runner`, with no job.
+fn plane_runner_event(runner: &str, kind: &str) -> NewEvent {
+    NewEvent {
+        job_id: None,
+        project_id: None,
+        issue: None,
+        attempt: None,
+        lease_epoch: None,
+        source: Source::Plane {
+            runner: Some(RunnerId(runner.into())),
+        },
+        at: None,
+        kind: kind.into(),
+        body: Vec::new(),
+    }
+}
+
+/// The log's rows as (job_id, runner_id, outbox_epoch, runner_seq, kind), in `item_seq` order.
+async fn log_rows(
+    admin: &Client,
+) -> Vec<(Option<i64>, Option<String>, Option<String>, Option<i64>, String)> {
+    admin
+        .query(
+            "SELECT job_id, runner_id, outbox_epoch, runner_seq, kind FROM mintswarm.job_log \
+             ORDER BY item_seq",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_runner_level_outbox_event_gets_a_row() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    stored(log.append(runner_level_event("r", "e", 1)).await.unwrap());
+    assert_eq!(
+        log_rows(&admin).await,
+        [(
+            None,
+            Some("r".to_owned()),
+            Some("e".to_owned()),
+            Some(1),
+            "runner_state".to_owned()
+        )]
+    );
+    assert_eq!(acked(&log, "r", "e").await, Some(1));
+    let again = log.append(runner_level_event("r", "e", 1)).await.unwrap();
+    assert!(matches!(again, Appended::Duplicate { .. }), "{again:?}");
+    assert_eq!(rows(&admin).await, 1);
+}
+
+#[tokio::test]
+async fn a_plane_event_about_a_runner_gets_a_row() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    let first = stored(
+        log.append(plane_runner_event("r", "capabilities_changed"))
+            .await
+            .unwrap(),
+    );
+    let second = stored(
+        log.append(plane_runner_event("r", "capabilities_changed"))
+            .await
+            .unwrap(),
+    );
+    assert!(second > first, "a plane event is never deduplicated");
+    assert_eq!(
+        log_rows(&admin).await,
+        vec![(None, Some("r".to_owned()), None, None, "capabilities_changed".to_owned()); 2]
+    );
+    assert_eq!(head(&admin).await, Some(second));
+}
+
+#[tokio::test]
+async fn an_event_with_neither_job_nor_runner_is_refused() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    let mut event = plane_event(1, None, "k");
+    event.job_id = None;
+    let refused = log.append(event).await;
+    assert!(
+        matches!(refused, Err(PgJobLogError::NoSubject)),
+        "{refused:?}"
+    );
+    assert_eq!(rows(&admin).await, 0);
+    assert_eq!(head(&admin).await, None);
+    let backstop = admin
+        .execute(
+            "INSERT INTO mintswarm.job_log (item_seq, kind) VALUES (gen_random_uuid(), 'k')",
+            &[],
+        )
+        .await;
+    assert!(backstop.is_err(), "the subject CHECK refuses the row");
+}
+
+#[tokio::test]
+async fn runner_events_are_never_folded() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    log.append(runner_level_event("r", "e", 1)).await.unwrap();
+    log.append(plane_runner_event("r", "runner_registered"))
+        .await
+        .unwrap();
+    log.append(plane_event(1, Some("a"), "k")).await.unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.job_log SET recorded_at = recorded_at - interval '100 days'",
+            &[],
+        )
+        .await
+        .expect("the rows are back-dated");
+    let pruned = log
+        .prune(plane_time(&db).await, JOB_LOG_RETENTION)
+        .await
+        .unwrap();
+    assert_eq!((pruned.deleted, pruned.summaries), (1, 1));
+    let left: Vec<_> = log_rows(&admin)
+        .await
+        .into_iter()
+        .map(|(job, runner, _, _, kind)| (job, runner, kind))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            (None, Some("r".to_owned()), "runner_state".to_owned()),
+            (None, Some("r".to_owned()), "runner_registered".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_runner_event_notifies_an_empty_job_id() {
+    let (db, _admin) = setup().await;
+    let (_listen, mut notes) = listener(&db).await;
+    let log = log_on(&db);
+    let item_seq = stored(
+        log.append(plane_runner_event("r", "runner_removed"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        next(&mut notes).await,
+        Notification {
+            job_id: None,
+            item_seq
+        }
+    );
+    let item_seq = stored(log.append(runner_level_event("r", "e", 1)).await.unwrap());
+    assert_eq!(
+        next(&mut notes).await,
+        Notification {
+            job_id: None,
+            item_seq
+        }
+    );
 }
