@@ -81,6 +81,7 @@ const TABLE: &[(Kind, KindProjection)] = &[
     (Kind::Job(JobKind::PruneAttempts), NotProjected),
     (Kind::Job(JobKind::GithubStatusPoll), NotProjected),
     (Kind::Job(JobKind::PruneJobLog), NotProjected),
+    (Kind::Job(JobKind::PruneRunners), NotProjected),
     (Kind::Job(JobKind::AwaitClosed), NotProjected),
     (Kind::Interaction(InteractionKind::Capacity), NotProjected),
 ];
@@ -151,7 +152,7 @@ fn the_kind_table_covers_every_job_and_interaction_kind_exactly() {
         )
         .collect();
     assert_eq!(listed, all);
-    assert_eq!(TABLE.len(), 45);
+    assert_eq!(TABLE.len(), 46);
     for (kind, row) in TABLE {
         if let Value(value) = row {
             assert!(VALUES.contains(value), "{}", kind.as_str());

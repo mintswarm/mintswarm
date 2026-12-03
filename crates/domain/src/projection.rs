@@ -189,6 +189,7 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
             | JobKind::PruneAttempts
             | JobKind::GithubStatusPoll
             | JobKind::PruneJobLog
+            | JobKind::PruneRunners
             | JobKind::AwaitClosed => NotProjected,
         },
         Kind::Interaction(kind) => match kind {

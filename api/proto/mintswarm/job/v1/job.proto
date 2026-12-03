@@ -339,6 +339,10 @@ enum JobKind {
   // folds each attempt's old job-log events into one summary row, then plans
   // itself again.
   JOB_KIND_PRUNE_JOB_LOG = 36;
+  // A plane-wide service job, which has neither a work item nor a project:
+  // deletes the runners offline for more than 14 days, then plans itself
+  // again.
+  JOB_KIND_PRUNE_RUNNERS = 37;
 }
 
 // The kind of an interaction job: a job that waits for a person, completed by

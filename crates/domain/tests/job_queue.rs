@@ -655,6 +655,7 @@ fn only_the_service_jobs_may_lack_a_work_item() {
             Kind::Job(JobKind::PruneAttempts),
             Kind::Job(JobKind::GithubStatusPoll),
             Kind::Job(JobKind::PruneJobLog),
+            Kind::Job(JobKind::PruneRunners),
         ]
     );
 }
@@ -677,6 +678,7 @@ fn only_the_prunes_and_the_status_poll_are_plane_wide() {
             Kind::Job(JobKind::PruneAttempts),
             Kind::Job(JobKind::GithubStatusPoll),
             Kind::Job(JobKind::PruneJobLog),
+            Kind::Job(JobKind::PruneRunners),
         ]
     );
     assert!(plane_wide.iter().all(|kind| kind.may_lack_work_item()));

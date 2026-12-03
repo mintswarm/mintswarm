@@ -175,6 +175,9 @@ named_enum! {
         /// A plane-wide service job, which has neither a work item nor a project: folds each
         /// attempt's old job-log events into one summary row, then plans itself again.
         PruneJobLog => "prune_job_log",
+        /// A plane-wide service job, which has neither a work item nor a project: deletes the
+        /// runners offline for more than 14 days, then plans itself again.
+        PruneRunners => "prune_runners",
     }
 }
 

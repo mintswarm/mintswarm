@@ -22,6 +22,74 @@ impl Host {
             Host::Github => "github",
         }
     }
+
+    /// The host whose hostname is `hostname`, compared in ASCII lower case, or `None` for a
+    /// hostname no host has.
+    pub fn from_hostname(hostname: &str) -> Option<Self> {
+        hostname
+            .eq_ignore_ascii_case("github.com")
+            .then_some(Host::Github)
+    }
+}
+
+/// The repository a git remote URL names: its host and its `owner/name`, as written.
+///
+/// [`RemoteRepository::parse`] reads three forms, each optionally ending in `.git` and a `/`:
+///
+/// - `https://github.com/owner/name`
+/// - `ssh://git@github.com[:port]/owner/name`
+/// - `git@github.com:owner/name`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteRepository {
+    /// The code host.
+    pub host: Host,
+    /// The repository, `owner/name`, as the remote writes it.
+    pub repository: String,
+}
+
+impl RemoteRepository {
+    /// The repository `remote` names, or `None` for any other scheme, an unknown host, or a
+    /// path that is not exactly two non-empty segments.
+    pub fn parse(remote: &str) -> Option<Self> {
+        let (hostname, path) = if let Some(rest) = remote.strip_prefix("https://") {
+            rest.split_once('/')?
+        } else if let Some(rest) = remote.strip_prefix("ssh://") {
+            let (authority, path) = rest.split_once('/')?;
+            let hostport = authority.strip_prefix("git@")?;
+            let hostname = match hostport.split_once(':') {
+                Some((hostname, port))
+                    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    hostname
+                }
+                Some(_) => return None,
+                None => hostport,
+            };
+            (hostname, path)
+        } else if let Some(rest) = remote.strip_prefix("git@") {
+            rest.split_once(':')?
+        } else {
+            return None;
+        };
+        let host = Host::from_hostname(hostname)?;
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let path = path.strip_suffix(".git").unwrap_or(path);
+        let (owner, name) = path.split_once('/')?;
+        let segment_ok = |segment: &str| !segment.is_empty() && !segment.contains(['/', ':']);
+        if !segment_ok(owner) || !segment_ok(name) {
+            return None;
+        }
+        Some(Self {
+            host,
+            repository: format!("{owner}/{name}"),
+        })
+    }
+
+    /// Whether this is the repository `repository` on `host`: the host exactly, the repository
+    /// in ASCII lower case.
+    pub fn matches(&self, host: Host, repository: &str) -> bool {
+        self.host == host && self.repository.eq_ignore_ascii_case(repository)
+    }
 }
 
 /// Why a repository read failed. Every host maps its own errors into these classes, with this
@@ -135,7 +203,82 @@ pub trait RepoReads: Send + Sync {
 mod tests {
     use std::time::Duration;
 
-    use super::RepoReadError;
+    use super::{Host, RemoteRepository, RepoReadError};
+
+    fn github(repository: &str) -> Option<RemoteRepository> {
+        Some(RemoteRepository {
+            host: Host::Github,
+            repository: repository.to_owned(),
+        })
+    }
+
+    #[test]
+    fn each_remote_form_names_the_repository() {
+        for remote in [
+            "https://github.com/o/r",
+            "ssh://git@github.com/o/r",
+            "ssh://git@github.com:22/o/r",
+            "git@github.com:o/r",
+        ] {
+            assert_eq!(RemoteRepository::parse(remote), github("o/r"), "{remote}");
+        }
+    }
+
+    #[test]
+    fn a_git_suffix_and_a_trailing_slash_are_dropped() {
+        for remote in [
+            "https://github.com/o/r.git",
+            "https://github.com/o/r/",
+            "https://github.com/o/r.git/",
+            "ssh://git@github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "git@github.com:o/r/",
+        ] {
+            assert_eq!(RemoteRepository::parse(remote), github("o/r"), "{remote}");
+        }
+    }
+
+    #[test]
+    fn the_hostname_is_matched_in_any_case_and_the_repository_kept_as_written() {
+        assert_eq!(
+            RemoteRepository::parse("https://GitHub.COM/Owner/Repo"),
+            github("Owner/Repo")
+        );
+        assert_eq!(
+            RemoteRepository::parse("git@GITHUB.com:Owner/Repo.git"),
+            github("Owner/Repo")
+        );
+    }
+
+    #[test]
+    fn other_shapes_are_refused() {
+        for remote in [
+            "",
+            "https://github.com/o",
+            "https://github.com/o/r/x",
+            "https://github.com//r",
+            "https://github.com/o/",
+            "https://gitlab.com/o/r",
+            "git@gitlab.com:o/r",
+            "http://github.com/o/r",
+            "file:///o/r",
+            "ssh://github.com/o/r",
+            "ssh://git@github.com:x/o/r",
+            "github.com/o/r",
+            "git@github.com:o",
+            "git@github.com:o/r/x",
+        ] {
+            assert_eq!(RemoteRepository::parse(remote), None, "{remote:?}");
+        }
+    }
+
+    #[test]
+    fn a_match_compares_the_host_and_the_repository_in_lower_case() {
+        let remote = github("Owner/Repo").unwrap();
+        assert!(remote.matches(Host::Github, "owner/repo"));
+        assert!(remote.matches(Host::Github, "OWNER/REPO"));
+        assert!(!remote.matches(Host::Github, "owner/other"));
+    }
 
     fn others() -> [RepoReadError; 8] {
         [
