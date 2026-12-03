@@ -172,6 +172,20 @@ pub const TENETS_FILE: &str = "tenets.yaml";
 pub const GLOSSARY_FILE: &str = "glossary.yaml";
 /// The single files the loader reads, each optional.
 pub const SINGLE_FILES: [&str; 3] = [STAGES_FILE, TENETS_FILE, GLOSSARY_FILE];
+/// The per-stage definitions, single files at the definitions location, each optional: one
+/// `stages/<stage>.md` per stage file the factory's agents run.
+pub const STAGE_FILES: [&str; 10] = [
+    "stages/analyse.md",
+    "stages/assess.md",
+    "stages/assess-decomposition.md",
+    "stages/decompose.md",
+    "stages/design.md",
+    "stages/gates.md",
+    "stages/implement.md",
+    "stages/landing.md",
+    "stages/plan.md",
+    "stages/review.md",
+];
 /// Today's single repository config, which a location may hold instead of its documents until
 /// mintswarm's files move.
 pub const CONFIG_FILE: &str = "config.yaml";

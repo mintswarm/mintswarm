@@ -40,8 +40,8 @@ pub use documents::{
 };
 pub use homes::{
     CONFIG_FILE, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError, LocationKind, Lookup,
-    RECORD_HOMES, SINGLE_FILES, STAGES_FILE, Scope, SplitActions, SplitDocuments, TENETS_FILE,
-    UnmappedApp, check_homes, has_home_under, home_of, leaf_paths, normalise, split,
+    RECORD_HOMES, SINGLE_FILES, STAGE_FILES, STAGES_FILE, Scope, SplitActions, SplitDocuments,
+    TENETS_FILE, UnmappedApp, check_homes, has_home_under, home_of, leaf_paths, normalise, split,
 };
 pub use plane::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,

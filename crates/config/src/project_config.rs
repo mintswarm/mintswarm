@@ -6,8 +6,9 @@
 //! and `settings.yaml`, and one `mappings/<mapping-name>.yaml` per mapping name the project's
 //! trackers name, all required; `trust.yaml` and one `repository-settings/<repo-key>.yaml` per
 //! code repository at the settings location, each optional, an absent one trusting no one; and
-//! the single files `stages.md`, `tenets.yaml` and `glossary.yaml` at the definitions location,
-//! each optional. A mapping is read once, however many trackers name it. Every key is checked
+//! the single files `stages.md`, `tenets.yaml` and `glossary.yaml`, then the stage files
+//! `stages/<stage>.md` ([`STAGE_FILES`](crate::STAGE_FILES)), at the definitions location, each
+//! optional. A mapping is read once, however many trackers name it. Every key is checked
 //! against its home ([`HOMES`](crate::HOMES)), component names must be unique across the
 //! repository files, and each repository's documents then go through the repository config's
 //! checks together, as one disjoint union, never an overlay. Intake trust is checked in
@@ -42,9 +43,9 @@ use crate::documents::{
     SettingsDocument, TrustDocument,
 };
 use crate::homes::{
-    CONFIG_FILE, DocumentKind, HomeError, LocationKind, Lookup, SINGLE_FILES, SplitDocuments,
-    UnmappedApp, check_homes, has_home_under, home_of, misplaced_text, normalise, record_text,
-    split, unmapped_text,
+    CONFIG_FILE, DocumentKind, HomeError, LocationKind, Lookup, SINGLE_FILES, STAGE_FILES,
+    SplitDocuments, UnmappedApp, check_homes, has_home_under, home_of, misplaced_text, normalise,
+    record_text, split, unmapped_text,
 };
 use crate::schema::{check_intake_trust, check_mapping, check_role_actions, mapping};
 use crate::{Error, IntakeTrust, Path, RepoConfig, RoleActionTable, parse_yaml};
@@ -122,11 +123,14 @@ pub struct FileEntry {
     pub bytes: Vec<u8>,
 }
 
-/// One of the single files: present with its entry, or absent.
+/// One of the single files or stage files: present with its entry, or absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SingleFile {
-    /// The file's name under the definitions location, such as `stages.md`.
+    /// The file's name under the definitions location, such as `stages.md` or
+    /// `stages/plan.md`.
     pub name: &'static str,
+    /// The path read, from the repository's root, whether or not the file is present.
+    pub path: RepoPath,
     /// The file, or `None` when the location has none at the pinned commit.
     pub entry: Option<FileEntry>,
 }
@@ -237,12 +241,12 @@ impl ProjectConfig {
             .and_then(|(_, document)| document.as_ref())
     }
 
-    /// The single files, each present or absent.
+    /// The single files, then the stage files, each present or absent.
     pub fn files(&self) -> &[SingleFile] {
         &self.files
     }
 
-    /// The single file named `name`, such as `stages.md`.
+    /// The single or stage file named `name`, such as `stages.md` or `stages/plan.md`.
     pub fn file(&self, name: &str) -> Option<&SingleFile> {
         self.files.iter().find(|file| file.name == name)
     }
@@ -901,17 +905,17 @@ fn finish<T: DeserializeOwned>(raw: Raw) -> Result<Document<T>, ProjectConfigErr
 ///
 /// In order, it:
 ///
-/// 1. reads `definitions.yaml`, every repository file, `settings.yaml` and the mapping each
-///    tracker names, each required and each mapping once, in the order the record's trackers
-///    first name them, `trust.yaml` and each repository's `repository-settings/<repo-key>.yaml`,
-///    each optional, at its kind's pin under its location's path, and the single files, each
-///    optional; a kind whose project document is absent but whose location holds `config.yaml`
-///    is split from it instead, every derived document recording `config.yaml`'s path and
-///    sha256, which only a project with one repository and one tracker may do, and the settings
-///    split yields the mapping `default` only, `trust.yaml`, and the actions mapped through
-///    `apps`; with `apps`, a slug with no pair is refused, and without them actions that name a
-///    slug are left unmapped, so that [`ProjectConfig::actions`] and
-///    [`ProjectConfig::repository_actions`] fail naming it;
+/// 1. reads `definitions.yaml`, every repository file, `settings.yaml` and the mapping each tracker
+///    names, each required and each mapping once, in the order the record's trackers first name
+///    them, `trust.yaml` and each repository's `repository-settings/<repo-key>.yaml`, each
+///    optional, at its kind's pin under its location's path, then the single files and the stage
+///    files, each optional; a kind whose project document is absent but whose location holds
+///    `config.yaml` is split from it instead, every derived document recording `config.yaml`'s path
+///    and sha256, which only a project with one repository and one tracker may do, and the settings
+///    split yields the mapping `default` only, `trust.yaml`, and the actions mapped through `apps`;
+///    with `apps`, a slug with no pair is refused, and without them actions that name a slug are
+///    left unmapped, so that [`ProjectConfig::actions`] and [`ProjectConfig::repository_actions`]
+///    fail naming it;
 /// 2. parses each as YAML, a null document reading as an empty mapping;
 /// 3. refuses any key homed in another document, naming its home, and any key with no home;
 /// 4. checks the intake trust of `trust.yaml`, and each actions block, of `settings.yaml` and
@@ -974,11 +978,12 @@ pub async fn load_project_config<R: LocationReader>(
             mappings.push((tracker.mapping.clone(), raw));
         }
     }
-    let mut files = Vec::with_capacity(SINGLE_FILES.len());
-    for name in SINGLE_FILES {
+    let mut files = Vec::with_capacity(SINGLE_FILES.len() + STAGE_FILES.len());
+    for name in SINGLE_FILES.into_iter().chain(STAGE_FILES) {
         let (path, bytes) = definitions_at.read(name).await?;
         files.push(SingleFile {
             name,
+            path: RepoPath(path.as_bytes().to_vec()),
             entry: bytes.map(|bytes| FileEntry {
                 source: definitions_at.source(name, &path, &bytes),
                 bytes,

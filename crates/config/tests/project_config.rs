@@ -16,9 +16,9 @@ use std::task::{Context, Poll, Waker};
 use mintswarm_config::{
     Action, Document, DocumentKind, HomeError, IntakeTrust, LocationKind, LocationReader,
     MappingDocument, People, Pins, ProjectConfig, ProjectConfigError, RECORD_HOMES,
-    REQUIRED_OPTIONS, RoleActionTable, STAGES_FILE, TENETS_FILE, TrustPermission, UnmappedApp,
-    leaf_paths, load_project_config, load_project_setup, load_repo_config, load_tracker_mapping,
-    normalise, parse_yaml, split,
+    REQUIRED_OPTIONS, RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE, TENETS_FILE,
+    TrustPermission, UnmappedApp, leaf_paths, load_project_config, load_project_setup,
+    load_repo_config, load_tracker_mapping, normalise, parse_yaml, split,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
@@ -388,6 +388,63 @@ fn sources_record_location_commit_and_sha256() {
     assert_eq!(entry.source.commit.0, DEFINITIONS_PIN);
     let tenets = config.file(TENETS_FILE).expect("tenets.yaml is listed");
     assert!(tenets.entry.is_none());
+}
+
+#[test]
+fn stage_files_are_read_at_the_definitions_commit() {
+    let project = one_repo();
+    let mut reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    reader.put(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        "stages/plan.md",
+        "# Plan\n",
+    );
+    // The same file at the settings commit is never read.
+    reader.put(
+        project.definitions(),
+        SETTINGS_PIN,
+        "stages/review.md",
+        "# Review\n",
+    );
+    let config = load(&reader, &project).expect("the documents load");
+    let names: Vec<&str> = config.files().iter().map(|file| file.name).collect();
+    let expected: Vec<&str> = SINGLE_FILES.into_iter().chain(STAGE_FILES).collect();
+    assert_eq!(names, expected);
+    for name in STAGE_FILES {
+        assert_eq!(reader.reads_of(&format!(".mintswarm/{name}")), 1, "{name}");
+    }
+    let plan = config
+        .file("stages/plan.md")
+        .expect("stages/plan.md is listed");
+    assert_eq!(plan.path, RepoPath(b".mintswarm/stages/plan.md".to_vec()));
+    let entry = plan.entry.as_ref().expect("stages/plan.md is present");
+    assert_eq!(entry.bytes, b"# Plan\n");
+    assert_eq!(entry.source.kind, LocationKind::Definitions);
+    assert_eq!(entry.source.commit.0, DEFINITIONS_PIN);
+    assert_eq!(entry.source.sha256, sha256_hex(b"# Plan\n"));
+    let review = config
+        .file("stages/review.md")
+        .expect("stages/review.md is listed");
+    assert!(review.entry.is_none());
+}
+
+#[test]
+fn an_absent_stage_file_is_a_single_file_without_entry() {
+    let project = one_repo();
+    let reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    let config = load(&reader, &project).expect("the documents load");
+    for name in STAGE_FILES {
+        let file = config.file(name).expect("every stage file is listed");
+        assert!(file.entry.is_none(), "{name}");
+        assert_eq!(
+            file.path,
+            RepoPath(format!(".mintswarm/{name}").into_bytes()),
+            "{name}"
+        );
+    }
+    let stages = config.file(STAGES_FILE).expect("stages.md is listed");
+    assert_eq!(stages.path, RepoPath(b".mintswarm/stages.md".to_vec()));
 }
 
 #[test]
