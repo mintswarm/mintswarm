@@ -124,9 +124,9 @@ macro_rules! runner_budget_exhausted {
 ///
 /// A job is a runner job, `open` or `failed`, past `not_before`, not refused, not exhausted,
 /// in a work item that is not paused, and blocked by nothing but its own `capacity` edge, as
-/// `Job::ready` with that edge left out. It counts when it is unassigned or has a `capacity` blocker, when
-/// its runner is not live, when its runner is live but does not fit as far as SQL sees (state,
-/// mode, project, throttle, budget), or when it is stale.
+/// `Job::ready` with that edge left out. It counts when it is unassigned or has a `capacity`
+/// blocker, when its runner is not live, when its runner is live but does not fit as far as SQL
+/// sees (state, mode, project, throttle, budget), or when it is stale.
 macro_rules! assign_candidates_from {
     ($clock:ident) => {
         concat!(

@@ -238,8 +238,8 @@ impl PgJobQueue {
     /// it is `failed` by its last attempt or `open` after an expiry exhausted it: `attempts`
     /// goes back to 0 and it is not ready until `after` past the plane's clock, as a completion
     /// with `repeat_after` re-opens it. Returns its id, or `None` when no job holds the key or
-    /// the holder is not exhausted, or is leased, cancelled or refused. This keeps a plane-wide service job,
-    /// which no escalation can be raised for, running.
+    /// the holder is not exhausted, or is leased, cancelled or refused. This keeps a plane-wide
+    /// service job, which no escalation can be raised for, running.
     pub async fn repeat_exhausted(
         &self,
         key: &str,
@@ -261,8 +261,8 @@ impl PgJobQueue {
 
     /// Re-opens every job of `kind` that `retries` reads as exhausted, as
     /// [`PgJobQueue::repeat_exhausted`] does for one key, and returns their ids. Leased,
-    /// cancelled and refused jobs are left alone. This keeps a project's service jobs, which no escalation
-    /// can be raised for, running.
+    /// cancelled and refused jobs are left alone. This keeps a project's service jobs, which no
+    /// escalation can be raised for, running.
     pub async fn repeat_exhausted_kind(
         &self,
         kind: Kind,
