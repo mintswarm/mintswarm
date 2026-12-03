@@ -292,6 +292,35 @@ fn prefix_texts(count: usize) -> Vec<String> {
     .map(str::to_owned)
     .to_vec();
     around.extend((0u8..0x20).map(|b| char::from(b).to_string()));
+    // Raw HTML around the text, and characters written with escapes or character references.
+    around.extend(
+        [
+            "<div>\n",
+            "\n</div>",
+            "<td>",
+            "</td>",
+            "<details>\n",
+            "<span>",
+            "\\#",
+            "&#35;",
+            "&num;",
+            "&#x23;",
+            "\\/",
+            "&#47;",
+            "&sol;",
+            "\\-",
+            "&#45;",
+            "&#49;",
+            "&#71;",
+            "&#111;",
+            "&#104;",
+            "&#119;",
+            "&period;",
+            "&lpar;",
+            "&NewLine;",
+        ]
+        .map(str::to_owned),
+    );
     let prefixes = [
         "www.",
         "WWW.",
@@ -330,6 +359,13 @@ fn prefix_texts(count: usize) -> Vec<String> {
         "owner/source#1",
     ];
     let tails = [
+        "&#35;1",
+        "\\#1",
+        "GH\\-1",
+        "&#71;H-1",
+        "owner&#47;source#1",
+        "owner\\/source#1",
+        "[x](https://github.com/owner/source/issues/&#49;)",
         "#1",
         "GH-1",
         "gh-2",
@@ -354,6 +390,9 @@ fn prefix_texts(count: usize) -> Vec<String> {
         .map(|_| {
             let mut text = String::new();
             for _ in 0..pick(3) + 1 {
+                // A quarter of the segments sit in raw HTML.
+                let wrap = ["", "", "", "<div>\n", "<td>", "<details>\n"][pick(6)];
+                text.push_str(wrap);
                 text.push_str(&around[pick(around.len())]);
                 text.push_str(prefixes[pick(prefixes.len())]);
                 text.push_str(domains[pick(domains.len())]);
@@ -361,18 +400,34 @@ fn prefix_texts(count: usize) -> Vec<String> {
                 text.push_str(&around[pick(around.len())]);
                 text.push_str(tails[pick(tails.len())]);
                 text.push_str(&around[pick(around.len())]);
+                if !wrap.is_empty() {
+                    text.push_str("\n\n");
+                }
             }
             text
         })
         .collect()
 }
 
-/// Asserts that every bare number `Drop` leaves on the source landing sits in a run that
-/// certainly starts an autolink: a lower-case `www.` after the start, ASCII whitespace or one of
-/// `*`, `_`, `~` and `(`, or an http(s) scheme not after an ASCII letter, each followed by an
-/// ASCII-only host that starts with a letter or digit and has no `_` in its last two labels.
-fn assert_bare_numbers_in_autolinks(out: &str) {
-    let chars: Vec<char> = out.chars().collect();
+/// Asserts that every bare number `Drop` leaves on the source landing, read as rendered on a
+/// Markdown surface, lies outside raw HTML in a run that certainly starts an autolink: a
+/// lower-case `www.` after the start, ASCII whitespace or one of `*`, `_`, `~` and `(`, or an
+/// http(s) scheme not after an ASCII letter, each followed by an ASCII-only host that starts
+/// with a letter or digit and has no `_` in its last two labels.
+fn assert_bare_numbers_in_autolinks(out: &str, markdown: bool) {
+    // On a Markdown surface the check reads the text as GitHub renders it, and nothing in raw
+    // HTML is autolinked.
+    let (text, spans) = if markdown {
+        decode(out)
+    } else {
+        (out.to_owned(), (0..out.len()).map(|k| k..k + 1).collect())
+    };
+    let raw_html = if markdown { html(out) } else { Vec::new() };
+    let chars: Vec<char> = text.chars().collect();
+    let in_html: Vec<bool> = text
+        .char_indices()
+        .map(|(k, _)| raw_html.get(spans[k].start) == Some(&true))
+        .collect();
     let word = |c: char| c.is_alphanumeric() || c == '_';
     for i in 0..chars.len() {
         let prev = i.checked_sub(1).map(|p| chars[p]);
@@ -404,44 +459,45 @@ fn assert_bare_numbers_in_autolinks(out: &str) {
                 c.is_whitespace() || c.is_control() || "<>`\"'|\\".contains(c)
             })
             .map_or(0, |k| k + 1);
-        let certain = (start..i).any(|k| {
-            let rest: String = chars[k..digits_at + digits].iter().collect();
-            let before = k.checked_sub(1).map(|p| chars[p]);
-            // The host after a prefix of `n` bytes, as `check_domain` reads it: ASCII only,
-            // starting with a letter or digit, with no `_` in its last two labels.
-            let alnum = |n: usize| {
-                let host: String = rest[n..]
-                    .chars()
-                    .take_while(|c| {
-                        !(c.is_whitespace()
-                            || c.is_control()
-                            || (c.is_ascii_punctuation() && !matches!(c, '.' | '-' | '_')))
-                    })
-                    .collect();
-                host.starts_with(|c: char| c.is_ascii_alphanumeric())
-                    && host.is_ascii()
-                    && !host
-                        .split('.')
-                        .rev()
-                        .take(2)
-                        .any(|label| label.contains('_'))
-            };
-            let www = rest.starts_with("www.")
-                && alnum(4)
-                && before.is_none_or(|c| {
-                    matches!(
-                        c,
-                        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '*' | '_' | '~' | '('
-                    )
+        let certain = !in_html[i]
+            && (start..i).any(|k| {
+                let rest: String = chars[k..digits_at + digits].iter().collect();
+                let before = k.checked_sub(1).map(|p| chars[p]);
+                // The host after a prefix of `n` bytes, as `check_domain` reads it: ASCII only,
+                // starting with a letter or digit, with no `_` in its last two labels.
+                let alnum = |n: usize| {
+                    let host: String = rest[n..]
+                        .chars()
+                        .take_while(|c| {
+                            !(c.is_whitespace()
+                                || c.is_control()
+                                || (c.is_ascii_punctuation() && !matches!(c, '.' | '-' | '_')))
+                        })
+                        .collect();
+                    host.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        && host.is_ascii()
+                        && !host
+                            .split('.')
+                            .rev()
+                            .take(2)
+                            .any(|label| label.contains('_'))
+                };
+                let www = rest.starts_with("www.")
+                    && alnum(4)
+                    && before.is_none_or(|c| {
+                        matches!(
+                            c,
+                            '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '*' | '_' | '~' | '('
+                        )
+                    });
+                let lower = rest.to_ascii_lowercase();
+                let scheme = ["http://", "https://"].iter().any(|scheme| {
+                    lower.starts_with(scheme)
+                        && alnum(scheme.len())
+                        && before.is_none_or(|c| !c.is_ascii_alphabetic())
                 });
-            let lower = rest.to_ascii_lowercase();
-            let scheme = ["http://", "https://"].iter().any(|scheme| {
-                lower.starts_with(scheme)
-                    && alnum(scheme.len())
-                    && before.is_none_or(|c| !c.is_ascii_alphabetic())
+                www || scheme
             });
-            www || scheme
-        });
         assert!(
             certain,
             "a bare number outside an autolink at {i} in {out:?}"
@@ -464,7 +520,8 @@ fn prefix_noise_keeps_neutralising_sound() {
                         "{mode:?} {landing} {surface:?} {text:?} gave {once:?}: {left:?}"
                     );
                     if mode == NeutraliserMode::Drop && landing == locator("owner/source") {
-                        assert_bare_numbers_in_autolinks(once.as_str());
+                        let markdown = surface == Surface::IssueText;
+                        assert_bare_numbers_in_autolinks(once.as_str(), markdown);
                     }
                 }
             }

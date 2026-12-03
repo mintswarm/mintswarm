@@ -74,6 +74,17 @@ const CORPUS: &[&str] = &[
     "Spread [over\nlines](https://github.com/owner/source/issues/37) and GH-38https://github.com/owner/source/pull/39",
 ];
 
+/// Texts whose source references are written with escapes, character references or percent
+/// encoding: they show as references only when rendered as Markdown.
+const RENDERED: &[&str] = &[
+    "owner/source\\#51 owner\\/source#52 owner/source&#35;53 owner&#47;source#54",
+    "owner&sol;source#55 and &#111;wner/source#56",
+    "[x](https://github.com/owner/source/issues\\/57) [y](https://github.com/owner&#47;source/issues/58)",
+    "[x](https://github.com&sol;owner/source/issues/59) [y](https://github.com/owner/source/issues/&#54;&#48;)",
+    "<a href=\"https://github.com/owner/source/issues/&#54;&#49;\">x</a>",
+    "[x](https://github.com/owner/%73ource/issues/62)",
+];
+
 /// Texts with no source reference.
 const PLAIN: &[&str] = &[
     "",
@@ -105,7 +116,10 @@ fn mode_for_is_drop_on_every_surface() {
 fn drop_leaves_no_source_reference() {
     for landing in landings() {
         for surface in Surface::ALL {
-            for text in CORPUS {
+            let rendered = RENDERED
+                .iter()
+                .filter(|_| MARKDOWN_SURFACES.contains(&surface));
+            for text in CORPUS.iter().chain(rendered) {
                 let out = neutralise(text, surface, &landing, &refs());
                 let lower = out.as_str().to_ascii_lowercase();
                 for leak in [
@@ -274,7 +288,7 @@ fn non_source_text_is_byte_identical() {
 fn drop_is_idempotent() {
     for landing in landings() {
         for surface in Surface::ALL {
-            for text in CORPUS.iter().chain(PLAIN) {
+            for text in CORPUS.iter().chain(RENDERED).chain(PLAIN) {
                 let once = neutralise(text, surface, &landing, &refs());
                 let twice = neutralise(once.as_str(), surface, &landing, &refs());
                 assert_eq!(once, twice, "{landing} {surface:?} {text:?}");
@@ -441,5 +455,130 @@ fn references_in_tokens_github_does_not_autolink_are_dropped() {
                 assert_eq!(out.as_str(), expected, "{landing} {surface:?}");
             }
         }
+    }
+}
+
+const MARKDOWN_SURFACES: [Surface; 4] = [
+    Surface::IssueText,
+    Surface::CommentText,
+    Surface::PrText,
+    Surface::Artefact,
+];
+
+/// Asserts that on every Markdown surface `text` gives one forbidden finding of `kind` and
+/// comes out as `expected`, stable on a second pass.
+fn assert_rendered(text: &str, landing: &RepoLocator, kind: FindingKind, expected: &str) {
+    for surface in MARKDOWN_SURFACES {
+        let findings = find(text, surface, landing, &refs());
+        assert_eq!(findings.len(), 1, "{surface:?} {text:?}: {findings:?}");
+        assert_eq!(findings[0].kind, kind, "{text:?}");
+        assert!(findings[0].forbidden);
+        let out = neutralise(text, surface, landing, &refs());
+        assert_eq!(out.as_str(), expected, "{surface:?} {text:?}");
+        assert_eq!(neutralise(out.as_str(), surface, landing, &refs()), out);
+    }
+}
+
+#[test]
+fn bare_numbers_in_raw_html_are_rewritten() {
+    let source = locator("owner/source");
+    let m = DROP_MARKER;
+    for (text, expected) in [
+        (
+            "<div>\nhttps://example.com/x,#1\n</div>".to_owned(),
+            format!("<div>\nhttps://example.com/x,{m}\n</div>"),
+        ),
+        (
+            "<div>\n(www.example.com/x,#1)\n</div>".to_owned(),
+            format!("<div>\n(www.example.com/x,{m})\n</div>"),
+        ),
+        (
+            "<div>https://example.com/x,#1</div>".to_owned(),
+            format!("<div>https://example.com/x,{m}</div>"),
+        ),
+        (
+            "<table><tr><td>https://example.com/x,#1</td></tr></table>".to_owned(),
+            format!("<table><tr><td>https://example.com/x,{m}</td></tr></table>"),
+        ),
+        (
+            "<details>\nhttps://example.com/x,GH-1\n</details>".to_owned(),
+            format!("<details>\nhttps://example.com/x,{m}\n</details>"),
+        ),
+    ] {
+        assert_rendered(&text, &source, FindingKind::SourceReference, &expected);
+    }
+    // Outside raw HTML the autolink still holds the number.
+    let text = "https://example.com/x,#1";
+    assert!(find(text, Surface::IssueText, &source, &refs()).is_empty());
+}
+
+#[test]
+fn escaped_and_encoded_references_are_rewritten() {
+    let source = locator("owner/source");
+    let other = locator("owner/other");
+    let m = DROP_MARKER;
+    for (text, expected) in [
+        ("&#35;1", m.to_owned()),
+        ("a &#35;1", format!("a {m}")),
+        ("&num;1", m.to_owned()),
+        ("&#x23;1", m.to_owned()),
+        ("#&#49;", m.to_owned()),
+        ("&#71;H-1", m.to_owned()),
+        ("GH\\-1", m.to_owned()),
+        (
+            "https://example.com/x,&#35;1",
+            format!("https://example.com/x,{m}"),
+        ),
+    ] {
+        assert_rendered(text, &source, FindingKind::SourceReference, &expected);
+    }
+    for text in [
+        "owner/source\\#1",
+        "owner\\/source#1",
+        "owner/source&#35;1",
+        "owner&#47;source#1",
+        "owner&sol;source#1",
+        "&#111;wner/source#1",
+    ] {
+        assert_rendered(text, &other, FindingKind::SourceReference, m);
+    }
+    for (text, expected) in [
+        (
+            "[x](https://github.com/owner/source/issues\\/1)",
+            format!("x {m}"),
+        ),
+        (
+            "[x](https://github.com/owner&#47;source/issues/1)",
+            format!("x {m}"),
+        ),
+        (
+            "[x](https://github.com&sol;owner/source/issues/1)",
+            format!("x {m}"),
+        ),
+        (
+            "[x](https://github.com/owner/source/issues/&#49;)",
+            format!("x {m}"),
+        ),
+        (
+            "<a href=\"https://github.com/owner/source/issues/&#49;\">x</a>",
+            format!("<a href=\"{m}\">x</a>"),
+        ),
+        (
+            "[x](https://github.com/owner/%73ource/issues/1)",
+            format!("x {m}"),
+        ),
+    ] {
+        assert_rendered(text, &other, FindingKind::SourceReference, &expected);
+    }
+    // On a fork's Markdown surfaces bare numbers are its own; commit texts are read as written.
+    let fork = locator("owner/fork");
+    for surface in COMMIT_SURFACES {
+        assert!(find("&#35;1", surface, &fork, &refs()).is_empty());
+        assert!(find("&#35;1", surface, &source, &refs()).is_empty());
+    }
+    // An escape keeps its bytes when nothing it spells is a reference.
+    let text = "a \\# b &amp; c &#35;x";
+    for surface in Surface::ALL {
+        assert_eq!(neutralise(text, surface, &source, &refs()).as_str(), text);
     }
 }

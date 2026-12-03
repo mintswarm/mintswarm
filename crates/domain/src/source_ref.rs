@@ -8,6 +8,10 @@
 //! repository is a fork of a source, a bare number on the commit and squash surfaces travels
 //! upstream unqualified, so it is qualified to `owner/fork#N`.
 //!
+//! On a Markdown surface (every surface but the commit and squash texts) the text is read as
+//! GitHub renders it: backslash escapes and character references are decoded, raw HTML is
+//! known, and a reference written with escapes or references is rewritten whole.
+//!
 //! [`mode_for`] gives each surface its mode. [`NeutraliserMode::Drop`] replaces every source
 //! reference, in code or not, by [`DROP_MARKER`]. [`NeutraliserMode::Span`] puts each one GitHub
 //! would render as text into a code span, and removes it where the classifier cannot say how
@@ -330,7 +334,7 @@ fn find_in(
 ) -> Vec<Finding> {
     let scanner = Scanner::new(text, surface, landing, refs);
     let mut findings = Vec::new();
-    flatten(&scanner.scan(0..text.len()), mode, &mut findings);
+    flatten(&scanner.matches(), mode, &mut findings);
     findings
 }
 
@@ -361,7 +365,7 @@ fn neutralise_in(
     refs: &SourceRefs,
 ) -> Neutralised {
     let scanner = Scanner::new(text, surface, landing, refs);
-    let matches = scanner.scan(0..text.len());
+    let matches = scanner.matches();
     let mut writer = Writer {
         text,
         mode,
@@ -414,10 +418,21 @@ enum Candidate {
     Token(usize),
 }
 
+/// Scans a text for references. On a Markdown surface it reads the text as GitHub renders it:
+/// backslash escapes and character references are decoded into `text`, each decoded byte maps
+/// back to the raw bytes it came from, and every match is given back in raw ranges.
 struct Scanner<'a> {
-    text: &'a str,
-    bytes: &'a [u8],
+    /// The decoded text the scan reads.
+    text: String,
+    /// For each byte of `text`, the raw byte range of the character it belongs to.
+    spans: Vec<Range<usize>>,
+    /// The raw text's length.
+    raw_len: usize,
+    /// The classes of the raw text.
     classes: Vec<(Range<usize>, Class)>,
+    /// For each raw byte, whether it lies in raw HTML, where nothing is autolinked; empty off
+    /// Markdown surfaces.
+    html: Vec<bool>,
     landing: &'a RepoLocator,
     refs: &'a SourceRefs,
     /// What a bare `#N` or `GH-N` is on this surface and landing repository, if anything.
@@ -442,23 +457,91 @@ impl<'a> Scanner<'a> {
         } else {
             None
         };
+        // Commit and squash texts are not rendered as Markdown, so they are read as written.
+        let markdown = !surface.travels_upstream();
+        let (decoded, spans) = if markdown {
+            decode(text)
+        } else {
+            let spans = text
+                .char_indices()
+                .flat_map(|(k, c)| std::iter::repeat_n(k..k + c.len_utf8(), c.len_utf8()))
+                .collect();
+            (text.to_owned(), spans)
+        };
         Scanner {
-            text,
-            bytes: text.as_bytes(),
+            text: decoded,
+            spans,
+            raw_len: text.len(),
             classes: classify(text),
+            html: if markdown { html(text) } else { Vec::new() },
             landing,
             refs,
             bare,
         }
     }
 
+    fn bytes(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
+
+    /// The raw byte range a decoded range came from.
+    fn raw(&self, range: Range<usize>) -> Range<usize> {
+        if range.is_empty() {
+            let at = self
+                .spans
+                .get(range.start)
+                .map_or(self.raw_len, |span| span.start);
+            return at..at;
+        }
+        self.spans[range.start].start..self.spans[range.end - 1].end
+    }
+
+    /// Whether the decoded character at `at` is written as itself, not escaped or encoded, so
+    /// that it can be Markdown syntax.
+    fn literal(&self, at: usize) -> bool {
+        if !self.text.is_char_boundary(at) {
+            return false;
+        }
+        let length = self.next(at).map_or(1, char::len_utf8);
+        self.spans.get(at).is_some_and(|span| span.len() == length)
+    }
+
+    /// The scan of the whole text, in raw ranges.
+    fn matches(&self) -> Vec<Match> {
+        let found = self.scan(0..self.text.len());
+        found.into_iter().map(|m| self.to_raw(m)).collect()
+    }
+
+    fn to_raw(&self, m: Match) -> Match {
+        let form = match m.form {
+            Form::Link {
+                text,
+                inner,
+                destination,
+            } => Form::Link {
+                text: self.raw(text),
+                inner: inner.into_iter().map(|m| self.to_raw(m)).collect(),
+                destination: self.raw(destination),
+            },
+            Form::Plain => Form::Plain,
+        };
+        Match {
+            range: self.raw(m.range),
+            form,
+            ..m
+        }
+    }
+
+    /// The class of the raw text at decoded byte `at`.
     fn class(&self, at: usize) -> Class {
+        let at = self.raw(at..at + 1).start;
         let k = self.classes.partition_point(|(range, _)| range.end <= at);
         self.classes.get(k).map_or(Class::Text, |(_, class)| *class)
     }
 
-    /// Whether every byte of `range` is of `class`.
+    /// Whether every raw byte of the decoded `range` is of `class`.
     fn uniform(&self, range: Range<usize>, class: Class) -> bool {
+        let range = self.raw(range);
         let first = self.classes.partition_point(|(r, _)| r.end <= range.start);
         self.classes[first..]
             .iter()
@@ -467,7 +550,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn byte(&self, at: usize) -> Option<u8> {
-        self.bytes.get(at).copied()
+        self.bytes().get(at).copied()
     }
 
     fn prev(&self, at: usize) -> Option<char> {
@@ -479,7 +562,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn starts_with(&self, at: usize, pattern: &str) -> bool {
-        self.bytes
+        self.bytes()
             .get(at..at + pattern.len())
             .is_some_and(|b| b.eq_ignore_ascii_case(pattern.as_bytes()))
     }
@@ -605,7 +688,7 @@ impl<'a> Scanner<'a> {
     /// The digits at `from`, followed by a non-word character, a source URL or the end: where
     /// they stop and their value.
     fn number(&self, from: usize, end: usize) -> Option<(usize, u64)> {
-        let digits = self.bytes[from..end]
+        let digits = self.bytes()[from..end]
             .iter()
             .take_while(|b| b.is_ascii_digit())
             .count();
@@ -622,7 +705,7 @@ impl<'a> Scanner<'a> {
     /// `owner/repo#N` at `at`: where it stops, the repository and the number.
     fn qualified(&self, at: usize, end: usize) -> Option<(usize, RepoLocator, u64)> {
         let span = |from: usize, accept: fn(u8) -> bool| {
-            from + self.bytes[from..end]
+            from + self.bytes()[from..end]
                 .iter()
                 .take_while(|b| accept(**b))
                 .count()
@@ -644,29 +727,27 @@ impl<'a> Scanner<'a> {
     /// whose part from `]` to `)` is of the class of the `[`, and whose destination is one source
     /// URL token. Its link text is given without surrounding whitespace.
     fn link(&self, at: usize, end: usize) -> Option<Link> {
-        let open = match self.byte(at)? {
-            b'[' => at,
-            b'!' if self.byte(at + 1) == Some(b'[') => at + 1,
-            _ => return None,
+        // Only a character written as itself is syntax: an escaped or encoded `[` is text.
+        let syntax = |k: usize, b: u8| self.byte(k) == Some(b) && self.literal(k);
+        let open = if syntax(at, b'[') {
+            at
+        } else if syntax(at, b'!') && syntax(at + 1, b'[') {
+            at + 1
+        } else {
+            return None;
         };
-        let escaped = self.bytes[..open]
-            .iter()
-            .rev()
-            .take_while(|b| **b == b'\\')
-            .count()
-            % 2
-            == 1;
-        if escaped || self.class(open) == Class::Code {
+        if self.class(open) == Class::Code {
             return None;
         }
         let close = self.label_end(open + 1, end)?;
-        if self.byte(close + 1) != Some(b'(') {
+        if !syntax(close + 1, b'(') {
             return None;
         }
         let mut k = self.skip_space(close + 2, end);
-        let destination = if self.byte(k) == Some(b'<') {
-            let gt = (k + 1..end).find(|j| matches!(self.bytes[*j], b'>' | b'<' | b'\n'))?;
-            if self.bytes[gt] != b'>' {
+        let destination = if syntax(k, b'<') {
+            let gt = (k + 1..end)
+                .find(|j| matches!(self.bytes()[*j], b'<' | b'\n') || syntax(*j, b'>'))?;
+            if !syntax(gt, b'>') {
                 return None;
             }
             let destination = k + 1..gt;
@@ -676,12 +757,12 @@ impl<'a> Scanner<'a> {
             let from = k;
             let mut depth = 0usize;
             while k < end {
-                match self.bytes[k] {
-                    b'\\' => k += 1,
+                match self.bytes()[k] {
+                    b if b.is_ascii_whitespace() || b.is_ascii_control() => break,
+                    _ if !self.literal(k) => {}
                     b'(' => depth += 1,
                     b')' if depth == 0 => break,
                     b')' => depth -= 1,
-                    b if b.is_ascii_whitespace() || b.is_ascii_control() => break,
                     _ => {}
                 }
                 k += 1;
@@ -689,18 +770,21 @@ impl<'a> Scanner<'a> {
             from..k.min(end)
         };
         k = self.skip_space(k, end);
-        if let Some(quote) = self.byte(k).filter(|b| matches!(b, b'"' | b'\'' | b'(')) {
+        if let Some(quote) = self
+            .byte(k)
+            .filter(|b| matches!(b, b'"' | b'\'' | b'(') && self.literal(k))
+        {
             let closer = if quote == b'(' { b')' } else { quote };
             k += 1;
-            while k < end && self.bytes[k] != closer {
-                if self.bytes[k] == b'\n' {
+            while k < end && !syntax(k, closer) {
+                if self.bytes()[k] == b'\n' {
                     return None;
                 }
-                k += if self.bytes[k] == b'\\' { 2 } else { 1 };
+                k += 1;
             }
             k = self.skip_space(k + 1, end);
         }
-        if k >= end || self.bytes[k] != b')' || !self.uniform(close..k + 1, self.class(open)) {
+        if k >= end || !syntax(k, b')') || !self.uniform(close..k + 1, self.class(open)) {
             return None;
         }
         // The destination is the whole of one URL token, so that nothing in it escapes the
@@ -721,18 +805,18 @@ impl<'a> Scanner<'a> {
         })
     }
 
-    /// The `]` closing a link label that starts at `from`, by bracket depth and backslash
-    /// escapes, on the same line.
+    /// The `]` closing a link label that starts at `from`, by the depth of the brackets written
+    /// as themselves, on the same line.
     fn label_end(&self, from: usize, end: usize) -> Option<usize> {
         let mut depth = 0usize;
         let mut k = from;
         while k < end {
-            match self.bytes[k] {
-                b'\\' => k += 1,
+            match self.bytes()[k] {
+                b'\n' => return None,
+                _ if !self.literal(k) => {}
                 b'[' => depth += 1,
                 b']' if depth == 0 => return Some(k),
                 b']' => depth -= 1,
-                b'\n' => return None,
                 _ => {}
             }
             k += 1;
@@ -742,7 +826,7 @@ impl<'a> Scanner<'a> {
 
     /// Where the spaces and tabs at `from` end.
     fn skip_space(&self, from: usize, end: usize) -> usize {
-        from + self.bytes[from.min(end)..end]
+        from + self.bytes()[from.min(end)..end]
             .iter()
             .take_while(|b| matches!(b, b' ' | b'\t'))
             .count()
@@ -751,14 +835,14 @@ impl<'a> Scanner<'a> {
     /// An autolink `<URL>` at `at`, outside code and of one class throughout, whose inside is
     /// one source URL token.
     fn autolink(&self, at: usize, end: usize) -> Option<(Range<usize>, Item)> {
-        if self.byte(at) != Some(b'<') || self.class(at) == Class::Code {
+        if self.byte(at) != Some(b'<') || !self.literal(at) || self.class(at) == Class::Code {
             return None;
         }
         let gt = (at + 1..end).find(|k| {
-            let b = self.bytes[*k];
+            let b = self.bytes()[*k];
             b == b'>' || b == b'<' || b.is_ascii_whitespace()
         })?;
-        if self.bytes[gt] != b'>' {
+        if self.bytes()[gt] != b'>' || !self.literal(gt) {
             return None;
         }
         if !(self.starts_with(at + 1, "http://") || self.starts_with(at + 1, "https://"))
@@ -784,6 +868,21 @@ impl<'a> Scanner<'a> {
         if !(scheme || self.starts_with(at, "www.") || self.starts_with(at, "github.com/")) {
             return None;
         }
+        // A source URL is read as far as it can go, through escapes and character
+        // references, as a link destination or an attribute decodes them.
+        let full = self.token(at, end, false);
+        if let Some(item) = self.source_url(&self.text[full.clone()]) {
+            return Some((full, Some(item)));
+        }
+        // A token that names no source ends where a decoded character starts, since cmark-gfm
+        // gives each escape and reference a text node of its own and autolinks within one node.
+        let token = self.token(at, end, true);
+        self.autolinked(at, scheme).then_some((token, None))
+    }
+
+    /// The URL token at `at`, up to `end`; with `rendered`, it also ends before a character
+    /// that is escaped or encoded.
+    fn token(&self, at: usize, end: usize, rendered: bool) -> Range<usize> {
         // The token ends at any whitespace or control character, Unicode included, where
         // cmark-gfm ends a link at ASCII whitespace (0x09-0x0D, 0x20) or `<`. Every other stop
         // only ends it earlier, which leaves more to the plain scan.
@@ -793,7 +892,8 @@ impl<'a> Scanner<'a> {
                 c.is_whitespace()
                     || c.is_control()
                     || matches!(c, '<' | '>' | '`' | '"' | '\'' | '|' | '\\')
-                    || self.bytes[at + k..].starts_with(b"-->")
+                    || self.bytes()[at + k..].starts_with(b"-->")
+                    || (rendered && *k > 0 && !self.literal(at + k))
             })
             .map_or(end, |(k, _)| at + k);
         // A `)` or `]` ends the token where it is unbalanced within it; cmark-gfm only trims
@@ -801,7 +901,7 @@ impl<'a> Scanner<'a> {
         let (mut parens, mut brackets) = (0usize, 0usize);
         let mut stop_at = stop;
         for k in at..stop {
-            match self.bytes[k] {
+            match self.bytes()[k] {
                 b'(' => parens += 1,
                 b'[' => brackets += 1,
                 b')' if parens == 0 => {
@@ -817,13 +917,7 @@ impl<'a> Scanner<'a> {
                 _ => {}
             }
         }
-        let trimmed = trim_link_end(&self.text[at..stop_at]);
-        let token = at..at + trimmed.len();
-        match self.source_url(trimmed) {
-            Some(item) => Some((token, Some(item))),
-            None if self.autolinked(at, scheme) => Some((token, None)),
-            None => None,
-        }
+        at..at + trim_link_end(&self.text[at..stop_at]).len()
     }
 
     /// Whether cmark-gfm's autolink extension certainly links the URL-like text at `at`, by
@@ -841,7 +935,13 @@ impl<'a> Scanner<'a> {
     ///   `check_domain` also reads non-ASCII host characters, a domain that holds any is not
     ///   counted at all.
     /// - A scheme-less `github.com/` is never autolinked.
+    /// - Raw HTML: cmark-gfm does not autolink in an HTML block, so on a Markdown surface no
+    ///   text counts from a line that opens with an HTML tag to the next blank line, nor on a
+    ///   line that holds a tag anywhere.
     fn autolinked(&self, at: usize, scheme: bool) -> bool {
+        if self.html.get(self.raw(at..at + 1).start) == Some(&true) {
+            return false;
+        }
         let from = if scheme {
             let Some(k) = self.text[at..].find("://") else {
                 return false;
@@ -851,7 +951,7 @@ impl<'a> Scanner<'a> {
             }
             at + k + 3
         } else {
-            if !self.bytes[at..].starts_with(b"www.") {
+            if !self.bytes()[at..].starts_with(b"www.") {
                 return false;
             }
             let before = self.prev(at).is_none_or(|c| {
@@ -865,7 +965,7 @@ impl<'a> Scanner<'a> {
             }
             at + 4
         };
-        let rest = &self.bytes[from.min(self.bytes.len())..];
+        let rest = &self.bytes()[from.min(self.bytes().len())..];
         if !rest.first().is_some_and(u8::is_ascii_alphanumeric) {
             return false;
         }
@@ -894,7 +994,8 @@ impl<'a> Scanner<'a> {
             .or_else(|| strip_prefix("http://", url))
             .unwrap_or(url);
         let rest = strip_prefix("www.", rest).unwrap_or(rest);
-        let rest = strip_prefix("github.com/", rest)?;
+        let rest = percent_decode(strip_prefix("github.com/", rest)?);
+        let rest = rest.as_str();
         let mut parts = rest.splitn(4, '/');
         let (owner, name, kind, tail) =
             (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
@@ -909,6 +1010,173 @@ impl<'a> Scanner<'a> {
         let locator = RepoLocator::parse(&format!("{owner}/{name}")).ok()?;
         let repository = self.refs.is_source(&locator)?.clone();
         Some(Item { repository, number })
+    }
+}
+
+/// `text` with each `%XX` that encodes an ASCII character decoded, as a resolver may read a
+/// path. Decoding only lets more text match, which errs towards dropping.
+fn percent_decode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(k) = rest.find('%') {
+        out.push_str(&rest[..k]);
+        let hex = rest
+            .get(k + 1..k + 3)
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex.filter(u8::is_ascii) {
+            Some(byte) => {
+                out.push(char::from(byte));
+                rest = &rest[k + 3..];
+            }
+            None => {
+                out.push('%');
+                rest = &rest[k + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The named character references that decode to an ASCII character or a no-break space.
+const ENTITIES: &[(&str, char)] = &[
+    ("Tab", '\t'),
+    ("NewLine", '\n'),
+    ("excl", '!'),
+    ("quot", '"'),
+    ("QUOT", '"'),
+    ("num", '#'),
+    ("dollar", '$'),
+    ("percnt", '%'),
+    ("amp", '&'),
+    ("AMP", '&'),
+    ("apos", '\''),
+    ("lpar", '('),
+    ("rpar", ')'),
+    ("ast", '*'),
+    ("midast", '*'),
+    ("plus", '+'),
+    ("comma", ','),
+    ("period", '.'),
+    ("sol", '/'),
+    ("colon", ':'),
+    ("semi", ';'),
+    ("lt", '<'),
+    ("LT", '<'),
+    ("equals", '='),
+    ("gt", '>'),
+    ("GT", '>'),
+    ("quest", '?'),
+    ("commat", '@'),
+    ("lsqb", '['),
+    ("lbrack", '['),
+    ("bsol", '\\'),
+    ("rsqb", ']'),
+    ("rbrack", ']'),
+    ("Hat", '^'),
+    ("lowbar", '_'),
+    ("UnderBar", '_'),
+    ("grave", '`'),
+    ("DiacriticalGrave", '`'),
+    ("lcub", '{'),
+    ("lbrace", '{'),
+    ("verbar", '|'),
+    ("vert", '|'),
+    ("VerticalLine", '|'),
+    ("rcub", '}'),
+    ("rbrace", '}'),
+    ("nbsp", '\u{a0}'),
+    ("NonBreakingSpace", '\u{a0}'),
+];
+
+/// The character reference at the start of `text`, `&` included: the character it decodes to
+/// and its length. Decimal and hexadecimal references decode as CommonMark does, an invalid
+/// code point to U+FFFD; named ones only from [`ENTITIES`].
+fn reference(text: &str) -> Option<(char, usize)> {
+    let body = text.strip_prefix('&')?;
+    let semi = body.find(';')?;
+    let name = &body[..semi];
+    let length = semi + 2;
+    if let Some(number) = name.strip_prefix('#') {
+        let (digits, radix, most) = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => (hex, 16, 6),
+            None => (number, 10, 7),
+        };
+        let valid = (1..=most).contains(&digits.len()) && digits.chars().all(|c| c.is_digit(radix));
+        if !valid {
+            return None;
+        }
+        let code = u32::from_str_radix(digits, radix).ok()?;
+        let c = char::from_u32(code)
+            .filter(|c| *c != '\0')
+            .unwrap_or('\u{fffd}');
+        return Some((c, length));
+    }
+    ENTITIES
+        .iter()
+        .find(|(entity, _)| *entity == name)
+        .map(|(_, c)| (*c, length))
+}
+
+/// `text` as GitHub renders its characters: each backslash escape of ASCII punctuation and each
+/// character reference decoded, with, for each byte of the result, the raw range of the
+/// character it came from. Decoding inside code too only lets more text match.
+fn decode(text: &str) -> (String, Vec<Range<usize>>) {
+    let mut out = String::with_capacity(text.len());
+    let mut spans = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let next = text[at + c.len_utf8()..].chars().next();
+        let (decoded, length) = match c {
+            '\\' if next.is_some_and(|n| n.is_ascii_punctuation()) => (next.unwrap_or('\\'), 2),
+            '&' => reference(&text[at..]).unwrap_or(('&', 1)),
+            _ => (c, c.len_utf8()),
+        };
+        out.push(decoded);
+        spans.extend(std::iter::repeat_n(at..at + length, decoded.len_utf8()));
+        at += length;
+    }
+    (out, spans)
+}
+
+/// For each byte of `text`, whether it lies in raw HTML, where cmark-gfm autolinks nothing: on
+/// a line that opens an HTML block with a tag, up to the next blank line, or on a line that
+/// holds a tag anywhere.
+fn html(text: &str) -> Vec<bool> {
+    let mut marks = Vec::with_capacity(text.len());
+    let mut block = false;
+    for line in text.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            block = false;
+        } else {
+            let start = line.trim_start_matches([' ', '\t', '>']);
+            block |= tag(start);
+        }
+        let inline = line.match_indices('<').any(|(k, _)| tag(&line[k..]));
+        marks.extend(std::iter::repeat_n(block || inline, line.len()));
+    }
+    marks
+}
+
+/// Whether `text` starts with an HTML tag opener: `<` and `!`, `/` or `?`, or `<` and a tag
+/// name of ASCII letters, digits and `-` ended by whitespace, `>`, `/` or the end.
+fn tag(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('<') else {
+        return false;
+    };
+    match rest.chars().next() {
+        Some('!' | '/' | '?') => true,
+        Some(c) if c.is_ascii_alphabetic() => {
+            let name = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                .count();
+            rest[name..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || c == '>' || c == '/')
+        }
+        _ => false,
     }
 }
 
