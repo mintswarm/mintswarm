@@ -203,7 +203,10 @@ fn seconds(duration: Duration) -> f64 {
 
 /// Fails with [`RegistryError::RepositoryMismatch`] for the first of `remotes` that is not one
 /// of `repositories`, each a host name and an `owner/name`.
-fn check_against(repositories: &[(String, String)], remotes: &[String]) -> Result<(), RegistryError> {
+fn check_against(
+    repositories: &[(String, String)],
+    remotes: &[String],
+) -> Result<(), RegistryError> {
     for remote in remotes {
         let matched = RemoteRepository::parse(remote).is_some_and(|parsed| {
             repositories.iter().any(|(host, repository)| {
@@ -225,7 +228,12 @@ fn host_named(name: &str) -> Option<Host> {
 }
 
 /// A plane event of `kind` about `runner` of `project`, with `body` as its JSON body.
-fn runner_event(runner: &RunnerId, project: Option<ProjectId>, kind: &str, body: &Value) -> NewEvent {
+fn runner_event(
+    runner: &RunnerId,
+    project: Option<ProjectId>,
+    kind: &str,
+    body: &Value,
+) -> NewEvent {
     NewEvent {
         job_id: None,
         project_id: project,
@@ -382,7 +390,12 @@ impl PgRegistry {
         });
         PgJobLog::append_in(
             &tx,
-            runner_event(&runner, Some(grant.project.clone()), RUNNER_REGISTERED, &body),
+            runner_event(
+                &runner,
+                Some(grant.project.clone()),
+                RUNNER_REGISTERED,
+                &body,
+            ),
         )
         .await
         .map_err(RegistryError::Log)?;
@@ -512,8 +525,8 @@ async fn repositories_in(
 mod tests {
     use super::{
         CREATE_TOKEN, INSERT_RUNNER, LOCK_RUNNER, PROJECT_REPOSITORIES, PRUNE_OFFLINE,
-        RECORD_CAPABILITIES, REVOKE_TOKEN, RUNNER_EXISTS, RUNNER_PROJECT, RegistryError,
-        USE_TOKEN, check_against,
+        RECORD_CAPABILITIES, REVOKE_TOKEN, RUNNER_EXISTS, RUNNER_PROJECT, RegistryError, USE_TOKEN,
+        check_against,
     };
 
     const ALL: &[&str] = &[
@@ -556,8 +569,12 @@ mod tests {
     fn the_store_reads_only_the_statement_clock() {
         for text in ALL {
             let lower = text.to_ascii_lowercase();
-            for clock in ["now()", "current_timestamp", "transaction_timestamp", "clock_timestamp"]
-            {
+            for clock in [
+                "now()",
+                "current_timestamp",
+                "transaction_timestamp",
+                "clock_timestamp",
+            ] {
                 assert!(!lower.contains(clock), "{text}");
             }
         }

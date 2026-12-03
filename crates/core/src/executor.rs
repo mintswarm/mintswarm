@@ -24,6 +24,7 @@
 //!   under its own coalesce key: a duplicate key means another instance has already planned
 //!   that one. They are the attempt-log prune, `prune_attempts` ([`prune`], every
 //!   [`PRUNE_INTERVAL`]), the job-log fold, `prune_job_log` ([`prune`], every
+//!   [`PRUNE_INTERVAL`]), the offline-runner cleanup, `prune_runners` ([`prune`], every
 //!   [`PRUNE_INTERVAL`]), and the GitHub status poll, `github_status_poll` ([`github_status`],
 //!   every configured interval). No escalation can be raised for a plane-wide job, so when one's
 //!   retries run out the executor re-opens it for its next run instead, its own interval later,
@@ -76,6 +77,9 @@ pub const PRUNE_ATTEMPTS_KEY: &str = "prune_attempts";
 /// The coalesce key of the one `prune_job_log` job.
 pub const PRUNE_JOB_LOG_KEY: &str = "prune_job_log";
 
+/// The coalesce key of the one `prune_runners` job.
+pub const PRUNE_RUNNERS_KEY: &str = "prune_runners";
+
 /// The coalesce key of the one `github_status_poll` job.
 pub const GITHUB_STATUS_POLL_KEY: &str = "github_status_poll";
 
@@ -106,6 +110,15 @@ impl RepeatingJob {
         Self {
             kind: JobKind::PruneJobLog,
             key: PRUNE_JOB_LOG_KEY,
+            interval: PRUNE_INTERVAL,
+        }
+    }
+
+    /// The offline-runner cleanup, under [`PRUNE_RUNNERS_KEY`], every [`PRUNE_INTERVAL`].
+    pub const fn prune_runners() -> Self {
+        Self {
+            kind: JobKind::PruneRunners,
+            key: PRUNE_RUNNERS_KEY,
             interval: PRUNE_INTERVAL,
         }
     }

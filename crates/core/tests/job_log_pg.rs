@@ -804,7 +804,13 @@ fn plane_runner_event(runner: &str, kind: &str) -> NewEvent {
 /// The log's rows as (job_id, runner_id, outbox_epoch, runner_seq, kind), in `item_seq` order.
 async fn log_rows(
     admin: &Client,
-) -> Vec<(Option<i64>, Option<String>, Option<String>, Option<i64>, String)> {
+) -> Vec<(
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    String,
+)> {
     admin
         .query(
             "SELECT job_id, runner_id, outbox_epoch, runner_seq, kind FROM mintswarm.job_log \
@@ -856,7 +862,16 @@ async fn a_plane_event_about_a_runner_gets_a_row() {
     assert!(second > first, "a plane event is never deduplicated");
     assert_eq!(
         log_rows(&admin).await,
-        vec![(None, Some("r".to_owned()), None, None, "capabilities_changed".to_owned()); 2]
+        vec![
+            (
+                None,
+                Some("r".to_owned()),
+                None,
+                None,
+                "capabilities_changed".to_owned()
+            );
+            2
+        ]
     );
     assert_eq!(head(&admin).await, Some(second));
 }

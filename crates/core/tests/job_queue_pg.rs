@@ -2463,7 +2463,10 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
     for round in 0..2 {
         run_migration(&admin, REGISTRY_DOWN, "the registry's down migration").await;
         assert!(
-            matches!(queue.schema_ready().await, Err(PgJobQueueError::NotMigrated)),
+            matches!(
+                queue.schema_ready().await,
+                Err(PgJobQueueError::NotMigrated)
+            ),
             "round {round}"
         );
         let log: Vec<(Option<i64>, Option<String>)> = admin
@@ -2479,7 +2482,11 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
         if round == 0 {
             assert_eq!(
                 log,
-                [(Some(1), None), (Some(2), None), (Some(3), Some("r".to_owned()))],
+                [
+                    (Some(1), None),
+                    (Some(2), None),
+                    (Some(3), Some("r".to_owned()))
+                ],
                 "the runner-only row goes and a plane row loses its runner"
             );
         }

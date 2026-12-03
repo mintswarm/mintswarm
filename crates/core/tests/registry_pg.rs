@@ -1,0 +1,650 @@
+//! The runner registry against a real database: registration tokens kept only as their hash and
+//! refused past expiry, after revocation or beyond their use limit; the remote rule at
+//! registration and at every `Hello`; `Hello` answered only for registered runners; the
+//! capability history with its runner events; and the cleanup of runners offline for more than
+//! 14 days, directly and as the plane-wide `prune_runners` job.
+//!
+//! Every wait is bounded. Runs only with `--features pg-tests` and a local Postgres or container
+//! image.
+
+#![cfg(all(test, feature = "pg-tests"))]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::executor::prune::{PruneRunners, RUNNER_OFFLINE_RETENTION};
+use mintswarm_core::executor::{
+    ExecutorReport, Handlers, PRUNE_RUNNERS_KEY, PlaneExecutor, RepeatingJob, Timings,
+};
+use mintswarm_core::migrations;
+use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::registry::{
+    CAPABILITIES_CHANGED, PgRegistry, RUNNER_REGISTERED, RUNNER_REMOVED, Registration,
+    RegistryError,
+};
+use mintswarm_core::runner_link::{HelloOutcome, LinkSettings, RunnerLink, RunnerLinkError};
+use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::ids::{ProjectId, RunnerId};
+use mintswarm_domain::job::JobKind;
+use mintswarm_domain::plane::{HarnessInfo, ProbeSummary, RunnerInfo, RunnerMode};
+use mintswarm_domain::queue::{JobQueue, Kind, RetrySettings};
+use mintswarm_domain::work::StepKind;
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_postgres::{AsyncMessage, Client, NoTls};
+
+const PROJECT: &str = "p";
+const OTHER_PROJECT: &str = "q";
+const LEASE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// Short timings: a 1 s lease renewed every 200 ms, a 200 ms expiry tick and a 100 ms poll.
+const TIMINGS: Timings = Timings {
+    lease: Duration::from_secs(1),
+    renew: Duration::from_millis(200),
+    expiry_tick: Duration::from_millis(200),
+    poll: Duration::from_millis(100),
+    max_running: 4,
+};
+
+/// The bound on every wait.
+const DEADLINE: Duration = Duration::from_secs(15);
+
+/// How long a listener waits for a notification that must not come.
+const QUIET: Duration = Duration::from_millis(500);
+
+fn pool_on(db: &TestDatabase) -> Pool {
+    Pool::builder(Manager::new(db.config().clone(), NoTls))
+        .max_size(8)
+        .wait_timeout(Some(Duration::from_secs(5)))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid")
+}
+
+async fn connect(db: &TestDatabase) -> Client {
+    let (client, connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    tokio::spawn(connection);
+    client
+}
+
+/// A migrated database with project [`PROJECT`], whose repository is `github` `Owner/Repo`,
+/// and project [`OTHER_PROJECT`], whose repository is `github` `other/thing`; its registry and
+/// an admin connection.
+async fn setup() -> (TestDatabase, PgRegistry, Client) {
+    let (db, _) = pg::migrated_database(migrations::embedded())
+        .await
+        .expect("the test database is migrated");
+    let admin = connect(&db).await;
+    for (project, repository) in [(PROJECT, "Owner/Repo"), (OTHER_PROJECT, "other/thing")] {
+        admin
+            .execute(
+                "INSERT INTO mintswarm.projects \
+                 (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+                &[&project],
+            )
+            .await
+            .expect("the test database answers");
+        admin
+            .execute(
+                "INSERT INTO mintswarm.project_repositories \
+                 (project_id, repo_key, host, repository) VALUES ($1, 'main', 'github', $2)",
+                &[&project, &repository],
+            )
+            .await
+            .expect("the test database answers");
+    }
+    let registry = PgRegistry::new(pool_on(&db));
+    (db, registry, admin)
+}
+
+fn project() -> ProjectId {
+    ProjectId(PROJECT.into())
+}
+
+fn rid(name: &str) -> RunnerId {
+    RunnerId(name.into())
+}
+
+async fn scalar<T: for<'a> tokio_postgres::types::FromSql<'a>>(admin: &Client, sql: &str) -> T {
+    admin
+        .query_one(sql, &[])
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+async fn runners(admin: &Client) -> Vec<String> {
+    admin
+        .query(
+            "SELECT runner_id FROM mintswarm.runners ORDER BY runner_id",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+async fn uses(admin: &Client) -> i32 {
+    scalar(admin, "SELECT uses FROM mintswarm.registration_tokens").await
+}
+
+/// A registration of `runner` with token `token` and `remotes`.
+fn registration(runner: &str, token: &str, remotes: &[&str]) -> Registration {
+    Registration {
+        runner: rid(runner),
+        token: token.to_owned(),
+        public_key: vec![1; 32],
+        host: "host".into(),
+        protocol_minor: 0,
+        remotes: remotes.iter().map(|remote| (*remote).to_owned()).collect(),
+    }
+}
+
+/// Stores token `token` for [`PROJECT`], valid an hour, usable `max_uses` times.
+async fn token(registry: &PgRegistry, token: &str, max_uses: u32) {
+    registry
+        .create_token(&project(), token, HOUR, max_uses, &["gpu".to_owned()])
+        .await
+        .expect("the token is stored");
+}
+
+/// Registers `runner` to [`PROJECT`] with a one-use token of its own and no remotes.
+async fn register(registry: &PgRegistry, runner: &str) {
+    let plaintext = format!("token-{runner}");
+    token(registry, &plaintext, 1).await;
+    registry
+        .register(registration(runner, &plaintext, &[]))
+        .await
+        .expect("the runner registers");
+}
+
+/// A worker runner with harness `claude` at `version`.
+fn info(runner: &str, version: &str) -> RunnerInfo {
+    RunnerInfo {
+        runner: rid(runner),
+        version: "0.1.0".into(),
+        host: "host".into(),
+        harnesses: vec![HarnessInfo {
+            id: "claude".into(),
+            version: version.into(),
+            models: vec!["opus".into()],
+        }],
+        probes: vec![ProbeSummary {
+            id: "git".into(),
+            passed: true,
+        }],
+        account: None,
+        workers: 2,
+        repository: "Owner/Repo".into(),
+        mode: RunnerMode::Worker,
+        features: vec![],
+        step_kinds: vec![StepKind::Gates],
+        protocol_minor: 0,
+        held_attempts: vec![],
+    }
+}
+
+fn link_on(db: &TestDatabase) -> RunnerLink {
+    RunnerLink::start(
+        PgJobQueue::new(pool_on(db)),
+        db.config().clone(),
+        "i-1",
+        LinkSettings {
+            lease: LEASE,
+            claim_wait: Duration::from_millis(50),
+            poll: Duration::from_millis(50),
+        },
+        RetrySettings::default(),
+        |_| {},
+    )
+}
+
+/// The job log's rows about runner `runner` with no job, as their kinds in order.
+async fn runner_events(admin: &Client, runner: &str) -> Vec<String> {
+    admin
+        .query(
+            "SELECT kind FROM mintswarm.job_log \
+             WHERE runner_id = $1 AND job_id IS NULL ORDER BY item_seq",
+            &[&runner],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+async fn capability_rows(admin: &Client, runner: &str) -> i64 {
+    admin
+        .query_one(
+            "SELECT count(*) FROM mintswarm.runner_capabilities WHERE runner_id = $1",
+            &[&runner],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+// Tokens.
+
+#[tokio::test]
+async fn a_token_is_stored_only_as_its_hash() {
+    let (_db, registry, admin) = setup().await;
+    let plaintext = "msw-secret-plaintext-0123456789";
+    token(&registry, plaintext, 1).await;
+    let stored: String = scalar(
+        &admin,
+        "SELECT token_sha256 FROM mintswarm.registration_tokens",
+    )
+    .await;
+    assert_eq!(stored, sha256_hex(plaintext.as_bytes()));
+    let row: String = scalar(
+        &admin,
+        "SELECT row_to_json(t)::text FROM mintswarm.registration_tokens t",
+    )
+    .await;
+    assert!(!row.contains(plaintext), "{row}");
+    let registered = registry
+        .register(registration("a", plaintext, &[]))
+        .await
+        .expect("the token registers a runner");
+    assert_eq!(registered.project, project());
+    assert_eq!(registered.tags, ["gpu"]);
+    assert_eq!(runner_events(&admin, "a").await, [RUNNER_REGISTERED]);
+}
+
+#[tokio::test]
+async fn an_expired_token_is_refused() {
+    let (_db, registry, admin) = setup().await;
+    token(&registry, "t", 5).await;
+    admin
+        .execute(
+            "UPDATE mintswarm.registration_tokens \
+             SET expires_at = statement_timestamp() - interval '1 second'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let refused = registry.register(registration("a", "t", &[])).await;
+    assert!(
+        matches!(refused, Err(RegistryError::InvalidToken)),
+        "{refused:?}"
+    );
+    assert!(runners(&admin).await.is_empty());
+    assert_eq!(uses(&admin).await, 0);
+}
+
+#[tokio::test]
+async fn a_revoked_token_is_refused() {
+    let (_db, registry, admin) = setup().await;
+    let id = registry
+        .create_token(&project(), "t", HOUR, 5, &[])
+        .await
+        .unwrap();
+    assert!(registry.revoke_token(id).await.unwrap());
+    assert!(!registry.revoke_token(id).await.unwrap(), "revoked once");
+    let refused = registry.register(registration("a", "t", &[])).await;
+    assert!(
+        matches!(refused, Err(RegistryError::InvalidToken)),
+        "{refused:?}"
+    );
+    let unknown = registry
+        .register(registration("a", "never-made", &[]))
+        .await;
+    assert!(
+        matches!(unknown, Err(RegistryError::InvalidToken)),
+        "{unknown:?}"
+    );
+    assert!(runners(&admin).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_token_beyond_max_uses_is_refused() {
+    let (_db, registry, admin) = setup().await;
+    token(&registry, "t", 2).await;
+    for runner in ["a", "b"] {
+        registry
+            .register(registration(runner, "t", &[]))
+            .await
+            .expect("the token has a use left");
+    }
+    let refused = registry.register(registration("c", "t", &[])).await;
+    assert!(
+        matches!(refused, Err(RegistryError::InvalidToken)),
+        "{refused:?}"
+    );
+    assert_eq!(uses(&admin).await, 2);
+    assert_eq!(runners(&admin).await, ["a", "b"]);
+}
+
+// Remotes.
+
+#[tokio::test]
+async fn a_register_with_a_foreign_remote_fails_stores_no_runner_and_uses_nothing() {
+    let (_db, registry, admin) = setup().await;
+    token(&registry, "t", 1).await;
+    let refused = registry
+        .register(registration(
+            "a",
+            "t",
+            &[
+                "https://github.com/Owner/Repo",
+                "https://github.com/other/thing",
+            ],
+        ))
+        .await;
+    assert!(
+        matches!(&refused, Err(RegistryError::RepositoryMismatch { remote })
+            if remote == "https://github.com/other/thing"),
+        "{refused:?}"
+    );
+    assert!(runners(&admin).await.is_empty());
+    assert_eq!(uses(&admin).await, 0);
+    assert!(runner_events(&admin, "a").await.is_empty());
+    let log: i64 = scalar(&admin, "SELECT count(*) FROM mintswarm.job_log").await;
+    assert_eq!(log, 0);
+}
+
+#[tokio::test]
+async fn remotes_match_in_any_form_and_case() {
+    let (_db, registry, admin) = setup().await;
+    token(&registry, "t", 1).await;
+    registry
+        .register(registration(
+            "a",
+            "t",
+            &[
+                "https://github.com/Owner/Repo",
+                "https://GitHub.com/owner/repo.git",
+                "ssh://git@github.com/OWNER/REPO",
+                "ssh://git@github.com:22/owner/Repo.git/",
+                "git@github.com:owner/repo.git",
+            ],
+        ))
+        .await
+        .expect("every form names the project's repository");
+    assert_eq!(runners(&admin).await, ["a"]);
+}
+
+#[tokio::test]
+async fn a_hello_with_a_foreign_remote_is_rejected() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "a").await;
+    let link = link_on(&db);
+    let outcome = link
+        .hello(
+            &info("a", "1"),
+            &["git@github.com:other/thing.git".to_owned()],
+        )
+        .await
+        .expect("the hello is answered");
+    assert_eq!(
+        outcome,
+        HelloOutcome::RepositoryMismatch {
+            remote: "git@github.com:other/thing.git".to_owned()
+        }
+    );
+    let instance: Option<String> = scalar(
+        &admin,
+        "SELECT connected_instance FROM mintswarm.runners WHERE runner_id = 'a'",
+    )
+    .await;
+    assert_eq!(instance, None, "no presence was written");
+    assert_eq!(capability_rows(&admin, "a").await, 0);
+    let accepted = link
+        .hello(
+            &info("a", "1"),
+            &["https://github.com/owner/repo".to_owned()],
+        )
+        .await
+        .expect("the hello is answered");
+    assert!(
+        matches!(accepted, HelloOutcome::Accepted(_)),
+        "{accepted:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unregistered_hello_is_refused() {
+    let (db, _registry, admin) = setup().await;
+    let link = link_on(&db);
+    let refused = link.hello(&info("nobody", "1"), &[]).await;
+    assert!(
+        matches!(&refused, Err(RunnerLinkError::UnknownRunner(runner)) if runner.0 == "nobody"),
+        "{refused:?}"
+    );
+    assert!(runners(&admin).await.is_empty());
+}
+
+// Presence.
+
+#[tokio::test]
+async fn hello_presence_for_an_unregistered_runner_writes_and_notifies_nothing() {
+    let (db, _registry, admin) = setup().await;
+    let (listen, mut connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    let (send, mut notes) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(Ok(message)) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            if let AsyncMessage::Notification(note) = message
+                && send.send(note.channel().to_owned()).is_err()
+            {
+                return;
+            }
+        }
+    });
+    listen.batch_execute("LISTEN msw_jobs").await.unwrap();
+    let queue = PgJobQueue::new(pool_on(&db));
+    let written = queue
+        .hello_presence(&info("nobody", "1"), "i-1", LEASE)
+        .await
+        .expect("the queue answers");
+    assert_eq!(written, None);
+    assert!(runners(&admin).await.is_empty());
+    if let Ok(Some(channel)) = tokio::time::timeout(QUIET, notes.recv()).await {
+        panic!("an unexpected notification on {channel}");
+    }
+}
+
+// Capabilities.
+
+#[tokio::test]
+async fn a_changed_hello_adds_one_capabilities_row_and_one_runner_event() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "a").await;
+    let link = link_on(&db);
+    for (round, version) in ["1", "2"].into_iter().enumerate() {
+        let outcome = link.hello(&info("a", version), &[]).await.unwrap();
+        assert!(matches!(outcome, HelloOutcome::Accepted(_)), "{outcome:?}");
+        let expected = i64::try_from(round).unwrap() + 1;
+        assert_eq!(capability_rows(&admin, "a").await, expected);
+        let changes = runner_events(&admin, "a")
+            .await
+            .into_iter()
+            .filter(|kind| kind == CAPABILITIES_CHANGED)
+            .count();
+        assert_eq!(i64::try_from(changes).unwrap(), expected);
+    }
+    let body: Vec<u8> = scalar(
+        &admin,
+        "SELECT body FROM mintswarm.job_log WHERE kind = 'capabilities_changed' \
+         ORDER BY item_seq DESC LIMIT 1",
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&body).expect("the body is JSON");
+    let latest: String = scalar(
+        &admin,
+        "SELECT hello_sha256 FROM mintswarm.runner_capabilities ORDER BY id DESC LIMIT 1",
+    )
+    .await;
+    assert_eq!(body["hello_sha256"], Value::String(latest));
+    assert_eq!(body["capabilities"]["harnesses"][0]["version"], "2");
+    let project_of_event: Option<String> = scalar(
+        &admin,
+        "SELECT project_id FROM mintswarm.job_log WHERE kind = 'capabilities_changed' LIMIT 1",
+    )
+    .await;
+    assert_eq!(project_of_event.as_deref(), Some(PROJECT));
+}
+
+#[tokio::test]
+async fn an_identical_hello_adds_neither() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "a").await;
+    let link = link_on(&db);
+    link.hello(&info("a", "1"), &[]).await.unwrap();
+    let rows = capability_rows(&admin, "a").await;
+    let events = runner_events(&admin, "a").await;
+    link.hello(&info("a", "1"), &[]).await.unwrap();
+    assert_eq!(capability_rows(&admin, "a").await, rows);
+    assert_eq!(runner_events(&admin, "a").await, events);
+}
+
+// Cleanup.
+
+/// Sets `runner`'s `last_seen` `ago` seconds before the database's clock.
+async fn last_seen_ago(admin: &Client, runner: &str, ago: f64) {
+    admin
+        .execute(
+            "UPDATE mintswarm.runners \
+             SET last_seen = statement_timestamp() - make_interval(secs => $2::double precision) \
+             WHERE runner_id = $1",
+            &[&runner, &ago],
+        )
+        .await
+        .expect("the test database answers");
+}
+
+const DAY_SECONDS: f64 = 86_400.0;
+
+#[tokio::test]
+async fn a_runner_offline_over_fourteen_days_is_removed_and_one_of_thirteen_is_not() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "gone").await;
+    register(&registry, "kept").await;
+    link_on(&db).hello(&info("gone", "1"), &[]).await.unwrap();
+    assert_eq!(capability_rows(&admin, "gone").await, 1);
+    last_seen_ago(&admin, "gone", 14.0 * DAY_SECONDS + 60.0).await;
+    last_seen_ago(&admin, "kept", 13.0 * DAY_SECONDS).await;
+    let deleted = registry
+        .prune_offline(RUNNER_OFFLINE_RETENTION)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert_eq!(runners(&admin).await, ["kept"]);
+    assert_eq!(capability_rows(&admin, "gone").await, 0);
+    let gone = runner_events(&admin, "gone").await;
+    assert_eq!(gone.last().map(String::as_str), Some(RUNNER_REMOVED));
+    assert_eq!(
+        gone.iter().filter(|kind| *kind == RUNNER_REMOVED).count(),
+        1
+    );
+    assert!(
+        !runner_events(&admin, "kept")
+            .await
+            .contains(&RUNNER_REMOVED.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn the_cleanup_keeps_an_assigned_runner() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "a").await;
+    last_seen_ago(&admin, "a", 30.0 * DAY_SECONDS).await;
+    let queue = PgJobQueue::new(pool_on(&db));
+    let job = queue
+        .insert(vec![RepeatingJob::prune_runners().new_job()], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET assigned_runner = 'a' WHERE id = $1",
+            &[&job.0.parse::<i64>().unwrap()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        registry
+            .prune_offline(RUNNER_OFFLINE_RETENTION)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(runners(&admin).await, ["a"]);
+}
+
+/// Polls `check` every 20 ms until it holds, failing the test after [`DEADLINE`].
+async fn until<F: AsyncFnMut() -> bool>(what: &str, mut check: F) {
+    let start = Instant::now();
+    while !check().await {
+        assert!(start.elapsed() < DEADLINE, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_prune_runners_job_runs_and_repeats() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "gone").await;
+    last_seen_ago(&admin, "gone", 15.0 * DAY_SECONDS).await;
+    let queue = PgJobQueue::new(pool_on(&db));
+    let mut handlers = Handlers::new();
+    handlers.insert(
+        Kind::Job(JobKind::PruneRunners),
+        Arc::new(PruneRunners::new(registry.clone())),
+    );
+    let executor = PlaneExecutor::start(
+        queue,
+        db.config().clone(),
+        handlers,
+        vec![RepeatingJob::prune_runners()],
+        RetrySettings::default(),
+        TIMINGS,
+        |_: &ExecutorReport<'_>| {},
+    );
+    until("the cleanup to run", async || {
+        let done: i64 = scalar(
+            &admin,
+            "SELECT count(*) FROM mintswarm.job_attempts \
+             WHERE kind = 'prune_runners' AND outcome = 'succeeded'",
+        )
+        .await;
+        done >= 1
+    })
+    .await;
+    assert!(runners(&admin).await.is_empty());
+    let usage: String = scalar(
+        &admin,
+        "SELECT usage::text FROM mintswarm.job_attempts WHERE kind = 'prune_runners' LIMIT 1",
+    )
+    .await;
+    let usage: Value = serde_json::from_str(&usage).expect("usage is JSON");
+    assert_eq!(usage, serde_json::json!({"deleted": 1}));
+    let jobs = admin
+        .query(
+            "SELECT coalesce_key, status, not_before > statement_timestamp() + interval '23 hours' \
+             FROM mintswarm.jobs WHERE kind = 'prune_runners'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1, "exactly one prune_runners job stays queued");
+    assert_eq!(jobs[0].get::<_, String>(0), PRUNE_RUNNERS_KEY);
+    assert_eq!(jobs[0].get::<_, String>(1), "open");
+    assert!(jobs[0].get::<_, bool>(2), "it repeats a day later");
+    drop(executor);
+}

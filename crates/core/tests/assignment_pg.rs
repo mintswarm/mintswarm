@@ -12,10 +12,10 @@ use std::time::{Duration, Instant, SystemTime};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::registry::RegistryError;
 use mintswarm_core::runner_link::{
     ClaimAnswer, ClaimRefusal, LeaseState, LinkSettings, RunnerLink,
 };
-use mintswarm_core::registry::RegistryError;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::assignment::capacity_key;

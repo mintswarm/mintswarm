@@ -41,7 +41,7 @@ use axum::routing::get;
 use mintswarm_config::{GithubStatusSettings, PlaneConfig, QueueSettings, Trust};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
-use mintswarm_core::executor::prune::{PruneAttempts, PruneJobLog};
+use mintswarm_core::executor::prune::{PruneAttempts, PruneJobLog, PruneRunners};
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
 use mintswarm_core::executor::reconcile::{Reconcile, ReconcileReads};
 use mintswarm_core::executor::replan::Replan;
@@ -52,6 +52,7 @@ use mintswarm_core::job_log::PgJobLog;
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
 use mintswarm_core::projects::{ProjectRoutes, SharedRepository};
 use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::registry::PgRegistry;
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, ProjectAdmission, ProjectSenders, Retention, Senders,
     TrustReport, WatchLog, WatchService, follow_head, keeper_config, prune_periodically,
@@ -889,10 +890,11 @@ pub struct ReconcileSetup<R> {
 
 /// Spawns the task that waits for `open`, the job queue, and then runs the instance's
 /// [`PlaneExecutor`] with the `prune_attempts` handler, the `prune_job_log` handler, which folds
-/// the job log's old attempts in the queue's database, the `github_status_poll` handler, which
+/// the job log's old attempts in the queue's database, the `prune_runners` handler, which
+/// removes the runners offline for more than 14 days, the `github_status_poll` handler, which
 /// reads the status page with `status_page` into the queue's database every
 /// `github_status.interval`, the `replan` stub handler and, when `reconcile.reads` is set, the
-/// `reconcile` handler over the queue's database. It plans the three repeating jobs, and uses the
+/// `reconcile` handler over the queue's database. It plans the four repeating jobs, and uses the
 /// default retry settings and the default timings, listening on `database`. Without reads
 /// `reconcile` is not registered, so its jobs wait untaken and burn no attempt. Beside it, it runs
 /// the instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
@@ -953,6 +955,10 @@ pub fn spawn_executor<R: ReconcileReads + 'static>(
             )),
         );
         handlers.insert(
+            Kind::Job(JobKind::PruneRunners),
+            Arc::new(PruneRunners::new(PgRegistry::new(queue.pool().clone()))),
+        );
+        handlers.insert(
             Kind::Job(JobKind::GithubStatusPoll),
             Arc::new(GithubStatusPoll::new(
                 status_page,
@@ -967,6 +973,7 @@ pub fn spawn_executor<R: ReconcileReads + 'static>(
             vec![
                 RepeatingJob::prune_attempts(),
                 RepeatingJob::prune_job_log(),
+                RepeatingJob::prune_runners(),
                 RepeatingJob::github_status_poll(github_status.interval),
             ],
             RetrySettings::default(),
