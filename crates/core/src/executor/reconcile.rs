@@ -37,7 +37,7 @@ use mintswarm_domain::item_dag::{
 };
 use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind};
 use mintswarm_domain::queue::{
-    AttemptFailure, Job, JobScope, Kind, NewJob, NewJobScope, ServiceScope,
+    AttemptFailure, Job, JobScope, Kind, NewJob, NewJobScope, RetryClass, ServiceScope,
 };
 use mintswarm_domain::tracker::{
     Collaborators, Dependency, Direction, Issue, Issues, Links, Login, ParentIssue,
@@ -224,6 +224,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             return Err(AttemptFailure {
                 outcome: AttemptOutcome::Failed,
                 retry_after: Some(TRANSIENT_RETRY_MIN),
+                class: RetryClass::Retryable,
             });
         };
         let read = self.read(&key, own, &settings).await?;
@@ -729,6 +730,7 @@ fn failure(error: &impl ReadFailure) -> AttemptFailure {
         ReadFailureKind::RateLimited { retry_after } => AttemptFailure {
             outcome: AttemptOutcome::Throttled,
             retry_after,
+            class: RetryClass::Retryable,
         },
         ReadFailureKind::NotFound | ReadFailureKind::Other => AttemptFailure::failed(),
     }

@@ -129,6 +129,10 @@ pub(super) fn scope(
     }
 }
 
+/// How many columns `sql::job_columns!` gives; the columns a statement selects after them are
+/// read from this index on.
+pub(super) const JOB_COLUMNS: usize = 26;
+
 /// The job of a row whose first columns are the job columns of `sql::job_columns!`.
 pub(super) fn job(row: &Row) -> Result<Job, PgJobQueueError> {
     let id: i64 = get(row, 0)?;
@@ -170,10 +174,11 @@ pub(super) fn job(row: &Row) -> Result<Job, PgJobQueueError> {
         last_executor: get::<Option<String>>(row, 19)?.map(holder),
         lease,
         lease_epoch: LeaseEpoch(from_bigint(get(row, 23)?, "lease_epoch")?),
+        refused_at: get(row, 25)?,
     })
 }
 
-/// The lease grant time of a job row, the column after the job columns.
+/// The lease grant time of a job row: its `lease_granted_at` job column, index 24.
 pub(super) fn granted_at(row: &Row) -> Result<Option<SystemTime>, PgJobQueueError> {
     get(row, 24)
 }

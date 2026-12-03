@@ -202,9 +202,11 @@ impl PgJobQueue {
     }
 
     /// Succeeds once the database holds the queue's schema, plane-wide jobs, the tables of the
-    /// `20261204000000_github_status` and `20261206000000_job_log` migrations, and the
-    /// `evaluate` and `sweep_commit` service kinds of `20261207000000_evaluate_jobs` included,
-    /// and fails with [`PgJobQueueError::NotMigrated`] before that.
+    /// `20261204000000_github_status` and `20261206000000_job_log` migrations, the `evaluate`
+    /// and `sweep_commit` service kinds of `20261207000000_evaluate_jobs`, the runners' `mode`
+    /// of `20261208000000_runner_presence` and `jobs.refused_at` of
+    /// `20261203193302_refused_jobs` included, and fails with [`PgJobQueueError::NotMigrated`]
+    /// before that.
     pub async fn schema_ready(&self) -> Result<(), PgJobQueueError> {
         let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
         let row = object.query_one(sql::SCHEMA_READY, &[]).await.map_err(pg)?;
@@ -237,7 +239,7 @@ impl PgJobQueue {
     /// it is `failed` by its last attempt or `open` after an expiry exhausted it: `attempts`
     /// goes back to 0 and it is not ready until `after` past the plane's clock, as a completion
     /// with `repeat_after` re-opens it. Returns its id, or `None` when no job holds the key or
-    /// the holder is not exhausted, leased or cancelled. This keeps a plane-wide service job,
+    /// the holder is not exhausted, or is leased, cancelled or refused. This keeps a plane-wide service job,
     /// which no escalation can be raised for, running.
     pub async fn repeat_exhausted(
         &self,
@@ -259,8 +261,8 @@ impl PgJobQueue {
     }
 
     /// Re-opens every job of `kind` that `retries` reads as exhausted, as
-    /// [`PgJobQueue::repeat_exhausted`] does for one key, and returns their ids. Leased and
-    /// cancelled jobs are left alone. This keeps a project's service jobs, which no escalation
+    /// [`PgJobQueue::repeat_exhausted`] does for one key, and returns their ids. Leased,
+    /// cancelled and refused jobs are left alone. This keeps a project's service jobs, which no escalation
     /// can be raised for, running.
     pub async fn repeat_exhausted_kind(
         &self,
@@ -314,7 +316,8 @@ impl PgJobQueue {
         }
         let id = job_id(held_key);
         let status = rows::status(&get::<String>(&row, 2)?)?;
-        if status == JobStatus::Cancelled {
+        let refused: bool = get(&row, 3)?;
+        if status == JobStatus::Cancelled || refused {
             return Ok(Coalesced::Unchanged(id));
         }
         tx.execute(
@@ -554,8 +557,8 @@ async fn fenced_in(tx: &LockedTx, fence: &Fence) -> Result<Option<FencedJob>, Pg
         attempts: job.attempts,
         holder: lease.holder,
         started_at,
-        project: get(&row, 25)?,
-        issue: get(&row, 26)?,
+        project: get(&row, rows::JOB_COLUMNS)?,
+        issue: get(&row, rows::JOB_COLUMNS + 1)?,
     }))
 }
 
@@ -631,12 +634,12 @@ async fn candidates_in(
     .map(|row| {
         Ok(Candidate {
             job: rows::job(row)?,
-            project: get::<Option<String>>(row, 25)?.map(ProjectId),
-            issue: get::<Option<i64>>(row, 26)?
+            project: get::<Option<String>>(row, rows::JOB_COLUMNS)?.map(ProjectId),
+            issue: get::<Option<i64>>(row, rows::JOB_COLUMNS + 1)?
                 .map(|issue| from_bigint(issue, "issue").map(IssueNumber))
                 .transpose()?,
-            stale: get(row, 27)?,
-            capacity: get::<Option<i64>>(row, 28)?.map(job_id),
+            stale: get(row, rows::JOB_COLUMNS + 2)?,
+            capacity: get::<Option<i64>>(row, rows::JOB_COLUMNS + 3)?.map(job_id),
         })
     })
     .collect()
@@ -956,15 +959,13 @@ impl JobQueue for PgJobQueue {
         usage: Value,
         retries: Retries,
     ) -> Result<Fenced<RetryDecision>, PgJobQueueError> {
-        let AttemptFailure {
-            outcome,
-            retry_after,
-        } = outcome.into();
+        let failure: AttemptFailure = outcome.into();
+        let outcome = failure.outcome;
         self.locked(async |tx| {
             let Some(job) = fenced_in(tx, &fence).await? else {
                 return Ok(Fenced::Stale);
             };
-            let decision = retries.decide_after(job.attempts.saturating_add(1), retry_after);
+            let decision = retries.decide_failure(job.attempts.saturating_add(1), failure);
             match decision {
                 RetryDecision::Retry { delay } => {
                     tx.execute(sql::FAIL_RETRY, &[&job.key, &seconds(delay)])
@@ -972,6 +973,9 @@ impl JobQueue for PgJobQueue {
                 }
                 RetryDecision::Escalate => {
                     tx.execute(sql::FAIL_ESCALATE, &[&job.key]).await?;
+                }
+                RetryDecision::Refuse => {
+                    tx.execute(sql::FAIL_REFUSE, &[&job.key]).await?;
                 }
             }
             log_ended_in(tx, &job, &fence, LoggedOutcome::Attempt(outcome), &usage).await?;

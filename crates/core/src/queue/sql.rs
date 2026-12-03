@@ -2,7 +2,7 @@
 //! transaction control included, and nowhere else.
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
-//! `assigned_at`, `lease_granted_at` or `last_seen`, it reads the Postgres clock:
+//! `assigned_at`, `lease_granted_at`, `refused_at` or `last_seen`, it reads the Postgres clock:
 //!
 //! - in a locking transaction, the one reading [`CLOCK`] takes right after the lock is granted
 //!   and keeps for the rest of the transaction, read back as `clock!()`. All of a primitive's
@@ -30,7 +30,7 @@ macro_rules! job_columns {
          j.requirements::text, j.payload::text, j.priority, j.not_before, j.open_since, \
          j.created_at, j.attempts, j.gate_rounds, j.coalesce_key, j.rerun, j.assigned_runner, \
          j.assigned_at, j.last_executor, j.lease_holder, j.lease_attempt, j.lease_expires_at, \
-         j.lease_epoch, j.lease_granted_at"
+         j.lease_epoch, j.lease_granted_at, j.refused_at"
     };
 }
 
@@ -122,9 +122,9 @@ macro_rules! runner_budget_exhausted {
 /// and `$3` the per-kind overrides' kinds and maxima, `$4` the liveness window and `$5` the
 /// assignment timeout, both in seconds.
 ///
-/// A job is a runner job, `open` or `failed`, past `not_before`, not exhausted, in a work item
-/// that is not paused, and blocked by nothing but its own `capacity` edge, as `Job::ready`
-/// with that edge left out. It counts when it is unassigned or has a `capacity` blocker, when
+/// A job is a runner job, `open` or `failed`, past `not_before`, not refused, not exhausted,
+/// in a work item that is not paused, and blocked by nothing but its own `capacity` edge, as
+/// `Job::ready` with that edge left out. It counts when it is unassigned or has a `capacity` blocker, when
 /// its runner is not live, when its runner is live but does not fit as far as SQL sees (state,
 /// mode, project, throttle, budget), or when it is stale.
 macro_rules! assign_candidates_from {
@@ -147,6 +147,7 @@ macro_rules! assign_candidates_from {
              AND j.not_before <= ",
             at_clock!($clock),
             " AND NOT coalesce(w.paused, false) \
+             AND j.refused_at IS NULL \
              AND j.attempts < coalesce(o.max_attempts, $1::bigint) \
              AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b \
              WHERE b.blocked_id = j.id AND b.reason <> 'capacity') \
@@ -289,8 +290,8 @@ pub(super) const DELETE_EMPTY_WORK_ITEMS: &str = "DELETE FROM mintswarm.work_ite
 /// - `$6` the limit, `$7` the holder, `$8` the lease in seconds;
 /// - `$9` the kinds to select, or NULL for any kind.
 ///
-/// A job with no work item is never paused. The attempt id is minted here, one per row. The
-/// rows come back in no particular order.
+/// A job with no work item is never paused, and a refused job is never selected. The attempt id
+/// is minted here, one per row. The rows come back in no particular order.
 pub(super) const TAKE: &str = concat!(
     "WITH overrides(kind, max_attempts) AS (\
      SELECT * FROM unnest($4::text[], $5::bigint[])), \
@@ -303,6 +304,7 @@ pub(super) const TAKE: &str = concat!(
      AND j.not_before <= ",
     clock!(),
     " AND NOT coalesce(w.paused, false) \
+     AND j.refused_at IS NULL \
      AND j.attempts < coalesce(o.max_attempts, $3::bigint) \
      AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
      AND ($2::text IS NULL OR j.assigned_runner = $2::text) \
@@ -355,7 +357,7 @@ pub(super) const REPEAT: &str = concat!(
 /// Re-opens the job holding coalesce key `$1` when it is exhausted, with at least `$2` counted
 /// failures, whether `failed` by its last attempt or `open` after an expiry that exhausted it,
 /// as [`REPEAT`] does: `attempts` back to 0 and `not_before` `$3` seconds from the plane's
-/// clock. A leased or cancelled job is left alone. Gives the job's id, or no row.
+/// clock. A leased, cancelled or refused job is left alone. Gives the job's id, or no row.
 pub(super) const REPEAT_EXHAUSTED: &str = concat!(
     "UPDATE mintswarm.jobs SET status = 'open', rerun = false, attempts = 0, \
      lease_holder = NULL, lease_attempt = NULL, lease_granted_at = NULL, \
@@ -364,14 +366,15 @@ pub(super) const REPEAT_EXHAUSTED: &str = concat!(
     ", not_before = ",
     clock!(),
     " + make_interval(secs => $3) \
-     WHERE coalesce_key = $1 AND status IN ('open', 'failed') AND attempts >= $2::bigint \
+     WHERE coalesce_key = $1 AND status IN ('open', 'failed') AND refused_at IS NULL \
+     AND attempts >= $2::bigint \
      RETURNING id"
 );
 
-/// The job that holds coalesce key `$1`: its id, kind and status. Run under the lock, so the
-/// holder cannot change before the transaction writes.
-pub(super) const COALESCE_FIND: &str =
-    "SELECT id, kind, status FROM mintswarm.jobs WHERE coalesce_key = $1";
+/// The job that holds coalesce key `$1`: its id, kind, status and whether it is refused. Run
+/// under the lock, so the holder cannot change before the transaction writes.
+pub(super) const COALESCE_FIND: &str = "SELECT id, kind, status, refused_at IS NOT NULL \
+     FROM mintswarm.jobs WHERE coalesce_key = $1";
 
 /// Merges payload `$2` into job `$1`'s, key by key with the new values winning, and sets
 /// `rerun` when the job is leased, so it runs once more when its attempt completes. An `open`
@@ -406,7 +409,8 @@ pub(super) const JOB_EXISTS: &str =
 
 /// Re-opens every job of kind `$1` that is exhausted, with at least `$2` counted failures, as
 /// [`REPEAT_EXHAUSTED`] does for one key: `attempts` back to 0 and `not_before` `$3` seconds
-/// from the plane's clock. Leased and cancelled jobs are left alone. Gives the jobs' ids.
+/// from the plane's clock. Leased, cancelled and refused jobs are left alone. Gives the jobs'
+/// ids.
 pub(super) const REPEAT_EXHAUSTED_KIND: &str = concat!(
     "UPDATE mintswarm.jobs SET status = 'open', rerun = false, attempts = 0, \
      lease_holder = NULL, lease_attempt = NULL, lease_granted_at = NULL, \
@@ -415,7 +419,8 @@ pub(super) const REPEAT_EXHAUSTED_KIND: &str = concat!(
     ", not_before = ",
     clock!(),
     " + make_interval(secs => $3) \
-     WHERE kind = $1 AND status IN ('open', 'failed') AND attempts >= $2::bigint \
+     WHERE kind = $1 AND status IN ('open', 'failed') AND refused_at IS NULL \
+     AND attempts >= $2::bigint \
      RETURNING id"
 );
 
@@ -439,6 +444,16 @@ pub(super) const FAIL_ESCALATE: &str = "UPDATE mintswarm.jobs SET status = 'fail
      attempts = attempts + 1, lease_holder = NULL, lease_attempt = NULL, \
      lease_granted_at = NULL, lease_expires_at = NULL \
      WHERE id = $1";
+
+/// Fails job `$1` whose failure carried the never-retry class, whatever its retries: the job is
+/// refused at the plane's clock, and `not_before` is left alone.
+pub(super) const FAIL_REFUSE: &str = concat!(
+    "UPDATE mintswarm.jobs SET status = 'failed', \
+     attempts = attempts + 1, lease_holder = NULL, lease_attempt = NULL, \
+     lease_granted_at = NULL, lease_expires_at = NULL, refused_at = ",
+    clock!(),
+    " WHERE id = $1"
+);
 
 /// The lock-free probe for an expired lease.
 pub(super) const ANY_EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.jobs \
@@ -631,9 +646,9 @@ pub(super) const LIVE_RUNNERS: &str = concat!(
 );
 
 /// Each runner's assignments it could claim now, at the kept clock, as [`TAKE`] would grant
-/// them: its `open` and `failed` runner jobs past `not_before`, not exhausted, in a work item
-/// that is not paused and blocked by nothing; `$1` the default `max_attempts`, `$2` and `$3` the
-/// per-kind overrides' kinds and maxima.
+/// them: its `open` and `failed` runner jobs past `not_before`, not refused, not exhausted, in a
+/// work item that is not paused and blocked by nothing; `$1` the default `max_attempts`, `$2`
+/// and `$3` the per-kind overrides' kinds and maxima.
 pub(super) const PENDING_ASSIGNMENTS: &str = concat!(
     "WITH overrides(kind, max_attempts) AS (\
      SELECT * FROM unnest($2::text[], $3::bigint[])) \
@@ -645,6 +660,7 @@ pub(super) const PENDING_ASSIGNMENTS: &str = concat!(
      AND j.not_before <= ",
     clock!(),
     " AND NOT coalesce(w.paused, false) \
+     AND j.refused_at IS NULL \
      AND j.attempts < coalesce(o.max_attempts, $1::bigint) \
      AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
      GROUP BY j.assigned_runner"
@@ -688,8 +704,9 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261204000000_github_status` migration adds with the status poll's kind, the job log,
 /// which the `20261206000000_job_log` migration adds with the `prune_job_log` kind, the
 /// `jobs_service_kind` constraint as the `20261207000000_evaluate_jobs` migration widens it to
-/// `evaluate` and `sweep_commit`, and the runners' `mode` column, which the
-/// `20261208000000_runner_presence` migration adds: false until the leader has migrated.
+/// `evaluate` and `sweep_commit`, the runners' `mode` column, which the
+/// `20261208000000_runner_presence` migration adds, and the jobs' `refused_at` column, which the
+/// `20261203193302_refused_jobs` migration adds: false until the leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
      AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
@@ -699,6 +716,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
          AND pg_get_constraintdef(oid) LIKE '%sweep_commit%') \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'mode' \
+         AND NOT attisdropped) \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.jobs') AND attname = 'refused_at' \
          AND NOT attisdropped)";
 
 /// Every SQL text above, for the checks below.
@@ -734,6 +754,7 @@ pub(super) const ALL: &[&str] = &[
     HAS_WORK_ITEM,
     FAIL_RETRY,
     FAIL_ESCALATE,
+    FAIL_REFUSE,
     ANY_EXPIRED,
     EXPIRE,
     LOG_ENDED_ATTEMPT,
@@ -771,6 +792,7 @@ mod tests {
         "open_since",
         "assigned_at",
         "lease_granted_at",
+        "refused_at",
         "last_seen",
     ];
 
