@@ -241,7 +241,7 @@ An issue's `msw-state` value is derived from its work item's jobs, never stepped
   | not projected | `evaluate`, `effect`, `interpret`, `sweep`, `sweep_commit`, `reconcile`, `replan`, `prune_attempts`, `github_status_poll`, `prune_job_log`, `await_closed`, `capacity` |
 
   The `review_round` condition is the only one that reads a counter.
-- **Own jobs and the frontier.** The item's own jobs are those whose kind is projected: every job but the service jobs, `await_closed` and `capacity` interaction jobs. The frontier is the own jobs that no `pipeline` edge from another own job blocks, the item's job at hand. A job held only by an effect's `pipeline` edge stays in it, so the value does not flip while effects run. An interaction job has no `pipeline` blocker, so an open one is always in the frontier.
+- **Own jobs and the frontier.** The item's own jobs are those whose kind is projected: every job but the service jobs, `await_closed` and `capacity` interaction jobs. The frontier is the own jobs that no `pipeline` edge from another own job blocks, the item's job at hand. A job held only by an effect's `pipeline` edge stays in it, so the value does not flip while effects run. An interaction job is blocked by `pipeline` edges only from effects, never from another own job, so an open one is always in the frontier.
 - **The rules,** first match:
   1. A de-admitted item gives `none`.
   2. A closed issue gives `done`.
