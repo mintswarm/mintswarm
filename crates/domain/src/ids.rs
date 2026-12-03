@@ -26,10 +26,6 @@ id!(
     AttemptId(String)
 );
 id!(
-    /// A worker slot of a runner.
-    WorkerId(String)
-);
-id!(
     /// A project the plane serves: one or more code repositories, trackers and locations under
     /// one record (design #892 §4).
     ProjectId(String)

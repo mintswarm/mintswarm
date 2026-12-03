@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AttemptId, DirectiveId, JobId, LeaseEpoch, RevId, RunnerId, Seq, WorkerId};
+use crate::ids::{AttemptId, DirectiveId, JobId, LeaseEpoch, RevId, RunnerId, Seq};
 use crate::records::Bound;
-use crate::work::{StageJob, StageOutcome, StepJob, StepKind, Usage};
+use crate::work::{Limit, StageJob, StageOutcome, StepJob, StepKind, Usage};
 
 /// A harness a runner can drive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,15 +105,39 @@ pub enum Work {
 pub struct Lease {
     /// The fence every write for the attempt carries.
     pub epoch: LeaseEpoch,
-    /// RFC 3339.
+    /// RFC 3339, in plane time: the plane's Postgres `now()`, the one clock for leases.
     pub expires_at: String,
 }
 
-/// A stage or step job given to a worker, with its lease.
+/// One job-directory file of a job checkpoint, stored as a checkpoint blob.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointFile {
+    /// The path under the job directory.
+    pub path: String,
+    /// The sha256 of the file's bytes, in lower-case hex.
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// A job checkpoint: the scrubbed work-in-progress commit under the WIP ref
+/// `refs/mintswarm/wip/<job>/<attempt>`, and the job-directory files as checkpoint blobs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    /// The attempt that left the checkpoint.
+    pub attempt: AttemptId,
+    pub wip_ref: String,
+    pub wip_commit: RevId,
+    pub files: Vec<CheckpointFile>,
+}
+
+/// A stage or step job given to a runner, with its lease and, for a suspended job, the job
+/// checkpoint to resume from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assignment {
     pub work: Work,
     pub lease: Lease,
+    #[serde(default)]
+    pub checkpoint: Option<Checkpoint>,
 }
 
 /// A runner's periodic report, which also renews its leases.
@@ -125,7 +149,36 @@ pub struct Heartbeat {
     pub load: f64,
     /// RFC 3339; set while the harness account is throttled.
     pub throttled_until: Option<String>,
-    pub active: Vec<AttemptId>,
+    /// Every attempt the runner holds; their leases are renewed.
+    #[serde(default)]
+    pub held: Vec<HeldAttempt>,
+    /// The jobs whose kept worker the runner still holds.
+    #[serde(default)]
+    pub suspended_kept: Vec<JobId>,
+    /// The harness account's limits.
+    #[serde(default)]
+    pub budget: Vec<Limit>,
+}
+
+/// Why an attempt suspended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuspendReason {
+    /// The stage waits for a person to answer a question.
+    NeedsInput,
+    /// The runner is draining.
+    Drain,
+}
+
+/// An attempt suspended with a job checkpoint, replayed until acknowledged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptSuspended {
+    pub job: JobId,
+    pub seq: Seq,
+    pub attempt: AttemptId,
+    pub lease_epoch: LeaseEpoch,
+    pub reason: SuspendReason,
+    pub checkpoint: Checkpoint,
 }
 
 /// What a directive asks.
@@ -327,11 +380,11 @@ pub trait PlaneLink: Send + Sync {
     fn hello(&self, info: RunnerInfo)
     -> impl Future<Output = Result<HelloAck, Self::Error>> + Send;
 
-    /// Ask for work for a worker.
+    /// Ask for up to `slots` of the runner's assigned jobs; an empty list is no work.
     fn claim(
         &self,
-        worker: WorkerId,
-    ) -> impl Future<Output = Result<Option<Assignment>, Self::Error>> + Send;
+        slots: u32,
+    ) -> impl Future<Output = Result<Vec<Assignment>, Self::Error>> + Send;
 
     /// Report the runner's state and renew its leases; returns what to do next.
     fn heartbeat(
@@ -341,6 +394,10 @@ pub trait PlaneLink: Send + Sync {
 
     /// Report a job event.
     fn report(&self, ev: JobEvent) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Report that an attempt suspended, with its job checkpoint.
+    fn suspend(&self, ev: AttemptSuspended)
+    -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Hand over a record.
     fn put_record(&self, rec: Record) -> impl Future<Output = Result<(), Self::Error>> + Send;

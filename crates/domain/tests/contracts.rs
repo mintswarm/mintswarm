@@ -11,13 +11,13 @@ use std::task::{Context, Poll, Waker};
 use mintswarm_domain::facts::catalogue::Tokens;
 use mintswarm_domain::ids::{
     AttemptId, DirectiveId, IssueNumber, JobId, LeaseEpoch, PrNumber, RevId, RunnerId, Seq,
-    WorkerId,
 };
 use mintswarm_domain::plane::{
-    Assignment, AttemptPhase, Credential, CredentialBinding, CredentialPurpose, CredentialRequest,
-    Directive, DirectiveDisposition, DirectiveKind, DirectiveReceipt, Fence, HarnessInfo,
-    Heartbeat, HeldAttempt, HelloAck, JobEvent, JobOutcome, Lease, PlaneLink, ProbeSummary, Record,
-    RecordKind, RunnerInfo, RunnerMode, StepStatus, Work,
+    Assignment, AttemptPhase, AttemptSuspended, Checkpoint, CheckpointFile, Credential,
+    CredentialBinding, CredentialPurpose, CredentialRequest, Directive, DirectiveDisposition,
+    DirectiveKind, DirectiveReceipt, Fence, HarnessInfo, Heartbeat, HeldAttempt, HelloAck,
+    JobEvent, JobOutcome, Lease, PlaneLink, ProbeSummary, Record, RecordKind, RunnerInfo,
+    RunnerMode, StepStatus, SuspendReason, Work,
 };
 use mintswarm_domain::records::{
     AgentEntry, ApprovalInputs, ApprovalRef, BaseRef, Bound, ConfigRef, Decision, DecisionRecord,
@@ -450,19 +450,22 @@ fn plane_types_round_trip() {
         runner: RunnerId("r1".into()),
         acked: Seq(7),
     });
-    round_trip(WorkerId("w1".into()));
     let lease = Lease {
         epoch: LeaseEpoch(3),
         expires_at: "2026-11-23T12:00:00Z".into(),
     };
+    round_trip(checkpoint().files[0].clone());
+    round_trip(checkpoint());
     round_trip(Assignment {
         work: Work::Stage(stage_job()),
         lease: lease.clone(),
+        checkpoint: Some(checkpoint()),
     });
     round_trip(lease.clone());
     round_trip(Assignment {
         work: Work::Step(step_job()),
         lease,
+        checkpoint: None,
     });
     round_trip(Heartbeat {
         runner: RunnerId("r1".into()),
@@ -470,8 +473,25 @@ fn plane_types_round_trip() {
         workers_total: 4,
         load: 0.5,
         throttled_until: None,
-        active: vec![AttemptId("att-1".into())],
+        held: vec![held_attempt(AttemptPhase::Started)],
+        suspended_kept: vec![JobId("job-7".into())],
+        budget: vec![Limit {
+            name: "five_hour".into(),
+            used_percent: 42.5,
+            resets_at: Some("2026-11-23T15:00:00Z".into()),
+        }],
     });
+    for reason in [SuspendReason::NeedsInput, SuspendReason::Drain] {
+        round_trip(reason);
+        round_trip(AttemptSuspended {
+            job: JobId("job-7".into()),
+            seq: Seq(9),
+            attempt: AttemptId("att-2".into()),
+            lease_epoch: LeaseEpoch(4),
+            reason,
+            checkpoint: checkpoint(),
+        });
+    }
     let attempt = AttemptId("att-1".into());
     for kind in [
         DirectiveKind::Cancel {
@@ -604,6 +624,48 @@ const DISPOSITIONS: [DirectiveDisposition; 5] = [
     DirectiveDisposition::Unsupported,
 ];
 
+fn checkpoint() -> Checkpoint {
+    Checkpoint {
+        attempt: AttemptId("att-1".into()),
+        wip_ref: "refs/mintswarm/wip/job-7/att-1".into(),
+        wip_commit: rev('c'),
+        files: vec![CheckpointFile {
+            path: "continuation.md".into(),
+            sha256: "ab".repeat(32),
+            size: 512,
+        }],
+    }
+}
+
+#[test]
+fn an_assignment_without_a_checkpoint_reads_as_none() {
+    let fresh = Assignment {
+        work: Work::Step(step_job()),
+        lease: Lease {
+            epoch: LeaseEpoch(1),
+            expires_at: "2026-11-23T12:00:00Z".into(),
+        },
+        checkpoint: None,
+    };
+    let mut value = serde_json::to_value(&fresh).expect("the assignment serialises");
+    value
+        .as_object_mut()
+        .expect("an object")
+        .remove("checkpoint");
+    let back: Assignment = serde_json::from_value(value).expect("the assignment deserialises");
+    assert_eq!(back, fresh);
+}
+
+#[test]
+fn a_heartbeat_without_the_new_lists_reads_them_as_empty() {
+    let text =
+        r#"{"runner":"r1","workers_free":1,"workers_total":2,"load":0.0,"throttled_until":null}"#;
+    let heartbeat: Heartbeat = serde_json::from_str(text).expect("the heartbeat deserialises");
+    assert!(heartbeat.held.is_empty());
+    assert!(heartbeat.suspended_kept.is_empty());
+    assert!(heartbeat.budget.is_empty());
+}
+
 fn held_attempt(phase: AttemptPhase) -> HeldAttempt {
     HeldAttempt {
         attempt: AttemptId("att-1".into()),
@@ -708,8 +770,8 @@ impl PlaneLink for Stub {
         })
     }
 
-    async fn claim(&self, _worker: WorkerId) -> Result<Option<Assignment>, Infallible> {
-        Ok(None)
+    async fn claim(&self, _slots: u32) -> Result<Vec<Assignment>, Infallible> {
+        Ok(vec![])
     }
 
     async fn heartbeat(&self, _hb: Heartbeat) -> Result<Vec<Directive>, Infallible> {
@@ -717,6 +779,10 @@ impl PlaneLink for Stub {
     }
 
     async fn report(&self, _ev: JobEvent) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    async fn suspend(&self, _ev: AttemptSuspended) -> Result<(), Infallible> {
         Ok(())
     }
 
