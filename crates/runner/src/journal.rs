@@ -1,5 +1,5 @@
-//! The journal writer: the one append path to the fact journal, which `mintswarm-runner tool fact
-//! append` writes through. `docs/architecture/metrics.md`, under "The journal", is the
+//! The journal writer and reader: the one append path to the fact journal, which `mintswarm-runner
+//! tool fact append` and `tool fact end` write through, and the reader `tool fact end` reads with. `docs/architecture/metrics.md`, under "The journal", is the
 //! specification it follows.
 //!
 //! The journal is a directory: `MINTSWARM_JOURNAL` when it is set and not empty, else
@@ -17,6 +17,12 @@
 //! 6. `fsync` the day file, release the lock by closing its descriptor and return the day file's
 //!    path. A failed `fsync` comes after the whole line is written, so the line may remain; a
 //!    retry may then write it twice, which deduplication on read absorbs.
+//!
+//! [`read`] is the journal reader: a lazy iterator over the day files, newest first, each read
+//! whole only when the iterator reaches it, without the lock. It decodes each line with
+//! [`otlp::decode_line`], and skips and reports, without failing, a trailing partial line (bytes
+//! after the last `\n`, which a torn write can leave) and a line that does not decode. A missing
+//! directory reads as empty.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -25,7 +31,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mintswarm_domain::facts::Fact;
 use mintswarm_domain::time::civil_from_days;
+use mintswarm_proto::otlp;
 use rustix::fs::{FlockOperation, flock};
 
 /// The variable that overrides the journal directory.
@@ -193,6 +201,124 @@ fn append_with(
     // unlock error would change nothing.
     drop(lock);
     Ok(path)
+}
+
+/// Why the reader skipped part of a day file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkipReason {
+    /// Bytes after the file's last `\n`.
+    Partial,
+    /// A whole line that [`otlp::decode_line`] refuses, by its 1-based line number.
+    Undecodable(usize),
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SkipReason::Partial => f.write_str("a trailing partial line"),
+            SkipReason::Undecodable(line) => write!(f, "undecodable line {line}"),
+        }
+    }
+}
+
+/// A part of a day file the reader skipped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    /// The day file.
+    pub path: PathBuf,
+    pub reason: SkipReason,
+}
+
+/// One day file as read: its decoded lines in order, and what was skipped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Day {
+    /// The day file.
+    pub path: PathBuf,
+    /// The facts of its whole, decodable lines, in file order.
+    pub facts: Vec<Fact>,
+    /// What was skipped, in file order.
+    pub skipped: Vec<Skipped>,
+}
+
+/// The lazy iterator [`read`] returns: one [`Day`] per day file, newest first.
+#[derive(Debug)]
+pub struct Days {
+    /// The day files not read yet, oldest first, so the next is popped from the end.
+    pending: Vec<PathBuf>,
+}
+
+impl Iterator for Days {
+    type Item = Result<Day, JournalError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let path = self.pending.pop()?;
+        Some(read_day(path))
+    }
+}
+
+/// Whether `name` is a day file's: `<YYYY-MM-DD>.jsonl`.
+fn is_day_file(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".jsonl") else {
+        return false;
+    };
+    let bytes = stem.as_bytes();
+    bytes.len() == 10
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// The journal's day files in `dir`, newest first, each read only when the iterator reaches it.
+/// It takes no lock and writes nothing; a missing directory reads as empty.
+pub fn read(dir: &Path) -> Result<Days, JournalError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Days {
+                pending: Vec::new(),
+            });
+        }
+        Err(e) => return Err(io_error("read", dir)(e)),
+    };
+    let mut pending = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(io_error("read", dir))?;
+        if entry.file_name().to_str().is_some_and(is_day_file) {
+            pending.push(entry.path());
+        }
+    }
+    pending.sort();
+    Ok(Days { pending })
+}
+
+/// Reads one day file whole.
+fn read_day(path: PathBuf) -> Result<Day, JournalError> {
+    let bytes = fs::read(&path).map_err(io_error("read", &path))?;
+    let mut day = Day {
+        path,
+        facts: Vec::new(),
+        skipped: Vec::new(),
+    };
+    let mut lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    // `split` yields the bytes after the last `\n` last: empty when the file ends whole.
+    let tail = lines.pop().unwrap_or_default();
+    for (index, line) in lines.into_iter().enumerate() {
+        match std::str::from_utf8(line).ok().map(otlp::decode_line) {
+            Some(Ok(fact)) => day.facts.push(fact),
+            _ => day.skipped.push(Skipped {
+                path: day.path.clone(),
+                reason: SkipReason::Undecodable(index + 1),
+            }),
+        }
+    }
+    if !tail.is_empty() {
+        day.skipped.push(Skipped {
+            path: day.path.clone(),
+            reason: SkipReason::Partial,
+        });
+    }
+    Ok(day)
 }
 
 /// Wraps an I/O error from `action` on `path`.
