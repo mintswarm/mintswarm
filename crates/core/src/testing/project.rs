@@ -2,7 +2,7 @@
 //! code repositories with their work branches, and its tracker.
 
 use mintswarm_domain::hosting::Host;
-use mintswarm_domain::ids::{ProjectId, RepoKey, TrackerKey};
+use mintswarm_domain::ids::{MappingName, ProjectId, RepoKey, TrackerKey};
 use mintswarm_domain::project::{
     CodeRepository, Location, MemoryBackend, MemoryStore, ProjectMode, ProjectParts, ProjectRecord,
     Tracker, TrackerRole,
@@ -54,11 +54,12 @@ pub fn parts(id: &str, repositories: &[(&str, &str)], tracker: &str) -> ProjectP
             field_account: None,
             installation_id: None,
             role: TrackerRole::Tracking,
-            mapping: "default".to_owned(),
+            mapping: MappingName::new("default").expect("a mapping name"),
+            target: None,
         }],
         installations: Vec::new(),
         definitions: location("main", ".mintswarm"),
-        settings: location("mintswarm-settings", ""),
+        settings: Some(location("mintswarm-settings", "")),
         memories: MemoryStore {
             backend: MemoryBackend::GithubBranch,
             host: Host::Github,

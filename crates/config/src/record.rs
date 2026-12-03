@@ -7,8 +7,8 @@
 //! `installation_id` takes its default for a reader that does not allow it.
 
 use mintswarm_domain::hosting::Host;
-use mintswarm_domain::ids::{InstallationId, RepoKey, TrackerKey};
-use mintswarm_domain::project::{Location, MemoryBackend, MemoryStore};
+use mintswarm_domain::ids::{InstallationId, MappingName, RepoKey, TrackerKey};
+use mintswarm_domain::project::{AppRole, Location, MemoryBackend, MemoryStore, TrackerRole};
 use mintswarm_domain::vcs::BranchName;
 use serde_json::{Map, Value};
 
@@ -140,6 +140,71 @@ pub(crate) fn tracker_key(
             format!("is not a tracker key: {}", error.message),
         )
     })
+}
+
+/// `role` of the tracker entry `map` at `path`: `tracking` or `source`, `tracking` when absent.
+pub(crate) fn tracker_role(map: &Map<String, Value>, path: &Path) -> Result<TrackerRole, Error> {
+    let Some(value) = map.get("role") else {
+        return Ok(TrackerRole::Tracking);
+    };
+    let role_path = path.key("role");
+    let role = string(value, &role_path)?;
+    TrackerRole::ALL
+        .iter()
+        .copied()
+        .find(|known| known.as_str() == role)
+        .ok_or_else(|| Error::schema(&role_path, "must be tracking or source"))
+}
+
+/// `mapping` of the tracker entry `map` at `path`, a [`MappingName`]: `default` names it when
+/// absent, and without a default it is required.
+pub(crate) fn mapping_name(
+    map: &Map<String, Value>,
+    path: &Path,
+    default: Option<&str>,
+) -> Result<MappingName, Error> {
+    let mapping_path = path.key("mapping");
+    let name = match (map.get("mapping"), default) {
+        (Some(value), _) => string(value, &mapping_path)?,
+        (None, Some(default)) => default,
+        (None, None) => return Err(Error::schema(&mapping_path, "is missing")),
+    };
+    MappingName::new(name).map_err(|error| {
+        Error::schema(
+            &mapping_path,
+            format!("is not a mapping name: {}", error.message),
+        )
+    })
+}
+
+/// `target` of the tracker entry `map` at `path`, when given: a [`TrackerKey`]. Whether it suits
+/// the tracker's role is checked against the whole record, not here.
+pub(crate) fn optional_target(
+    map: &Map<String, Value>,
+    path: &Path,
+) -> Result<Option<TrackerKey>, Error> {
+    if !map.contains_key("target") {
+        return Ok(None);
+    }
+    tracker_key(map, path, "target").map(Some)
+}
+
+/// `role` of the installation entry `map` at `path`, when given: `bee`, `keeper` or `sign-in`.
+pub(crate) fn optional_app_role(
+    map: &Map<String, Value>,
+    path: &Path,
+) -> Result<Option<AppRole>, Error> {
+    let Some(value) = map.get("role") else {
+        return Ok(None);
+    };
+    let role_path = path.key("role");
+    let role = string(value, &role_path)?;
+    AppRole::ALL
+        .iter()
+        .copied()
+        .find(|known| known.as_str() == role)
+        .map(Some)
+        .ok_or_else(|| Error::schema(&role_path, "must be bee, keeper or sign-in"))
 }
 
 /// A location at `path`: a mapping of `repo` (`owner/name`), `ref` (a valid branch name) and

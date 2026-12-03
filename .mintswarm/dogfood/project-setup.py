@@ -12,10 +12,15 @@ checked in this order:
 
     project           a non-empty string
     repositories      a non-empty list of {repo_key, repo, work_branch}
-    trackers          a non-empty list of {tracker_key, repo}
+    trackers          a non-empty list of {tracker_key, repo, role, mapping, target}
     locations         {definitions, settings}, each {repo, ref, path}
     memories          {backend: github-branch, repo, branch}
     decision_tracker  the tracker_key of one of the trackers
+
+A tracker's role (tracking or source, tracking when absent), mapping (a
+mapping name, default when absent) and target (a tracker key) are optional,
+and are checked in that order after its repo. locations.settings is optional:
+setup proposes it later, and this reader resolves no settings document.
 
 Each mapping's type is checked first, then its keys: any other key is refused
 as `unknown key` at its path, and a value of the wrong type at its own path.
@@ -27,7 +32,13 @@ without whitespace, split by one `/`. A location path is empty or
 `HEAD`, and `git check-ref-format refs/heads/<name>` accepts it. After an
 entry's own checks, a repo key or tracker key already given is refused at the
 entry's key, and a repo already given, compared in ASCII lower case, at its
-repo.
+repo. A mapping name follows the key rule.
+
+After decision_tracker's key, the trackers are checked as a whole: trackers is
+refused when none has the tracking role, decision_tracker when it is not one of
+the trackers and then when it is a source tracker, and then, tracker by
+tracker, trackers[i].target when it is missing on a source tracker, given on a
+tracking tracker, not one of the trackers, or a source tracker.
 
 The work branch is the one of the repository whose remote is the checkout's.
 When the file lists one repository it is that one's, without asking git.
@@ -155,7 +166,7 @@ def non_empty_list(value, path: str) -> list:
 
 
 def valid_key(key: str) -> bool:
-    """Whether KEY is one path component, the rule of repo keys and tracker keys."""
+    """Whether KEY is one path component, the rule of repo keys, tracker keys and mapping names."""
     return key != "" and not key.startswith(".") and "/" not in key and "\0" not in key
 
 
@@ -201,18 +212,32 @@ def check_repo(value, path: str) -> str:
     return repo
 
 
-def check_entries(value, path: str, key: str, what: str, noun: str, branch_keys: tuple) -> list:
+def check_tracker_keys(entry: dict, at: str) -> None:
+    """A tracker entry's optional `role`, `mapping` and `target`, in that order."""
+    if "role" in entry and string(entry["role"], f"{at}.role") not in ("tracking", "source"):
+        raise SetupError(f"{at}.role", "must be tracking or source")
+    if "mapping" in entry:
+        check_key(entry["mapping"], f"{at}.mapping", "mapping name")
+    if "target" in entry:
+        check_key(entry["target"], f"{at}.target", "tracker key")
+
+
+def check_entries(value, path: str, key: str, what: str, noun: str, branch_keys: tuple, tracker: bool = False) -> list:
     """The non-empty list at PATH: each entry a mapping of KEY (a WHAT), `repo` and the
-    branch-valued BRANCH_KEYS, and neither its KEY nor its `repo` (a NOUN) given before."""
+    branch-valued BRANCH_KEYS, with a tracker's optional keys when TRACKER, and neither its
+    KEY nor its `repo` (a NOUN) given before."""
     entries = non_empty_list(value, path)
+    optional = ("role", "mapping", "target") if tracker else ()
     for i, entry in enumerate(entries):
         at = f"{path}[{i}]"
         mapping(entry, at)
-        only_keys(entry, f"{at}.", (key, "repo") + branch_keys)
+        only_keys(entry, f"{at}.", (key, "repo") + branch_keys + optional)
         check_key(field(entry, at, key), f"{at}.{key}", what)
         check_repo(field(entry, at, "repo"), f"{at}.repo")
         for branch in branch_keys:
             check_branch(field(entry, at, branch), f"{at}.{branch}")
+        if tracker:
+            check_tracker_keys(entry, at)
         earlier = entries[:i]
         if any(e[key] == entry[key] for e in earlier):
             raise SetupError(f"{at}.{key}", f"is a {what} already given")
@@ -249,11 +274,14 @@ def load_setup(path: Path = SETUP) -> dict:
         "repository",
         ("work_branch",),
     )
-    trackers = check_entries(field(setup, "", "trackers"), "trackers", "tracker_key", "tracker key", "tracker", ())
+    trackers = check_entries(
+        field(setup, "", "trackers"), "trackers", "tracker_key", "tracker key", "tracker", (), tracker=True
+    )
     locations = mapping(field(setup, "", "locations"), "locations")
     only_keys(locations, "locations.", ("definitions", "settings"))
-    for name in ("definitions", "settings"):
-        check_location(field(locations, "locations", name), f"locations.{name}")
+    check_location(field(locations, "locations", "definitions"), "locations.definitions")
+    if "settings" in locations:
+        check_location(locations["settings"], "locations.settings")
     memories = mapping(field(setup, "", "memories"), "memories")
     only_keys(memories, "memories.", ("backend", "repo", "branch"))
     if string(field(memories, "memories", "backend"), "memories.backend") != "github-branch":
@@ -261,9 +289,33 @@ def load_setup(path: Path = SETUP) -> dict:
     check_repo(field(memories, "memories", "repo"), "memories.repo")
     check_branch(field(memories, "memories", "branch"), "memories.branch")
     decision = check_key(field(setup, "", "decision_tracker"), "decision_tracker", "tracker key")
-    if not any(tracker["tracker_key"] == decision for tracker in trackers):
+    roles = {tracker["tracker_key"]: tracker.get("role", "tracking") for tracker in trackers}
+    if "tracking" not in roles.values():
+        raise SetupError("trackers", "has no tracker with the tracking role")
+    if decision not in roles:
         raise SetupError("decision_tracker", "is not one of the trackers")
+    if roles[decision] == "source":
+        raise SetupError("decision_tracker", "is a source tracker")
+    for i, tracker in enumerate(trackers):
+        check_target(tracker, roles, f"trackers[{i}].target")
     return setup
+
+
+def check_target(tracker: dict, roles: dict, path: str) -> None:
+    """TRACKER's target against its role: a source tracker names a tracking tracker of ROLES,
+    and a tracking tracker names none."""
+    source = tracker.get("role", "tracking") == "source"
+    target = tracker.get("target")
+    if target is None:
+        if source:
+            raise SetupError(path, "is missing on a source tracker")
+        return
+    if not source:
+        raise SetupError(path, "is given on a tracking tracker")
+    if target not in roles:
+        raise SetupError(path, "is not one of the trackers")
+    if roles[target] == "source":
+        raise SetupError(path, "is a source tracker")
 
 
 def origin_repo(directory: Path) -> str:

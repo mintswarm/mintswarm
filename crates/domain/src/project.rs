@@ -3,17 +3,25 @@
 //! hosting App installations they use, a factory definitions location, a factory settings
 //! location, a memory store, a decision tracker, its mode and its weight.
 //!
-//! A [`ProjectRecord`] is built only by [`ProjectRecord::new`], which checks the record's
-//! invariants, so every record held is valid. Whether a location is in tree (§4.5) is derived by
-//! [`ProjectRecord::in_tree`] and never stored. Installation ids are optional throughout, so a
-//! record that names none, such as the dogfood stand-in (§5.7), is a valid record; that every
-//! repository is covered by an installation is checked at the plane, not here.
+//! A [`ProjectDraft`] is built only by [`ProjectDraft::new`], which checks every invariant of the
+//! record but one: that the project names a settings location, which a project's setup file may
+//! omit until setup proposes one (§4). A [`ProjectRecord`] is a draft with a settings location,
+//! built only by [`ProjectRecord::new`] or [`ProjectDraft::into_record`], so every record held is
+//! valid. Whether a location is in tree (§4.5) is derived by [`ProjectRecord::in_tree`] and never
+//! stored. Installation ids are optional throughout, so a record that names none, such as the
+//! dogfood stand-in (§5.7), is a valid record; that every repository is covered by an
+//! installation is checked at the plane, not here.
+//!
+//! Beside the uniqueness checks, a source tracker names the tracking tracker it sends its work
+//! to as its target, a tracking tracker names none, and two installations on one host and
+//! account never hold the same [`AppRole`]. An installation's role is optional until it is made
+//! required.
 
 use std::collections::HashSet;
 use std::fmt;
 
 use crate::hosting::Host;
-use crate::ids::{GitHubUserId, InstallationId, ProjectId, RepoKey, TrackerKey};
+use crate::ids::{GitHubUserId, InstallationId, MappingName, ProjectId, RepoKey, TrackerKey};
 use crate::job::named_enum;
 use crate::setup::ProjectSetup;
 use crate::tracker::Login;
@@ -48,6 +56,20 @@ named_enum! {
         Tracking => "tracking",
         /// The factory reads work from it and never writes to it.
         Source => "source",
+    }
+}
+
+named_enum! {
+    /// The part a hosting App plays for a project, by which settings name it (design #900 §5.3):
+    /// the project record resolves a role to the App installed for it, so settings never name a
+    /// deployment's App slug.
+    pub enum AppRole {
+        /// The App the factory's stage work is done as.
+        Bee => "bee",
+        /// The App that approves and merges.
+        Keeper => "keeper",
+        /// The App people sign in to the plane with.
+        SignIn => "sign-in",
     }
 }
 
@@ -101,8 +123,10 @@ pub struct Tracker {
     pub installation_id: Option<InstallationId>,
     /// Whether the factory tracks work on the tracker or only reads it.
     pub role: TrackerRole,
-    /// The name of the mapping the tracker uses, opaque here.
-    pub mapping: String,
+    /// The name of the tracker mapping the tracker uses.
+    pub mapping: MappingName,
+    /// The tracking tracker a source tracker sends its work to; `None` on a tracking tracker.
+    pub target: Option<TrackerKey>,
 }
 
 /// A hosting App installation the project's repositories, trackers or locations use (§4.4). It
@@ -115,6 +139,9 @@ pub struct Installation {
     pub id: InstallationId,
     /// The account the App is installed on.
     pub account: Login,
+    /// The part the App plays for the project, when one is named; an installation without a
+    /// role resolves no App role.
+    pub role: Option<AppRole>,
 }
 
 /// Where a project keeps one kind of its content (§4.5): a repository, a ref and a path. The
@@ -149,7 +176,7 @@ pub struct MemoryStore {
     pub installation_id: Option<InstallationId>,
 }
 
-/// The parts a [`ProjectRecord`] is built from, unchecked.
+/// The parts a [`ProjectDraft`] or a [`ProjectRecord`] is built from, unchecked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectParts {
     /// The project's id, unique in the plane.
@@ -170,17 +197,18 @@ pub struct ProjectParts {
     pub installations: Vec<Installation>,
     /// Where the factory definitions are kept.
     pub definitions: Location,
-    /// Where the factory settings are kept.
-    pub settings: Location,
+    /// Where the factory settings are kept, when the project names it; a record needs one.
+    pub settings: Option<Location>,
     /// Where the memories are kept.
     pub memories: MemoryStore,
     /// The tracker every Decision issue is filed on, one of `trackers` with the tracking role.
     pub decision_tracker: TrackerKey,
 }
 
-/// A project (§4): its parts, checked. The fields are private, so every record held is valid.
+/// A project's parts, checked against every invariant of a [`ProjectRecord`] but the required
+/// settings location. The fields are private, so every draft held is valid.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectRecord {
+pub struct ProjectDraft {
     id: ProjectId,
     name: String,
     owner: Option<Owner>,
@@ -190,9 +218,17 @@ pub struct ProjectRecord {
     trackers: Vec<Tracker>,
     installations: Vec<Installation>,
     definitions: Location,
-    settings: Location,
+    settings: Option<Location>,
     memories: MemoryStore,
     decision_tracker: TrackerKey,
+}
+
+/// A project (§4): a [`ProjectDraft`] with its settings location. The fields are private, so
+/// every record held is valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectRecord {
+    draft: ProjectDraft,
+    settings: Location,
 }
 
 /// Why a project record is refused.
@@ -224,6 +260,29 @@ pub enum ProjectRecordError {
     UnknownDecisionTracker(TrackerKey),
     /// The decision tracker is a source tracker, which is never written.
     SourceDecisionTracker(TrackerKey),
+    /// A source tracker names no target.
+    SourceWithoutTarget(TrackerKey),
+    /// A tracking tracker names a target.
+    TargetOnTracking {
+        /// The tracking tracker.
+        tracker: TrackerKey,
+        /// The target it names.
+        target: TrackerKey,
+    },
+    /// A source tracker's target is not one of the record's trackers.
+    UnknownTarget {
+        /// The source tracker.
+        tracker: TrackerKey,
+        /// The target it names.
+        target: TrackerKey,
+    },
+    /// A source tracker's target is a source tracker.
+    TargetIsSource {
+        /// The source tracker.
+        tracker: TrackerKey,
+        /// The target it names.
+        target: TrackerKey,
+    },
     /// An installation id is named that is not among the record's installations for its host.
     UnknownInstallation {
         /// The host.
@@ -238,6 +297,16 @@ pub enum ProjectRecordError {
         /// The installation id.
         id: InstallationId,
     },
+    /// Two installations on this host and account, compared in ASCII lower case, hold this App
+    /// role.
+    DuplicateRoleInstallation {
+        /// The host.
+        host: Host,
+        /// The account, as the second installation gives it.
+        account: Login,
+        /// The role.
+        role: AppRole,
+    },
     /// The weight is not positive.
     NonPositiveWeight(i32),
     /// A location's ref is not a valid branch name.
@@ -247,6 +316,8 @@ pub enum ProjectRecordError {
     /// A location's path is neither empty nor a relative `/`-separated path with no empty, `.`
     /// or `..` segment.
     InvalidLocationPath(String),
+    /// The project names no settings location, which a record needs.
+    SettingsLocationMissing,
 }
 
 impl fmt::Display for ProjectRecordError {
@@ -290,6 +361,31 @@ impl fmt::Display for ProjectRecordError {
                 "the decision tracker {key:?} is a source tracker",
                 key = key.as_str()
             ),
+            Self::SourceWithoutTarget(key) => write!(
+                f,
+                "the source tracker {key:?} names no target tracker",
+                key = key.as_str()
+            ),
+            Self::TargetOnTracking { tracker, target } => write!(
+                f,
+                "the tracking tracker {tracker:?} names the target {target:?}, which only a source \
+                 tracker names",
+                tracker = tracker.as_str(),
+                target = target.as_str()
+            ),
+            Self::UnknownTarget { tracker, target } => write!(
+                f,
+                "the target {target:?} of the source tracker {tracker:?} is not a tracker of the \
+                 project",
+                tracker = tracker.as_str(),
+                target = target.as_str()
+            ),
+            Self::TargetIsSource { tracker, target } => write!(
+                f,
+                "the target {target:?} of the source tracker {tracker:?} is a source tracker",
+                tracker = tracker.as_str(),
+                target = target.as_str()
+            ),
             Self::UnknownInstallation { host, id } => write!(
                 f,
                 "the {host} installation {id} is not among the project's installations",
@@ -302,6 +398,16 @@ impl fmt::Display for ProjectRecordError {
                 host = host.name(),
                 id = id.0
             ),
+            Self::DuplicateRoleInstallation {
+                host,
+                account,
+                role,
+            } => write!(
+                f,
+                "two {host} installations on the account {account:?} hold the App role {role}",
+                host = host.name(),
+                account = account.0
+            ),
             Self::NonPositiveWeight(weight) => {
                 write!(f, "the weight {weight} is not positive")
             }
@@ -313,6 +419,9 @@ impl fmt::Display for ProjectRecordError {
             }
             Self::InvalidLocationPath(path) => {
                 write!(f, "the location path {path:?} is not a relative path")
+            }
+            Self::SettingsLocationMissing => {
+                f.write_str("the project names no settings location (`locations.settings`)")
             }
         }
     }
@@ -334,18 +443,22 @@ fn folded(locator: &str) -> String {
     locator.to_ascii_lowercase()
 }
 
-impl ProjectRecord {
-    /// The record `parts` make, once every invariant holds. It is refused when two repositories
-    /// share a repo key, two trackers share a tracker key, two repositories share a host and
-    /// locator, two trackers share a kind and locator, there is no tracker, no tracker has the
-    /// tracking role, the decision tracker is not a tracker or is a source tracker, an installation
-    /// id is named that is not among the installations for its host, two installations share a host
-    /// and id, the weight is not positive, a location's ref or the memory branch is not a valid
-    /// branch name, or a location's path is not a relative path. These are checked in that order,
-    /// and the first that fails is the error.
+impl ProjectDraft {
+    /// The draft `parts` make, once every invariant of a record but the settings location holds.
+    /// It is refused when two repositories share a repo key, two trackers share a tracker key,
+    /// two repositories share a host and locator, two trackers share a kind and locator, there is
+    /// no tracker, no tracker has the tracking role, the decision tracker is not a tracker or is a
+    /// source tracker, a source tracker names no target, a tracking tracker names one, a target is
+    /// not a tracker or is a source tracker, an installation id is named that is not among the
+    /// installations for its host, two installations share a host and id, two installations on one
+    /// host and account (compared in ASCII lower case) hold the same App role, the weight is not
+    /// positive, a location's ref or the memory branch is not a valid branch name, or a location's
+    /// path is not a relative path. These are checked in that order, the targets tracker by
+    /// tracker, and the first that fails is the error. The settings location takes part in the
+    /// installation, ref and path checks when the parts name one.
     ///
     /// A location's repository is not checked against the code repositories or the trackers: it
-    /// may be any repository.
+    /// may be any repository. Installations without a role are never compared by role.
     pub fn new(parts: ProjectParts) -> Result<Self, ProjectRecordError> {
         let mut repo_keys = HashSet::new();
         for repository in &parts.repositories {
@@ -408,6 +521,9 @@ impl ProjectRecord {
             }
             Some(_) => {}
         }
+        for tracker in &parts.trackers {
+            check_target(tracker, &parts.trackers)?;
+        }
         let known: HashSet<(Host, &InstallationId)> = parts
             .installations
             .iter()
@@ -423,11 +539,14 @@ impl ProjectRecord {
                     .iter()
                     .map(|tracker| (tracker.kind, &tracker.installation_id)),
             )
-            .chain([
-                (parts.definitions.host, &parts.definitions.installation_id),
-                (parts.settings.host, &parts.settings.installation_id),
-                (parts.memories.host, &parts.memories.installation_id),
-            ]);
+            .chain([(parts.definitions.host, &parts.definitions.installation_id)])
+            .chain(
+                parts
+                    .settings
+                    .iter()
+                    .map(|settings| (settings.host, &settings.installation_id)),
+            )
+            .chain([(parts.memories.host, &parts.memories.installation_id)]);
         for (host, id) in named {
             if let Some(id) = id
                 && !known.contains(&(host, id))
@@ -447,10 +566,23 @@ impl ProjectRecord {
                 });
             }
         }
+        let mut roles = HashSet::new();
+        for installation in &parts.installations {
+            if let Some(role) = installation.role
+                && !roles.insert((installation.host, folded(&installation.account.0), role))
+            {
+                return Err(ProjectRecordError::DuplicateRoleInstallation {
+                    host: installation.host,
+                    account: installation.account.clone(),
+                    role,
+                });
+            }
+        }
         if parts.weight <= 0 {
             return Err(ProjectRecordError::NonPositiveWeight(parts.weight));
         }
-        for location in [&parts.definitions, &parts.settings] {
+        let locations = || std::iter::once(&parts.definitions).chain(parts.settings.iter());
+        for location in locations() {
             if !BranchName::is_valid(&location.git_ref.0) {
                 return Err(ProjectRecordError::InvalidLocationRef(
                     location.git_ref.0.clone(),
@@ -462,7 +594,7 @@ impl ProjectRecord {
                 parts.memories.branch.0.clone(),
             ));
         }
-        for location in [&parts.definitions, &parts.settings] {
+        for location in locations() {
             if !is_location_path(&location.path) {
                 return Err(ProjectRecordError::InvalidLocationPath(
                     location.path.clone(),
@@ -482,6 +614,19 @@ impl ProjectRecord {
             settings: parts.settings,
             memories: parts.memories,
             decision_tracker: parts.decision_tracker,
+        })
+    }
+
+    /// The record this draft makes, once it names a settings location; refused with
+    /// [`ProjectRecordError::SettingsLocationMissing`] when it names none.
+    pub fn into_record(mut self) -> Result<ProjectRecord, ProjectRecordError> {
+        let settings = self
+            .settings
+            .take()
+            .ok_or(ProjectRecordError::SettingsLocationMissing)?;
+        Ok(ProjectRecord {
+            draft: self,
+            settings,
         })
     }
 
@@ -530,9 +675,9 @@ impl ProjectRecord {
         &self.definitions
     }
 
-    /// Where the factory settings are kept.
-    pub fn settings(&self) -> &Location {
-        &self.settings
+    /// Where the factory settings are kept, when the project names it.
+    pub fn settings(&self) -> Option<&Location> {
+        self.settings.as_ref()
     }
 
     /// Where the memories are kept.
@@ -565,5 +710,121 @@ impl ProjectRecord {
                 && folded(&repository.repository) == locator
                 && repository.setup.work_branch == location.git_ref
         })
+    }
+}
+
+/// Whether `tracker`'s target suits its role among `trackers`: a source tracker names a target
+/// that is a tracking tracker of the project, and a tracking tracker names none.
+fn check_target(tracker: &Tracker, trackers: &[Tracker]) -> Result<(), ProjectRecordError> {
+    let key = || tracker.tracker_key.clone();
+    match (tracker.role, &tracker.target) {
+        (TrackerRole::Source, None) => Err(ProjectRecordError::SourceWithoutTarget(key())),
+        (TrackerRole::Tracking, Some(target)) => Err(ProjectRecordError::TargetOnTracking {
+            tracker: key(),
+            target: target.clone(),
+        }),
+        (TrackerRole::Tracking, None) => Ok(()),
+        (TrackerRole::Source, Some(target)) => {
+            match trackers
+                .iter()
+                .find(|candidate| &candidate.tracker_key == target)
+            {
+                None => Err(ProjectRecordError::UnknownTarget {
+                    tracker: key(),
+                    target: target.clone(),
+                }),
+                Some(candidate) if candidate.role == TrackerRole::Source => {
+                    Err(ProjectRecordError::TargetIsSource {
+                        tracker: key(),
+                        target: target.clone(),
+                    })
+                }
+                Some(_) => Ok(()),
+            }
+        }
+    }
+}
+
+impl ProjectRecord {
+    /// The record `parts` make: the draft [`ProjectDraft::new`] checks, then
+    /// [`ProjectDraft::into_record`], so every invariant the draft checks is checked in its order,
+    /// and a record without a settings location is refused last with
+    /// [`ProjectRecordError::SettingsLocationMissing`].
+    pub fn new(parts: ProjectParts) -> Result<Self, ProjectRecordError> {
+        ProjectDraft::new(parts)?.into_record()
+    }
+
+    /// The project's id.
+    pub fn id(&self) -> &ProjectId {
+        self.draft.id()
+    }
+
+    /// The project's display name.
+    pub fn name(&self) -> &str {
+        self.draft.name()
+    }
+
+    /// The principal that answers for the project, when one is named.
+    pub fn owner(&self) -> Option<&Owner> {
+        self.draft.owner()
+    }
+
+    /// How far the factory runs the project.
+    pub fn mode(&self) -> ProjectMode {
+        self.draft.mode()
+    }
+
+    /// The project's share of the work, positive.
+    pub fn weight(&self) -> i32 {
+        self.draft.weight()
+    }
+
+    /// The project's code repositories, in the order given.
+    pub fn repositories(&self) -> &[CodeRepository] {
+        self.draft.repositories()
+    }
+
+    /// The project's trackers, in the order given; at least one has the tracking role.
+    pub fn trackers(&self) -> &[Tracker] {
+        self.draft.trackers()
+    }
+
+    /// The installations the repositories, trackers and locations name.
+    pub fn installations(&self) -> &[Installation] {
+        self.draft.installations()
+    }
+
+    /// Where the factory definitions are kept.
+    pub fn definitions(&self) -> &Location {
+        self.draft.definitions()
+    }
+
+    /// Where the factory settings are kept.
+    pub fn settings(&self) -> &Location {
+        &self.settings
+    }
+
+    /// Where the memories are kept.
+    pub fn memories(&self) -> &MemoryStore {
+        self.draft.memories()
+    }
+
+    /// The tracker every Decision issue is filed on; always one of [`trackers`](Self::trackers),
+    /// with the tracking role.
+    pub fn decision_tracker(&self) -> &TrackerKey {
+        self.draft.decision_tracker()
+    }
+
+    /// The work branch of the repository keyed `repo_key`, or `None` when the project has no
+    /// such repository.
+    pub fn work_branch(&self, repo_key: &RepoKey) -> Option<&BranchName> {
+        self.draft.work_branch(repo_key)
+    }
+
+    /// Whether `location` is in tree (§4.5): its repository is one of the project's code
+    /// repositories, by host and locator compared in ASCII lower case, and its ref is that
+    /// repository's work branch.
+    pub fn in_tree(&self, location: &Location) -> bool {
+        self.draft.in_tree(location)
     }
 }

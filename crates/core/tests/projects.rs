@@ -20,7 +20,11 @@ fn widgets() -> ProjectRecord {
         &[("acme/widgets", "main"), ("acme/widgets-cli", "trunk")],
         "acme/issues",
     );
-    parts.settings.repository = "acme/settings".to_owned();
+    parts
+        .settings
+        .as_mut()
+        .expect("a settings location")
+        .repository = "acme/settings".to_owned();
     parts.memories.repository = "acme/memories".to_owned();
     ProjectRecord::new(parts).expect("a valid record")
 }
@@ -95,7 +99,11 @@ fn one_project_may_name_a_repository_in_several_roles() {
 fn two_projects_naming_one_repository_are_refused_naming_both() {
     let shared_code = record("gadgets", &[("Acme/Widgets", "main")], "acme/gadgets");
     let mut location = parts("gizmos", &[("acme/gizmos", "main")], "acme/gizmos");
-    location.settings.repository = "acme/widgets-cli".to_owned();
+    location
+        .settings
+        .as_mut()
+        .expect("a settings location")
+        .repository = "acme/widgets-cli".to_owned();
     let shared_location = ProjectRecord::new(location).expect("a valid record");
     for (other, repository) in [
         (shared_code, "Acme/Widgets"),

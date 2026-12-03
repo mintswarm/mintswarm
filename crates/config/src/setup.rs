@@ -6,20 +6,22 @@
 //! caller finds and reads the file; this module parses its text.
 //!
 //! Both readers walk the document in one fixed order and check the record's invariants
-//! themselves, so that every refusal names an exact key path. [`ProjectRecord::new`] then runs
-//! as a final guard.
+//! themselves, so that every refusal names an exact key path. [`ProjectDraft::new`] then runs
+//! as a final guard. The file may omit the settings location until setup proposes one (§4), so
+//! it loads as a [`ProjectDraft`]; [`ProjectDraft::into_record`] makes the record once it names
+//! one.
 
 use mintswarm_domain::hosting::Host;
-use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::ids::{ProjectId, TrackerKey};
 use mintswarm_domain::project::{
-    CodeRepository, Location, ProjectMode, ProjectParts, ProjectRecord, Tracker, TrackerRole,
+    CodeRepository, Location, ProjectDraft, ProjectMode, ProjectParts, Tracker, TrackerRole,
 };
 use mintswarm_domain::setup::ProjectSetup;
 use serde_json::Value;
 
 use crate::record::{
-    branch, field, location, mapping, memories, only_keys, owner_and_name, repo_key, string,
-    tracker_key,
+    branch, field, location, mapping, mapping_name, memories, only_keys, optional_target,
+    owner_and_name, repo_key, string, tracker_key, tracker_role,
 };
 use crate::{Error, Path, parse_yaml};
 
@@ -33,7 +35,10 @@ const ROOT_KEYS: &[&str] = &[
     "decision_tracker",
 ];
 
-/// Parse and validate a project setup file, and build the project record it describes.
+/// The mapping a tracker entry names when it gives none.
+const DEFAULT_MAPPING: &str = "default";
+
+/// Parse and validate a project setup file, and build the project draft it describes.
 ///
 /// The document is a mapping with six keys, each required, checked in this order:
 ///
@@ -42,10 +47,12 @@ const ROOT_KEYS: &[&str] = &[
 ///   (`owner/name`) and `work_branch` (a valid branch name). A repo key or a `repo` already
 ///   given, the latter compared in ASCII lower case, is refused at the later entry.
 /// - `trackers`: a non-empty list of mappings with `tracker_key` (a [`TrackerKey`](mintswarm_domain::ids::TrackerKey)) and `repo`
-///   (`owner/name`), with duplicates refused as for repositories.
-/// - `locations`: a mapping with `definitions` and `settings`, each a mapping with `repo`
-///   (`owner/name`), `ref` (a valid branch name) and `path` (empty, or `/`-separated segments
-///   none of which is empty, `.` or `..`).
+///   (`owner/name`), both required, then `role` (`tracking` or `source`, `tracking` when
+///   absent), `mapping` (a [`MappingName`](mintswarm_domain::ids::MappingName), `default` when absent) and `target` (a
+///   tracker key, optional), checked in that order, with duplicates refused as for repositories.
+/// - `locations`: a mapping with `definitions`, required, and `settings`, optional, each a
+///   mapping with `repo` (`owner/name`), `ref` (a valid branch name) and `path` (empty, or
+///   `/`-separated segments none of which is empty, `.` or `..`).
 /// - `memories`: a mapping with `backend` (`github-branch`), `repo` (`owner/name`) and `branch`
 ///   (a valid branch name).
 /// - `decision_tracker`: the tracker key of one of `trackers`.
@@ -53,11 +60,21 @@ const ROOT_KEYS: &[&str] = &[
 /// Each mapping's type is checked first, then its keys, and any other key is refused with
 /// `unknown key` at its path. A value of the wrong type is refused at its own path.
 ///
-/// The file names none of the record's other fields, and these are filled in. They are dogfood
+/// After `decision_tracker`'s key, the trackers are checked as a whole, in this order: `trackers`
+/// is refused when none has the tracking role; `decision_tracker` when it is not one of the
+/// trackers, then when it is a source tracker; and then, tracker by tracker, `trackers[i].target`
+/// when it is missing on a source tracker, given on a tracking tracker, not one of the trackers,
+/// or a source tracker.
+///
+/// A file without `locations.settings` loads as a draft without a settings location, which
+/// [`ProjectDraft::into_record`] refuses with
+/// [`SettingsLocationMissing`](mintswarm_domain::project::ProjectRecordError::SettingsLocationMissing).
+///
+/// The file names none of the draft's other fields, and these are filled in. They are dogfood
 /// fill-ins, not settings, and the plane's own project records must not take them from here: no
-/// owner, mode [`ProjectMode::Owned`], weight 1, every host [`Host::Github`], every tracker
-/// [`TrackerRole::Tracking`] with mapping `default` and no field account, and no installations.
-pub fn load_project_setup(text: &str) -> Result<ProjectRecord, Error> {
+/// owner, mode [`ProjectMode::Owned`], weight 1, every host [`Host::Github`], no field account on
+/// any tracker, and no installations.
+pub fn load_project_setup(text: &str) -> Result<ProjectDraft, Error> {
     let value = parse_yaml(text)?;
     let root = Path::root();
     let map = value
@@ -86,14 +103,40 @@ pub fn load_project_setup(text: &str) -> Result<ProjectRecord, Error> {
 
     let decision_path = root.key("decision_tracker");
     let decision_tracker = tracker_key(map, &root, "decision_tracker")?;
-    if !trackers
+    if trackers
         .iter()
-        .any(|tracker| tracker.tracker_key == decision_tracker)
+        .all(|tracker| tracker.role != TrackerRole::Tracking)
     {
-        return Err(Error::schema(&decision_path, "is not one of the trackers"));
+        return Err(Error::schema(
+            &root.key("trackers"),
+            "has no tracker with the tracking role",
+        ));
+    }
+    match role_of(&trackers, &decision_tracker) {
+        None => return Err(Error::schema(&decision_path, "is not one of the trackers")),
+        Some(TrackerRole::Source) => {
+            return Err(Error::schema(&decision_path, "is a source tracker"));
+        }
+        Some(TrackerRole::Tracking) => {}
+    }
+    for (i, tracker) in trackers.iter().enumerate() {
+        let target_path = root.key("trackers").index(i).key("target");
+        let refusal = match (tracker.role, &tracker.target) {
+            (TrackerRole::Source, None) => Some("is missing on a source tracker"),
+            (TrackerRole::Tracking, Some(_)) => Some("is given on a tracking tracker"),
+            (TrackerRole::Tracking, None) => None,
+            (TrackerRole::Source, Some(target)) => match role_of(&trackers, target) {
+                None => Some("is not one of the trackers"),
+                Some(TrackerRole::Source) => Some("is a source tracker"),
+                Some(TrackerRole::Tracking) => None,
+            },
+        };
+        if let Some(refusal) = refusal {
+            return Err(Error::schema(&target_path, refusal));
+        }
     }
 
-    ProjectRecord::new(ProjectParts {
+    ProjectDraft::new(ProjectParts {
         id: ProjectId(project.to_owned()),
         name: project.to_owned(),
         owner: None,
@@ -149,11 +192,18 @@ fn trackers(value: &Value, path: &Path) -> Result<Vec<Tracker>, Error> {
     for (i, entry) in list(value, path)?.iter().enumerate() {
         let entry_path = path.index(i);
         let map = mapping(entry, &entry_path)?;
-        only_keys(map, &entry_path, &["tracker_key", "repo"])?;
+        only_keys(
+            map,
+            &entry_path,
+            &["tracker_key", "repo", "role", "mapping", "target"],
+        )?;
         let key_path = entry_path.key("tracker_key");
         let tracker_key = tracker_key(map, &entry_path, "tracker_key")?;
         let repo_path = entry_path.key("repo");
         let repo = owner_and_name(field(map, &entry_path, "repo")?, &repo_path)?;
+        let role = tracker_role(map, &entry_path)?;
+        let mapping = mapping_name(map, &entry_path, Some(DEFAULT_MAPPING))?;
+        let target = optional_target(map, &entry_path)?;
         if trackers.iter().any(|seen| seen.tracker_key == tracker_key) {
             return Err(Error::schema(&key_path, "is a tracker key already given"));
         }
@@ -163,21 +213,30 @@ fn trackers(value: &Value, path: &Path) -> Result<Vec<Tracker>, Error> {
         {
             return Err(Error::schema(&repo_path, "is a tracker already given"));
         }
-        // Dogfood fill-ins: every tracker tracks work and uses the default mapping.
+        // Dogfood fill-ins: no tracker names a field account or an installation.
         trackers.push(Tracker {
             tracker_key,
             kind: Host::Github,
             locator: repo,
             field_account: None,
             installation_id: None,
-            role: TrackerRole::Tracking,
-            mapping: "default".to_owned(),
+            role,
+            mapping,
+            target,
         });
     }
     Ok(trackers)
 }
 
-fn locations(value: &Value, path: &Path) -> Result<(Location, Location), Error> {
+/// The role of the tracker keyed `key` among `trackers`, or `None` when none has that key.
+fn role_of(trackers: &[Tracker], key: &TrackerKey) -> Option<TrackerRole> {
+    trackers
+        .iter()
+        .find(|tracker| &tracker.tracker_key == key)
+        .map(|tracker| tracker.role)
+}
+
+fn locations(value: &Value, path: &Path) -> Result<(Location, Option<Location>), Error> {
     let map = mapping(value, path)?;
     only_keys(map, path, &["definitions", "settings"])?;
     let definitions = location(
@@ -185,11 +244,10 @@ fn locations(value: &Value, path: &Path) -> Result<(Location, Location), Error> 
         &path.key("definitions"),
         LOCATION_KEYS,
     )?;
-    let settings = location(
-        field(map, path, "settings")?,
-        &path.key("settings"),
-        LOCATION_KEYS,
-    )?;
+    let settings = map
+        .get("settings")
+        .map(|value| location(value, &path.key("settings"), LOCATION_KEYS))
+        .transpose()?;
     Ok((definitions, settings))
 }
 

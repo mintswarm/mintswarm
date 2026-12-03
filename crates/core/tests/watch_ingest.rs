@@ -383,7 +383,11 @@ async fn follow_head_returns_a_recreated_error() {
 /// location on `acme/settings`, which is neither.
 fn widgets() -> ProjectRecord {
     let mut parts = parts("widgets", &[("acme/widgets", "main")], "acme/issues");
-    parts.settings.repository = "acme/settings".to_owned();
+    parts
+        .settings
+        .as_mut()
+        .expect("a settings location")
+        .repository = "acme/settings".to_owned();
     ProjectRecord::new(parts).expect("a valid record")
 }
 

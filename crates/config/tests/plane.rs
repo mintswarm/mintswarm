@@ -16,9 +16,11 @@ use mintswarm_config::{
     GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL,
     PlaneConfig, QueueSettings, load_plane_config,
 };
-use mintswarm_domain::ids::{GitHubUserId, InstallationId, ProjectId, RepoKey, TrackerKey};
+use mintswarm_domain::ids::{
+    GitHubUserId, InstallationId, MappingName, ProjectId, RepoKey, TrackerKey,
+};
 use mintswarm_domain::project::{
-    CodeRepository, Installation, Location, MemoryBackend, MemoryStore, Owner, OwnerKind,
+    AppRole, CodeRepository, Installation, Location, MemoryBackend, MemoryStore, Owner, OwnerKind,
     ProjectMode, ProjectParts, ProjectRecord, ProjectRecordError, Tracker, TrackerRole,
 };
 use mintswarm_domain::setup::{ProjectSetup, SetupError};
@@ -64,6 +66,7 @@ projects:
         repo: acme/upstream
         role: source
         mapping: upstream
+        target: mintswarm--mintswarm
     locations:
       definitions:
         repo: mintswarm/mintswarm
@@ -240,7 +243,8 @@ fn full_document_loads() {
                 field_account: Some(Login("mintswarm".to_owned())),
                 installation_id: Some(InstallationId(4242)),
                 role: TrackerRole::Tracking,
-                mapping: "default".to_owned(),
+                mapping: MappingName::new("default").expect("a name"),
+                target: None,
             },
             Tracker {
                 tracker_key: TrackerKey::new("upstream").expect("a key"),
@@ -249,16 +253,23 @@ fn full_document_loads() {
                 field_account: None,
                 installation_id: None,
                 role: TrackerRole::Source,
-                mapping: "upstream".to_owned(),
+                mapping: MappingName::new("upstream").expect("a name"),
+                target: Some(TrackerKey::new("mintswarm--mintswarm").expect("a key")),
             },
         ],
         installations: vec![Installation {
             host: Host::Github,
             id: InstallationId(4242),
             account: Login("mintswarm".to_owned()),
+            role: None,
         }],
         definitions: location("mintswarm/mintswarm", "master", ".mintswarm", Some(4242)),
-        settings: location("mintswarm/mintswarm", "mintswarm-settings", "", Some(4242)),
+        settings: Some(location(
+            "mintswarm/mintswarm",
+            "mintswarm-settings",
+            "",
+            Some(4242),
+        )),
         memories: MemoryStore {
             backend: MemoryBackend::GithubBranch,
             host: Host::Github,
@@ -893,4 +904,75 @@ fn the_url_and_password_are_never_shown() {
     let result = load_plane_config(MINIMAL, env(&both));
     assert!(result.is_err());
     assert_hidden(&result, "with both forms set");
+}
+
+#[test]
+fn an_installation_without_a_role_has_none() {
+    let config = load(&entry(
+        "    installations:\n      - installation_id: 1\n        account: o\n      - installation_id: 2\n        account: o\n",
+    ))
+    .expect("loads");
+    let installations = config.projects[0].installations();
+    assert_eq!(installations.len(), 2);
+    assert!(
+        installations
+            .iter()
+            .all(|installation| installation.role.is_none())
+    );
+}
+
+#[test]
+fn an_installation_takes_its_role() {
+    let config = load(&entry(
+        "    installations:\n      - installation_id: 1\n        account: o\n        role: keeper\n",
+    ))
+    .expect("loads");
+    assert_eq!(
+        config.projects[0].installations()[0].role,
+        Some(AppRole::Keeper)
+    );
+    let error = schema_error_at(
+        load(&entry(
+            "    installations:\n      - installation_id: 1\n        account: o\n        role: admin\n",
+        )),
+        "projects[0].installations[0].role",
+    );
+    assert_eq!(error.message(), "must be bee, keeper or sign-in");
+}
+
+/// [`entry`] with a second tracker, a source on `o/up`, whose entry ends with `extra`.
+fn with_source(extra: &str) -> String {
+    entry("").replace(
+        "        mapping: default\n",
+        &format!(
+            "        mapping: default\n      - tracker_key: up\n        repo: o/up\n        role: source\n        mapping: default\n{extra}"
+        ),
+    )
+}
+
+#[test]
+fn a_source_tracker_takes_its_target() {
+    let config = load(&with_source("        target: n\n")).expect("loads");
+    let source = &config.projects[0].trackers()[1];
+    assert_eq!(source.role, TrackerRole::Source);
+    assert_eq!(source.target, Some(TrackerKey::new("n").expect("a key")));
+    schema_error_at(
+        load(&with_source("        target: .n\n")),
+        "projects[0].trackers[1].target",
+    );
+    let error = schema_error_at(load(&with_source("")), "projects[0]");
+    assert_eq!(
+        error.message(),
+        ProjectRecordError::SourceWithoutTarget(TrackerKey::new("up").expect("a key")).to_string()
+    );
+}
+
+#[test]
+fn a_mapping_that_is_not_a_mapping_name_is_refused() {
+    let text = entry("").replace("        mapping: default\n", "        mapping: a/b\n");
+    let error = schema_error_at(load(&text), "projects[0].trackers[0].mapping");
+    assert!(
+        error.message().starts_with("is not a mapping name"),
+        "{error}"
+    );
 }

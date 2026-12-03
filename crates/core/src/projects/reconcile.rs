@@ -8,7 +8,7 @@ use std::collections::btree_map::Entry;
 use deadpool_postgres::Pool;
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{InstallationId, ProjectId};
-use mintswarm_domain::project::{ProjectMode, ProjectRecord};
+use mintswarm_domain::project::{AppRole, ProjectMode, ProjectRecord};
 use mintswarm_domain::tracker::Login;
 use tokio_postgres::Transaction;
 use tokio_postgres::types::ToSql;
@@ -58,12 +58,46 @@ pub enum ReconcileError {
         /// The project that gives it second.
         second_project: ProjectId,
     },
+    /// Two of the file's projects give one installation two App roles, absence counting as a
+    /// role.
+    #[error(
+        "the projects of mintswarm.yaml cannot be reconciled: the {host} installation {id} has \
+         {first} in project {first_project:?} and {second} in project {second_project:?}",
+        host = host.name(),
+        id = id.0,
+        first = role_text(*first),
+        second = role_text(*second),
+        first_project = first_project.0,
+        second_project = second_project.0
+    )]
+    InstallationRole {
+        /// The installation's host.
+        host: Host,
+        /// The installation's id.
+        id: InstallationId,
+        /// The role the first project gives it, if any.
+        first: Option<AppRole>,
+        /// The project that gives it first.
+        first_project: ProjectId,
+        /// The role the second project gives it, if any.
+        second: Option<AppRole>,
+        /// The project that gives it second.
+        second_project: ProjectId,
+    },
     /// No connection could be taken from the pool.
     #[error("the projects of mintswarm.yaml could not be reconciled: no database connection")]
     Pool(#[source] deadpool_postgres::PoolError),
     /// Postgres or its client failed.
     #[error("the projects of mintswarm.yaml could not be reconciled: the database failed")]
     Postgres(#[source] tokio_postgres::Error),
+}
+
+/// An installation's role as [`ReconcileError::InstallationRole`] names it.
+fn role_text(role: Option<AppRole>) -> String {
+    match role {
+        Some(role) => format!("the App role {role}"),
+        None => "no App role".to_owned(),
+    }
 }
 
 impl From<tokio_postgres::Error> for ReconcileError {
@@ -76,9 +110,10 @@ impl From<tokio_postgres::Error> for ReconcileError {
 ///
 /// Before writing anything it refuses two records that name one repository in any roles, as
 /// [`ProjectRoutes::new`] does, a record that names a repository a stored project outside
-/// `records` names, in any role, and two records that give one installation different accounts;
-/// each error names both projects. It then upserts `installations` by host and id, a stored
-/// account taking the file's. A project with no row is inserted as [`ProjectMode::Observed`]; a
+/// `records` names, in any role, two records that give one installation different accounts, and
+/// two that give it different App roles, a role given in one and absent in the other counting as
+/// different; each error names both projects. It then upserts `installations` by host and id, a
+/// stored account and role taking the file's, and writes the row only when either differs. A project with no row is inserted as [`ProjectMode::Observed`]; a
 /// stored project's mode is never changed. Its name, owner, weight and decision tracker are
 /// updated only when they differ, and its repositories by repo key, trackers by tracker key and
 /// locations by kind are inserted, updated and deleted only where they differ; an updated child
@@ -95,14 +130,17 @@ pub async fn reconcile(
     let mut client = pool.get().await.map_err(ReconcileError::Pool)?;
     let transaction = client.transaction().await?;
     refuse_stored(&transaction, records, &routes).await?;
-    for ((host, id), (account, _)) in &installations {
+    for ((host, id), (account, role, _)) in &installations {
+        let role = role.map(AppRole::as_str);
         transaction
             .execute(
-                "INSERT INTO mintswarm.installations AS stored (host, installation_id, account) \
-                 VALUES ($1, $2, $3) \
-                 ON CONFLICT (host, installation_id) DO UPDATE SET account = EXCLUDED.account \
-                 WHERE stored.account <> EXCLUDED.account",
-                &[host, id, &account.0],
+                "INSERT INTO mintswarm.installations AS stored \
+                 (host, installation_id, account, role) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (host, installation_id) DO UPDATE \
+                 SET account = EXCLUDED.account, role = EXCLUDED.role \
+                 WHERE stored.account <> EXCLUDED.account \
+                 OR stored.role IS DISTINCT FROM EXCLUDED.role",
+                &[host, id, &account.0, &role],
             )
             .await?;
     }
@@ -151,30 +189,46 @@ pub async fn reconcile(
     Ok(reconciled)
 }
 
-/// Installations by host name and id, each with its account and the project that first gives it.
-type Installations = BTreeMap<(&'static str, i64), (Login, ProjectId)>;
+/// Installations by host name and id, each with its account, its App role and the project that
+/// first gives it.
+type Installations = BTreeMap<(&'static str, i64), (Login, Option<AppRole>, ProjectId)>;
 
 /// Every installation the records name; refused when two records give one installation
-/// different accounts.
+/// different accounts, or the same account and different App roles.
 fn installations(records: &[ProjectRecord]) -> Result<Installations, ReconcileError> {
     let mut found = Installations::new();
     for record in records {
         for installation in record.installations() {
             match found.entry((installation.host.name(), installation.id.0)) {
                 Entry::Vacant(vacant) => {
-                    vacant.insert((installation.account.clone(), record.id().clone()));
+                    vacant.insert((
+                        installation.account.clone(),
+                        installation.role,
+                        record.id().clone(),
+                    ));
                 }
-                Entry::Occupied(occupied) if occupied.get().0 == installation.account => {}
                 Entry::Occupied(occupied) => {
-                    let (first, first_project) = occupied.get().clone();
-                    return Err(ReconcileError::InstallationAccount {
-                        host: installation.host,
-                        id: installation.id.clone(),
-                        first,
-                        first_project,
-                        second: installation.account.clone(),
-                        second_project: record.id().clone(),
-                    });
+                    let (account, role, first_project) = occupied.get();
+                    if account != &installation.account {
+                        return Err(ReconcileError::InstallationAccount {
+                            host: installation.host,
+                            id: installation.id.clone(),
+                            first: account.clone(),
+                            first_project: first_project.clone(),
+                            second: installation.account.clone(),
+                            second_project: record.id().clone(),
+                        });
+                    }
+                    if role != &installation.role {
+                        return Err(ReconcileError::InstallationRole {
+                            host: installation.host,
+                            id: installation.id.clone(),
+                            first: *role,
+                            first_project: first_project.clone(),
+                            second: installation.role,
+                            second_project: record.id().clone(),
+                        });
+                    }
                 }
             }
         }
@@ -356,6 +410,7 @@ const TRACKERS: Table = Table {
         "installation_id",
         "role",
         "mapping",
+        "target_tracker_key",
     ],
     numbers: &["installation_id"],
 };
@@ -479,7 +534,8 @@ impl Children {
                         Value::Text(tracker.field_account.as_ref().map(|login| login.0.clone())),
                         installation(&tracker.installation_id),
                         Value::text(tracker.role.as_str()),
-                        Value::text(&tracker.mapping),
+                        Value::text(tracker.mapping.as_str()),
+                        Value::Text(tracker.target.as_ref().map(|key| key.as_str().to_owned())),
                     ],
                 )
             })

@@ -5,8 +5,13 @@
 #![cfg(test)]
 
 use mintswarm_config::{Error, load_project_setup};
-use mintswarm_domain::ids::RepoKey;
-use mintswarm_domain::project::{ProjectMode, TrackerRole};
+use mintswarm_domain::hosting::Host;
+use mintswarm_domain::ids::{MappingName, ProjectId, RepoKey, TrackerKey};
+use mintswarm_domain::project::{
+    CodeRepository, Location, MemoryBackend, MemoryStore, ProjectDraft, ProjectMode, ProjectParts,
+    ProjectRecordError, Tracker, TrackerRole,
+};
+use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::vcs::BranchName;
 use serde_json::Value;
 
@@ -98,6 +103,27 @@ fn with_name(at: &[Value], name: &str) -> String {
 
 fn repo_key(key: &str) -> RepoKey {
     RepoKey::new(key).expect("a repo key")
+}
+
+fn tracker_key(key: &str) -> TrackerKey {
+    TrackerKey::new(key).expect("a tracker key")
+}
+
+fn mapping_name(name: &str) -> MappingName {
+    MappingName::new(name).expect("a mapping name")
+}
+
+/// The YAML of the table's `valid_documents` entry named `name`.
+fn valid_document(name: &str) -> String {
+    table()["valid_documents"]
+        .as_array()
+        .expect("valid_documents")
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap_or_else(|| panic!("no valid document {name:?}"))["yaml"]
+        .as_str()
+        .expect("a YAML text")
+        .to_owned()
 }
 
 const WORK_BRANCH: &str = "repositories[0].work_branch";
@@ -215,11 +241,95 @@ fn the_fields_the_file_does_not_name_are_filled_in() {
     assert!(record.installations().is_empty());
     for tracker in record.trackers() {
         assert_eq!(tracker.role, TrackerRole::Tracking);
-        assert_eq!(tracker.mapping, "default");
+        assert_eq!(tracker.mapping, mapping_name("default"));
+        assert_eq!(tracker.target, None);
         assert_eq!(tracker.field_account, None);
         assert_eq!(tracker.installation_id, None);
     }
     for repository in record.repositories() {
         assert_eq!(repository.installation_id, None);
     }
+}
+
+#[test]
+fn the_committed_setup_loads_into_its_draft_and_record() {
+    const KEY: &str = "mintswarm--mintswarm";
+    const REPO: &str = "mintswarm/mintswarm";
+    let at_dot_mintswarm = Location {
+        host: Host::Github,
+        repository: REPO.to_owned(),
+        git_ref: BranchName("master".to_owned()),
+        path: ".mintswarm".to_owned(),
+        installation_id: None,
+    };
+    let expected = ProjectDraft::new(ProjectParts {
+        id: ProjectId("mintswarm".to_owned()),
+        name: "mintswarm".to_owned(),
+        owner: None,
+        mode: ProjectMode::Owned,
+        weight: 1,
+        repositories: vec![CodeRepository {
+            repo_key: repo_key(KEY),
+            host: Host::Github,
+            repository: REPO.to_owned(),
+            installation_id: None,
+            setup: ProjectSetup::new(BranchName("master".to_owned())).expect("a setup"),
+        }],
+        trackers: vec![Tracker {
+            tracker_key: tracker_key(KEY),
+            kind: Host::Github,
+            locator: REPO.to_owned(),
+            field_account: None,
+            installation_id: None,
+            role: TrackerRole::Tracking,
+            mapping: mapping_name("default"),
+            target: None,
+        }],
+        installations: Vec::new(),
+        definitions: at_dot_mintswarm.clone(),
+        settings: Some(at_dot_mintswarm.clone()),
+        memories: MemoryStore {
+            backend: MemoryBackend::GithubBranch,
+            host: Host::Github,
+            repository: REPO.to_owned(),
+            branch: BranchName("mintswarm-memories".to_owned()),
+            installation_id: None,
+        },
+        decision_tracker: tracker_key(KEY),
+    })
+    .expect("a draft");
+    let draft = load_project_setup(&json(&table()["base"])).expect("the base loads");
+    assert_eq!(draft, expected);
+    let record = draft.into_record().expect("a record");
+    assert_eq!(record.settings(), &at_dot_mintswarm);
+}
+
+#[test]
+fn a_source_tracker_loads_with_its_role_mapping_and_target() {
+    let draft = load_project_setup(&valid_document(
+        "a source tracker with its role, mapping and target",
+    ))
+    .expect("loads");
+    let record = draft.into_record().expect("a record");
+    let source = &record.trackers()[1];
+    assert_eq!(source.tracker_key, tracker_key("upstream"));
+    assert_eq!(source.role, TrackerRole::Source);
+    assert_eq!(source.mapping, mapping_name("upstream"));
+    assert_eq!(source.target, Some(tracker_key("mintswarm--mintswarm")));
+    let tracking = &record.trackers()[0];
+    assert_eq!(tracking.role, TrackerRole::Tracking);
+    assert_eq!(tracking.mapping, mapping_name("default"));
+    assert_eq!(tracking.target, None);
+}
+
+#[test]
+fn a_setup_without_settings_is_a_draft_that_makes_no_record() {
+    let draft = load_project_setup(&valid_document(
+        "no settings location, which loads as a draft",
+    ))
+    .expect("loads");
+    assert_eq!(draft.settings(), None);
+    let error = draft.into_record().expect_err("no settings location");
+    assert_eq!(error, ProjectRecordError::SettingsLocationMissing);
+    assert!(error.to_string().contains("locations.settings"), "{error}");
 }

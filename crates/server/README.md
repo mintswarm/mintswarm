@@ -71,6 +71,7 @@ projects:                       # optional: the projects the plane serves
       - host: github            # optional: github, the only host for now
         installation_id: 12345678
         account: mintswarm      # the account the App is installed on
+        role: keeper            # optional for now: bee, keeper or sign-in; an installation without one is trusted for no App action
     repositories:               # required: the code repositories, possibly none
       - repo_key: mintswarm--mintswarm    # required: unique in the project, one path component
         repo: mintswarm/mintswarm         # required: owner/name
@@ -85,9 +86,14 @@ projects:                       # optional: the projects the plane serves
         repo: mintswarm/mintswarm         # required: the issues' repository, owner/name
         kind: github                      # optional: github by default
         role: tracking                    # optional: tracking (read and written) or source (read only), tracking by default
-        mapping: default                  # required: the name of the tracker's field mapping
+        mapping: default                  # required: the name of the tracker mapping, one path component
         field_account: mintswarm          # optional: the account that holds the tracker's field ids
         installation_id: 12345678         # optional: one of installations
+      - tracker_key: upstream
+        repo: acme/upstream
+        role: source
+        mapping: default
+        target: mintswarm--mintswarm      # required on a source tracker, refused on a tracking one: the tracking tracker it sends its work to
     locations:                  # required: where the factory definitions and settings are kept
       definitions:
         repo: mintswarm/mintswarm         # required: owner/name, any repository
@@ -112,9 +118,9 @@ queue:                          # optional: the job queue's settings
   assignment_timeout: 120       # optional: whole seconds a runner has to claim an assigned job before it may move, from 1 to 86400 (one day), 120 by default
 ```
 
-Any other key is refused at every level, so an entry with a top-level `repo` or `work_branch`, the shape before projects had several repositories, is refused as an unknown key. An invalid `work_branch` is refused with its name, and an entry that breaks a rule of the project record, such as a decision tracker that is not one of its trackers or an installation id it does not list, with the rule. A project's mode is not a key.
+Any other key is refused at every level, so an entry with a top-level `repo` or `work_branch`, the shape before projects had several repositories, is refused as an unknown key. An invalid `work_branch` is refused with its name, and an entry that breaks a rule of the project record, such as a decision tracker that is not one of its trackers, an installation id it does not list, a source tracker without a `target`, a target that is not one of its tracking trackers, or two installations on one account with the same `role`, with the rule. A project's mode is not a key. Installations need `role` added before [#911](https://github.com/mintswarm/mintswarm/issues/911) lands to stay trusted for App actions such as the keeper's merge, and a later change makes it required.
 
-On each start the leader reconciles the entries into the project tables in one transaction, writing only what differs, as [the project record](../../docs/architecture/projects.md) describes. A project without a row is added as `observed`; a stored project keeps its mode. Its name, owner, weight and decision tracker are updated when they changed, its repositories, trackers and locations are added, changed and removed to match the entry, and its installations are added, a stored account taking the file's. A project whose entry was removed from the file is left as it is. Two projects naming one repository, in the file or against a stored project the file no longer names, and two entries giving one installation two accounts, stop the start with an error naming both; nothing is written.
+On each start the leader reconciles the entries into the project tables in one transaction, writing only what differs, as [the project record](../../docs/architecture/projects.md) describes. A project without a row is added as `observed`; a stored project keeps its mode. Its name, owner, weight and decision tracker are updated when they changed, its repositories, trackers and locations are added, changed and removed to match the entry, with each tracker's target, and its installations are added, a stored account and role taking the file's. A project whose entry was removed from the file is left as it is. Two projects naming one repository, in the file or against a stored project the file no longer names, and two entries giving one installation two accounts or two roles, a role given in one and not the other counting as two, stop the start with an error naming both; nothing is written.
 
 These variables override keys of the file, and a key given only by its variable need not be in the file:
 

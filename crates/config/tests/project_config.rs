@@ -93,7 +93,10 @@ fn project(repos: &[&str], definitions: (&str, &str), settings: (&str, &str)) ->
          memories: {{ backend: github-branch, repo: o/s, branch: mem }}\ndecision_tracker: issues\n",
         definitions.0, definitions.1, settings.0, settings.1
     );
-    load_project_setup(&text).expect("a valid setup")
+    load_project_setup(&text)
+        .expect("a valid setup")
+        .into_record()
+        .expect("a settings location")
 }
 
 /// One repository `a`, definitions at `o/a` `.mintswarm`, settings at the root of `o/s`.

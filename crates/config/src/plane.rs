@@ -17,7 +17,7 @@ pub use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{GitHubUserId, InstallationId, ProjectId};
 use mintswarm_domain::project::{
     CodeRepository, Installation, MemoryBackend, MemoryStore, Owner, OwnerKind, ProjectMode,
-    ProjectParts, ProjectRecord, Tracker, TrackerRole,
+    ProjectParts, ProjectRecord, Tracker,
 };
 pub use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
 use mintswarm_domain::setup::ProjectSetup;
@@ -26,8 +26,9 @@ use mintswarm_domain::vcs::BranchName;
 use serde_json::{Map, Value};
 
 use crate::record::{
-    DEFAULT_MEMORY_BRANCH, field, host, location, mapping, memories, only_keys,
-    optional_installation, owner_and_name, positive, repo_key, sequence, string, tracker_key,
+    DEFAULT_MEMORY_BRANCH, field, host, location, mapping, mapping_name, memories, only_keys,
+    optional_app_role, optional_installation, optional_target, owner_and_name, positive, repo_key,
+    sequence, string, tracker_key, tracker_role,
 };
 use crate::{Error, Path, parse_yaml};
 
@@ -474,13 +475,17 @@ fn projects(value: &Value, path: &Path) -> Result<Vec<ProjectRecord>, Error> {
 /// id when absent), `owner` (a mapping of `kind`, `person` or `organisation`, and `id`, a
 /// positive integer; optional), `weight` (a positive integer within Postgres's `integer`, 1 when
 /// absent), `installations` (a sequence of mappings of `host`, `github` when absent,
-/// `installation_id`, a positive integer, and `account`, a non-empty string; none when absent),
+/// `installation_id`, a positive integer, `account`, a non-empty string, and `role`, `bee`,
+/// `keeper` or `sign-in`, optional, so that an installation without one resolves no App role;
+/// none when absent),
 /// `repositories` (a sequence of mappings of `repo_key`, `repo` as `owner/name`, `host`,
 /// `installation_id`, optional, and `work_branch`, a valid branch name, required),
 /// `trackers` (a non-empty sequence of mappings of `tracker_key`, `kind`, `github` when absent,
 /// `repo` as `owner/name`, the tracker's locator, `field_account` and `installation_id`, both
-/// optional, `role`, `tracking` or `source`, `tracking` when absent, and `mapping`, a non-empty
-/// string, required), `locations` (a mapping of `definitions` and `settings`, both required, each
+/// optional, `role`, `tracking` or `source`, `tracking` when absent, `mapping`, a
+/// [`MappingName`](mintswarm_domain::ids::MappingName), required, and `target`, the tracker key
+/// of the tracking tracker a source tracker sends its work to, given on every source tracker and
+/// on no tracking tracker), `locations` (a mapping of `definitions` and `settings`, both required, each
 /// a mapping of `repo`, `host`, `ref`, a valid branch name, `path`, empty or a relative path, and
 /// `installation_id`, optional), `memories` (a mapping of `backend`, `github-branch` when absent,
 /// `repo`, `host`, `branch` and `installation_id`; when absent, or for each key it omits but
@@ -587,7 +592,7 @@ pub(crate) fn project_record(value: &Value, path: &Path) -> Result<ProjectRecord
         trackers,
         installations,
         definitions,
-        settings,
+        settings: Some(settings),
         memories,
         decision_tracker,
     })
@@ -615,7 +620,7 @@ fn owner(value: &Value, path: &Path) -> Result<Owner, Error> {
 /// One `installations` item at `path`.
 fn installation(value: &Value, path: &Path) -> Result<Installation, Error> {
     let map = mapping(value, path)?;
-    only_keys(map, path, &["host", "installation_id", "account"])?;
+    only_keys(map, path, &["host", "installation_id", "account", "role"])?;
     let account_path = path.key("account");
     let account = string(field(map, path, "account")?, &account_path)?;
     if account.is_empty() {
@@ -628,6 +633,7 @@ fn installation(value: &Value, path: &Path) -> Result<Installation, Error> {
             &path.key("installation_id"),
         )?),
         account: Login(account.to_owned()),
+        role: optional_app_role(map, path)?,
     })
 }
 
@@ -669,6 +675,7 @@ fn tracker(value: &Value, path: &Path) -> Result<Tracker, Error> {
             "installation_id",
             "role",
             "mapping",
+            "target",
         ],
     )?;
     let tracker_key = tracker_key(map, path, "tracker_key")?;
@@ -683,23 +690,9 @@ fn tracker(value: &Value, path: &Path) -> Result<Tracker, Error> {
             ));
         }
     };
-    let role = match map.get("role") {
-        None => TrackerRole::Tracking,
-        Some(value) => {
-            let role_path = path.key("role");
-            let role = string(value, &role_path)?;
-            TrackerRole::ALL
-                .iter()
-                .copied()
-                .find(|known| known.as_str() == role)
-                .ok_or_else(|| Error::schema(&role_path, "must be tracking or source"))?
-        }
-    };
-    let mapping_path = path.key("mapping");
-    let mapping_name = string(field(map, path, "mapping")?, &mapping_path)?;
-    if mapping_name.is_empty() {
-        return Err(Error::schema(&mapping_path, "must not be empty"));
-    }
+    let role = tracker_role(map, path)?;
+    let mapping = mapping_name(map, path, None)?;
+    let target = optional_target(map, path)?;
     Ok(Tracker {
         tracker_key,
         kind: host(map, path, "kind")?,
@@ -707,6 +700,7 @@ fn tracker(value: &Value, path: &Path) -> Result<Tracker, Error> {
         field_account,
         installation_id: optional_installation(map, path)?,
         role,
-        mapping: mapping_name.to_owned(),
+        mapping,
+        target,
     })
 }

@@ -99,7 +99,8 @@ id!(
 );
 
 /// What makes `key` not one path component, or `None` when it is one: never empty, never
-/// starting with `.`, and with no `/` or NUL. Repo keys and tracker keys share this rule.
+/// starting with `.`, and with no `/` or NUL. Repo keys, tracker keys and mapping names share
+/// this rule.
 fn path_component_problem(key: &str) -> Option<&'static str> {
     if key.is_empty() {
         Some("the key is empty")
@@ -257,5 +258,78 @@ impl TryFrom<String> for TrackerKey {
 impl From<TrackerKey> for String {
     fn from(key: TrackerKey) -> Self {
         key.0
+    }
+}
+
+/// The name a tracker gives the tracker mapping it uses, such as `default`: a factory setting
+/// shared by the trackers that name it.
+///
+/// It is one path component under the same rule as [`TrackerKey`]: never empty, never starting
+/// with `.`, and with no `/` or NUL. The field is private, so every name held has been checked.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct MappingName(String);
+
+impl MappingName {
+    /// The name `name`; one that is not a single path component is rejected.
+    pub fn new(name: impl Into<String>) -> Result<Self, MappingNameError> {
+        let name = name.into();
+        match path_component_problem(&name) {
+            None => Ok(MappingName(name)),
+            Some(message) => Err(MappingNameError {
+                name,
+                message: message.to_owned(),
+            }),
+        }
+    }
+
+    /// The name as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for MappingName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A string that is not a mapping name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MappingNameError {
+    /// The string as given.
+    pub name: String,
+    /// What is wrong.
+    pub message: String,
+}
+
+impl fmt::Display for MappingNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} is not a mapping name: {}", self.name, self.message)
+    }
+}
+
+impl std::error::Error for MappingNameError {}
+
+impl FromStr for MappingName {
+    type Err = MappingNameError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        MappingName::new(text)
+    }
+}
+
+impl TryFrom<String> for MappingName {
+    type Error = MappingNameError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        MappingName::new(text)
+    }
+}
+
+impl From<MappingName> for String {
+    fn from(name: MappingName) -> Self {
+        name.0
     }
 }

@@ -1,13 +1,14 @@
 # The project record
 
-A project is what the plane serves: one or more code repositories, the trackers its work lives on, the hosting App installations they use, where its factory definitions and settings are kept, its memory store and its decision tracker. This document describes the record, the tables that keep it, how `mintswarm.yaml` is reconciled into them, and how an event's repository is routed to its project. The design is in [#892](https://github.com/mintswarm/mintswarm/issues/892), §4.
+A project is what the plane serves: one or more code repositories, the trackers its work lives on, the hosting App installations they use, where its factory definitions and settings are kept, its memory store and its decision tracker. This document describes the record, the tables that keep it, how `mintswarm.yaml` is reconciled into them, and how an event's repository is routed to its project. The design is in [#892](https://github.com/mintswarm/mintswarm/issues/892), §4, with the trackers' targets and mappings and the App roles in [#900](https://github.com/mintswarm/mintswarm/issues/900), §5.
 
 ## Where it lives
 
-- [`crates/domain/src/project.rs`](../../crates/domain/src/project.rs): `ProjectRecord`, built only by `ProjectRecord::new`, which checks the record's invariants, and its parts: `CodeRepository`, `Tracker`, `Installation`, `Location`, `MemoryStore`, `Owner` and `ProjectMode`.
+- [`crates/domain/src/project.rs`](../../crates/domain/src/project.rs): `ProjectRecord`, built only by `ProjectRecord::new` or `ProjectDraft::into_record`; `ProjectDraft`, which checks every invariant of the record except the required settings location; and their parts: `CodeRepository`, `Tracker`, `Installation`, `AppRole`, `Location`, `MemoryStore`, `Owner` and `ProjectMode`. `MappingName` and `TrackerKey` are in [`ids.rs`](../../crates/domain/src/ids.rs).
 - [`crates/config/src/plane.rs`](../../crates/config/src/plane.rs): the `projects:` entries of `mintswarm.yaml`, each parsed straight into a `ProjectRecord`. The entry's keys are listed in [`crates/server/README.md`](../../crates/server/README.md#the-settings).
+- [`crates/config/src/setup.rs`](../../crates/config/src/setup.rs): the project setup file, parsed into a `ProjectDraft` (see [The setup file](#the-setup-file)).
 - [`crates/core/src/projects.rs`](../../crates/core/src/projects.rs): `ProjectRoutes`, the map from a repository to its project, and [`projects/reconcile.rs`](../../crates/core/src/projects/reconcile.rs), the reconcile of the records into the tables.
-- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261205000000_project_record.up.sql`, on top of `projects` from `20261128000000_projects`.
+- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261205000000_project_record.up.sql`, on top of `projects` from `20261128000000_projects`, and the tracker target and App role columns from `20261209000000_tracker_targets_app_roles.up.sql`.
 - [`crates/core/src/testing/project.rs`](../../crates/core/src/testing/project.rs): valid records for tests.
 
 ## The record
@@ -16,33 +17,45 @@ A project is what the plane serves: one or more code repositories, the trackers 
 - **Mode.** `observed`, `owned` or `released`. It is not a key of `mintswarm.yaml`: a record from the file is `observed`, and the stored mode is never changed by a reconcile.
 - **Weight.** The project's share of the work, positive.
 - **Code repositories,** keyed by a repo key unique in the project, each with its host, its `owner/name`, an optional installation and its work branch. A project may have none.
-- **Trackers,** keyed by a tracker key unique in the project, each with its kind, its locator (`owner/name` on GitHub), its role, `tracking` or `source`, its mapping name, and an optional field account and installation. At least one has the tracking role.
-- **Installations,** each a host, an installation id and the account the App is installed on. Every installation id the record names elsewhere is one of them.
+- **Trackers,** keyed by a tracker key unique in the project, each with its kind, its locator (`owner/name` on GitHub), its role, `tracking` or `source`, the name of the tracker mapping it uses, a `MappingName` under the same one-path-component rule as a tracker key, its target, and an optional field account and installation. A source tracker's target is the tracker key of the tracking tracker it sends its work to; a tracking tracker has none. At least one tracker has the tracking role.
+- **Installations,** each a host, an installation id, the account the App is installed on and an optional App role, `bee`, `keeper` or `sign-in`, by which settings name the App. Every installation id the record names elsewhere is one of them. An installation without a role resolves no App role, so it is trusted for no App action.
 - **Locations.** The factory definitions and the factory settings, each a repository, a ref and a path, and the memory store, a backend, a repository and a branch. A location's repository may be any repository, not only a code repository.
 - **Decision tracker,** the tracker every Decision issue is filed on, one with the tracking role.
+
+The role is optional on installations for now, and making it required is planned (`role-required`). Once [#911](https://github.com/mintswarm/mintswarm/issues/911) lands and the plane resolves roles to the installed Apps, an installation of `mintswarm.yaml` needs `role` added to stay trusted for App actions such as the keeper's merge.
+
+### Invariants
+
+`ProjectDraft::new` checks these, in this order, and the first that fails is the error: no two repositories share a repo key; no two trackers share a tracker key; no two repositories share a host and locator, and no two trackers a kind and locator, compared in ASCII lower case; there is a tracker, and one has the tracking role; the decision tracker is a tracker and not a source tracker; then, tracker by tracker, a source tracker names a target (`SourceWithoutTarget`), a tracking tracker names none (`TargetOnTracking`), and the target is a tracker of the project (`UnknownTarget`) and not a source tracker (`TargetIsSource`); every installation id named is among the installations for its host; no two installations share a host and id; no two installations on one host and account, compared in ASCII lower case, hold the same App role (`DuplicateRoleInstallation`), installations without a role never counting; the weight is positive; each location's ref and the memory branch are valid branch names; and each location's path is relative. The settings location takes part in these checks when it is named. `ProjectRecord::new` runs the draft's checks and then refuses a draft without a settings location with `SettingsLocationMissing`, which names `locations.settings`.
+
+### The setup file
+
+The project setup file, `.mintswarm/dogfood/project-setup.yaml` while mintswarm is dogfooded, stands in for a project's record and has two readers, `load_project_setup` and `.mintswarm/dogfood/project-setup.py`, held to one case table. Its tracker entries take `role` (`tracking` when absent), `mapping` (`default` when absent) and `target`. It may omit `locations.settings`, which setup proposes later, and it then loads as a `ProjectDraft` that makes no record.
 
 ## The tables
 
 All are in the `mintswarm` schema. Hosts, kinds and roles are stored by their names, such as `github`.
 
 - **`projects`** holds one row per project: `project_id`, `name`, `owner_kind` and `owner_id` (both set or both null), `mode` (`observed` by default), `weight`, `decision_tracker` and `row_version`. Its earlier `repo`, `host` and `installation_id` columns are kept nullable and empty: the interim narrowing rule refuses dropping a column an applied migration created, so they go once migration floors exist. `jobs` and `item_dag_nodes` reference `projects`.
-- **`installations`** holds one row per installation, keyed by `(host, installation_id)`, with its `account`. It is plane-wide: several projects may name one installation.
+- **`installations`** holds one row per installation, keyed by `(host, installation_id)`, with its `account` and its `role`, null when none is given and otherwise `bee`, `keeper` or `sign-in` by a CHECK. It is plane-wide: several projects may name one installation.
 - **`project_repositories`** holds a project's code repositories, keyed by `(project_id, repo_key)`, with `host`, `repository`, `installation_id` and `work_branch`. A unique index on `(host, lower(repository))` keeps a repository to one project. `work_branch` is null only on a row carried over from the earlier columns.
-- **`project_trackers`** holds a project's trackers, keyed by `(project_id, tracker_key)`, with `kind`, `locator`, `field_account`, `installation_id`, `role` and `mapping`. A unique index on `(kind, lower(locator))` keeps a tracker to one project.
+- **`project_trackers`** holds a project's trackers, keyed by `(project_id, tracker_key)`, with `kind`, `locator`, `field_account`, `installation_id`, `role`, `mapping` and `target_tracker_key`, null on a tracking tracker. The target is plain text, neither a foreign key nor checked against the role: the record checks it. A unique index on `(kind, lower(locator))` keeps a tracker to one project.
 - **`project_locations`** holds a project's `definitions`, `settings` and `memories` rows, keyed by `(project_id, kind)`, with `host`, `repository`, `installation_id` and `ref`. A location row has a `path` and no `backend`; the memory store's has a `backend` and no `path`, and its `ref` is its branch.
 
 The child tables reference `projects` with `ON DELETE CASCADE`.
 
 The up migration carries each earlier `projects` row into one `project_repositories` row keyed `<owner>--<name>`. The down migration fills the earlier columns from each project's first repository by repo key, and fails for a project with no repository or whose first repository names no installation.
 
+`20261209000000_tracker_targets_app_roles` adds `project_trackers.target_tracker_key` and `installations.role`, both nullable, with no backfill, so stored rows keep a null target and role; its down migration drops both columns.
+
 ## Reconcile
 
 At start the leader reconciles the records of `mintswarm.yaml` with `projects::reconcile`, in one transaction, after the migrations:
 
-1. It refuses, before writing anything, two records that name one repository in any role, a record that names a repository a stored project outside the file names, in any role, and two records that give one installation two accounts. Each error names both projects.
-2. It upserts `installations` by host and id; a stored account takes the file's.
+1. It refuses, before writing anything, two records that name one repository in any role, a record that names a repository a stored project outside the file names, in any role, two records that give one installation two accounts, and two that give it two App roles, a role given in one and absent in the other counting as two (`InstallationRole`). Each error names both projects.
+2. It upserts `installations` by host and id; a stored account and role take the file's, and the row is written only when the account differs or the role is distinct, null compared as a value.
 3. A project without a row is inserted as `observed`. A stored project's name, owner, weight and decision tracker are updated only when they differ; its mode is left.
-4. Each project's repositories by repo key, trackers by tracker key and locations by kind are compared with the stored rows. Rows that are gone or changed are deleted for every project first, then the new and changed rows are written, so a repository may move between keys or projects in one run.
+4. Each project's repositories by repo key, trackers by tracker key, with their targets, and locations by kind are compared with the stored rows. Rows that are gone or changed are deleted for every project first, then the new and changed rows are written, so a repository may move between keys or projects in one run.
 5. A stored project's `row_version` rises by one when anything of it changed. A second run on the same file writes nothing.
 
 Projects the file no longer names are left as they are, and keep their repositories.
