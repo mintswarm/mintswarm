@@ -393,7 +393,9 @@ fn id_order(id: &JobId) -> (bool, u64, &str) {
 /// Candidates go by priority, higher first, then by `open_since`, then by id, a decimal id by
 /// its value as the store orders it. A runner's free capacity starts at its `workers_free` less
 /// its pending assignments and goes down by one with each job the pass gives it, and up by one
-/// with each claimable one it moves away, one with no `capacity` blocker. For each candidate:
+/// with each claimable one it moves away, one with no `capacity` blocker. The balance may go
+/// below zero, so a move away first pays off a backlog, and scoring reads a negative balance as
+/// zero. For each candidate:
 ///
 /// - unassigned, it goes to the best-scoring fitting runner;
 /// - assigned, it moves to the best-scoring other fitting runner when its runner is not live
@@ -415,11 +417,12 @@ pub fn decide(
             .then(a.job.open_since.cmp(&b.job.open_since))
             .then(id_order(&a.job.id).cmp(&id_order(&b.job.id)))
     });
-    let mut free: HashMap<&RunnerId, u32> = runners
+    let mut free: HashMap<&RunnerId, i64> = runners
         .iter()
         .map(|runner| {
             let pending = pending.get(&runner.runner).copied().unwrap_or(0);
-            (&runner.runner, runner.workers_free.saturating_sub(pending))
+            let balance = i64::from(runner.workers_free) - i64::from(pending);
+            (&runner.runner, balance)
         })
         .collect();
     let mut decision = Decision::default();
@@ -444,33 +447,27 @@ pub fn decide(
         });
         let wants_runner = current.is_none() || reason.is_some();
         if wants_runner {
+            let free_of = |runner: &RunnerPresence| {
+                let balance = free.get(&runner.runner).copied().unwrap_or(0);
+                u32::try_from(balance.max(0)).unwrap_or(u32::MAX)
+            };
+            let score_of = |runner: &RunnerPresence| {
+                let stats = stats.get(&(runner.runner.clone(), job.kind));
+                score(job, runner, free_of(runner), stats)
+            };
             let best = fitting
                 .iter()
                 .filter(|runner| Some(&runner.runner) != current)
-                .max_by(|a, b| {
-                    let free_of = |runner: &RunnerPresence| free.get(&runner.runner).copied();
-                    score(
-                        job,
-                        a,
-                        free_of(a).unwrap_or(0),
-                        stats.get(&(a.runner.clone(), job.kind)),
-                    )
-                    .cmp(&score(
-                        job,
-                        b,
-                        free_of(b).unwrap_or(0),
-                        stats.get(&(b.runner.clone(), job.kind)),
-                    ))
-                });
+                .max_by(|a, b| score_of(a).cmp(&score_of(b)));
             if let Some(best) = best {
                 if let Some(slot) = free.get_mut(&best.runner) {
-                    *slot = slot.saturating_sub(1);
+                    *slot -= 1;
                 }
                 if let Some(current) = current
                     && candidate.capacity.is_none()
                     && let Some(slot) = free.get_mut(current)
                 {
-                    *slot = slot.saturating_add(1);
+                    *slot += 1;
                 }
                 decision.assign.push(AssignedJob {
                     job: job.id.clone(),

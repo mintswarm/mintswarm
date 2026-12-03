@@ -535,6 +535,42 @@ fn a_move_frees_a_slot_only_for_a_claimable_assignment() {
 }
 
 #[test]
+fn a_move_away_pays_off_a_backlog_before_it_frees_a_slot() {
+    // b has one free worker and three claimable pending assignments, a balance of -2; a is
+    // idle with one. Job 1 on b is stale and moves to a: a 1 - 1 = 0, b -2 + 1 = -1, which
+    // scores as 0. Job 2 then ties a and b on free capacity and goes to a, the lower id; a
+    // balance clamped at 0 before the move would have read b as 1 and sent it to b.
+    let a = RunnerPresence {
+        workers_free: 1,
+        ..presence("a")
+    };
+    let b = RunnerPresence {
+        workers_free: 1,
+        ..presence("b")
+    };
+    let mut stale = job("1");
+    stale.assigned_runner = Some(rid("b"));
+    stale.assigned_at = Some(t0());
+    let stale = Candidate {
+        stale: true,
+        ..candidate(stale)
+    };
+    let pending = BTreeMap::from([(rid("b"), 3)]);
+    let decision = decide(
+        &[stale, candidate(job("2"))],
+        &[a, b],
+        &pending,
+        &HashMap::new(),
+    );
+    let runners: Vec<(&str, &str)> = decision
+        .assign
+        .iter()
+        .map(|a| (a.job.0.as_str(), a.runner.0.as_str()))
+        .collect();
+    assert_eq!(runners, [("1", "a"), ("2", "a")]);
+}
+
+#[test]
 fn capacity_is_raised_once_and_deleted_on_a_fit() {
     let observer = RunnerPresence {
         mode: RunnerMode::Observer,
