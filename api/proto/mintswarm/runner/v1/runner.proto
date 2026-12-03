@@ -62,7 +62,8 @@ service RunnerService {
 
 // The registration call's request (design §9.1, step 4).
 message RegisterRequest {
-  // The one-time registration token from the connection string.
+  // A registration token from the connection string, usable up to its use
+  // limit until it expires.
   mintswarm.common.v1.Secret registration_token = 1;
   // The runner's Ed25519 public key, as the raw 32 bytes.
   bytes public_key = 2;
