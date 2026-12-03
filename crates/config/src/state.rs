@@ -298,14 +298,17 @@ pub(crate) fn check_state_section(block: &Value, path: &Path) -> Result<StateSec
         if let Some(earlier) = earlier {
             // A state that is not listed writes its own name, so the listed one of the two
             // carries the conflict.
-            let at = if section.states.contains_key(&state) {
-                state
+            let (at, other) = if section.states.contains_key(&state) {
+                (state, earlier)
             } else {
-                earlier
+                (earlier, state)
             };
             return Err(Error::schema(
                 &states_path.key(at.as_str()),
-                format!("{state} resolves to option {option:?}, as {earlier} does, in any case"),
+                format!(
+                    "{at} resolves to option {:?}, as {other} does, in any case",
+                    section.option(at)
+                ),
             ));
         }
     }

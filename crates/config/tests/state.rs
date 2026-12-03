@@ -425,6 +425,10 @@ fn two_states_with_one_option_are_refused() {
         "states.none",
         "the listed state carries it: {error}"
     );
+    assert_eq!(
+        error.message(),
+        "none resolves to option \"Done\", as done does, in any case"
+    );
 }
 
 #[test]
