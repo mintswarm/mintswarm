@@ -10,6 +10,7 @@
 mod activity;
 mod plane;
 mod probes;
+mod record;
 mod runner;
 mod schema;
 mod setup;
@@ -24,12 +25,13 @@ pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
 pub use plane::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_GITHUB_STATUS_ENDPOINT,
     DEFAULT_GITHUB_STATUS_INTERVAL, DatabaseSettings, FILE_SUFFIX, GithubStatusSettings, Host,
-    LISTEN_ENV, MAX_GITHUB_STATUS_INTERVAL, PlaneConfig, ProjectEntry, Secret, load_plane_config,
+    LISTEN_ENV, MAX_GITHUB_STATUS_INTERVAL, PlaneConfig, Secret, load_plane_config,
 };
 pub use probes::{
     DEFAULT_PROBE_TIMEOUT, DetectMethod, ProbeDefinition, ProbeOrigin, load_probe_definition,
     merge_probe_definitions,
 };
+pub use record::DEFAULT_MEMORY_BRANCH;
 pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
 pub use schema::{
     Component, Crates, DEFAULT_DEADMISSION_GRACE, DependencyReview, Formatter, GatesSummary,

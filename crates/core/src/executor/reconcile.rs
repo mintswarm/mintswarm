@@ -173,9 +173,9 @@ impl<R> Clone for Reconcile<R> {
 
 impl<R: ReconcileReads + 'static> Reconcile<R> {
     /// The handler that writes `dag` and `queue`, which share one database, reading the tracker
-    /// through `reads`. `admission` gives each project's loaded settings and `senders` classes
-    /// authors, both by repository; `repositories` names each project's repository
-    /// (`owner/name`).
+    /// through `reads`. `admission` gives each project's loaded settings, `senders` classes
+    /// authors by the project their repository routes to, and `repositories` names the
+    /// repository whose issues each project tracks (`owner/name`).
     pub fn new(
         queue: PgJobQueue,
         dag: PgItemDag,
@@ -213,7 +213,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             .repositories
             .get(project)
             .ok_or_else(AttemptFailure::failed)?;
-        let AdmissionLookup::Loaded(settings) = self.admission.get(own) else {
+        let AdmissionLookup::Loaded(settings) = self.admission.get(project) else {
             return Err(AttemptFailure::failed());
         };
         let read = self.read(&key, own, &settings).await?;
@@ -396,7 +396,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
 
         let mut targets = Targets::default();
         if let Some(observed) = observed {
-            let has_queue_item = PgJobQueue::has_work_item_in(tx, key).await?;
+            let has_queue_item = PgJobQueue::has_work_item_in(tx, key, own).await?;
             let change = diff(
                 current.as_ref().map(|stored| &stored.item),
                 &observed,

@@ -41,8 +41,8 @@ The envelope rules, as the proto comments state them (design §5.3):
 | runner | `events` | `EventBatch` | outbox items, in contiguous `seq` order |
 | runner | `reauthenticate` | `Reauthenticate` | presents a refreshed access token |
 | runner | `capabilities` | `CapabilitiesUpdate` | the runner's full set of probe results, sent when they change |
-| runner | `metrics` | `HostMetrics` | the runner's periodic host metrics |
 | runner | `goodbye` | `Goodbye` | the runner's last message before it closes the stream |
+| runner | `telemetry` | `Telemetry` | the runner's routine metrics, an OTLP `ExportMetricsServiceRequest`, every `metrics_seconds` |
 | plane | `hello_ack` | `HelloAck` | answers `Hello`; always the first message |
 | plane | `claim_result` | `ClaimResult` | answers a claim |
 | plane | `heartbeat_ack` | `HeartbeatAck` | answers a heartbeat with the state of each lease |
@@ -71,7 +71,7 @@ The envelope rules, as the proto comments state them (design §5.3):
   - the stream's `session_id`, the plane's `protocol_minor` and the negotiated `features`;
   - `acked_seq`, the last `seq` acknowledged for the runner's `outbox_epoch`;
   - `SessionLimits`: `max_message_bytes`, `max_blob_bytes`, `max_in_flight_events`, `max_in_flight_bytes` and `claim_wait_seconds`;
-  - `SessionTimings`: `heartbeat_seconds`, `lease_seconds` and `metrics_seconds`, so a plane tunes them without a runner release;
+  - `SessionTimings`: `heartbeat_seconds`, `lease_seconds` and `metrics_seconds`, the `Telemetry` interval, so a plane tunes them without a runner release;
   - every attempt the plane believes the runner holds, as `PlaneHeldAttempt` with a `PlaneAttemptState` of `assigned` (sent in an `Assignment`, see [Work](#work)) or `started` (design §6.3);
   - the `pending_directives` sent before and not yet receipted;
   - the project's current `repositories`, never empty, as `ProjectRepository` entries, so a repository added to the project reaches the runner on its next stream.
@@ -79,7 +79,7 @@ The envelope rules, as the proto comments state them (design §5.3):
 During the session:
 
 - The runner refreshes its access token with `Reauthenticate`, and the plane answers `Reauthenticated` with the new `expires_at` (design §9.4).
-- The runner sends `CapabilitiesUpdate` with every probe result and harness whenever they change (design §5.2, §7.3), and `HostMetrics` periodically (design §5.2, §7.5).
+- The runner sends `CapabilitiesUpdate` with every probe result and harness whenever they change (design §5.2, §7.3), and `Telemetry` every `metrics_seconds`: its routine counters, gauges and histograms as OTLP metrics, lossy by design and never facts.
 - The runner ends with `Goodbye`; its only `GoodbyeReason` is `drained`, sent once it has finished draining and its outbox is acknowledged.
 - The plane ends with `GoAway`, whose `GoAwayReason` is `superseded` (a newer stream authenticated for the same runner), `token_expired` or `shutdown`. Its `reconnect_after`, when set, overrides the runner's reconnect backoff.
 
@@ -127,8 +127,9 @@ Events (design §8.1, `events.proto`):
   - `AttemptStarted`;
   - `AttemptStartFailed`, with an `AttemptStartFailedReason` of `duplicate` or `unsupported`;
   - `AttemptOutcome`, with an `AttemptOutcomeKind`, a `reason` and an optional branch `head`; the plane stores a kind it does not know as `failed`;
-  - `Usage`, with token counts, cost and account limits;
-  - `Progress`, sent only under the `progress_events` feature;
+  - `Usage`, with cost and account limits;
+  - `Progress`, sent only under the `progress_events` feature: a change of context usage, a compaction, or a gate that started or finished;
+  - `Facts`, job-fenced: the facts the attempt recorded, as an OTLP `ExportTraceServiceRequest` in `spans` and an `ExportLogsServiceRequest` in `logs`, at least one of them set. They are the messages a journal line holds, and `proto::otlp` decodes both alike;
   - `Warning`;
   - `RecordPut` and `ArtefactPut`, which name their bytes by sha256; the bytes travel through the blob calls;
   - `DirectiveReceipt`;
@@ -187,6 +188,7 @@ The plane drops a fenced event whose fence is stale. A stale fence does not fail
 - Each `Assignment` needs its `work` and its `lease`, with a non-zero `epoch` and an `expires_at`. A `StageJob` needs its job and attempt ids, a non-zero `issue` and `round`, its stage, harness, model, base and instructions, and a known `artefact`; a `StepJob` its job and attempt ids, a `step` that is not `unspecified`, and its base. Every input file needs a path and a well-formed sha256.
 - A `StepJob` keeps a `StepKind` it does not know, as `Hello.step_kinds` does: the runner answers `AttemptStartFailed` with reason `unsupported` rather than the stream closing.
 - A `Checkpoint`, in an `Assignment` or an `AttemptSuspended`, needs its `attempt_id`, `wip_ref` and `wip_commit`, and each file a path and a well-formed sha256. An `AttemptSuspended` needs its fence, a `SuspendReason` and its checkpoint, whose `attempt_id` must equal the event's `attempt_id` (`Mismatch` otherwise).
+- A `Facts` needs its fence and `spans` or `logs` (`Missing` on `spans` otherwise), and a `Telemetry` needs `metrics`. The OTLP content of either is left to the receiver.
 - Every `suspended_kept` entry of a `Heartbeat` is an id, and every `budget` entry has a `name`. Both blob calls need a `BlobPurpose`.
 - A runner-sent repository list (`RegisterRequest.repositories`, `Hello.repositories`) may be empty; a plane-sent one (`RegisterResponse.repositories`, `HelloAccepted.repositories`) is refused when empty. Each entry needs a valid `repo_key` and a `remote`, and a plane-sent entry a valid `work_branch`.
 - The default instance of every checked message is refused, except `StatBlobsResponse`: an empty list means the plane holds every blob.

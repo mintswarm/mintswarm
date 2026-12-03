@@ -240,11 +240,9 @@ pub(super) const COALESCE_MERGE: &str = "UPDATE mintswarm.jobs \
      SET payload = payload || $2::text::jsonb, rerun = rerun OR status = 'leased' \
      WHERE id = $1";
 
-/// Whether project `$1` has a work item for number `$3`, and `$2`, a lower-cased `owner/name`, is
-/// the project's own repository: a work item holds no repository of its own.
+/// Whether project `$1` has a work item for number `$2`.
 pub(super) const HAS_WORK_ITEM: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.work_items w \
-     JOIN mintswarm.projects p ON p.project_id = w.project_id \
-     WHERE w.project_id = $1::text AND w.issue = $3::bigint AND lower(p.repo) = $2::text)";
+     WHERE w.project_id = $1::text AND w.issue = $2::bigint)";
 
 /// Fails job `$1` with retries left: `not_before` is `$2` seconds from the plane's clock, the
 /// backoff or the host's longer wait.

@@ -4,8 +4,10 @@
 //!
 //! [`normalise`] turns a verified GitHub webhook delivery into a `github.webhook` event, and
 //! [`Senders`] classes its sender (design 5.3, 6.3); [`ProjectSenders`] does it per project, by
-//! the event's repository, with each project's trust that [`trust_loop`] loads from its work
-//! branch. The same load fills the project's [`AdmissionSettings`] in a [`ProjectAdmission`],
+//! the project the event's repository routes to through the
+//! [`ProjectRoutes`](crate::projects::ProjectRoutes), with each project's trust that
+//! [`trust_loop`] loads from its first code repository's work branch. [`Ingest`] drops an event
+//! from a repository no project names. The same load fills the project's [`AdmissionSettings`] in a [`ProjectAdmission`],
 //! whose lookup is [`AdmissionLookup::NotLoaded`] until then.
 //!
 //! An id is a UUIDv7 that increases in commit order: a store calls [`next_id`] while it holds

@@ -1,5 +1,7 @@
 //! The mintswarm control plane's library: the store, scheduler, ingest, event log and tracker
 //! adapters that the server binary wires together, and the plane's start under its leader lock.
+//! [`projects`] routes a repository to the project that names it and reconciles the projects of
+//! `mintswarm.yaml` into the database.
 //! [`keeper_client`] is the keeper's client for the tools that act as the keeper: comments posted
 //! once, and files read at a commit through the tracker. [`github_status`] stores the GitHub
 //! component states the status poll reads, and the outages it finds.
@@ -14,6 +16,7 @@ pub mod keeper_client;
 pub mod migrations;
 pub mod mint;
 pub mod plane;
+pub mod projects;
 pub mod queue;
 pub mod state_sync;
 pub mod store;

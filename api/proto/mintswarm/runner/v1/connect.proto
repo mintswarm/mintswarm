@@ -8,6 +8,7 @@ import "mintswarm/common/v1/secret.proto";
 import "mintswarm/runner/v1/artefact.proto";
 import "mintswarm/runner/v1/events.proto";
 import "mintswarm/runner/v1/steps.proto";
+import "opentelemetry/proto/collector/metrics/v1/metrics_service.proto";
 
 // One message from a runner on the `Connect` stream: the design's
 // `RunnerMessage` (design §5.1).
@@ -35,10 +36,10 @@ message ConnectRequest {
     Reauthenticate reauthenticate = 7;
     // The runner's full set of probe results, sent when they change.
     CapabilitiesUpdate capabilities = 8;
-    // The runner's periodic host metrics.
-    HostMetrics metrics = 9;
     // The runner's last message before it closes the stream.
     Goodbye goodbye = 10;
+    // The runner's routine metrics, sent every `SessionTimings.metrics_seconds`.
+    Telemetry telemetry = 11;
   }
 }
 
@@ -303,7 +304,7 @@ message SessionTimings {
   uint32 heartbeat_seconds = 1;
   // How long a lease runs after each renewal.
   uint32 lease_seconds = 2;
-  // How often the runner sends host metrics.
+  // How often the runner sends `Telemetry`.
   uint32 metrics_seconds = 3;
 }
 
@@ -660,12 +661,11 @@ message CapabilitiesUpdate {
   repeated Harness harnesses = 2;
 }
 
-// The runner's periodic host metrics (design §5.2, §7.5).
-message HostMetrics {
-  // When the runner sampled the metrics.
-  google.protobuf.Timestamp observed_at = 1;
-  // The host's load.
-  LoadSummary load = 2;
+// The runner's routine metrics, sent every `SessionTimings.metrics_seconds`
+// as an OTLP export request. They are lossy by design and never facts.
+message Telemetry {
+  // The metrics.
+  opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest metrics = 1;
 }
 
 // The runner's last message before it closes the stream (design §7.6).

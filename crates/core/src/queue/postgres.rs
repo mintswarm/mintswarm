@@ -302,17 +302,19 @@ impl PgJobQueue {
 
     /// Whether the number of `key` has a work item on the queue, read in the caller's locked
     /// transaction `tx`. A work item has a project and a number but no repository, so the
-    /// answer is true only when `key`'s repository is the project's own.
+    /// answer is true only when `key`'s repository is `own`, the repository whose issues the
+    /// project tracks, compared in ASCII lower case.
     pub(crate) async fn has_work_item_in(
         tx: &LockedTx,
         key: &ItemKey,
+        own: &str,
     ) -> Result<bool, PgJobQueueError> {
+        if !key.repository().eq_ignore_ascii_case(own) {
+            return Ok(false);
+        }
         let issue = to_bigint(key.issue().0, "issue")?;
         let row = tx
-            .query_one(
-                sql::HAS_WORK_ITEM,
-                &[&key.project().0, &key.repository(), &issue],
-            )
+            .query_one(sql::HAS_WORK_ITEM, &[&key.project().0, &issue])
             .await?;
         get(&row, 0)
     }

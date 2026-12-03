@@ -8,9 +8,12 @@
 //! instance, standby or leader, receives from its start, and ingests and serves the watch once
 //! the store opens; Postgres coordinates them.
 //!
-//! Beside them, [`spawn_trust`] starts one trust loop per project, which reads the project's
-//! trusted authors from its work branch through the keeper App; until a project's read
-//! succeeds, its senders are SELF-only. [`spawn_executor`] waits for the job queue and then
+//! The projects of the settings give the [`ProjectRoutes`], built on every instance before
+//! anything binds: a repository two projects name stops `serve`. Ingest classes a delivery's
+//! sender by the project its repository routes to, and drops and reports a delivery from a
+//! repository no project names. Beside them, [`spawn_trust`] starts one trust loop per project,
+//! which reads the project's trusted authors from its first code repository's work branch
+//! through the keeper App; until a project's read succeeds, its senders are SELF-only. [`spawn_executor`] waits for the job queue and then
 //! runs the instance's plane executor, on standbys and the leader alike, which prunes the
 //! attempt log, polls GitHub's status page, runs `reconcile` jobs through a second keeper token
 //! client ([`keeper_tokens`]) and completes `replan` jobs.
@@ -34,7 +37,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
-use mintswarm_config::{GithubStatusSettings, PlaneConfig, ProjectEntry, Trust};
+use mintswarm_config::{GithubStatusSettings, PlaneConfig, Trust};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::prune::PruneAttempts;
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
@@ -44,14 +47,17 @@ use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, Repeatin
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
+use mintswarm_core::projects::{ProjectRoutes, SharedRepository};
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, ProjectAdmission, ProjectSenders, Retention, Senders,
     TrustReport, WatchLog, WatchService, follow_head, keeper_config, prune_periodically,
     serve_grpc, trust_loop,
 };
+use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::job::JobKind;
+use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::queue::{Kind, RetrySettings};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
@@ -94,6 +100,9 @@ pub enum ServeError {
     /// The database settings do not give a connection.
     #[error(transparent)]
     Database(#[from] DatabaseConfigError),
+    /// Two projects of the settings name one repository.
+    #[error("the projects of mintswarm.yaml cannot be served: {0}")]
+    Projects(SharedRepository),
     /// The webhook secret could not be loaded.
     #[error(transparent)]
     Secret(webhooks::SecretError),
@@ -170,6 +179,19 @@ pub enum Report {
         event: Option<String>,
         /// Why.
         why: Lost,
+    },
+    /// A delivery answered `202` was dropped, since no project names its repository.
+    Dropped {
+        /// When it was received.
+        received_at: SystemTime,
+        /// The App role of its path.
+        app: App,
+        /// Its `X-GitHub-Delivery`.
+        delivery: Option<String>,
+        /// Its `X-GitHub-Event`.
+        event: Option<String>,
+        /// Its repository, as its payload gives it.
+        repository: String,
     },
     /// A prune failed, for this reason; the next one is due in ten minutes.
     PruneFailed(String),
@@ -267,6 +289,17 @@ struct LostLine<'a> {
     event: Option<&'a str>,
 }
 
+/// A dropped delivery's line.
+#[derive(Serialize)]
+struct DroppedLine<'a> {
+    received_at: String,
+    dropped: &'static str,
+    repository: &'a str,
+    app: App,
+    delivery: Option<&'a str>,
+    event: Option<&'a str>,
+}
+
 /// A watch log line.
 #[derive(Serialize)]
 struct StoreLine<'a> {
@@ -331,6 +364,20 @@ impl Report {
                     Lost::Failed(error) => error,
                     Lost::Undrained => "the stop deadline passed before it was stored",
                 },
+                app: *app,
+                delivery: delivery.as_deref(),
+                event: event.as_deref(),
+            }),
+            Self::Dropped {
+                received_at,
+                app,
+                delivery,
+                event,
+                repository,
+            } => serde_json::to_string(&DroppedLine {
+                received_at: format_rfc3339_utc(*received_at),
+                dropped: "unknown_repository",
+                repository,
                 app: *app,
                 delivery: delivery.as_deref(),
                 event: event.as_deref(),
@@ -644,24 +691,33 @@ async fn drain<S: WatchLog, E: Error + Send + Sync + 'static>(
                 return Err(ServeError::StoreRecreated);
             }
             Err(IngestError::Undrained) => report(&lost(&delivery, Lost::Undrained)),
+            Err(IngestError::Unrouted { repository }) => report(&Report::Dropped {
+                received_at: delivery.received_at,
+                app: delivery.app,
+                delivery: delivery.delivery.clone(),
+                event: delivery.event.clone(),
+                repository,
+            }),
             Err(error) => report(&lost(&delivery, Lost::Failed(chain(&error)))),
         }
     }
 }
 
-/// Starts one trust loop per entry of `projects`, each reading the project's trust from the
-/// head of its `work_branch` on the API at `api_base` as the keeper App, and setting its entries
-/// in `senders` and `admission` once it loads. The loops run until the returned set is dropped.
+/// Starts one trust loop per record of `projects`, each reading the project's trust from the
+/// head of its first code repository's work branch on the API at `api_base` as the keeper App,
+/// and setting its entries in `senders` and `admission` once it loads. The loops run until the
+/// returned set is dropped.
 ///
 /// With no project it does nothing. The keeper's configuration is found with [`keeper_config`],
 /// through `lookup` and the home of `key_env`. When `key_env` failed, the configuration is
 /// refused or the token client cannot be built, it reports one [`Report::TrustUnavailable`],
 /// starts nothing and leaves every project SELF-only. Each loop's reports become
-/// [`Report::TrustFailing`] and [`Report::TrustLoaded`]; a project whose reads cannot be built
-/// gets one [`Report::TrustFailing`] and no loop.
+/// [`Report::TrustFailing`] and [`Report::TrustLoaded`]; a project with no code repository gets
+/// one [`Report::TrustFailing`] of class `no_repository`, and one whose reads cannot be built one
+/// of class `client`, and neither gets a loop.
 pub fn spawn_trust(
     api_base: &str,
-    projects: &[ProjectEntry],
+    projects: &[ProjectRecord],
     senders: &ProjectSenders,
     admission: &ProjectAdmission,
     lookup: impl Fn(&str) -> Option<OsString>,
@@ -686,12 +742,20 @@ pub fn spawn_trust(
         }
     };
     for project in projects {
-        let id = project.project_id.0.clone();
+        let id = project.id().0.clone();
+        let Some(repository) = project.repositories().first() else {
+            report(&Report::TrustFailing {
+                project: id,
+                class: "no_repository",
+                error: "the project has no code repository to read its trust from".to_owned(),
+            });
+            continue;
+        };
         let source = match GitHubTrustSource::new(
             api_base,
             Arc::clone(&tokens),
-            &project.repo,
-            project.work_branch.clone(),
+            &repository.repository,
+            repository.setup.work_branch.clone(),
             bot.clone(),
         ) {
             Ok(source) => source,
@@ -704,12 +768,12 @@ pub fn spawn_trust(
                 continue;
             }
         };
-        let repository = project.repo.clone();
+        let project = project.id().clone();
         let senders = senders.clone();
         let admission = admission.clone();
         let report = report.clone();
         loops.spawn(async move {
-            trust_loop(source, &repository, &senders, &admission, |trust| {
+            trust_loop(source, &project, &senders, &admission, |trust| {
                 report(&match trust {
                     TrustReport::Failing { class, error } => Report::TrustFailing {
                         project: id.clone(),
@@ -742,16 +806,27 @@ pub fn keeper_tokens(
     Ok((Arc::new(tokens), keeper.bot_login()))
 }
 
+/// The GitHub repository whose issues `project` tracks: the locator of its decision tracker,
+/// a tracker with the tracking role, when that tracker is on GitHub.
+fn tracked_repository(project: &ProjectRecord) -> Option<String> {
+    project
+        .trackers()
+        .iter()
+        .find(|tracker| &tracker.tracker_key == project.decision_tracker())
+        .filter(|tracker| tracker.kind == Host::Github)
+        .map(|tracker| tracker.locator.clone())
+}
+
 /// What the plane executor's `reconcile` handler needs beside the job queue: each project's
-/// loaded admission settings and senders, by repository, each project's repository, and its
-/// tracker reads.
+/// loaded admission settings and senders, each project's tracked repository, and its tracker
+/// reads.
 #[derive(Debug)]
 pub struct ReconcileSetup<R> {
     /// Each project's loaded admission settings.
     pub admission: ProjectAdmission,
     /// Each project's senders, which class an issue's author.
     pub senders: ProjectSenders,
-    /// Each project's repository, `owner/name`.
+    /// The repository whose issues each project tracks, `owner/name`.
     pub projects: HashMap<ProjectId, String>,
     /// The tracker reads; `None` when they cannot be had, as without the keeper App.
     pub reads: Option<Arc<R>>,
@@ -823,6 +898,7 @@ pub fn spawn_executor<R: ReconcileReads + 'static>(
 /// Runs the plane of `config` with the watch of `settings` until `stop` resolves.
 ///
 /// In order, it checks the listen and watch addresses before anything connects, builds the
+/// [`ProjectRoutes`] of `config.projects`, refusing a repository two projects name, builds the
 /// client of GitHub's status page from `config.github_status`, loads the webhook secret, binds
 /// both addresses and prints them on stderr, serves [`routes`] on the listen address, spawns
 /// the host task, which waits for the watch log and then runs [`host`], and only then starts
@@ -844,6 +920,7 @@ pub async fn run(
 ) -> Result<(), ServeError> {
     check_listen(config.listen)?;
     check_watch_listen(settings.watch_listen)?;
+    let project_routes = ProjectRoutes::new(&config.projects).map_err(ServeError::Projects)?;
     let status_page = StatusPageClient::new(config.github_status.endpoint.clone())
         .map_err(ServeError::StatusPage)?;
     let database = plane::database_config(&config.database)?;
@@ -877,7 +954,10 @@ pub async fn run(
             })
             .into_future(),
     );
-    let senders = ProjectSenders::new(Senders::new(&Trust::default(), settings.self_logins));
+    let senders = ProjectSenders::new(
+        Senders::new(&Trust::default(), settings.self_logins),
+        project_routes,
+    );
     // Held until `run` returns, which aborts the loops still retrying.
     let admission = ProjectAdmission::default();
     let _trust = spawn_trust(
@@ -908,7 +988,9 @@ pub async fn run(
         projects: config
             .projects
             .iter()
-            .map(|project| (project.project_id.clone(), project.repo.clone()))
+            .filter_map(|project| {
+                tracked_repository(project).map(|repository| (project.id().clone(), repository))
+            })
             .collect(),
         reads,
     };
@@ -1061,6 +1143,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use hmac::{Hmac, KeyInit, Mac};
+    use mintswarm_core::projects::ProjectRoutes;
     use mintswarm_core::watch::{
         AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectSenders, Pruned, Retention,
         Senders, StoreFailure, WatchError, WatchLog,
@@ -1114,7 +1197,7 @@ mod tests {
         let host = tokio::spawn(async move {
             let hosted = host_when_open(
                 std::future::pending::<MemoryWatchLog>(),
-                ProjectSenders::new(Senders::default()),
+                ProjectSenders::new(Senders::default(), ProjectRoutes::default()),
                 deliveries,
                 listener,
                 retention,
@@ -1283,7 +1366,7 @@ mod tests {
         let seen = Arc::clone(&reports);
         let hosting = tokio::spawn(host(
             Arc::new(Retrying::default()),
-            ProjectSenders::new(Senders::default()),
+            ProjectSenders::new(Senders::default(), ProjectRoutes::default()),
             deliveries,
             listener,
             retention,

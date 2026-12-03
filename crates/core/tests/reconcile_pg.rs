@@ -17,8 +17,10 @@ use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{Done, PlaneJobHandler};
 use mintswarm_core::item_dag::{ItemDag, PgItemDag, StoredItem};
 use mintswarm_core::migrations;
+use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::FakeTracker;
 use mintswarm_core::watch::{AdmissionSettings, ProjectAdmission, ProjectSenders, Senders};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
@@ -147,9 +149,8 @@ impl Fixture {
         admin
             .execute(
                 "INSERT INTO mintswarm.projects \
-                 (project_id, repo, host, installation_id, weight, row_version) \
-                 VALUES ($1, $2, 'github.com', 1, 1, 1)",
-                &[&PROJECT, &REPO],
+                 (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+                &[&PROJECT],
             )
             .await
             .expect("the test database answers");
@@ -160,9 +161,12 @@ impl Fixture {
             .build()
             .expect("the pool settings are valid");
         let admission = ProjectAdmission::default();
-        admission.set(REPO, settings(r#match));
-        let senders = ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]));
-        senders.set(REPO, &trust(r#match));
+        admission.set(&project(), settings(r#match));
+        let routes = ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)])
+            .expect("no repository is shared");
+        let senders =
+            ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes);
+        senders.set(&project(), &trust(r#match));
         Self {
             _db: db,
             admin,
