@@ -36,8 +36,8 @@
 //!    between the record and its effects is finished. The shared steps run only while
 //!    `msw-state` is `awaiting approval` or the decision's target.
 //!
-//! Each evaluation gives one JSON line. The worker runs it after state-sync for the same
-//! number, so the value it reads is the one state-sync left.
+//! Each evaluation gives one JSON line. The number's `evaluate` job runs it after state-sync, so
+//! the value it reads is the one state-sync left.
 
 use mintswarm_config::{AWAITING_APPROVAL, BLOCKED, PLAN_APPROVED};
 use mintswarm_domain::ids::IssueNumber;
@@ -77,7 +77,7 @@ const COMMAND_FIRST: &str =
 ///   status, shadow line or artefact was written, else `null`, and `approval_matches`, `true`
 ///   with an event, else `null`; opening the wait and a set-back log no event;
 /// - `outcome`: `judged`; `deferred` when the value left the window before its write, logged
-///   and not requeued; or `failed`, when a read or write failed or a step could not be done,
+///   and not tried again; or `failed`, when a read or write failed or a step could not be done,
 ///   such as an opening with no owner to assign; with a `detail` on a deferral or failure.
 pub async fn evaluate<T>(
     tracker: &T,

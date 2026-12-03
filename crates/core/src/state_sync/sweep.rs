@@ -1,27 +1,99 @@
 //! The reconcile sweep, design §10: closes and links missed while the plane was down, or lost
 //! in a watch-log gap, are still applied.
 //!
-//! A [`Sweeper`] runs one sweep per trigger: at plane start and on every watch-log gap. Triggers
-//! that arrive during a sweep give exactly one follow-up. A sweep lists the trusted issues
-//! through a [`Listing`] in the order [`queries`] gives, queues each on the repository's one
-//! queue with cause [`Cause::Sweep`](super::rule::Cause::Sweep) and evaluates nothing itself.
-//! It then waits for the worker to report the final outcome of every issue it queued, the
-//! pending set's included, and only when none was `failed` or `deferred`, and every listing
-//! answered, stores the first listing's `Date` as the repository's checkpoint through a
-//! [`CheckpointStore`].
+//! A sweep is a `sweep` job per project, under [`sweep_key`], planned by [`plan_sweep`] at plane
+//! start and on every watch-log gap, and repeating every [`SWEEP_INTERVAL`]. A gap during a sweep
+//! sets the job's `rerun`, so any number of them give exactly one follow-up. The
+//! [`SweepHandler`] lists the trusted issues through a [`Listing`] in the order [`queries`]
+//! gives, plans an `evaluate` job for each with cause [`Cause::Sweep`](super::rule::Cause::Sweep)
+//! and evaluates nothing itself.
+//!
+//! When the checkpoint read and every listing answered, no `evaluate` job it planned was
+//! cancelled, and a listing gave a `Date`, it inserts one `sweep_commit` job carrying the first
+//! listing's `Date`, blocked by a `pipeline` edge on each `evaluate` job it planned, with live-only
+//! ends, so one already finished blocks nothing. The [`SweepCommitHandler`] runs it once every
+//! one of them has finished, and stores the `Date` as the project's checkpoint through a
+//! [`CheckpointStore`]. An evaluation that keeps failing keeps blocking its sweep's commit. Each
+//! sweep that plans a commit deletes the previous one, which the sweep's payload names: the new
+//! sweep lists the old one's issues and every open one, so the old commit is superseded.
+//!
+//! Every handler fails the attempt for a project it does not serve, and its exhausted jobs are
+//! re-opened [`PENDING_RETRY`] later.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mintswarm_config::{Trust, TrustMatch};
-use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::ids::{JobId, ProjectId};
+use mintswarm_domain::job::{BlockReason, Executor, JobKind};
+use mintswarm_domain::queue::{
+    AttemptFailure, Carry, Coalesced, EdgeEnd, Job, JobQueue, JobScope, Kind, NewEdge, NewJob,
+    NewJobScope, ServiceScope, Successors,
+};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{IssueList, IssueQuery, IssueState};
-use tokio::sync::Notify;
+use serde_json::{Map, Value, json};
 
-use super::queue::StateSync;
+use super::queue::{Entry, PENDING_RETRY, plan_evaluate};
+use super::rule::Cause;
 use super::store::CheckpointStore;
+use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
+use crate::queue::{PgJobQueue, PgJobQueueError};
+
+/// How long after a sweep its project is swept again.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// The payload key of a `sweep` job's last commit, and of a `sweep_commit` job's checkpoint.
+const COMMIT: &str = "commit";
+const SINCE: &str = "since";
+
+/// The coalesce key of `project`'s one `sweep` job: `sweep:<project>`.
+pub fn sweep_key(project: &ProjectId) -> String {
+    format!("sweep:{}", project.0)
+}
+
+/// Coalesces `project`'s `sweep` job, ready at once: at plane start and on a watch-log gap. A
+/// sweep already running runs once more after it.
+pub async fn plan_sweep(
+    queue: &PgJobQueue,
+    project: &ProjectId,
+) -> Result<Coalesced, PgJobQueueError> {
+    queue
+        .coalesce(NewJob {
+            scope: NewJobScope::Service(ServiceScope {
+                project: project.clone(),
+                issue: None,
+            }),
+            kind: Kind::Job(JobKind::Sweep),
+            executor: Executor::Plane,
+            requirements: Value::Object(Map::new()),
+            payload: Value::Object(Map::new()),
+            priority: 0,
+            delay: Duration::ZERO,
+            coalesce_key: Some(sweep_key(project)),
+        })
+        .await
+}
+
+/// The payload of a `sweep_commit` job that stores `since`: `{"since": since}`.
+pub fn commit_payload(since: &str) -> Value {
+    json!({ "since": since })
+}
+
+/// The checkpoint a `sweep_commit` job's payload carries.
+pub fn commit_since(payload: &Value) -> Option<&str> {
+    payload.get(SINCE).and_then(Value::as_str)
+}
+
+/// The last commit a `sweep` job's payload names: `{"commit": "<job id>"}`.
+pub fn last_commit(payload: &Value) -> Option<JobId> {
+    payload
+        .get(COMMIT)
+        .and_then(Value::as_str)
+        .map(|id| JobId(id.to_owned()))
+}
 
 /// Lists a repository's issues.
 pub trait Listing: Send + Sync {
@@ -77,132 +149,251 @@ pub fn queries(trust: &Trust, since: Option<&str>) -> Vec<IssueQuery> {
     }
 }
 
-/// What one sweep did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SweepOutcome {
-    /// How many distinct issues the listings gave.
-    pub listed: usize,
-    /// Whether every listing answered, every evaluation completed and the checkpoint, if any
-    /// was due, was stored.
-    pub clean: bool,
-    /// The checkpoint stored; `None` when none was.
-    pub stored: Option<String>,
+/// What the sweep of one project reads: its repository, its listing, its checkpoints and its
+/// trust.
+pub struct SweepProject<L, C> {
+    /// The repository, `owner/name`, which keys the checkpoint.
+    pub repository: String,
+    /// Lists the repository's issues.
+    pub listing: Arc<L>,
+    /// Keeps the checkpoint.
+    pub store: Arc<C>,
+    /// `tracker.ingest`: which issues are listed.
+    pub trust: Trust,
 }
 
-/// Starts a sweep; cloned for each source of triggers.
-#[derive(Clone, Debug)]
-pub struct SweepTrigger {
-    notify: Arc<Notify>,
+/// Runs `sweep` jobs for each project it serves.
+pub struct SweepHandler<L, C> {
+    queue: PgJobQueue,
+    projects: HashMap<ProjectId, Arc<SweepProject<L, C>>>,
 }
 
-impl SweepTrigger {
-    /// Asks for a sweep. However many arrive during a sweep, they give one follow-up.
-    pub fn trigger(&self) {
-        self.notify.notify_one();
+impl<L, C> std::fmt::Debug for SweepHandler<L, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SweepHandler")
+            .field("projects", &self.projects.keys().collect::<Vec<_>>())
+            .finish()
     }
 }
 
-/// The sweep of one repository's queue.
-pub struct Sweeper<L, C> {
-    handle: StateSync,
-    listing: Arc<L>,
-    store: Arc<C>,
-    trust: Trust,
-    notify: Arc<Notify>,
-}
-
-impl<L: Listing, C: CheckpointStore> Sweeper<L, C> {
-    /// The sweeper of `handle`'s repository, listing through `listing` the issues `trust`
-    /// trusts and keeping its checkpoint in `store`, and the trigger that starts its sweeps.
+impl<L, C> SweepHandler<L, C> {
+    /// The handler of the projects of `projects`, planning on `queue`.
     pub fn new(
-        handle: StateSync,
-        listing: Arc<L>,
-        store: Arc<C>,
-        trust: Trust,
-    ) -> (SweepTrigger, Self) {
-        let notify = Arc::new(Notify::new());
-        let trigger = SweepTrigger {
-            notify: Arc::clone(&notify),
-        };
-        let sweeper = Self {
-            handle,
-            listing,
-            store,
-            trust,
-            notify,
-        };
-        (trigger, sweeper)
-    }
-
-    /// Runs one sweep per trigger, for ever. A trigger during a sweep keeps one permit, so it
-    /// gives exactly one follow-up.
-    pub async fn run(self) {
-        loop {
-            self.notify.notified().await;
-            self.sweep_once().await;
+        queue: PgJobQueue,
+        projects: impl IntoIterator<Item = (ProjectId, SweepProject<L, C>)>,
+    ) -> Self {
+        Self {
+            queue,
+            projects: projects
+                .into_iter()
+                .map(|(project, sweep)| (project, Arc::new(sweep)))
+                .collect(),
         }
     }
+}
 
-    /// Lists, queues and waits for one sweep, then stores the first listing's `Date` when the
-    /// sweep was clean.
-    ///
-    /// A failed checkpoint read lists with no `since`. A listing error, a store error or a
-    /// sweep that never hears back each make the sweep not clean; the issues already listed
-    /// are still queued.
-    pub async fn sweep_once(&self) -> SweepOutcome {
-        let repository = self.handle.repository().to_owned();
-        let mut clean = true;
-        let since = match self.store.load(&repository).await {
-            Ok(since) => since,
-            Err(error) => {
-                tracing::warn!(target: "state_sync", repository, %error,
-                    "the sweep's checkpoint cannot be read, so it lists everything");
-                clean = false;
-                None
-            }
-        };
-        let mut date = None;
-        let mut seen = HashSet::new();
-        let mut issues: Vec<IssueNumber> = Vec::new();
-        for query in queries(&self.trust, since.as_deref()) {
-            match self.listing.list_issues(&query).await {
-                Ok(list) => {
-                    date.get_or_insert(list.date);
-                    for issue in list.issues {
-                        if seen.insert(issue.number.0) {
-                            issues.push(issue.number);
-                        }
+/// What one sweep's listings gave.
+struct Listed {
+    issues: Vec<mintswarm_domain::ids::IssueNumber>,
+    date: Option<String>,
+    clean: bool,
+}
+
+/// Loads the checkpoint and runs the listings of `sweep`. A failed checkpoint read lists with no
+/// `since`; it and a failed listing each make the sweep not clean.
+async fn list<L: Listing, C: CheckpointStore>(sweep: &SweepProject<L, C>) -> Listed {
+    let repository = sweep.repository.as_str();
+    let mut clean = true;
+    let since = match sweep.store.load(repository).await {
+        Ok(since) => since,
+        Err(error) => {
+            tracing::warn!(target: "state_sync", repository, %error,
+                "the sweep's checkpoint cannot be read, so it lists everything");
+            clean = false;
+            None
+        }
+    };
+    let mut date = None;
+    let mut seen = HashSet::new();
+    let mut issues = Vec::new();
+    for query in queries(&sweep.trust, since.as_deref()) {
+        match sweep.listing.list_issues(&query).await {
+            Ok(list) => {
+                date.get_or_insert(list.date);
+                for issue in list.issues {
+                    if seen.insert(issue.number.0) {
+                        issues.push(issue.number);
                     }
                 }
-                Err(error) => {
-                    tracing::warn!(target: "state_sync", repository, ?query, %error,
-                        "a sweep listing failed, so the checkpoint is not moved");
-                    clean = false;
-                }
+            }
+            Err(error) => {
+                tracing::warn!(target: "state_sync", repository, ?query, %error,
+                    "a sweep listing failed, so the checkpoint is not moved");
+                clean = false;
             }
         }
-        let listed = issues.len();
-        let completed = self.handle.begin_sweep(issues).await.unwrap_or(false);
-        if !completed {
-            tracing::warn!(target: "state_sync", repository,
-                "a sweep evaluation did not complete, so the checkpoint is not moved");
-            clean = false;
+    }
+    Listed {
+        issues,
+        date,
+        clean,
+    }
+}
+
+impl<L, C> PlaneJobHandler for SweepHandler<L, C>
+where
+    L: Listing + 'static,
+    C: CheckpointStore + 'static,
+{
+    /// Lists, plans an `evaluate` job per listed issue and, when the sweep is clean, inserts its
+    /// `sweep_commit` with its edges in one call and deletes the previous commit. Completes to
+    /// run again after [`SWEEP_INTERVAL`], its payload naming its last commit. A queue error, or
+    /// a job of a project it does not serve, fails the attempt.
+    fn run(&self, job: Job) -> HandlerFuture {
+        let queue = self.queue.clone();
+        let scope = match &job.scope {
+            JobScope::Service(ServiceScope {
+                project,
+                issue: None,
+            }) => self
+                .projects
+                .get(project)
+                .map(|sweep| (project.clone(), Arc::clone(sweep))),
+            _ => None,
+        };
+        Box::pin(async move {
+            let Some((project, sweep)) = scope else {
+                return Err(AttemptFailure::failed());
+            };
+            let failed = |_| AttemptFailure::failed();
+            let listed = list(&sweep).await;
+            let mut clean = listed.clean;
+            let mut planned = Vec::with_capacity(listed.issues.len());
+            let entry = Entry::of(Cause::Sweep);
+            for issue in listed.issues {
+                match plan_evaluate(&queue, &project, issue, &entry)
+                    .await
+                    .map_err(failed)?
+                {
+                    Coalesced::Unchanged(_) => clean = false,
+                    coalesced => planned.push(coalesced.job().clone()),
+                }
+            }
+            let previous = last_commit(&job.payload);
+            let mut commit = previous.clone();
+            if clean && let Some(date) = listed.date {
+                let edges = planned
+                    .into_iter()
+                    .map(|evaluate| NewEdge {
+                        blocked: EdgeEnd::New(0),
+                        blocker: EdgeEnd::Live(evaluate),
+                        reason: BlockReason::Pipeline,
+                    })
+                    .collect();
+                let new_commit = NewJob {
+                    scope: NewJobScope::Service(ServiceScope {
+                        project: project.clone(),
+                        issue: None,
+                    }),
+                    kind: Kind::Job(JobKind::SweepCommit),
+                    executor: Executor::Plane,
+                    requirements: Value::Object(Map::new()),
+                    payload: commit_payload(&date),
+                    priority: 0,
+                    delay: Duration::ZERO,
+                    coalesce_key: None,
+                };
+                let id = queue
+                    .insert(vec![new_commit], edges)
+                    .await
+                    .map_err(failed)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(AttemptFailure::failed)?;
+                if let Some(previous) = previous {
+                    queue.delete(vec![previous]).await.map_err(failed)?;
+                }
+                commit = Some(id);
+            } else {
+                tracing::warn!(target: "state_sync", repository = sweep.repository,
+                    "the sweep is not clean, so it plans no checkpoint");
+            }
+            let base =
+                commit.map_or_else(|| Value::Object(Map::new()), |id| json!({ "commit": id.0 }));
+            Ok(Done {
+                usage: Value::Null,
+                successors: Successors {
+                    repeat_after: Some(SWEEP_INTERVAL),
+                    carry: Some(Carry {
+                        taken: job.payload,
+                        base,
+                    }),
+                    ..Successors::default()
+                },
+            })
+        })
+    }
+
+    fn reopen_exhausted(&self) -> Option<Duration> {
+        Some(PENDING_RETRY)
+    }
+}
+
+/// Runs `sweep_commit` jobs: stores each one's checkpoint for its project.
+pub struct SweepCommitHandler<C> {
+    projects: HashMap<ProjectId, (String, Arc<C>)>,
+}
+
+impl<C> std::fmt::Debug for SweepCommitHandler<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SweepCommitHandler")
+            .field("projects", &self.projects.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl<C> SweepCommitHandler<C> {
+    /// The handler of the projects of `projects`, each with its repository, `owner/name`, which
+    /// keys its checkpoint, and its checkpoint store.
+    pub fn new(projects: impl IntoIterator<Item = (ProjectId, String, Arc<C>)>) -> Self {
+        Self {
+            projects: projects
+                .into_iter()
+                .map(|(project, repository, store)| (project, (repository, store)))
+                .collect(),
         }
-        let mut stored = None;
-        if clean && let Some(date) = date {
-            match self.store.advance(&repository, &date).await {
-                Ok(()) => stored = Some(date),
-                Err(error) => {
-                    tracing::warn!(target: "state_sync", repository, %error,
+    }
+}
+
+impl<C: CheckpointStore + 'static> PlaneJobHandler for SweepCommitHandler<C> {
+    /// Advances the project's checkpoint to the job's `since`. A job of a project it does not
+    /// serve, a payload with no `since` and a store error each fail the attempt.
+    fn run(&self, job: Job) -> HandlerFuture {
+        let scope = match &job.scope {
+            JobScope::Service(ServiceScope { project, .. }) => self
+                .projects
+                .get(project)
+                .map(|(repository, store)| (repository.clone(), Arc::clone(store))),
+            _ => None,
+        };
+        let since = commit_since(&job.payload).map(str::to_owned);
+        Box::pin(async move {
+            let (Some((repository, store)), Some(since)) = (scope, since) else {
+                return Err(AttemptFailure::failed());
+            };
+            store.advance(&repository, &since).await.map_err(|error| {
+                tracing::warn!(target: "state_sync", repository, %error,
                         "the sweep's checkpoint cannot be stored");
-                    clean = false;
-                }
-            }
-        }
-        SweepOutcome {
-            listed,
-            clean,
-            stored,
-        }
+                AttemptFailure::failed()
+            })?;
+            Ok(Done {
+                usage: json!({ "since": since }),
+                successors: Successors::default(),
+            })
+        })
+    }
+
+    fn reopen_exhausted(&self) -> Option<Duration> {
+        Some(PENDING_RETRY)
     }
 }

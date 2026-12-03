@@ -1,62 +1,98 @@
-//! The per-repository queue and its one worker, design §6, shared by state-sync and approvals
-//! (design #548 §5): one queue per repository, never one per evaluator.
+//! The `evaluate` jobs, design §6, shared by state-sync and approvals (design #548 §5): one job
+//! per tracker number of a project on the Postgres job queue, under [`evaluate_key`], never one
+//! per evaluator. Nothing of an evaluation is kept in memory between jobs.
 //!
 //! [`StateSync`] is the hand-off: it holds no tracker, so [`StateSync::on_delivery`] cannot call
-//! one. It reduces the event for state-sync and for approvals and the keeper, merges the
-//! entries into a set of issue and pull request numbers kept in arrival order, and wakes the
-//! worker. A number already queued absorbs the new causes and keeps its place.
+//! one. It reduces the event for state-sync and for approvals and the keeper, merges the entries
+//! of each number with [`Entry::merge`], and coalesces one `evaluate` job per number. A number
+//! whose job is waiting absorbs the new causes, and becomes ready at once; one whose job is
+//! running gets `rerun`, so it runs once more after the current attempt.
 //!
-//! [`Worker`] owns the tracker and takes one number at a time, oldest first, running each
-//! evaluator the entry has a cause for: state-sync first, then approvals. Before state-sync
-//! evaluates an issue marked for fan-out, it queues the issues that one blocks. Each triggered
-//! state-sync evaluation is queued again once after [`SETTLE`], without its cause, from one
-//! FIFO of deadlines: the delay is constant, so the deadlines are already in order. The settle
-//! repeat and the requeue of a deferred evaluation carry the state-sync cause only. A pull
-//! request's cause is queued, but no evaluator runs on it yet. An entry's `label` carries the
-//! sender of a `plan approved` label to the approvals evaluation.
+//! An [`Entry`] travels as the job's payload ([`Entry::to_payload`]), with one top-level key per
+//! cause, each holding the id of the hand-off that set it, so the queue's shallow merge of
+//! payloads gives [`Entry::merge`]'s result, and the carry rule of a completion keeps exactly the
+//! causes that arrived during the attempt.
 //!
-//! A sweep queues its issues with [`StateSync::begin_sweep`], each marked with the sweep's
-//! generation. The mark survives a merge and the requeue of a deferred evaluation, and the
-//! worker reports each marked entry's final outcome to the open sweep, which learns whether it
-//! was clean once the last one arrives. A final `failed` or `deferred` state-sync evaluation
-//! goes to a pending set, retried [`PENDING_RETRY`] after it was first filled and at every
-//! sweep. The entries, the open sweep and the pending set live under the queue's one lock.
+//! [`EvaluateHandler`] runs each job: it decodes the payload ([`Entry::from_payload`]) and runs
+//! the project's [`Evaluator`], which fans out, then runs state-sync, then approvals. It plans the
+//! issues a fan-out names, fails the attempt when state-sync ended `failed` or `deferred`, so
+//! the queue retries it, and otherwise completes. After a fresh triggered evaluation the job
+//! re-opens [`SETTLE`] later for its settle repeat: its payload becomes the settle marker
+//! `triggered: {repeat, due}`, with `due` on the plane's clock, and `settle_fan_out` when the
+//! fan-out failed, so the repeat reads the blocked issues again. A run that finds the marker not
+//! yet due evaluates only the other causes, and puts the marker back for the time left. A job
+//! that runs out of retries is re-opened [`PENDING_RETRY`] later, since no escalation can be
+//! raised for it. A pull request's cause is planned, but no evaluator runs on it yet. An entry's
+//! `label` carries the sender of a `plan approved` label to the approvals evaluation.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use mintswarm_config::PLAN_APPROVED;
 use mintswarm_domain::field::{FieldSource, LabelPattern};
-use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::job::{Executor, JobKind};
+use mintswarm_domain::queue::{
+    AttemptFailure, Carry, Coalesced, Job, JobQueue, JobScope, Kind, NewJob, NewJobScope,
+    ServiceScope, Successors,
+};
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Direction, Fields, Issues,
-    Links, Reactions, Statuses,
+    Links, Login, Reactions, Statuses,
 };
 use mintswarm_proto::watch::v1::WatchEvent;
-use tokio::sync::{Notify, oneshot};
-use tokio::time::Instant;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use super::evaluate::{Outcome, Settings, evaluate};
 use super::rule::{BlockerChange, BlockerChangeKind, Cause};
 use super::trigger;
 use crate::approvals::evaluate as approvals_evaluate;
 use crate::approvals::trigger::{self as approvals_trigger, ApprovalCause, Sender};
+use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
+use crate::queue::{PgJobQueue, PgJobQueueError};
 
-/// How long after a triggered evaluation the issue is evaluated once more.
+/// How long after a fresh triggered evaluation the issue is evaluated once more.
 pub const SETTLE: Duration = Duration::from_secs(60);
 
-/// How long after the pending set was first filled its evaluations are retried, without a sweep.
+/// How long after an `evaluate`, `sweep` or `sweep_commit` job runs out of retries it is
+/// re-opened.
 pub const PENDING_RETRY: Duration = Duration::from_secs(300);
 
 /// Where each evaluation's JSON line goes, state-sync's and approvals' alike, told apart by the
 /// line's `evaluator`; by default a `tracing` event of target `state_sync`.
 pub type Sink = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// One queued number's reasons to be evaluated, by each evaluator that runs on it.
+/// The payload key of the sweep cause.
+const SWEEP: &str = "sweep";
+/// The payload key of the triggered cause, or of the settle marker.
+const TRIGGERED: &str = "triggered";
+/// The payload key of the approvals cause [`ApprovalCause::Triggered`].
+const APPROVALS_TRIGGERED: &str = "approvals_triggered";
+/// The payload key of the approvals cause [`ApprovalCause::Opened`].
+const APPROVALS_OPENED: &str = "approvals_opened";
+/// The payload key of the `plan approved` label's sender.
+const LABEL: &str = "label";
+/// The payload key of the PR cause.
+const PULL: &str = "pull";
+/// The payload key of the fan-out mark.
+const FAN_OUT: &str = "fan_out";
+/// The payload key of the fan-out mark a failed fan-out keeps for the settle repeat.
+const SETTLE_FAN_OUT: &str = "settle_fan_out";
+/// The prefix of a blocker change's payload key.
+const BLOCKER: &str = "blocker:";
+
+/// The coalesce key of number `issue`'s `evaluate` job in `project`:
+/// `evaluate:<project>:<number>`.
+pub fn evaluate_key(project: &ProjectId, issue: &IssueNumber) -> String {
+    format!("evaluate:{}:{}", project.0, issue.0)
+}
+
+/// One number's reasons to be evaluated, by each evaluator that runs on it.
 ///
-/// The queue is shared: an issue may carry a state-sync cause, an approvals cause or both, and
-/// a pull request carries the PR cause. The worker runs state-sync first, then approvals.
+/// An issue may carry a state-sync cause, an approvals cause or both, and a pull request carries
+/// the PR cause. The handler runs state-sync first, then approvals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// Why state-sync evaluates the issue; `None` when it does not.
@@ -67,17 +103,12 @@ pub struct Entry {
     pub label: Option<Sender>,
     /// Whether the number is a pull request the keeper evaluates.
     pub pull: bool,
-    /// Set when the issue itself was closed or reopened: the worker first queues the issues it
-    /// blocks, each with the issue's close or reopen as its blocker change, as the issue's
+    /// Set when the issue itself was closed or reopened: the evaluation first plans the issues
+    /// it blocks, each with the issue's close or reopen as its blocker change, as the issue's
     /// state read at fan-out time gives it.
     pub fan_out: bool,
     /// Whether this is the settle repeat of a triggered evaluation, which is never repeated.
     pub repeat: bool,
-    /// Whether the entry was already queued again after a value that kept moving.
-    pub requeued: bool,
-    /// The generation of the sweep the entry reports its final outcome to; `None` when it
-    /// reports to none.
-    pub sweep: Option<u64>,
 }
 
 impl Entry {
@@ -86,7 +117,7 @@ impl Entry {
         Self::of(Cause::Triggered { blocker_changes })
     }
 
-    /// An entry with the state-sync `cause`, unmarked.
+    /// An entry with the state-sync `cause`.
     pub fn of(cause: Cause) -> Self {
         Self {
             cause: Some(cause),
@@ -121,7 +152,7 @@ impl Entry {
     }
 
     /// An entry with no cause.
-    fn none() -> Self {
+    pub fn none() -> Self {
         Self {
             cause: None,
             approvals: None,
@@ -129,9 +160,12 @@ impl Entry {
             pull: false,
             fan_out: false,
             repeat: false,
-            requeued: false,
-            sweep: None,
         }
+    }
+
+    /// Whether the entry gives no evaluator anything to do and plans nothing.
+    pub fn is_empty(&self) -> bool {
+        self.cause.is_none() && self.approvals.is_none() && !self.pull && !self.fan_out
     }
 
     /// Absorbs `other` into this entry.
@@ -139,11 +173,10 @@ impl Entry {
     /// A side without a state-sync cause leaves the other's. Blocker changes are a set union by
     /// blocker, repository and change, kept in arrival order. A triggered cause absorbs a
     /// sweep. A fan-out mark survives. The merged entry is a repeat when either side is one and
-    /// neither is a triggered non-repeat, so a repeat absorbed by a sweep stays a repeat, and
-    /// `requeued` is set when either is. The approvals cause is the stronger of the two, and
-    /// the PR cause is kept when either side has it. The label's sender is `other`'s when it
-    /// has one, else this entry's, so the later label wins whatever the causes. The sweep mark
-    /// is the later of the two generations.
+    /// neither is a triggered non-repeat, so a repeat absorbed by a sweep stays a repeat. The
+    /// approvals cause is the stronger of the two, and the PR cause is kept when either side has
+    /// it. The label's sender is `other`'s when it has one, else this entry's, so the later label
+    /// wins whatever the causes.
     pub fn merge(&mut self, other: Entry) {
         let fresh =
             |entry: &Entry| matches!(entry.cause, Some(Cause::Triggered { .. })) && !entry.repeat;
@@ -157,9 +190,270 @@ impl Entry {
         self.pull = self.pull || other.pull;
         self.fan_out = self.fan_out || other.fan_out;
         self.repeat = repeat;
-        self.requeued = self.requeued || other.requeued;
-        self.sweep = self.sweep.max(other.sweep);
     }
+
+    /// The entry as an `evaluate` job's payload, each of its causes under its own top-level key
+    /// with the value `{"id": hand_off}`: `sweep` or `triggered` for the state-sync cause, plus
+    /// one `blocker:<repository>#<number>:<change>` key per blocker change, the repository in
+    /// ASCII lower case, whose value also holds the repository as given; `approvals_triggered`
+    /// or `approvals_opened`; `label`, whose value also holds the sender; `pull`; and `fan_out`.
+    ///
+    /// `hand_off` is the id of the hand-off that plans the entry, fresh for each one, so the
+    /// carry rule tells a cause set again from one already handled. The payload is a hand-off's,
+    /// never a settle repeat's: `repeat` is not written, and the settle marker and its
+    /// `settle_fan_out` mark come only from [`settle_marker`].
+    pub fn to_payload(&self, hand_off: &str) -> Value {
+        let id = || json!({ "id": hand_off });
+        let mut payload = Map::new();
+        match &self.cause {
+            None => {}
+            Some(Cause::Sweep) => {
+                payload.insert(SWEEP.to_owned(), id());
+            }
+            Some(Cause::Triggered { blocker_changes }) => {
+                payload.insert(TRIGGERED.to_owned(), id());
+                for change in blocker_changes {
+                    payload.insert(
+                        blocker_key(change),
+                        json!({ "id": hand_off, "repository": change.repository }),
+                    );
+                }
+            }
+        }
+        match self.approvals {
+            None => {}
+            Some(ApprovalCause::Triggered) => {
+                payload.insert(APPROVALS_TRIGGERED.to_owned(), id());
+            }
+            Some(ApprovalCause::Opened) => {
+                payload.insert(APPROVALS_OPENED.to_owned(), id());
+            }
+        }
+        if let Some(sender) = &self.label {
+            payload.insert(
+                LABEL.to_owned(),
+                json!({
+                    "id": hand_off,
+                    "login": sender.login.0,
+                    "is_bot": sender.is_bot,
+                    "at": sender.at,
+                }),
+            );
+        }
+        if self.pull {
+            payload.insert(PULL.to_owned(), id());
+        }
+        if self.fan_out {
+            payload.insert(FAN_OUT.to_owned(), id());
+        }
+        Value::Object(payload)
+    }
+
+    /// Decodes an `evaluate` job's payload at `now`, the plane's clock.
+    ///
+    /// - The state-sync cause is triggered when `triggered` holds a hand-off's id, when a
+    ///   blocker change is present, or when the settle marker is due; otherwise `sweep` gives the
+    ///   sweep cause. A due marker with no blocker change gives the settle repeat.
+    /// - `settle_fan_out` gives the fan-out mark when the marker is due, or when `triggered`
+    ///   holds a hand-off's id, which has overwritten the marker.
+    /// - A marker not yet due is set aside with any `settle_fan_out`, in [`Decoded::aside`], so
+    ///   the run evaluates only the other causes.
+    /// - The approvals cause is the strongest present; a key the payload lacks or cannot read
+    ///   gives nothing.
+    pub fn from_payload(payload: &Value, now: SystemTime) -> Decoded {
+        let empty = Map::new();
+        let map = payload.as_object().unwrap_or(&empty);
+        let marker = map.get(TRIGGERED).and_then(marker_due);
+        let fresh = map.get(TRIGGERED).is_some() && marker.is_none();
+        let settle_fan_out = map.contains_key(SETTLE_FAN_OUT);
+        let mut aside = None;
+        let due = match marker {
+            Some(due) if due <= now => true,
+            Some(due) => {
+                aside = Some(Aside {
+                    due,
+                    marker: map.get(TRIGGERED).cloned().unwrap_or(Value::Null),
+                    settle_fan_out,
+                });
+                false
+            }
+            None => false,
+        };
+        let mut blocker_changes = Vec::new();
+        for (key, value) in map {
+            if let Some(change) = key.strip_prefix(BLOCKER).and_then(|rest| {
+                parse_blocker(rest, value.get("repository").and_then(Value::as_str))
+            }) {
+                blocker_changes.push(change);
+            }
+        }
+        let repeat = due && blocker_changes.is_empty();
+        let cause = if fresh || due || !blocker_changes.is_empty() {
+            Some(Cause::Triggered { blocker_changes })
+        } else if map.contains_key(SWEEP) {
+            Some(Cause::Sweep)
+        } else {
+            None
+        };
+        let approvals = if map.contains_key(APPROVALS_OPENED) {
+            Some(ApprovalCause::Opened)
+        } else if map.contains_key(APPROVALS_TRIGGERED) {
+            Some(ApprovalCause::Triggered)
+        } else {
+            None
+        };
+        let label = map.get(LABEL).and_then(|value| {
+            Some(Sender {
+                login: Login(value.get("login")?.as_str()?.to_owned()),
+                is_bot: value.get("is_bot")?.as_bool()?,
+                at: value.get("at")?.as_str()?.to_owned(),
+            })
+        });
+        Decoded {
+            entry: Entry {
+                cause,
+                approvals,
+                label,
+                pull: map.contains_key(PULL),
+                fan_out: map.contains_key(FAN_OUT) || (settle_fan_out && (due || fresh)),
+                repeat,
+            },
+            aside,
+        }
+    }
+}
+
+/// An `evaluate` job's payload decoded at one time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decoded {
+    /// What the run evaluates.
+    pub entry: Entry,
+    /// The settle marker that is not due yet, set aside; `None` when there is none.
+    pub aside: Option<Aside>,
+}
+
+/// A settle marker not due yet, set aside by a run and put back by its completion.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aside {
+    /// When the settle repeat is due, on the plane's clock.
+    pub due: SystemTime,
+    /// The marker's value, as the payload held it.
+    pub marker: Value,
+    /// Whether the payload held the `settle_fan_out` mark.
+    pub settle_fan_out: bool,
+}
+
+impl Aside {
+    /// The payload that puts the marker and its mark back unchanged.
+    pub fn payload(&self) -> Value {
+        let mut payload = Map::new();
+        payload.insert(TRIGGERED.to_owned(), self.marker.clone());
+        if self.settle_fan_out {
+            payload.insert(SETTLE_FAN_OUT.to_owned(), Value::Bool(true));
+        }
+        Value::Object(payload)
+    }
+}
+
+/// The payload of a settle repeat due at `due` on the plane's clock: the marker
+/// `triggered: {repeat: true, due}`, with `due` in microseconds since the Unix epoch, and the
+/// `settle_fan_out` mark when `fan_out` is set.
+pub fn settle_marker(due: SystemTime, fan_out: bool) -> Value {
+    let micros = due
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
+        });
+    let mut payload = Map::new();
+    payload.insert(
+        TRIGGERED.to_owned(),
+        json!({ "repeat": true, "due": micros }),
+    );
+    if fan_out {
+        payload.insert(SETTLE_FAN_OUT.to_owned(), Value::Bool(true));
+    }
+    Value::Object(payload)
+}
+
+/// What a run that succeeded at `now` completes with: the carry rule's base and the delay
+/// before the job re-opens, with `settle` the settle delay.
+///
+/// - After a fresh triggered evaluation, `need` is set: a new settle marker due `settle` from
+///   `now`, with the `settle_fan_out` mark when the fan-out failed, re-opening after `settle`.
+/// - Otherwise, when a marker not yet due was set aside, that marker and its mark unchanged,
+///   re-opening when it is due.
+/// - Otherwise an empty base and no repeat: the job is deleted unless it is to run again.
+pub fn completion(
+    need: Option<SettleNeed>,
+    aside: Option<&Aside>,
+    now: SystemTime,
+    settle: Duration,
+) -> (Value, Option<Duration>) {
+    match (need, aside) {
+        (Some(need), _) => (
+            settle_marker(now + settle, need.fan_out_failed),
+            Some(settle),
+        ),
+        (None, Some(aside)) => (
+            aside.payload(),
+            Some(aside.due.duration_since(now).unwrap_or(Duration::ZERO)),
+        ),
+        (None, None) => (Value::Object(Map::new()), None),
+    }
+}
+
+/// The due time of a settle marker, or `None` when `value` is not one.
+fn marker_due(value: &Value) -> Option<SystemTime> {
+    if value.get("repeat").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let micros = value.get("due")?.as_u64()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_micros(micros))
+}
+
+/// The payload name of a blocker change.
+const fn change_name(change: BlockerChangeKind) -> &'static str {
+    match change {
+        BlockerChangeKind::Closed => "closed",
+        BlockerChangeKind::Reopened => "reopened",
+        BlockerChangeKind::Added => "added",
+        BlockerChangeKind::Removed => "removed",
+    }
+}
+
+/// The blocker change named `name`.
+fn change_of(name: &str) -> Option<BlockerChangeKind> {
+    [
+        BlockerChangeKind::Closed,
+        BlockerChangeKind::Reopened,
+        BlockerChangeKind::Added,
+        BlockerChangeKind::Removed,
+    ]
+    .into_iter()
+    .find(|change| change_name(*change) == name)
+}
+
+/// The payload key of `change`: `blocker:<repository>#<number>:<change>`, the repository in
+/// ASCII lower case, so one change has one key however its repository is spelt.
+fn blocker_key(change: &BlockerChange) -> String {
+    format!(
+        "{BLOCKER}{}#{}:{}",
+        change.repository.to_ascii_lowercase(),
+        change.blocker.0,
+        change_name(change.change)
+    )
+}
+
+/// The blocker change of a key's `<repository>#<number>:<change>`, with the repository as
+/// `spelt` when the value gives it.
+fn parse_blocker(rest: &str, spelt: Option<&str>) -> Option<BlockerChange> {
+    let (blocker, change) = rest.rsplit_once(':')?;
+    let (repository, number) = blocker.rsplit_once('#')?;
+    Some(BlockerChange {
+        blocker: IssueNumber(number.parse().ok()?),
+        repository: spelt.unwrap_or(repository).to_owned(),
+        change: change_of(change)?,
+    })
 }
 
 /// Two state-sync causes as one.
@@ -193,259 +487,168 @@ fn merge_causes(ours: Cause, theirs: Cause) -> Cause {
     }
 }
 
-/// The sweep whose marked entries are still being evaluated.
-#[derive(Debug)]
-struct OpenSweep {
-    generation: u64,
-    /// The issues whose final outcome has not been reported yet.
-    outstanding: HashSet<IssueNumber>,
-    /// Whether every outcome reported so far was neither `failed` nor `deferred`.
-    clean: bool,
-    /// Answers `clean` once nothing is outstanding; dropped unanswered, it reads as not clean.
-    done: oneshot::Sender<bool>,
+/// `entries` with the entries of each number merged in arrival order, each number in the order
+/// it first came.
+fn merged(entries: impl IntoIterator<Item = (IssueNumber, Entry)>) -> Vec<(IssueNumber, Entry)> {
+    let mut out: Vec<(IssueNumber, Entry)> = Vec::new();
+    for (issue, entry) in entries {
+        match out.iter_mut().find(|(known, _)| *known == issue) {
+            Some((_, known)) => known.merge(entry),
+            None => out.push((issue, entry)),
+        }
+    }
+    out
 }
 
-/// The queued issues, in arrival order, with the open sweep and the pending set.
-#[derive(Debug, Default)]
-struct Queue {
-    entries: HashMap<IssueNumber, Entry>,
-    order: VecDeque<IssueNumber>,
-    /// The last sweep generation given out.
-    generation: u64,
-    sweep: Option<OpenSweep>,
-    /// The evaluations that ended `failed` or `deferred`, each with the state-sync cause only.
-    pending: HashMap<IssueNumber, Entry>,
-    /// When the pending set is retried; `None` when it is empty or was just taken.
-    pending_due: Option<Instant>,
+/// Coalesces `entry` into number `issue`'s `evaluate` job in `project`, ready at once, under a
+/// fresh UUID v7 hand-off id.
+pub async fn plan_evaluate(
+    queue: &PgJobQueue,
+    project: &ProjectId,
+    issue: IssueNumber,
+    entry: &Entry,
+) -> Result<Coalesced, PgJobQueueError> {
+    let hand_off = Uuid::now_v7().to_string();
+    queue
+        .coalesce(NewJob {
+            coalesce_key: Some(evaluate_key(project, &issue)),
+            scope: NewJobScope::Service(ServiceScope {
+                project: project.clone(),
+                issue: Some(issue),
+            }),
+            kind: Kind::Job(JobKind::Evaluate),
+            executor: Executor::Plane,
+            requirements: Value::Object(Map::new()),
+            payload: entry.to_payload(&hand_off),
+            priority: 0,
+            delay: Duration::ZERO,
+        })
+        .await
 }
 
-impl Queue {
-    fn push(&mut self, issue: IssueNumber, entry: Entry) {
-        match self.entries.get_mut(&issue) {
-            Some(queued) => queued.merge(entry),
-            None => {
-                self.order.push_back(issue.clone());
-                self.entries.insert(issue, entry);
-            }
+/// Plans `entries`, merged per number, each with [`plan_evaluate`]; every number is tried, and
+/// the first error is returned.
+async fn plan_all(
+    queue: &PgJobQueue,
+    project: &ProjectId,
+    entries: impl IntoIterator<Item = (IssueNumber, Entry)>,
+) -> Result<(), PgJobQueueError> {
+    let mut first = Ok(());
+    for (issue, entry) in merged(entries) {
+        if entry.is_empty() {
+            continue;
         }
-    }
-
-    fn pop(&mut self) -> Option<(IssueNumber, Entry)> {
-        while let Some(issue) = self.order.pop_front() {
-            if let Some(entry) = self.entries.remove(&issue) {
-                return Some((issue, entry));
-            }
-        }
-        None
-    }
-
-    /// Takes the whole pending set, by issue number, and clears its deadline.
-    fn take_pending(&mut self) -> Vec<(IssueNumber, Entry)> {
-        self.pending_due = None;
-        let mut pending: Vec<(IssueNumber, Entry)> = self.pending.drain().collect();
-        pending.sort_by_key(|(issue, _)| issue.0);
-        pending
-    }
-
-    /// Adds `entry` to the pending set, merged with the one there, and sets the retry deadline
-    /// when none is set.
-    fn hold(&mut self, issue: IssueNumber, entry: Entry, now: Instant) {
-        match self.pending.get_mut(&issue) {
-            Some(held) => held.merge(entry),
-            None => {
-                self.pending.insert(issue, entry);
-            }
-        }
-        if self.pending_due.is_none() {
-            self.pending_due = Some(now + PENDING_RETRY);
-        }
-    }
-
-    /// Reports `issue`'s final outcome to the sweep of `generation`, if it is the open one and
-    /// still waits for the issue, and answers the sweep once nothing is outstanding.
-    fn report(&mut self, generation: u64, issue: &IssueNumber, clean: bool) {
-        let Some(open) = self
-            .sweep
-            .as_mut()
-            .filter(|open| open.generation == generation)
-        else {
-            return;
-        };
-        if !open.outstanding.remove(issue) {
-            return;
-        }
-        open.clean &= clean;
-        if open.outstanding.is_empty()
-            && let Some(open) = self.sweep.take()
+        if let Err(error) = plan_evaluate(queue, project, issue, &entry).await
+            && first.is_ok()
         {
-            // A sweep no longer waiting has nothing to learn.
-            let _ = open.done.send(open.clean);
+            first = Err(error);
         }
     }
+    first
 }
 
-/// What the hand-off and the worker share.
-#[derive(Debug, Default)]
-struct Shared {
-    queue: Mutex<Queue>,
-    notify: Notify,
-}
-
-impl Shared {
-    fn queue(&self) -> MutexGuard<'_, Queue> {
-        // The queue is consistent after every statement, so a panic elsewhere leaves it usable.
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn push(&self, entries: impl IntoIterator<Item = (IssueNumber, Entry)>) {
-        let mut pushed = false;
-        {
-            let mut queue = self.queue();
-            for (issue, entry) in entries {
-                queue.push(issue, entry);
-                pushed = true;
-            }
-        }
-        if pushed {
-            // Keeps a permit when the worker is not waiting, so no wake-up is lost.
-            self.notify.notify_one();
-        }
-    }
-}
-
-/// The hand-off into one repository's queue.
+/// The hand-off into one project's `evaluate` jobs.
 #[derive(Clone, Debug)]
 pub struct StateSync {
+    queue: PgJobQueue,
+    project: ProjectId,
     repository: String,
     /// The `plan approved` label in labels mode; `None` in field mode.
     plan_approved: Option<String>,
-    shared: Arc<Shared>,
 }
 
 impl StateSync {
-    /// The hand-off for `settings.repository` and the worker that drains it with `tracker`.
-    ///
-    /// `settings.peer_logins` must not repeat `settings.bot`.
-    pub fn new<T>(tracker: Arc<T>, settings: Settings) -> (Self, Worker<T>) {
-        debug_assert!(
-            !settings
-                .peer_logins
-                .iter()
-                .any(|peer| peer.0.eq_ignore_ascii_case(&settings.bot.0)),
-            "a peer login repeats the bot's"
-        );
-        let shared = Arc::new(Shared::default());
-        let plan_approved = match &settings.state.source {
+    /// The hand-off of `project`, whose issues are in `repository` (`owner/name`), with the
+    /// state source `source` of `tracker.state`, planning on `queue`.
+    pub fn new(
+        queue: PgJobQueue,
+        project: ProjectId,
+        repository: String,
+        source: &FieldSource,
+    ) -> Self {
+        let plan_approved = match source {
             FieldSource::Labels { label } => {
                 LabelPattern::new(label).map(|pattern| pattern.label(PLAN_APPROVED))
             }
             FieldSource::Field { .. } => None,
         };
-        let handle = Self {
-            repository: settings.repository.clone(),
+        Self {
+            queue,
+            project,
+            repository,
             plan_approved,
-            shared: Arc::clone(&shared),
-        };
-        let worker = Worker {
-            tracker,
-            settings,
-            shared,
-            settle: VecDeque::new(),
-            sink: Arc::new(|line: &str| tracing::info!(target: "state_sync", "{line}")),
-        };
-        (handle, worker)
+        }
     }
 
-    /// Reduces `event` for state-sync and for approvals and the keeper, and queues the
-    /// entries, without waiting and without any tracker call.
-    pub fn on_delivery(&self, event: &WatchEvent) {
+    /// Reduces `event` for state-sync and for approvals and the keeper, and coalesces one
+    /// `evaluate` job per number it names, without any tracker call. Every number is tried; the
+    /// first queue error is returned.
+    pub async fn on_delivery(&self, event: &WatchEvent) -> Result<(), PgJobQueueError> {
         let state_sync = trigger::reduce(event, &self.repository);
         let approvals =
             approvals_trigger::reduce(event, &self.repository, self.plan_approved.as_deref());
-        self.shared.push(state_sync.into_iter().chain(approvals));
+        plan_all(
+            &self.queue,
+            &self.project,
+            state_sync.into_iter().chain(approvals),
+        )
+        .await
     }
 
-    /// Queues `issue` with `cause`, merged into its entry when it is already queued.
-    pub fn enqueue(&self, issue: IssueNumber, cause: Cause) {
-        self.shared.push([(issue, Entry::of(cause))]);
+    /// Coalesces `issue`'s `evaluate` job with `cause`.
+    pub async fn enqueue(
+        &self,
+        issue: IssueNumber,
+        cause: Cause,
+    ) -> Result<Coalesced, PgJobQueueError> {
+        plan_evaluate(&self.queue, &self.project, issue, &Entry::of(cause)).await
     }
 
-    /// How many issues are queued.
-    pub fn queued(&self) -> usize {
-        self.shared.queue().entries.len()
+    /// The project.
+    pub fn project(&self) -> &ProjectId {
+        &self.project
     }
 
-    /// The repository, `owner/name`, as the settings give it.
+    /// The repository, `owner/name`, as given.
     pub fn repository(&self) -> &str {
         &self.repository
     }
-
-    /// Opens a sweep of `issues`: takes the whole pending set, merges each of its entries with
-    /// a sweep cause, marks them and a sweep entry for each of `issues` with a new generation,
-    /// and queues them. The receiver answers whether every marked entry's final outcome was
-    /// neither `failed` nor `deferred`, at once `true` when there is nothing to evaluate.
-    ///
-    /// A new sweep replaces an open one, whose receiver then reads as not clean.
-    pub(crate) fn begin_sweep(&self, issues: Vec<IssueNumber>) -> oneshot::Receiver<bool> {
-        let (done, receiver) = oneshot::channel();
-        let pushed = {
-            let mut queue = self.shared.queue();
-            let mut entries: Vec<(IssueNumber, Entry)> = queue
-                .take_pending()
-                .into_iter()
-                .map(|(issue, mut entry)| {
-                    entry.merge(Entry::of(Cause::Sweep));
-                    (issue, entry)
-                })
-                .collect();
-            entries.extend(
-                issues
-                    .into_iter()
-                    .map(|issue| (issue, Entry::of(Cause::Sweep))),
-            );
-            queue.generation += 1;
-            let generation = queue.generation;
-            let mut outstanding = HashSet::new();
-            for (issue, entry) in &mut entries {
-                entry.sweep = Some(generation);
-                outstanding.insert(issue.clone());
-            }
-            let pushed = !entries.is_empty();
-            for (issue, entry) in entries {
-                queue.push(issue, entry);
-            }
-            if outstanding.is_empty() {
-                queue.sweep = None;
-                // The receiver is still held here.
-                let _ = done.send(true);
-            } else {
-                queue.sweep = Some(OpenSweep {
-                    generation,
-                    outstanding,
-                    clean: true,
-                    done,
-                });
-            }
-            pushed
-        };
-        if pushed {
-            self.shared.notify.notify_one();
-        }
-        receiver
-    }
 }
 
-/// The one worker of a repository's queue.
-pub struct Worker<T> {
+/// What one evaluation of an entry gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Evaluated {
+    /// Whether state-sync ended `failed` or `deferred`, so the evaluation is tried again.
+    pub retry: bool,
+    /// The issues a fan-out names, each with its entry.
+    pub fan_out: Vec<(IssueNumber, Entry)>,
+    /// The settle repeat the evaluation needs; `None` when it needs none.
+    pub settle: Option<SettleNeed>,
+}
+
+/// A fresh triggered evaluation's need of a settle repeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettleNeed {
+    /// Whether the fan-out failed, so the repeat fans out again.
+    pub fan_out_failed: bool,
+}
+
+/// The evaluators of one repository: one decoded entry at a time, from fresh tracker reads.
+pub struct Evaluator<T> {
     tracker: Arc<T>,
     settings: Settings,
-    shared: Arc<Shared>,
-    /// The settle repeats, by deadline, each with the fan-out mark it keeps.
-    settle: VecDeque<(Instant, IssueNumber, bool)>,
     sink: Sink,
 }
 
-impl<T> Worker<T>
+impl<T> std::fmt::Debug for Evaluator<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Evaluator")
+            .field("repository", &self.settings.repository)
+            .finish()
+    }
+}
+
+impl<T> Evaluator<T>
 where
     T: Issues
         + Links
@@ -458,85 +661,47 @@ where
         + CommentEdits
         + ArtifactReads,
 {
-    /// The worker writing each evaluation's line to `sink` instead of the default `tracing` event.
+    /// The evaluators of `settings.repository` with `tracker`, writing each line as a `tracing`
+    /// event.
+    ///
+    /// `settings.peer_logins` must not repeat `settings.bot`.
+    pub fn new(tracker: Arc<T>, settings: Settings) -> Self {
+        debug_assert!(
+            !settings
+                .peer_logins
+                .iter()
+                .any(|peer| peer.0.eq_ignore_ascii_case(&settings.bot.0)),
+            "a peer login repeats the bot's"
+        );
+        Self {
+            tracker,
+            settings,
+            sink: Arc::new(|line: &str| tracing::info!(target: "state_sync", "{line}")),
+        }
+    }
+
+    /// The evaluators writing each evaluation's line to `sink` instead.
     #[must_use]
     pub fn with_sink(mut self, sink: Sink) -> Self {
         self.sink = sink;
         self
     }
 
-    /// Evaluates until nothing is queued and no settle repeat or pending retry is due at the
-    /// current time, then returns.
-    pub async fn drain(&mut self) {
-        loop {
-            self.release_due(Instant::now());
-            let next = self.shared.queue().pop();
-            let Some((issue, entry)) = next else {
-                return;
-            };
-            self.process(issue, entry).await;
-        }
+    /// The repository, `owner/name`, as the settings give it.
+    pub fn repository(&self) -> &str {
+        &self.settings.repository
     }
 
-    /// Drains, then waits for a hand-off, the next settle deadline or the pending retry, for
-    /// ever.
-    pub async fn run(mut self) {
-        let shared = Arc::clone(&self.shared);
-        loop {
-            self.drain().await;
-            let settle = self.settle.front().map(|(deadline, _, _)| *deadline);
-            let pending = shared.queue().pending_due;
-            let next = match (settle, pending) {
-                (Some(settle), Some(pending)) => Some(settle.min(pending)),
-                (deadline, None) | (None, deadline) => deadline,
-            };
-            match next {
-                Some(deadline) => {
-                    tokio::select! {
-                        () = shared.notify.notified() => {}
-                        () = tokio::time::sleep_until(deadline) => {}
-                    }
-                }
-                None => shared.notify.notified().await,
-            }
-        }
-    }
-
-    /// Queues every settle repeat due at `now` as a repeat without a cause, and the whole
-    /// pending set when its retry is due.
-    fn release_due(&mut self, now: Instant) {
-        let mut due = Vec::new();
-        while self
-            .settle
-            .front()
-            .is_some_and(|(deadline, _, _)| *deadline <= now)
-        {
-            if let Some((_, issue, fan_out)) = self.settle.pop_front() {
-                let mut entry = Entry::triggered(Vec::new());
-                entry.fan_out = fan_out;
-                entry.repeat = true;
-                due.push((issue, entry));
-            }
-        }
-        let mut queue = self.shared.queue();
-        for (issue, entry) in due {
-            queue.push(issue, entry);
-        }
-        if queue.pending_due.is_some_and(|deadline| deadline <= now) {
-            for (issue, entry) in queue.take_pending() {
-                queue.push(issue, entry);
-            }
-        }
-    }
-
-    /// Runs each evaluator one entry has a cause for, in order: state-sync, then approvals.
-    /// A PR cause is queued but not evaluated yet.
-    async fn process(&mut self, issue: IssueNumber, entry: Entry) {
-        if let Some(cause) = entry.cause.clone() {
-            self.sync(issue.clone(), &entry, cause).await;
-        } else if let Some(generation) = entry.sweep {
-            // Without a state-sync cause there is no outcome to wait for.
-            self.shared.queue().report(generation, &issue, true);
+    /// Runs each evaluator `entry` has a cause for on `issue`, in order: the fan-out, state-sync,
+    /// then approvals. A PR cause runs nothing yet.
+    pub async fn run(&self, issue: IssueNumber, entry: &Entry) -> Evaluated {
+        let mut evaluated = Evaluated {
+            retry: false,
+            fan_out: Vec::new(),
+            settle: None,
+        };
+        if let Some(cause) = &entry.cause {
+            self.sync(issue.clone(), entry, cause, &mut evaluated).await;
         }
         if let Some(cause) = entry.approvals {
             let line = approvals_evaluate::evaluate(
@@ -549,21 +714,21 @@ where
             .await;
             (self.sink)(&line.to_string());
         }
+        evaluated
     }
 
-    /// Fans out, evaluates and logs one state-sync cause, then queues its requeue or settle
-    /// repeat, each with the state-sync cause only. A final `failed` or `deferred` outcome goes
-    /// to the pending set, and a marked entry's final outcome is reported to its sweep.
-    async fn sync(&mut self, issue: IssueNumber, entry: &Entry, cause: Cause) {
+    /// Fans out, evaluates and logs one state-sync cause, and records whether it is tried again
+    /// and whether it needs a settle repeat.
+    async fn sync(&self, issue: IssueNumber, entry: &Entry, cause: &Cause, out: &mut Evaluated) {
         let fan_out = if entry.fan_out {
             Some(self.fan_out(&issue).await)
         } else {
             None
         };
-        let mut evaluation = evaluate(&*self.tracker, &self.settings, issue.clone(), &cause).await;
+        let mut evaluation = evaluate(&*self.tracker, &self.settings, issue, cause).await;
         evaluation.line["fan_out"] = match &fan_out {
-            None => serde_json::Value::Null,
-            Some(Ok(())) => "done".into(),
+            None => Value::Null,
+            Some(Ok(_)) => "done".into(),
             Some(Err(_)) => "failed".into(),
         };
         if let Some(Err(error)) = &fan_out {
@@ -572,44 +737,22 @@ where
         evaluation.line["repeat"] = entry.repeat.into();
         (self.sink)(&evaluation.line.to_string());
 
-        // A failed fan-out keeps its mark, so the repeat reads the blocked issues again.
-        let keep_mark = matches!(fan_out, Some(Err(_)));
+        let fan_out_failed = matches!(fan_out, Some(Err(_)));
+        if let Some(Ok(entries)) = fan_out {
+            out.fan_out = entries;
+        }
         let outcome = evaluation.outcome;
-        if outcome == Outcome::Deferred && !entry.requeued {
-            let mut again = Entry::of(cause);
-            again.fan_out = keep_mark;
-            again.repeat = entry.repeat;
-            again.requeued = true;
-            again.sweep = entry.sweep;
-            self.shared.push([(issue, again)]);
-            return;
-        }
-        let held = matches!(outcome, Outcome::Failed | Outcome::Deferred);
+        out.retry = matches!(outcome, Outcome::Failed | Outcome::Deferred);
+        if outcome != Outcome::Deferred && matches!(cause, Cause::Triggered { .. }) && !entry.repeat
         {
-            let mut queue = self.shared.queue();
-            if held {
-                let mut pending = Entry::of(cause.clone());
-                pending.fan_out = keep_mark;
-                pending.repeat = entry.repeat;
-                queue.hold(issue.clone(), pending, Instant::now());
-            }
-            if let Some(generation) = entry.sweep {
-                queue.report(generation, &issue, !held);
-            }
-        }
-        if outcome == Outcome::Deferred {
-            return;
-        }
-        if matches!(cause, Cause::Triggered { .. }) && !entry.repeat {
-            self.settle
-                .push_back((Instant::now() + SETTLE, issue, keep_mark));
+            out.settle = Some(SettleNeed { fan_out_failed });
         }
     }
 
-    /// Queues every issue `issue` blocks in the same repository, with the close or reopen of
-    /// `issue` as its cause: `Reopened` when the issue reads open now, `Closed` otherwise, so
+    /// The entries of every issue `issue` blocks in the same repository, with the close or reopen
+    /// of `issue` as its cause: `Reopened` when the issue reads open now, `Closed` otherwise, so
     /// deliveries out of order give the change the facts show.
-    async fn fan_out(&self, issue: &IssueNumber) -> Result<(), String> {
+    async fn fan_out(&self, issue: &IssueNumber) -> Result<Vec<(IssueNumber, Entry)>, String> {
         let read = self
             .tracker
             .read_issue(issue.clone(), None)
@@ -625,7 +768,7 @@ where
             .read_dependencies(issue.clone(), Direction::Blocking)
             .await
             .map_err(|error| error.to_string())?;
-        let entries: Vec<(IssueNumber, Entry)> = blocked
+        Ok(blocked
             .into_iter()
             .filter(|dependency| {
                 dependency
@@ -640,8 +783,120 @@ where
                 }];
                 (dependency.number, Entry::triggered(cause))
             })
-            .collect();
-        self.shared.push(entries);
-        Ok(())
+            .collect())
+    }
+}
+
+/// Runs `evaluate` jobs with the [`Evaluator`] of each project it serves.
+pub struct EvaluateHandler<T> {
+    queue: PgJobQueue,
+    evaluators: HashMap<ProjectId, Arc<Evaluator<T>>>,
+    settle: Duration,
+}
+
+impl<T> std::fmt::Debug for EvaluateHandler<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvaluateHandler")
+            .field("projects", &self.evaluators.keys().collect::<Vec<_>>())
+            .field("settle", &self.settle)
+            .finish()
+    }
+}
+
+impl<T> EvaluateHandler<T> {
+    /// The handler of the projects of `evaluators`, each with its evaluators, built by the caller
+    /// from the project's record and its repository's config, planning fan-outs on `queue`, with
+    /// a settle delay of [`SETTLE`].
+    pub fn new(
+        queue: PgJobQueue,
+        evaluators: impl IntoIterator<Item = (ProjectId, Evaluator<T>)>,
+    ) -> Self {
+        Self {
+            queue,
+            evaluators: evaluators
+                .into_iter()
+                .map(|(project, evaluator)| (project, Arc::new(evaluator)))
+                .collect(),
+            settle: SETTLE,
+        }
+    }
+
+    /// The handler with a settle delay of `settle` instead.
+    #[must_use]
+    pub fn with_settle(mut self, settle: Duration) -> Self {
+        self.settle = settle;
+        self
+    }
+}
+
+impl<T> PlaneJobHandler for EvaluateHandler<T>
+where
+    T: Issues
+        + Links
+        + Fields
+        + Statuses
+        + Comments
+        + Collaborators
+        + Assignments
+        + Reactions
+        + CommentEdits
+        + ArtifactReads
+        + Send
+        + Sync
+        + 'static,
+{
+    /// Decodes the job's payload and runs its project's evaluators on its number, then plans the
+    /// fan-out. The attempt fails for a job of a project the handler does not serve, on a queue
+    /// error, and when state-sync ended `failed` or `deferred`. Otherwise the job completes with
+    /// the carry rule over the base its settle state calls for: after a fresh triggered
+    /// evaluation a new settle marker, re-opening after the settle delay; when a marker not yet
+    /// due was set aside, that marker, re-opening when it is due; and otherwise nothing.
+    fn run(&self, job: Job) -> HandlerFuture {
+        let queue = self.queue.clone();
+        let settle = self.settle;
+        let scope = match &job.scope {
+            JobScope::Service(ServiceScope {
+                project,
+                issue: Some(issue),
+            }) => self
+                .evaluators
+                .get(project)
+                .map(|evaluator| (project.clone(), issue.clone(), Arc::clone(evaluator))),
+            _ => None,
+        };
+        Box::pin(async move {
+            let Some((project, issue, evaluator)) = scope else {
+                return Err(AttemptFailure::failed());
+            };
+            let now = queue
+                .plane_time()
+                .await
+                .map_err(|_| AttemptFailure::failed())?;
+            let decoded = Entry::from_payload(&job.payload, now);
+            let evaluated = evaluator.run(issue, &decoded.entry).await;
+            plan_all(&queue, &project, evaluated.fan_out)
+                .await
+                .map_err(|_| AttemptFailure::failed())?;
+            if evaluated.retry {
+                return Err(AttemptFailure::failed());
+            }
+            let (base, repeat_after) =
+                completion(evaluated.settle, decoded.aside.as_ref(), now, settle);
+            Ok(Done {
+                usage: Value::Null,
+                successors: Successors {
+                    repeat_after,
+                    carry: Some(Carry {
+                        taken: job.payload,
+                        base,
+                    }),
+                    ..Successors::default()
+                },
+            })
+        })
+    }
+
+    fn reopen_exhausted(&self) -> Option<Duration> {
+        Some(PENDING_RETRY)
     }
 }

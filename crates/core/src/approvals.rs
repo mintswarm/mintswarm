@@ -3,11 +3,11 @@
 //! - [`approver`]: the reads behind who approves, the tracker issue's owner up its parent
 //!   chain and the CODEOWNERS approval groups of a pull request's changed paths, fed into the
 //!   pure rules of [`mintswarm_rules::approver`].
-//! - [`trigger`]: the deliveries that queue an issue for approvals, or a pull request for the
-//!   keeper, on the state-sync queue; a `plan approved` label's delivery carries its sender.
+//! - [`trigger`]: the deliveries that plan an issue for approvals, or a pull request for the
+//!   keeper, on its `evaluate` job; a `plan approved` label's delivery carries its sender.
 //! - [`judge`]: the pure judge of the approve, reject and help comments of an issue.
-//! - [`evaluate`]: one approvals evaluation from fresh reads, which the state-sync queue's
-//!   worker runs after state-sync; it opens the wait on a package delivery, judges or sets back
+//! - [`evaluate`]: one approvals evaluation from fresh reads, which an `evaluate` job runs after
+//!   state-sync; it opens the wait on a package delivery, judges or sets back
 //!   a hand-set `plan approved`, judges the commands, carries out the verdicts through
 //!   [`write`], and logs.
 //! - [`write`]: the effects of a decision in design #548 §6.4's order, with the record as the

@@ -1,15 +1,20 @@
 //! Keeping `msw-state` in step with the tracker, design §4–§10.
 //!
-//! [`trigger`] reduces a normalised delivery to the issues it concerns, [`queue`] holds them in
-//! one set per repository with one [`Worker`], [`evaluate`] evaluates one issue from fresh reads
-//! under the [`rule`], and [`report`] posts the blocker notes of active issues.
+//! The evaluations run as service jobs on the Postgres job queue, with no state in memory:
 //!
-//! [`sweep`] reconciles what deliveries missed: the [`Sweeper`] lists the trusted issues updated
-//! since its checkpoint and queues each with a sweep cause, and [`store`] keeps the checkpoint
-//! per repository, moved on only when every evaluation of a sweep has completed.
+//! - [`trigger`] reduces a normalised delivery to the issues it concerns, and [`queue`]'s
+//!   [`StateSync`] hand-off coalesces one `evaluate` job per number of a project.
+//! - [`queue`]'s [`EvaluateHandler`] runs each `evaluate` job with the project's [`Evaluator`]:
+//!   [`evaluate`] evaluates one issue from fresh reads under the [`rule`], and [`report`] posts
+//!   the blocker notes of active issues. A fresh triggered evaluation repeats once, a settle
+//!   delay later, on the same job.
+//! - [`sweep`] reconciles what deliveries missed: a `sweep` job per project lists the trusted
+//!   issues updated since its checkpoint and plans an `evaluate` job for each with a sweep
+//!   cause, and a `sweep_commit` job, blocked until every one of them has finished, stores the
+//!   checkpoint per repository in [`store`].
 //!
-//! The queue is the repository's only one: [`crate::approvals`] queues its issues and pull
-//! requests on it too, and the worker runs approvals after state-sync for the same number.
+//! An `evaluate` job serves every evaluator of its number: [`crate::approvals`] plans its issues
+//! and pull requests on the same jobs, and the handler runs approvals after state-sync.
 
 pub mod evaluate;
 pub mod queue;
@@ -20,5 +25,5 @@ pub mod sweep;
 pub mod trigger;
 
 pub use evaluate::{Evaluation, Outcome, Settings};
-pub use queue::{StateSync, Worker};
-pub use sweep::{SweepTrigger, Sweeper};
+pub use queue::{EvaluateHandler, Evaluator, StateSync};
+pub use sweep::{SweepCommitHandler, SweepHandler};
