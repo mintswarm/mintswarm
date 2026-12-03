@@ -46,9 +46,10 @@ const DEFAULT_MAPPING: &str = "default";
 /// - `repositories`: a non-empty list of mappings with `repo_key` (a [`RepoKey`](mintswarm_domain::ids::RepoKey)), `repo`
 ///   (`owner/name`) and `work_branch` (a valid branch name). A repo key or a `repo` already
 ///   given, the latter compared in ASCII lower case, is refused at the later entry.
-/// - `trackers`: a non-empty list of mappings with `tracker_key` (a [`TrackerKey`](mintswarm_domain::ids::TrackerKey)) and `repo`
-///   (`owner/name`), both required, then `role` (`tracking` or `source`, `tracking` when
-///   absent), `mapping` (a [`MappingName`](mintswarm_domain::ids::MappingName), `default` when absent) and `target` (a
+/// - `trackers`: a non-empty list of mappings with `tracker_key` (a
+///   [`TrackerKey`](mintswarm_domain::ids::TrackerKey)) and `repo` (`owner/name`), both required,
+///   then `role` (`tracking` or `source`, `tracking` when absent), `mapping` (a
+///   [`MappingName`](mintswarm_domain::ids::MappingName), `default` when absent) and `target` (a
 ///   tracker key, optional), checked in that order, with duplicates refused as for repositories.
 /// - `locations`: a mapping with `definitions`, required, and `settings`, optional, each a
 ///   mapping with `repo` (`owner/name`), `ref` (a valid branch name) and `path` (empty, or

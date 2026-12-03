@@ -113,14 +113,14 @@ impl From<tokio_postgres::Error> for ReconcileError {
 /// `records` names, in any role, two records that give one installation different accounts, and
 /// two that give it different App roles, a role given in one and absent in the other counting as
 /// different; each error names both projects. It then upserts `installations` by host and id, a
-/// stored account and role taking the file's, and writes the row only when either differs. A project with no row is inserted as [`ProjectMode::Observed`]; a
-/// stored project's mode is never changed. Its name, owner, weight and decision tracker are
-/// updated only when they differ, and its repositories by repo key, trackers by tracker key and
-/// locations by kind are inserted, updated and deleted only where they differ; an updated child
-/// row is deleted and written again, after every project's deletions, so a repository may move
-/// between keys or projects in one run. A stored project's `row_version` rises by one when
-/// anything of it changed. Projects the file does not
-/// name are left as they are.
+/// stored account and role taking the file's, and writes the row only when either differs. A
+/// project with no row is inserted as [`ProjectMode::Observed`]; a stored project's mode is never
+/// changed. Its name, owner, weight and decision tracker are updated only when they differ, and its
+/// repositories by repo key, trackers by tracker key and locations by kind are inserted, updated
+/// and deleted only where they differ; an updated child row is deleted and written again, after
+/// every project's deletions, so a repository may move between keys or projects in one run. A
+/// stored project's `row_version` rises by one when anything of it changed. Projects the file does
+/// not name are left as they are.
 pub async fn reconcile(
     pool: &Pool,
     records: &[ProjectRecord],
