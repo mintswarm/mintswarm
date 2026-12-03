@@ -123,7 +123,7 @@ use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use serde_json::{Map, Value};
 
 use crate::activity::check_activity;
-use crate::state::check_options;
+use crate::state::{check_options, check_state_section};
 use crate::{
     Action, ActionTable, ActionTrust, ActivityRule, Error, Path, People, Stage, StateSettings,
     StatusMode, Trust, TrustMatch, parse_yaml, shlex_split,
@@ -1203,6 +1203,28 @@ fn check_tracker_value(
         &["source", "field", "label"]
     };
     known(block, path, keys)?;
+    let (source, status) = check_location(block, path, with_status)?;
+    let Some(status) = status else {
+        return Ok((source, None));
+    };
+    let options = check_options(block.get("options"), &path.key("options"))?;
+    Ok((
+        source.clone(),
+        Some(StateSettings {
+            source,
+            status,
+            options,
+        }),
+    ))
+}
+
+/// The location keys of a tracker value block at `path`: `source`, `field` and `label`, built
+/// into its [`FieldSource`], and, `with_status`, `status`. The block's other keys are not read.
+fn check_location(
+    block: &Map<String, Value>,
+    path: &Path,
+    with_status: bool,
+) -> Result<(FieldSource, Option<StatusMode>), Error> {
     let one_of = |key: &str, allowed: [&str; 2]| match block.get(key) {
         Some(Value::String(value)) if allowed.contains(&value.as_str()) => Ok(value.as_str()),
         other => Err(Error::schema(
@@ -1245,15 +1267,46 @@ fn check_tracker_value(
         "issue_status" => StatusMode::IssueStatus,
         _ => StatusMode::Off,
     };
-    let options = check_options(block.get("options"), &path.key("options"))?;
-    Ok((
-        source.clone(),
-        Some(StateSettings {
-            source,
-            status,
-            options,
-        }),
-    ))
+    Ok((source, Some(status)))
+}
+
+/// A tracker mapping's sections at `path`, the keys of `mappings/<mapping-name>.yaml` at its
+/// root. They are checked as [`check_tracker`] checks a `tracker` block, except that `state` also
+/// takes the state-section form of design §6.1: the location keys beside `states` and `extra`
+/// ([`check_state_section`]). That form refuses `options` beside it, as a block holding both
+/// forms, and any other key as `unknown key`.
+pub(crate) fn check_mapping(
+    value: &Value,
+    path: &Path,
+    roles: &[&dyn RoleDescriptor],
+) -> Result<(), Error> {
+    let map = mapping(value, path)?;
+    let section = match map.get("state") {
+        Some(Value::Object(state))
+            if state.contains_key("states") || state.contains_key("extra") =>
+        {
+            state
+        }
+        _ => return check_tracker(value, path, roles).map(|_| ()),
+    };
+    let mut rest = map.clone();
+    rest.remove("state");
+    check_tracker(&Value::Object(rest), path, roles)?;
+    let state_path = path.key("state");
+    if section.contains_key("options") {
+        return Err(Error::schema(
+            &state_path,
+            "holds both forms: options beside states or extra",
+        ));
+    }
+    known(
+        section,
+        &state_path,
+        &["source", "field", "label", "status", "states", "extra"],
+    )?;
+    check_location(section, &state_path, true)?;
+    check_state_section(&map["state"], &state_path)?;
+    Ok(())
 }
 
 /// `tracker.fields`: each `<role>` entry is checked through the registered descriptor of that
