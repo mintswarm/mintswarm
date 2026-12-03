@@ -84,7 +84,7 @@ async fn the_embedded_tree_creates_the_blob_table() {
         outcome
             .applied
             .iter()
-            .any(|applied| applied.name == "blobs"),
+            .any(|applied| applied.name == "plane"),
         "{:?}",
         outcome.applied
     );

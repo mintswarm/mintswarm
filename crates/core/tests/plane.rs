@@ -303,7 +303,7 @@ mod pg_tests {
             outcome
                 .applied
                 .iter()
-                .any(|applied| applied.name == "projects"),
+                .any(|applied| applied.name == "plane"),
             "{outcome:?}"
         );
         let admin = connect(db.config()).await;

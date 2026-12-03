@@ -257,7 +257,7 @@ async fn the_embedded_tree_creates_the_watch_tables_once() {
         outcome
             .applied
             .iter()
-            .any(|applied| applied.name == "watch_log"),
+            .any(|applied| applied.name == "plane"),
         "{:?}",
         outcome.applied
     );

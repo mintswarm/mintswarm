@@ -683,13 +683,10 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
     ", 'reassigned', $5::text::jsonb FROM mintswarm.jobs j WHERE j.id = $1"
 );
 
-/// Whether the queue's schema has the plane-wide jobs' `jobs_scope` constraint, which the
-/// `20261203000000_plane_jobs` migration adds, the GitHub status table, which the
-/// `20261204000000_github_status` migration adds with the status poll's kind, the job log,
-/// which the `20261206000000_job_log` migration adds with the `prune_job_log` kind, the
-/// `jobs_service_kind` constraint as the `20261207000000_evaluate_jobs` migration widens it to
-/// `evaluate` and `sweep_commit`, and the runners' `mode` column, which the
-/// `20261208000000_runner_presence` migration adds: false until the leader has migrated.
+/// Whether the queue's schema, as the `20261203193607_plane` migration creates it, is in place:
+/// the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
+/// `jobs_service_kind` constraint admitting `evaluate` and `sweep_commit`, and the runners'
+/// `mode` column. False until the leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
      AND to_regclass('mintswarm.github_status_components') IS NOT NULL \

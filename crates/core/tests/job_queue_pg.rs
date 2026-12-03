@@ -2012,75 +2012,90 @@ async fn repeat_exhausted_kind_reopens_every_exhausted_job_of_the_kind() {
     assert_eq!(status(&admin, &other).await, "failed", "another kind");
 }
 
-const EVALUATE_UP: &str =
-    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.up.sql");
-const EVALUATE_DOWN: &str =
-    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.down.sql");
+const PLANE_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261203193607_plane.up.sql");
+const PLANE_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261203193607_plane.down.sql");
 
-#[tokio::test]
-async fn the_evaluate_jobs_migration_reverts_and_applies_again() {
-    let (_db, queue, admin) = setup().await;
-    queue.schema_ready().await.expect("the schema is ready");
-    let jobs = queue
-        .insert(
-            vec![
-                service(JobKind::Evaluate, Some(1), Some("evaluate:p:1"), json!({})),
-                service(JobKind::SweepCommit, None, None, json!({})),
-                plane_job(5, JobKind::Evaluate),
-            ],
-            vec![],
+/// The `mintswarm` schema as the catalog holds it: its relations, their columns, constraints
+/// and indexes, each as one line, sorted.
+async fn catalog(admin: &Client) -> Vec<String> {
+    admin
+        .query(
+            "SELECT 'relation ' || c.relname || ' ' || c.relkind::text \
+             FROM pg_class c WHERE c.relnamespace = 'mintswarm'::regnamespace \
+             UNION ALL \
+             SELECT 'column ' || c.relname || '.' || a.attname || ' ' || a.attnum::text || ' ' \
+                 || format_type(a.atttypid, a.atttypmod) || ' ' || a.attnotnull::text || ' ' \
+                 || a.attidentity::text || ' ' || coalesce(pg_get_expr(d.adbin, d.adrelid), '') \
+             FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE c.relnamespace = 'mintswarm'::regnamespace AND c.relkind = 'r' \
+                 AND a.attnum > 0 AND NOT a.attisdropped \
+             UNION ALL \
+             SELECT 'constraint ' || c.relname || '.' || k.conname || ' ' \
+                 || pg_get_constraintdef(k.oid) \
+             FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid \
+             WHERE k.connamespace = 'mintswarm'::regnamespace \
+             UNION ALL \
+             SELECT 'index ' || indexdef FROM pg_indexes WHERE schemaname = 'mintswarm' \
+             ORDER BY 1",
+            &[],
         )
         .await
-        .unwrap();
-    let taken = take(&queue, 10, LEASE).await;
-    for taken in taken {
-        queue
-            .fail(taken.fence, AttemptOutcome::Failed, Value::Null, RETRIES)
-            .await
-            .unwrap();
-    }
+        .expect("the test database answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// How many rows of `mintswarm` there are in each of `pg_class`, `pg_proc` and `pg_type`, the
+/// last without table row types and their arrays.
+async fn schema_objects(admin: &Client) -> (i64, i64, i64) {
+    let row = admin
+        .query_one(
+            "SELECT \
+               (SELECT count(*) FROM pg_class WHERE relnamespace = 'mintswarm'::regnamespace), \
+               (SELECT count(*) FROM pg_proc WHERE pronamespace = 'mintswarm'::regnamespace), \
+               (SELECT count(*) FROM pg_type t \
+                WHERE t.typnamespace = 'mintswarm'::regnamespace AND t.typrelid = 0 \
+                  AND NOT EXISTS (SELECT 1 FROM pg_type r \
+                                  WHERE r.oid = t.typelem AND r.typrelid <> 0))",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+#[tokio::test]
+async fn the_plane_migration_reverts_and_applies_again() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    let before = catalog(&admin).await;
+    assert!(!before.is_empty(), "the applier created the schema");
     admin
         .batch_execute(&format!(
-            "SET search_path TO mintswarm; BEGIN; {EVALUATE_DOWN} COMMIT;"
+            "BEGIN; SET LOCAL search_path TO mintswarm; {PLANE_DOWN} COMMIT;"
         ))
         .await
         .expect("the down migration applies");
-    for id in &jobs[..2] {
-        assert_eq!(job_count(&admin, id).await, 0);
-        assert_eq!(attempt_rows(&admin, id).await, 0);
-    }
     assert_eq!(
-        job_count(&admin, &jobs[2]).await,
-        1,
-        "a work item's evaluate stays"
+        schema_objects(&admin).await,
+        (0, 0, 0),
+        "the down migration drops everything"
     );
-    assert_eq!(attempt_rows(&admin, &jobs[2]).await, 1);
     assert!(matches!(
         queue.schema_ready().await,
         Err(PgJobQueueError::NotMigrated)
     ));
-    for kind in ["evaluate", "sweep_commit"] {
-        let raw = admin
-            .execute(
-                "INSERT INTO mintswarm.jobs (project_id, kind, executor) VALUES ($1, $2, 'plane')",
-                &[&PROJECT, &kind],
-            )
-            .await
-            .expect_err("the old check refuses it");
-        assert_eq!(raw.code(), Some(&SqlState::CHECK_VIOLATION), "{kind}");
-    }
     admin
         .batch_execute(&format!(
-            "SET search_path TO mintswarm; BEGIN; {EVALUATE_UP} COMMIT;"
+            "BEGIN; SET LOCAL search_path TO mintswarm; {PLANE_UP} COMMIT;"
         ))
         .await
         .expect("the up migration applies again");
+    assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
-    queue
-        .insert(
-            vec![service(JobKind::SweepCommit, None, None, json!({}))],
-            vec![],
-        )
-        .await
-        .expect("the widened check admits it");
 }
