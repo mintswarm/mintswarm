@@ -751,7 +751,8 @@ impl<'a> Scanner<'a> {
             .count()
     }
 
-    /// An autolink `<URL>` at `at`, outside code, to a source item.
+    /// An autolink `<URL>` at `at`, outside code and of one class throughout, whose inside is
+    /// one source URL token.
     fn autolink(&self, at: usize, end: usize) -> Option<(Range<usize>, Item)> {
         if self.byte(at) != Some(b'<') || self.class(at) == Class::Code {
             return None;
@@ -763,20 +764,31 @@ impl<'a> Scanner<'a> {
         if self.bytes[gt] != b'>' {
             return None;
         }
-        let inner = &self.text[at + 1..gt];
-        if !(self.starts_with(at + 1, "http://") || self.starts_with(at + 1, "https://")) {
+        if !(self.starts_with(at + 1, "http://") || self.starts_with(at + 1, "https://"))
+            || !self.uniform(at..gt + 1, self.class(at))
+        {
             return None;
         }
-        Some((at..gt + 1, self.source_url(inner)?))
+        // The inside is the whole of one URL token, so that nothing in it escapes the scan
+        // once the autolink is rewritten.
+        let (token, item) = self.url(at + 1, gt)?;
+        if token != (at + 1..gt) {
+            return None;
+        }
+        Some((at..gt + 1, item?))
     }
 
     /// A URL token at `at`: its range, and the item when it is a source issue or pull URL. A
-    /// scheme-less `www.` token that names no source counts only at a word boundary, a
-    /// scheme-less `github.com/` one not at all, and one without a domain not at all.
+    /// source URL counts wherever it sits; a token that names no source counts only where
+    /// cmark-gfm autolinks it, by the character before it and by its domain, and a scheme-less
+    /// `github.com/` one never.
     fn url(&self, at: usize, end: usize) -> Option<(Range<usize>, Option<Item>)> {
-        let boundary = || {
-            self.prev(at)
-                .is_none_or(|c| !(word(Some(c)) || matches!(c, '.' | '-' | '/' | '@')))
+        // Where cmark-gfm autolinks: `www.` at the start or after whitespace, `*`, `_`, `~` or
+        // `(`, and a scheme not directly after a letter, which would join it.
+        let autolinked = |scheme: bool| match self.prev(at) {
+            None => true,
+            Some(c) if scheme => !c.is_ascii_alphabetic(),
+            Some(c) => c.is_whitespace() || matches!(c, '*' | '_' | '~' | '('),
         };
         let scheme = self.starts_with(at, "http://") || self.starts_with(at, "https://");
         if !(scheme || self.starts_with(at, "www.") || self.starts_with(at, "github.com/")) {
@@ -814,11 +826,11 @@ impl<'a> Scanner<'a> {
         let token = at..at + trimmed.len();
         match self.source_url(trimmed) {
             Some(item) => Some((token, Some(item))),
-            // A scheme-less token is a URL only at a boundary, and GitHub never autolinks a
-            // scheme-less `github.com/`; a source one is matched anyway.
-            None if !scheme && (!boundary() || self.starts_with(at, "github.com/")) => None,
-            // Without a domain GitHub links nothing, and the text is scanned as plain text.
-            None if !self.domain(at, scheme) => None,
+            // A token that names no source is one only where GitHub autolinks it: after the
+            // right character, with a domain, and never as a scheme-less `github.com/`.
+            // Anything else is scanned as plain text.
+            None if !scheme && self.starts_with(at, "github.com/") => None,
+            None if !autolinked(scheme) || !self.domain(at, scheme) => None,
             None => Some((token, None)),
         }
     }

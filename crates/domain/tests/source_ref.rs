@@ -81,6 +81,8 @@ const PLAIN: &[&str] = &[
     "owner/other#1 and owner/fork#2 and https://github.com/owner/other/issues/3",
     "https://github.com/owner/other/pull/4 and https://example.com/page#12",
     "https://en.wikipedia.org/wiki/Foo_(bar)#1",
+    "(www.example.com/x,#1)",
+    "*www.example.com/x,#1*",
     "&#123; and page#1 and a/#2\n",
     "# 1 heading\n\n## Title\n",
     "| a | b |\n| - | - |\n| `x` | y |\n\nc | d\n--|--\ne | f\n",
@@ -152,6 +154,10 @@ fn drop_rewrites_each_form() {
         (
             "[https://github.com/owner/source/issues/30](https://github.com/owner/source/issues/30)",
             "(source reference removed) (source reference removed)",
+        ),
+        (
+            "<https://github.com/owner/source/issues/1),#2>",
+            "<(source reference removed)),(source reference removed)>",
         ),
         (
             "owner/source#32#33",
@@ -300,6 +306,22 @@ fn bare_numbers_in_tokens_github_does_not_autolink_are_rewritten() {
             ("www.,#1", "www.,(source reference removed)"),
             ("www.,GH-1", "www.,(source reference removed)"),
             ("https://,#1", "https://,(source reference removed)"),
+            (
+                "a,www.example.com/x,#1",
+                "a,www.example.com/x,(source reference removed)",
+            ),
+            (
+                "\"www.example.com/x,#1",
+                "\"www.example.com/x,(source reference removed)",
+            ),
+            (
+                "xhttps://example.com/x,#1",
+                "xhttps://example.com/x,(source reference removed)",
+            ),
+            (
+                "ahttp://example.com/x,GH-1",
+                "ahttp://example.com/x,(source reference removed)",
+            ),
         ] {
             let findings = find(text, surface, &source, &refs());
             assert_eq!(findings.len(), 1, "{text:?}");
@@ -312,13 +334,18 @@ fn bare_numbers_in_tokens_github_does_not_autolink_are_rewritten() {
     }
     let fork = locator("owner/fork");
     for surface in COMMIT_SURFACES {
-        let findings = find("www.,#1", surface, &fork, &refs());
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].kind, FindingKind::UnqualifiedBare);
-        assert!(findings[0].forbidden);
-        let out = neutralise("www.,#1", surface, &fork, &refs());
-        assert_eq!(out.as_str(), "www.,owner/fork#1");
-        assert_eq!(neutralise(out.as_str(), surface, &fork, &refs()), out);
+        for (text, expected) in [
+            ("www.,#1", "www.,owner/fork#1"),
+            ("a,www.example.com/x,#1", "a,www.example.com/x,owner/fork#1"),
+        ] {
+            let findings = find(text, surface, &fork, &refs());
+            assert_eq!(findings.len(), 1, "{text:?}");
+            assert_eq!(findings[0].kind, FindingKind::UnqualifiedBare);
+            assert!(findings[0].forbidden);
+            let out = neutralise(text, surface, &fork, &refs());
+            assert_eq!(out.as_str(), expected);
+            assert_eq!(neutralise(out.as_str(), surface, &fork, &refs()), out);
+        }
     }
 }
 
