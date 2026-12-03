@@ -392,9 +392,10 @@ impl PgJobLog {
     /// 4. In order: the head row is locked, the next `item_seq` made after it, and the event
     ///    inserted unless its outbox position is stored; under the head lock that check sees
     ///    only committed rows. A stored event advances the head and notifies `msw_job_log`
-    ///    with `<job_id>:<item_seq>`, the job id empty for a runner-level event; a duplicate reports the stored `item_seq` and leaves the
-    ///    head and the channel alone. For a runner's event, stored or duplicate, the watermark
-    ///    then moves to its seq if that is the next one.
+    ///    with `<job_id>:<item_seq>`, the job id empty for a runner-level event; a duplicate
+    ///    reports the stored `item_seq` and leaves the head and the channel alone. For a
+    ///    runner's event, stored or duplicate, the watermark then moves to its seq if that is
+    ///    the next one.
     /// 5. Commit or rollback is the caller's: nothing is visible, notified or acknowledged
     ///    before the commit, and a rollback leaves no trace.
     pub async fn append_in(
