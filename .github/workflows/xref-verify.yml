@@ -11,18 +11,23 @@
 #     requests and contents write on both repositories. It is never one of this project's App
 #     credentials. A fine-grained token covers one owner, so a pair under two owners needs a
 #     classic token or both repositories under one owner;
-#   - the variables XREF_VERIFY_UPSTREAM and XREF_VERIFY_FORK, each owner/repo.
-# Only this job names the environment, so no other workflow can read the token, and only the
-# step that runs the check receives it.
+#   - the variables XREF_VERIFY_UPSTREAM and XREF_VERIFY_FORK, each owner/repo;
+#   - the deployment branch rule "Protected branches only", so that only a run from master,
+#     whose workflows have passed review, can use the environment; a required reviewer may be
+#     added on top.
+# Any workflow in this repository may name the environment, so it is the deployment branch rule,
+# not this file, that keeps the token from unreviewed code. Within this job, only the step that
+# runs the check receives the token.
 name: xref-verify
 
 on:
   workflow_dispatch:
     inputs:
       wait_seconds:
-        description: Seconds to wait for timeline events
+        description: Seconds to wait for timeline events, at most 2400 (inside the job timeout)
+        type: number
         required: false
-        default: "600"
+        default: 600
 
 permissions: {}
 

@@ -19,7 +19,7 @@
 //!
 //! A target is linked when its timeline holds a `cross-referenced` event, or a `referenced`
 //! event with a commit. The timelines are read every 15 seconds until every target is linked or
-//! `--wait` seconds have passed. A surface whose control is not linked is unobserved, and the
+//! `--wait` seconds (at most [`MAX_WAIT`]) have passed. A surface whose control is not linked is unobserved, and the
 //! run is inconclusive when any surface is; otherwise it is conclusive. The JSON report goes to
 //! `--report` and a markdown table is appended to `--summary`. Everything the run created is
 //! closed or deleted once writing has started, even after an error.
@@ -45,6 +45,10 @@ pub const TOKEN_VARIABLE: &str = "XREF_VERIFY_TOKEN";
 /// The gap between two reads of the timelines.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(15);
 
+/// The longest `--wait`, in seconds: well inside the workflow's 60-minute job timeout, so the
+/// build, the paced writes, cleanup and the report still fit after the wait.
+pub const MAX_WAIT: u64 = 2400;
+
 /// The task's arguments.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Options {
@@ -56,7 +60,7 @@ pub struct Options {
     pub fork: String,
     /// The tag naming this run's targets, carriers and branches.
     pub run_tag: String,
-    /// How long to wait for timeline events, in seconds.
+    /// How long to wait for timeline events, in seconds, at most [`MAX_WAIT`].
     pub wait: u64,
     /// The JSON report's path.
     pub report: PathBuf,

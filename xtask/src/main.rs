@@ -15,8 +15,9 @@
 //! - `xref-verify --api URL --upstream O/R --fork O/R --run-tag T --wait S --report F --summary M`
 //!   checks which reference forms written on the fork `--fork` create cross-reference events on
 //!   the upstream `--upstream`, through the REST API at `URL`, with the token from
-//!   `XREF_VERIFY_TOKEN`; it writes the JSON report to `F` and appends a table to `M`. It runs
-//!   only from the manually dispatched `xref-verify` workflow.
+//!   `XREF_VERIFY_TOKEN`, waiting `S` seconds (at most 2400) for the events; it writes the JSON
+//!   report to `F` and appends a table to `M`. It runs only from the manually dispatched
+//!   `xref-verify` workflow.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -151,7 +152,9 @@ fn parse(args: &[&str]) -> Result<Task, UsageError> {
                 run_tag: required_str(&found, "--run-tag")?,
                 wait: required_str(&found, "--wait")?
                     .parse()
-                    .map_err(|_| UsageError)?,
+                    .ok()
+                    .filter(|wait| *wait <= xref_verify::MAX_WAIT)
+                    .ok_or(UsageError)?,
                 report: required(&found, "--report")?,
                 summary: required(&found, "--summary")?,
             }))
@@ -403,6 +406,20 @@ mod tests {
         args[9] = "ten";
         assert_eq!(xref(&args), Err(UsageError));
         args[9] = "-1";
+        assert_eq!(xref(&args), Err(UsageError));
+    }
+
+    #[test]
+    fn xref_verify_wait_is_bounded() {
+        let mut args = XREF;
+        let limit = xref_verify::MAX_WAIT.to_string();
+        args[9] = &limit;
+        assert!(matches!(
+            xref(&args),
+            Ok(Task::XrefVerify(xref_verify::Options { wait, .. })) if wait == xref_verify::MAX_WAIT
+        ));
+        let over = (xref_verify::MAX_WAIT + 1).to_string();
+        args[9] = &over;
         assert_eq!(xref(&args), Err(UsageError));
     }
 
