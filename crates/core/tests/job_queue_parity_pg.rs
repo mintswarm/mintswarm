@@ -482,12 +482,12 @@ async fn carry_matches(taken: Value, current: Value, base: Value, repeat: bool) 
             vec![],
         )
         .await
-        .unwrap()
+        .expect("the queue answers")
         .remove(0);
     let leased = queue
         .take(filter(1), holder(), LEASE)
         .await
-        .unwrap()
+        .expect("the queue answers")
         .remove(0);
     assert_eq!(leased.job.payload, taken);
     admin
@@ -496,7 +496,7 @@ async fn carry_matches(taken: Value, current: Value, base: Value, repeat: bool) 
             &[&key(&id), &current.to_string(), &repeat],
         )
         .await
-        .unwrap();
+        .expect("the queue answers");
     let carry = Carry {
         taken: taken.clone(),
         base,
@@ -514,7 +514,7 @@ async fn carry_matches(taken: Value, current: Value, base: Value, repeat: bool) 
             },
         )
         .await
-        .unwrap();
+        .expect("the queue answers");
     assert!(matches!(accepted, Fenced::Accepted(_)));
     let text: String = admin
         .query_one(
@@ -522,9 +522,9 @@ async fn carry_matches(taken: Value, current: Value, base: Value, repeat: bool) 
             &[&key(&id)],
         )
         .await
-        .unwrap()
+        .expect("the queue answers")
         .get(0);
-    let stored: Value = serde_json::from_str(&text).unwrap();
+    let stored: Value = serde_json::from_str(&text).expect("a stored payload is JSON");
     assert_eq!(stored, expected, "taken {taken}, current {current}");
 }
 
