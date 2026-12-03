@@ -1,6 +1,7 @@
 //! Parity between `PgJobQueue`'s SQL and the domain's pure rules: each fixture runs through the
 //! store and through `Job::ready`, `Job::grant`, `Job::expire` and `Retries::decide`, and the
-//! results must agree. Rows are read with a reader local to this file, so the store gains no
+//! assigner's probe and candidates through `Job::ready`, `Job::stale`, `seen_within` and
+//! `misfit`, and the results must agree. Rows are read with a reader local to this file, so the store gains no
 //! read method.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -12,17 +13,20 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
-use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::queue::{PgJobQueue, StoredPresence};
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::assignment::{Requirements, RunnerPresence, misfit, seen_within};
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
 use mintswarm_domain::job::{
-    AttemptOutcome, BlockReason, Executor, JobKind, JobStatus, WorkItemKind,
+    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
 };
+use mintswarm_domain::plane::{Heartbeat, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::queue::{
-    EdgeEnd, Expiry, Fenced, Holder, Job, JobQueue, JobScope, Kind, Lease, NewEdge, NewJob,
-    NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, ServiceScope, TakeFilter,
+    AssignSettings, EdgeEnd, Expiry, Fenced, Holder, Job, JobQueue, JobScope, Kind, Lease, NewEdge,
+    NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, ServiceScope,
+    TakeFilter,
 };
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
@@ -467,4 +471,284 @@ async fn fail_matches_retries_decide() {
             RetryDecision::Escalate => assert_eq!(after.not_before, before.not_before),
         }
     }
+}
+
+/// A runner job of issue `issue`, unassigned and due at once.
+fn runner_job(issue: u64) -> NewJob {
+    NewJob {
+        executor: Executor::Runner,
+        requirements: json!({}),
+        ..job_of(issue, JobKind::Implement)
+    }
+}
+
+fn runner_info(runner: &str) -> RunnerInfo {
+    RunnerInfo {
+        runner: RunnerId(runner.into()),
+        version: "0.1.0".into(),
+        host: "host".into(),
+        harnesses: vec![],
+        probes: vec![],
+        account: None,
+        workers: 2,
+        repository: "o/r".into(),
+        mode: RunnerMode::Worker,
+        features: vec![],
+        step_kinds: vec![],
+        protocol_minor: 0,
+        held_attempts: vec![],
+    }
+}
+
+fn heartbeat(runner: &str, state: RunnerState) -> Heartbeat {
+    Heartbeat {
+        runner: RunnerId(runner.into()),
+        state,
+        workers_free: 2,
+        workers_total: 2,
+        load: 0.0,
+        throttled_until: None,
+        held: vec![],
+        suspended_kept: vec![],
+        budget: vec![],
+    }
+}
+
+/// A stored presence row as the domain's live runner, with no budget limit used up.
+fn as_presence(stored: StoredPresence) -> RunnerPresence {
+    RunnerPresence {
+        runner: stored.runner,
+        project: stored.project,
+        mode: stored.mode,
+        state: stored.state,
+        workers_free: stored.workers_free,
+        workers_total: stored.workers_total,
+        load: stored.load,
+        suspended_kept: stored.suspended_kept,
+        harnesses: stored.harnesses,
+        probes: stored.probes,
+        step_kinds: stored.step_kinds,
+        throttled: stored.throttled,
+        budget_exhausted: false,
+    }
+}
+
+/// The assigner's probe and candidate selection agree with `Job::ready` (with a job's own
+/// `capacity` edge left out), `Job::stale`, `seen_within` and the SQL-visible `misfit`s, row by
+/// row.
+#[tokio::test]
+async fn assign_candidates_match_the_domain_rules() {
+    let (_db, queue, admin) = setup().await;
+    let timeout = Duration::from_secs(120);
+    let liveness = Duration::from_secs(60);
+    let assign = AssignSettings {
+        assignment_timeout: timeout,
+        liveness,
+        retries: settings(),
+    };
+    let project = ProjectId(PROJECT.into());
+    for runner in ["live", "draining", "dead"] {
+        queue
+            .hello_presence(&project, &runner_info(runner), "i-1", liveness)
+            .await
+            .unwrap();
+    }
+    queue
+        .heartbeat_presence(
+            &heartbeat("draining", RunnerState::Draining),
+            "i-1",
+            liveness,
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.runners SET last_seen = now() - interval '1 hour' \
+             WHERE runner_id = 'dead'",
+            &[],
+        )
+        .await
+        .unwrap();
+    // 0 unassigned. 1 fresh on live. 2-7 on live, fresh then stale by each of assigned_at,
+    // open_since and not_before being the latest. 8 on a dead runner. 9 on a live draining
+    // runner. 10 only its own capacity edge. 11 another edge. 12 on a paused item.
+    // 13 exhausted. 14 the capacity job of 10. 15 the plane blocker of 11.
+    let mut jobs: Vec<NewJob> = (1..=14).map(runner_job).collect();
+    jobs.push(NewJob {
+        kind: Kind::Interaction(InteractionKind::Capacity),
+        executor: Executor::Interactive,
+        ..job_of(11, JobKind::Implement)
+    });
+    jobs.push(job_of(12, JobKind::Gates));
+    let ids = queue
+        .insert(
+            jobs,
+            vec![
+                NewEdge {
+                    blocked: EdgeEnd::New(10),
+                    blocker: EdgeEnd::New(14),
+                    reason: BlockReason::Capacity,
+                },
+                NewEdge {
+                    blocked: EdgeEnd::New(11),
+                    blocker: EdgeEnd::New(15),
+                    reason: BlockReason::Pipeline,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    // Everything in the past, so only the cases below set the latest.
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET open_since = now() - interval '1000 seconds', \
+             not_before = now() - interval '1000 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let assign_to = |id: usize, runner: &'static str, ago: i64| {
+        let admin = &admin;
+        let key = key(&ids[id]);
+        async move {
+            admin
+                .execute(
+                    "UPDATE mintswarm.jobs SET assigned_runner = $2, \
+                     assigned_at = now() - make_interval(secs => $3::double precision) \
+                     WHERE id = $1",
+                    &[&key, &runner, &(ago as f64)],
+                )
+                .await
+                .unwrap();
+        }
+    };
+    assign_to(1, "live", 10).await;
+    for (id, ago) in [(2, 60), (3, 300)] {
+        assign_to(id, "live", ago).await;
+    }
+    for (id, column, ago) in [
+        (4, "open_since", 60),
+        (5, "open_since", 300),
+        (6, "not_before", 60),
+        (7, "not_before", 300),
+    ] {
+        assign_to(id, "live", 900).await;
+        admin
+            .execute(
+                &format!(
+                    "UPDATE mintswarm.jobs \
+                     SET {column} = now() - make_interval(secs => $2::double precision) \
+                     WHERE id = $1"
+                ),
+                &[&key(&ids[id]), &(ago as f64)],
+            )
+            .await
+            .unwrap();
+    }
+    assign_to(8, "dead", 10).await;
+    assign_to(9, "draining", 10).await;
+    assign_to(10, "live", 10).await;
+    assign_to(11, "dead", 10).await;
+    assign_to(12, "dead", 10).await;
+    assign_to(13, "dead", 10).await;
+    admin
+        .execute(
+            "UPDATE mintswarm.work_items SET paused = true \
+             WHERE id = (SELECT work_item_id FROM mintswarm.jobs WHERE id = $1)",
+            &[&key(&ids[12])],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET attempts = 3 WHERE id = $1",
+            &[&key(&ids[13])],
+        )
+        .await
+        .unwrap();
+
+    let now = queue.plane_time().await.unwrap();
+    let mut runners = BTreeMap::new();
+    for runner in ["live", "draining", "dead"] {
+        let stored = queue
+            .runner_presence(&RunnerId(runner.into()))
+            .await
+            .unwrap()
+            .unwrap();
+        runners.insert(runner.to_owned(), stored);
+    }
+    let retries = settings();
+    let mut expected = BTreeMap::new();
+    for id in &ids {
+        let row = read(&admin, id).await;
+        if row.job.executor != Executor::Runner {
+            continue;
+        }
+        let reasons: Vec<String> = admin
+            .query(
+                "SELECT reason FROM mintswarm.job_blocks WHERE blocked_id = $1",
+                &[&key(id)],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let blocked = reasons.iter().any(|reason| reason != "capacity");
+        let has_capacity = reasons.iter().any(|reason| reason == "capacity");
+        let kind_retries: Retries = retries.for_kind(row.job.kind);
+        if !row.job.ready(blocked, row.paused, kind_retries, now) {
+            continue;
+        }
+        let stale = row
+            .job
+            .stale(blocked, row.paused, kind_retries, now, timeout);
+        let counts = match &row.job.assigned_runner {
+            None => true,
+            Some(runner) => {
+                let stored = runners[&runner.0].clone();
+                let live = seen_within(stored.last_seen, now, liveness);
+                has_capacity
+                    || !live
+                    || misfit(
+                        Some(&Requirements::default()),
+                        Some(&project),
+                        &as_presence(stored),
+                    )
+                    .is_some()
+                    || stale
+            }
+        };
+        if counts {
+            expected.insert(id.clone(), stale);
+        }
+    }
+    let selected: BTreeMap<JobId, bool> = queue
+        .assign_candidates(&assign)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(selected, expected);
+    let index = |i: usize| ids[i].clone();
+    assert_eq!(
+        expected,
+        BTreeMap::from([
+            (index(0), false),
+            (index(3), true),
+            (index(5), true),
+            (index(7), true),
+            (index(8), false),
+            (index(9), false),
+            (index(10), false),
+        ]),
+        "the fixtures cover both answers of each condition"
+    );
+    // The probe agrees: true while any candidate is left, false once none is.
+    let mut left: Vec<JobId> = expected.into_keys().collect();
+    while let Some(next) = left.pop() {
+        assert!(queue.assign_probe(&assign).await.unwrap());
+        queue.delete(vec![next]).await.unwrap();
+    }
+    assert!(!queue.assign_probe(&assign).await.unwrap());
 }
