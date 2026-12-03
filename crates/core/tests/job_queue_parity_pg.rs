@@ -1,6 +1,6 @@
 //! Parity between `PgJobQueue`'s SQL and the domain's pure rules: each fixture runs through the
-//! store and through `Job::ready`, `Job::grant`, `Job::expire` and `Retries::decide`, and the
-//! results must agree. Rows are read with a reader local to this file, so the store gains no
+//! store and through `Job::ready`, `Job::grant`, `Job::expire`, `Retries::decide` and
+//! `Carry::payload`, and the results must agree. Rows are read with a reader local to this file, so the store gains no
 //! read method.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -21,10 +21,11 @@ use mintswarm_domain::job::{
     AttemptOutcome, BlockReason, Executor, JobKind, JobStatus, WorkItemKind,
 };
 use mintswarm_domain::queue::{
-    EdgeEnd, Expiry, Fenced, Holder, Job, JobQueue, JobScope, Kind, Lease, NewEdge, NewJob,
-    NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, ServiceScope, TakeFilter,
+    Carry, EdgeEnd, Expiry, Fenced, Holder, Job, JobQueue, JobScope, Kind, Lease, LoggedOutcome,
+    NewEdge, NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, ServiceScope,
+    Successors, TakeFilter,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
 const PROJECT: &str = "p";
@@ -465,5 +466,114 @@ async fn fail_matches_retries_decide() {
             }
             RetryDecision::Escalate => assert_eq!(after.not_before, before.not_before),
         }
+    }
+}
+
+/// Ends an attempt that took `taken` with `current` as the payload by then, carried with `base`
+/// on a rerun or a repeat, and checks the stored payload against `Carry::payload`.
+async fn carry_matches(taken: Value, current: Value, base: Value, repeat: bool) {
+    let (_db, queue, admin) = setup().await;
+    let id = queue
+        .insert(
+            vec![NewJob {
+                payload: taken.clone(),
+                ..job_of(1, JobKind::Evaluate)
+            }],
+            vec![],
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let leased = queue
+        .take(filter(1), holder(), LEASE)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(leased.job.payload, taken);
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET payload = $2::text::jsonb, rerun = NOT $3 WHERE id = $1",
+            &[&key(&id), &current.to_string(), &repeat],
+        )
+        .await
+        .unwrap();
+    let carry = Carry {
+        taken: taken.clone(),
+        base,
+    };
+    let expected = carry.payload(&current);
+    let accepted = queue
+        .complete(
+            leased.fence,
+            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            Value::Null,
+            Successors {
+                repeat_after: repeat.then_some(Duration::from_secs(60)),
+                carry: Some(carry),
+                ..Successors::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(accepted, Fenced::Accepted(_)));
+    let text: String = admin
+        .query_one(
+            "SELECT payload::text FROM mintswarm.jobs WHERE id = $1",
+            &[&key(&id)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let stored: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(stored, expected, "taken {taken}, current {current}");
+}
+
+#[tokio::test]
+async fn carry_matches_carry_payload() {
+    let cases = [
+        // No key changed: exactly the base, on a repeat and on a rerun.
+        (
+            json!({"a": {"id": 1}}),
+            json!({"a": {"id": 1}}),
+            json!({}),
+            true,
+        ),
+        (
+            json!({"a": {"id": 1}}),
+            json!({"a": {"id": 1}}),
+            json!({"t": {"due": 5}}),
+            false,
+        ),
+        // A new key and a changed key are kept; an unchanged one is dropped.
+        (
+            json!({"a": {"id": 1}, "b": {"id": 2}}),
+            json!({"a": {"id": 1}, "b": {"id": 3}, "c": {"id": 4}}),
+            json!({}),
+            false,
+        ),
+        // A new value wins over the base's.
+        (
+            json!({"t": {"id": 1}}),
+            json!({"t": {"id": 2}}),
+            json!({"t": {"repeat": true}, "f": {"id": 0}}),
+            true,
+        ),
+        // Values compare deeply, nested key order aside.
+        (
+            json!({"x": {"a": 1, "b": [1, 2]}}),
+            json!({"x": {"b": [1, 2], "a": 1}}),
+            json!({}),
+            true,
+        ),
+        // A null value counts as a value.
+        (
+            json!({"n": null}),
+            json!({"n": null, "m": null}),
+            json!({}),
+            true,
+        ),
+    ];
+    for (taken, current, base, repeat) in cases {
+        carry_matches(taken, current, base, repeat).await;
     }
 }

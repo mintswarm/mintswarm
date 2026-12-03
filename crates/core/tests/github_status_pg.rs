@@ -56,6 +56,10 @@ const UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261204000000_github_status.up.sql");
 const DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261204000000_github_status.down.sql");
+/// The later migration that widens `jobs_service_kind` again, which the revert test reapplies
+/// after this one, since this one's up migration sets the list it knew.
+const EVALUATE_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.up.sql");
 
 fn pool_on(db: &TestDatabase) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -833,9 +837,9 @@ async fn the_migration_reverts_and_applies_again() {
     .await;
     assert_eq!(tables, 0);
     admin
-        .batch_execute(&format!("BEGIN; {UP} COMMIT;"))
+        .batch_execute(&format!("BEGIN; {UP} {EVALUATE_UP} COMMIT;"))
         .await
-        .expect("the up migration applies again");
+        .expect("the up migrations apply again");
     PgJobQueue::new(pool_on(&db))
         .schema_ready()
         .await

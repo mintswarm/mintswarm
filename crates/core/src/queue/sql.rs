@@ -235,10 +235,50 @@ pub(super) const COALESCE_FIND: &str =
     "SELECT id, kind, status FROM mintswarm.jobs WHERE coalesce_key = $1";
 
 /// Merges payload `$2` into job `$1`'s, key by key with the new values winning, and sets
-/// `rerun` when the job is leased, so it runs once more when its attempt completes.
-pub(super) const COALESCE_MERGE: &str = "UPDATE mintswarm.jobs \
-     SET payload = payload || $2::text::jsonb, rerun = rerun OR status = 'leased' \
+/// `rerun` when the job is leased, so it runs once more when its attempt completes. An `open`
+/// or `failed` job's `not_before` becomes the earlier of its own and the plane's clock plus `$3`
+/// seconds; a leased job's is left alone.
+pub(super) const COALESCE_MERGE: &str = concat!(
+    "UPDATE mintswarm.jobs \
+     SET payload = payload || $2::text::jsonb, rerun = rerun OR status = 'leased', \
+     not_before = CASE WHEN status IN ('open', 'failed') THEN least(not_before, ",
+    clock!(),
+    " + make_interval(secs => $3)) ELSE not_before END \
+     WHERE id = $1"
+);
+
+/// The carry rule on job `$1`, which a completion re-opened: its payload becomes `$2`, the
+/// handler's base, with every key of the payload whose value differs from the same key's in
+/// `$3`, the payload the attempt took, set over it. With no such key the payload is `$2`. A
+/// payload or base that is not an object counts as having no keys, as `Carry::payload` reads it.
+pub(super) const CARRY: &str = "UPDATE mintswarm.jobs \
+     SET payload = (CASE WHEN jsonb_typeof($2::text::jsonb) = 'object' \
+                         THEN $2::text::jsonb ELSE '{}'::jsonb END) \
+         || coalesce(\
+         (SELECT jsonb_object_agg(e.key, e.value) \
+          FROM jsonb_each(CASE WHEN jsonb_typeof(payload) = 'object' \
+                               THEN payload ELSE '{}'::jsonb END) e \
+          WHERE $3::text::jsonb -> e.key IS DISTINCT FROM e.value), '{}'::jsonb) \
      WHERE id = $1";
+
+/// Whether job `$1` is in the queue.
+pub(super) const JOB_EXISTS: &str =
+    "SELECT EXISTS (SELECT 1 FROM mintswarm.jobs WHERE id = $1::bigint)";
+
+/// Re-opens every job of kind `$1` that is exhausted, with at least `$2` counted failures, as
+/// [`REPEAT_EXHAUSTED`] does for one key: `attempts` back to 0 and `not_before` `$3` seconds
+/// from the plane's clock. Leased and cancelled jobs are left alone. Gives the jobs' ids.
+pub(super) const REPEAT_EXHAUSTED_KIND: &str = concat!(
+    "UPDATE mintswarm.jobs SET status = 'open', rerun = false, attempts = 0, \
+     lease_holder = NULL, lease_attempt = NULL, lease_granted_at = NULL, \
+     lease_expires_at = NULL, open_since = ",
+    clock!(),
+    ", not_before = ",
+    clock!(),
+    " + make_interval(secs => $3) \
+     WHERE kind = $1 AND status IN ('open', 'failed') AND attempts >= $2::bigint \
+     RETURNING id"
+);
 
 /// Whether project `$1` has a work item for number `$2`.
 pub(super) const HAS_WORK_ITEM: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.work_items w \
@@ -342,12 +382,16 @@ pub(super) const PRUNE_ATTEMPTS: &str = "WITH pruned AS (\
      SELECT count(*) FROM pruned";
 
 /// Whether the queue's schema has the plane-wide jobs' `jobs_scope` constraint, which the
-/// `20261203000000_plane_jobs` migration adds, and the GitHub status table, which the
-/// `20261204000000_github_status` migration adds with the status poll's kind: false until the
-/// leader has migrated.
+/// `20261203000000_plane_jobs` migration adds, the GitHub status table, which the
+/// `20261204000000_github_status` migration adds with the status poll's kind, and the
+/// `jobs_service_kind` constraint as the `20261207000000_evaluate_jobs` migration widens it to
+/// `evaluate` and `sweep_commit`: false until the leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
-     AND to_regclass('mintswarm.github_status_components') IS NOT NULL";
+     AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
+     AND EXISTS (SELECT 1 FROM pg_constraint \
+         WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
+         AND pg_get_constraintdef(oid) LIKE '%sweep_commit%')";
 
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
@@ -376,6 +420,9 @@ pub(super) const ALL: &[&str] = &[
     REPEAT_EXHAUSTED,
     COALESCE_FIND,
     COALESCE_MERGE,
+    CARRY,
+    JOB_EXISTS,
+    REPEAT_EXHAUSTED_KIND,
     HAS_WORK_ITEM,
     FAIL_RETRY,
     FAIL_ESCALATE,
