@@ -41,6 +41,15 @@ pub use question::{
     Reference, ReferenceKind,
 };
 
+/// Test fixtures exported to other crates' tests, behind the `test-fixtures` feature.
+#[cfg(feature = "test-fixtures")]
+pub mod test_fixtures {
+    /// The fact id fixture `tests/facts.rs` checks: items with their trace, root and span ids,
+    /// and one or more example facts per kind with their span and fact ids, computed
+    /// independently of this crate.
+    pub const FACT_IDS: &str = include_str!("../tests/fixtures/fact-ids.json");
+}
+
 /// The name of this crate, as Cargo knows it.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 

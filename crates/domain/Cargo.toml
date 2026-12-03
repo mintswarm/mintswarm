@@ -8,6 +8,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Exports test fixtures, such as the fact id fixture, to other crates' tests; see `test_fixtures`
+# in `src/lib.rs`.
+test-fixtures = []
+
 [dependencies]
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

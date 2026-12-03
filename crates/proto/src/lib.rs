@@ -409,3 +409,15 @@ pub mod schema;
 pub mod fakes {
     pub mod scenarios;
 }
+
+/// Test fixtures exported to other crates' tests, behind the `test-fixtures` feature.
+#[cfg(feature = "test-fixtures")]
+pub mod test_fixtures {
+    /// The golden journal lines `tests/otlp.rs` checks: line *i* is the [`otlp::encode_line`]
+    /// output of the first example fact of `FactKind::ALL[i]` in the domain crate's id fixture,
+    /// written by the origin `mintswarm-session` `0.1.0`, instance
+    /// `00000000-0000-4000-8000-000000000001`, on `host.example`; each line ends in `\n`.
+    ///
+    /// [`otlp::encode_line`]: crate::otlp::encode_line
+    pub const JOURNAL_LINES: &str = include_str!("../tests/fixtures/otlp/journal.jsonl");
+}
