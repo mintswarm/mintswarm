@@ -5,7 +5,7 @@
 //! start and on every watch-log gap, and repeating every [`SWEEP_INTERVAL`]. A gap during a sweep
 //! sets the job's `rerun`, so any number of them give exactly one follow-up. The
 //! [`SweepHandler`] lists the trusted issues through a [`Listing`] in the order [`queries`]
-//! gives, plans an `evaluate` job for each with cause [`Cause::Sweep`](super::rule::Cause::Sweep)
+//! gives, plans an `evaluate` job for each with cause [`Cause::Sweep`]
 //! and evaluates nothing itself.
 //!
 //! When the checkpoint read and every listing answered, no `evaluate` job it planned was
