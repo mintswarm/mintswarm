@@ -9,8 +9,8 @@
 //!   `renew` is the one exception: a single statement without the lock, fenced by attempt,
 //!   epoch and an unexpired lease, which a grant under the lock makes match nothing.
 //! - **One clock.** The Postgres clock is the only clock for leases, retry backoff and the open
-//!   list. Every stamp of `lease_granted_at`, `lease_expires_at`, `not_before`, `open_since` and
-//!   `assigned_at`, and every comparison with them, is computed in SQL; the store binds only
+//!   list. Every stamp of `lease_granted_at`, `lease_expires_at`, `not_before`, `open_since`,
+//!   `assigned_at` and `last_seen`, and every comparison with them, is computed in SQL; the store binds only
 //!   durations. A locking transaction reads `statement_timestamp()` once, in the statement right
 //!   after the lock, keeps it as the transaction-local setting `mintswarm.clock`, in microseconds
 //!   since the Unix epoch so that it reads back exactly whatever the session's `TimeZone` and

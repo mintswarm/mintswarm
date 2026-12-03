@@ -2,14 +2,18 @@
 //! transaction control included, and nowhere else.
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
-//! `assigned_at` or `lease_granted_at`, it reads the Postgres clock:
+//! `assigned_at`, `lease_granted_at` or `last_seen`, it reads the Postgres clock:
 //!
 //! - in a locking transaction, the one reading [`CLOCK`] takes right after the lock is granted
 //!   and keeps for the rest of the transaction, read back as `clock!()`. All of a primitive's
 //!   stamps are one instant, and a wait for the lock neither shortens a lease nor back-dates a
 //!   stamp, as `now()`, the transaction's start, before the lock wait, would;
-//! - in the lock-free [`RENEW`], [`ANY_EXPIRED`] and [`PRUNE_ATTEMPTS`],
-//!   `statement_timestamp()`, the time that statement began.
+//! - in the lock-free [`RENEW`], [`ANY_EXPIRED`], [`PRUNE_ATTEMPTS`], [`ANY_TO_ASSIGN`], the
+//!   presence writes and [`RUNNER_ROW`], `statement_timestamp()`, the time that statement began.
+//!
+//! A window is written `<clock> + make_interval(secs => -$n::double precision) < column`, with
+//! the bound in seconds. A runner-supplied time is read only after `rfc3339!` holds, inside a
+//! `CASE`.
 //!
 //! A bound parameter only ever reaches a stamped column as a duration added to one of the two,
 //! as `… + make_interval(secs => $n)`. The tests at the end of this file check that rule over
