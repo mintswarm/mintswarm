@@ -25,6 +25,22 @@ One fact is one journal line: the OTLP/JSON form of one export request, with one
 {"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"mintswarm-session"}},{"key":"service.version","value":{"stringValue":"0.1.0"}},{"key":"service.instance.id","value":{"stringValue":"00000000-0000-4000-8000-000000000001"}},{"key":"host.name","value":{"stringValue":"host.example"}}]},"scopeLogs":[{"logRecords":[{"attributes":[{"key":"mintswarm.item.tracker","value":{"stringValue":"github.com"}},{"key":"mintswarm.item.repository","value":{"stringValue":"mintswarm/mintswarm"}},{"key":"mintswarm.item.number","value":{"intValue":"412"}},{"key":"mintswarm.item.kind","value":{"stringValue":"implementation"}},{"key":"mintswarm.item.components","value":{"arrayValue":{"values":[{"stringValue":"domain"},{"stringValue":"api"}]}}},{"key":"mintswarm.fact.id","value":{"stringValue":"db63123d3cce46e88f34b2ad5b9da373"}},{"key":"mintswarm.provenance","value":{"stringValue":"live"}},{"key":"mintswarm.provenance.source","value":{"stringValue":"session"}},{"key":"mintswarm.pr.number","value":{"intValue":"531"}},{"key":"mintswarm.pr.authored_by","value":{"stringValue":"factory"}}],"eventName":"mintswarm.pr.merged","spanId":"37918123b9c931f3","timeUnixNano":"1764151200000000000","traceId":"fb343d9dee5c0c0dde897ba9e839efff"}],"schemaUrl":"https://opentelemetry.io/schemas/1.40.0","scope":{"name":"mintswarm.facts","version":"1"}}]}]}
 ```
 
+## The journal
+
+The journal is where every writer appends its facts, and this section is the specification they all follow.
+
+- **Location:** `~/mintswarm-data/journal/`; `MINTSWARM_JOURNAL`, when set and not empty, overrides the directory. A writer creates the directory and its parents when they are missing.
+- **Per-day files:** `<YYYY-MM-DD>.jsonl`, named by the UTC day of the write, not the day of the fact. Each line is one journal line as above, ending in `\n`.
+- **The lock protocol:** a writer appends one line at a time, under the lock file `<journal>/.lock`:
+  1. take an exclusive `flock` on `.lock`, blocking until it is free;
+  2. choose the UTC day, and so the day file, only under the lock;
+  3. open the day file with `O_WRONLY | O_APPEND | O_CREAT` and read its length;
+  4. write the whole line and its `\n` in one `O_APPEND` write; if the write fails or is short, truncate the file back to the length read and report the failure;
+  5. `fsync` the day file;
+  6. release the lock.
+- **Readers** skip a trailing partial line and report it. A fact may be written more than once, for example live and reconstructed, so deduplication by id happens on read, never on write.
+- **The one append path** is `mintswarm-runner tool fact append`, which writes through the runner's `journal` module (`crates/runner/src/journal.rs`); every writer appends through it.
+
 ## Provenance
 
 Every fact says how it was obtained:
@@ -52,7 +68,7 @@ Ids are derived, never stored or allocated, so every writer in every language co
   - a decision given in the session keys on the run it concerns and the decision kind, as the round is the run's; a run is asked for a decision of one kind at most once;
   - an intervention given in the session has no URL and keys on its `time` instead, so two interventions of one kind on the same run or root stay apart;
   - `picked_up` is written once per item, at its first dispatch, so it keys on the item and the event name only.
-- **The shared fixture** [`crates/domain/tests/fixtures/fact-ids.json`](../../crates/domain/tests/fixtures/fact-ids.json) lists item keys with their trace, root and per-kind span ids, and one example fact per kind with its span and fact ids. Its expected ids were computed independently of the Rust code; the domain tests derive every id and match it exactly, and other implementations check themselves against the same file.
+- **The shared fixture** [`crates/domain/tests/fixtures/fact-ids.json`](../../crates/domain/tests/fixtures/fact-ids.json) lists item keys with their trace, root and per-kind span ids, and one example fact per kind with its span and fact ids. Its expected ids were computed independently of the Rust code; the domain tests derive every id and match it exactly, and other implementations check themselves against the same file. Other crates' tests read it through `mintswarm_domain::test_fixtures::FACT_IDS`, and the golden journal lines through `mintswarm_proto::test_fixtures::JOURNAL_LINES`, each behind its crate's `test-fixtures` feature.
 
 ## Activity rules
 
