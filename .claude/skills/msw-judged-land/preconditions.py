@@ -232,9 +232,9 @@ def landing(args: dict) -> str:
     return ""
 
 
-def plan_questions(plan: str) -> list:
-    """The text of every `Must decide` and `Recommended` question in the plan's Questions section."""
-    section = re.search(r"^## Questions\s*\n(.*?)(?=^## |\Z)", plan, re.M | re.S)
+def plan_questions(document: str) -> list:
+    """The text of every `Must decide` and `Recommended` question in a document's Questions section."""
+    section = re.search(r"^## Questions\s*\n(.*?)(?=^## |\Z)", document, re.M | re.S)
     found = []
     for line in section.group(1).splitlines() if section else []:
         match = QUESTION.match(line.rstrip())
@@ -279,7 +279,7 @@ def footprint_files(plan: str) -> list:
 def plan(args: dict) -> str:
     rec = record(args["--record"], PLAN_TOOL, PLAN_VERSIONS)
     data = Path(args["--plan"]).read_bytes()
-    Path(args["--analysis"]).read_bytes()
+    analysis = Path(args["--analysis"]).read_bytes().decode("utf-8")
     if rec["subject"]["plan"]["sha256"] != hashlib.sha256(data).hexdigest():
         refuse("digest-mismatch", "the decision record was made for another plan")
     if rec["subject"]["base"]["commit"] != args["--base"]:
@@ -292,7 +292,7 @@ def plan(args: dict) -> str:
             continue
         if hit != "blocking-questions":
             refuse("floor-hit", f"plan floor hit outside the waived rules: {hit}")
-        questions = plan_questions(text)
+        questions = plan_questions(analysis) + plan_questions(text)
         records = qa_records(comments(args["--qa"]), args["--keeper"], args["--bee"], args["--cutover"])
         open_ = [q for q in questions if not any(q in body for body in records)]
         if not questions or open_:
