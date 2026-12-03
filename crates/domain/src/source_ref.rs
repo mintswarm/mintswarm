@@ -837,8 +837,9 @@ impl<'a> Scanner<'a> {
     ///   ASCII letter may precede `http` or `https` (`ftp` is left to the plain scan).
     /// - The domain: `sd_autolink_issafe` needs an ASCII alphanumeric straight after `://`, and
     ///   `check_domain` reads letters, digits, `-`, `_` and `.` and refuses a `_` in the last two
-    ///   labels. The same is required after `www.`, where `check_domain` is looser, and only
-    ///   ASCII host characters count.
+    ///   labels. The same is required after `www.`, where `check_domain` is looser. Where
+    ///   `check_domain` also reads non-ASCII host characters, a domain that holds any is not
+    ///   counted at all.
     /// - A scheme-less `github.com/` is never autolinked.
     fn autolinked(&self, at: usize, scheme: bool) -> bool {
         let from = if scheme {
@@ -872,6 +873,11 @@ impl<'a> Scanner<'a> {
             .iter()
             .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             .count();
+        // `check_domain` reads non-ASCII host characters too, and a `_` past them would count:
+        // a domain that goes on with one is in doubt, so it is plain text.
+        if rest.get(length).is_some_and(|b| !b.is_ascii()) {
+            return false;
+        }
         let domain = &self.text[from..from + length];
         !domain
             .split('.')

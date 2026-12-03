@@ -305,6 +305,16 @@ fn prefix_texts(count: usize) -> Vec<String> {
         "github.com/",
     ];
     let domains = [
+        "exé_x.com",
+        "example.comé_x",
+        "example.comé.a_b",
+        "ex.co.uké_k",
+        "exämple.com",
+        "example.com€_x",
+        "example.com\u{200b}_x",
+        "example.com\u{ad}_x",
+        "a_b.example.com",
+        "x.a_b",
         "",
         "example.com",
         "a",
@@ -360,7 +370,7 @@ fn prefix_texts(count: usize) -> Vec<String> {
 /// Asserts that every bare number `Drop` leaves on the source landing sits in a run that
 /// certainly starts an autolink: a lower-case `www.` after the start, ASCII whitespace or one of
 /// `*`, `_`, `~` and `(`, or an http(s) scheme not after an ASCII letter, each followed by an
-/// ASCII letter or digit.
+/// ASCII-only host that starts with a letter or digit and has no `_` in its last two labels.
 fn assert_bare_numbers_in_autolinks(out: &str) {
     let chars: Vec<char> = out.chars().collect();
     let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -397,10 +407,24 @@ fn assert_bare_numbers_in_autolinks(out: &str) {
         let certain = (start..i).any(|k| {
             let rest: String = chars[k..digits_at + digits].iter().collect();
             let before = k.checked_sub(1).map(|p| chars[p]);
+            // The host after a prefix of `n` bytes, as `check_domain` reads it: ASCII only,
+            // starting with a letter or digit, with no `_` in its last two labels.
             let alnum = |n: usize| {
-                rest.as_bytes()
-                    .get(n)
-                    .is_some_and(u8::is_ascii_alphanumeric)
+                let host: String = rest[n..]
+                    .chars()
+                    .take_while(|c| {
+                        !(c.is_whitespace()
+                            || c.is_control()
+                            || (c.is_ascii_punctuation() && !matches!(c, '.' | '-' | '_')))
+                    })
+                    .collect();
+                host.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && host.is_ascii()
+                    && !host
+                        .split('.')
+                        .rev()
+                        .take(2)
+                        .any(|label| label.contains('_'))
             };
             let www = rest.starts_with("www.")
                 && alnum(4)

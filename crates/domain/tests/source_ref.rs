@@ -302,7 +302,7 @@ fn locators_compare_in_lower_case() {
 
 #[test]
 fn bare_numbers_in_tokens_github_does_not_autolink_are_rewritten() {
-    // Each text before a bare number, where cmark-gfm autolinks nothing that would hold it.
+    // Each text around a bare number, where cmark-gfm autolinks nothing that would hold it.
     let mut before: Vec<String> = [
         "www.,",
         "https://,",
@@ -324,6 +324,25 @@ fn bare_numbers_in_tokens_github_does_not_autolink_are_rewritten() {
         // A qualified reference to no source does not hide a bare number inside it.
         "github.com/a.-",
         "x 1/-",
+        // A domain with a non-ASCII host character is in doubt.
+        "https://example.comé_x/x,",
+        "https://example.comé.a_b/x,",
+        "https://example.com€_x/x,",
+        "https://example.com😀_/x,",
+        "https://example.com©.b_c/x,",
+        "https://example.com\u{300}_x/x,",
+        "https://example.com٣_x/x,",
+        "https://example.com\u{200b}_x/x,",
+        "https://example.com\u{ad}_x/x,",
+        "https://exé_x.com/x,",
+        "HTTP://exé_x.com/x,",
+        "https://ex.co.uké_k/x,",
+        "www.example.comé_x/x,",
+        "www.exé_x.com/x,",
+        "(www.exé_x.com/x,{n})",
+        "https://exämple.com/x,",
+        "https://example.com\u{1}.a_b/x,",
+        "https://example.com\u{80}_x/x,",
         // A vertical tab ends the link.
         "https://example.com/x\u{0b}",
         "https://example.com/x\u{0b},",
@@ -339,20 +358,21 @@ fn bare_numbers_in_tokens_github_does_not_autolink_are_rewritten() {
     }
     let source = locator("owner/source");
     let fork = locator("owner/fork");
+    // The number goes at `{n}`, or at the end.
+    let place = |text: &str, number: &str| match text.contains("{n}") {
+        true => text.replace("{n}", number),
+        false => format!("{text}{number}"),
+    };
     for prefix in &before {
         for bare in ["#1", "GH-1"] {
-            let text = format!("{prefix}{bare}");
+            let text = place(prefix, bare);
             for surface in Surface::ALL {
                 let findings = find(&text, surface, &source, &refs());
                 assert_eq!(findings.len(), 1, "{text:?}");
                 assert_eq!(findings[0].kind, FindingKind::SourceReference);
                 assert!(findings[0].forbidden);
                 let out = neutralise(&text, surface, &source, &refs());
-                assert_eq!(
-                    out.as_str(),
-                    format!("{prefix}{DROP_MARKER}"),
-                    "{surface:?}"
-                );
+                assert_eq!(out.as_str(), place(prefix, DROP_MARKER), "{surface:?}");
                 assert_eq!(neutralise(out.as_str(), surface, &source, &refs()), out);
             }
             for surface in COMMIT_SURFACES {
@@ -361,7 +381,7 @@ fn bare_numbers_in_tokens_github_does_not_autolink_are_rewritten() {
                 assert_eq!(findings[0].kind, FindingKind::UnqualifiedBare);
                 assert!(findings[0].forbidden);
                 let out = neutralise(&text, surface, &fork, &refs());
-                assert_eq!(out.as_str(), format!("{prefix}owner/fork#1"), "{surface:?}");
+                assert_eq!(out.as_str(), place(prefix, "owner/fork#1"), "{surface:?}");
                 assert_eq!(neutralise(out.as_str(), surface, &fork, &refs()), out);
             }
         }
