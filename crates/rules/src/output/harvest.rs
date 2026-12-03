@@ -20,8 +20,8 @@
 //! - the **phases**: each `<!-- mintswarm: fact phase <name> -->` marker ([`fact_markers`]) in
 //!   the `text` blocks of the assistant records, in order, with its record's timestamp and its
 //!   ordinal, the 1-based count of the run's phases of that name up to it. A phase is in effect
-//!   from the record that declares it to the next declaration; each message and tool use names
-//!   the phase in effect at its first record.
+//!   from the record that declares it, that record included, to the next declaration; each
+//!   message and tool use names the phase in effect at its first record.
 //!
 //! Only `text` blocks are read for markers, never thinking blocks or tool input, and a marker
 //! inside a fenced block of the text is not read.
@@ -182,6 +182,37 @@ pub fn harvest(transcript: &str) -> Harvest {
         if !is(message.get("role"), "assistant") {
             continue;
         }
+        for block in blocks(message) {
+            let Value::Object(block) = block else {
+                continue;
+            };
+            if !is(block.get("type"), "text") {
+                continue;
+            }
+            let Some(body) = text(block.get("text")) else {
+                continue;
+            };
+            for marker in fact_markers(body) {
+                if marker.kind != PHASE {
+                    continue;
+                }
+                let ordinal = match phase_counts.iter_mut().find(|(n, _)| *n == marker.value) {
+                    Some((_, count)) => {
+                        *count += 1;
+                        *count
+                    }
+                    None => {
+                        phase_counts.push((marker.value.clone(), 1));
+                        1
+                    }
+                };
+                out.phases.push(PhaseMark {
+                    name: marker.value,
+                    ordinal,
+                    start: time,
+                });
+            }
+        }
         let current = out.phases.len().checked_sub(1);
         if let Some(id) = non_empty(message.get("id")) {
             let model = text(message.get("model"));
@@ -235,37 +266,6 @@ pub fn harvest(transcript: &str) -> Harvest {
                     start: time,
                     end: None,
                     phase: current,
-                });
-            }
-        }
-        for block in blocks(message) {
-            let Value::Object(block) = block else {
-                continue;
-            };
-            if !is(block.get("type"), "text") {
-                continue;
-            }
-            let Some(body) = text(block.get("text")) else {
-                continue;
-            };
-            for marker in fact_markers(body) {
-                if marker.kind != PHASE {
-                    continue;
-                }
-                let ordinal = match phase_counts.iter_mut().find(|(n, _)| *n == marker.value) {
-                    Some((_, count)) => {
-                        *count += 1;
-                        *count
-                    }
-                    None => {
-                        phase_counts.push((marker.value.clone(), 1));
-                        1
-                    }
-                };
-                out.phases.push(PhaseMark {
-                    name: marker.value,
-                    ordinal,
-                    start: time,
                 });
             }
         }
@@ -483,9 +483,11 @@ mod tests {
 
     #[test]
     fn markers_in_fences_are_not_read() {
-        let backticks = "```\n<!-- mintswarm: fact phase a -->\n```\n<!-- mintswarm: fact phase b -->";
+        let backticks =
+            "```\n<!-- mintswarm: fact phase a -->\n```\n<!-- mintswarm: fact phase b -->";
         assert_eq!(kinds(backticks), [pair("phase", "b")]);
-        let tildes = "~~~text\n<!-- mintswarm: fact phase a -->\n~~~\n<!-- mintswarm: fact phase b -->";
+        let tildes =
+            "~~~text\n<!-- mintswarm: fact phase a -->\n~~~\n<!-- mintswarm: fact phase b -->";
         assert_eq!(kinds(tildes), [pair("phase", "b")]);
         let document = "````markdown\n# Doc\n```\n<!-- mintswarm: fact phase a -->\n```\n\
                         <!-- mintswarm: fact phase c -->\n````\n<!-- mintswarm: fact phase b -->";

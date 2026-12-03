@@ -248,9 +248,7 @@ impl Decoder<'_> {
             Some('t') if self.starts_with(i, "true") => Ok((Value::Bool(true), i + 4)),
             Some('f') if self.starts_with(i, "false") => Ok((Value::Bool(false), i + 5)),
             Some('N') if self.starts_with(i, "NaN") => Ok((self.number_text(i, i + 3), i + 3)),
-            Some('I') if self.starts_with(i, "Infinity") => {
-                Ok((self.number_text(i, i + 8), i + 8))
-            }
+            Some('I') if self.starts_with(i, "Infinity") => Ok((self.number_text(i, i + 8), i + 8)),
             Some('-') if self.starts_with(i, "-Infinity") => {
                 Ok((self.number_text(i, i + 9), i + 9))
             }
