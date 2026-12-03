@@ -14,7 +14,9 @@
 //! 4. read the file's length, under the lock;
 //! 5. write the line and its `\n` in one `write` call; on an error or a short write, truncate the
 //!    file back to that length and return the error;
-//! 6. `fsync` the day file, release the lock and return the day file's path.
+//! 6. `fsync` the day file, release the lock by closing its descriptor and return the day file's
+//!    path. A failed `fsync` comes after the whole line is written, so the line may remain; a
+//!    retry may then write it twice, which deduplication on read absorbs.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -47,7 +49,8 @@ pub enum JournalError {
     /// The clock reads before the Unix epoch.
     #[error("the clock reads before the Unix epoch")]
     Clock,
-    /// A file operation failed; nothing of the line is left in the journal.
+    /// A file operation before or during the write failed; nothing of the line is left in the
+    /// journal.
     #[error("cannot {action} {}: {source}", path.display())]
     Io {
         /// What was being done.
@@ -72,6 +75,15 @@ pub enum JournalError {
         source: io::Error,
         /// The truncate's error.
         truncate: io::Error,
+    },
+    /// The whole line was written but syncing the day file failed, so the line may remain in the
+    /// journal; a retry may write it twice, which deduplication on read absorbs.
+    #[error("wrote the line to {} but cannot sync it: {source}", path.display())]
+    Unsynced {
+        /// The day file.
+        path: PathBuf,
+        /// The sync's error.
+        source: io::Error,
     },
 }
 
@@ -102,15 +114,22 @@ pub fn append(
     line: &str,
     clock: impl FnOnce() -> SystemTime,
 ) -> Result<PathBuf, JournalError> {
-    append_with(dir, line, clock, |mut file, buf| file.write(buf))
+    append_with(
+        dir,
+        line,
+        clock,
+        |mut file, buf| file.write(buf),
+        File::sync_all,
+    )
 }
 
-/// [`append`] with the one `write` call given as `write`.
+/// [`append`] with the one `write` call given as `write` and the `fsync` as `sync`.
 fn append_with(
     dir: &Path,
     line: &str,
     clock: impl FnOnce() -> SystemTime,
     write: impl FnOnce(&File, &[u8]) -> io::Result<usize>,
+    sync: impl FnOnce(&File) -> io::Result<()>,
 ) -> Result<PathBuf, JournalError> {
     if line.contains('\n') {
         return Err(JournalError::Newline);
@@ -167,8 +186,12 @@ fn append_with(
             },
         });
     }
-    file.sync_all().map_err(io_error("sync", &path))?;
-    flock(&lock, FlockOperation::Unlock).map_err(|e| io_error("unlock", &lock_path)(e.into()))?;
+    if let Err(source) = sync(&file) {
+        return Err(JournalError::Unsynced { path, source });
+    }
+    // Closing the lock file's descriptor releases the lock; the line is already synced, so an
+    // unlock error would change nothing.
+    drop(lock);
     Ok(path)
 }
 
@@ -200,33 +223,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = append(dir.path(), LINE, noon).unwrap();
         let before = fs::metadata(&path).unwrap().len();
-        let error = append_with(dir.path(), "{\"second\":2}", noon, |mut file, buf| {
+        let write = |mut file: &File, buf: &[u8]| {
             let half = buf.len() / 2;
             file.write_all(&buf[..half]).unwrap();
             assert_eq!(fs::metadata(&path).unwrap().len(), before + half as u64);
             outcome(half)
-        })
-        .unwrap_err();
+        };
+        let error =
+            append_with(dir.path(), "{\"second\":2}", noon, write, File::sync_all).unwrap_err();
         assert_eq!(fs::metadata(&path).unwrap().len(), before);
         assert_eq!(fs::read_to_string(&path).unwrap(), format!("{LINE}\n"));
         error
     }
 
+    /// The kind of a failed write's error.
+    fn write_error_kind(error: &JournalError) -> io::ErrorKind {
+        let JournalError::Io {
+            action: "write",
+            source,
+            ..
+        } = error
+        else {
+            panic!("not a failed write: {error:?}");
+        };
+        source.kind()
+    }
+
     #[test]
     fn short_write_truncated_back() {
         let error = torn_write(Ok);
-        assert!(
-            matches!(&error, JournalError::Io { action: "write", source, .. } if source.kind() == io::ErrorKind::WriteZero),
-            "{error:?}"
-        );
+        assert_eq!(write_error_kind(&error), io::ErrorKind::WriteZero);
     }
 
     #[test]
     fn failed_write_truncated_back() {
         let error = torn_write(|_| Err(io::Error::other("injected")));
-        assert!(
-            matches!(&error, JournalError::Io { action: "write", source, .. } if source.kind() == io::ErrorKind::Other),
-            "{error:?}"
-        );
+        assert_eq!(write_error_kind(&error), io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn failed_sync_leaves_the_line_and_releases_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = append_with(
+            dir.path(),
+            LINE,
+            noon,
+            |mut file, buf| file.write(buf),
+            |_| Err(io::Error::other("injected")),
+        )
+        .unwrap_err();
+        let JournalError::Unsynced { path, source } = &error else {
+            panic!("not a failed sync: {error:?}");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::Other);
+        assert_eq!(fs::read_to_string(path).unwrap(), format!("{LINE}\n"));
+        let lock = File::open(dir.path().join(LOCK_FILE)).unwrap();
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
     }
 }

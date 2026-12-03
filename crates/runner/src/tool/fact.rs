@@ -2,16 +2,19 @@
 //! prints its id.
 //!
 //! The fact is read as JSON from `--json`, or without it from the whole of stdin. It is
-//! deserialised into [`Fact`], which is the whole validation: the types `api/schemas/fact.schema.json`
-//! is generated from. The tool encodes it with [`otlp::encode_line`] and the runner's [`origin`],
-//! appends the line through [`journal::append`] and prints the fact id of a log, or the span id
-//! of a span, with a newline. It exits 0.
+//! deserialised into [`Fact`], which is the whole validation: the types
+//! `api/schemas/fact.schema.json` is generated from. The tool encodes it with
+//! [`otlp::encode_line`] and the runner's [`origin`], appends the line through
+//! [`journal::append`] and prints the fact id of a log, or the span id of a span, with a newline.
+//! It exits 0.
 //!
 //! Wrong arguments, text that is not one JSON value, a fact that does not deserialise, one that
 //! does not encode, and a journal that cannot be resolved or written, are one `fact append: `
 //! line on stderr, exit 2 and nothing on stdout. A refused fact's line is `fact append: <path>:
 //! <detail>`, the path the member [`facts::refusal`] names, or `$` for the text as a whole.
-//! Nothing is written to the journal before the line is encoded.
+//! Nothing is written to the journal before the line is encoded, and every refusal leaves the
+//! journal as it was, except a failed `fsync` of the day file: the whole line is written by then
+//! and may remain, so a retry may write it twice, which deduplication on read absorbs.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
