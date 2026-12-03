@@ -217,6 +217,18 @@ The plane drops a fenced event whose fence is stale. A stale fence does not fail
 - `rules::render::artefact::name` renders an artefact's name on the tracker as `<Label> <issue> r<round>`, such as `Design 848 r2`; the label holds no colon and no comma. Nothing parses a name.
 - The set is not the selection axis of the tenets, `tenets::Kind` (see [tenets](tenets.md)).
 
+### Frontmatter
+
+A stage artefact of a kind with frontmatter opens with a YAML block, its frontmatter: a header and the kind's data keys, all at the top level.
+
+- **Header:** every field of `StageResult` in `events.proto` but `outputs` and `round`, which the saver fills: `status`, `artefact`, `questions`, `reason`, `commit` and `pr_title`. No other message declares these fields; `schema::SAVER_FIELDS` names the two left out, and generation fails when either is not a `StageResult` field.
+- **Data option:** `artefact_data`, a string `EnumValueOptions` extension beside `artefact_class`, holds the full name of the message whose fields are a kind's data keys. A kind without it has the header keys only. A data field named like any `StageResult` field fails generation.
+- **Kinds without frontmatter:** `artefact_without_frontmatter`, a bool extension, marks a kind whose documents carry none; today only `decision`, which scripts write. Setting both options fails the domain build and generation.
+- **Generated mapping:** `crates/domain/build.rs` carries both options into the domain `ArtefactKind` as `data_message()` and `has_frontmatter()`; `crates/proto/tests/artefact_kind.rs` fails when they differ from the descriptor.
+- **Serde naming:** the frontmatter uses the names `StageOutcome` serialises, not the proto JSON form of `stage_result.schema.json`. Keys are the proto field names in snake_case (`pr_title`), and an enum value is its name after the `<ENUM_NAME>_` prefix in lower case (`complete`, `must_decide`). Every string refuses a line break. A singular field that is neither a message nor proto3 `optional` is required; a repeated, message or `optional` field may be absent or `null`.
+- **Schemas:** `crates/proto/src/schema.rs` generates one JSON Schema per kind with frontmatter, `api/schemas/runner/v1/frontmatter/<kind>.schema.json`: the header and the data fields, any other key refused, and `artefact` accepting only the kind's own name. `mintswarm-server check --frontmatter-schemas api/schemas/runner/v1/frontmatter` fails when a file differs from the descriptors, is missing or is no kind's; with `--write` it writes the directory and removes stray schemas. The `plane-check` gate runs the check.
+- **Domain reader:** `domain::Frontmatter<D = NoData>` holds a `Header` and the kind's data, and `Frontmatter::from_value(kind, value)` reads a kind's frontmatter by the schema's rules: it splits the keys by the serde field names of `Header` and `D`, and refuses a kind without frontmatter, a line break, an unknown key, a header or data that does not read, and another kind's `artefact`. `crates/proto/tests/frontmatter.rs` checks that every kind's schema and the reader accept and refuse the same samples.
+
 ## Not yet defined
 
 Credential messages are not yet defined. In the protos, field 6 of `ConnectRequest` and of `ConnectResponse` is unused, and not `reserved`. The protocol has no `Connect` case that requests or delivers a credential for an attempt.
