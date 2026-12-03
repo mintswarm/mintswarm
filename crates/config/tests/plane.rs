@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use mintswarm_config::{
-    DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_GITHUB_STATUS_ENDPOINT,
-    DEFAULT_GITHUB_STATUS_INTERVAL, Error, GithubStatusSettings, Host, LISTEN_ENV,
-    MAX_GITHUB_STATUS_INTERVAL, PlaneConfig, ProjectEntry, load_plane_config,
+    DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
+    DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL, Error, GithubStatusSettings,
+    Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL, PlaneConfig,
+    ProjectEntry, QueueSettings, load_plane_config,
 };
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::setup::SetupError;
@@ -224,6 +225,46 @@ fn the_github_status_block_refuses_unknown_keys_and_non_mappings() {
         load(&format!("{MINIMAL}github_status: 60\n")),
         "github_status",
     );
+}
+
+#[test]
+fn queue_assignment_timeout_defaults_to_120() {
+    let config = load(MINIMAL).expect("loads");
+    assert_eq!(config.queue, QueueSettings::default());
+    assert_eq!(config.queue.assignment_timeout, Duration::from_secs(120));
+    assert_eq!(DEFAULT_ASSIGNMENT_TIMEOUT, Duration::from_secs(120));
+    let empty = load(&format!("{MINIMAL}queue:\n")).expect("loads");
+    assert_eq!(empty.queue, QueueSettings::default());
+}
+
+#[test]
+fn the_queue_block_takes_an_assignment_timeout() {
+    let config = load(&format!("{MINIMAL}queue:\n  assignment_timeout: 300\n")).expect("loads");
+    assert_eq!(config.queue.assignment_timeout, Duration::from_secs(300));
+    assert_eq!(MAX_ASSIGNMENT_TIMEOUT, Duration::from_secs(86_400));
+    let day = load(&format!("{MINIMAL}queue:\n  assignment_timeout: 86400\n")).expect("loads");
+    assert_eq!(day.queue.assignment_timeout, MAX_ASSIGNMENT_TIMEOUT);
+}
+
+#[test]
+fn a_zero_too_large_or_unparsable_assignment_timeout_is_refused() {
+    for timeout in ["0", "-5", "1.5", "120s", "\"120\"", "true", "86401"] {
+        schema_error_at(
+            load(&format!(
+                "{MINIMAL}queue:\n  assignment_timeout: {timeout}\n"
+            )),
+            "queue.assignment_timeout",
+        );
+    }
+}
+
+#[test]
+fn the_queue_block_refuses_unknown_keys_and_non_mappings() {
+    schema_error_at(
+        load(&format!("{MINIMAL}queue:\n  lease_seconds: 60\n")),
+        "queue.lease_seconds",
+    );
+    schema_error_at(load(&format!("{MINIMAL}queue: 120\n")), "queue");
 }
 
 #[test]
