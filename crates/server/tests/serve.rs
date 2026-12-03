@@ -826,7 +826,7 @@ async fn run_refuses_projects_that_share_a_repository_before_binding() {
 #[cfg(feature = "pg-tests")]
 mod pg_tests {
     use std::net::SocketAddr;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Command, ExitStatus, Stdio};
     use std::time::{Duration, Instant};
 
     use mintswarm_core::testing::pg;
@@ -840,13 +840,57 @@ mod pg_tests {
     /// How long `serve` may take to report ready.
     const READY_WITHIN: Duration = Duration::from_secs(30);
 
-    /// A `serve` child, killed when dropped.
-    struct Serving(Child);
+    /// A `serve` child, killed when dropped, and the thread that collects its stderr.
+    struct Serving {
+        child: Child,
+        stderr: Option<std::thread::JoinHandle<String>>,
+    }
+
+    impl Serving {
+        /// Spawns `command`, its stderr piped and drained by a thread so that it never blocks.
+        fn spawn(command: &mut Command) -> Self {
+            let mut child = command
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("serve starts");
+            let mut pipe = child.stderr.take().expect("stderr is piped");
+            let stderr = std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
+                text
+            });
+            Self {
+                child,
+                stderr: Some(stderr),
+            }
+        }
+
+        /// The exit status and stderr when the child has exited, or `None` while it runs.
+        fn exited(&mut self) -> Option<(ExitStatus, String)> {
+            let status = self.child.try_wait().expect("the child's status is read")?;
+            Some((status, self.stderr()))
+        }
+
+        /// Kills the child and returns what it wrote to stderr.
+        fn kill(&mut self) -> String {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.stderr()
+        }
+
+        /// All the child's stderr, once it has exited.
+        fn stderr(&mut self) -> String {
+            self.stderr
+                .take()
+                .map(|thread| thread.join().unwrap_or_default())
+                .unwrap_or_default()
+        }
+    }
 
     impl Drop for Serving {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 
@@ -947,8 +991,7 @@ projects:
             .env("MSW_APP_CONFIG", dir.path().join("absent-bee.json"))
             .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(Stdio::null());
         for name in [
             "MINTSWARM_LISTEN",
             "MINTSWARM_LISTEN_FILE",
@@ -959,17 +1002,20 @@ projects:
         ] {
             command.env_remove(name);
         }
-        let _serving = Serving(command.spawn().expect("serve starts"));
+        let mut serving = Serving::spawn(&mut command);
 
         let started = Instant::now();
         loop {
             if status(listen, "/readyz").await == Some(200) {
                 break;
             }
-            assert!(
-                started.elapsed() < READY_WITHIN,
-                "serve is ready within {READY_WITHIN:?}"
-            );
+            if let Some((status, stderr)) = serving.exited() {
+                panic!("serve exited with {status} before it was ready; stderr:\n{stderr}");
+            }
+            if started.elapsed() >= READY_WITHIN {
+                let stderr = serving.kill();
+                panic!("serve is not ready within {READY_WITHIN:?}; stderr:\n{stderr}");
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
