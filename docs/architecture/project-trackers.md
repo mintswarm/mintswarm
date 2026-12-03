@@ -34,7 +34,7 @@ Its sections sit at its root, and all of them are optional, so a mapping with no
 
 Fields and options are named, never given by id; resolving names to the ids of an account is planned.
 
-A mapping holds nothing else, and every other key is refused, naming its home. The tracker's kind is part of the project record: `kind` in a mapping is refused as a key whose home is the project record. Intake trust and the action table stay in `settings.yaml`, as `tracker.ingest` and `tracker.actions`: `ingest` or `actions` in a mapping is refused, naming `settings.yaml` and the key as it is written there. A mapping section set in `settings.yaml`, at its root or under `tracker`, is refused, naming `mappings/<mapping-name>.yaml` and the section's key.
+A mapping holds nothing else: `kind`, `ingest` and `actions` are refused naming their homes, as below, and any other key as an unknown key. The tracker's kind is part of the project record: `kind` in a mapping is refused as a key whose home is the project record. Intake trust and the action table stay in `settings.yaml`, as `tracker.ingest` and `tracker.actions`: `ingest` or `actions` in a mapping is refused, naming `settings.yaml` and the key as it is written there. A mapping section set in `settings.yaml`, at its root or under `tracker`, is refused, naming `mappings/<mapping-name>.yaml` and the section's key.
 
 `state` takes either of two forms, never both in one block:
 
