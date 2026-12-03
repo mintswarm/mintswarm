@@ -8,7 +8,7 @@ A project is what the plane serves: one or more code repositories, the trackers 
 - [`crates/config/src/plane.rs`](../../crates/config/src/plane.rs): the `projects:` entries of `mintswarm.yaml`, each parsed straight into a `ProjectRecord`. The entry's keys are listed in [`crates/server/README.md`](../../crates/server/README.md#the-settings).
 - [`crates/config/src/setup.rs`](../../crates/config/src/setup.rs): the project setup file, parsed into a `ProjectDraft` (see [The setup file](#the-setup-file)).
 - [`crates/core/src/projects.rs`](../../crates/core/src/projects.rs): `ProjectRoutes`, the map from a repository to its project, and [`projects/reconcile.rs`](../../crates/core/src/projects/reconcile.rs), the reconcile of the records into the tables.
-- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261205000000_project_record.up.sql`, on top of `projects` from `20261128000000_projects`, and the tracker target and App role columns from `20261209000000_tracker_targets_app_roles.up.sql`.
+- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`.
 - [`crates/core/src/testing/project.rs`](../../crates/core/src/testing/project.rs): valid records for tests.
 
 ## The record
@@ -36,17 +36,17 @@ The project setup file, `.mintswarm/dogfood/project-setup.yaml` while mintswarm 
 
 All are in the `mintswarm` schema. Hosts, kinds and roles are stored by their names, such as `github`.
 
-- **`projects`** holds one row per project: `project_id`, `name`, `owner_kind` and `owner_id` (both set or both null), `mode` (`observed` by default), `weight`, `decision_tracker` and `row_version`. Its earlier `repo`, `host` and `installation_id` columns are kept nullable and empty: the interim narrowing rule refuses dropping a column an applied migration created, so they go once migration floors exist. `jobs` and `item_dag_nodes` reference `projects`.
+- **`projects`** holds one row per project: `project_id`, `name`, `owner_kind` and `owner_id` (both set or both null), `mode` (`observed` by default), `weight`, `decision_tracker` and `row_version`. Its legacy `repo`, `host` and `installation_id` columns are nullable and empty, and nothing writes them: they go once migration floors exist. `jobs` and `item_dag_nodes` reference `projects`.
 - **`installations`** holds one row per installation, keyed by `(host, installation_id)`, with its `account` and its `role`, null when none is given and otherwise `bee`, `keeper` or `sign-in` by a CHECK. It is plane-wide: several projects may name one installation.
-- **`project_repositories`** holds a project's code repositories, keyed by `(project_id, repo_key)`, with `host`, `repository`, `installation_id` and `work_branch`. A unique index on `(host, lower(repository))` keeps a repository to one project. `work_branch` is null only on a row carried over from the earlier columns.
+- **`project_repositories`** holds a project's code repositories, keyed by `(project_id, repo_key)`, with `host`, `repository`, `installation_id` and `work_branch`. A unique index on `(host, lower(repository))` keeps a repository to one project. `work_branch` is nullable, though reconcile always writes one.
 - **`project_trackers`** holds a project's trackers, keyed by `(project_id, tracker_key)`, with `kind`, `locator`, `field_account`, `installation_id`, `role`, `mapping` and `target_tracker_key`, null on a tracking tracker. The target is plain text, neither a foreign key nor checked against the role: the record checks it. A unique index on `(kind, lower(locator))` keeps a tracker to one project.
 - **`project_locations`** holds a project's `definitions`, `settings` and `memories` rows, keyed by `(project_id, kind)`, with `host`, `repository`, `installation_id` and `ref`. A location row has a `path` and no `backend`; the memory store's has a `backend` and no `path`, and its `ref` is its branch.
 
 The child tables reference `projects` with `ON DELETE CASCADE`.
 
-The up migration carries each earlier `projects` row into one `project_repositories` row keyed `<owner>--<name>`. The down migration fills the earlier columns from each project's first repository by repo key, and fails for a project with no repository or whose first repository names no installation.
+The up migration creates the tables, with the legacy `repo`, `host` and `installation_id` columns of `projects` nullable and empty. The down migration drops every table.
 
-`20261209000000_tracker_targets_app_roles` adds `project_trackers.target_tracker_key` and `installations.role`, both nullable, with no backfill, so stored rows keep a null target and role; its down migration drops both columns.
+`project_trackers.target_tracker_key` and `installations.role` are both nullable: a tracking tracker has no target, and an installation without a role resolves no App role.
 
 ## Reconcile
 
