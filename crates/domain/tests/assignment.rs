@@ -53,6 +53,7 @@ fn job(id: &str) -> Job {
         last_executor: None,
         lease: None,
         lease_epoch: LeaseEpoch(0),
+        refused_at: None,
     }
 }
 

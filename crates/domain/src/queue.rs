@@ -192,6 +192,9 @@ pub struct Job {
     pub lease: Option<Lease>,
     /// The fence's epoch, raised by every grant; it only grows.
     pub lease_epoch: LeaseEpoch,
+    /// When a failure with [`RetryClass::Never`] refused the job: a refused job is never ready
+    /// again and stays until a person cancels or deletes it.
+    pub refused_at: Option<SystemTime>,
 }
 
 /// The `backoff_seconds` of [`Retries::default`], the backoff `pipeline.retries` falls back to.
@@ -246,36 +249,71 @@ impl Retries {
                 delay: retry_after.map_or(delay, |wait| delay.max(wait)),
             },
             RetryDecision::Escalate => RetryDecision::Escalate,
+            RetryDecision::Refuse => RetryDecision::Refuse,
+        }
+    }
+
+    /// What follows `failure` as the `attempts`-th counted failure: [`RetryDecision::Refuse`]
+    /// for a [`RetryClass::Never`] failure, whatever the retries left, and otherwise
+    /// [`Retries::decide_after`] with the failure's host wait.
+    pub fn decide_failure(self, attempts: u32, failure: AttemptFailure) -> RetryDecision {
+        match failure.class {
+            RetryClass::Never => RetryDecision::Refuse,
+            RetryClass::Retryable => self.decide_after(attempts, failure.retry_after),
         }
     }
 }
 
-/// How an attempt failed: its outcome and, when the host asked for one, how long to wait before
-/// the next attempt, such as a tracker's rate-limit wait.
+/// Whether a failed attempt may be retried at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RetryClass {
+    /// The retry rule applies: the job runs again until its retries run out.
+    #[default]
+    Retryable,
+    /// The job must never run again: the failure refuses it, whatever the retries left.
+    Never,
+}
+
+/// How an attempt failed: its outcome, when the host asked for one, how long to wait before
+/// the next attempt, such as a tracker's rate-limit wait, and whether the job may run again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttemptFailure {
     /// The outcome the attempt is logged with.
     pub outcome: AttemptOutcome,
     /// The host's wait; a retry waits at least this long.
     pub retry_after: Option<Duration>,
+    /// Whether the job may be retried; [`RetryClass::Never`] refuses it.
+    pub class: RetryClass,
 }
 
 impl AttemptFailure {
-    /// A plain failure: [`AttemptOutcome::Failed`] with no host wait.
+    /// A plain failure: [`AttemptOutcome::Failed`] with no host wait, retryable.
     pub const fn failed() -> Self {
         Self {
             outcome: AttemptOutcome::Failed,
             retry_after: None,
+            class: RetryClass::Retryable,
+        }
+    }
+
+    /// A never-retry failure logged with `outcome`: it refuses the job, whatever the retries
+    /// left.
+    pub const fn refused(outcome: AttemptOutcome) -> Self {
+        Self {
+            outcome,
+            retry_after: None,
+            class: RetryClass::Never,
         }
     }
 }
 
 impl From<AttemptOutcome> for AttemptFailure {
-    /// `outcome` with no host wait.
+    /// `outcome` with no host wait, retryable.
     fn from(outcome: AttemptOutcome) -> Self {
         Self {
             outcome,
             retry_after: None,
+            class: RetryClass::Retryable,
         }
     }
 }
@@ -321,6 +359,9 @@ pub enum RetryDecision {
     },
     /// The retries ran out: a person must clear the job's escalation first.
     Escalate,
+    /// The failure carried [`RetryClass::Never`]: the job is refused and never runs again,
+    /// whatever the retries left.
+    Refuse,
 }
 
 /// What an expiry left the job as.
@@ -369,14 +410,17 @@ impl fmt::Display for RuleError {
 impl std::error::Error for RuleError {}
 
 impl Job {
-    /// Whether the job can be taken now: `open` or `failed`, with retries left under `retries`,
-    /// not `blocked` by any edge, its work item not `paused`, and `not_before` reached.
+    /// Whether the job can be taken now: `open` or `failed`, not refused, with retries left
+    /// under `retries`, not `blocked` by any edge, its work item not `paused`, and `not_before`
+    /// reached.
     ///
     /// An exhausted job is never ready, whether it failed or was re-opened by an expiry, since a
     /// lost lease counts against attempts too. It becomes ready again only once a person's answer
-    /// to its escalation resets `attempts`.
+    /// to its escalation resets `attempts`. A refused job, one with `refused_at` set, is never
+    /// ready at all.
     pub fn ready(&self, blocked: bool, paused: bool, retries: Retries, now: SystemTime) -> bool {
         matches!(self.status, JobStatus::Open | JobStatus::Failed)
+            && self.refused_at.is_none()
             && !retries.exhausted(self.attempts)
             && !blocked
             && !paused
@@ -511,11 +555,11 @@ impl Job {
     /// Records a failure of the leased job and applies the retry rule under `retries`:
     /// [`Job::fail_after`] with no host wait.
     pub fn fail(&mut self, retries: Retries, now: SystemTime) -> Result<RetryDecision, RuleError> {
-        self.fail_after(retries, None, now)
+        self.fail_after(retries, AttemptFailure::failed(), now)
     }
 
-    /// Records a failure of the leased job and applies the retry rule under `retries`, waiting at
-    /// least the host's `retry_after` before a retry.
+    /// Records `failure` of the leased job and applies [`Retries::decide_failure`] under
+    /// `retries`, waiting at least the failure's host `retry_after` before a retry.
     ///
     /// Every failure of a job counts as an attempt, [`AttemptOutcome::Throttled`] included, as
     /// design §5.4 sets ("tracker errors fail the attempt under `pipeline.retries`").
@@ -524,20 +568,26 @@ impl Job {
     /// and keeps blocking. On [`RetryDecision::Retry`], `not_before` moves to `now` plus the
     /// larger of the backoff and `retry_after`. On [`RetryDecision::Escalate`], `not_before` is
     /// left alone and the job is not ready from then on, because [`Job::ready`] refuses an
-    /// exhausted job. On an error nothing changes.
+    /// exhausted job. On [`RetryDecision::Refuse`], given by a [`RetryClass::Never`] failure
+    /// even on the last attempt, `not_before` is left alone and `refused_at` set to `now`, so
+    /// the job is never ready again. On an error nothing changes.
     pub fn fail_after(
         &mut self,
         retries: Retries,
-        retry_after: Option<Duration>,
+        failure: AttemptFailure,
         now: SystemTime,
     ) -> Result<RetryDecision, RuleError> {
         if self.status != JobStatus::Leased {
             return Err(RuleError::NotLeased(self.status));
         }
         let attempts = self.attempts.saturating_add(1);
-        let decision = retries.decide_after(attempts, retry_after);
-        if let RetryDecision::Retry { delay } = decision {
-            self.not_before = now.checked_add(delay).ok_or(RuleError::TimeOverflow)?;
+        let decision = retries.decide_failure(attempts, failure);
+        match decision {
+            RetryDecision::Retry { delay } => {
+                self.not_before = now.checked_add(delay).ok_or(RuleError::TimeOverflow)?;
+            }
+            RetryDecision::Refuse => self.refused_at = Some(now),
+            RetryDecision::Escalate => {}
         }
         self.attempts = attempts;
         self.status = JobStatus::Failed;
@@ -675,7 +725,7 @@ pub enum Coalesced {
     /// A `leased` job held the key: the payload was merged into it and `rerun` set, so it runs
     /// once more when the current attempt completes.
     Rerun(JobId),
-    /// A `cancelled` job held the key: nothing changed, since a person decides on it.
+    /// A `cancelled` or refused job held the key: nothing changed, since a person decides on it.
     Unchanged(JobId),
 }
 
@@ -911,7 +961,8 @@ pub trait JobQueue: Send + Sync {
     /// merge rule applies to the job that holds it: an `open` or `failed` job has `job`'s payload
     /// merged into its own, key by key, the new values winning; a `leased` job is merged too, and
     /// its `rerun` set, so [`JobQueue::complete`] re-opens it once instead of deleting it; a
-    /// `cancelled` job is left unchanged. An `open` holder's `not_before` becomes the earlier of
+    /// `cancelled` job, or a refused one (with `refused_at` set), is left unchanged, its
+    /// attempts and payload included. An `open` holder's `not_before` becomes the earlier of
     /// its own and the store's clock plus `job.delay`, so a new hand-off never waits behind a
     /// later repeat; a `failed` holder's stays, so its retry backoff and any host `retry_after`
     /// hold. Otherwise only the payload merges: the holder's kind, scope and priority stay.
@@ -931,7 +982,7 @@ pub trait JobQueue: Send + Sync {
 
     /// Selects up to `filter.limit` jobs of `filter.kinds`, when set, that [`Job::ready`]
     /// accepts under `filter.retries.for_kind(job.kind)`, by priority and then age in the open
-    /// list, and grants each a lease of `lease` to `holder`.
+    /// list, and grants each a lease of `lease` to `holder`. A refused job is never selected.
     fn take(
         &self,
         filter: TakeFilter,
@@ -960,9 +1011,11 @@ pub trait JobQueue: Send + Sync {
         successors: Successors,
     ) -> impl Future<Output = Result<Fenced<Vec<JobId>>, Self::Error>> + Send;
 
-    /// Fails the fenced attempt under [`Job::fail_after`] with `retries` and the failure's host
-    /// wait, and logs it with the failure's outcome and `usage` in the same transaction. A bare
-    /// [`AttemptOutcome`] is a failure with no host wait.
+    /// Fails the fenced attempt under [`Job::fail_after`] with `retries` and the failure, and
+    /// logs it with the failure's outcome and `usage` in the same transaction. A bare
+    /// [`AttemptOutcome`] is a retryable failure with no host wait. A [`RetryClass::Never`]
+    /// failure gives [`RetryDecision::Refuse`] and stores the job's `refused_at`, whatever
+    /// `retries` gives.
     fn fail(
         &self,
         fence: Fence,

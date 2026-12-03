@@ -17,7 +17,8 @@ use mintswarm_domain::queue::{
     AssignSettings, Assigned, AttemptFailure, AttemptRecord, Carry, Coalesced,
     DEFAULT_ASSIGNMENT_TIMEOUT, DEFAULT_BACKOFF_SECONDS, Edge, EdgeEnd, Expired, Expiry, Fenced,
     Holder, Job, JobQueue, JobScope, Kind, LoggedOutcome, MoveReason, NewEdge, NewJob, NewJobScope,
-    Retries, RetryDecision, RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
+    Retries, RetryClass, RetryDecision, RetrySettings, RuleError, ServiceScope, Successors,
+    TakeFilter, Taken,
 };
 use serde_json::{Value, json};
 
@@ -59,6 +60,7 @@ fn job() -> Job {
         last_executor: None,
         lease: None,
         lease_epoch: LeaseEpoch(0),
+        refused_at: None,
     }
 }
 
@@ -138,7 +140,14 @@ fn failed_is_ready_only_after_its_backoff() {
 fn a_host_wait_longer_than_the_backoff_sets_not_before() {
     let (mut job, _) = leased(0);
     let decision = job
-        .fail_after(RETRIES, Some(Duration::from_secs(3600)), at(5))
+        .fail_after(
+            RETRIES,
+            AttemptFailure {
+                retry_after: Some(Duration::from_secs(3600)),
+                ..AttemptFailure::failed()
+            },
+            at(5),
+        )
         .unwrap();
     assert_eq!(
         decision,
@@ -156,6 +165,77 @@ fn a_bare_outcome_is_a_failure_with_no_wait() {
     assert_eq!(failure.outcome, AttemptOutcome::Throttled);
     assert_eq!(failure.retry_after, None);
     assert_eq!(AttemptFailure::failed().outcome, AttemptOutcome::Failed);
+}
+
+#[test]
+fn a_never_retry_failure_refuses_whatever_the_retries() {
+    let retries = Retries {
+        max_attempts: 10,
+        backoff_seconds: 30,
+    };
+    let (mut job, _) = leased(0);
+    let decision = job
+        .fail_after(
+            retries,
+            AttemptFailure::refused(AttemptOutcome::Failed),
+            at(5),
+        )
+        .unwrap();
+    assert_eq!(decision, RetryDecision::Refuse);
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(job.attempts, 1);
+    assert_eq!(job.lease, None);
+    assert_eq!(job.refused_at, Some(at(5)));
+    assert_eq!(job.not_before, t0(), "a refusal leaves not_before alone");
+    for later in [at(5), at(35), at(1_000_000)] {
+        assert!(!job.ready(false, false, retries, later));
+    }
+    job.assigned_at = Some(t0());
+    assert!(!job.stale(false, false, retries, at(1_000_000), Duration::from_secs(1)));
+}
+
+#[test]
+fn a_refusal_on_the_last_attempt_refuses() {
+    let (mut job, _) = leased(RETRIES.max_attempts - 1);
+    let failure = AttemptFailure::refused(AttemptOutcome::Throttled);
+    assert_eq!(failure.class, RetryClass::Never);
+    assert_eq!(
+        RETRIES.decide_failure(RETRIES.max_attempts, failure),
+        RetryDecision::Refuse
+    );
+    assert_eq!(
+        job.fail_after(RETRIES, failure, at(5)).unwrap(),
+        RetryDecision::Refuse
+    );
+    assert_eq!(job.attempts, RETRIES.max_attempts);
+    assert_eq!(job.refused_at, Some(at(5)));
+
+    job.attempts = 0;
+    assert!(
+        !job.ready(false, false, RETRIES, at(1_000_000)),
+        "resetting the attempts does not revive a refused job"
+    );
+}
+
+#[test]
+fn a_plain_failure_leaves_refused_at_unset() {
+    assert_eq!(AttemptFailure::failed().class, RetryClass::Retryable);
+    assert_eq!(RetryClass::default(), RetryClass::Retryable);
+    assert_eq!(
+        AttemptFailure::from(AttemptOutcome::Failed).class,
+        RetryClass::Retryable
+    );
+
+    let (mut job, _) = leased(0);
+    assert!(matches!(
+        job.fail(RETRIES, at(5)).unwrap(),
+        RetryDecision::Retry { .. }
+    ));
+    assert_eq!(job.refused_at, None);
+
+    let (mut job, _) = leased(RETRIES.max_attempts - 1);
+    assert_eq!(job.fail(RETRIES, at(5)).unwrap(), RetryDecision::Escalate);
+    assert_eq!(job.refused_at, None);
 }
 
 #[test]
@@ -224,6 +304,7 @@ fn backoff_doubles_per_attempt() {
             {
                 RetryDecision::Retry { delay } => delay.as_secs(),
                 RetryDecision::Escalate => panic!("attempt {n} escalated"),
+                RetryDecision::Refuse => panic!("attempt {n} refused"),
             }
         })
         .collect();
