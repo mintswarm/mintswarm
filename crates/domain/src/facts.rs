@@ -11,6 +11,7 @@
 //! - [`ids`] holds the item key and the trace, span and fact id derivations.
 //! - [`envelope`] is the single source of the envelope keys, which carry in an OTLP record the
 //!   envelope parts its ids only hash.
+//! - [`refusal`] names the member of a JSON value that keeps it from deserialising as a [`Fact`].
 //!
 //! Keys are frozen once written: new keys and values only add, and [`CATALOGUE_VERSION`]
 //! increases with each addition from the first written fact on.
@@ -391,6 +392,30 @@ pub struct LogFact<A> {
     pub attributes: A,
 }
 
+impl<A: DeserializeOwned + Serialize> LogFact<A> {
+    /// The members a log of `kind` may hold, each with whether it is required: `concerns` only
+    /// when the kind attaches to a span, required when it cannot attach to the root.
+    fn members(kind: FactKind) -> Vec<(&'static str, bool)> {
+        let allowed = kind.otlp().attaches_to;
+        let mut members = vec![("item", true), ("time", true)];
+        if allowed.iter().any(|a| matches!(a, Attachment::Span(_))) {
+            members.push(("concerns", !allowed.contains(&Attachment::Root)));
+        }
+        members.push(("attributes", true));
+        members
+    }
+
+    /// The first member of `object` that keeps it from being a log of `kind`.
+    fn locate(object: &Map<String, Value>, kind: FactKind) -> Option<Refusal> {
+        refuse_members(object, &Self::members(kind))
+            .or_else(|| refuse_member::<Item>(object, "item"))
+            .or_else(|| refuse_member::<u64>(object, "time"))
+            .or_else(|| refuse_member::<SpanRef>(object, "concerns"))
+            .or_else(|| refuse_member::<A>(object, "attributes"))
+            .or_else(|| refuse_envelope::<Self>(object, kind))
+    }
+}
+
 /// A fact recorded as an OTLP span below the item's root.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -406,6 +431,32 @@ pub struct SpanFact<A> {
     pub attributes: A,
 }
 
+impl<A: DeserializeOwned> SpanFact<A> {
+    /// The members a span below the root may hold, each with whether it is required.
+    fn members(_: FactKind) -> Vec<(&'static str, bool)> {
+        vec![
+            ("item", true),
+            ("start", true),
+            ("end", true),
+            ("concerns", true),
+            ("links", false),
+            ("attributes", true),
+        ]
+    }
+
+    /// The first member of `object` that keeps it from being a span of `kind`.
+    fn locate(object: &Map<String, Value>, kind: FactKind) -> Option<Refusal> {
+        refuse_members(object, &Self::members(kind))
+            .or_else(|| refuse_member::<Item>(object, "item"))
+            .or_else(|| refuse_member::<u64>(object, "start"))
+            .or_else(|| refuse_member::<u64>(object, "end"))
+            .or_else(|| refuse_member::<SpanConcerns>(object, "concerns"))
+            .or_else(|| refuse_links(object))
+            .or_else(|| refuse_member::<A>(object, "attributes"))
+            .or_else(|| refuse_envelope::<Self>(object, kind))
+    }
+}
+
 /// The item's root span.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -418,6 +469,101 @@ pub struct RootFact<A> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
     pub attributes: A,
+}
+
+impl<A: DeserializeOwned> RootFact<A> {
+    /// The members an item's root may hold, each with whether it is required.
+    fn members(_: FactKind) -> Vec<(&'static str, bool)> {
+        vec![
+            ("item", true),
+            ("start", true),
+            ("end", true),
+            ("links", false),
+            ("attributes", true),
+        ]
+    }
+
+    /// The first member of `object` that keeps it from being a root of `kind`.
+    fn locate(object: &Map<String, Value>, kind: FactKind) -> Option<Refusal> {
+        refuse_members(object, &Self::members(kind))
+            .or_else(|| refuse_member::<Item>(object, "item"))
+            .or_else(|| refuse_member::<u64>(object, "start"))
+            .or_else(|| refuse_member::<u64>(object, "end"))
+            .or_else(|| refuse_links(object))
+            .or_else(|| refuse_member::<A>(object, "attributes"))
+            .or_else(|| refuse_envelope::<Self>(object, kind))
+    }
+}
+
+/// Why a JSON value is not a [`Fact`]: the member that fails and the error of its check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The failing member: `$` for the value as a whole, a member name such as `kind`, `item`
+    /// or `attributes`, or `links[i]` for one link.
+    pub path: String,
+    /// The error text of the failing check.
+    pub detail: String,
+}
+
+impl Refusal {
+    fn new(path: impl Into<String>, detail: impl Into<String>) -> Self {
+        Refusal {
+            path: path.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// A member of `object`, `kind` aside, that `members` lacks, or a required one it misses.
+fn refuse_members(object: &Map<String, Value>, members: &[(&str, bool)]) -> Option<Refusal> {
+    let unknown = object
+        .keys()
+        .find(|key| *key != "kind" && !members.iter().any(|(name, _)| name == key));
+    if let Some(key) = unknown {
+        return Some(Refusal::new(key, format!("unknown member `{key}`")));
+    }
+    members
+        .iter()
+        .find(|(name, required)| *required && !object.contains_key(*name))
+        .map(|(name, _)| Refusal::new(*name, format!("missing member `{name}`")))
+}
+
+/// The member `name` of `object`, when present and not a `T`.
+fn refuse_member<T: DeserializeOwned>(object: &Map<String, Value>, name: &str) -> Option<Refusal> {
+    let value = object.get(name)?;
+    serde_json::from_value::<T>(value.clone())
+        .err()
+        .map(|e| Refusal::new(name, e.to_string()))
+}
+
+/// The `links` member of `object`, when present and not an array, or its first link that is
+/// not a [`Link`].
+fn refuse_links(object: &Map<String, Value>) -> Option<Refusal> {
+    let Some(Value::Array(links)) = object.get("links") else {
+        return refuse_member::<Vec<Link>>(object, "links");
+    };
+    links.iter().enumerate().find_map(|(i, link)| {
+        serde_json::from_value::<Link>(link.clone())
+            .err()
+            .map(|e| Refusal::new(format!("links[{i}]"), e.to_string()))
+    })
+}
+
+/// `object` as a whole envelope `E` of `kind`: `$` when it does not deserialise, `concerns`
+/// when it fails the envelope's [`check`](Envelope::check), which reads only `concerns`.
+fn refuse_envelope<E: DeserializeOwned + Envelope>(
+    object: &Map<String, Value>,
+    kind: FactKind,
+) -> Option<Refusal> {
+    let mut object = object.clone();
+    object.remove("kind");
+    match serde_json::from_value::<E>(Value::Object(object)) {
+        Err(e) => Some(Refusal::new("$", e.to_string())),
+        Ok(envelope) => envelope
+            .check(kind)
+            .err()
+            .map(|detail| Refusal::new("concerns", detail)),
+    }
 }
 
 /// The OTLP signal a fact is recorded as.
@@ -680,6 +826,45 @@ macro_rules! fact_kinds {
                     $( branch::<$envelope<kinds::$variant>>(generator, FactKind::$variant), )+
                 ];
                 json_schema!({ "oneOf": branches })
+            }
+        }
+
+        /// Why `input` is not a [`Fact`], or `None` when it deserialises as one.
+        ///
+        /// The path is the first failing check, in this order: `$` for a value that is not an
+        /// object; `kind` for a missing, non-string or unknown tag; then, by the kind's
+        /// envelope, a member it lacks, a required member that is missing, each present member
+        /// on its own (`links[i]` for one link), and the whole envelope against the kind, which
+        /// gives `concerns`. Any refusal those checks miss is `$` with the serde error.
+        pub fn refusal(input: &Value) -> Option<Refusal> {
+            let error = match Fact::deserialize(input) {
+                Ok(_) => return None,
+                Err(e) => e,
+            };
+            let Some(object) = input.as_object() else {
+                return Some(Refusal::new("$", "a fact is a JSON object"));
+            };
+            let found = match object.get("kind") {
+                None => Some(Refusal::new("kind", "missing member `kind`")),
+                Some(Value::String(tag)) => match tag.as_str() {
+                    $(
+                        $tag => <$envelope<kinds::$variant>>::locate(
+                            object,
+                            FactKind::$variant,
+                        ),
+                    )+
+                    other => Some(Refusal::new("kind", format!("unknown fact kind `{other}`"))),
+                },
+                Some(_) => Some(Refusal::new("kind", "`kind` is not a string")),
+            };
+            Some(found.unwrap_or_else(|| Refusal::new("$", error.to_string())))
+        }
+
+        /// The members `kind`'s envelope may hold, each with whether it is required.
+        #[cfg(test)]
+        fn known_members(kind: FactKind) -> Vec<(&'static str, bool)> {
+            match kind {
+                $( FactKind::$variant => <$envelope<kinds::$variant>>::members(kind), )+
             }
         }
     };
@@ -1648,6 +1833,37 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn refusal_members_match_the_schema() {
+        let schema = Fact::json_schema(&mut generator()).to_value();
+        for (kind, branch) in FactKind::ALL
+            .iter()
+            .zip(schema["oneOf"].as_array().unwrap())
+        {
+            assert_eq!(branch["properties"]["kind"]["const"], json!(kind.tag()));
+            let members = known_members(*kind);
+            let known: BTreeSet<&str> = members.iter().map(|(name, _)| *name).collect();
+            let required: BTreeSet<&str> = members
+                .iter()
+                .filter(|(_, required)| *required)
+                .map(|(name, _)| *name)
+                .collect();
+            let properties: BTreeSet<&str> = keys(&branch["properties"])
+                .into_iter()
+                .filter(|key| *key != "kind")
+                .collect();
+            let schema_required: BTreeSet<&str> = branch["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|key| *key != "kind")
+                .collect();
+            assert_eq!(known, properties, "{kind:?}");
+            assert_eq!(required, schema_required, "{kind:?}");
         }
     }
 }
