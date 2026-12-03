@@ -170,6 +170,9 @@ named_enum! {
         /// A plane-wide service job, which has neither a work item nor a project: reads
         /// GitHub's status page into the store, then plans itself again.
         GithubStatusPoll => "github_status_poll",
+        /// A plane-wide service job, which has neither a work item nor a project: folds each
+        /// attempt's old job-log events into one summary row, then plans itself again.
+        PruneJobLog => "prune_job_log",
     }
 }
 

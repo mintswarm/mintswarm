@@ -23,6 +23,7 @@
 //! - **Repeating plane-wide jobs.** At start it plans each of its [`RepeatingJob`]s once, each
 //!   under its own coalesce key: a duplicate key means another instance has already planned
 //!   that one. They are the attempt-log prune, `prune_attempts` ([`prune`], every
+//!   [`PRUNE_INTERVAL`]), the job-log fold, `prune_job_log` ([`prune`], every
 //!   [`PRUNE_INTERVAL`]), and the GitHub status poll, `github_status_poll` ([`github_status`],
 //!   every configured interval). No escalation can be raised for a plane-wide job, so when one's
 //!   retries run out the executor re-opens it for its next run instead, its own interval later,
@@ -64,6 +65,9 @@ use self::prune::PRUNE_INTERVAL;
 /// The coalesce key of the one `prune_attempts` job.
 pub const PRUNE_ATTEMPTS_KEY: &str = "prune_attempts";
 
+/// The coalesce key of the one `prune_job_log` job.
+pub const PRUNE_JOB_LOG_KEY: &str = "prune_job_log";
+
 /// The coalesce key of the one `github_status_poll` job.
 pub const GITHUB_STATUS_POLL_KEY: &str = "github_status_poll";
 
@@ -85,6 +89,15 @@ impl RepeatingJob {
         Self {
             kind: JobKind::PruneAttempts,
             key: PRUNE_ATTEMPTS_KEY,
+            interval: PRUNE_INTERVAL,
+        }
+    }
+
+    /// The job-log fold, under [`PRUNE_JOB_LOG_KEY`], every [`PRUNE_INTERVAL`].
+    pub const fn prune_job_log() -> Self {
+        Self {
+            kind: JobKind::PruneJobLog,
+            key: PRUNE_JOB_LOG_KEY,
             interval: PRUNE_INTERVAL,
         }
     }

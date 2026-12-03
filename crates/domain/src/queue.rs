@@ -55,17 +55,18 @@ impl Kind {
                     | JobKind::Sweep
                     | JobKind::PruneAttempts
                     | JobKind::GithubStatusPoll
+                    | JobKind::PruneJobLog
             )
         )
     }
 
     /// Whether a job of this kind is a plane-wide service job, with neither a work item nor a
-    /// project: true for `prune_attempts` and `github_status_poll` alone. Its scope is always
-    /// [`JobScope::Plane`].
+    /// project: true for `prune_attempts`, `github_status_poll` and `prune_job_log` alone. Its
+    /// scope is always [`JobScope::Plane`].
     pub const fn plane_wide(self) -> bool {
         matches!(
             self,
-            Self::Job(JobKind::PruneAttempts | JobKind::GithubStatusPoll)
+            Self::Job(JobKind::PruneAttempts | JobKind::GithubStatusPoll | JobKind::PruneJobLog)
         )
     }
 

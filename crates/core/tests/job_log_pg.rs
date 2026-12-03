@@ -1,0 +1,835 @@
+//! The job log against a real database: dedupe on the runner's outbox position, the whole-log
+//! UUIDv7 `item_seq` in commit order under the head lock, the READ COMMITTED check, the
+//! acknowledgement watermark that never covers a rolled-back event, `NOTIFY msw_job_log` on
+//! commit only, the fold of old attempts into summaries, the plane-wide `prune_job_log` job, and
+//! the migration's revert.
+//!
+//! Every wait is bounded. Runs only with `--features pg-tests` and a local Postgres or container
+//! image.
+
+#![cfg(all(test, feature = "pg-tests"))]
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::executor::prune::{JOB_LOG_RETENTION, PruneJobLog};
+use mintswarm_core::executor::{
+    ExecutorReport, Handlers, PRUNE_JOB_LOG_KEY, PlaneExecutor, RepeatingJob, Timings,
+};
+use mintswarm_core::job_log::{Appended, NewEvent, Notification, PgJobLog, PgJobLogError, Source};
+use mintswarm_core::migrations;
+use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::ids::{AttemptId, IssueNumber, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::job::JobKind;
+use mintswarm_domain::queue::{JobQueue, Kind, RetrySettings};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_postgres::{AsyncMessage, Client, IsolationLevel, NoTls};
+use uuid::Uuid;
+
+/// Short timings: a 1 s lease renewed every 200 ms, a 200 ms expiry tick and a 100 ms poll.
+const TIMINGS: Timings = Timings {
+    lease: Duration::from_secs(1),
+    renew: Duration::from_millis(200),
+    expiry_tick: Duration::from_millis(200),
+    poll: Duration::from_millis(100),
+    max_running: 4,
+};
+
+/// The bound on every wait.
+const DEADLINE: Duration = Duration::from_secs(15);
+
+/// How long a listener waits for a notification that must not come.
+const QUIET: Duration = Duration::from_millis(500);
+
+/// One day.
+const DAY: Duration = Duration::from_secs(86_400);
+
+/// The migration this child adds, for the revert test.
+const UP: &str = include_str!("../migrations/mintswarm/migrations/20261206000000_job_log.up.sql");
+const DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261206000000_job_log.down.sql");
+
+fn pool_on(db: &TestDatabase) -> Pool {
+    Pool::builder(Manager::new(db.config().clone(), NoTls))
+        .max_size(16)
+        .wait_timeout(Some(Duration::from_secs(5)))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid")
+}
+
+async fn connect(db: &TestDatabase) -> Client {
+    let (client, connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    tokio::spawn(connection);
+    client
+}
+
+/// A migrated database and an admin connection.
+async fn setup() -> (TestDatabase, Client) {
+    let (db, _) = pg::migrated_database(migrations::embedded())
+        .await
+        .expect("the test database is migrated");
+    let admin = connect(&db).await;
+    (db, admin)
+}
+
+/// A log on a pool of its own, so each is a separate instance's.
+fn log_on(db: &TestDatabase) -> PgJobLog {
+    PgJobLog::new(pool_on(db))
+}
+
+async fn scalar<T: for<'a> tokio_postgres::types::FromSql<'a>>(admin: &Client, sql: &str) -> T {
+    admin
+        .query_one(sql, &[])
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+async fn rows(admin: &Client) -> i64 {
+    scalar(admin, "SELECT count(*) FROM mintswarm.job_log").await
+}
+
+async fn head(admin: &Client) -> Option<Uuid> {
+    scalar(admin, "SELECT item_seq FROM mintswarm.job_log_head").await
+}
+
+/// Polls `check` every 20 ms until it holds, failing the test after [`DEADLINE`].
+async fn until<F: AsyncFnMut() -> bool>(what: &str, mut check: F) {
+    let start = Instant::now();
+    while !check().await {
+        assert!(start.elapsed() < DEADLINE, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A runner's event for job `job_id`, attempt `attempt`, at outbox position `seq` of `epoch`.
+fn runner_event(job_id: i64, attempt: &str, runner: &str, epoch: &str, seq: u64) -> NewEvent {
+    NewEvent {
+        job_id,
+        project_id: Some(ProjectId("p".into())),
+        issue: Some(IssueNumber(7)),
+        attempt: Some(AttemptId(attempt.into())),
+        lease_epoch: Some(LeaseEpoch(1)),
+        source: Source::Runner {
+            runner_id: RunnerId(runner.into()),
+            outbox_epoch: epoch.into(),
+            runner_seq: seq,
+        },
+        at: Some(SystemTime::now()),
+        kind: "progress".into(),
+        body: b"{}".to_vec(),
+    }
+}
+
+/// A plane event of `kind` for job `job_id`, attempt `attempt`.
+fn plane_event(job_id: i64, attempt: Option<&str>, kind: &str) -> NewEvent {
+    NewEvent {
+        job_id,
+        project_id: None,
+        issue: None,
+        attempt: attempt.map(|a| AttemptId(a.into())),
+        lease_epoch: None,
+        source: Source::Plane,
+        at: None,
+        kind: kind.into(),
+        body: Vec::new(),
+    }
+}
+
+/// A connection listening on `msw_job_log`, with its notifications on the receiver.
+async fn listener(db: &TestDatabase) -> (Client, mpsc::UnboundedReceiver<Notification>) {
+    let (client, mut connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    let (send, receive) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(message) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            if let Ok(AsyncMessage::Notification(note)) = message
+                && note.channel() == "msw_job_log"
+            {
+                let parsed = Notification::parse(note.payload()).expect("a valid payload");
+                if send.send(parsed).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    client
+        .batch_execute("LISTEN msw_job_log")
+        .await
+        .expect("the listener listens");
+    (client, receive)
+}
+
+/// The next notification, within [`DEADLINE`].
+async fn next(receive: &mut mpsc::UnboundedReceiver<Notification>) -> Notification {
+    tokio::time::timeout(DEADLINE, receive.recv())
+        .await
+        .expect("a notification within the deadline")
+        .expect("the listener runs")
+}
+
+/// Asserts no notification arrives within [`QUIET`].
+async fn quiet(receive: &mut mpsc::UnboundedReceiver<Notification>) {
+    if let Ok(Some(note)) = tokio::time::timeout(QUIET, receive.recv()).await {
+        panic!("an unexpected notification {note:?}");
+    }
+}
+
+/// Appends `event` in a READ COMMITTED transaction on `client` and commits or rolls back.
+async fn append_on(client: &mut Client, event: NewEvent, commit: bool) -> Appended {
+    let tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .await
+        .expect("a transaction");
+    let appended = PgJobLog::append_in(&tx, event).await.expect("appended");
+    if commit {
+        tx.commit().await.expect("committed");
+    } else {
+        tx.rollback().await.expect("rolled back");
+    }
+    appended
+}
+
+async fn acked(log: &PgJobLog, runner: &str, epoch: &str) -> Option<u64> {
+    log.acked_seq(&RunnerId(runner.into()), epoch)
+        .await
+        .expect("the log answers")
+}
+
+async fn plane_time(db: &TestDatabase) -> SystemTime {
+    PgJobQueue::new(pool_on(db))
+        .plane_time()
+        .await
+        .expect("the clock answers")
+}
+
+fn stored(appended: Appended) -> Uuid {
+    match appended {
+        Appended::Stored { item_seq } => item_seq,
+        Appended::Duplicate { .. } => panic!("expected a stored event, got {appended:?}"),
+    }
+}
+
+#[tokio::test]
+async fn duplicate_runner_position_keeps_one_row() {
+    let (db, admin) = setup().await;
+    let (_listen, mut notes) = listener(&db).await;
+    let log = log_on(&db);
+
+    // Sequential.
+    let first = stored(
+        log.append(runner_event(1, "a", "r", "e1", 1))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(next(&mut notes).await.item_seq, first);
+    let again = log
+        .append(runner_event(1, "a", "r", "e1", 1))
+        .await
+        .unwrap();
+    assert_eq!(again, Appended::Duplicate { item_seq: first });
+    assert_eq!(rows(&admin).await, 1);
+    quiet(&mut notes).await;
+
+    // Two tasks at once, on separate instances.
+    let (a, b) = (log_on(&db), log_on(&db));
+    let (left, right) = tokio::join!(
+        a.append(runner_event(1, "a", "r", "e1", 2)),
+        b.append(runner_event(1, "a", "r", "e1", 2)),
+    );
+    let (left, right) = (left.unwrap(), right.unwrap());
+    assert_eq!(left.item_seq(), right.item_seq());
+    let stored_count = [left, right]
+        .iter()
+        .filter(|a| matches!(a, Appended::Stored { .. }))
+        .count();
+    assert_eq!(stored_count, 1, "{left:?} {right:?}");
+    assert_eq!(rows(&admin).await, 2);
+    assert_eq!(next(&mut notes).await.item_seq, left.item_seq());
+    quiet(&mut notes).await;
+
+    // A different outbox epoch is a different position.
+    let other = log
+        .append(runner_event(1, "a", "r", "e2", 1))
+        .await
+        .unwrap();
+    assert!(matches!(other, Appended::Stored { .. }));
+    assert_ne!(other.item_seq(), first);
+    assert_eq!(rows(&admin).await, 3);
+}
+
+#[tokio::test]
+async fn commit_order_seen_by_listen() {
+    let (db, admin) = setup().await;
+    let (_listen, mut notes) = listener(&db).await;
+    const TASKS: i64 = 8;
+    const EACH: u64 = 25;
+    let mut tasks = Vec::new();
+    for task in 0..TASKS {
+        let log = log_on(&db);
+        tasks.push(tokio::spawn(async move {
+            for seq in 1..=EACH {
+                log.append(runner_event(task % 3, "a", &format!("r{task}"), "e", seq))
+                    .await
+                    .expect("appended");
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("the appender finishes");
+    }
+    let total = usize::try_from(TASKS).unwrap() * usize::try_from(EACH).unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..total {
+        seen.push(next(&mut notes).await);
+    }
+    for note in &seen {
+        assert_eq!(note.item_seq.get_version_num(), 7, "{note:?}");
+    }
+    for pair in seen.windows(2) {
+        assert!(pair[0].item_seq < pair[1].item_seq, "{pair:?}");
+    }
+    assert_eq!(rows(&admin).await, i64::try_from(total).unwrap());
+    assert_eq!(head(&admin).await, Some(seen[total - 1].item_seq));
+}
+
+#[tokio::test]
+async fn a_waiting_append_gets_a_later_seq() {
+    let (db, _admin) = setup().await;
+    let mut client = connect(&db).await;
+    let tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .await
+        .unwrap();
+    let first = stored(
+        PgJobLog::append_in(&tx, plane_event(1, None, "k"))
+            .await
+            .unwrap(),
+    );
+    let log = log_on(&db);
+    let waiting = tokio::spawn(async move { log.append(plane_event(2, None, "k")).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the second append waits on the head"
+    );
+    tx.commit().await.unwrap();
+    let second = stored(
+        tokio::time::timeout(DEADLINE, waiting)
+            .await
+            .expect("the second append ends")
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(second > first);
+}
+
+#[tokio::test]
+async fn a_rolled_back_append_leaves_the_head() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    let kept = stored(log.append(plane_event(1, None, "k")).await.unwrap());
+    let mut client = connect(&db).await;
+    append_on(&mut client, plane_event(1, None, "k"), false).await;
+    assert_eq!(head(&admin).await, Some(kept));
+    assert_eq!(rows(&admin).await, 1);
+}
+
+#[tokio::test]
+async fn the_head_survives_retention() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    let last = stored(log.append(plane_event(1, None, "k")).await.unwrap());
+    let pruned = log
+        .prune(plane_time(&db).await + 91 * DAY, JOB_LOG_RETENTION)
+        .await
+        .unwrap();
+    assert_eq!(pruned.deleted, 1);
+    assert_eq!(rows(&admin).await, 0);
+    assert_eq!(head(&admin).await, Some(last));
+    let after = stored(log.append(plane_event(1, None, "k")).await.unwrap());
+    assert!(after > last);
+}
+
+#[tokio::test]
+async fn append_in_refuses_repeatable_read() {
+    let (db, admin) = setup().await;
+    let mut client = connect(&db).await;
+    let tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .start()
+        .await
+        .unwrap();
+    let refused = PgJobLog::append_in(&tx, runner_event(1, "a", "r", "e", 1)).await;
+    assert!(
+        matches!(&refused, Err(PgJobLogError::Isolation { found }) if found == "repeatable read"),
+        "{refused:?}"
+    );
+    let refused = PgJobLog::mark_handled_in(&tx, &RunnerId("r".into()), "e", 1).await;
+    assert!(
+        matches!(refused, Err(PgJobLogError::Isolation { .. })),
+        "{refused:?}"
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(rows(&admin).await, 0);
+    assert_eq!(head(&admin).await, None);
+    let acks: i64 = scalar(&admin, "SELECT count(*) FROM mintswarm.job_log_acks").await;
+    assert_eq!(acks, 0);
+}
+
+#[tokio::test]
+async fn the_watermark_skips_a_rolled_back_seq_until_resent() {
+    let (db, _admin) = setup().await;
+    let log = log_on(&db);
+    let mut client = connect(&db).await;
+    append_on(&mut client, runner_event(1, "a", "r", "e", 1), true).await;
+    append_on(&mut client, runner_event(1, "a", "r", "e", 2), false).await;
+    append_on(&mut client, runner_event(1, "a", "r", "e", 3), true).await;
+    assert_eq!(acked(&log, "r", "e").await, Some(1));
+    append_on(&mut client, runner_event(1, "a", "r", "e", 2), true).await;
+    assert_eq!(acked(&log, "r", "e").await, Some(2));
+    let resent = append_on(&mut client, runner_event(1, "a", "r", "e", 3), true).await;
+    assert!(matches!(resent, Appended::Duplicate { .. }));
+    assert_eq!(acked(&log, "r", "e").await, Some(3));
+}
+
+#[tokio::test]
+async fn a_first_seq_above_one_acknowledges_nothing() {
+    let (db, _admin) = setup().await;
+    let log = log_on(&db);
+    log.append(runner_event(1, "a", "r", "e", 5)).await.unwrap();
+    assert_eq!(acked(&log, "r", "e").await, None);
+}
+
+#[tokio::test]
+async fn concurrent_append_and_mark_handled_of_adjacent_seqs() {
+    let (db, _admin) = setup().await;
+    let log = log_on(&db);
+    for round in 0..20 {
+        let epoch = format!("e{round}");
+        let commit_n = round % 2 == 0;
+        log.append(runner_event(1, "a", "r", &epoch, 1))
+            .await
+            .unwrap();
+        let mut left = connect(&db).await;
+        let mut right = connect(&db).await;
+        let n_epoch = epoch.clone();
+        let append_n = async move {
+            append_on(&mut left, runner_event(1, "a", "r", &n_epoch, 2), commit_n).await;
+        };
+        let m_epoch = epoch.clone();
+        let mark_next = async move {
+            let tx = right
+                .build_transaction()
+                .isolation_level(IsolationLevel::ReadCommitted)
+                .start()
+                .await
+                .unwrap();
+            PgJobLog::mark_handled_in(&tx, &RunnerId("r".into()), &m_epoch, 3)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        };
+        tokio::join!(append_n, mark_next);
+        let watermark = acked(&log, "r", &epoch).await;
+        if commit_n {
+            // 3 when 2 committed first, 2 otherwise; resending 3 closes the gap.
+            assert!(
+                matches!(watermark, Some(2 | 3)),
+                "round {round}: {watermark:?}"
+            );
+            let mut client = connect(&db).await;
+            let tx = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::ReadCommitted)
+                .start()
+                .await
+                .unwrap();
+            PgJobLog::mark_handled_in(&tx, &RunnerId("r".into()), &epoch, 3)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(acked(&log, "r", &epoch).await, Some(3));
+        } else {
+            // 2 rolled back: the contiguous committed prefix is 1.
+            assert_eq!(watermark, Some(1), "round {round}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_seq_above_i64_max_is_refused() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    let too_big = i64::MAX as u64 + 1;
+    let refused = log.append(runner_event(1, "a", "r", "e", too_big)).await;
+    assert!(
+        matches!(refused, Err(PgJobLogError::OutOfRange(_))),
+        "{refused:?}"
+    );
+    let mut client = connect(&db).await;
+    let tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .await
+        .unwrap();
+    let refused = PgJobLog::mark_handled_in(&tx, &RunnerId("r".into()), "e", too_big).await;
+    assert!(
+        matches!(refused, Err(PgJobLogError::OutOfRange(_))),
+        "{refused:?}"
+    );
+    let empty = PgJobLog::append_in(&tx, plane_event(1, Some(""), "k")).await;
+    assert!(
+        matches!(empty, Err(PgJobLogError::OutOfRange(_))),
+        "{empty:?}"
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(rows(&admin).await, 0);
+    assert_eq!(head(&admin).await, None);
+    assert_eq!(acked(&log, "r", "e").await, None);
+}
+
+#[tokio::test]
+async fn notify_after_commit_only() {
+    let (db, _admin) = setup().await;
+    let (_listen, mut notes) = listener(&db).await;
+    let mut client = connect(&db).await;
+    let tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .await
+        .unwrap();
+    let item_seq = stored(
+        PgJobLog::append_in(&tx, runner_event(42, "a", "r", "e", 1))
+            .await
+            .unwrap(),
+    );
+    quiet(&mut notes).await;
+    tx.commit().await.unwrap();
+    assert_eq!(
+        next(&mut notes).await,
+        Notification {
+            job_id: 42,
+            item_seq
+        }
+    );
+
+    append_on(&mut client, runner_event(43, "a", "r", "e", 2), false).await;
+    quiet(&mut notes).await;
+}
+
+/// The summary rows, by job and attempt: (job_id, attempt, events, kinds, first, last).
+async fn summaries(admin: &Client) -> Vec<(i64, Option<String>, i64, Value, Uuid, Uuid)> {
+    admin
+        .query(
+            "SELECT job_id, attempt, events, kinds::text, first_item_seq, last_item_seq \
+             FROM mintswarm.job_log_summaries ORDER BY job_id, attempt NULLS LAST",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| {
+            (
+                row.get(0),
+                row.get(1),
+                row.get(2),
+                serde_json::from_str(row.get::<_, &str>(3)).expect("kinds is JSON"),
+                row.get(4),
+                row.get(5),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn retention_91_days_ahead_folds_each_attempt() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    let queue = PgJobQueue::new(pool_on(&db));
+    queue
+        .insert(vec![RepeatingJob::prune_job_log().new_job()], vec![])
+        .await
+        .unwrap();
+    let mut a1 = Vec::new();
+    for kind in ["x", "x", "y"] {
+        a1.push(stored(
+            log.append(plane_event(1, Some("a1"), kind)).await.unwrap(),
+        ));
+    }
+    let a2 = stored(
+        log.append(runner_event(1, "a2", "r", "e", 1))
+            .await
+            .unwrap(),
+    );
+    let mut none = Vec::new();
+    for _ in 0..2 {
+        none.push(stored(log.append(plane_event(2, None, "z")).await.unwrap()));
+    }
+    let head_before = head(&admin).await;
+    let acks_before: i64 = scalar(&admin, "SELECT count(*) FROM mintswarm.job_log_acks").await;
+    let jobs_before: i64 = scalar(&admin, "SELECT count(*) FROM mintswarm.jobs").await;
+    let attempts_before: i64 = scalar(&admin, "SELECT count(*) FROM mintswarm.job_attempts").await;
+
+    let pruned = log
+        .prune(plane_time(&db).await + 91 * DAY, JOB_LOG_RETENTION)
+        .await
+        .unwrap();
+    assert_eq!((pruned.deleted, pruned.summaries), (6, 3));
+    assert_eq!(rows(&admin).await, 0);
+    assert_eq!(
+        summaries(&admin).await,
+        [
+            (
+                1,
+                Some("a1".to_owned()),
+                3,
+                serde_json::json!({"x": 2, "y": 1}),
+                a1[0],
+                a1[2]
+            ),
+            (
+                1,
+                Some("a2".to_owned()),
+                1,
+                serde_json::json!({"progress": 1}),
+                a2,
+                a2
+            ),
+            (2, None, 2, serde_json::json!({"z": 2}), none[0], none[1]),
+        ]
+    );
+    assert_eq!(head(&admin).await, head_before);
+    let acks: i64 = scalar(&admin, "SELECT count(*) FROM mintswarm.job_log_acks").await;
+    assert_eq!(acks, acks_before);
+    let jobs: i64 = scalar(&admin, "SELECT count(*) FROM mintswarm.jobs").await;
+    assert_eq!(jobs, jobs_before);
+    let attempts: i64 = scalar(&admin, "SELECT count(*) FROM mintswarm.job_attempts").await;
+    assert_eq!(attempts, attempts_before);
+}
+
+#[tokio::test]
+async fn retention_now_keeps_recent_rows() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    log.append(plane_event(1, Some("a"), "k")).await.unwrap();
+    let pruned = log
+        .prune(plane_time(&db).await, JOB_LOG_RETENTION)
+        .await
+        .unwrap();
+    assert_eq!((pruned.deleted, pruned.summaries), (0, 0));
+    assert_eq!(rows(&admin).await, 1);
+    assert!(summaries(&admin).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_later_fold_merges_into_the_summary() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    let first = stored(log.append(plane_event(1, Some("a"), "x")).await.unwrap());
+    log.append(plane_event(1, Some("a"), "y")).await.unwrap();
+    log.prune(plane_time(&db).await + 91 * DAY, JOB_LOG_RETENTION)
+        .await
+        .unwrap();
+    log.append(plane_event(1, Some("a"), "x")).await.unwrap();
+    let last = stored(log.append(plane_event(1, Some("a"), "z")).await.unwrap());
+    let pruned = log
+        .prune(plane_time(&db).await + 182 * DAY, JOB_LOG_RETENTION)
+        .await
+        .unwrap();
+    assert_eq!((pruned.deleted, pruned.summaries), (2, 1));
+    assert_eq!(
+        summaries(&admin).await,
+        [(
+            1,
+            Some("a".to_owned()),
+            4,
+            serde_json::json!({"x": 2, "y": 1, "z": 1}),
+            first,
+            last
+        )]
+    );
+}
+
+#[tokio::test]
+async fn prune_racing_appends_counts_every_deleted_row() {
+    let (db, admin) = setup().await;
+    const TASKS: i64 = 4;
+    const EACH: i64 = 50;
+    let mut appenders = Vec::new();
+    for task in 0..TASKS {
+        let log = log_on(&db);
+        appenders.push(tokio::spawn(async move {
+            for n in 0..EACH {
+                let attempt = format!("a{}", n % 3);
+                log.append(plane_event(task, Some(&attempt), "k"))
+                    .await
+                    .expect("appended");
+            }
+        }));
+    }
+    let pruner = log_on(&db);
+    let cut = plane_time(&db).await + 91 * DAY;
+    let mut deleted = 0;
+    while !appenders.iter().all(|task| task.is_finished()) {
+        deleted += pruner.prune(cut, JOB_LOG_RETENTION).await.unwrap().deleted;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for task in appenders {
+        task.await.expect("the appender finishes");
+    }
+    let summed: i64 = scalar(
+        &admin,
+        "SELECT coalesce(sum(events), 0)::bigint FROM mintswarm.job_log_summaries",
+    )
+    .await;
+    assert_eq!(u64::try_from(summed).unwrap(), deleted);
+    assert_eq!(summed + rows(&admin).await, TASKS * EACH);
+}
+
+fn executor_on(db: &TestDatabase) -> PlaneExecutor {
+    let queue = PgJobQueue::new(pool_on(db));
+    let mut handlers = Handlers::new();
+    handlers.insert(
+        Kind::Job(JobKind::PruneJobLog),
+        Arc::new(PruneJobLog::new(queue.clone(), log_on(db))),
+    );
+    PlaneExecutor::start(
+        queue,
+        db.config().clone(),
+        handlers,
+        vec![RepeatingJob::prune_job_log()],
+        RetrySettings::default(),
+        TIMINGS,
+        |_: &ExecutorReport<'_>| {},
+    )
+}
+
+async fn prune_jobs(admin: &Client) -> i64 {
+    scalar(
+        admin,
+        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'prune_job_log'",
+    )
+    .await
+}
+
+async fn succeeded_folds(admin: &Client) -> i64 {
+    scalar(
+        admin,
+        "SELECT count(*) FROM mintswarm.job_attempts \
+         WHERE kind = 'prune_job_log' AND outcome = 'succeeded'",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn several_instances_leave_one_prune_job_log_job() {
+    let (db, admin) = setup().await;
+    let executors: Vec<PlaneExecutor> = (0..3).map(|_| executor_on(&db)).collect();
+    until("the fold to run", async || {
+        succeeded_folds(&admin).await >= 1
+    })
+    .await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        assert_eq!(prune_jobs(&admin).await, 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let key: String = scalar(
+        &admin,
+        "SELECT coalesce_key FROM mintswarm.jobs WHERE kind = 'prune_job_log'",
+    )
+    .await;
+    assert_eq!(key, PRUNE_JOB_LOG_KEY);
+    let usage: String = scalar(
+        &admin,
+        "SELECT usage::text FROM mintswarm.job_attempts WHERE kind = 'prune_job_log' LIMIT 1",
+    )
+    .await;
+    let usage: Value = serde_json::from_str(&usage).expect("usage is JSON");
+    assert_eq!(usage, serde_json::json!({"deleted": 0, "summaries": 0}));
+    drop(executors);
+}
+
+#[tokio::test]
+async fn migration_reverts() {
+    let (db, admin) = setup().await;
+    let executor = executor_on(&db);
+    until("the fold to run", async || {
+        succeeded_folds(&admin).await >= 1
+    })
+    .await;
+    drop(executor);
+    admin
+        .batch_execute(&format!(
+            "SET search_path TO mintswarm; BEGIN; {DOWN} COMMIT;"
+        ))
+        .await
+        .expect("the down migration applies");
+    let tables: i64 = scalar(
+        &admin,
+        "SELECT count(*) FROM pg_tables WHERE schemaname = 'mintswarm' \
+         AND tablename IN ('job_log', 'job_log_head', 'job_log_acks', 'job_log_summaries')",
+    )
+    .await;
+    assert_eq!(tables, 0);
+    let left: i64 = scalar(
+        &admin,
+        "SELECT (SELECT count(*) FROM mintswarm.jobs WHERE kind = 'prune_job_log') \
+              + (SELECT count(*) FROM mintswarm.job_attempts WHERE kind = 'prune_job_log')",
+    )
+    .await;
+    assert_eq!(left, 0);
+    let checks: Vec<String> = admin
+        .query(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+             WHERE conrelid = 'mintswarm.jobs'::regclass \
+             AND conname IN ('jobs_scope', 'jobs_service_kind')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(checks.len(), 2);
+    for check in &checks {
+        assert!(!check.contains("prune_job_log"), "{check}");
+        assert!(check.contains("github_status_poll"), "{check}");
+    }
+    let refused = PgJobQueue::new(pool_on(&db))
+        .insert(vec![RepeatingJob::prune_job_log().new_job()], vec![])
+        .await;
+    assert!(refused.is_err(), "the reverted CHECKs refuse the kind");
+    admin
+        .batch_execute(&format!("BEGIN; {UP} COMMIT;"))
+        .await
+        .expect("the up migration applies again");
+    PgJobQueue::new(pool_on(&db))
+        .schema_ready()
+        .await
+        .expect("the schema is ready");
+    log_on(&db)
+        .append(plane_event(1, None, "k"))
+        .await
+        .expect("the tables work");
+}

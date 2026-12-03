@@ -337,12 +337,14 @@ pub(super) const PRUNE_ATTEMPTS: &str = "WITH pruned AS (\
      SELECT count(*) FROM pruned";
 
 /// Whether the queue's schema has the plane-wide jobs' `jobs_scope` constraint, which the
-/// `20261203000000_plane_jobs` migration adds, and the GitHub status table, which the
-/// `20261204000000_github_status` migration adds with the status poll's kind: false until the
-/// leader has migrated.
+/// `20261203000000_plane_jobs` migration adds, the GitHub status table, which the
+/// `20261204000000_github_status` migration adds with the status poll's kind, and the job log,
+/// which the `20261206000000_job_log` migration adds with the `prune_job_log` kind: false until
+/// the leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
-     AND to_regclass('mintswarm.github_status_components') IS NOT NULL";
+     AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
+     AND to_regclass('mintswarm.job_log') IS NOT NULL";
 
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
