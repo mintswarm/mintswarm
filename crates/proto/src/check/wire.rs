@@ -135,10 +135,10 @@ fn connect_request(at: &At<'_>, m: &ConnectRequest) -> Checked {
             probe_results(&at, &update.capabilities)?;
             harnesses(&at, &update.harnesses)
         }
-        Body::Metrics(metrics) => {
-            let at = at.child("body.metrics");
-            at.present("observed_at", &metrics.observed_at)?;
-            at.present("load", &metrics.load)?;
+        Body::Telemetry(telemetry) => {
+            // The OTLP content is left to the receiver.
+            at.child("body.telemetry")
+                .present("metrics", &telemetry.metrics)?;
             Ok(())
         }
         Body::Goodbye(goodbye) => {
@@ -299,6 +299,14 @@ fn runner_event(at: &At<'_>, m: &RunnerEvent) -> Checked {
             let at = at.child("body.receipt");
             at.id("directive_id", &receipt.directive_id)?;
             at.required::<DirectiveDisposition>("disposition", receipt.disposition)?;
+            Ok(())
+        }
+        Body::Facts(facts) => {
+            // Either export request will do; the OTLP content is left to the
+            // receiver.
+            if facts.spans.is_none() && facts.logs.is_none() {
+                return Err(at.child("body.facts").fail("spans", Rule::Missing));
+            }
             Ok(())
         }
         Body::StageResult(result) => {

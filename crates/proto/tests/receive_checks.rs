@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 use mintswarm_proto::check::{Receive, ReceiveError, Rule};
 use mintswarm_proto::common::v1::Secret;
+use mintswarm_proto::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest;
+use mintswarm_proto::opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest;
 use mintswarm_proto::prost_types::{Duration, Timestamp};
 use mintswarm_proto::runner::v1::{
     Ack, ArtefactKind, ArtefactPut, Assignment, AttemptOutcome, AttemptOutcomeKind,
@@ -15,16 +17,16 @@ use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, BlobPurpose, CancelClaim, CapabilitiesUpdate,
     Checkpoint, CheckpointFile, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult,
     ConnectRequest, ConnectResponse, Directive, DirectiveDisposition, DirectiveReceipt, EventBatch,
-    GateResult, GetBlobHeader, GetBlobRequest, GetBlobResponse, GoAway, GoAwayReason, Goodbye,
-    GoodbyeReason, Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck,
-    HelloRejected, HelloRejectionStatus, HelloRepository, HostMetrics, InputFile, Lease,
-    LeaseState, LoadSummary, NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult,
-    Progress, ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse, Reauthenticate,
+    Facts, GateResult, GetBlobHeader, GetBlobRequest, GetBlobResponse, GoAway, GoAwayReason,
+    Goodbye, GoodbyeReason, Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted,
+    HelloAck, HelloRejected, HelloRejectionStatus, HelloRepository, InputFile, Lease, LeaseState,
+    LoadSummary, NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
+    ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse, Reauthenticate,
     Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository, Resend, RunnerEvent,
     RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StageResult, StageStatus,
-    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, SuspendReason, Usage, Warning,
-    assignment, connect_request, connect_response, directive, get_blob_response, hello_ack,
-    lease_state, probe_result, progress, put_blob_request, runner_event, usage,
+    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, SuspendReason, Telemetry, Usage,
+    Warning, assignment, connect_request, connect_response, directive, get_blob_response,
+    hello_ack, lease_state, probe_result, progress, put_blob_request, runner_event, usage,
 };
 
 const REQUEST: &str = "mintswarm.runner.v1.ConnectRequest";
@@ -275,7 +277,6 @@ fn every_event() -> Vec<RunnerEvent> {
         })),
         job_event(outcome(AttemptOutcomeKind::Succeeded.into())),
         job_event(runner_event::Body::Usage(Usage {
-            tokens: None,
             cost: None,
             limits: Vec::new(),
             source: String::new(),
@@ -303,6 +304,10 @@ fn every_event() -> Vec<RunnerEvent> {
         })),
         job_event(runner_event::Body::StageResult(stage_result())),
         job_event(runner_event::Body::Suspended(suspended())),
+        job_event(runner_event::Body::Facts(Facts {
+            spans: Some(ExportTraceServiceRequest::default()),
+            logs: None,
+        })),
     ]
 }
 
@@ -451,12 +456,11 @@ fn every_request() -> Vec<ConnectRequest> {
             capabilities: vec![probe()],
             harnesses: vec![harness()],
         })),
-        request(connect_request::Body::Metrics(HostMetrics {
-            observed_at: at(),
-            load: Some(LoadSummary::default()),
-        })),
         request(connect_request::Body::Goodbye(Goodbye {
             reason: GoodbyeReason::Drained.into(),
+        })),
+        request(connect_request::Body::Telemetry(Telemetry {
+            metrics: Some(ExportMetricsServiceRequest::default()),
         })),
     ]
 }
@@ -929,6 +933,40 @@ fn a_job_event_needs_its_fence() {
 }
 
 #[test]
+fn facts_need_spans_or_logs() {
+    refused(
+        events(vec![job_event(runner_event::Body::Facts(Facts::default()))]).receive(),
+        REQUEST,
+        "body.events.events[0].body.facts.spans",
+        Rule::Missing,
+    );
+}
+
+#[test]
+fn facts_need_their_fence() {
+    refused(
+        events(vec![runner_level(runner_event::Body::Facts(Facts {
+            spans: Some(ExportTraceServiceRequest::default()),
+            logs: None,
+        }))])
+        .receive(),
+        REQUEST,
+        "body.events.events[0].job_id",
+        Rule::EmptyId,
+    );
+}
+
+#[test]
+fn telemetry_needs_its_metrics() {
+    refused(
+        request(connect_request::Body::Telemetry(Telemetry::default())).receive(),
+        REQUEST,
+        "body.telemetry.metrics",
+        Rule::Missing,
+    );
+}
+
+#[test]
 fn a_partial_fence_is_refused() {
     let mut event = job_event(warning());
     event.attempt_id = String::new();
@@ -1029,8 +1067,14 @@ fn each_envelope_with_a_default_body_case_returns_without_a_panic() {
         }),
         Req::Reauthenticate(Reauthenticate::default()),
         Req::Capabilities(CapabilitiesUpdate::default()),
-        Req::Metrics(HostMetrics::default()),
+        Req::Events(EventBatch {
+            events: vec![RunnerEvent {
+                body: Some(runner_event::Body::Facts(Facts::default())),
+                ..RunnerEvent::default()
+            }],
+        }),
         Req::Goodbye(Goodbye::default()),
+        Req::Telemetry(Telemetry::default()),
     ] {
         let _ = request(body).receive();
     }

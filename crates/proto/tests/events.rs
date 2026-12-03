@@ -1,5 +1,5 @@
 //! The `mintswarm.runner.v1` events: `RunnerEvent` has the design's fields
-//! and eleven body cases, the outcome and disposition enums have exactly their
+//! and twelve body cases, the outcome and disposition enums have exactly their
 //! values, and `RecordPut` never carries the record's bytes.
 //!
 //! The struct literals are exhaustive and the matches have no wildcard, so a
@@ -11,10 +11,15 @@ mod common;
 
 use common::full_stage_result;
 use mintswarm_proto::json;
+use mintswarm_proto::opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest;
+use mintswarm_proto::opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest;
+use mintswarm_proto::opentelemetry::proto::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use mintswarm_proto::opentelemetry::proto::trace::v1::{ResourceSpans, ScopeSpans, Span};
+use mintswarm_proto::otlp::{self, Export};
 use mintswarm_proto::runner::v1::{
     ArtefactKind, ArtefactPut, AttemptOutcome, AttemptOutcomeKind, AttemptStartFailed,
     AttemptStartFailedReason, AttemptStarted, AttemptSuspended, Checkpoint, CheckpointFile,
-    DirectiveDisposition, DirectiveReceipt, EventBatch, GateResult, Progress, Question,
+    DirectiveDisposition, DirectiveReceipt, EventBatch, Facts, GateResult, Progress, Question,
     QuestionKind, QuestionOption, QuestionRecommendation, QuestionReference, QuestionReferenceKind,
     QuestionShape, RecordPut, RunnerEvent, StageOutput, StageResult, StageStatus, SuspendReason,
     Usage, Warning, progress, runner_event, usage,
@@ -47,12 +52,6 @@ fn bodies() -> Vec<runner_event::Body> {
             head: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
         }),
         runner_event::Body::Usage(Usage {
-            tokens: Some(usage::Tokens {
-                input: 1_000,
-                output: 200,
-                cache_read: 3_000,
-                cache_write: 40,
-            }),
             cost: Some(usage::Cost {
                 amount: 0.25,
                 currency: "USD".to_owned(),
@@ -132,7 +131,40 @@ fn bodies() -> Vec<runner_event::Body> {
             round: 2,
         }),
         runner_event::Body::Suspended(suspended()),
+        runner_event::Body::Facts(facts()),
     ]
+}
+
+/// A `Facts` body with one span and one log record.
+fn facts() -> Facts {
+    Facts {
+        spans: Some(ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![Span {
+                        trace_id: vec![1; 16],
+                        span_id: vec![2; 8],
+                        name: "stage_run".to_owned(),
+                        ..Span::default()
+                    }],
+                    ..ScopeSpans::default()
+                }],
+                ..ResourceSpans::default()
+            }],
+        }),
+        logs: Some(ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord {
+                        event_name: "decision".to_owned(),
+                        ..LogRecord::default()
+                    }],
+                    ..ScopeLogs::default()
+                }],
+                ..ResourceLogs::default()
+            }],
+        }),
+    }
 }
 
 fn suspended() -> AttemptSuspended {
@@ -165,6 +197,7 @@ fn body_name(body: &runner_event::Body) -> &'static str {
         runner_event::Body::Receipt(_) => "receipt",
         runner_event::Body::StageResult(_) => "stage_result",
         runner_event::Body::Suspended(_) => "suspended",
+        runner_event::Body::Facts(_) => "facts",
     }
 }
 
@@ -200,6 +233,7 @@ fn runner_event_fields_and_bodies() {
             "receipt",
             "stage_result",
             "suspended",
+            "facts",
         ]
     );
 
@@ -228,6 +262,147 @@ fn attempt_suspended_round_trips_with_its_fence() {
     assert_eq!(
         checkpoint.expect("the checkpoint is set").files[0].path,
         "scrub-manifest.json"
+    );
+}
+
+fn pool() -> &'static prost_reflect::DescriptorPool {
+    mintswarm_proto::descriptor_pool().expect("the embedded descriptor set decodes")
+}
+
+fn message(name: &str) -> prost_reflect::MessageDescriptor {
+    pool()
+        .get_message_by_name(&format!("mintswarm.runner.v1.{name}"))
+        .unwrap_or_else(|| panic!("{name} is defined"))
+}
+
+/// The message type of `field`.
+fn message_type(field: &prost_reflect::FieldDescriptor) -> String {
+    let prost_reflect::Kind::Message(kind) = field.kind() else {
+        panic!("{} is a message", field.name());
+    };
+    kind.full_name().to_owned()
+}
+
+/// The field numbers of `message`, in order.
+fn numbers(message: &prost_reflect::MessageDescriptor) -> Vec<u32> {
+    message.fields().map(|field| field.number()).collect()
+}
+
+#[test]
+fn facts_is_body_case_21_and_usage_and_progress_keep_their_rest() {
+    let event = message("RunnerEvent");
+    let field = event.get_field(21).expect("RunnerEvent has field 21");
+    assert_eq!(field.name(), "facts");
+    assert_eq!(
+        field
+            .containing_oneof()
+            .map(|oneof| oneof.name().to_owned()),
+        Some("body".to_owned())
+    );
+    assert_eq!(message_type(&field), "mintswarm.runner.v1.Facts");
+
+    let facts = message("Facts");
+    assert_eq!(numbers(&facts), [1, 2]);
+    let spans = facts.get_field(1).expect("Facts has field 1");
+    assert_eq!(spans.name(), "spans");
+    assert_eq!(
+        message_type(&spans),
+        "opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest"
+    );
+    let logs = facts.get_field(2).expect("Facts has field 2");
+    assert_eq!(logs.name(), "logs");
+    assert_eq!(
+        message_type(&logs),
+        "opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest"
+    );
+
+    // The nested messages are exactly those the remaining fields use.
+    for (name, expected, nested) in [
+        ("Usage", vec![2, 3, 4, 5], vec!["Cost", "Limit"]),
+        (
+            "Progress",
+            vec![3, 4, 5, 6],
+            vec!["ContextUsage", "Compaction", "GateStarted", "GateFinished"],
+        ),
+    ] {
+        let descriptor = message(name);
+        assert_eq!(numbers(&descriptor), expected, "{name}");
+        assert_eq!(descriptor.reserved_ranges().count(), 0, "{name}");
+        assert_eq!(descriptor.reserved_names().count(), 0, "{name}");
+        let children: Vec<String> = descriptor
+            .child_messages()
+            .map(|child| child.name().to_owned())
+            .collect();
+        assert_eq!(children, nested, "{name}");
+    }
+}
+
+/// The first journal line that `from_json` reads as spans, or as logs.
+fn journal_line(traces: bool) -> &'static str {
+    include_str!("fixtures/otlp/journal.jsonl")
+        .lines()
+        .find(|line| {
+            matches!(
+                (
+                    traces,
+                    otlp::json::from_json(line).expect("a golden line reads")
+                ),
+                (true, Export::Traces(_)) | (false, Export::Logs(_))
+            )
+        })
+        .expect("the journal holds a line of each signal")
+}
+
+/// `facts` in a fenced event, encoded to protobuf and decoded back.
+fn round_trip(facts: Facts) -> Facts {
+    let event = RunnerEvent {
+        seq: 7,
+        at: at(1_800_000_000),
+        job_id: "job-1".to_owned(),
+        attempt_id: "attempt-1".to_owned(),
+        lease_epoch: 3,
+        body: Some(runner_event::Body::Facts(facts)),
+    };
+    let decoded = RunnerEvent::decode(event.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, event);
+    let Some(runner_event::Body::Facts(facts)) = decoded.body else {
+        panic!("the body is facts");
+    };
+    facts
+}
+
+#[test]
+fn facts_carry_the_journal_messages() {
+    let line = journal_line(true);
+    let Export::Traces(request) = otlp::json::from_json(line).expect("the span line reads") else {
+        panic!("the line holds spans");
+    };
+    let carried = round_trip(Facts {
+        spans: Some(request.clone()),
+        logs: None,
+    })
+    .spans
+    .expect("spans are set");
+    assert_eq!(carried, request);
+    assert_eq!(
+        otlp::decode(&Export::Traces(carried)).expect("the spans decode"),
+        otlp::decode_line(line).expect("the span line decodes")
+    );
+
+    let line = journal_line(false);
+    let Export::Logs(request) = otlp::json::from_json(line).expect("the log line reads") else {
+        panic!("the line holds log records");
+    };
+    let carried = round_trip(Facts {
+        spans: None,
+        logs: Some(request.clone()),
+    })
+    .logs
+    .expect("logs are set");
+    assert_eq!(carried, request);
+    assert_eq!(
+        otlp::decode(&Export::Logs(carried)).expect("the logs decode"),
+        otlp::decode_line(line).expect("the log line decodes")
     );
 }
 
