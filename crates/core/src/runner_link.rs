@@ -3,9 +3,9 @@
 //! A stream service calls it; it holds no stream itself.
 //!
 //! - **Hello** is answered only for a registered runner. Every remote it lists must be among its
-//!   project's repositories, or it is rejected with nothing written. Otherwise it writes the
-//!   runner's presence, without the lock, and records its capabilities in the registry, which
-//!   adds a history row and a runner event only when they changed.
+//!   project's repositories, or it is rejected with nothing written. Otherwise it records its
+//!   capabilities in the registry, which adds a history row and a runner event only when they
+//!   changed, and then writes the runner's presence, without the lock.
 //! - **Claim** is refused for an observer, a draining, paused or throttled runner, and one whose
 //!   budget is used up. Otherwise it takes up to `slots` of the jobs assigned to the runner, each
 //!   under a lease, and long-polls outside the lock, up to its claim wait, when there are none. A
@@ -218,7 +218,8 @@ impl RunnerLink {
 
     /// Answers the `Hello` of the registered runner `info` describes, which lists the stores
     /// it holds by their `remotes`: checks every remote against its project's repositories,
-    /// then writes its presence, then records its capabilities. A mismatch writes nothing.
+    /// then records its capabilities, then writes its presence. A mismatch writes nothing, and
+    /// a failure before the presence write leaves the runner not live.
     /// [`RunnerLinkError::UnknownRunner`] for a runner that is not registered.
     pub async fn hello(
         &self,
@@ -234,20 +235,23 @@ impl RunnerLink {
             Err(RegistryError::UnknownRunner(_)) => return Err(unknown()),
             Err(error) => return Err(RunnerLinkError::Registry(error)),
         }
-        let written = self
-            .queue
-            .hello_presence(info, &self.instance, self.settings.lease)
-            .await?
-            .ok_or_else(unknown)?;
+        // Capabilities first: a failure here leaves the runner not live, and a retried Hello
+        // finds them identical and adds nothing.
         match self
             .registry
             .record_capabilities(&info.runner, &capabilities_json(info))
             .await
         {
-            Ok(_) => Ok(HelloOutcome::Accepted(written)),
-            Err(RegistryError::UnknownRunner(_)) => Err(unknown()),
-            Err(error) => Err(RunnerLinkError::Registry(error)),
+            Ok(_) => {}
+            Err(RegistryError::UnknownRunner(_)) => return Err(unknown()),
+            Err(error) => return Err(RunnerLinkError::Registry(error)),
         }
+        let written = self
+            .queue
+            .hello_presence(info, &self.instance, self.settings.lease)
+            .await?
+            .ok_or_else(unknown)?;
+        Ok(HelloOutcome::Accepted(written))
     }
 
     /// Renews every attempt `hb` holds, then writes its presence, and answers one lease state

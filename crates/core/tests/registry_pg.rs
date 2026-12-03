@@ -725,3 +725,46 @@ async fn the_prune_runners_job_runs_and_repeats() {
     assert!(jobs[0].get::<_, bool>(2), "it repeats a day later");
     drop(executor);
 }
+
+#[tokio::test]
+async fn a_failed_capability_record_leaves_the_runner_not_live() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "a").await;
+    admin
+        .batch_execute(
+            "CREATE FUNCTION mintswarm.refuse_capabilities() RETURNS trigger \
+             LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$; \
+             CREATE TRIGGER refuse BEFORE INSERT ON mintswarm.runner_capabilities \
+             FOR EACH ROW EXECUTE FUNCTION mintswarm.refuse_capabilities();",
+        )
+        .await
+        .expect("the fault is injected");
+    let link = link_on(&db);
+    let failed = link.hello(&info("a", "1"), &[]).await;
+    assert!(
+        matches!(failed, Err(RunnerLinkError::Registry(_))),
+        "{failed:?}"
+    );
+    let (instance, _, _, _, live) = presence_row(&admin, "a").await;
+    assert_eq!(instance, None, "no presence was written");
+    assert!(!live);
+    assert!(
+        runner_events(&admin, "a")
+            .await
+            .ends_with(&[RUNNER_REGISTERED.to_owned()])
+    );
+    admin
+        .batch_execute("DROP TRIGGER refuse ON mintswarm.runner_capabilities")
+        .await
+        .expect("the fault is removed");
+    let accepted = link.hello(&info("a", "1"), &[]).await.unwrap();
+    assert!(
+        matches!(accepted, HelloOutcome::Accepted(_)),
+        "{accepted:?}"
+    );
+    assert!(
+        presence_row(&admin, "a").await.4,
+        "the retried hello makes it live"
+    );
+    assert_eq!(capability_rows(&admin, "a").await, 1);
+}

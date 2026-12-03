@@ -52,7 +52,7 @@ It requires exactly two non-empty path segments and refuses any other scheme, ho
 
 ## Capability history
 
-`PgRegistry::record_capabilities(runner, capabilities)`, which `RunnerLink::hello` calls after the presence write, runs in one transaction. It locks the runner's row, computes the sha256 hex of the capabilities' JSON text in SQL, and, only when that differs from the latest `runner_capabilities` row's `hello_sha256`, adds a row and appends a `capabilities_changed` event about the runner to the job log, whose body holds the hash and the capabilities. An identical `Hello` adds neither. Runner selection reads the current capabilities from the presence row and the recent ones from `runner_capabilities`, never from the log.
+`PgRegistry::record_capabilities(runner, capabilities)`, which `RunnerLink::hello` calls before the presence write, so a failure leaves the runner not live, runs in one transaction. It locks the runner's row, computes the sha256 hex of the capabilities' JSON text in SQL, and, only when that differs from the latest `runner_capabilities` row's `hello_sha256`, adds a row and appends a `capabilities_changed` event about the runner to the job log, whose body holds the hash and the capabilities. An identical `Hello` adds neither. Runner selection reads the current capabilities from the presence row and the recent ones from `runner_capabilities`, never from the log.
 
 ## Cleanup
 
