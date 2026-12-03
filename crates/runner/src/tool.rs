@@ -88,6 +88,10 @@
 //! one, over [`mintswarm_rules::guideline_pack`]. It is checked by `rust-test` rather than a
 //! self-test.
 //!
+//! [`fact`] has no Python counterpart: `fact append` deserialises one fact, encodes it as a
+//! journal line with `proto::otlp` and appends it through [`crate::journal`], the one journal
+//! writer, printing its id. It is checked by `rust-test` rather than a self-test.
+//!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output`,
 //! [`render_agents`] and [`step_record`] write through. [`step_record`] is the composites' driver
 //! over an ordered list of named steps, whose record of completed steps lets a rerun resume after
@@ -103,6 +107,7 @@ pub mod commit;
 pub(crate) mod composite;
 pub mod decomposition_floor;
 pub mod dependencies;
+pub mod fact;
 pub mod field;
 pub mod gate_launch;
 pub mod gate_paths;

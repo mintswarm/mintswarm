@@ -6,11 +6,13 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::process::Stdio;
+use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 use mintswarm_github::GITHUB_API;
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
+use mintswarm_runner::journal::{self, JOURNAL_ENV};
 use mintswarm_runner::popular_names;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::ancestor_decisions;
@@ -20,9 +22,9 @@ use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::landing_facts;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
-    address, artefact, check, commit, decomposition_floor, gate_launch, gate_paths, gate_select,
-    glossary, guideline_pack, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, readiness,
-    render_agents, run_gates, save_output, ship, size,
+    address, artefact, check, commit, decomposition_floor, fact, gate_launch, gate_paths,
+    gate_select, glossary, guideline_pack, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push,
+    readiness, render_agents, run_gates, save_output, ship, size,
 };
 
 /// The mintswarm runner
@@ -398,6 +400,17 @@ enum Tool {
     )]
     GuidelinePack {
         /// `check ...` or `render ...`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Append one fact, as JSON from --json or stdin, to the fact journal and print its id
+    #[command(
+        name = "fact",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool fact append [--json TEXT]"
+    )]
+    Fact {
+        /// `append [--json TEXT]`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -787,6 +800,22 @@ fn main() -> ExitCode {
                 &cwd,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Fact { .. }) => {
+            let (argv, _) = operands_and_cwd();
+            let journal = journal::directory(
+                std::env::var_os(JOURNAL_ENV).as_deref(),
+                std::env::var_os("HOME").as_deref(),
+            );
+            fact::run(
+                &argv,
+                &mut io::stdin().lock(),
+                journal,
+                &fact::origin(),
+                SystemTime::now,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
