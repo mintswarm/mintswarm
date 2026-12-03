@@ -120,8 +120,9 @@ impl PgJobQueue {
     /// Writes the presence `hb` reports, held by `instance`, without the lock, on the runner's
     /// existing row: its state, workers, load, throttle, kept workers and budget. Gives `None`,
     /// having written and notified nothing, for a runner with no row and for a registered
-    /// runner that has not said hello, so a heartbeat never makes a runner live. A `throttled_until` that does not read
-    /// as an RFC 3339 time is stored as throttled until a readable one comes.
+    /// runner that has not said hello, so a heartbeat never makes a runner live. A
+    /// `throttled_until` that does not read as an RFC 3339 time is stored as throttled until a
+    /// readable one comes.
     pub async fn heartbeat_presence(
         &self,
         hb: &Heartbeat,
