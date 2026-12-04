@@ -10,6 +10,7 @@ A project is what the plane serves: one or more code repositories, the trackers 
 - [`crates/core/src/projects.rs`](../../crates/core/src/projects.rs): `ProjectRoutes`, the map from a repository to its project, and [`projects/reconcile.rs`](../../crates/core/src/projects/reconcile.rs), the reconcile of the records into the tables.
 - The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`.
 - [`crates/core/src/testing/project.rs`](../../crates/core/src/testing/project.rs): valid records for tests.
+- [`crates/core/src/pins.rs`](../../crates/core/src/pins.rs): the [pins](#pins) of a work item, with the `pin` handler in [`executor/pin.rs`](../../crates/core/src/executor/pin.rs).
 
 ## The record
 
@@ -69,3 +70,18 @@ The routes are built from the records on every instance, leader or standby, befo
 - **Ingest** resolves each delivery's repository before it is stored. A delivery from a repository no project names is dropped and reported; one that names no repository, such as `ping`, is stored.
 - **Senders.** `ProjectSenders` keeps each project's trusted authors by project id and classes a sender by the project its event's repository routes to.
 - **Trust.** Each project's trust loop reads `.mintswarm/config.yaml` at the head of its first code repository's work branch, and sets the project's senders and admission settings by project id. A project with no code repository has no trust loop.
+
+## Pins
+
+A work item's pins are the commits every job of it reads at, taken by its entry job `pin` before `prepare` runs ([#892](https://github.com/mintswarm/mintswarm/issues/892), §5.4). `pin_item` in `crates/core/src/pins.rs` takes them outside any lock, through a `PinHost`, the hosting reads of any repository the record names (`GitHubPinHost` as the keeper App on GitHub):
+
+- **A base per code repository,** the head of its work branch.
+- **The definitions and settings commits.** A location in tree (`ProjectRecord::in_tree`: in a code repository, on its work branch) takes that repository's base; a location out of tree takes the head of its ref at the moment of pinning.
+- **The reads.** `load_project_config` reads the definitions and settings at those commits, with the stage files `stages/<stage>.md` (`STAGE_FILES` in `crates/config`) beside the single files, each optional.
+- **Blobs and rows.** Every distinct file read is put into the blob store, and each document read gives one `job_config` row with its location, document name, path, commit and sha256; an optional file absent at its commit gets a row with a null sha256. Documents split from one `config.yaml` share its path and sha256 and stay apart by name.
+
+`PgPins::insert` writes the pins (`work_item_pins`), the bases (`work_item_bases`) and the rows (`job_config`) in one locked transaction, only when the item has none, so the first writer wins and config pushed to any location afterwards changes nothing. They are deleted with the work item. `PgPins::get` reads them back.
+
+A failed pin holds the item `queued` with nothing written: a rate limit or a transport error is retried after the host's wait, and a permanent failure, such as a missing required document, an inaccessible repository or an unknown project, five minutes later, with its class logged as a `pin_failed` job-log event; an exhausted `pin` job is re-opened, never escalated (see [The plane executor](job-queue.md#the-plane-executor)).
+
+All pins move together, and only through `PgPins::repin`, which replaces every pin, base and row of the item in one locked transaction. The stale-plan check at plan approval that calls it is planned.
