@@ -259,9 +259,9 @@ fn readiness(argv: &[OsString], cwd: &Path) -> Result<(Verdict, String), Unusabl
     Ok((verdict, readiness::lines(&signals)))
 }
 
-/// The config's path, from the setup file in the checkout whose top is `top`: [`CONFIG_FILE`]
-/// under its definitions location's path, or under [`DEFINITIONS_DIR`] when the checkout holds
-/// no setup file; a setup file that is unusable, or whose definitions are out of the tree, is
+/// The config's path, from the setup file in the checkout whose top is `top`:
+/// [`CONFIG_FILE`](mintswarm_config::CONFIG_FILE) under its definitions location's path, or under
+/// [`DEFINITIONS_DIR`] when the checkout holds no setup file; a setup file that is unusable, or whose definitions are out of the tree, is
 /// unusable.
 fn config_path(top: &Path) -> Result<String, Unusable> {
     match record(top) {

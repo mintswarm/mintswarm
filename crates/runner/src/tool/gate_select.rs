@@ -10,7 +10,7 @@
 //! with `--all` too, so the `selection` block always counts them.
 //!
 //! The project record comes from the setup file in the checkout, and the project config is
-//! loaded through the git location reader ([`project_setup`]). The gate list, the commands and
+//! loaded through the git location reader (`project_setup`). The gate list, the commands and
 //! `paths` come from the checkout repository's view at the tree, and the paths of the view's
 //! source documents are the paths whose change runs every gate; each gate's `crates` and
 //! `pipeline.gates.crate_inputs` come from the view at the merge base, read as no declarations

@@ -8,7 +8,7 @@
 //! from `FILE` on the filesystem. `DIR` is the in-tree location directory, inside the top of the
 //! worktree; each of the record's definitions and settings locations that is in the tree of the
 //! checkout's repository must be at `DIR`, or the tool refuses. It loads the project config
-//! through a working-tree location reader ([`WorkingTreeReader`]), so the location's documents
+//! through a working-tree location reader (`WorkingTreeReader`), so the location's documents
 //! are read as they stand in the working tree, uncommitted edits included, and takes the
 //! checkout repository's view and the paths of its source documents. It then lists the files of
 //! the commit at `HEAD` and reads the scripts the rule follows from the same commit, so
