@@ -517,6 +517,12 @@ pub(super) const LOG_RECORD: &str = "INSERT INTO mintswarm.job_attempts \
       outcome, usage) \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::jsonb)";
 
+/// Locks the row of runner `$1` `FOR SHARE` and gives whether it is revoked; no row for a runner
+/// that is not registered. A revocation, which locks the row `FOR UPDATE`, therefore commits
+/// either before the transaction that took this lock reads it or after that transaction ends.
+pub(super) const SHARE_RUNNER: &str = "SELECT r.revoked_at IS NOT NULL FROM mintswarm.runners r \
+     WHERE r.runner_id = $1::text FOR SHARE";
+
 /// Renews the leases fenced by the attempts `$1` and epochs `$2` that have not expired, by `$3`
 /// seconds from the plane's clock, and gives the fences it renewed. It runs on its own, without
 /// the lock, so it reads the clock as `statement_timestamp()`.
@@ -543,9 +549,8 @@ pub(super) const PRUNE_ATTEMPTS: &str = "WITH pruned AS (\
 /// keeps its project, state, throttle and budget, and its free workers, except on its first
 /// `Hello`, which frees every worker. `last_seen` is stamped `statement_timestamp()`. Gives no
 /// row, writes nothing and notifies no one for a runner that is not registered or is revoked;
-/// otherwise
-/// whether an input of `fits` changed or the runner was not live before, and then notifies
-/// `msw_jobs`.
+/// otherwise whether an input of `fits` changed or the runner was not live before, and then
+/// notifies `msw_jobs`.
 pub(super) const PRESENCE_HELLO: &str = concat!(
     "WITH prior AS (\
      SELECT r.runner_id, r.connected_instance, r.mode, r.capabilities, ",
@@ -576,9 +581,8 @@ pub(super) const PRESENCE_HELLO: &str = concat!(
 /// stored as the instant it names, an unreadable one as `infinity`, so the runner stays
 /// throttled until a readable value comes. Gives no row, writes nothing and notifies no one for
 /// an unknown runner, a revoked one and a registered one that has not said hello; otherwise
-/// gives whether
-/// `throttled_until` was unreadable and whether an input of `fits` changed (state, throttle,
-/// budget) or the runner was not live before, and then notifies `msw_jobs`.
+/// gives whether `throttled_until` was unreadable and whether an input of `fits` changed
+/// (state, throttle, budget) or the runner was not live before, and then notifies `msw_jobs`.
 pub(super) const PRESENCE_HEARTBEAT: &str = concat!(
     "WITH prior AS (\
      SELECT r.runner_id, r.state, ",
@@ -771,6 +775,7 @@ pub(super) const ALL: &[&str] = &[
     EXPIRE,
     LOG_ENDED_ATTEMPT,
     LOG_RECORD,
+    SHARE_RUNNER,
     RENEW,
     PRUNE_ATTEMPTS,
     PRESENCE_HELLO,

@@ -3,14 +3,15 @@
 //! seq, replay after a reconnect without duplicates, a claim refused after an observe-mode
 //! hello, ingest stopped at the first item whose blobs the plane lacks, a rolled-back event
 //! neither stored nor acknowledged, a malformed digest refused after the earlier seqs commit,
-//! ingest refused for a runner that is not observing, and the `runner_service` migration's
-//! revert.
+//! ingest refused for a runner that is not observing, a revocation during ingest, and the
+//! `runner_service` migration's revert.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
 #![cfg(all(test, feature = "pg-tests"))]
 
-use std::time::{Duration, SystemTime};
+use std::future::Future;
+use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::blob::DEFAULT_MAX_BLOB_BYTES;
@@ -33,6 +34,9 @@ use tokio_postgres::{Client, NoTls};
 const PROJECT: &str = "p";
 const LEASE: Duration = Duration::from_secs(60);
 const CLAIM_WAIT: Duration = Duration::from_millis(50);
+
+/// The bound on every wait.
+const DEADLINE: Duration = Duration::from_secs(15);
 
 const UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261204014144_runner_service.up.sql");
@@ -782,6 +786,91 @@ async fn ingest_from_a_worker_runner_is_refused() {
     assert!(
         matches!(unknown, Err(RunnerLinkError::UnknownRunner(_))),
         "{unknown:?}"
+    );
+}
+
+/// Runs `call` while a revocation of `runner` holds the runner's row in an open transaction on a
+/// connection of its own, and commits the revocation once `call` waits on that row's lock.
+async fn revoked_while_waiting<T>(
+    db: &TestDatabase,
+    admin: &Client,
+    runner: &RunnerId,
+    call: impl Future<Output = T>,
+) -> T {
+    let revoker = connect(db).await;
+    revoker
+        .execute("BEGIN", &[])
+        .await
+        .expect("the test database answers");
+    revoker
+        .execute(
+            "UPDATE mintswarm.runners \
+             SET revoked_at = statement_timestamp(), connected_instance = NULL \
+             WHERE runner_id = $1",
+            &[&runner.0],
+        )
+        .await
+        .expect("the revocation is written");
+    let commit = async {
+        let start = Instant::now();
+        loop {
+            let waiting: i64 = admin
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .expect("the test database answers")
+                .get(0);
+            if waiting > 0 {
+                break;
+            }
+            assert!(
+                start.elapsed() < DEADLINE,
+                "timed out waiting for the lock wait"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        revoker
+            .execute("COMMIT", &[])
+            .await
+            .expect("the revocation commits");
+    };
+    let (result, ()) = tokio::join!(call, commit);
+    result
+}
+
+#[tokio::test]
+async fn a_revocation_during_ingest_stops_it_with_the_committed_watermark() {
+    let (db, link, pool, admin) = setup().await;
+    let mut fake = FakeObserver::new("o", "epoch-1");
+    fake.register(&pool).await;
+    assert_eq!(fake.reconnect(&link).await, 0);
+    fake.event("runner_state", None);
+    fake.event("attempt_started", Some("j-1"));
+    fake.event("attempt_ended", Some("j-1"));
+    assert_eq!(fake.send(&link, vec![fake.at(1)]).await.acked_seq, 1);
+
+    let answer = revoked_while_waiting(
+        &db,
+        &admin,
+        &fake.runner,
+        fake.send(&link, fake.outbox[1..].to_vec()),
+    )
+    .await;
+    assert_eq!(answer.acked_seq, 1);
+    let failed = answer.failed.expect("the event after the revocation fails");
+    assert_eq!(failed.seq, 2);
+    assert!(matches!(failed.error, EventError::Revoked), "{failed:?}");
+    assert_eq!(logged_seqs(&admin, &fake.runner).await, [1]);
+
+    let refused = link
+        .ingest(&fake.runner, &fake.epoch, vec![fake.at(2)])
+        .await;
+    assert!(
+        matches!(&refused, Err(RunnerLinkError::Revoked(runner)) if runner.0 == "o"),
+        "{refused:?}"
     );
 }
 

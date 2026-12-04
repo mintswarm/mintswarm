@@ -11,7 +11,9 @@
 //!   acknowledged seq of the runner's outbox epoch and the session limits.
 //! - **Revocation** is checked at every call: claim, heartbeat, ingest and blob puts of a
 //!   revoked runner fail with [`RunnerLinkError::Revoked`] before they take, renew or store
-//!   anything.
+//!   anything. Each take, renewal and stored event also locks the runner's row `FOR SHARE`, so
+//!   a revocation that commits during a call stops it there; ingest then reports the event it
+//!   stopped at as failed with [`EventError::Revoked`], beside the committed watermark.
 //! - **Ingest** stores an observer's outbox events in order, one transaction each, and answers
 //!   the committed acknowledgement watermark; see [`RunnerLink::ingest`]. **Blob puts** store
 //!   the bytes an item names, checked against its sha256.
@@ -320,6 +322,8 @@ impl RunnerLink {
             .await
         {
             Ok(_) => {}
+            // Read under the runner row's lock: a revocation since the check above.
+            Err(RegistryError::Revoked(_)) => return Ok(HelloOutcome::Revoked),
             Err(RegistryError::UnknownRunner(_)) => return Err(unknown()),
             Err(error) => return Err(RunnerLinkError::Registry(error)),
         }
@@ -405,7 +409,8 @@ impl RunnerLink {
 
     /// Renews every attempt `hb` holds, then writes its presence, and answers one lease state
     /// per held attempt with the plane's clock. [`RunnerLinkError::Revoked`] for a revoked
-    /// runner, before anything is renewed.
+    /// runner, with nothing renewed: the renewal locks the runner's row `FOR SHARE`, so a
+    /// revocation committed during the call is seen too.
     pub async fn heartbeat(&self, hb: &Heartbeat) -> Result<HeartbeatAnswer, RunnerLinkError> {
         if let Some(RunnerRegistration { revoked: true, .. }) =
             self.registration(&hb.runner).await?
@@ -423,8 +428,9 @@ impl RunnerLink {
             .collect();
         let revoked = self
             .queue
-            .renew(fences.clone(), self.settings.lease)
-            .await?;
+            .renew_unless_revoked(&hb.runner, fences.clone(), self.settings.lease)
+            .await?
+            .ok_or_else(|| RunnerLinkError::Revoked(hb.runner.clone()))?;
         let expires_at = rfc3339(plane_time + self.settings.lease);
         let leases = fences
             .into_iter()
@@ -458,8 +464,9 @@ impl RunnerLink {
 
     /// Takes up to `slots` of the jobs assigned to `runner`, each under a lease, waiting up to
     /// the claim wait outside the lock when there are none.
-    /// [`RunnerLinkError::UnknownRunner`] or [`RunnerLinkError::Revoked`] before anything is
-    /// taken.
+    /// [`RunnerLinkError::UnknownRunner`] or [`RunnerLinkError::Revoked`] with nothing taken:
+    /// each take locks the runner's row `FOR SHARE`, so a revocation committed while the claim
+    /// waits is seen too.
     pub async fn claim(
         &self,
         runner: &RunnerId,
@@ -506,7 +513,8 @@ impl RunnerLink {
     }
 
     /// One take of up to `slots` of `runner`'s assigned jobs, mapped to assignments; a job whose
-    /// payload gives no work fails its attempt and is left out.
+    /// payload gives no work fails its attempt and is left out. [`RunnerLinkError::Revoked`],
+    /// with nothing taken, for a revoked runner.
     async fn take(
         &self,
         runner: &RunnerId,
@@ -521,8 +529,9 @@ impl RunnerLink {
         };
         let taken = self
             .queue
-            .take(filter, Holder::Runner(runner.clone()), self.settings.lease)
-            .await?;
+            .take_unless_revoked(filter, Holder::Runner(runner.clone()), self.settings.lease)
+            .await?
+            .ok_or_else(|| RunnerLinkError::Revoked(runner.clone()))?;
         let mut assignments = Vec::with_capacity(taken.len());
         for taken in taken {
             match work_from_payload(&taken.job, &taken.fence) {

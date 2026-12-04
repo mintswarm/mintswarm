@@ -109,8 +109,8 @@ const INSERT_RUNNER: &str = "INSERT INTO mintswarm.runners \
      ON CONFLICT (runner_id) DO NOTHING \
      RETURNING runner_id";
 
-/// Locks the row of runner `$1` and gives its project.
-const LOCK_RUNNER: &str = "SELECT project_id FROM mintswarm.runners \
+/// Locks the row of runner `$1` and gives its project and whether it is revoked.
+const LOCK_RUNNER: &str = "SELECT project_id, revoked_at IS NOT NULL FROM mintswarm.runners \
      WHERE runner_id = $1::text FOR UPDATE";
 
 /// Adds a capabilities row for runner `$1` with capabilities `$2`, as JSON text, when their
@@ -158,6 +158,9 @@ pub enum RegistryError {
     /// The runner is not registered.
     #[error("runner {} is not registered", .0.0)]
     UnknownRunner(RunnerId),
+    /// The runner is revoked.
+    #[error("runner {} is revoked", .0.0)]
+    Revoked(RunnerId),
     /// The runner id is taken by a registered runner.
     #[error("runner {} is registered already", .0.0)]
     RunnerExists(RunnerId),
@@ -533,6 +536,8 @@ impl PgRegistry {
     /// `runner_capabilities` row and appends a `capabilities_changed` event about the runner,
     /// with the sha256 and the capabilities, to the job log. True when it added them; false,
     /// having written nothing, for capabilities equal to the latest.
+    /// [`RegistryError::Revoked`], having written nothing, for a revoked runner, read under the
+    /// lock, so a revocation that commits first is always seen.
     pub async fn record_capabilities(
         &self,
         runner: &RunnerId,
@@ -541,12 +546,15 @@ impl PgRegistry {
         let text = capabilities.to_string();
         let mut client = self.pool.get().await.map_err(RegistryError::Pool)?;
         let tx = Self::begin(&mut client).await?;
-        let project: Option<String> = tx
+        let row = tx
             .query_opt(LOCK_RUNNER, &[&runner.0])
             .await
             .map_err(RegistryError::Query)?
-            .ok_or_else(|| RegistryError::UnknownRunner(runner.clone()))?
-            .get(0);
+            .ok_or_else(|| RegistryError::UnknownRunner(runner.clone()))?;
+        if row.get::<_, bool>(1) {
+            return Err(RegistryError::Revoked(runner.clone()));
+        }
+        let project: Option<String> = row.get(0);
         let Some(row) = tx
             .query_opt(RECORD_CAPABILITIES, &[&runner.0, &text])
             .await
@@ -567,10 +575,11 @@ impl PgRegistry {
     }
 
     /// Deletes every runner last seen more than `retention` before the plane's clock that no
-    /// job is assigned to and that is not revoked, with its capability history, and appends one `runner_removed` event
-    /// for each to the job log, after the delete, in one transaction. Gives how many it deleted.
-    /// The job log's acknowledgement watermarks are left as they are. A revoked runner is
-    /// kept, so its revocation is never undone and its id is never registered again.
+    /// job is assigned to and that is not revoked, with its capability history, and appends
+    /// one `runner_removed` event for each to the job log, after the delete, in one
+    /// transaction. Gives how many it deleted. The job log's acknowledgement watermarks are
+    /// left as they are. A revoked runner is kept, so its revocation is never undone and its id
+    /// is never registered again.
     pub async fn prune_offline(&self, retention: Duration) -> Result<u64, RegistryError> {
         let mut client = self.pool.get().await.map_err(RegistryError::Pool)?;
         let tx = Self::begin(&mut client).await?;

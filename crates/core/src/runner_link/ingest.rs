@@ -8,6 +8,10 @@
 //! - **Acknowledgement.** The answer always carries the committed watermark, read back after
 //!   the last transaction, whichever way ingest stopped. An event whose transaction failed is
 //!   reported with its error beside it, and the watermark never covers it.
+//! - **Revocation.** Each event's transaction locks the runner's row `FOR SHARE` before any
+//!   other lock. A revocation that commits during the call stops ingest at the next event, which
+//!   is reported as failed with [`EventError::Revoked`]; the call does not fail, so the answer
+//!   still carries the watermark of what committed before.
 //! - **Fences.** An observer's attempts are its own: the plane holds no lease for them. Observed
 //!   events and records are stored with their attempt and lease epoch as given, without the
 //!   stale-fence drop that serve mode applies, and only a runner whose last `Hello` was in
@@ -23,9 +27,13 @@ use mintswarm_domain::plane::RunnerMode;
 use tokio_postgres::{IsolationLevel, Transaction};
 
 use super::{RunnerLink, RunnerLinkError};
-use crate::blob::{BlobStore, PgBlobError};
+use crate::blob::{BlobStore, PgBlobError, well_formed};
 use crate::job_log::{NewEvent, PgJobLog, PgJobLogError, Source};
 use crate::registry::RunnerRegistration;
+
+/// Locks the row of runner `$1` `FOR SHARE` when it is not revoked; no row otherwise.
+const SHARE_LIVE_RUNNER: &str = "SELECT 1 FROM mintswarm.runners \
+     WHERE runner_id = $1::text AND revoked_at IS NULL FOR SHARE";
 
 /// Stores the record put at runner `$7`'s outbox position `$8`, `$9`, unless that position is
 /// stored already: its sha256 `$1`, runner job `$2`, project `$3`, kind `$4`, version `$5`,
@@ -91,6 +99,9 @@ pub enum EventError {
     /// The blob store failed.
     #[error("the blob store failed")]
     Blob(#[source] PgBlobError),
+    /// The runner was revoked during the call; nothing was stored for this event.
+    #[error("the runner was revoked")]
+    Revoked,
 }
 
 /// The first item whose blobs the plane lacks.
@@ -129,14 +140,6 @@ enum Stop {
     Failed(FailedEvent),
 }
 
-/// Whether `sha256` has the form of a digest: 64 lowercase hex characters.
-fn well_formed(sha256: &str) -> bool {
-    sha256.len() == 64
-        && sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 /// Every digest `event` names, its record's included, each once, in order.
 fn digests(event: &ObservedEvent) -> Vec<&str> {
     let mut named: Vec<&str> = Vec::new();
@@ -172,8 +175,11 @@ impl RunnerLink {
     /// 3. Otherwise one READ COMMITTED transaction stores a record put's `records` row, then
     ///    appends the event to the job log as a runner-level row of the runner's project, with
     ///    the runner's job id in `runner_job`, and commits. A replayed position stores nothing
-    ///    new. When a statement or the commit fails, the transaction rolls back and ingest
-    ///    stops, reporting the event as failed.
+    ///    new. The transaction first locks the runner's row `FOR SHARE`, before any other lock:
+    ///    when the runner was revoked since the call began, it stores nothing and ingest stops,
+    ///    reporting the event as failed with [`EventError::Revoked`]. When a statement or the
+    ///    commit fails, the transaction rolls back and ingest stops, reporting the event as
+    ///    failed.
     ///
     /// The watermark is read back after the last event, so the answer always holds what was
     /// committed.
@@ -272,6 +278,15 @@ impl RunnerLink {
             .start()
             .await
             .map_err(|error| EventError::Log(PgJobLogError::Query(error)))?;
+        // The runner's row lock comes first, before the records row and the job log's head
+        // lock, so a revocation commits before this event or after it.
+        let live = tx
+            .query_opt(SHARE_LIVE_RUNNER, &[&runner.0])
+            .await
+            .map_err(|error| EventError::Log(PgJobLogError::Query(error)))?;
+        if live.is_none() {
+            return Err(EventError::Revoked);
+        }
         if let Some(record) = &event.record {
             insert_record(&tx, runner, outbox_epoch, registration, &event, record).await?;
         }
@@ -341,7 +356,7 @@ async fn insert_record(
 
 #[cfg(test)]
 mod tests {
-    use super::{INSERT_RECORD, ObservedEvent, RecordMeta, digests, well_formed};
+    use super::{INSERT_RECORD, ObservedEvent, RecordMeta, SHARE_LIVE_RUNNER, digests};
 
     fn event(blobs: &[&str], record: Option<&str>) -> ObservedEvent {
         ObservedEvent {
@@ -369,16 +384,11 @@ mod tests {
     }
 
     #[test]
-    fn a_digest_is_64_lowercase_hex() {
-        assert!(well_formed(&"0a".repeat(32)));
-        assert!(!well_formed(&"0A".repeat(32)));
-        assert!(!well_formed(&"0a".repeat(31)));
-        assert!(!well_formed(&"zz".repeat(32)));
-    }
-
-    #[test]
-    fn the_record_insert_names_its_table_in_full_and_reads_no_clock() {
+    fn the_statements_name_their_tables_in_full_and_read_no_clock() {
         assert!(INSERT_RECORD.contains("INTO mintswarm.records"));
-        assert!(!INSERT_RECORD.to_ascii_lowercase().contains("now()"));
+        assert!(SHARE_LIVE_RUNNER.contains("FROM mintswarm.runners"));
+        for text in [INSERT_RECORD, SHARE_LIVE_RUNNER] {
+            assert!(!text.to_ascii_lowercase().contains("now()"), "{text}");
+        }
     }
 }

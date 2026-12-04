@@ -386,8 +386,8 @@ impl PgJobLog {
     ///    head lock would fail whenever another append committed first, and the duplicate
     ///    check would read a stale snapshot.
     /// 2. A `runner_seq`, `issue` or `lease_epoch` above `i64::MAX`, and an empty attempt or
-    ///    runner job, return [`PgJobLogError::OutOfRange`], and an event with neither a job nor a runner
-    ///    [`PgJobLogError::NoSubject`], before any statement runs.
+    ///    runner job, return [`PgJobLogError::OutOfRange`], and an event with neither a job nor
+    ///    a runner [`PgJobLogError::NoSubject`], before any statement runs.
     /// 3. The head lock is the last lock `tx` takes. A caller that also takes the job queue's
     ///    transaction advisory lock takes that one first, then calls `append_in`, and takes no
     ///    further lock before it commits, so the lock order is always queue lock, then head

@@ -60,7 +60,7 @@ pub enum PutError<E: std::error::Error + 'static> {
 }
 
 /// Whether `sha256` has the form of a digest: 64 lowercase hex characters.
-fn well_formed(sha256: &str) -> bool {
+pub(crate) fn well_formed(sha256: &str) -> bool {
     sha256.len() == 64
         && sha256
             .bytes()

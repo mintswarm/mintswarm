@@ -352,6 +352,132 @@ impl PgJobQueue {
         get(&row, 0)
     }
 
+    /// Takes as [`JobQueue::take`] does, except that a take for a runner first locks the
+    /// runner's row `FOR SHARE` in the same transaction, after the queue's lock, and takes
+    /// nothing, giving `None`, when the runner is revoked. A revocation therefore commits either
+    /// before the take reads the row, and nothing is taken, or after the take commits.
+    pub async fn take_unless_revoked(
+        &self,
+        filter: TakeFilter,
+        holder: Holder,
+        lease: Duration,
+    ) -> Result<Option<Vec<Taken>>, PgJobQueueError> {
+        match (filter.executor, &filter.runner) {
+            (Executor::Interactive | Executor::External, _) => {
+                return Err(PgJobQueueError::Filter(format!(
+                    "{} jobs, which take no lease",
+                    filter.executor
+                )));
+            }
+            (Executor::Runner, None) => {
+                return Err(PgJobQueueError::Filter(
+                    "runner jobs without a runner".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        let holder = rows::holder_text(&holder)?;
+        let runner = filter.runner.as_ref().map(|runner| runner.0.clone());
+        let (kinds, maxima, default) = overrides(&filter.retries);
+        let selected: Option<Vec<String>> = filter
+            .kinds
+            .as_ref()
+            .map(|kinds| kinds.iter().map(|kind| kind.as_str().to_owned()).collect());
+        let limit = i64::from(filter.limit);
+        let lease = seconds(lease);
+        let rows = self
+            .locked(async |tx| {
+                if let Some(runner) = &runner {
+                    let revoked = tx.query(sql::SHARE_RUNNER, &[runner]).await?;
+                    if revoked.first().map(|row| get::<bool>(row, 0)).transpose()? == Some(true) {
+                        return Ok(None);
+                    }
+                }
+                tx.query(
+                    sql::TAKE,
+                    &[
+                        &filter.executor.as_str(),
+                        &runner,
+                        &default,
+                        &kinds,
+                        &maxima,
+                        &limit,
+                        &holder,
+                        &lease,
+                        &selected,
+                    ],
+                )
+                .await
+                .map(Some)
+                .map_err(Into::into)
+            })
+            .await?;
+        let Some(rows) = rows else {
+            return Ok(None);
+        };
+        let mut taken = rows
+            .iter()
+            .map(|row| {
+                let key: i64 = get(row, 0)?;
+                let job = rows::job(row)?;
+                let attempt = job
+                    .lease
+                    .as_ref()
+                    .map(|lease| lease.attempt.clone())
+                    .ok_or_else(|| {
+                        PgJobQueueError::OutOfRange("a granted job has no lease".to_owned())
+                    })?;
+                let fence = Fence {
+                    attempt,
+                    lease_epoch: job.lease_epoch.clone(),
+                };
+                Ok((key, Taken { job, fence }))
+            })
+            .collect::<Result<Vec<_>, PgJobQueueError>>()?;
+        taken.sort_by_key(|(key, taken)| (Reverse(taken.job.priority), taken.job.open_since, *key));
+        Ok(Some(taken.into_iter().map(|(_, taken)| taken).collect()))
+    }
+
+    /// Renews as [`JobQueue::renew`] does the attempts `runner` holds, in one READ COMMITTED
+    /// transaction that first locks the runner's row `FOR SHARE`, and renews nothing, giving
+    /// `None`, when the runner is revoked. A revocation therefore commits either before the
+    /// renewal reads the row, and nothing is renewed, or after the renewal commits. A runner
+    /// that is not registered is renewed as `renew` does.
+    pub async fn renew_unless_revoked(
+        &self,
+        runner: &RunnerId,
+        fences: Vec<Fence>,
+        lease: Duration,
+    ) -> Result<Option<Vec<Fence>>, PgJobQueueError> {
+        let (attempts, epochs) = fence_arrays(&fences);
+        let mut object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
+        let tx = object
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+            .start()
+            .await
+            .map_err(pg)?;
+        let revoked = tx
+            .query_opt(sql::SHARE_RUNNER, &[&runner.0])
+            .await
+            .map_err(pg)?
+            .map(|row| get::<bool>(&row, 0))
+            .transpose()?;
+        if revoked == Some(true) {
+            return Ok(None);
+        }
+        let mut renewed = HashSet::new();
+        if !attempts.is_empty() {
+            let rows = tx
+                .query(sql::RENEW, &[&attempts, &epochs, &seconds(lease)])
+                .await
+                .map_err(pg)?;
+            renewed = renewed_fences(&rows)?;
+        }
+        tx.commit().await.map_err(pg)?;
+        Ok(Some(unrenewed(fences, &renewed)))
+    }
+
     /// Runs `body` in one [`LockedTx`]: the prologue, the lock as the first statement that
     /// reads or writes, the clock reading the body stamps with, the body, the notification, and
     /// the commit, in that order.
@@ -363,6 +489,38 @@ impl PgJobQueue {
         let result = body(&tx).await;
         tx.finish(result).await
     }
+}
+
+/// The attempts and epochs of `fences` as `RENEW` binds them, leaving out an epoch above
+/// `i64::MAX`, which no stored lease has.
+fn fence_arrays(fences: &[Fence]) -> (Vec<String>, Vec<i64>) {
+    let mut attempts = Vec::with_capacity(fences.len());
+    let mut epochs = Vec::with_capacity(fences.len());
+    for fence in fences {
+        if let Ok(epoch) = i64::try_from(fence.lease_epoch.0) {
+            attempts.push(fence.attempt.0.clone());
+            epochs.push(epoch);
+        }
+    }
+    (attempts, epochs)
+}
+
+/// The fences `RENEW` gave back, as attempts and epochs.
+fn renewed_fences(rows: &[tokio_postgres::Row]) -> Result<HashSet<(String, i64)>, PgJobQueueError> {
+    rows.iter()
+        .map(|row| Ok((get::<String>(row, 0)?, get::<i64>(row, 1)?)))
+        .collect()
+}
+
+/// The fences of `fences` that are not among `renewed`, in order.
+fn unrenewed(fences: Vec<Fence>, renewed: &HashSet<(String, i64)>) -> Vec<Fence> {
+    fences
+        .into_iter()
+        .filter(|fence| {
+            !i64::try_from(fence.lease_epoch.0)
+                .is_ok_and(|epoch| renewed.contains(&(fence.attempt.0.clone(), epoch)))
+        })
+        .collect()
 }
 
 /// The work item, project and number columns of a new job.
@@ -849,70 +1007,10 @@ impl JobQueue for PgJobQueue {
         holder: Holder,
         lease: Duration,
     ) -> Result<Vec<Taken>, PgJobQueueError> {
-        match (filter.executor, &filter.runner) {
-            (Executor::Interactive | Executor::External, _) => {
-                return Err(PgJobQueueError::Filter(format!(
-                    "{} jobs, which take no lease",
-                    filter.executor
-                )));
-            }
-            (Executor::Runner, None) => {
-                return Err(PgJobQueueError::Filter(
-                    "runner jobs without a runner".to_owned(),
-                ));
-            }
-            _ => {}
-        }
-        let holder = rows::holder_text(&holder)?;
-        let runner = filter.runner.as_ref().map(|runner| runner.0.clone());
-        let (kinds, maxima, default) = overrides(&filter.retries);
-        let selected: Option<Vec<String>> = filter
-            .kinds
-            .as_ref()
-            .map(|kinds| kinds.iter().map(|kind| kind.as_str().to_owned()).collect());
-        let limit = i64::from(filter.limit);
-        let lease = seconds(lease);
-        let rows = self
-            .locked(async |tx| {
-                tx.query(
-                    sql::TAKE,
-                    &[
-                        &filter.executor.as_str(),
-                        &runner,
-                        &default,
-                        &kinds,
-                        &maxima,
-                        &limit,
-                        &holder,
-                        &lease,
-                        &selected,
-                    ],
-                )
-                .await
-                .map_err(Into::into)
-            })
-            .await?;
-        let mut taken = rows
-            .iter()
-            .map(|row| {
-                let key: i64 = get(row, 0)?;
-                let job = rows::job(row)?;
-                let attempt = job
-                    .lease
-                    .as_ref()
-                    .map(|lease| lease.attempt.clone())
-                    .ok_or_else(|| {
-                        PgJobQueueError::OutOfRange("a granted job has no lease".to_owned())
-                    })?;
-                let fence = Fence {
-                    attempt,
-                    lease_epoch: job.lease_epoch.clone(),
-                };
-                Ok((key, Taken { job, fence }))
-            })
-            .collect::<Result<Vec<_>, PgJobQueueError>>()?;
-        taken.sort_by_key(|(key, taken)| (Reverse(taken.job.priority), taken.job.open_since, *key));
-        Ok(taken.into_iter().map(|(_, taken)| taken).collect())
+        Ok(self
+            .take_unless_revoked(filter, holder, lease)
+            .await?
+            .unwrap_or_default())
     }
 
     async fn complete(
@@ -990,14 +1088,7 @@ impl JobQueue for PgJobQueue {
         fences: Vec<Fence>,
         lease: Duration,
     ) -> Result<Vec<Fence>, PgJobQueueError> {
-        let mut attempts = Vec::with_capacity(fences.len());
-        let mut epochs = Vec::with_capacity(fences.len());
-        for fence in &fences {
-            if let Ok(epoch) = i64::try_from(fence.lease_epoch.0) {
-                attempts.push(fence.attempt.0.clone());
-                epochs.push(epoch);
-            }
-        }
+        let (attempts, epochs) = fence_arrays(&fences);
         let mut renewed = HashSet::new();
         if !attempts.is_empty() {
             let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
@@ -1006,19 +1097,9 @@ impl JobQueue for PgJobQueue {
                 .query(&statement, &[&attempts, &epochs, &seconds(lease)])
                 .await
                 .map_err(pg)?;
-            for row in &rows {
-                let attempt: String = get(row, 0)?;
-                let epoch: i64 = get(row, 1)?;
-                renewed.insert((attempt, epoch));
-            }
+            renewed = renewed_fences(&rows)?;
         }
-        Ok(fences
-            .into_iter()
-            .filter(|fence| {
-                !i64::try_from(fence.lease_epoch.0)
-                    .is_ok_and(|epoch| renewed.contains(&(fence.attempt.0.clone(), epoch)))
-            })
-            .collect())
+        Ok(unrenewed(fences, &renewed))
     }
 
     async fn expire(&self, retries: RetrySettings) -> Result<Vec<Expired>, PgJobQueueError> {

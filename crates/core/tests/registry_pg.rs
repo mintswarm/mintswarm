@@ -10,8 +10,9 @@
 
 #![cfg(all(test, feature = "pg-tests"))]
 
+use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::executor::prune::{PruneRunners, RUNNER_OFFLINE_RETENTION};
@@ -27,12 +28,15 @@ use mintswarm_core::registry::{
 use mintswarm_core::runner_link::{HelloOutcome, LinkSettings, RunnerLink, RunnerLinkError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::digest::sha256_hex;
-use mintswarm_domain::ids::{ProjectId, RunnerId};
-use mintswarm_domain::job::JobKind;
+use mintswarm_domain::ids::{IssueNumber, ProjectId, RunnerId};
+use mintswarm_domain::job::{Executor, JobKind, WorkItemKind};
 use mintswarm_domain::plane::{
-    HarnessInfo, Heartbeat, ProbeSummary, RunnerInfo, RunnerMode, RunnerState,
+    AttemptPhase, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
+    RunnerState,
 };
-use mintswarm_domain::queue::{JobQueue, Kind, RetrySettings};
+use mintswarm_domain::queue::{
+    Holder, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, RetrySettings, TakeFilter,
+};
 use mintswarm_domain::work::StepKind;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -786,6 +790,168 @@ async fn a_failed_capability_record_leaves_the_runner_not_live() {
 
 // Revocation.
 
+/// Whether `result` is [`RunnerLinkError::Revoked`] for runner `runner`.
+fn revoked(result: &Result<(), RunnerLinkError>, runner: &str) -> bool {
+    matches!(result, Err(RunnerLinkError::Revoked(revoked)) if revoked.0 == runner)
+}
+
+/// Runs `call` while a revocation of `runner` holds the runner's row in an open transaction on a
+/// connection of its own, and commits the revocation once `call` waits on that row's lock, so
+/// the revocation commits after `call` began and before it can lock the row.
+async fn revoked_while_waiting<T>(
+    db: &TestDatabase,
+    admin: &Client,
+    runner: &str,
+    call: impl Future<Output = T>,
+) -> T {
+    let revoker = connect(db).await;
+    revoker
+        .execute("BEGIN", &[])
+        .await
+        .expect("the test database answers");
+    revoker
+        .execute(
+            "UPDATE mintswarm.runners \
+             SET revoked_at = statement_timestamp(), connected_instance = NULL \
+             WHERE runner_id = $1",
+            &[&runner],
+        )
+        .await
+        .expect("the revocation is written");
+    let commit = async {
+        until("a call waiting on the runner's row", async || {
+            let waiting: i64 = scalar(
+                admin,
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .await;
+            waiting > 0
+        })
+        .await;
+        revoker
+            .execute("COMMIT", &[])
+            .await
+            .expect("the revocation commits");
+    };
+    let (result, ()) = tokio::join!(call, commit);
+    result
+}
+
+#[tokio::test]
+async fn a_revocation_racing_the_capability_write_writes_nothing() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "a").await;
+    let link = link_on(&db);
+    let outcome = revoked_while_waiting(&db, &admin, "a", link.hello(&info("a", "1"), &[], EPOCH))
+        .await
+        .expect("the hello is answered");
+    assert_eq!(outcome, HelloOutcome::Revoked);
+    assert_eq!(capability_rows(&admin, "a").await, 0);
+    assert!(
+        !runner_events(&admin, "a")
+            .await
+            .contains(&CAPABILITIES_CHANGED.to_owned()),
+        "no capabilities_changed event"
+    );
+    assert_eq!(presence_row(&admin, "a").await.0, None);
+    let direct = registry
+        .record_capabilities(&rid("a"), &serde_json::json!({"x": 1}))
+        .await;
+    assert!(
+        matches!(&direct, Err(RegistryError::Revoked(runner)) if runner.0 == "a"),
+        "{direct:?}"
+    );
+    assert_eq!(capability_rows(&admin, "a").await, 0);
+}
+
+#[tokio::test]
+async fn a_revocation_racing_a_claim_or_a_heartbeat_takes_and_renews_nothing() {
+    let (db, registry, admin) = setup().await;
+    let queue = PgJobQueue::new(pool_on(&db));
+    for runner in ["a", "b"] {
+        register(&registry, runner).await;
+    }
+    let link = link_on(&db);
+    for runner in ["a", "b"] {
+        link.hello(&info(runner, "1"), &[], EPOCH).await.unwrap();
+    }
+    // Runner a holds a leased job, so its heartbeat has an attempt to renew.
+    let job = queue
+        .insert(
+            vec![NewJob {
+                scope: NewJobScope::Item(NewWorkItem {
+                    project: project(),
+                    issue: IssueNumber(1),
+                    kind: WorkItemKind::Implementation,
+                    parent: None,
+                }),
+                kind: Kind::Job(JobKind::Gates),
+                executor: Executor::Runner,
+                requirements: serde_json::json!({}),
+                payload: serde_json::json!({}),
+                priority: 0,
+                delay: Duration::ZERO,
+                coalesce_key: None,
+            }],
+            vec![],
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET assigned_runner = 'a' WHERE id = $1",
+            &[&job.0.parse::<i64>().unwrap()],
+        )
+        .await
+        .unwrap();
+    let claim = revoked_while_waiting(&db, &admin, "b", link.claim(&rid("b"), 1)).await;
+    assert!(revoked(&claim.map(|_| ()), "b"), "claim");
+
+    let taken = queue
+        .take(
+            TakeFilter {
+                executor: Executor::Runner,
+                runner: Some(rid("a")),
+                kinds: None,
+                limit: 1,
+                retries: RetrySettings::default(),
+            },
+            Holder::Runner(rid("a")),
+            LEASE,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let expires = || async {
+        scalar::<SystemTime>(
+            &admin,
+            "SELECT lease_expires_at FROM mintswarm.jobs WHERE status = 'leased'",
+        )
+        .await
+    };
+    let before = expires().await;
+    let heartbeat = Heartbeat {
+        runner: rid("a"),
+        state: RunnerState::Online,
+        workers_free: 1,
+        workers_total: 2,
+        load: 0.0,
+        throttled_until: None,
+        held: vec![HeldAttempt {
+            attempt: taken.fence.attempt.clone(),
+            lease_epoch: taken.fence.lease_epoch.clone(),
+            phase: AttemptPhase::Started,
+        }],
+        suspended_kept: vec![],
+        budget: vec![],
+    };
+    let beat = revoked_while_waiting(&db, &admin, "a", link.heartbeat(&heartbeat)).await;
+    assert!(revoked(&beat.map(|_| ()), "a"), "heartbeat");
+    assert_eq!(expires().await, before, "nothing was renewed");
+}
+
 #[tokio::test]
 async fn a_revoked_runners_hello_is_refused_and_writes_nothing() {
     let (db, registry, admin) = setup().await;
@@ -846,9 +1012,8 @@ async fn a_revoked_runner_is_refused_on_an_open_stream() {
         })
     );
 
-    let revoked = |result: &Result<_, RunnerLinkError>| matches!(result, Err(RunnerLinkError::Revoked(runner)) if runner.0 == "a");
     let claim = link.claim(&rid("a"), 1).await;
-    assert!(revoked(&claim.map(|_| ())), "claim");
+    assert!(revoked(&claim.map(|_| ()), "a"), "claim");
     let heartbeat = Heartbeat {
         runner: rid("a"),
         state: RunnerState::Online,
@@ -861,12 +1026,12 @@ async fn a_revoked_runner_is_refused_on_an_open_stream() {
         budget: vec![],
     };
     let beat = link.heartbeat(&heartbeat).await;
-    assert!(revoked(&beat.map(|_| ())), "heartbeat");
+    assert!(revoked(&beat.map(|_| ()), "a"), "heartbeat");
     let ingest = link.ingest(&rid("a"), EPOCH, Vec::new()).await;
-    assert!(revoked(&ingest.map(|_| ())), "ingest");
+    assert!(revoked(&ingest.map(|_| ()), "a"), "ingest");
     let bytes = b"bytes";
     let put = link.put_blob(&rid("a"), &sha256_hex(bytes), bytes).await;
-    assert!(revoked(&put), "put_blob");
+    assert!(revoked(&put, "a"), "put_blob");
 
     // The presence writes skip a revoked runner, so it never becomes live again.
     let queue = PgJobQueue::new(pool_on(&db));
