@@ -29,6 +29,13 @@ Rules every mintswarm stage agent follows, whatever its harness. Each stage's ow
 - Every output document starts with a `#` title and then a single line that summarises it; trackers use that line as the document's description.
 - Stages that write a `## Glossary` section (analyse, design and plan) include the `glossary` fragment, `.mintswarm/stages/fragments/glossary.md`; no other stage coins or refines terms.
 
+## Fact markers
+
+- When you begin a distinct part of your work, declare it as a phase: write `<!-- mintswarm: fact phase <name> -->` as a line of its own in your turn's text. The run's metrics record each phase, from its marker until the next one.
+- The name is yours to choose, for example `explore`, `edit` or `verify`: lower-case letters, digits and `-`, starting with a letter or digit. A marker that breaks this is ignored.
+- Never put a marker inside the document block, the result block or any other fenced block; markers there are not read.
+- This is the general fact marker, `<!-- mintswarm: fact <kind> <value> -->`, of which `phase` is the first kind; `docs/architecture/metrics.md`, "Fact markers", describes it.
+
 ## Returning the output
 
 Your final reply carries your output document in one fenced block:
