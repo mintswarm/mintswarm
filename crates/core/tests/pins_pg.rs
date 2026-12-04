@@ -376,8 +376,8 @@ async fn the_pin_handler_writes_pins_and_rows_and_unblocks_prepare() {
     assert_eq!(pins.pins.definitions, RevId(BASE.to_owned()));
     assert_eq!(pins.pins.settings, RevId(SETTINGS_HEAD.to_owned()));
     assert_eq!(pins.bases.len(), 1);
-    assert_eq!(pins.rows.len(), 4 + 3 + STAGE_FILES.len());
-    assert_eq!(setup.stored(&item).await, (1, 1, 17));
+    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len());
+    assert_eq!(setup.stored(&item).await, (1, 1, 19));
 
     // The pin is gone and prepare has no blocker left: it is the fresh frontier.
     let blockers: i64 = setup
@@ -644,7 +644,7 @@ async fn config_pushed_after_pinning_changes_no_pins_or_rows() {
             row.commit == stored.pins.settings
         }
     }));
-    assert_eq!(setup.stored(&item).await, (1, 1, 17));
+    assert_eq!(setup.stored(&item).await, (1, 1, 19));
     let again = first.run(job).await.expect("a pinned item completes");
     assert_eq!(again.usage, json!({ "written": false }));
     assert_eq!(
@@ -809,7 +809,7 @@ async fn pins_go_with_their_work_item() {
     let item = setup.item_of(&jobs[0]).await;
     let handler = setup.handler(serve());
     setup.run_pin(&handler).await.1.expect("the pin succeeds");
-    assert_eq!(setup.stored(&item).await, (1, 1, 17));
+    assert_eq!(setup.stored(&item).await, (1, 1, 19));
     setup
         .queue
         .delete(jobs[1..].to_vec())

@@ -1,5 +1,5 @@
 //! `pin_item` against the fake host: the bases and location commits it pins, the rows of the
-//! documents it reads, absent optional files, the blobs it stores, and how its failures are
+//! documents it reads, absent optional documents and files, the blobs it stores, and how its failures are
 //! classed and retried. Only error classes are checked.
 
 #![cfg(test)]
@@ -29,6 +29,8 @@ const REPOSITORY: &str = "components:\n  api:\n    paths: [\"api/**\"]\n";
 const REPOSITORY_B: &str = "components:\n  web:\n    paths: [\"web/**\"]\n";
 const MAPPING: &str = "kinds:\n  source: labels\n";
 const PLAN_STAGE: &str = "# Plan\n";
+const TRUST: &str = "ingest:\n  trusted:\n    labels: [mintswarm]\n";
+const REPOSITORY_SETTINGS: &str = "actions:\n  merge: { people: none, apps: [] }\n";
 
 /// One repository `o/a` on `main`, tracked on `o/a`: definitions in tree at `.mintswarm`,
 /// settings out of tree on `mintswarm-settings`.
@@ -95,7 +97,9 @@ async fn every_document_read_gets_a_row_with_location_path_commit_and_sha256() {
     let project = one_repo();
     let host = serve(&project, BASE_A);
     let (pins, _) = pinned(&project, &host).await;
-    assert_eq!(pins.rows.len(), 4 + 3 + STAGE_FILES.len());
+    // Four documents, two absent optional settings documents, three single files and the
+    // stage files.
+    assert_eq!(pins.rows.len(), 4 + 2 + 3 + STAGE_FILES.len());
     let row = |document: &str| {
         pins.rows
             .iter()
@@ -183,6 +187,77 @@ async fn an_absent_stage_file_gets_a_row_with_a_null_sha256() {
             .find(|row| row.document == name)
             .unwrap_or_else(|| panic!("a row for {name}"));
         assert_eq!(row.sha256, None, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn present_trust_and_repository_settings_get_rows_at_the_settings_commit() {
+    let project = record("p", &[("o/a", "main"), ("o/b", "dev")], "o/a");
+    let host = serve(&project, BASE_A);
+    host.put_file("o/a", SETTINGS_HEAD, "trust.yaml", TRUST);
+    host.put_file(
+        "o/a",
+        SETTINGS_HEAD,
+        "repository-settings/o--b.yaml",
+        REPOSITORY_SETTINGS,
+    );
+    let (pins, blobs) = pinned(&project, &host).await;
+    for (document, text) in [
+        ("trust.yaml", TRUST),
+        ("repository-settings/o--b.yaml", REPOSITORY_SETTINGS),
+    ] {
+        let row = pins
+            .rows
+            .iter()
+            .find(|row| row.document == document)
+            .unwrap_or_else(|| panic!("a row for {document}"));
+        assert_eq!(row.location, LocationKind::Settings, "{document}");
+        assert_eq!(
+            row.path,
+            RepoPath(document.as_bytes().to_vec()),
+            "{document}"
+        );
+        assert_eq!(row.commit, RevId(SETTINGS_HEAD.to_owned()), "{document}");
+        let sha256 = sha256_hex(text.as_bytes());
+        assert_eq!(row.sha256.as_deref(), Some(sha256.as_str()), "{document}");
+        assert_eq!(
+            blobs
+                .get(&sha256)
+                .await
+                .expect("the store answers")
+                .as_deref(),
+            Some(text.as_bytes()),
+            "{document}"
+        );
+    }
+    // The repository without a settings document still gets its row.
+    let absent = pins
+        .rows
+        .iter()
+        .find(|row| row.document == "repository-settings/o--a.yaml")
+        .expect("a row for repository-settings/o--a.yaml");
+    assert_eq!(absent.sha256, None);
+}
+
+#[tokio::test]
+async fn absent_trust_and_repository_settings_get_rows_with_a_null_sha256() {
+    let project = one_repo();
+    let host = serve(&project, BASE_A);
+    let (pins, _) = pinned(&project, &host).await;
+    for document in ["trust.yaml", "repository-settings/o--a.yaml"] {
+        let row = pins
+            .rows
+            .iter()
+            .find(|row| row.document == document)
+            .unwrap_or_else(|| panic!("a row for {document}"));
+        assert_eq!(row.sha256, None, "{document}");
+        assert_eq!(row.location, LocationKind::Settings, "{document}");
+        assert_eq!(row.commit, RevId(SETTINGS_HEAD.to_owned()), "{document}");
+        assert_eq!(
+            row.path,
+            RepoPath(document.as_bytes().to_vec()),
+            "{document}"
+        );
     }
 }
 

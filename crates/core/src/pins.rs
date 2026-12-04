@@ -359,13 +359,45 @@ async fn location_commit<H: PinHost>(
         })
 }
 
-/// One row per document of `config`, and per single or stage file, present or absent, ordered
-/// by location and then document name.
+/// One row per document of `config`, per optional settings document (`trust.yaml` and each
+/// repository settings document) and per single or stage file, present or absent, ordered by
+/// location and then document name. An absent one has no sha256, at its location's pin.
 fn config_rows(config: &ProjectConfig, pins: &Pins) -> Vec<ConfigRow> {
     let mut sources = vec![config.definitions().source()];
     sources.extend(config.repositories().iter().map(|(_, doc)| doc.source()));
     sources.push(config.settings().source());
     sources.extend(config.mappings().iter().map(|(_, doc)| doc.source()));
+    let trust = config.trust_document();
+    let mut optional = vec![(
+        &trust.name,
+        &trust.path,
+        trust.document.as_ref().map(|doc| doc.source()),
+    )];
+    optional.extend(
+        config
+            .repository_settings_documents()
+            .iter()
+            .map(|(_, settings)| {
+                (
+                    &settings.name,
+                    &settings.path,
+                    settings.document.as_ref().map(|doc| doc.source()),
+                )
+            }),
+    );
+    let mut absent = Vec::new();
+    for (name, path, source) in optional {
+        match source {
+            Some(source) => sources.push(source),
+            None => absent.push(ConfigRow {
+                location: LocationKind::Settings,
+                document: name.clone(),
+                path: path.clone(),
+                commit: pins.settings.clone(),
+                sha256: None,
+            }),
+        }
+    }
     let mut rows: Vec<ConfigRow> = sources
         .into_iter()
         .map(|source| ConfigRow {
@@ -376,6 +408,7 @@ fn config_rows(config: &ProjectConfig, pins: &Pins) -> Vec<ConfigRow> {
             sha256: Some(source.sha256.clone()),
         })
         .collect();
+    rows.extend(absent);
     rows.extend(config.files().iter().map(|file| match &file.entry {
         Some(entry) => ConfigRow {
             location: entry.source.kind,
@@ -405,7 +438,8 @@ fn config_rows(config: &ProjectConfig, pins: &Pins) -> Vec<ConfigRow> {
 /// 3. [`load_project_config`] at both commits, with no App slug pairs: the pin records the
 ///    documents as read, and actions a `config.yaml` split names by slug stay unmapped, for
 ///    [`ProjectConfig::actions`] to name when they are read;
-/// 4. one row per document and per single or stage file, with no sha256 for an absent file;
+/// 4. one row per document, per optional settings document and per single or stage file, with
+///    no sha256 for an absent one;
 /// 5. a [`BlobStore::put`] for every distinct sha256 read.
 pub async fn pin_item<H: PinHost, B: BlobStore>(
     host: &H,
