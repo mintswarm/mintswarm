@@ -381,3 +381,19 @@ fn the_floor_records_the_config_source_path() {
     .expect("the verdict is JSON");
     assert_eq!(verdict["config"], "factory/config.yaml");
 }
+
+/// With no setup file in the checkout there is no project record: plan-floor exits 2 with one
+/// stderr line and writes no verdict.
+#[test]
+fn no_setup_file_is_unusable() {
+    let sandbox = Sandbox::new();
+    fs::remove_file(sandbox.repo.join(mintswarm_config::SETUP_FILE)).expect("the setup file");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let floor = sandbox.run("plan-floor", &sandbox.floor_args(), &path);
+    assert_eq!(floor.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&floor.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.starts_with("plan-floor: "), "{stderr}");
+    assert!(floor.stdout.is_empty());
+    assert!(!sandbox.outputs().join("floor.json").exists());
+}

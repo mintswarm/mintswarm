@@ -14,10 +14,10 @@ use std::fmt;
 use std::path::Path;
 
 use mintswarm_config::{
-    CONFIG_FILE, DocumentSource, Pins, ProjectConfig, ProjectConfigError, SETUP_FILE,
+    CONFIG_FILE, DocumentSource, Pins, ProjectConfig, ProjectConfigError, RepoView, SETUP_FILE,
     load_project_config, load_project_setup,
 };
-use mintswarm_domain::ids::RevId;
+use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::project::{CodeRepository, ProjectRecord};
 
 use super::tracker::runtime;
@@ -150,9 +150,13 @@ pub(crate) fn config_source(
         Err(LoadError::Config(_)) => return Ok(fallback(&record.definitions().path)),
     };
     let repository = checkout_repository(&record)?;
-    let view = config
-        .view(&repository.repo_key)
-        .ok_or_else(|| format!("the project config has no view of {}", repository.repo_key))?;
+    view_source(config.view(&repository.repo_key), &repository.repo_key)
+}
+
+/// The path of the one distinct source of `view`, the view of the repository `key`; refused, as
+/// `tool commit` words it, when the project config has no view of it.
+fn view_source(view: Option<&RepoView>, key: &RepoKey) -> Result<String, String> {
+    let view = view.ok_or_else(|| format!("the project config has no view of {key}"))?;
     single_source(view.sources())
 }
 
@@ -265,6 +269,12 @@ mod tests {
     #[test]
     fn no_source_is_refused() {
         assert!(single_source(&[]).is_err());
+    }
+
+    #[test]
+    fn a_missing_view_is_refused() {
+        let key = RepoKey::new("acme--widgets").expect("a repo key");
+        assert!(view_source(None, &key).is_err());
     }
 
     #[test]
