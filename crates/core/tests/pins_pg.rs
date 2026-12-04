@@ -629,7 +629,7 @@ async fn config_pushed_after_pinning_changes_no_pins_or_rows() {
         .map(|done| done.expect("both runs end well").usage["written"] == json!(true))
         .filter(|written| *written)
         .count();
-    assert!(written >= 1);
+    assert_eq!(written, 1);
     let stored = setup
         .pins
         .get(&item)
