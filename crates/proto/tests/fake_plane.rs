@@ -1,6 +1,8 @@
 //! The fake plane's unary and blob RPCs: `Register`, `Authenticate`,
 //! `StatBlobs`, `PutBlob` and `GetBlob`, the bearer check and the receive
-//! checks, each called over loopback as the runner will call them.
+//! checks, each called over loopback as the runner will call them. The
+//! `Connect` stream's tests are in the `stream` submodule, which reuses these
+//! helpers.
 //!
 //! The tests sign client assertions with the RFC 8032 test 1 key pair, so the
 //! public key the plane verifies with is known independently of the library.
@@ -30,6 +32,11 @@ use sha2::{Digest as _, Sha256};
 use tonic::codegen::tokio_stream;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
+
+// A crate root's modules resolve next to it, so the path names the
+// subdirectory, which Cargo does not build as a test target of its own.
+#[path = "fake_plane/stream.rs"]
+mod stream;
 
 type Client = RunnerServiceClient<Channel>;
 
