@@ -401,7 +401,10 @@ impl Session {
                 }
             }
             Body::Goodbye(_) => Flow::Exit,
-            Body::Capabilities(_) | Body::Telemetry(_) => self.checked(|_| {}),
+            // The fake serves no credentials: a request is checked and left unanswered.
+            Body::Capabilities(_) | Body::Telemetry(_) | Body::CredentialRequest(_) => {
+                self.checked(|_| {})
+            }
         }
     }
 
