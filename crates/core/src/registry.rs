@@ -23,6 +23,7 @@
 //! Every write that also appends to the job log takes its row locks first and appends last, as
 //! [`PgJobLog::append_in`] requires. Every time is the plane's clock, `statement_timestamp()`.
 
+use std::fmt;
 use std::time::Duration;
 
 use deadpool_postgres::{Pool, PoolError};
@@ -168,8 +169,9 @@ pub struct TokenGrant {
     pub tags: Vec<String>,
 }
 
-/// A runner's registration request, as the registry stores it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A runner's registration request, as the registry stores it. Its `Debug` never prints the
+/// token.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Registration {
     /// The id the runner is given; the caller chooses it.
     pub runner: RunnerId,
@@ -183,6 +185,20 @@ pub struct Registration {
     pub protocol_minor: u32,
     /// The remotes of the stores the runner holds, possibly none.
     pub remotes: Vec<String>,
+}
+
+impl fmt::Debug for Registration {
+    /// Every field as written, the token as `[redacted]`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Registration")
+            .field("runner", &self.runner)
+            .field("token", &"[redacted]")
+            .field("public_key", &self.public_key)
+            .field("host", &self.host)
+            .field("protocol_minor", &self.protocol_minor)
+            .field("remotes", &self.remotes)
+            .finish()
+    }
 }
 
 /// A stored registration.
@@ -525,9 +541,26 @@ async fn repositories_in(
 mod tests {
     use super::{
         CREATE_TOKEN, INSERT_RUNNER, LOCK_RUNNER, PROJECT_REPOSITORIES, PRUNE_OFFLINE,
-        RECORD_CAPABILITIES, REVOKE_TOKEN, RUNNER_EXISTS, RUNNER_PROJECT, RegistryError, USE_TOKEN,
-        check_against,
+        RECORD_CAPABILITIES, REVOKE_TOKEN, RUNNER_EXISTS, RUNNER_PROJECT, Registration,
+        RegistryError, USE_TOKEN, check_against,
     };
+    use mintswarm_domain::ids::RunnerId;
+
+    #[test]
+    fn a_registration_never_prints_its_token() {
+        let registration = Registration {
+            runner: RunnerId("r".into()),
+            token: "msw-live-token-0123456789".into(),
+            public_key: vec![1; 32],
+            host: "host".into(),
+            protocol_minor: 3,
+            remotes: vec!["git@github.com:o/r.git".into()],
+        };
+        let printed = format!("{registration:?}");
+        assert!(!printed.contains("msw-live-token-0123456789"), "{printed}");
+        assert!(printed.contains("[redacted]"), "{printed}");
+        assert!(printed.contains("git@github.com:o/r.git"), "{printed}");
+    }
 
     const ALL: &[&str] = &[
         CREATE_TOKEN,
