@@ -515,12 +515,31 @@ impl<'s> Run<'s> {
         let runner = self.runner.clone();
         let id = attempt_id(attempt);
         let held = pause.clone();
-        let task = tokio::spawn(async move { runner.upload_blob(&id, bytes, held).await });
+        let mut task = tokio::spawn(async move { runner.upload_blob(&id, bytes, held).await });
         match pause {
             Some(pause) => {
-                bounded("the upload to pause", pause.paused()).await?;
-                self.upload = Some(OpenUpload { pause, task });
-                Ok(())
+                // An upload that ends before its pause, such as one that
+                // fails, is reported with its own result.
+                let ended = bounded("the upload to pause", async {
+                    tokio::select! {
+                        biased;
+                        () = pause.paused() => None,
+                        result = &mut task => Some(result),
+                    }
+                })
+                .await?;
+                match ended {
+                    None => {
+                        self.upload = Some(OpenUpload { pause, task });
+                        Ok(())
+                    }
+                    Some(Err(join)) => Err(format!("the upload task failed: {join}")),
+                    Some(Ok(Err(failed))) => Err(format!(
+                        "the upload failed before its pause: {}",
+                        error(failed)
+                    )),
+                    Some(Ok(Ok(_))) => Err("the upload ended without pausing".to_owned()),
+                }
             }
             None => bounded("the upload", task)
                 .await?
@@ -849,7 +868,7 @@ impl<'s> Run<'s> {
                                 && matches!(
                                     &stored.event.body,
                                     Some(runner_event::Body::Outcome(found))
-                                        if found.kind() == kind
+                                        if found.effective_kind() == kind
                                 )
                         })
                         .then_some(())
@@ -1018,7 +1037,7 @@ impl<'s> Run<'s> {
                             && matches!(
                                 &stored.event.body,
                                 Some(runner_event::Body::Outcome(outcome))
-                                    if outcome.kind() == AttemptOutcomeKind::Cancelled
+                                    if outcome.effective_kind() == AttemptOutcomeKind::Cancelled
                             )
                     })
                     .then_some(())

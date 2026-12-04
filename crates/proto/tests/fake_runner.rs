@@ -229,14 +229,24 @@ async fn a_cancel_is_receipted_while_an_upload_is_paused() {
     let pause = UploadPause::new();
     let uploader = runner.clone();
     let held = pause.clone();
-    let upload = tokio::spawn(async move {
+    let mut upload = tokio::spawn(async move {
         uploader
             .upload_blob("attempt-1", vec![7; 2 * 1024 * 1024 + 1], Some(held))
             .await
     });
-    tokio::time::timeout(WAIT_TIMEOUT, pause.paused())
-        .await
-        .unwrap();
+    let ended = tokio::time::timeout(WAIT_TIMEOUT, async {
+        tokio::select! {
+            biased;
+            () = pause.paused() => None,
+            result = &mut upload => Some(result),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        ended.is_none(),
+        "the upload ended before its pause: {ended:?}"
+    );
 
     let directive_id = plane.issue_directive(
         &runner_id,

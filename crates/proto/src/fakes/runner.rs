@@ -18,7 +18,8 @@
 //! Every message the runner receives passes its receive check first
 //! ([`Receive::receive`]). A refused unary response fails the call with
 //! [`RunnerError::Receive`]; on the stream, a body-less envelope is ignored
-//! and counted, and any other refusal closes the stream (design §5.3 rule 6).
+//! and counted, and a refusal whose rule closes the stream
+//! ([`Rule::closes_stream`]) closes it (design §5.3 rule 6).
 //!
 //! [`FakeRunner::stop`] crashes the runner, keeping its in-memory state or
 //! discarding it; discarding starts a new outbox epoch and forgets the held
@@ -385,27 +386,38 @@ pub struct AbandonedStream {
     // Kept so the plane's side of the stream stays open.
     _requests: mpsc::UnboundedSender<ConnectRequest>,
     responses: Streaming<ConnectResponse>,
+    ignored: u64,
 }
 
 impl AbandonedStream {
     /// The next message the plane sent on the stream, receive-checked, or
-    /// `None` once it ended with OK.
+    /// `None` once it ended with OK. Body-less envelopes are skipped and
+    /// counted in [`ignored`](Self::ignored).
     ///
     /// # Errors
     ///
     /// Returns the status the stream ended with, a refused message, or a
-    /// timeout after [`ANSWER_TIMEOUT`].
+    /// timeout after [`ANSWER_TIMEOUT`] for one message.
     pub async fn next_body(&mut self) -> Result<Option<connect_response::Body>, RunnerError> {
-        let message = tokio::time::timeout(ANSWER_TIMEOUT, self.responses.message())
-            .await
-            .map_err(|_| RunnerError::Timeout("message on the abandoned stream"))??;
-        match message {
-            None => Ok(None),
-            Some(message) => match message.receive() {
-                Ok(message) => Ok(message.body),
-                Err(error) => Err(RunnerError::Receive(error)),
-            },
+        loop {
+            let message = tokio::time::timeout(ANSWER_TIMEOUT, self.responses.message())
+                .await
+                .map_err(|_| RunnerError::Timeout("message on the abandoned stream"))??;
+            let Some(message) = message else {
+                return Ok(None);
+            };
+            match checked(message) {
+                // The receive check refuses an envelope without a body.
+                Checked::Accepted(message) => return Ok(message.body),
+                Checked::Ignored => self.ignored += 1,
+                Checked::Refused(error) => return Err(RunnerError::Receive(error)),
+            }
         }
+    }
+
+    /// How many body-less envelopes [`next_body`](Self::next_body) skipped.
+    pub fn ignored(&self) -> u64 {
+        self.ignored
     }
 }
 
@@ -1540,6 +1552,7 @@ impl FakeRunner {
         inner.abandoned = Some(AbandonedStream {
             _requests: live.requests,
             responses,
+            ignored: 0,
         });
         Ok(())
     }
