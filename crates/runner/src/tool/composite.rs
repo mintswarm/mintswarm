@@ -14,7 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use mintswarm_config::{IN_REVIEW, load_repo_config};
+use mintswarm_config::IN_REVIEW;
 use mintswarm_domain::ctrf::{REPORT_PATH, Report, Status};
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::records::RoundKind;
@@ -29,6 +29,7 @@ use super::commit;
 use super::field;
 use super::keep_round::{self, Refusal};
 use super::msw_vcs::{self, VCS_JSON};
+use super::project_setup;
 use super::push::{self, BRANCH_PREFIX};
 use super::report_gates::{self, ConverterOutput};
 use super::run_gates::{self, Env};
@@ -37,8 +38,6 @@ use super::step_record::{self, STEPS_DIR, Step, StepKey};
 use super::tracker::{self, TOKEN_VAR, read_token, split_repo};
 use crate::exec::git::{Checkout, GitError, GitStore};
 
-/// The repository config, as the work branch holds it.
-pub(crate) const CONFIG: &str = ".mintswarm/config.yaml";
 /// The job's directory, relative to the checkout's top.
 pub(crate) const JOB_DIR: &str = ".mintswarm/job/";
 /// The issue document.
@@ -585,24 +584,35 @@ pub(crate) fn save_document(
     Ok(format!("saved from {shown}"))
 }
 
-/// The base-config step: writes the work branch's config and its gates.
+/// The base-config step: copies the project config's source document at the work branch head,
+/// unchanged, and writes its view's gates.
 pub(crate) fn base_config(core: &mut Composite<'_>) -> StepResult {
     let checkout = core.checkout()?;
     let work = core.work_head(&checkout)?;
+    let branch = &core.common.work;
+    let record =
+        project_setup::record(&checkout.top).map_err(|error| Stop::Failed(error.to_string()))?;
+    let config = project_setup::load_blocking(&checkout.store, &record, &work)
+        .map_err(|error| Stop::Failed(format!("the project config at origin/{branch}: {error}")))?;
+    let repository = project_setup::checkout_repository(&record).map_err(Stop::Failed)?;
+    let key = &repository.repo_key;
+    let view = config.view(key).map_or_else(
+        || {
+            failed(format!(
+                "the project config at origin/{branch} has no view of {key}"
+            ))
+        },
+        Ok,
+    )?;
+    let path = project_setup::single_source(view.sources()).map_err(Stop::Failed)?;
     let bytes = checkout
         .store
-        .read_blob(&work, &RepoPath(CONFIG.as_bytes().to_vec()))
+        .read_blob(&work, &RepoPath(path.as_bytes().to_vec()))
         .map_err(git)?
-        .map_or_else(
-            || failed(format!("no {CONFIG} at origin/{}", core.common.work)),
-            Ok,
-        )?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| Stop::Failed(format!("{CONFIG} at the work branch is not UTF-8")))?;
-    let config = load_repo_config(&text)
-        .map_err(|error| Stop::Failed(format!("{CONFIG} at the work branch: {error}")))?;
-    core.write(BASE_CONFIG, text.as_bytes())?;
-    let gates = config
+        .map_or_else(|| failed(format!("no {path} at origin/{branch}")), Ok)?;
+    core.write(BASE_CONFIG, &bytes)?;
+    let gates = view
+        .config()
         .value()
         .pointer("/pipeline/gates/run")
         .cloned()
@@ -612,7 +622,7 @@ pub(crate) fn base_config(core: &mut Composite<'_>) -> StepResult {
         .map_err(|error| Stop::Failed(format!("cannot write {GATES_JSON}: {error}")))?;
     json.push('\n');
     core.write(GATES_JSON, json.as_bytes())?;
-    Ok(format!("{count} gates from origin/{}", core.common.work))
+    Ok(format!("{count} gates from origin/{branch}"))
 }
 
 /// The gates step: the local gates round and its verdict, with `--local-gates` only.
