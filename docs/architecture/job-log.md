@@ -31,7 +31,7 @@ The job log is the control plane's single append-only history log: every event a
 
 Every row is about a job, a runner or both:
 
-- **A job event** names its job: a runner's event about an attempt, or a plane event about a job.
+- **A job event** names its job: a runner's event about an attempt, or a plane event about a job, such as `field_map_drift`, which the [field maps](field-maps.md#findings-and-fallback) append for a new drift finding, with the job that read or wrote the field as subject.
 - **A runner-level event from an outbox** names its runner and its outbox position and no job, such as a change of the runner's state. It is stored, deduplicated and acknowledged like any runner event.
 - **An observed event** is an observer's outbox event. The plane has no job for it, so it is a runner-level row with the runner's own job id in `runner_job`, never folded. Its attempt and lease epoch are stored as given.
 - **A plane event about a runner** names the runner and no job or position. The [runner registry](runner-registry.md) appends `runner_registered` at registration, `capabilities_changed` when a `Hello`'s capabilities differ from the latest stored ones, `runner_revoked` when it revokes a runner, and `runner_removed` for each runner the cleanup deletes.

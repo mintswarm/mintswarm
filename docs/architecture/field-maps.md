@@ -1,0 +1,105 @@
+# Field maps
+
+The plane keeps a drift state for each field role of each tracker of a project. It reads a role's mapping at the role's read point, checks every read and write of the role's field passively, reports drift only inside mintswarm, and runs a drifted scope on the role's default. This document describes the `field_maps` table, the read points, the passive checks and their findings, fallback, clearing, and how the store writes. The design is [#299](https://github.com/mintswarm/mintswarm/issues/299), §4.3 to §4.5; the mappings themselves are described in [The project's trackers](project-trackers.md#the-mapping-document).
+
+## Where it lives
+
+- [`crates/core/src/field_maps.rs`](../../crates/core/src/field_maps.rs): the model, the pure evaluator `evaluate`, `pass_check`, `covering` and `scope_of`, the canonical entry and its sha256, `PinnedLocations`, `resolve`, the wrappers `read_role` and `observe_write`, and the `OperatorWarnings` sink with `TracingWarnings`.
+- [`crates/core/src/field_maps/postgres.rs`](../../crates/core/src/field_maps/postgres.rs): `PgFieldMaps`, the store in Postgres, with every SQL text it sends in `field_maps/sql.rs`.
+- The table comes from the migration `crates/core/migrations/mintswarm/migrations/20261204153634_field_maps.up.sql`.
+- [`crates/core/tests/field_maps.rs`](../../crates/core/tests/field_maps.rs): the evaluator's tests; [`crates/core/tests/field_maps_pg.rs`](../../crates/core/tests/field_maps_pg.rs): the Postgres tests.
+
+No plane code reads a role yet: the size writes and read-back ([#314](https://github.com/mintswarm/mintswarm/issues/314)), the admission reads and priority's storage ([#322](https://github.com/mintswarm/mintswarm/issues/322)) are planned consumers. The operator's admin commands, `project fields setup`, `check` and `status` ([#313](https://github.com/mintswarm/mintswarm/issues/313)), are planned; `PgFieldMaps::check_passed` is the state they set.
+
+## The table
+
+One `field_maps` row per (`project_id`, `tracker_key`, `role`):
+
+- `config_sha256`: the sha256 of the canonical form of the role's `fields.<role>` entry in the tracker's mapping, its JSON with every object's keys sorted, so a change elsewhere in the mapping does not touch it;
+- `config_commit` and `config_at`: the settings commit the entry was last read at, and the time of that read point;
+- `options`: each option name with the last option id a read observed;
+- `drift`: the drift entries reported under `config_sha256`, as a JSON array;
+- `state`: `unverified`, `ok` or `drifted`;
+- `checked_at`: when a read or write last checked the role; `full_checked_at`: when an operator check last passed;
+- `revision`: raised on every change of `drift`, `state`, `options` or the config columns, never by a `checked_at` stamp alone;
+- `checked_revision`: the revision the last passing operator check wrote, null before any.
+
+The only foreign key is to `projects`, `ON DELETE CASCADE`. Reconcile replaces a `project_trackers` row whenever it changes ([projects.md](projects.md)), so a reference to it would wipe the state, and arm its reports again, on an unrelated change. The rows of a tracker key removed from a project stay, never read again, until the project goes.
+
+## Read points
+
+A role's read point is fixed in code ([`ReadPoint`](../../crates/domain/src/role.rs)). `resolve` reads the role's entry there through `load_tracker_mapping`:
+
+- **`PinnedBase`**, as `size`: at the work item's pinned settings commit, through `PinnedLocations`, a location reader over the item's `job_config` rows and the blob store. A path at the pinned commit maps to its row's sha256 and the sha256 to its bytes, with no host call. A path pinning did not read reads as absent, and so does one it read and found missing; a tracker or mapping the project record gained after the pin is therefore refused, and the reading is unresolved. A row whose blob is missing is a resolve error. The read point's time is the item's `pinned_at`.
+- **`WorkHead`**: at the head of the settings location. The plane's clock is read first, then the head. When the row's `config_commit` is that head, the entry comes from the blob store under the row's `config_sha256`; otherwise it is read through the hosting integration, and its canonical bytes, exactly the bytes hashed, are put in the blob store. The read point's time is that clock reading.
+
+An absent or `off` entry gives no reading.
+
+## Tracking the config
+
+The row is read without a lock; for a `PinnedBase` item the same statement reads its `pinned_at`. Then, by the sha-then-age rules:
+
+- **Under the row's sha256**, a read is observed whatever its age. `PinnedBase` writes nothing. A `WorkHead` read of another commit moves `config_commit` and `config_at` forward only when its time is no older than `config_at`.
+- **Under another sha256, no older than `config_at`**, the row is reset silently: `unverified`, no drift and no options, with no event and no warning. The read is then observed against the new row.
+- **Under another sha256, older than `config_at`**, the read comes from a stale mapping. It is evaluated for that read alone, records nothing and sends no write, so a stale mapping never resets the row.
+- **With no row**, the row is inserted.
+
+`PgFieldMaps::track_config` makes each of these writes in one upsert that checks the age again under the row's lock.
+
+## Passive checks
+
+Every read and write through `read_role` and `observe_write` is checked by `evaluate`. A `FieldError::Field` result is a finding; so is a read whose value the map does not name (`option_unmapped`), whose option id a read recorded under another mapped name (`option_renamed`), or that holds a labels conflict. A transport or `Exhausted` error is no finding and records nothing.
+
+The current adapters return a value the map does not name as `Err(OptionUnmapped)`, with no name and no id, so a renamed option shows passively as a nameless `option_unmapped`. `option_renamed` is found by the operator check, or by an adapter that returns the value it saw.
+
+## Findings and fallback
+
+A finding is reported once per `config_sha256`: one `field_map_drift` event in the [job log](job-log.md#subjects), with the job that read or wrote as its subject and a body naming the tracker key, role, finding, option, issue and `config_sha256`, and one operator warning through the `OperatorWarnings` sink, `tracing` in the plane, after the commit. No tracker issue or comment is written about drift.
+
+A mapping finding is identified by its finding and option; `labels_conflict` by its issue. Each `drift` entry holds `finding`, `option`, `issue`, `issues`, `since_revision`, `reported_at` and `cleared_at`, its times in whole microseconds since the Unix epoch. A cleared entry stays listed, with `cleared_at`, as the marker that it was reported; when its finding comes back under the same sha256 it is revived silently, with a new `since_revision`. `drift` is so bounded by the (finding, option) pairs and the conflicting issues, and resets with the sha256.
+
+The scope a finding puts in fallback, where the consumer uses the map's default (§4.3):
+
+| Finding | Scope |
+| --- | --- |
+| `field_missing`, `field_recreated` | the whole role |
+| `option_missing`, `option_renamed`, named `option_unmapped` | that option, for reads |
+| nameless `option_unmapped` | the issues it lists |
+| `write_rejected`, `option_missing` | that option, for writes |
+| `labels_conflict` | that issue |
+
+The nameless `option_unmapped` lists each issue it holds a fallback for, with the revision it was added at. An issue leaves the list when it next reads cleanly, and the entry clears when the list empties, on a passing operator check, or on a config change. `PgFieldMaps::scope` gives the scope that covers a read of an option on an issue.
+
+`state` is `drifted` while any mapping finding is active, and returns to `unverified` when the last one clears; only a passing operator check sets `ok`. `labels_conflict` never changes `state`.
+
+## Clearing
+
+- A successful read or write of the field clears the whole-role findings; reads in a whole-role fallback still call the tracker, and a failed one gives the default with source `default`.
+- A successful read or write of an option clears that option's findings.
+- An issue that reads cleanly leaves the nameless entries and clears its `labels_conflict`.
+- A passing operator check clears every mapping finding, sets `ok`, `full_checked_at` and `options`, and sets `checked_revision` to the raised revision; a config change resets the row.
+
+Two rules order an observation against newer state:
+
+- **The ordering rule.** A success clears an entry, or an issue's place in one, only when its `since_revision` is at or below the revision the observation read after its tracker call. Anything added or revived after that read stays.
+- **The check rule.** An observation whose revision read is below `checked_revision` started before the last operator check passed, and records nothing.
+
+## Writes and locks
+
+- A clean observation, one that changes nothing but `checked_at`, takes one conditional update that stamps `checked_at` only while `revision` and `config_sha256` are those read, and leaves `revision` alone, so concurrent clean reads do not defeat each other. When it matches nothing, a locked write has happened since the read, and the observation records nothing more.
+- Any other observation takes one READ COMMITTED transaction: it sets the lock wait, reads `statement_timestamp()` once, locks the row `FOR UPDATE`, records nothing under another sha256 or for a revision read below `checked_revision`, evaluates against the locked row, updates it when anything changed, and appends its events last, as the job log's [`append_in` contract](job-log.md#the-append_in-contract) asks.
+- `track_config` and `check_passed` are short transactions of their own.
+
+Every write sets the transaction's `lock_timeout` to `FIELD_MAPS_LOCK_WAIT`, one second unless `PgFieldMaps::with_lock_wait` sets another, which in the locked path also bounds the job log's head lock. A timeout is a recording failure. The only clock is Postgres's `statement_timestamp()`; the times a locked transaction stores, `config_at` aside, are its one reading bound back as a parameter.
+
+## Readings never block
+
+`read_role` and `observe_write` always give a reading:
+
+- `Unset`, `Mapped` with the option, or `Fallback` with the default, its source (`default`, or `unreadable` when what was read could not be used) and the finding;
+- `LastGood` after a transport error, the caller's last good value, recorded as unreadable; the default with no finding when the caller has none;
+- `Unresolved` when the mapping cannot be resolved: a host error at the head, a blob or pins error, an item without pins, or a refused tracker. It carries the caller's last good value, as unreadable; without one no value is known, and the consumer treats the read as an unset field until the mapping resolves. No role-level default exists outside the mapping, so none is invented.
+
+A recording failure gives the reading evaluated against the unlocked row. Both failures are logged with `tracing::warn!` and record nothing. Nothing is written to the tracker when the mapping cannot be resolved.
+
+The plane never lists a field's options: no plane code names the `FieldCatalogue` trait, `field_options` or `label_options`, and a test over `crates/core/src` and `crates/server/src` checks it. Resolving a field's id by its name stays in the tracker adapter.

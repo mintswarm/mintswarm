@@ -110,6 +110,7 @@ mintswarm/
 ├── docs/
 │   ├── architecture/       # approved target architecture
 │   │   ├── authentication.md     # auth contracts
+│   │   ├── field-maps.md         # field-role drift state
 │   │   ├── item-dag.md           # the work-item DAG store
 │   │   ├── job-log.md            # the plane's history log
 │   │   ├── job-queue.md          # the job DAG model
