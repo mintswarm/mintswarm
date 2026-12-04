@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::IssueNumber;
-use crate::job::named_enum;
+use crate::names::named_enum;
 
 /// An issue on the tracker: a repository in `owner/name` form and an issue number.
 ///

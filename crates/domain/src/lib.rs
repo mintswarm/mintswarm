@@ -19,6 +19,7 @@ pub mod item_dag;
 pub mod item_graph;
 pub mod job;
 pub mod markup;
+pub mod names;
 pub mod ownership;
 pub mod plane;
 pub mod priority;

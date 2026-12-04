@@ -16,13 +16,14 @@ test-fixtures = []
 
 [dependencies]
 # `otlp` encodes and decodes `domain::facts::Fact`; the receive checks call
-# `BranchName::is_valid`, the branch-name rule; also serves `tests/job_v1.rs`,
+# `BranchName::is_valid`, the branch-name rule; the job modules `job::table`,
+# `job::planner` and `job::counters` use the job vocabulary; also serves `tests/job_v1.rs`,
 # the temporary parity test against `domain::job`, and `tests/artefact_kind.rs`,
 # the drift test of the generated `ArtefactKind`.
 mintswarm-domain = { path = "../domain" }
 prost = { workspace = true }
 prost-reflect = { workspace = true, features = ["serde"] }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 # For the generated JSON Schemas in `schema` and the OTLP/JSON lines of `otlp`;
 # `float_roundtrip` reads a 17-digit double back exactly.
 serde_json = { workspace = true, features = ["float_roundtrip"] }

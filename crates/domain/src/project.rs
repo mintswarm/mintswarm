@@ -22,7 +22,7 @@ use std::fmt;
 
 use crate::hosting::Host;
 use crate::ids::{GitHubUserId, InstallationId, MappingName, ProjectId, RepoKey, TrackerKey};
-use crate::job::named_enum;
+use crate::names::named_enum;
 use crate::setup::ProjectSetup;
 use crate::tracker::Login;
 use crate::vcs::BranchName;

@@ -13,7 +13,8 @@
 use std::collections::BTreeSet;
 
 use crate::ids::JobId;
-use crate::job::{BlockReason, InteractionKind, JobKind, named_enum};
+use crate::job::{BlockReason, InteractionKind, JobKind};
+use crate::names::named_enum;
 use crate::queue::{Edge, Kind};
 
 named_enum! {

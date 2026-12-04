@@ -3,17 +3,22 @@
 //! frozen base table, and what the planner plans for them.
 
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::job::planner::{
-    BlockedFate, ChildDependency, EscalationPayload, FiledChild, PlanEnd, PlanInput, Planned,
-    PlannedEdge, ResumeTarget, enter, exhausted, plan,
-};
 use mintswarm_domain::job::{
-    ATTEMPT_CAP, ActionClass, BlockReason, CounterWrite, EscalationCause, Event, Executor, Facts,
-    GATE_ROUND_CAP, Guard, InteractionKind, JobCounterWrite, JobCounters, JobKind, JobState,
-    Lifecycle, PlanError, ReleaseWrite, Row, Target, WorkItem, WorkItemKind, rows_for, table,
+    ATTEMPT_CAP, BlockReason, EscalationCause, Event, Executor, InteractionKind, JobKind, JobState,
+    WorkItemKind,
 };
 use mintswarm_domain::queue::{Kind, Retries};
 use mintswarm_domain::records::Mode;
+use mintswarm_proto::job::counters::{
+    CounterWrite, Facts, GATE_ROUND_CAP, JobCounterWrite, JobCounters, ReleaseWrite, WorkItem,
+};
+use mintswarm_proto::job::planner::{
+    BlockedFate, ChildDependency, EscalationPayload, FiledChild, PlanEnd, PlanInput, Planned,
+    PlannedEdge, ResumeTarget, enter, exhausted, plan,
+};
+use mintswarm_proto::job::table::{
+    ActionClass, Guard, Lifecycle, PlanError, Row, Target, rows_for, table,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 

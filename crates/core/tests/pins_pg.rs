@@ -25,14 +25,15 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId, WorkItemId};
-use mintswarm_domain::job::planner::{PlanEnd, enter};
-use mintswarm_domain::job::{AttemptOutcome, BlockReason, JobKind, WorkItem, WorkItemKind};
+use mintswarm_domain::job::{AttemptOutcome, BlockReason, JobKind, WorkItemKind};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::projection::{ItemJobs, ItemView, JobView, QUEUED, project};
 use mintswarm_domain::queue::{
     AttemptFailure, Edge, EdgeEnd, Fenced, Holder, Job, JobQueue, Kind, LoggedOutcome, NewEdge,
     NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, TakeFilter,
 };
+use mintswarm_proto::job::counters::WorkItem;
+use mintswarm_proto::job::planner::{PlanEnd, enter};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 

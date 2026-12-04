@@ -58,7 +58,7 @@ mintswarm/
 │   ├── rules/              # shared pure rules, PR labels
 │   ├── tenets/             # tenet validation, schemas, rendering
 │   ├── glossary/           # glossary checks, `mintswarm-glossary`
-│   ├── proto/              # Rust generated from protos
+│   ├── proto/              # protos and job rules
 │   ├── core/               # control plane library
 │   │   └── migrations/     # append-only SQL migrations
 │   ├── server/             # `mintswarm-server` binary

@@ -17,15 +17,15 @@
 //! That edge is `pipeline`, or `interaction` when the finished job that stays, and is blocked,
 //! is the release job itself.
 
-use super::table::{escalate, matched};
-use super::{
-    Action, ActionClass, CounterWrite, EscalationCause, Event, Executor, Facts, InteractionKind,
-    JobCounterWrite, JobCounters, JobKind, Lifecycle, PlanError, ReleaseWrite, Row, Target,
-    WorkItem, WorkItemKind,
+use super::counters::{CounterWrite, Facts, JobCounterWrite, JobCounters, ReleaseWrite, WorkItem};
+use super::table::{
+    Action, ActionClass, GuardInput, Lifecycle, PlanError, Row, Target, escalate, matched,
 };
-use super::{BlockReason, GuardInput};
-use crate::ids::IssueNumber;
-use crate::queue::{Kind, Retries};
+use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::job::{
+    BlockReason, EscalationCause, Event, Executor, InteractionKind, JobKind, WorkItemKind,
+};
+use mintswarm_domain::queue::{Kind, Retries};
 use serde_json::{Map, Value, json};
 
 /// The payload of an `escalation` interaction job: why it was raised and the kind that `steer`
@@ -187,7 +187,7 @@ pub struct PlannedChild {
 /// What the planner plans for one work item.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Planned {
-    /// The index of the matched row in [`super::table`], when a row was matched.
+    /// The index of the matched row in [`super::table::table`], when a row was matched.
     pub row: Option<usize>,
     /// The new jobs.
     pub jobs: Vec<PlannedJob>,
@@ -365,11 +365,11 @@ pub fn exhausted(
     if !admitted || kind == Kind::Job(JobKind::Pin) {
         return Ok(Planned::empty(item));
     }
-    let row = super::table().iter().enumerate().find(|(_, row)| {
+    let row = super::table::table().iter().enumerate().find(|(_, row)| {
         row.from == kind
             && row.running
             && row.event == Event::AttemptFailed
-            && row.guard == super::Guard::AttemptsExhausted
+            && row.guard == super::table::Guard::AttemptsExhausted
     });
     let actions: Vec<Action> = match row {
         Some((_, row)) => row.actions.clone(),
@@ -383,7 +383,7 @@ pub fn exhausted(
         from: kind,
         running: true,
         event: Event::AttemptFailed,
-        guard: super::Guard::AttemptsExhausted,
+        guard: super::table::Guard::AttemptsExhausted,
         target: Target::Interaction(InteractionKind::Escalation),
         actions,
     };
@@ -752,12 +752,11 @@ fn plan_children(planned: &mut Planned, children: &[FiledChild]) -> Result<(), P
 #[cfg(test)]
 mod tests {
     use super::{PlanEnd, PlanInput, Planned, exhausted, plan};
-    use crate::job::{
-        BlockReason, Event, Facts, Guard, InteractionKind, JobCounters, JobKind, Target, WorkItem,
-        WorkItemKind, table,
-    };
-    use crate::queue::{Kind, Retries};
-    use crate::records::Mode;
+    use crate::job::counters::{Facts, JobCounters, WorkItem};
+    use crate::job::table::{Guard, Target, table};
+    use mintswarm_domain::job::{BlockReason, Event, InteractionKind, JobKind, WorkItemKind};
+    use mintswarm_domain::queue::{Kind, Retries};
+    use mintswarm_domain::records::Mode;
 
     /// Plans `row` under facts that make its guard hold, with the blocked job remaining.
     fn plan_for(index: usize, facts: &Facts) -> Option<Planned> {
