@@ -383,7 +383,7 @@ async fn second_stream_supersedes_the_first() {
 }
 
 #[tokio::test]
-async fn superseded_stream_answers_inflight_message_with_goaway() {
+async fn superseded_stream_sending_after_supersession_ends_with_goaway() {
     let mut fake = fixture(plane()).await;
     let mut first = fake.accepted().await;
     let _second = fake.accepted().await;

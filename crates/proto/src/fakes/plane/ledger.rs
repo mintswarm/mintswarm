@@ -775,3 +775,162 @@ fn rejected(rejected: HelloRejected) -> HelloAck {
         result: Some(hello_ack::Result::Rejected(rejected)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::{self, UnboundedReceiver};
+
+    use super::super::FakePlane;
+    use super::*;
+    use crate::runner::v1::{ProjectRepository, RunnerMode};
+
+    const RUNNER: &str = "runner-1";
+
+    fn plane() -> Plane {
+        let repository = ProjectRepository {
+            repo_key: "app".to_owned(),
+            remote: "git@github.com:o/app.git".to_owned(),
+            work_branch: "main".to_owned(),
+        };
+        FakePlane::new("acme", [repository])
+            .frozen_clock()
+            .into_plane("audience".to_owned())
+    }
+
+    /// A session in the live set, with its sender and the receiving end of
+    /// its command channel.
+    struct Session {
+        key: SessionKey,
+        commands: UnboundedSender<Command>,
+        received: UnboundedReceiver<Command>,
+    }
+
+    fn spawn(state: &mut State) -> Session {
+        let (commands, received) = mpsc::unbounded_channel();
+        let key = state.spawn_session(commands.clone());
+        Session {
+            key,
+            commands,
+            received,
+        }
+    }
+
+    fn hello() -> Hello {
+        Hello {
+            runner_version: "0.1.0".to_owned(),
+            outbox_epoch: "epoch-a".to_owned(),
+            mode: RunnerMode::Worker.into(),
+            ..Hello::default()
+        }
+    }
+
+    /// Spawns a session and has its `Hello` accepted.
+    fn accepted(plane: &Plane, state: &mut State) -> Session {
+        let session = spawn(state);
+        let ack = plane
+            .hello(state, RUNNER, &session.key, &session.commands, &hello())
+            .unwrap();
+        assert!(matches!(ack.result, Some(hello_ack::Result::Accepted(_))));
+        session
+    }
+
+    /// What heartbeat, ingest, claim, reauthenticate and the bare session
+    /// check each answer for `key`, with the answers' values dropped.
+    fn calls(plane: &Plane, state: &mut State, key: &SessionKey) -> Vec<Result<(), EndReason>> {
+        vec![
+            plane.heartbeat(state, RUNNER, key, &[]).map(drop),
+            plane
+                .ingest(state, RUNNER, key, "epoch-a", Vec::new(), false)
+                .map(drop),
+            plane.claim(state, RUNNER, key).map(drop),
+            plane.reauthenticate(state, RUNNER, key, "none").map(drop),
+            state.check_session(RUNNER, key),
+        ]
+    }
+
+    fn all(result: Result<(), EndReason>) -> Vec<Result<(), EndReason>> {
+        vec![result; 5]
+    }
+
+    #[test]
+    fn a_superseded_session_is_refused_as_superseded() {
+        let plane = plane();
+        let mut state = plane.lock();
+        let mut first = accepted(&plane, &mut state);
+        let second = accepted(&plane, &mut state);
+
+        assert_eq!(
+            calls(&plane, &mut state, &first.key),
+            all(Err(EndReason::Superseded))
+        );
+        assert_eq!(calls(&plane, &mut state, &second.key), all(Ok(())));
+        assert!(matches!(
+            first.received.try_recv(),
+            Ok(Command::End(EndReason::Superseded))
+        ));
+    }
+
+    #[test]
+    fn a_dropped_session_is_refused_as_dropped() {
+        let plane = plane();
+        let mut state = plane.lock();
+        let mut session = accepted(&plane, &mut state);
+
+        state.unregister(RUNNER, EndReason::Dropped);
+
+        assert_eq!(
+            calls(&plane, &mut state, &session.key),
+            all(Err(EndReason::Dropped))
+        );
+        assert!(matches!(
+            session.received.try_recv(),
+            Ok(Command::End(EndReason::Dropped))
+        ));
+    }
+
+    #[test]
+    fn a_session_orphaned_by_a_restart_is_refused_as_restarted() {
+        let plane = plane();
+        let mut state = plane.lock();
+        let accepted = accepted(&plane, &mut state);
+        let silent = spawn(&mut state);
+
+        state.restart(Restart::WithState);
+
+        assert_eq!(
+            calls(&plane, &mut state, &accepted.key),
+            all(Err(EndReason::Restarted))
+        );
+        let refused = plane.hello(&mut state, RUNNER, &silent.key, &silent.commands, &hello());
+        assert_eq!(refused.map(drop), Err(EndReason::Restarted));
+    }
+
+    #[test]
+    fn without_a_recorded_reason_the_fallback_follows_the_generation() {
+        let plane = plane();
+        let mut state = plane.lock();
+
+        let never_registered = spawn(&mut state);
+        assert_eq!(
+            calls(&plane, &mut state, &never_registered.key),
+            all(Err(EndReason::Dropped))
+        );
+
+        let superseded = accepted(&plane, &mut state);
+        let _newer = accepted(&plane, &mut state);
+        state.leave_session(RUNNER, &superseded.key);
+        assert_eq!(
+            calls(&plane, &mut state, &superseded.key),
+            all(Err(EndReason::Dropped)),
+            "the reason left with the session"
+        );
+
+        let orphaned = accepted(&plane, &mut state);
+        state.restart(Restart::WithState);
+        state.leave_session(RUNNER, &orphaned.key);
+        assert_eq!(
+            calls(&plane, &mut state, &orphaned.key),
+            all(Err(EndReason::Restarted))
+        );
+    }
+}

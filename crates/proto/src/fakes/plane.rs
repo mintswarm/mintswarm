@@ -311,30 +311,8 @@ impl FakePlane {
     pub async fn start(self) -> std::io::Result<RunningFakePlane> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let url = format!("http://{}", listener.local_addr()?);
-        let audience = self.audience.unwrap_or_else(|| url.clone());
-        let plane = Arc::new(Plane {
-            project: self.project,
-            repositories: self.repositories,
-            audience: audience.clone(),
-            max_blob_bytes: self.max_blob_bytes,
-            access_token_lifetime: self.access_token_lifetime,
-            frozen_clock: self.frozen_clock,
-            claim_wait_seconds: self.claim_wait_seconds,
-            lease_seconds: self.lease_seconds,
-            heartbeat_seconds: self.heartbeat_seconds,
-            metrics_seconds: self.metrics_seconds,
-            protocol_minor: self.protocol_minor,
-            min_protocol_minor: self.min_protocol_minor,
-            features: self.features,
-            state: Mutex::new(State {
-                registration_tokens: self.registration_tokens,
-                clock: Clock {
-                    frozen: self.frozen_clock.then(SystemTime::now),
-                    offset: Duration::ZERO,
-                },
-                ..State::default()
-            }),
-        });
+        let audience = self.audience.clone().unwrap_or_else(|| url.clone());
+        let plane = Arc::new(self.into_plane(audience.clone()));
         let (shutdown, stopped) = oneshot::channel::<()>();
         let incoming = TcpIncoming::from(listener);
         let service = Service(Arc::clone(&plane));
@@ -355,6 +333,33 @@ impl FakePlane {
             plane,
             shutdown: Some(shutdown),
         })
+    }
+
+    /// The served plane these settings describe, answering `audience`.
+    fn into_plane(self, audience: String) -> Plane {
+        Plane {
+            project: self.project,
+            repositories: self.repositories,
+            audience,
+            max_blob_bytes: self.max_blob_bytes,
+            access_token_lifetime: self.access_token_lifetime,
+            frozen_clock: self.frozen_clock,
+            claim_wait_seconds: self.claim_wait_seconds,
+            lease_seconds: self.lease_seconds,
+            heartbeat_seconds: self.heartbeat_seconds,
+            metrics_seconds: self.metrics_seconds,
+            protocol_minor: self.protocol_minor,
+            min_protocol_minor: self.min_protocol_minor,
+            features: self.features,
+            state: Mutex::new(State {
+                registration_tokens: self.registration_tokens,
+                clock: Clock {
+                    frozen: self.frozen_clock.then(SystemTime::now),
+                    offset: Duration::ZERO,
+                },
+                ..State::default()
+            }),
+        }
     }
 }
 
