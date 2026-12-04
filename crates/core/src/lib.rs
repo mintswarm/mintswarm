@@ -12,12 +12,14 @@
 //! through the job log and the blob store. [`registry`] keeps the registered runners, their
 //! registration tokens, their revocation and their capability history. [`pins`] pins a work
 //! item's commits and reads its definitions and settings at them through the hosting
-//! integration.
+//! integration. [`field_maps`] keeps each field role's drift state, reads a role at its read
+//! point, checks every field read and write passively and falls back to the role's default.
 
 pub mod approvals;
 pub mod assigner;
 pub mod blob;
 pub mod executor;
+pub mod field_maps;
 pub mod github_status;
 pub mod item_dag;
 pub mod job_log;

@@ -711,12 +711,13 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 );
 
 /// Whether the queue's schema, as the `20261203193607_plane`, `20261203193837_refused_jobs`,
-/// `20261203221632_runner_registry`, `20261203231555_pins` and `20261204014144_runner_service`
-/// migrations create it, is in place: the plane-wide jobs' `jobs_scope` constraint, the GitHub
-/// status table, the job log, the `jobs_service_kind` constraint admitting `evaluate` and
-/// `sweep_commit`, the runners' `mode` column, the jobs' `refused_at` column, the registration
-/// tokens table, the pins' `job_config` table, the runners' `revoked_at` column and the records
-/// table. False until the leader has migrated.
+/// `20261203221632_runner_registry`, `20261203231555_pins`, `20261204014144_runner_service` and
+/// `20261204153634_field_maps` migrations create it, is in place: the plane-wide jobs'
+/// `jobs_scope` constraint, the GitHub status table, the job log, the `jobs_service_kind`
+/// constraint admitting `evaluate` and `sweep_commit`, the runners' `mode` column, the jobs'
+/// `refused_at` column, the registration tokens table, the pins' `job_config` table, the runners'
+/// `revoked_at` column, the records table and the `field_maps` table. False until the leader has
+/// migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
      AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
@@ -735,7 +736,8 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'revoked_at' \
          AND NOT attisdropped) \
-     AND to_regclass('mintswarm.records') IS NOT NULL";
+     AND to_regclass('mintswarm.records') IS NOT NULL \
+     AND to_regclass('mintswarm.field_maps') IS NOT NULL";
 
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
@@ -1261,6 +1263,8 @@ mod tests {
             include_str!("../pins.rs"),
             include_str!("../pins/github.rs"),
             include_str!("../executor/pin.rs"),
+            include_str!("../field_maps.rs"),
+            include_str!("../field_maps/postgres.rs"),
         ]
         .into_iter()
         .flat_map(string_literals)

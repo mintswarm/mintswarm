@@ -202,12 +202,13 @@ impl PgJobQueue {
     }
 
     /// Succeeds once the database holds the queue's schema as the `20261203193607_plane`,
-    /// `20261203193837_refused_jobs`, `20261203221632_runner_registry`, `20261203231555_pins`
-    /// and `20261204014144_runner_service` migrations create it: the plane-wide jobs'
-    /// `jobs_scope` constraint, the GitHub status and job log tables, the `evaluate` and
-    /// `sweep_commit` service kinds, the runners' `mode` column, `jobs.refused_at`, the
-    /// registration tokens table, the pins' `job_config` table, `runners.revoked_at` and the
-    /// records table. Fails with [`PgJobQueueError::NotMigrated`] before that.
+    /// `20261203193837_refused_jobs`, `20261203221632_runner_registry`, `20261203231555_pins`,
+    /// `20261204014144_runner_service` and `20261204153634_field_maps` migrations create it: the
+    /// plane-wide jobs' `jobs_scope` constraint, the GitHub status and job log tables, the
+    /// `evaluate` and `sweep_commit` service kinds, the runners' `mode` column,
+    /// `jobs.refused_at`, the registration tokens table, the pins' `job_config` table,
+    /// `runners.revoked_at`, the records table and the `field_maps` table. Fails with
+    /// [`PgJobQueueError::NotMigrated`] before that.
     pub async fn schema_ready(&self) -> Result<(), PgJobQueueError> {
         let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
         let row = object.query_one(sql::SCHEMA_READY, &[]).await.map_err(pg)?;
