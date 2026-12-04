@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use mintswarm_domain::ids::RevId;
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::io_phrase::write_phrase;
-use mintswarm_rules::readiness::{CONFIG, GATES, RunnableGate, Signal, runnable_gates};
+use mintswarm_rules::readiness::{GATES, RunnableGate, Signal, no_config, runnable_gates};
 use rustix::process::Pid;
 use serde_json::Value;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -127,14 +127,20 @@ pub struct Ran {
     pub terminate: Terminate,
 }
 
-/// Runs the gates of `config` at `commit`; `config` is `None` when the commit has none.
-pub fn run(store: &GitStore, commit: &RevId, config: Option<&Value>) -> Result<Ran, Unusable> {
+/// Runs the gates of `config`, the config at `config_path`, at `commit`; `config` is `None` when
+/// the commit has none.
+pub fn run(
+    store: &GitStore,
+    commit: &RevId,
+    config_path: &str,
+    config: Option<&Value>,
+) -> Result<Ran, Unusable> {
     let failed = |reason: String| Ran {
         signals: vec![Signal::from_reasons(GATES, "gate-run", vec![reason])],
         terminate: Terminate::default(),
     };
     let Some(config) = config else {
-        return Ok(failed(format!("no {CONFIG} at {}", commit.0)));
+        return Ok(failed(no_config(config_path, &commit.0)));
     };
     let gates = runnable_gates(config);
     if gates.is_empty() {

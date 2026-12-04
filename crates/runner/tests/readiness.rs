@@ -876,6 +876,46 @@ fn signal_require_human_landing() {
     );
 }
 
+/// A setup file with one repository on `main` and both locations at `factory`.
+const FACTORY_SETUP: &str = "project: widgets
+repositories:
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: main }
+trackers:
+  - { tracker_key: acme--widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: main, path: factory }
+  settings: { repo: acme/widgets, ref: main, path: factory }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: acme--widgets
+";
+
+#[test]
+fn the_config_path_follows_the_setup_files_definitions_location() {
+    let text = serde_json::to_string_pretty(&config()).expect("the config serialises");
+    let repo = Fixture::new()
+        .no_config()
+        .text("factory/config.yaml", &text)
+        .build();
+    repo.put(
+        ".mintswarm/dogfood/project-setup.yaml",
+        Some(&File::Text(FACTORY_SETUP.to_owned())),
+    );
+    assert_eq!(repo.verdict()["config"], "factory/config.yaml");
+
+    let repo = Fixture::new().build();
+    repo.put(
+        ".mintswarm/dogfood/project-setup.yaml",
+        Some(&File::Text(FACTORY_SETUP.to_owned())),
+    );
+    let commit = repo.git(&["rev-parse", "HEAD"]);
+    let verdict = repo.verdict();
+    assert_eq!(verdict["config"], Value::Null);
+    assert_eq!(
+        reasons(signal(&verdict, "tracker-kinds")),
+        vec![format!("no factory/config.yaml at {commit}")]
+    );
+}
+
 #[test]
 fn no_config_fails_every_config_signal() {
     let repo = Fixture::new().no_config().build();

@@ -4,9 +4,13 @@
 //! It reports, at the commit REF resolves to in the working directory's repository, which
 //! pipeline features the repository is missing, as the signals of
 //! [`mintswarm_rules::readiness`]. The commit is read through git alone, with the neutral git
-//! environment of [`GitStore`]: the file list with `ls-tree`, blobs with `cat-file`, and
-//! `.mintswarm/config.yaml` parsed with [`parse_yaml`], never with the strict loader. The worktree
-//! is never read, and no script under `.mintswarm/dogfood/` and no `yq` is run: agents-drift
+//! environment of [`GitStore`]: the file list with `ls-tree`, blobs with `cat-file`, and the
+//! config parsed with [`parse_yaml`], section by section, never with the strict loader. The
+//! config's path is [`CONFIG_FILE`](mintswarm_config::CONFIG_FILE) under the definitions location's path of the setup file in
+//! the checkout, or under [`DEFINITIONS_DIR`] when the checkout holds no setup file; the setup
+//! file is the one file read from the working tree, and a setup file that is unusable, or whose
+//! definitions are out of the tree, is unusable input. No script under `.mintswarm/dogfood/`
+//! and no `yq` is run: agents-drift
 //! renders with [`render_agents`]'s renderer over a temporary copy of the commit's stage sources
 //! and agents.
 //!
@@ -40,17 +44,18 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use mintswarm_config::parse_yaml;
+use mintswarm_config::{DEFINITIONS_DIR, parse_yaml};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::io_phrase::write_phrase;
 use mintswarm_rules::py::repr_str;
 use mintswarm_rules::readiness::{
-    self, CONFIG, Drift, Entry, REGULAR, RENDERED_AGENTS, Reads, STAGE_SOURCES, Tree,
+    self, Drift, Entry, REGULAR, RENDERED_AGENTS, Reads, STAGE_SOURCES, Tree,
 };
 use serde_json::Value;
 
+use super::project_setup::{SetupError, checkout_repository, config_file_under, record};
 use super::{atomic_write, render_agents};
 use crate::exec::git::GitStore;
 
@@ -222,21 +227,23 @@ fn readiness(argv: &[OsString], cwd: &Path) -> Result<(Verdict, String), Unusabl
         });
     }
     let tree = Tree::new(entries);
-    let config = read_config(store, &commit, &tree)?;
+    let config_path = config_path(&checkout.top)?;
+    let config = read_config(store, &commit, &tree, &config_path)?;
     let reads = GitReads {
         store,
         commit: &commit,
         cache: RefCell::new(BTreeMap::new()),
     };
-    let mut signals = readiness::evaluate(&commit.0, &tree, config.as_ref(), &reads)?;
+    let mut signals = readiness::evaluate(&commit.0, &tree, &config_path, config.as_ref(), &reads)?;
     if args.run_gates {
-        let mut ran = gates::run(store, &commit, config.as_ref())?;
+        let mut ran = gates::run(store, &commit, &config_path, config.as_ref())?;
         signals.append(&mut ran.signals);
         // A signal that arrives after the gates still stops the run before the verdict.
         ran.terminate.check()?;
     }
     if let Some(path) = &args.json {
-        let text = readiness::verdict(&args.reference, &commit.0, config.is_some(), &signals);
+        let shown = config.as_ref().map(|_| config_path.as_str());
+        let text = readiness::verdict(&args.reference, &commit.0, shown, &signals);
         atomic_write::write(&cwd.join(path), text.as_bytes()).map_err(|error| {
             Unusable::new(format!(
                 "cannot write the verdict {path}: {}",
@@ -252,30 +259,50 @@ fn readiness(argv: &[OsString], cwd: &Path) -> Result<(Verdict, String), Unusabl
     Ok((verdict, readiness::lines(&signals)))
 }
 
-/// The config at the commit, `None` when it has none; a config that is not a regular file, not
-/// UTF-8, not YAML or not a mapping at the top is unusable.
-fn read_config(store: &GitStore, commit: &RevId, tree: &Tree) -> Result<Option<Value>, Unusable> {
-    let Some(&mode) = tree.modes.get(CONFIG) else {
+/// The config's path, from the setup file in the checkout whose top is `top`: [`CONFIG_FILE`]
+/// under its definitions location's path, or under [`DEFINITIONS_DIR`] when the checkout holds
+/// no setup file; a setup file that is unusable, or whose definitions are out of the tree, is
+/// unusable.
+fn config_path(top: &Path) -> Result<String, Unusable> {
+    match record(top) {
+        Ok(record) => {
+            checkout_repository(&record).map_err(Unusable::new)?;
+            Ok(config_file_under(&record.definitions().path))
+        }
+        Err(SetupError::Missing) => Ok(config_file_under(DEFINITIONS_DIR)),
+        Err(error) => Err(Unusable::new(error.to_string())),
+    }
+}
+
+/// The config at `path` in the commit, `None` when it has none; a config that is not a regular
+/// file, not UTF-8, not YAML or not a mapping at the top is unusable.
+fn read_config(
+    store: &GitStore,
+    commit: &RevId,
+    tree: &Tree,
+    path: &str,
+) -> Result<Option<Value>, Unusable> {
+    let Some(&mode) = tree.modes.get(path) else {
         return Ok(None);
     };
     let at = &commit.0;
     if !REGULAR.contains(&mode) {
         return Err(Unusable::new(format!(
-            "{CONFIG} at {at} is not a regular file (mode {mode:06o})"
+            "{path} at {at} is not a regular file (mode {mode:06o})"
         )));
     }
     let bytes = store
-        .read_blob(commit, &RepoPath(CONFIG.as_bytes().to_vec()))
+        .read_blob(commit, &RepoPath(path.as_bytes().to_vec()))
         .map_err(git_failure)?
-        .ok_or_else(|| Unusable::new(format!("{CONFIG} at {at} cannot be read")))?;
+        .ok_or_else(|| Unusable::new(format!("{path} at {at} cannot be read")))?;
     let text = String::from_utf8(bytes)
-        .map_err(|_| Unusable::new(format!("{CONFIG} at {at} is not UTF-8")))?;
+        .map_err(|_| Unusable::new(format!("{path} at {at} is not UTF-8")))?;
     // A YAML failure is worded from its class alone: its message may carry the parser's text.
     let value =
-        parse_yaml(&text).map_err(|_| Unusable::new(format!("{CONFIG} at {at} is not YAML")))?;
+        parse_yaml(&text).map_err(|_| Unusable::new(format!("{path} at {at} is not YAML")))?;
     if !value.is_object() {
         return Err(Unusable::new(format!(
-            "{CONFIG} at {at} is not a mapping at the top"
+            "{path} at {at} is not a mapping at the top"
         )));
     }
     Ok(Some(value))

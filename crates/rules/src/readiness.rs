@@ -4,8 +4,8 @@
 //! [`evaluate`] gives the 24 static signals of [`SIGNALS`], in order, over a [`Tree`] built from
 //! the commit's file list, the config as the [`Value`] `mintswarm_config::parse_yaml` gives, and
 //! a [`Reads`] the caller implements for blob bytes, the tools on `PATH` and the agents-drift
-//! render. A signal marked as reading the config fails with `no .mintswarm/config.yaml at
-//! <commit>` when the commit has none. The config is never put through the strict loader: the
+//! render. A signal marked as reading the config fails with `no <config path> at <commit>`
+//! ([`no_config`]) when the commit has none, the config path being the caller's. The config is never put through the strict loader: the
 //! five signals that delegate to a section check call `mintswarm_config`'s public section checks,
 //! so a malformed section fails only the signals that read it.
 //!
@@ -34,9 +34,6 @@ pub const TOOL: &str = "mintswarm-readiness";
 
 /// The verdict's version.
 pub const VERSION: u64 = 1;
-
-/// The config's path.
-pub const CONFIG: &str = ".mintswarm/config.yaml";
 
 /// The renderer whose presence makes agents-drift applicable.
 pub const RENDERER: &str = ".mintswarm/dogfood/render-agents.py";
@@ -275,17 +272,25 @@ pub struct Context<'a> {
     pub commit: &'a str,
     /// The tree.
     pub tree: &'a Tree,
+    /// The config's path in the tree.
+    pub config_path: &'a str,
     /// The config, a mapping at the top.
     pub config: &'a Value,
     /// The caller's reads.
     pub reads: &'a dyn Reads,
 }
 
-/// The static signals, in [`SIGNALS`] order; `config` is `None` when the commit has none, and
-/// otherwise a mapping at the top.
+/// The reason of a signal that reads the config at `path` when `commit` has none.
+pub fn no_config(path: &str, commit: &str) -> String {
+    format!("no {path} at {commit}")
+}
+
+/// The static signals, in [`SIGNALS`] order, for the config at `config_path`; `config` is `None`
+/// when the commit has none, and otherwise a mapping at the top.
 pub fn evaluate(
     commit: &str,
     tree: &Tree,
+    config_path: &str,
     config: Option<&Value>,
     reads: &dyn Reads,
 ) -> Result<Vec<Signal>, Unusable> {
@@ -293,13 +298,14 @@ pub fn evaluate(
     let context = Context {
         commit,
         tree,
+        config_path,
         config: config.unwrap_or(&empty),
         reads,
     };
     let mut out = Vec::with_capacity(SIGNALS.len());
     for (feature, name, reads_config) in SIGNALS {
         let (pass, reasons) = if reads_config && config.is_none() {
-            (false, vec![format!("no {CONFIG} at {commit}")])
+            (false, vec![no_config(config_path, commit)])
         } else {
             signals::check(name, &context)?
         };
@@ -457,9 +463,9 @@ pub fn ready(signals: &[Signal]) -> bool {
 }
 
 /// The verdict document: `tool`, `version`, `ref` (the ref as given and the full commit id),
-/// `config` (its path, or null when the commit has none), `verdict` (`ready` or `gaps`) and
-/// `signals`, in that order, as the file's text with its final newline.
-pub fn verdict(reference: &str, commit: &str, has_config: bool, signals: &[Signal]) -> String {
+/// `config` (its path `config`, or null when the commit has none), `verdict` (`ready` or `gaps`)
+/// and `signals`, in that order, as the file's text with its final newline.
+pub fn verdict(reference: &str, commit: &str, config: Option<&str>, signals: &[Signal]) -> String {
     let string = |s: &str| Json::String(s.to_owned());
     let outcome = if ready(signals) { "ready" } else { "gaps" };
     let signals = signals
@@ -476,11 +482,7 @@ pub fn verdict(reference: &str, commit: &str, has_config: bool, signals: &[Signa
             ])
         })
         .collect();
-    let config = if has_config {
-        string(CONFIG)
-    } else {
-        Json::Null
-    };
+    let config = config.map_or(Json::Null, string);
     let document = Json::Object(vec![
         ("tool".to_owned(), string(TOOL)),
         ("version".to_owned(), Json::UInt(VERSION)),

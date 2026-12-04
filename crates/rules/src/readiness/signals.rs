@@ -18,9 +18,9 @@ use serde_json::{Map, Value};
 
 use super::grammar::{self, ALLOWED_BUILTINS, CD, INTERPRETERS, read_gate, resolved};
 use super::{
-    ARCHITECTURE, CODEOWNERS, CONFIG, Context, DOCS, Drift, RENDERED_AGENTS, RENDERER,
-    STAGE_FRAGMENTS, STAGE_SOURCES, SYMLINK, brief, dig, gate_commands, gate_list, gate_words, get,
-    star_match, string_list, text,
+    ARCHITECTURE, CODEOWNERS, Context, DOCS, Drift, RENDERED_AGENTS, RENDERER, STAGE_FRAGMENTS,
+    STAGE_SOURCES, SYMLINK, brief, dig, gate_commands, gate_list, gate_words, get, star_match,
+    string_list, text,
 };
 use crate::exit::Unusable;
 use crate::glob::Glob;
@@ -798,7 +798,7 @@ fn require_human_plan(context: &Context<'_>) -> Vec<String> {
     let config = context.config;
     let (globs, _) = component_globs(config);
     let (compiled, mut reasons) = require_human(config, &["plan", "approval"], &globs);
-    let mut protected = vec![CONFIG.to_owned()];
+    let mut protected = vec![context.config_path.to_owned()];
     protected.extend(
         gate_words(config)
             .into_iter()
