@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
+use mintswarm_config::{CONFIG_FILE, DEFINITIONS_DIR};
 use mintswarm_domain::vcs::Vcs;
 use tempfile::TempDir;
 
@@ -14,7 +15,10 @@ use super::super::read;
 use super::super::{FreshStore, FreshStoreError, STORE_PREFIX};
 use super::{CHILD, fixture_command, git_probe, path, run_fixture, run_in_child, text};
 
-const CONFIG: &[u8] = b".mintswarm/config.yaml";
+/// The scratch repository's config path.
+fn config_path() -> String {
+    format!("{DEFINITIONS_DIR}/{CONFIG_FILE}")
+}
 
 /// A job repository with a working tree: `root` ("init"), `parent` ("feat(cli): first", which
 /// adds the strict config) and `base` ("chore: base"), then `looser` on top, whose config is
@@ -76,10 +80,10 @@ impl Job {
     /// A commit, with the config written first when given.
     fn commit(&self, message: &str, config: Option<&[u8]>) -> String {
         if let Some(config) = config {
-            let file = self.repo.join(".mintswarm/config.yaml");
+            let file = self.repo.join(config_path());
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, config).unwrap();
-            self.git(&["add", ".mintswarm/config.yaml"]);
+            self.git(&["add", &config_path()]);
         }
         self.git(&["commit", "-q", "--allow-empty", "-m", message]);
         self.git(&["rev-parse", "HEAD"])
@@ -97,14 +101,9 @@ impl Job {
     /// config; the original bytes, to restore.
     fn forge_config(&self) -> (PathBuf, Vec<u8>) {
         let loose = |id: &str| self.git_dir().join("objects").join(&id[..2]).join(&id[2..]);
-        let strict = loose(&self.git(&[
-            "rev-parse",
-            &format!("{}:.mintswarm/config.yaml", self.base),
-        ]));
-        let forged = loose(&self.git(&[
-            "rev-parse",
-            &format!("{}:.mintswarm/config.yaml", self.looser),
-        ]));
+        let strict = loose(&self.git(&["rev-parse", &format!("{}:{}", self.base, config_path())]));
+        let forged =
+            loose(&self.git(&["rev-parse", &format!("{}:{}", self.looser, config_path())]));
         let original = std::fs::read(&strict).unwrap();
         std::fs::set_permissions(&strict, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::copy(&forged, &strict).unwrap();
@@ -116,7 +115,7 @@ impl Job {
 fn config(fresh: &FreshStore) -> Vec<u8> {
     fresh
         .store()
-        .read_blob(&fresh.base().commit, &path(CONFIG))
+        .read_blob(&fresh.base().commit, &path(config_path().as_bytes()))
         .unwrap()
         .unwrap()
 }
@@ -194,7 +193,7 @@ fn replace_refs_and_grafts_do_not_reach_the_store() {
         &job.looser,
     ]);
     assert_eq!(
-        job.git(&["show", &format!("{}:.mintswarm/config.yaml", job.base)]),
+        job.git(&["show", &format!("{}:{}", job.base, config_path())]),
         "loose"
     );
     assert_eq!(config(&job.fresh(&job.base).unwrap()), b"strict\n");
@@ -223,7 +222,7 @@ fn a_forged_loose_object_fails_the_fetch() {
     let job = Job::new();
     let (forged, _) = job.forge_config();
     assert_eq!(
-        job.git(&["show", &format!("{}:.mintswarm/config.yaml", job.base)]),
+        job.git(&["show", &format!("{}:{}", job.base, config_path())]),
         "loose"
     );
     let refused = job.fresh(&job.base).unwrap_err();
