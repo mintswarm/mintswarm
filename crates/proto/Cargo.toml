@@ -41,8 +41,9 @@ tonic-prost = { workspace = true }
 # shutdown, and runs each `Connect` session as a task whose `select!` loop sleeps until
 # its next deadline.
 tokio = { workspace = true, features = ["sync"] }
-# The fake plane, behind `fakes`: `jsonwebtoken` verifies the runner's EdDSA assertions,
-# and `sha2` hashes the blobs it stores.
+# Behind `fakes`: `jsonwebtoken` verifies the fake plane's runner assertions (EdDSA), and
+# `sha2` hashes the blobs the fake plane stores and the records and capability digests
+# the conformance suite in `src/fakes/conformance.rs` sends.
 jsonwebtoken = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
@@ -58,7 +59,8 @@ mintswarm-domain = { path = "../domain", features = ["test-fixtures"] }
 # schemas against the domain `Frontmatter`.
 yaml-rust2 = { workspace = true }
 # The runtime of the fake plane's tests in `tests/fake_plane.rs`, whose stream tests
-# guard each read with a timeout.
+# guard each read with a timeout, and of the conformance suite's tests in
+# `tests/conformance.rs`.
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [build-dependencies]
