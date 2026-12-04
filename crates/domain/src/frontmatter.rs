@@ -95,6 +95,8 @@ pub enum FrontmatterError {
         expected: ArtefactKind,
         found: ArtefactKind,
     },
+    /// The kind names a data message, but [`read_kind`] has no arm that reads its data.
+    NoDataType { kind: ArtefactKind },
 }
 
 impl fmt::Display for FrontmatterError {
@@ -116,6 +118,9 @@ impl fmt::Display for FrontmatterError {
                 found.as_str(),
                 expected.as_str()
             ),
+            Self::NoDataType { kind } => {
+                write!(f, "the {} data has no type to read it", kind.as_str())
+            }
         }
     }
 }
@@ -178,6 +183,38 @@ impl<D: DeserializeOwned> Frontmatter<D> {
             });
         }
         Ok(Self { header, data })
+    }
+}
+
+/// A document's frontmatter, read as the type its kind's data needs: one variant per data type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KindFrontmatter {
+    /// A kind with the header keys only.
+    Plain(Frontmatter<NoData>),
+}
+
+impl KindFrontmatter {
+    /// The header, whatever the kind's data.
+    pub fn header(&self) -> &Header {
+        match self {
+            Self::Plain(frontmatter) => &frontmatter.header,
+        }
+    }
+}
+
+/// Reads `value` as the frontmatter of a `kind` document, with the data type the kind needs.
+///
+/// # Errors
+///
+/// [`FrontmatterError::NoDataType`] for a kind whose [`ArtefactKind::data_message`] is set but
+/// that no arm here reads, and otherwise what [`Frontmatter::from_value`] refuses, such as
+/// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter.
+pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, FrontmatterError> {
+    match kind {
+        // Each family child adds an arm here for the kind whose data type it adds, beside a
+        // `KindFrontmatter` variant holding `Frontmatter<ThatData>`.
+        _ if kind.data_message().is_some() => Err(FrontmatterError::NoDataType { kind }),
+        _ => Frontmatter::from_value(kind, value).map(KindFrontmatter::Plain),
     }
 }
 
@@ -295,7 +332,9 @@ mod tests {
     use serde::Deserialize;
     use serde_json::{Value, json};
 
-    use super::{Frontmatter, FrontmatterError, Header, NoData, struct_fields};
+    use super::{
+        Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_kind, struct_fields,
+    };
     use crate::artefact::ArtefactKind;
     use crate::work::OutcomeStatus;
 
@@ -526,5 +565,48 @@ mod tests {
     fn no_data_names_no_fields() {
         assert_eq!(struct_fields::<NoData>(), Some(&[][..]));
         assert_eq!(struct_fields::<String>(), None);
+    }
+
+    #[test]
+    fn every_kind_with_frontmatter_reads_through_its_arm() {
+        for kind in ArtefactKind::ALL {
+            let mut value = minimal();
+            value["artefact"] = json!(kind.as_str());
+            let read = read_kind(kind, value);
+            if kind.has_frontmatter() {
+                let frontmatter = read.expect("a minimal sample reads");
+                assert_eq!(frontmatter.header().artefact, kind);
+                assert!(matches!(frontmatter, KindFrontmatter::Plain(_)), "{kind:?}");
+            } else {
+                assert_eq!(read, Err(FrontmatterError::NoFrontmatter { kind }));
+            }
+        }
+    }
+
+    #[test]
+    fn no_kind_lacks_a_data_type() {
+        for kind in ArtefactKind::ALL {
+            let mut value = minimal();
+            value["artefact"] = json!(kind.as_str());
+            assert!(
+                !matches!(
+                    read_kind(kind, value),
+                    Err(FrontmatterError::NoDataType { .. })
+                ),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decision_is_refused_by_read_kind() {
+        let mut value = minimal();
+        value["artefact"] = json!("decision");
+        assert_eq!(
+            read_kind(ArtefactKind::Decision, value),
+            Err(FrontmatterError::NoFrontmatter {
+                kind: ArtefactKind::Decision
+            })
+        );
     }
 }

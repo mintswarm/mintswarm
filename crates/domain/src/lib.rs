@@ -41,7 +41,7 @@ pub mod vcs;
 pub mod work;
 
 pub use artefact::ArtefactKind;
-pub use frontmatter::{Frontmatter, FrontmatterError, Header, NoData};
+pub use frontmatter::{Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_kind};
 pub use question::{
     Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
     Reference, ReferenceKind,
