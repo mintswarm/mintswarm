@@ -316,6 +316,9 @@ pub fn options_from_json(value: &Value) -> Result<BTreeMap<String, u64>, DecodeE
 pub struct FieldMapRow {
     /// The sha256 of the canonical entry the row tracks.
     pub config_sha256: String,
+    /// Where the project record pointed the tracker when the entry was read: the settings
+    /// location's repository and path and the tracker's mapping name ([`config_source`]).
+    pub config_source: String,
     /// The settings commit the entry was last read at.
     pub config_commit: RevId,
     /// The time of the read point the entry was last read at.
@@ -338,9 +341,15 @@ pub struct FieldMapRow {
 
 impl FieldMapRow {
     /// The row a new entry starts as: `unverified`, nothing drifted, nothing observed.
-    pub fn fresh(config_sha256: String, config_commit: RevId, config_at: SystemTime) -> Self {
+    pub fn fresh(
+        config_sha256: String,
+        config_source: String,
+        config_commit: RevId,
+        config_at: SystemTime,
+    ) -> Self {
         Self {
             config_sha256,
+            config_source,
             config_commit,
             config_at,
             revision: 0,
@@ -726,7 +735,8 @@ fn reading<S: Scale>(
 
 /// Decide what `observation` does to `row`, the role's map being `map`.
 ///
-/// `revision_read` is the row's revision as read after the tracker call, without a lock; `now`
+/// `revision_read` is the row's revision as read before the tracker call, without a lock, so
+/// anything committed after it may be newer than what the tracker answered; `now`
 /// is the plane's clock, stamped on new and cleared entries; `last_good` is the caller's last
 /// good value, given back after a transport error. The rules:
 ///
@@ -1056,6 +1066,8 @@ pub struct Resolved<S: Scale> {
     pub map: FieldMap<S>,
     /// The sha256 of the canonical entry.
     pub sha256: String,
+    /// Where the project record pointed the tracker ([`config_source`]).
+    pub source: String,
     /// The settings commit it was read at.
     pub commit: RevId,
     /// The time of its read point: the item's `pinned_at`, or the plane's clock read before the
@@ -1113,12 +1125,13 @@ async fn read_entry<R: Role, L: LocationReader>(
 
 /// How the row is moved, if at all, by a mapping read at `at` with `sha256` at `commit`, and how
 /// the mapping stands to it, by the sha-then-age rules: under the row's sha256 a mapping is
-/// tracked whatever its age, and moves the row's commit only when it is a newer `WorkHead`
-/// reading of another commit; under another sha256 a mapping no older than the row's resets it,
+/// tracked whatever its age, and moves the row's commit and source only when it is a newer
+/// `WorkHead` reading of another commit or source; under another sha256 a mapping no older than the row's resets it,
 /// and an older one is stale. A missing row is inserted.
 fn standing(
     row: Option<&FieldMapRow>,
     sha256: &str,
+    source: &str,
     commit: &RevId,
     at: SystemTime,
     read_point: ReadPoint,
@@ -1127,7 +1140,7 @@ fn standing(
         None => (true, Standing::Tracked),
         Some(row) if row.config_sha256 == sha256 => (
             read_point == ReadPoint::WorkHead
-                && row.config_commit != *commit
+                && (row.config_commit != *commit || row.config_source != source)
                 && at >= row.config_at,
             Standing::Tracked,
         ),
@@ -1136,14 +1149,32 @@ fn standing(
     }
 }
 
+/// What the project record decides about where tracker `tracker`'s mapping is read: the
+/// settings location's repository and path and the mapping name the tracker names, as one text;
+/// `None` when the record has no such tracker. A `WorkHead` row's cache holds only while this
+/// and the head are unchanged.
+pub fn config_source(record: &ProjectRecord, tracker: &TrackerKey) -> Option<String> {
+    let entry = record
+        .trackers()
+        .iter()
+        .find(|entry| entry.tracker_key == *tracker)?;
+    let location = record.settings();
+    Some(format!(
+        "{}:{}:mappings/{}",
+        location.repository,
+        location.path,
+        entry.mapping.as_str()
+    ))
+}
+
 /// Resolves role `R`'s mapping on tracker `tracker` of `record` at its read point, and moves the
 /// row as the sha-then-age rules say. `None` when the entry is absent or `off`.
 ///
 /// - `PinnedBase` reads through the work item `item`'s pins and `blobs` ([`PinnedLocations`]),
 ///   with no host call; its time is the item's `pinned_at`.
 /// - `WorkHead` reads the plane's clock, then the head of the settings location through `host`.
-///   When the row's `config_commit` is that head, the entry comes from `blobs` under the row's
-///   sha256; otherwise it is read through `host`, and its canonical bytes are put in `blobs`.
+///   When the row's `config_commit` is that head and its `config_source` is what the record now
+///   decides ([`config_source`]), the entry comes from `blobs` under the row's sha256; otherwise it is read through `host`, and its canonical bytes are put in `blobs`.
 pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
     maps: &PgFieldMaps,
     pins: &PgPins,
@@ -1154,6 +1185,7 @@ pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
     item: &WorkItemId,
 ) -> Result<Option<Resolved<R::Scale>>, ResolveError> {
     let key = FieldMapKey::of::<R>(record.id().clone(), tracker.clone());
+    let source = config_source(record, tracker);
     let (row, entry, map, commit, at) = match R::READ_POINT {
         ReadPoint::PinnedBase => {
             let (row, pinned_at) = maps.get(&key, Some(item)).await?;
@@ -1178,7 +1210,9 @@ pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
                 .await
                 .map_err(ResolveError::Host)?;
             let (row, _) = maps.get(&key, None).await?;
-            let cached = match row.as_ref().filter(|row| row.config_commit == head) {
+            let cached = match row.as_ref().filter(|row| {
+                row.config_commit == head && Some(&row.config_source) == source.as_ref()
+            }) {
                 Some(row) => blobs
                     .get(&row.config_sha256)
                     .await
@@ -1208,14 +1242,19 @@ pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
         }
     };
     let sha256 = entry_sha256(&entry);
-    let (moves, standing) = standing(row.as_ref(), &sha256, &commit, at, R::READ_POINT);
+    // The mapping loaded, so the record names the tracker.
+    let source = source
+        .ok_or_else(|| ResolveError::Config(format!("the project has no tracker {tracker}")))?;
+    let (moves, standing) = standing(row.as_ref(), &sha256, &source, &commit, at, R::READ_POINT);
     if moves {
-        maps.track_config(&key, &sha256, &commit, at).await?;
+        maps.track_config(&key, &sha256, &source, &commit, at)
+            .await?;
     }
     Ok(Some(Resolved {
         key,
         map,
         sha256,
+        source,
         commit,
         at,
         standing,
@@ -1319,18 +1358,41 @@ async fn resolved<R: Role, H: PinHost, B: BlobStore, W>(
     })
 }
 
-/// Checks `observation` against `resolved` and records it, warning of each new finding after
-/// the commit.
+/// The row's revision, read without a lock before the tracker call, for the ordering and
+/// check rules; `None` when the mapping is stale or the row cannot be read, so the observation
+/// is evaluated alone and records nothing. A missing row reads as revision 0.
+async fn revision_before<S: Scale, H, B, W>(
+    context: &FieldMapsContext<'_, H, B, W>,
+    resolved: &Resolved<S>,
+) -> Option<u64> {
+    if resolved.standing == Standing::Stale {
+        return None;
+    }
+    match context.maps.get(&resolved.key, None).await {
+        Ok((row, _)) => Some(row.map_or(0, |row| row.revision)),
+        Err(error) => {
+            tracing::warn!(target: "field_maps", role = resolved.key.role, %error,
+                "the field map row cannot be read; the observation records nothing");
+            None
+        }
+    }
+}
+
+/// Checks `observation` against `resolved` with `revision_read`, the revision read before the
+/// tracker call, and records it, warning of each new finding after the commit. With no revision
+/// read it is evaluated alone and records nothing.
 async fn check<S: Scale, H, B, W: OperatorWarnings>(
     context: &FieldMapsContext<'_, H, B, W>,
     resolved: &Resolved<S>,
     job: &ObservingJob,
     observation: Observation,
+    revision_read: Option<u64>,
     last_good: Option<S>,
 ) -> FieldReading<S> {
-    if resolved.standing == Standing::Stale {
+    let Some(revision_read) = revision_read else {
         let alone = FieldMapRow::fresh(
             resolved.sha256.clone(),
+            resolved.source.clone(),
             resolved.commit.clone(),
             resolved.at,
         );
@@ -1343,28 +1405,6 @@ async fn check<S: Scale, H, B, W: OperatorWarnings>(
             last_good,
         )
         .reading;
-    }
-    let revision_read = match context.maps.get(&resolved.key, None).await {
-        Ok((Some(row), _)) => row.revision,
-        Ok((None, _)) => 0,
-        Err(error) => {
-            tracing::warn!(target: "field_maps", role = resolved.key.role, %error,
-                "the field map row cannot be read; the observation records nothing");
-            let alone = FieldMapRow::fresh(
-                resolved.sha256.clone(),
-                resolved.commit.clone(),
-                resolved.at,
-            );
-            return evaluate(
-                &alone,
-                &resolved.map,
-                &observation,
-                0,
-                resolved.at,
-                last_good,
-            )
-            .reading;
-        }
     };
     let observed = context
         .maps
@@ -1389,7 +1429,8 @@ async fn check<S: Scale, H, B, W: OperatorWarnings>(
 }
 
 /// Reads role `R` on `issue` for `job` of work item `item`: resolves the mapping at the role's
-/// read point, reads the field through `fields`, checks and records the read, and warns of each
+/// read point, reads the row's revision, reads the field through `fields`, checks and records
+/// the read against that revision, and warns of each
 /// new finding after the commit. `None` when the role's entry is absent or `off`.
 ///
 /// It always gives a reading: an unresolved mapping gives [`FieldReading::Unresolved`] with
@@ -1415,11 +1456,22 @@ where
         Ok(None) => return None,
         Err(()) => return Some(FieldReading::Unresolved { last_good }),
     };
+    let revision_read = revision_before(context, &resolved).await;
     let result = fields
         .read_field(issue.clone(), &resolved.map.field_ref())
         .await;
     let observation = Observation::Read { issue, result };
-    Some(check(context, &resolved, job, observation, last_good).await)
+    Some(
+        check(
+            context,
+            &resolved,
+            job,
+            observation,
+            revision_read,
+            last_good,
+        )
+        .await,
+    )
 }
 
 /// Writes `option` of role `R` on `issue` for `job` of work item `item`, `None` clearing the
@@ -1445,6 +1497,7 @@ where
         Ok(None) => return None,
         Err(()) => return Some(FieldReading::Unresolved { last_good: None }),
     };
+    let revision_read = revision_before(context, &resolved).await;
     let result = fields
         .set_field(issue.clone(), &resolved.map.field_ref(), option)
         .await;
@@ -1453,7 +1506,7 @@ where
         option: option.map(str::to_owned),
         result,
     };
-    Some(check(context, &resolved, job, observation, None).await)
+    Some(check(context, &resolved, job, observation, revision_read, None).await)
 }
 
 #[cfg(test)]

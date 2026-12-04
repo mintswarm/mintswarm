@@ -12,7 +12,8 @@
 macro_rules! row_columns {
     () => {
         "f.config_sha256, f.config_commit, f.config_at, f.revision, f.checked_revision, \
-         f.options::text, f.drift::text, f.state, f.checked_at, f.full_checked_at"
+         f.options::text, f.drift::text, f.state, f.checked_at, f.full_checked_at, \
+         f.config_source"
     };
 }
 
@@ -49,17 +50,18 @@ pub(super) const LOCK_ROW: &str = concat!(
     " FOR UPDATE"
 );
 
-/// Tracks the entry `$4` read at commit `$5` at time `$6`: inserts the row, or, when `$6` is no
-/// older than the row's `config_at`, resets it to `unverified` with no drift and no options
-/// under a differing sha256, or moves its commit and time under the same one. Every change
+/// Tracks the entry `$4` read from source `$7` at commit `$5` at time `$6`: inserts the row, or,
+/// when `$6` is no older than the row's `config_at`, resets it to `unverified` with no drift and
+/// no options under a differing sha256, or moves its source, commit and time under the same one. Every change
 /// raises `revision`. Returns the revision when it wrote.
 pub(super) const TRACK_CONFIG: &str = "INSERT INTO mintswarm.field_maps AS f \
-     (project_id, tracker_key, role, config_sha256, config_commit, config_at) \
-     VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::timestamptz) \
+     (project_id, tracker_key, role, config_sha256, config_commit, config_at, config_source) \
+     VALUES ($1::text, $2::text, $3::text, $4::text, $5::text, $6::timestamptz, $7::text) \
      ON CONFLICT (project_id, tracker_key, role) DO UPDATE SET \
      config_sha256 = EXCLUDED.config_sha256, \
      config_commit = EXCLUDED.config_commit, \
      config_at = EXCLUDED.config_at, \
+     config_source = EXCLUDED.config_source, \
      state = CASE WHEN f.config_sha256 = EXCLUDED.config_sha256 THEN f.state \
              ELSE 'unverified' END, \
      drift = CASE WHEN f.config_sha256 = EXCLUDED.config_sha256 THEN f.drift \
@@ -69,7 +71,8 @@ pub(super) const TRACK_CONFIG: &str = "INSERT INTO mintswarm.field_maps AS f \
      revision = f.revision + 1 \
      WHERE EXCLUDED.config_at >= f.config_at \
      AND (f.config_sha256 <> EXCLUDED.config_sha256 \
-          OR f.config_commit <> EXCLUDED.config_commit) \
+          OR f.config_commit <> EXCLUDED.config_commit \
+          OR f.config_source <> EXCLUDED.config_source) \
      RETURNING f.revision";
 
 /// Stamps `checked_at` on a row whose revision is still `$4` and sha256 still `$5`, leaving the

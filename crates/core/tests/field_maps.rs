@@ -1,6 +1,6 @@
 //! The field maps' pure evaluator, without Postgres: fallback scopes, the report identity, both
 //! shapes of an unmapped option, clearing under the ordering rule, the check rule, transport
-//! errors, and the plane listing no field options.
+//! errors, and the plane and the board listing no field options.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,7 +33,12 @@ fn map() -> FieldMap<Size> {
 }
 
 fn row() -> FieldMapRow {
-    FieldMapRow::fresh(SHA.into(), RevId("a".repeat(40)), UNIX_EPOCH)
+    FieldMapRow::fresh(
+        SHA.into(),
+        "o/a::mappings/default".into(),
+        RevId("a".repeat(40)),
+        UNIX_EPOCH,
+    )
 }
 
 fn at(seconds: u64) -> SystemTime {
@@ -357,7 +362,17 @@ fn names(line: &str, word: &str) -> bool {
     })
 }
 
-/// The non-comment lines under `dir` that name a field option lister, as `path:line`.
+/// Whether a non-comment `line` names a field option lister, or imports every name of the
+/// domain's field module, the trait included.
+fn lists_options(line: &str) -> bool {
+    !line.trim_start().starts_with("//")
+        && (["FieldCatalogue", "field_options", "label_options"]
+            .iter()
+            .any(|word| names(line, word))
+            || line.contains("mintswarm_domain::field::*"))
+}
+
+/// The lines under `dir` that [`lists_options`] flags, as `path:line`.
 fn option_listers(dir: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -373,13 +388,7 @@ fn option_listers(dir: &Path) -> Vec<String> {
             }
             let text = std::fs::read_to_string(&path).expect("the source file reads");
             for (number, line) in text.lines().enumerate() {
-                if line.trim_start().starts_with("//") {
-                    continue;
-                }
-                if ["FieldCatalogue", "field_options", "label_options"]
-                    .iter()
-                    .any(|word| names(line, word))
-                {
+                if lists_options(line) {
                     found.push(format!("{}:{}", path.display(), number + 1));
                 }
             }
@@ -388,19 +397,25 @@ fn option_listers(dir: &Path) -> Vec<String> {
     found
 }
 
+/// The plane's code and the board service list no field options, as `#299` Decision 7 rereads
+/// #312's criterion; resolving a field's id by its name stays in the tracker adapter.
 #[test]
 fn no_plane_code_lists_field_options() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let found = option_listers(&src);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let found: Vec<String> = ["crates/core/src", "crates/server/src", "crates/board/src"]
+        .iter()
+        .flat_map(|dir| option_listers(&root.join(dir)))
+        .collect();
     assert!(found.is_empty(), "{found:#?}");
 }
 
 #[test]
 fn the_lister_scan_finds_a_lister() {
-    assert!(names(
-        "use mintswarm_domain::field::FieldCatalogue;",
-        "FieldCatalogue"
+    assert!(lists_options(
+        "use mintswarm_domain::field::FieldCatalogue;"
     ));
-    assert!(!names("GitHubFieldCatalogue::new(", "FieldCatalogue"));
-    assert!(names("client.field_options(&field)", "field_options"));
+    assert!(lists_options("use mintswarm_domain::field::*;"));
+    assert!(lists_options("client.field_options(&field)"));
+    assert!(!lists_options("GitHubFieldCatalogue::new("));
+    assert!(!lists_options("// FieldCatalogue in a comment"));
 }

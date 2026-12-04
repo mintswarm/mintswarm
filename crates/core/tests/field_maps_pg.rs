@@ -16,19 +16,21 @@ use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::field_maps::{
     DriftWarning, FIELD_MAP_DRIFT, FieldMapKey, FieldMapRow, FieldMapsContext, FieldReading,
     MapState, Observation, ObservingJob, OperatorWarnings, PgFieldMaps, Recorded, Standing,
-    ValueSource, observe_write, read_role, resolve,
+    ValueSource, config_source, observe_write, read_role, resolve,
 };
 use mintswarm_core::migrations;
 use mintswarm_core::pins::{PgPins, pin_item};
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_core::testing::project::record;
+use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::testing::tracker::FakeTracker;
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldMap, FieldRead, FieldRef, FieldSource, FieldValue,
 };
-use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId, TrackerKey, WorkItemId};
+use mintswarm_domain::ids::{
+    IssueNumber, JobId, MappingName, ProjectId, RevId, TrackerKey, WorkItemId,
+};
 use mintswarm_domain::job::{Executor, JobKind, WorkItemKind};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::queue::{JobQueue, Kind, NewJob, NewJobScope, NewWorkItem};
@@ -43,6 +45,7 @@ const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HEAD_1: &str = "1111111111111111111111111111111111111111";
 const HEAD_2: &str = "2222222222222222222222222222222222222222";
 const HEAD_3: &str = "3333333333333333333333333333333333333333";
+const SOURCE: &str = "o/a::mappings/default";
 const OTHER_SHA: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n      limits: { files: 10, lines: 500, new_files: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
@@ -234,6 +237,10 @@ impl Env {
         host.put_file("o/a", BASE, ".mintswarm/repositories/o--a.yaml", REPOSITORY);
         host.put_file("o/a", head, "settings.yaml", settings);
         host.put_file("o/a", head, "mappings/default.yaml", mapping);
+    }
+
+    fn source(&self) -> String {
+        config_source(&self.record, &self.tracker_key).expect("the record names the tracker")
     }
 
     fn key(&self) -> FieldMapKey {
@@ -823,12 +830,12 @@ async fn head_resolutions_committed_out_of_order_leave_the_newer_sha() {
     let new_sha = "b".repeat(64);
     let old_sha = "c".repeat(64);
     env.maps
-        .track_config(&key, &new_sha, &RevId(HEAD_2.into()), newer)
+        .track_config(&key, &new_sha, SOURCE, &RevId(HEAD_2.into()), newer)
         .await
         .unwrap();
     let skipped = env
         .maps
-        .track_config(&key, &old_sha, &RevId(HEAD_1.into()), older)
+        .track_config(&key, &old_sha, SOURCE, &RevId(HEAD_1.into()), older)
         .await
         .unwrap();
     assert_eq!(skipped, None);
@@ -837,7 +844,7 @@ async fn head_resolutions_committed_out_of_order_leave_the_newer_sha() {
     // An older reading under the same sha256 moves nothing but is still observed.
     assert_eq!(
         env.maps
-            .track_config(&key, &new_sha, &RevId(HEAD_1.into()), older)
+            .track_config(&key, &new_sha, SOURCE, &RevId(HEAD_1.into()), older)
             .await
             .unwrap(),
         None
@@ -870,7 +877,13 @@ async fn a_reset_between_tracking_and_observing_records_nothing() {
     let row = env.row().await;
     let later = row.config_at + Duration::from_secs(60);
     env.maps
-        .track_config(&env.key(), OTHER_SHA, &RevId(HEAD_2.into()), later)
+        .track_config(
+            &env.key(),
+            OTHER_SHA,
+            &env.source(),
+            &RevId(HEAD_2.into()),
+            later,
+        )
         .await
         .unwrap();
     let reset = env.row().await;
@@ -975,31 +988,58 @@ async fn a_failure_in_flight_across_a_passing_check_records_nothing() {
     let seven = env.enter(7).await;
     env.read(&seven).await;
     let row = env.row().await;
-    assert!(
-        env.maps
-            .check_passed(&env.key(), &row.config_sha256, Default::default())
-            .await
-            .unwrap()
+    // The operator check commits while the tracker call is in flight, and the call then fails.
+    let during = CheckDuring {
+        maps: env.maps.clone(),
+        key: env.key(),
+        sha256: row.config_sha256.clone(),
+        passed: Mutex::new(false),
+    };
+    let reading = env.read_with(&during, &seven).await;
+    assert!(*during.passed.lock().expect("the lock is not poisoned"));
+    assert_eq!(
+        reading,
+        fallback(ValueSource::Default, FieldFinding::FieldMissing)
     );
-    let observed = env
-        .maps
-        .observe(
-            &env.key(),
-            &row.config_sha256,
-            row.revision,
-            &seven.job,
-            &Observation::Read {
-                issue: IssueNumber(7),
-                result: Err(FieldError::Field(FieldFinding::FieldMissing)),
-            },
-            &env.map(),
-            None,
-        )
-        .await;
-    assert_eq!(observed.recorded, Recorded::Nothing);
-    assert_eq!(env.row().await.state, MapState::Ok);
+    let checked = env.row().await;
+    assert_eq!(checked.state, MapState::Ok);
+    assert!(active(&checked).is_empty());
     assert_eq!(env.events().await, 0);
     assert_eq!(env.warnings.count(), 0);
+}
+
+/// A tracker whose read commits a passing operator check, then fails with `field_missing`.
+#[derive(Debug)]
+struct CheckDuring {
+    maps: PgFieldMaps,
+    key: FieldMapKey,
+    sha256: String,
+    passed: Mutex<bool>,
+}
+
+impl Fields for CheckDuring {
+    async fn read_field(
+        &self,
+        _issue: IssueNumber,
+        _field: &FieldRef,
+    ) -> Result<FieldRead, FieldError> {
+        let passed = self
+            .maps
+            .check_passed(&self.key, &self.sha256, Default::default())
+            .await
+            .expect("the check is recorded");
+        *self.passed.lock().expect("the lock is not poisoned") = passed;
+        Err(FieldError::Field(FieldFinding::FieldMissing))
+    }
+
+    async fn set_field(
+        &self,
+        _issue: IssueNumber,
+        _field: &FieldRef,
+        _option: Option<&str>,
+    ) -> Result<(), FieldError> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -1061,4 +1101,69 @@ async fn a_held_row_lock_gives_a_reading_within_the_wait() {
     assert!(active(&env.row().await).is_empty());
     assert_eq!(env.events().await, 0);
     assert_eq!(env.warnings.count(), 0);
+}
+
+/// A context like the environment's, over `record` instead.
+fn context_with<'a>(
+    env: &'a Env,
+    record: &'a ProjectRecord,
+) -> FieldMapsContext<'a, FakeHost, PgBlobs, Recording> {
+    FieldMapsContext {
+        record,
+        ..env.context()
+    }
+}
+
+/// Reads the head-read role on the entered issue with the project record `record`.
+async fn read_head_with(
+    env: &Env,
+    entered: &Entered,
+    record: &ProjectRecord,
+) -> Option<FieldReading<Size>> {
+    read_role::<HeadSize, _, _, _, _>(
+        &context_with(env, record),
+        &env.tracker,
+        &entered.job,
+        &entered.item,
+        entered.job.issue.clone(),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_repointed_or_removed_tracker_bypasses_the_head_cache() {
+    let env = Env::new().await;
+    let seven = env.enter(7).await;
+    resolve_head(&env, &seven.item).await;
+    let cached = env.row().await;
+    assert_eq!(cached.config_source, env.source());
+    // The record points the tracker at another mapping at the same head.
+    env.host
+        .put_file("o/a", HEAD_1, "mappings/other.yaml", &mapping("Size", ""));
+    let mut repointed = parts(PROJECT, &[("o/a", "main")], "o/a");
+    repointed.trackers[0].mapping = MappingName::new("other").expect("a mapping name");
+    let repointed = ProjectRecord::new(repointed).expect("a valid record");
+    let read = |record| read_head_with(&env, &seven, record);
+    let calls = env.host.calls();
+    assert_eq!(read(&repointed).await, Some(FieldReading::Unset));
+    assert!(env.host.calls() > calls + 1, "the cache is bypassed");
+    let moved = env.row().await;
+    assert_eq!(moved.config_commit, cached.config_commit);
+    assert_eq!(
+        moved.config_source,
+        config_source(&repointed, &env.tracker_key).expect("the record names the tracker")
+    );
+    assert_ne!(moved.config_sha256, cached.config_sha256);
+    // The record no longer names the tracker at all: no cache, and the read is unresolved.
+    let mut removed = parts(PROJECT, &[("o/a", "main")], "o/a");
+    let other = TrackerKey::new("other").expect("a tracker key");
+    removed.trackers[0].tracker_key = other.clone();
+    removed.decision_tracker = other;
+    let removed = ProjectRecord::new(removed).expect("a valid record");
+    assert_eq!(
+        read(&removed).await,
+        Some(FieldReading::Unresolved { last_good: None })
+    );
+    assert_eq!(env.row().await, moved);
 }

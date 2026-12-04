@@ -93,6 +93,7 @@ fn row_of(row: &Row) -> Result<Option<FieldMapRow>, PgFieldMapsError> {
         state: MapState::parse(&state).ok_or_else(|| DecodeError(format!("state {state:?}")))?,
         checked_at: row.try_get(8).map_err(pg)?,
         full_checked_at: row.try_get(9).map_err(pg)?,
+        config_source: row.try_get(10).map_err(pg)?,
     }))
 }
 
@@ -177,7 +178,7 @@ impl PgFieldMaps {
             )
             .await
             .map_err(pg)?;
-        let pinned_at: Option<SystemTime> = row.try_get(10).map_err(pg)?;
+        let pinned_at: Option<SystemTime> = row.try_get(11).map_err(pg)?;
         Ok((row_of(&row)?, pinned_at))
     }
 
@@ -198,26 +199,28 @@ impl PgFieldMaps {
         Ok(tx)
     }
 
-    /// Tracks the entry with `sha256` read at `commit` at time `at`, in one upsert that checks
-    /// the age again under the row's lock: inserts the row, resets it silently under a differing
-    /// sha256, or moves its commit and time under the same one, only when `at` is no older than
+    /// Tracks the entry with `sha256` read from `source` at `commit` at time `at`, in one upsert
+    /// that checks the age again under the row's lock: inserts the row, resets it silently under
+    /// a differing sha256, or moves its source, commit and time under the same one, only when `at` is no older than
     /// the row's `config_at`. Returns the new revision when it wrote.
     pub async fn track_config(
         &self,
         key: &FieldMapKey,
         sha256: &str,
+        source: &str,
         commit: &RevId,
         at: SystemTime,
     ) -> Result<Option<u64>, PgFieldMapsError> {
         let mut client = self.pool.get().await.map_err(PgFieldMapsError::Pool)?;
         let tx = self.begin(&mut client).await?;
-        let params: [&(dyn ToSql + Sync); 6] = [
+        let params: [&(dyn ToSql + Sync); 7] = [
             &key.project.0,
             &key.tracker.as_str(),
             &key.role,
             &sha256,
             &commit.0,
             &at,
+            &source,
         ];
         let written = tx.query_opt(sql::TRACK_CONFIG, &params).await.map_err(pg)?;
         tx.commit().await.map_err(pg)?;
@@ -227,7 +230,7 @@ impl PgFieldMaps {
     }
 
     /// Records `observation` by `job`, evaluated against `map` under the entry `sha256`, with
-    /// `revision_read` the row's revision read after the tracker call, and gives the reading,
+    /// `revision_read` the row's revision read before the tracker call, and gives the reading,
     /// `last_good` given back after a transport error.
     ///
     /// The row is read again without a lock and the observation evaluated against it. Nothing is
@@ -259,7 +262,12 @@ impl PgFieldMaps {
             // Evaluated for the reading only; its stamps are never stored.
             evaluate(row, map, observation, revision_read, UNIX_EPOCH, last_good).reading
         };
-        let fresh = FieldMapRow::fresh(sha256.to_owned(), RevId(String::new()), UNIX_EPOCH);
+        let fresh = FieldMapRow::fresh(
+            sha256.to_owned(),
+            String::new(),
+            RevId(String::new()),
+            UNIX_EPOCH,
+        );
         let row = match self.get(key, None).await {
             Ok((Some(row), _)) if row.config_sha256 == sha256 => row,
             Ok(_) => return nothing(alone(&fresh)),
