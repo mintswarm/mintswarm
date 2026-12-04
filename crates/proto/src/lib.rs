@@ -407,6 +407,10 @@ fn element_path(
     None
 }
 
+pub mod link;
+
+pub use link::PlaneLink;
+
 pub mod otlp;
 
 pub mod schema;
