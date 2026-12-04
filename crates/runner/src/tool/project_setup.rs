@@ -2,6 +2,7 @@
 //! a commit of their own checkout: `tool field`, `tool commit` and the floor tools (`tool
 //! plan-floor`, `tool plan-decision`, `tool decomposition-floor` and `tool landing-floor`), which
 //! take the path of the config's source document from it ([`config_source`]).
+//! The `base-config` step of ship and address takes its source document from [`single_source`].
 //!
 //! The record comes from the setup file ([`SETUP_FILE`]) in the checkout, through
 //! [`load_project_setup`] and [`ProjectDraft::into_record`](mintswarm_domain::project::ProjectDraft::into_record).
@@ -171,7 +172,7 @@ fn fallback(path: &str) -> String {
 
 /// The path of the one distinct source among `sources`, the same path with the same sha256 in
 /// each; refused, naming every distinct path in order, when there are several or none.
-fn single_source(sources: &[DocumentSource]) -> Result<String, String> {
+pub(crate) fn single_source(sources: &[DocumentSource]) -> Result<String, String> {
     let mut distinct: Vec<&DocumentSource> = Vec::new();
     for source in sources {
         if !distinct
@@ -189,8 +190,8 @@ fn single_source(sources: &[DocumentSource]) -> Result<String, String> {
                 .map(|source| String::from_utf8_lossy(&source.path.0).into_owned())
                 .collect();
             Err(format!(
-                "the repository config is built from {} source documents ({}), and the floors \
-                 bind one",
+                "the repository config is built from {} source documents ({}), and one is \
+                 required",
                 distinct.len(),
                 paths.join(", ")
             ))
