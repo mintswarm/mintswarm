@@ -16,6 +16,7 @@ No plane code reads a role yet: the size writes and read-back ([#314](https://gi
 One `field_maps` row per (`project_id`, `tracker_key`, `role`):
 
 - `config_sha256`: the sha256 of the canonical form of the role's `fields.<role>` entry in the tracker's mapping, its JSON with every object's keys sorted, so a change elsewhere in the mapping does not touch it;
+- `config_source`: what the project record decided about where the entry is read when it was last read: the settings location's repository and path and the mapping name the tracker names;
 - `config_commit` and `config_at`: the settings commit the entry was last read at, and the time of that read point;
 - `options`: each option name with the last option id a read observed;
 - `drift`: the drift entries reported under `config_sha256`, as a JSON array;
@@ -31,7 +32,7 @@ The only foreign key is to `projects`, `ON DELETE CASCADE`. Reconcile replaces a
 A role's read point is fixed in code ([`ReadPoint`](../../crates/domain/src/role.rs)). `resolve` reads the role's entry there through `load_tracker_mapping`:
 
 - **`PinnedBase`**, as `size`: at the work item's pinned settings commit, through `PinnedLocations`, a location reader over the item's `job_config` rows and the blob store. A path at the pinned commit maps to its row's sha256 and the sha256 to its bytes, with no host call. A path pinning did not read reads as absent, and so does one it read and found missing; a tracker or mapping the project record gained after the pin is therefore refused, and the reading is unresolved. A row whose blob is missing is a resolve error. The read point's time is the item's `pinned_at`.
-- **`WorkHead`**: at the head of the settings location. The plane's clock is read first, then the head. When the row's `config_commit` is that head, the entry comes from the blob store under the row's `config_sha256`; otherwise it is read through the hosting integration, and its canonical bytes, exactly the bytes hashed, are put in the blob store. The read point's time is that clock reading.
+- **`WorkHead`**: at the head of the settings location. The plane's clock is read first, then the head. When the row's `config_commit` is that head and its `config_source` is what the project record decides now, the entry comes from the blob store under the row's `config_sha256`, so a tracker the record points at another mapping, or no longer names, is read again at the same head; otherwise it is read through the hosting integration, and its canonical bytes, exactly the bytes hashed, are put in the blob store. The read point's time is that clock reading.
 
 An absent or `off` entry gives no reading.
 
@@ -39,7 +40,7 @@ An absent or `off` entry gives no reading.
 
 The row is read without a lock; for a `PinnedBase` item the same statement reads its `pinned_at`. Then, by the sha-then-age rules:
 
-- **Under the row's sha256**, a read is observed whatever its age. `PinnedBase` writes nothing. A `WorkHead` read of another commit moves `config_commit` and `config_at` forward only when its time is no older than `config_at`.
+- **Under the row's sha256**, a read is observed whatever its age. `PinnedBase` writes nothing. A `WorkHead` read of another commit or source moves `config_commit`, `config_source` and `config_at` forward only when its time is no older than `config_at`.
 - **Under another sha256, no older than `config_at`**, the row is reset silently: `unverified`, no drift and no options, with no event and no warning. The read is then observed against the new row.
 - **Under another sha256, older than `config_at`**, the read comes from a stale mapping. It is evaluated for that read alone, records nothing and sends no write, so a stale mapping never resets the row.
 - **With no row**, the row is inserted.
@@ -79,10 +80,10 @@ The nameless `option_unmapped` lists each issue it holds a fallback for, with th
 - An issue that reads cleanly leaves the nameless entries and clears its `labels_conflict`.
 - A passing operator check clears every mapping finding, sets `ok`, `full_checked_at` and `options`, and sets `checked_revision` to the raised revision; a config change resets the row.
 
-Two rules order an observation against newer state:
+Two rules order an observation against newer state. `read_role` and `observe_write` read the row's revision once, without a lock, before they call the tracker, and the observation is judged against that revision read:
 
-- **The ordering rule.** A success clears an entry, or an issue's place in one, only when its `since_revision` is at or below the revision the observation read after its tracker call. Anything added or revived after that read stays.
-- **The check rule.** An observation whose revision read is below `checked_revision` started before the last operator check passed, and records nothing.
+- **The ordering rule.** A success clears an entry, or an issue's place in one, only when its `since_revision` is at or below the revision read. Anything added or revived after that read may have been found by a tracker call that answered after this one, so it stays.
+- **The check rule.** An observation whose revision read is below `checked_revision` read it before the last operator check committed, so its tracker call may have overlapped the check, and it records nothing.
 
 ## Writes and locks
 
@@ -102,4 +103,4 @@ Every write sets the transaction's `lock_timeout` to `FIELD_MAPS_LOCK_WAIT`, one
 
 A recording failure gives the reading evaluated against the unlocked row. Both failures are logged with `tracing::warn!` and record nothing. Nothing is written to the tracker when the mapping cannot be resolved.
 
-The plane never lists a field's options: no plane code names the `FieldCatalogue` trait, `field_options` or `label_options`, and a test over `crates/core/src` and `crates/server/src` checks it. Resolving a field's id by its name stays in the tracker adapter.
+The plane never lists a field's options: no plane code names the `FieldCatalogue` trait, `field_options` or `label_options`, or imports `mintswarm_domain::field::*`, and one test in `crates/core/tests/field_maps.rs` checks it over `crates/core/src`, `crates/server/src` and `crates/board/src`. Resolving a field's id by its name stays in the tracker adapter.
