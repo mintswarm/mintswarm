@@ -36,7 +36,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1675,20 +1674,6 @@ impl FakeRunner {
     pub fn with_log<T>(&self, read: impl FnOnce(&[LogEntry]) -> T) -> T {
         read(&self.lock().log)
     }
-}
-
-/// Runs `future` for at most [`ANSWER_TIMEOUT`].
-///
-/// # Errors
-///
-/// Returns [`RunnerError::Timeout`] naming `what` when it takes longer.
-pub async fn within<T>(
-    what: &'static str,
-    future: impl Future<Output = T>,
-) -> Result<T, RunnerError> {
-    tokio::time::timeout(ANSWER_TIMEOUT, future)
-        .await
-        .map_err(|_| RunnerError::Timeout(what))
 }
 
 #[cfg(test)]
