@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use mintswarm_config::RepoConfig;
 use mintswarm_domain::field::LabelPattern;
 use mintswarm_domain::records::Band;
 use serde::{Deserialize, Serialize};
@@ -126,12 +127,18 @@ pub struct View {
     pub label: String,
 }
 
-/// The rule's view of the config `bytes` at the base, read from the source document at `path`.
+/// The rule's view of the config `bytes` at the base, read from the source document at `path`:
+/// [`view_of`] the config [`load`] loads from them.
+pub fn view(path: &str, bytes: &[u8]) -> Result<View, Error> {
+    view_of(&load(path, bytes).map_err(Error::Config)?)
+}
+
+/// The rule's view of a loaded repository `config`, such as a repository view's, which holds the
+/// mapping of the repository's tracker under `tracker`.
 ///
 /// The pattern is `tracker.components.label` when `tracker.components.source` is `labels`, and
 /// [`FIELD_COMPONENT_LABEL`] when it is `field` or absent.
-pub fn view(path: &str, bytes: &[u8]) -> Result<View, Error> {
-    let config = load(path, bytes).map_err(Error::Config)?;
+pub fn view_of(config: &RepoConfig) -> Result<View, Error> {
     let value = config.value();
     let (paths, shared) = layout(value);
     let block = value.get("tracker").and_then(|t| t.get("components"));
