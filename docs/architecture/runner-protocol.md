@@ -152,7 +152,7 @@ Acknowledgement (design §8.3):
 
 On the plane, `RunnerLink::ingest(runner, outbox_epoch, events)` in `crates/core/src/runner_link/ingest.rs` serves observers, and `RunnerLink::put_blob(runner, sha256, bytes)` stores the bytes an item names through the blob store, which checks them against the sha256 and the size limit:
 
-- Ingest refuses an unregistered or revoked runner, and one whose last `Hello` was not in observe mode (`NotObserving`), before it stores anything.
+- Ingest refuses an unregistered or revoked runner, and one whose last `Hello` was not in observe mode (`NotObserving`), before it stores anything. Each event's transaction locks the runner's row `FOR SHARE` first, so a revocation that commits during the call stops ingest at the next event, which is reported as failed with `EventError::Revoked` beside the committed watermark.
 - Each `ObservedEvent` carries its seq, time, the runner's job id, its attempt and lease epoch as given, the body case's name and bytes, every sha256 it names (a `RecordPut`'s or `ArtefactPut`'s, or each `CheckpointFile` of an `AttemptSuspended`), and for a `RecordPut` its kind and version. The transport fills the digests.
 - Ingest takes the events in order, one READ COMMITTED transaction each: a `RecordPut`'s row in `records`, then the event in the [job log](job-log.md#subjects), committed together. A replayed position stores nothing again.
 - It stops at the first item that names a blob the plane lacks and answers `NeedBlobs` with that seq and every missing digest; nothing is stored for that seq or after it. It stops at a malformed digest, and at an event whose transaction fails, reporting the seq and its error.
