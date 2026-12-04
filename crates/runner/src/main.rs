@@ -23,9 +23,9 @@ use mintswarm_runner::tool::landing_facts;
 use mintswarm_runner::tool::landing_floor;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
-    address, artefact, check, commit, decomposition_floor, fact, gate_launch, gate_paths,
-    gate_select, glossary, guideline_pack, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push,
-    readiness, render_agents, run_gates, save_output, ship, size,
+    address, artefact, check, commit, decomposition_floor, fact, frontmatter, gate_launch,
+    gate_paths, gate_select, glossary, guideline_pack, msw_vcs, plan_decision, plan_floor, pr,
+    pr_labels, push, readiness, render_agents, run_gates, save_output, ship, size,
 };
 
 /// The mintswarm runner
@@ -400,6 +400,18 @@ enum Tool {
     )]
     Size {
         /// `analysis PATH | plan PATH`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print a stage artefact's frontmatter as JSON (show), or render one of its data keys as
+    /// markdown (render)
+    #[command(
+        name = "frontmatter",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool frontmatter show PATH | mintswarm-runner tool frontmatter render PATH --key KEY"
+    )]
+    Frontmatter {
+        /// `show PATH | render PATH --key KEY`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -799,6 +811,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Size { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             size::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Frontmatter { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            frontmatter::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),

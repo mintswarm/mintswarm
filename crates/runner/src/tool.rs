@@ -98,6 +98,11 @@
 //! phase, turn and tool-call spans, over [`mintswarm_rules::run_facts`]. Both are checked by
 //! `rust-test` rather than a self-test.
 //!
+//! [`frontmatter`] has no Python counterpart: `show` prints a stage artefact's frontmatter as JSON
+//! once it reads as its kind's, and `render --key` prints a data key as markdown for people,
+//! both over [`mintswarm_rules::frontmatter`], whose renderer table it passes the key to. It is
+//! checked by `rust-test` rather than a self-test.
+//!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output`,
 //! [`render_agents`] and [`step_record`] write through. [`step_record`] is the composites' driver
 //! over an ordered list of named steps, whose record of completed steps lets a rerun resume after
@@ -115,6 +120,7 @@ pub mod decomposition_floor;
 pub mod dependencies;
 pub mod fact;
 pub mod field;
+pub mod frontmatter;
 pub mod gate_launch;
 pub mod gate_paths;
 pub mod gate_select;
