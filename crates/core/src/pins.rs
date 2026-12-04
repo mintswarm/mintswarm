@@ -402,7 +402,9 @@ fn config_rows(config: &ProjectConfig, pins: &Pins) -> Vec<ConfigRow> {
 /// 1. the head of every code repository's work branch, its base;
 /// 2. each location's commit: its repository's base when it is in tree
 ///    ([`ProjectRecord::in_tree`]), and the head of its ref otherwise;
-/// 3. [`load_project_config`] at both commits;
+/// 3. [`load_project_config`] at both commits, with no App slug pairs: the pin records the
+///    documents as read, and actions a `config.yaml` split names by slug stay unmapped, for
+///    [`ProjectConfig::actions`] to name when they are read;
 /// 4. one row per document and per single or stage file, with no sha256 for an absent file;
 /// 5. a [`BlobStore::put`] for every distinct sha256 read.
 pub async fn pin_item<H: PinHost, B: BlobStore>(
@@ -443,7 +445,7 @@ pub async fn pin_item<H: PinHost, B: BlobStore>(
         .await?,
     };
     let reads = HostedLocations::new(host);
-    let config = load_project_config(&reads, record, &pins)
+    let config = load_project_config(&reads, record, &pins, None)
         .await
         .map_err(PinError::Config)?;
     let rows = config_rows(&config, &pins);
