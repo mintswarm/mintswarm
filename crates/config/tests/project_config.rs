@@ -2,7 +2,8 @@
 //! refusals, unique component names, required and optional documents, the sources recorded, the
 //! tracker mappings each tracker names, read once per name at the pinned settings commit, and
 //! the transitional path that splits today's `config.yaml`, checked against the documents built
-//! from it.
+//! from it. Also `trust.yaml`, the actions of `settings.yaml` and the repository settings
+//! documents, which name App roles, and the slug-to-role pairs of the transitional split.
 
 #![cfg(test)]
 
@@ -13,16 +14,18 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
 use mintswarm_config::{
-    Document, DocumentKind, LocationKind, LocationReader, MappingDocument, Pins, ProjectConfig,
-    ProjectConfigError, RECORD_HOMES, REQUIRED_OPTIONS, STAGES_FILE, TENETS_FILE, leaf_paths,
-    load_project_config, load_project_setup, load_tracker_mapping, normalise, parse_yaml, split,
+    Action, Document, DocumentKind, HomeError, IntakeTrust, LocationKind, LocationReader,
+    MappingDocument, People, Pins, ProjectConfig, ProjectConfigError, RECORD_HOMES,
+    REQUIRED_OPTIONS, RoleActionTable, STAGES_FILE, TENETS_FILE, TrustPermission, UnmappedApp,
+    leaf_paths, load_project_config, load_project_setup, load_repo_config, load_tracker_mapping,
+    normalise, parse_yaml, split,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
-use mintswarm_domain::project::{Location, ProjectRecord};
+use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
 use mintswarm_domain::vcs::RepoPath;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 /// Today's `.mintswarm/config.yaml`, as the conformance snapshot holds it.
 const CONFIG_YAML: &str = include_str!("conformance/repo-config.yaml");
@@ -202,7 +205,32 @@ fn load_mapping(
 }
 
 fn load(reader: &FakeReader, project: &ProjectRecord) -> Result<ProjectConfig, ProjectConfigError> {
-    block_on(load_project_config(reader, project, &pins()))
+    load_with(reader, project, None)
+}
+
+fn load_with(
+    reader: &FakeReader,
+    project: &ProjectRecord,
+    apps: Option<&[(String, AppRole)]>,
+) -> Result<ProjectConfig, ProjectConfigError> {
+    block_on(load_project_config(reader, project, &pins(), apps))
+}
+
+/// The App slug the base config trusts to merge.
+const KEEPER_SLUG: &str = "mintswarm-dev-keeper";
+
+/// The pair the plane passes for the base config: its keeper's slug, mapped to `keeper`.
+fn keeper_pairs() -> Vec<(String, AppRole)> {
+    vec![(KEEPER_SLUG.to_owned(), AppRole::Keeper)]
+}
+
+/// Pairs that omit the base config's keeper slug.
+fn other_pairs() -> Vec<(String, AppRole)> {
+    vec![("other-app".to_owned(), AppRole::Keeper)]
+}
+
+fn repo_key(key: &str) -> RepoKey {
+    RepoKey::new(key).expect("a repo key")
 }
 
 #[test]
@@ -404,10 +432,12 @@ fn null_stage_block_splits_and_assembles() {
         .and_then(Value::as_object_mut)
         .expect("a pipeline")
         .insert("analyse".to_owned(), Value::Null);
-    let parts = split(&Value::Object(with_null)).expect("the config splits");
+    let parts = split(&Value::Object(with_null), None).expect("the config splits");
     for kind in DocumentKind::ALL {
         assert!(
-            parts.document(kind).pointer("/pipeline/analyse").is_none(),
+            parts
+                .document(kind)
+                .is_none_or(|document| document.pointer("/pipeline/analyse").is_none()),
             "{kind} holds pipeline.analyse"
         );
     }
@@ -423,7 +453,7 @@ fn null_stage_block_splits_and_assembles() {
 fn empty_component_is_declared() {
     let project = one_repo();
     let repository = "components:\n  api: {}\n";
-    let documents_split = split(&parse_yaml(repository).expect("YAML")).expect("it splits");
+    let documents_split = split(&parse_yaml(repository).expect("YAML"), None).expect("it splits");
     assert_eq!(
         documents_split.repository.pointer("/components/api"),
         Some(&Value::Object(Map::new()))
@@ -484,6 +514,8 @@ fn deep_merge(into: &mut Value, from: &Value) {
 #[test]
 fn transitional_config_matches_split_documents() {
     let project = one_repo();
+    let pairs = keeper_pairs();
+    let a = repo_key("a");
 
     // Through the transitional path.
     let mut transitional = FakeReader::default();
@@ -494,12 +526,17 @@ fn transitional_config_matches_split_documents() {
         CONFIG_YAML,
     );
     transitional.put(project.settings(), SETTINGS_PIN, "config.yaml", CONFIG_YAML);
-    let from_config = load(&transitional, &project).expect("config.yaml loads");
+    let from_config = load_with(&transitional, &project, Some(&pairs)).expect("config.yaml loads");
 
     // Through the documents built from it.
     let file = parse_yaml(CONFIG_YAML).expect("the config is YAML");
-    let documents = split(&file).expect("the config splits");
-    let text = |kind| serde_json::to_string_pretty(documents.document(kind)).expect("JSON");
+    let documents = split(&file, Some(&pairs)).expect("the config splits");
+    let text = |kind| {
+        let document = documents
+            .document(kind)
+            .expect("the split yields the document");
+        serde_json::to_string_pretty(&document).expect("JSON")
+    };
     let mut ordinary = FakeReader::default();
     ordinary.put(
         project.definitions(),
@@ -524,6 +561,18 @@ fn transitional_config_matches_split_documents() {
         SETTINGS_PIN,
         "mappings/default.yaml",
         &text(DocumentKind::Mapping),
+    );
+    ordinary.put(
+        project.settings(),
+        SETTINGS_PIN,
+        "trust.yaml",
+        &text(DocumentKind::Trust),
+    );
+    ordinary.put(
+        project.settings(),
+        SETTINGS_PIN,
+        "repository-settings/a.yaml",
+        &text(DocumentKind::RepositorySettings),
     );
     let from_documents = load(&ordinary, &project).expect("the documents load");
 
@@ -560,8 +609,32 @@ fn transitional_config_matches_split_documents() {
         mapping_of(&from_config, "issues").typed(),
         mapping_of(&from_documents, "issues").typed()
     );
+    let trust = |config: &ProjectConfig| config.trust().expect("trust.yaml").clone();
+    assert_eq!(trust(&from_config).value(), trust(&from_documents).value());
+    assert_eq!(trust(&from_config).typed(), trust(&from_documents).typed());
+    assert_eq!(from_config.intake_trust(), from_documents.intake_trust());
+    let repository_settings = |config: &ProjectConfig| {
+        config
+            .repository_settings(&a)
+            .expect("the repository settings document")
+            .clone()
+    };
+    assert_eq!(
+        repository_settings(&from_config).value(),
+        repository_settings(&from_documents).value()
+    );
+    assert_eq!(
+        repository_settings(&from_config).typed(),
+        repository_settings(&from_documents).typed()
+    );
+    assert_eq!(from_config.actions(), from_documents.actions());
+    assert_eq!(
+        from_config.repository_actions(&a),
+        from_documents.repository_actions(&a)
+    );
 
-    // Nothing is dropped or duplicated, but the keys homed in the project record.
+    // Nothing is dropped or duplicated, but the keys homed in the project record; the actions,
+    // whose slugs become roles, are compared on their own below.
     let mapping = mapping_of(&from_documents, "issues").value().clone();
     let values = [
         (
@@ -577,6 +650,11 @@ fn transitional_config_matches_split_documents() {
             from_documents.settings().value().clone(),
         ),
         (DocumentKind::Mapping, mapping.clone()),
+        (DocumentKind::Trust, trust(&from_documents).value().clone()),
+        (
+            DocumentKind::RepositorySettings,
+            repository_settings(&from_documents).value().clone(),
+        ),
     ];
     let mut seen = BTreeSet::new();
     for (kind, value) in &values {
@@ -585,17 +663,33 @@ fn transitional_config_matches_split_documents() {
         }
     }
     assert!(seen.contains("tracker.kinds"));
+    assert!(seen.contains("tracker.ingest"));
+    assert!(seen.contains("tracker.actions"));
+    assert!(seen.contains("actions"));
     let mut merged = Value::Object(Map::new());
     for (kind, value) in &values {
         let value = match kind {
-            DocumentKind::Mapping => {
+            DocumentKind::RepositorySettings => continue,
+            DocumentKind::Mapping | DocumentKind::Trust => {
                 Value::Object(Map::from_iter([("tracker".to_owned(), value.clone())]))
+            }
+            DocumentKind::Settings => {
+                let mut settings = normalise(value);
+                if let Value::Object(map) = &mut settings {
+                    map.remove("actions");
+                }
+                settings
             }
             _ => normalise(value),
         };
         deep_merge(&mut merged, &value);
     }
     let mut expected = normalise(&file);
+    let legacy_actions = expected
+        .pointer_mut("/tracker")
+        .and_then(Value::as_object_mut)
+        .and_then(|tracker| tracker.remove("actions"))
+        .expect("config.yaml has tracker.actions");
     for path in RECORD_HOMES {
         let keys: Vec<&str> = path.split('.').collect();
         let (last, parents) = keys.split_last().expect("a key path");
@@ -607,6 +701,32 @@ fn transitional_config_matches_split_documents() {
         assert!(parent.remove(*last).is_some(), "{path} is in config.yaml");
     }
     assert_eq!(merged, expected);
+
+    // Each legacy row is in its action's home, with its App slugs as roles.
+    let project_actions = from_documents
+        .settings()
+        .value()
+        .get("actions")
+        .expect("settings.yaml actions");
+    let repository_actions = repository_settings(&from_documents)
+        .value()
+        .get("actions")
+        .cloned()
+        .expect("the repository settings actions");
+    for action in Action::ALL {
+        let name = action.as_str();
+        let mut row = legacy_actions.get(name).cloned().expect("a legacy row");
+        if action == Action::Merge {
+            assert_eq!(row["apps"], json!([KEEPER_SLUG]));
+            row["apps"] = json!(["keeper"]);
+        }
+        let (home, other) = match action.home() {
+            DocumentKind::Settings => (project_actions, &repository_actions),
+            _ => (&repository_actions, project_actions),
+        };
+        assert_eq!(home.get(name), Some(&row), "{name}");
+        assert_eq!(other.get(name), None, "{name}");
+    }
 }
 
 /// A reader with `definitions.yaml`, the repository file `a` and `settings.yaml` of `project`,
@@ -692,9 +812,9 @@ fn mapping_refuses_keys_homed_elsewhere() {
     );
     assert!(error.to_string().contains("the project record"), "{error}");
 
-    for (text, key) in [
-        ("ingest:\n  match: any\n", "ingest"),
-        ("actions: {}\n", "actions"),
+    for (text, key, expected_home) in [
+        ("ingest:\n  match: any\n", "ingest", DocumentKind::Trust),
+        ("actions: {}\n", "actions", DocumentKind::RepositorySettings),
     ] {
         let reader = with_mappings(&project, &[("default", text)]);
         let error = load(&reader, &project).expect_err("a misplaced key is refused");
@@ -710,20 +830,19 @@ fn mapping_refuses_keys_homed_elsewhere() {
         };
         assert_eq!(document, "mappings/default.yaml");
         assert_eq!(found_key, key);
-        assert_eq!(*home, DocumentKind::Settings);
-        assert_eq!(home_key, &format!("tracker.{key}"));
+        assert_eq!(*home, expected_home);
+        assert_eq!(home_key, key);
         let message = error.to_string();
-        assert!(message.contains("its home is settings.yaml"), "{message}");
-        assert!(message.ends_with(&format!("as tracker.{key}")), "{message}");
+        assert!(
+            message.contains(&format!("its home is {expected_home}")),
+            "{message}"
+        );
+        assert!(message.ends_with(&format!("as {key}")), "{message}");
     }
 
     for (text, home, home_key) in [
         ("kinds:\n  source: labels\n", DocumentKind::Mapping, "kinds"),
-        (
-            "ingest:\n  match: any\n",
-            DocumentKind::Settings,
-            "tracker.ingest",
-        ),
+        ("ingest:\n  match: any\n", DocumentKind::Trust, "ingest"),
     ] {
         let settings = format!("{SETTINGS}{text}");
         let reader = documents(&project, &[("a", REPOSITORY)], &settings);
@@ -785,8 +904,8 @@ fn pinned_settings_commit_gives_its_mapping() {
             definitions: RevId(DEFINITIONS_PIN.to_owned()),
             settings: RevId(commit.to_owned()),
         };
-        let config =
-            block_on(load_project_config(&reader, &project, &pins)).expect("the documents load");
+        let config = block_on(load_project_config(&reader, &project, &pins, None))
+            .expect("the documents load");
         let expected = parse_yaml(text).expect("YAML");
         let mapping = mapping_of(&config, "issues");
         assert_eq!(mapping.value(), &expected, "{commit}");
@@ -887,7 +1006,10 @@ fn transitional_split_yields_default_mapping() {
         .collect();
     let expected = Value::Object(expected);
 
-    assert_eq!(split(&file).expect("the config splits").mapping, expected);
+    assert_eq!(
+        split(&file, None).expect("the config splits").mapping,
+        expected
+    );
 
     let project = one_repo();
     let config = load(&config_only(&project), &project).expect("config.yaml loads");
@@ -1015,4 +1137,454 @@ fn entry_points_agree_without_settings() {
     assert_eq!(alone.source(), mapping.source());
     assert_eq!(alone.source().path, RepoPath(b"config.yaml".to_vec()));
     assert_ne!(alone.value(), &parse_yaml(MAPPING).expect("YAML"));
+}
+
+/// A reader with every document of `one_repo`, plus `extra` at the settings pin, each
+/// `(name, text)`.
+fn with_settings_files(project: &ProjectRecord, extra: &[(&str, &str)]) -> FakeReader {
+    let mut reader = documents(project, &[("a", REPOSITORY)], SETTINGS);
+    for (name, text) in extra {
+        reader.put(project.settings(), SETTINGS_PIN, name, text);
+    }
+    reader
+}
+
+/// `error` as a `Document` error: its document, path and message.
+fn document_error(error: &ProjectConfigError) -> (&str, &str, &str) {
+    let ProjectConfigError::Document { document, error } = error else {
+        panic!("not Document: {error}");
+    };
+    (document, error.path(), error.message())
+}
+
+#[test]
+fn trust_permission_is_checked_and_defaults_to_write() {
+    let project = one_repo();
+    for value in ["read", "triage", "owner", "3", "~"] {
+        let trust = format!("ingest:\n  trusted:\n    permission: {value}\n");
+        let reader = with_settings_files(&project, &[("trust.yaml", &trust)]);
+        let error = load(&reader, &project).expect_err("the permission is refused");
+        let (document, path, message) = document_error(&error);
+        assert_eq!(document, "trust.yaml", "{value}");
+        assert_eq!(path, "ingest.trusted.permission", "{value}");
+        assert!(
+            message.starts_with("must be one of write, maintain, admin, none, not "),
+            "{message}"
+        );
+    }
+
+    for (name, permission) in [
+        ("write", TrustPermission::Write),
+        ("maintain", TrustPermission::Maintain),
+        ("admin", TrustPermission::Admin),
+        ("none", TrustPermission::Off),
+    ] {
+        let trust = format!("ingest:\n  trusted:\n    permission: {name}\n");
+        let reader = with_settings_files(&project, &[("trust.yaml", &trust)]);
+        let config = load(&reader, &project).expect("the permission loads");
+        assert_eq!(config.intake_trust().permission, permission, "{name}");
+    }
+
+    let trust = "ingest:\n  trusted:\n    labels: [mintswarm]\n    authors: [zmij]\n";
+    let reader = with_settings_files(&project, &[("trust.yaml", trust)]);
+    let config = load(&reader, &project).expect("trust.yaml loads");
+    assert_eq!(config.intake_trust().permission, TrustPermission::Write);
+    assert_eq!(config.intake_trust().labels, ["mintswarm"]);
+    assert_eq!(
+        config.trust().map(|trust| trust.source().name.as_str()),
+        Some("trust.yaml")
+    );
+
+    // An absent trust.yaml trusts nothing.
+    let config = load(&with_settings_files(&project, &[]), &project).expect("the documents load");
+    assert!(config.trust().is_none());
+    assert_eq!(config.intake_trust(), &IntakeTrust::default());
+}
+
+/// A valid row of `action`, naming no App.
+fn row_of(action: Action) -> &'static str {
+    match action {
+        Action::ApprovePlan | Action::ApproveDesign | Action::ApproveDecomposition => {
+            "{ people: issue_owner, apps: [] }"
+        }
+        Action::ApprovePr => "{ people: codeowners, apps: [] }",
+        Action::Merge => "{ people: none, apps: [] }",
+    }
+}
+
+/// The document an actions block of `kind` is read from, and the reader holding `block` there.
+fn actions_reader(
+    project: &ProjectRecord,
+    kind: DocumentKind,
+    block: &str,
+) -> (&'static str, FakeReader) {
+    let text = format!("actions:\n{block}");
+    match kind {
+        DocumentKind::Settings => {
+            let settings = format!("{SETTINGS}{text}");
+            let reader = documents(project, &[("a", REPOSITORY)], &settings);
+            ("settings.yaml", reader)
+        }
+        _ => (
+            "repository-settings/a.yaml",
+            with_settings_files(project, &[("repository-settings/a.yaml", &text)]),
+        ),
+    }
+}
+
+/// Asserts `error` is `Misplaced` in `document` of kind `found`, at `actions.<name>`, homed in
+/// `home`, and that its text names that home.
+fn assert_action_misplaced(
+    error: &ProjectConfigError,
+    document: &str,
+    found: DocumentKind,
+    name: &str,
+    home: DocumentKind,
+) {
+    let key = format!("actions.{name}");
+    assert_eq!(
+        error,
+        &ProjectConfigError::Misplaced {
+            document: document.to_owned(),
+            found,
+            key: key.clone(),
+            home,
+            home_key: key.clone(),
+        }
+    );
+    let text = error.to_string();
+    assert!(text.contains(&format!("its home is {home}")), "{text}");
+    assert!(text.ends_with(&format!(", as {key}")), "{text}");
+}
+
+#[test]
+fn action_in_the_wrong_document_names_its_home() {
+    let project = one_repo();
+    for action in Action::ALL {
+        let found = match action.home() {
+            DocumentKind::Settings => DocumentKind::RepositorySettings,
+            _ => DocumentKind::Settings,
+        };
+        let name = action.as_str();
+        let (document, reader) =
+            actions_reader(&project, found, &format!("  {name}: {}\n", row_of(action)));
+        let error = load(&reader, &project).expect_err("the action is refused");
+        assert_action_misplaced(&error, document, found, name, action.home());
+    }
+}
+
+#[test]
+fn mixed_actions_block_names_the_first_misplaced_home() {
+    let project = one_repo();
+    // In settings.yaml, the project rows pass and the first misplaced row, in the block's
+    // order, names its home. The block is written in the order it is read in, by key.
+    let block: String = [
+        Action::ApproveDecomposition,
+        Action::ApproveDesign,
+        Action::ApprovePlan,
+        Action::ApprovePr,
+        Action::Merge,
+    ]
+    .iter()
+    .map(|action| format!("  {}: {}\n", action.as_str(), row_of(*action)))
+    .collect();
+    let (document, reader) = actions_reader(&project, DocumentKind::Settings, &block);
+    let error = load(&reader, &project).expect_err("a mixed block is refused");
+    assert_action_misplaced(
+        &error,
+        document,
+        DocumentKind::Settings,
+        "approve_pr",
+        DocumentKind::RepositorySettings,
+    );
+
+    let (document, reader) = actions_reader(&project, DocumentKind::RepositorySettings, &block);
+    let error = load(&reader, &project).expect_err("a mixed block is refused");
+    assert_action_misplaced(
+        &error,
+        document,
+        DocumentKind::RepositorySettings,
+        "approve_decomposition",
+        DocumentKind::Settings,
+    );
+}
+
+#[test]
+fn actions_name_app_roles_not_slugs() {
+    let project = one_repo();
+    let not_a_role = "is not an App role: one of bee, keeper, sign-in";
+    let only_merge = "only merge may name an App, and only keeper";
+    for kind in [DocumentKind::Settings, DocumentKind::RepositorySettings] {
+        for action in Action::ALL
+            .into_iter()
+            .filter(|action| action.home() == kind)
+        {
+            let name = action.as_str();
+            let people = match action {
+                Action::ApprovePr => "codeowners",
+                Action::Merge => "none",
+                _ => "issue_owner",
+            };
+            let mut refused = vec![
+                (format!("[{KEEPER_SLUG}]"), not_a_role, "apps"),
+                ("[bee]".to_owned(), only_merge, "apps"),
+                ("[sign-in]".to_owned(), only_merge, "apps"),
+                ("[keeper, keeper]".to_owned(), "is listed twice", "apps"),
+            ];
+            if action != Action::Merge {
+                refused.push(("[keeper]".to_owned(), only_merge, "apps"));
+            }
+            for (apps, words, key) in refused {
+                let block = format!("  {name}: {{ people: {people}, apps: {apps} }}\n");
+                let (document, reader) = actions_reader(&project, kind, &block);
+                let error = load(&reader, &project).expect_err("the apps are refused");
+                let (found, path, message) = document_error(&error);
+                assert_eq!(found, document, "{name} {apps}");
+                assert_eq!(path, format!("actions.{name}.{key}"), "{name} {apps}");
+                assert!(message.contains(words), "{name} {apps}: {message}");
+            }
+
+            let block = format!("  {name}: {{ apps: [] }}\n");
+            let (_, reader) = actions_reader(&project, kind, &block);
+            let error = load(&reader, &project).expect_err("people is required");
+            let (_, path, message) = document_error(&error);
+            assert_eq!(path, format!("actions.{name}.people"));
+            assert_eq!(message, "is missing");
+        }
+    }
+
+    let block = "  merge: { people: none, apps: [keeper] }\n";
+    let (_, reader) = actions_reader(&project, DocumentKind::RepositorySettings, block);
+    let config = load(&reader, &project).expect("merge may name keeper");
+    let table = config
+        .repository_actions(&repo_key("a"))
+        .expect("mapped actions")
+        .expect("repository a");
+    assert_eq!(table.get(Action::Merge).apps, [AppRole::Keeper]);
+    assert_eq!(table.get(Action::ApprovePr), &Default::default());
+}
+
+#[test]
+fn actions_are_never_read_from_the_repository_file() {
+    let project = one_repo();
+    let merge = "{ people: none, apps: [keeper] }";
+    for (text, key) in [
+        (format!("actions:\n  merge: {merge}\n"), "actions.merge"),
+        (
+            format!("tracker:\n  actions:\n    merge: {merge}\n"),
+            "tracker.actions.merge",
+        ),
+    ] {
+        let repository = format!("{REPOSITORY}{text}");
+        let reader = documents(&project, &[("a", &repository)], SETTINGS);
+        let error = load(&reader, &project).expect_err("actions in the repository file");
+        let ProjectConfigError::Misplaced {
+            document,
+            found,
+            key: found_key,
+            home,
+            home_key,
+        } = &error
+        else {
+            panic!("not Misplaced: {error}");
+        };
+        assert_eq!(document, "repositories/a.yaml");
+        assert_eq!(*found, DocumentKind::Repository);
+        assert_eq!(found_key, key);
+        assert_eq!(*home, DocumentKind::RepositorySettings);
+        assert_eq!(home_key, "actions.merge");
+    }
+
+    let text = format!("actions:\n  merge: {merge}\n");
+    let reader = with_settings_files(&project, &[("repository-settings/a.yaml", &text)]);
+    let config = load(&reader, &project).expect("the documents load");
+    let a = repo_key("a");
+    let table = config
+        .repository_actions(&a)
+        .expect("mapped actions")
+        .expect("repository a");
+    assert_eq!(table.get(Action::Merge).apps, [AppRole::Keeper]);
+    assert_eq!(reader.reads_of("repository-settings/a.yaml"), 1);
+    let document = config.repository_settings(&a).expect("the document");
+    assert_eq!(document.source().name, "repository-settings/a.yaml");
+    assert_eq!(document.source().kind, LocationKind::Settings);
+    assert_eq!(
+        config
+            .repository(&a)
+            .map(|file| file.source().name.as_str()),
+        Some("repositories/a.yaml")
+    );
+
+    // Absent, the document trusts no one; an unknown repository has no actions.
+    let config = load(&with_settings_files(&project, &[]), &project).expect("the documents load");
+    assert_eq!(
+        config.repository_actions(&a),
+        Ok(Some(&RoleActionTable::default()))
+    );
+    assert!(config.repository_settings(&a).is_none());
+    assert_eq!(config.repository_actions(&repo_key("b")), Ok(None));
+    assert_eq!(config.actions(), Ok(&RoleActionTable::default()));
+}
+
+#[test]
+fn base_config_keeps_its_slugs() {
+    let config = load_repo_config(CONFIG_YAML).expect("the base config loads");
+    assert_eq!(config.actions().get(Action::Merge).apps, [KEEPER_SLUG]);
+    let project = one_repo();
+    load(&config_only(&project), &project).expect("config.yaml loads without pairs");
+}
+
+#[test]
+fn transitional_split_maps_slugs_to_roles() {
+    let file = parse_yaml(CONFIG_YAML).expect("the config is YAML");
+    let pairs = keeper_pairs();
+    let documents = split(&file, Some(&pairs)).expect("the config splits");
+    let repository_settings = documents
+        .document(DocumentKind::RepositorySettings)
+        .expect("mapped actions");
+    assert_eq!(
+        repository_settings.pointer("/actions/merge/apps"),
+        Some(&json!(["keeper"]))
+    );
+    let settings = documents
+        .document(DocumentKind::Settings)
+        .expect("settings.yaml");
+    assert_eq!(
+        settings.pointer("/actions/approve_plan/people"),
+        Some(&json!("issue_owner"))
+    );
+    assert!(settings.pointer("/actions/merge").is_none());
+
+    let project = one_repo();
+    let config = load_with(&config_only(&project), &project, Some(&pairs)).expect("it loads");
+    let table = config
+        .repository_actions(&repo_key("a"))
+        .expect("mapped actions")
+        .expect("repository a");
+    assert_eq!(table.get(Action::Merge).apps, [AppRole::Keeper]);
+    assert_eq!(table.get(Action::ApprovePr).people, People::Codeowners);
+    let actions = config.actions().expect("mapped actions");
+    assert_eq!(actions.get(Action::ApprovePlan).people, People::IssueOwner);
+    assert_eq!(actions.get(Action::Merge), &Default::default());
+
+    let other = other_pairs();
+    assert_eq!(
+        split(&file, Some(&other)),
+        Err(HomeError::UnmappedApp {
+            slug: KEEPER_SLUG.to_owned()
+        })
+    );
+    let error =
+        load_with(&config_only(&project), &project, Some(&other)).expect_err("an unmapped slug");
+    assert_eq!(
+        error,
+        ProjectConfigError::UnmappedApp {
+            document: "config.yaml".to_owned(),
+            slug: KEEPER_SLUG.to_owned(),
+        }
+    );
+    assert!(error.to_string().contains(KEEPER_SLUG), "{error}");
+}
+
+#[test]
+fn transitional_split_without_pairs_leaves_actions_unmapped() {
+    let file = parse_yaml(CONFIG_YAML).expect("the config is YAML");
+    let pairs = keeper_pairs();
+    let without = split(&file, None).expect("the config splits");
+    let with = split(&file, Some(&pairs)).expect("the config splits");
+    assert_eq!(without.definitions, with.definitions);
+    assert_eq!(without.repository, with.repository);
+    assert_eq!(without.settings, with.settings);
+    assert_eq!(without.mapping, with.mapping);
+    assert_eq!(without.trust, with.trust);
+    assert!(without.settings.get("actions").is_none());
+    assert_eq!(
+        without.document(DocumentKind::Settings),
+        Some(without.settings.clone())
+    );
+    assert_eq!(without.document(DocumentKind::RepositorySettings), None);
+    assert_eq!(
+        without.actions,
+        Err(UnmappedApp {
+            slug: KEEPER_SLUG.to_owned()
+        })
+    );
+
+    let project = one_repo();
+    let config = load(&config_only(&project), &project).expect("config.yaml loads");
+    let unmapped = ProjectConfigError::UnmappedApp {
+        document: "config.yaml".to_owned(),
+        slug: KEEPER_SLUG.to_owned(),
+    };
+    assert_eq!(config.actions(), Err(unmapped.clone()));
+    assert_eq!(config.repository_actions(&repo_key("a")), Err(unmapped));
+    assert!(config.repository_settings(&repo_key("a")).is_none());
+    assert!(config.trust().is_some());
+
+    // A block that names no slug is mapped without pairs.
+    let no_slug = CONFIG_YAML.replace(&format!("[{KEEPER_SLUG}]"), "[]");
+    let file = parse_yaml(&no_slug).expect("YAML");
+    let documents = split(&file, None).expect("the config splits");
+    assert_eq!(
+        documents
+            .document(DocumentKind::RepositorySettings)
+            .and_then(|document| document.pointer("/actions/merge/apps").cloned()),
+        Some(json!([]))
+    );
+}
+
+#[test]
+fn definitions_split_ignores_pairs() {
+    let project = one_repo();
+    let mut reader = documents(&project, &[], SETTINGS);
+    reader
+        .files
+        .retain(|(repository, _, _), _| repository != "o/a");
+    reader.put(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        "config.yaml",
+        CONFIG_YAML,
+    );
+    let other = other_pairs();
+    let config = load_with(&reader, &project, Some(&other)).expect("the definitions split loads");
+    assert_eq!(
+        config.definitions().source().path,
+        RepoPath(b".mintswarm/config.yaml".to_vec())
+    );
+    assert_eq!(config.actions(), Ok(&RoleActionTable::default()));
+}
+
+#[test]
+fn malformed_legacy_actions_are_refused() {
+    let merge = format!("{{ people: none,        apps: [{KEEPER_SLUG}] }}");
+    assert!(CONFIG_YAML.contains(&merge), "the base merge row");
+    let project = one_repo();
+    for (row, path) in [
+        (
+            format!("{{ people: nobody, apps: [{KEEPER_SLUG}] }}"),
+            "tracker.actions.merge.people",
+        ),
+        (
+            format!("{{ people: none, apps: {KEEPER_SLUG} }}"),
+            "tracker.actions.merge.apps",
+        ),
+    ] {
+        let text = CONFIG_YAML.replace(&merge, &row);
+        let mut reader = FakeReader::default();
+        reader.put(project.definitions(), DEFINITIONS_PIN, "config.yaml", &text);
+        reader.put(project.settings(), SETTINGS_PIN, "config.yaml", &text);
+        let pairs = keeper_pairs();
+        for apps in [None, Some(&pairs[..])] {
+            let error = load_with(&reader, &project, apps).expect_err("the row is refused");
+            let (document, found_path, _) = document_error(&error);
+            assert_eq!(document, "config.yaml", "{row}");
+            assert_eq!(found_path, path, "{row}");
+            let Err(HomeError::Schema(error)) = split(&parse_yaml(&text).expect("YAML"), apps)
+            else {
+                panic!("the split does not refuse {row}");
+            };
+            assert_eq!(error.path(), path);
+        }
+    }
 }

@@ -116,6 +116,7 @@ pub use mintswarm_domain::records::Mode;
 use mintswarm_domain::field::{
     FieldMap, FieldMapError, FieldMapSpec, FieldSource, LabelPattern, OptionSpec, SourceSpec,
 };
+use mintswarm_domain::project::AppRole;
 use mintswarm_domain::queue::{Retries, RetrySettings};
 use mintswarm_domain::role::{Role, RoleDescriptor, roles};
 use mintswarm_domain::tenets::{Conventions, Profile, Settings, Source};
@@ -123,10 +124,12 @@ use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use serde_json::{Map, Value};
 
 use crate::activity::check_activity;
+use crate::homes::{DocumentKind, HomeError};
 use crate::state::{check_options, check_state_section};
 use crate::{
-    Action, ActionTable, ActionTrust, ActivityRule, Error, Path, People, Stage, StateSettings,
-    StatusMode, Trust, TrustMatch, parse_yaml, shlex_split,
+    Action, ActionTable, ActionTrust, ActivityRule, Error, IntakeTrust, Path, People,
+    RoleActionTable, RoleActionTrust, Stage, StateSettings, StatusMode, Trust, TrustMatch,
+    TrustPermission, parse_yaml, shlex_split,
 };
 
 /// `pipeline.gates.summary`: whether an agent summarises gate failures.
@@ -740,7 +743,7 @@ pub fn check_ingest(config: &Value) -> Result<Trust, Error> {
     };
     match tracker.get("ingest") {
         None => Ok(Trust::default()),
-        Some(ingest) => check_ingest_at(ingest, &tracker_path.key("ingest")),
+        Some(ingest) => Ok(check_ingest_at(ingest, &tracker_path.key("ingest"), false)?.legacy()),
     }
 }
 
@@ -1005,7 +1008,7 @@ pub(crate) fn check_tracker(
         check_fields(fields, &path.key("fields"), roles)?;
     }
     let trust = match tracker.get("ingest") {
-        Some(ingest) => check_ingest_at(ingest, &path.key("ingest"))?,
+        Some(ingest) => check_ingest_at(ingest, &path.key("ingest"), false)?.legacy(),
         None => Trust::default(),
     };
     let actions = match tracker.get("actions") {
@@ -1068,20 +1071,47 @@ fn check_kinds(value: &Value, path: &Path) -> Result<Kinds, Error> {
     })
 }
 
-/// `tracker.ingest`, built into a [`Trust`]. A missing `match` reads as `any`.
-fn check_ingest_at(value: &Value, path: &Path) -> Result<Trust, Error> {
+/// An ingest block, built into an [`IntakeTrust`]. A missing `match` reads as `any`.
+/// `trusted.permission` is allowed only when `permission` is true, and then reads as `write`
+/// when absent; otherwise it is an unknown key, and the result's permission is `write` too.
+fn check_ingest_at(value: &Value, path: &Path, permission: bool) -> Result<IntakeTrust, Error> {
     let map = mapping(value, path)?;
     known(map, path, &["trusted", "match"])?;
-    let mut trust = Trust::default();
+    let mut trust = IntakeTrust {
+        permission: TrustPermission::Write,
+        ..IntakeTrust::default()
+    };
     if let Some(trusted) = map.get("trusted") {
         let trusted_path = path.key("trusted");
         let trusted = mapping(trusted, &trusted_path)?;
-        known(trusted, &trusted_path, &["labels", "authors"])?;
+        let keys: &[&str] = if permission {
+            &["labels", "permission", "authors"]
+        } else {
+            &["labels", "authors"]
+        };
+        known(trusted, &trusted_path, keys)?;
         trust.labels = optional_string_list(trusted.get("labels"), &trusted_path.key("labels"))?;
         trust.authors = optional_string_list(trusted.get("authors"), &trusted_path.key("authors"))?
             .into_iter()
             .map(Login)
             .collect();
+        if let Some(value) = trusted.get("permission") {
+            let found = value.as_str().and_then(|name| {
+                TrustPermission::NAMES
+                    .iter()
+                    .find(|(known, _)| *known == name)
+            });
+            trust.permission = match found {
+                Some((_, found)) => *found,
+                None => {
+                    let names = TrustPermission::NAMES.map(|(name, _)| name).join(", ");
+                    return Err(Error::schema(
+                        &trusted_path.key("permission"),
+                        format!("must be one of {names}, not {value}"),
+                    ));
+                }
+            };
+        }
     }
     if let Some(value) = map.get("match") {
         let found = value
@@ -1100,9 +1130,26 @@ fn check_ingest_at(value: &Value, path: &Path) -> Result<Trust, Error> {
     Ok(trust)
 }
 
+impl IntakeTrust {
+    /// The legacy [`Trust`] of an ingest block checked without `permission`.
+    fn legacy(self) -> Trust {
+        Trust {
+            labels: self.labels,
+            authors: self.authors,
+            r#match: self.r#match,
+        }
+    }
+}
+
+/// `ingest` of `trust.yaml`, at `path`, built into an [`IntakeTrust`]: `trusted.permission` is
+/// one of `write`, `maintain`, `admin` and `none`, `write` when absent.
+pub(crate) fn check_intake_trust(value: &Value, path: &Path) -> Result<IntakeTrust, Error> {
+    check_ingest_at(value, path, true)
+}
+
 /// `tracker.actions`, built into an [`ActionTable`]: every action has a row, and no other key is
 /// allowed.
-fn check_actions(value: &Value, path: &Path) -> Result<ActionTable, Error> {
+pub(crate) fn check_actions(value: &Value, path: &Path) -> Result<ActionTable, Error> {
     let map = mapping(value, path)?;
     let names = Action::NAMES.map(|(name, _)| name);
     known(map, path, &names)?;
@@ -1117,34 +1164,43 @@ fn check_actions(value: &Value, path: &Path) -> Result<ActionTable, Error> {
     Ok(table)
 }
 
-/// One `tracker.actions.<action>` row: `people` and `apps`, both required.
-fn check_action_row(action: Action, value: &Value, path: &Path) -> Result<ActionTrust, Error> {
+/// The `people` and `apps` of one action row at `path`, both required and no other key.
+fn row_parts<'a>(value: &'a Value, path: &Path) -> Result<(&'a Value, &'a Value), Error> {
     let row = mapping(value, path)?;
     known(row, path, &["people", "apps"])?;
     let required = |key: &str| {
         row.get(key)
             .ok_or_else(|| Error::schema(&path.key(key), "is missing"))
     };
+    Ok((required("people")?, required("apps")?))
+}
 
-    let people_path = path.key("people");
-    let value = required("people")?;
+/// `people` of `action`'s row, at `path`: one of [`People::NAMES`], allowed in that row.
+fn check_people(action: Action, value: &Value, path: &Path) -> Result<People, Error> {
     let people = value
         .as_str()
         .and_then(|name| People::NAMES.iter().find(|(known, _)| *known == name))
         .map(|(_, people)| *people)
         .ok_or_else(|| {
             let names = People::NAMES.map(|(name, _)| name).join(", ");
-            Error::schema(&people_path, format!("must be one of {names}, not {value}"))
+            Error::schema(path, format!("must be one of {names}, not {value}"))
         })?;
     if !people.allowed_in(action) {
         return Err(Error::schema(
-            &people_path,
+            path,
             format!("{value} is not allowed for {}", action.as_str()),
         ));
     }
+    Ok(people)
+}
+
+/// One `tracker.actions.<action>` row: `people` and `apps`, both required.
+fn check_action_row(action: Action, value: &Value, path: &Path) -> Result<ActionTrust, Error> {
+    let (people, apps) = row_parts(value, path)?;
+    let people = check_people(action, people, &path.key("people"))?;
 
     let apps_path = path.key("apps");
-    let apps = string_list(required("apps")?, &apps_path)?;
+    let apps = string_list(apps, &apps_path)?;
     for (index, app) in apps.iter().enumerate() {
         if app.ends_with("[bot]") {
             return Err(Error::schema(
@@ -1175,6 +1231,97 @@ fn check_action_row(action: Action, value: &Value, path: &Path) -> Result<Action
         ));
     }
     Ok(ActionTrust { people, apps })
+}
+
+/// One role-named actions block, `actions` of `settings.yaml` or of a repository settings
+/// document (`document`), built into a [`RoleActionTable`]. In this order:
+///
+/// 1. a row whose action belongs in another document ([`Action::home`]) is
+///    [`HomeError::Misplaced`], naming that home, the first such row in the block's order; any
+///    other key that is not an action is `unknown key`;
+/// 2. each row is optional, an absent row trusting no one, and a present row holds `people` and
+///    `apps`, both required, and no other key;
+/// 3. `people` follows the rules of `tracker.actions`;
+/// 4. each `apps` entry is an [`AppRole`] name, listed once;
+/// 5. only `merge` may name an App, and only `keeper`.
+pub(crate) fn check_role_actions(
+    value: &Value,
+    document: DocumentKind,
+) -> Result<RoleActionTable, HomeError> {
+    let path = Path::root().key("actions");
+    let map = mapping(value, &path).map_err(HomeError::Schema)?;
+    for name in map.keys() {
+        match Action::from_name(name) {
+            Some(action) if action.home() != document => {
+                let key = format!("actions.{name}");
+                return Err(HomeError::Misplaced {
+                    found: document,
+                    key: key.clone(),
+                    home: action.home(),
+                    home_key: key,
+                });
+            }
+            Some(_) => {}
+            None => {
+                return Err(HomeError::Schema(Error::schema(
+                    &path.key(name),
+                    "unknown key",
+                )));
+            }
+        }
+    }
+    let mut table = RoleActionTable::default();
+    for (name, row) in map {
+        let Some(action) = Action::from_name(name) else {
+            continue;
+        };
+        let row_path = path.key(name);
+        *table.get_mut(action) =
+            check_role_row(action, row, &row_path).map_err(HomeError::Schema)?;
+    }
+    Ok(table)
+}
+
+/// One role-named `actions.<action>` row.
+fn check_role_row(action: Action, value: &Value, path: &Path) -> Result<RoleActionTrust, Error> {
+    let (people, apps) = row_parts(value, path)?;
+    let people = check_people(action, people, &path.key("people"))?;
+
+    let apps_path = path.key("apps");
+    let names = string_list(apps, &apps_path)?;
+    let mut apps: Vec<AppRole> = Vec::with_capacity(names.len());
+    for name in &names {
+        let role = AppRole::ALL
+            .iter()
+            .find(|role| role.as_str() == name)
+            .copied()
+            .ok_or_else(|| {
+                let roles: Vec<&str> = AppRole::ALL.iter().map(|role| role.as_str()).collect();
+                Error::schema(
+                    &apps_path,
+                    format!("{name:?} is not an App role: one of {}", roles.join(", ")),
+                )
+            })?;
+        if apps.contains(&role) {
+            return Err(Error::schema(
+                &apps_path,
+                format!("{name:?} is listed twice"),
+            ));
+        }
+        apps.push(role);
+    }
+    let allowed = |role: &AppRole| action == Action::Merge && *role == AppRole::Keeper;
+    if !apps.iter().all(allowed) {
+        return Err(Error::schema(
+            &apps_path,
+            format!(
+                "only {} may name an App, and only {}",
+                Action::Merge.as_str(),
+                AppRole::Keeper.as_str()
+            ),
+        ));
+    }
+    Ok(RoleActionTrust { people, apps })
 }
 
 /// Whether `app` is a GitHub App slug: non-empty, lowercase ASCII letters, digits and hyphens.

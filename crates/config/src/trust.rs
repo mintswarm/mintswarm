@@ -1,14 +1,25 @@
-//! Whom the plane trusts, design §5.3 (B4), in two tables under `tracker`:
+//! Whom the plane trusts, design §5.3 (B4) and design #900 §7–§8, in two forms:
 //!
-//! - `tracker.ingest`: which issues are trusted to start a job. [`Trust::trusts_owner`] is the
-//!   one issue-trust predicate, over an issue's labels and its owner: whatever decides whether
-//!   an issue is trusted calls it, and [`Trust::trusts`] calls it with the issue's author.
-//! - `tracker.actions`: who is trusted with each decision action, an [`ActionTable`] with one
-//!   [`ActionTrust`] row per [`Action`]. A row names a [`People`] rule and the App slugs trusted
-//!   with the action; only [`Action::Merge`] may trust an App. [`Action::NAMES`] is the only
-//!   place the action names are spelled.
+//! - The legacy tables under `tracker` in today's `config.yaml`. `tracker.ingest` says which
+//!   issues are trusted to start a job: [`Trust::trusts_owner`] is its issue-trust predicate,
+//!   over an issue's labels and its owner, and [`Trust::trusts`] calls it with the issue's author.
+//!   `tracker.actions` says who is trusted with each decision action, an [`ActionTable`] with one
+//!   [`ActionTrust`] row per [`Action`], whose `apps` are App slugs.
+//! - The intake trust of `trust.yaml`, an [`IntakeTrust`], which adds a permission rule: an
+//!   owner with at least the configured [`TrustPermission`] on the tracker is trusted, unless a
+//!   non-empty author list replaces that rule. The legacy predicate is the same rule with the
+//!   permission rule off.
+//! - The role-named action tables of `settings.yaml` `actions` and each
+//!   `repository-settings/<repo-key>.yaml`, a [`RoleActionTable`] of [`RoleActionTrust`] rows
+//!   whose `apps` are [`AppRole`]s. [`Action::home`] says which document each action belongs in.
+//!
+//! In every form only [`Action::Merge`] may trust an App. [`Action::NAMES`] is the only place the
+//! action names are spelled.
 
-use mintswarm_domain::tracker::{Issue, Login};
+use mintswarm_domain::project::AppRole;
+use mintswarm_domain::tracker::{Issue, Login, RepoRole};
+
+use crate::DocumentKind;
 
 /// `tracker.ingest.match`: how the trusted labels and authors combine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,18 +71,140 @@ impl Trust {
     /// can trust it and under `all` nothing does. Labels and logins are compared ASCII
     /// case-insensitively, as GitHub treats them. An empty list matches nothing.
     pub fn trusts_owner(&self, labels: &[String], owner: Option<&Login>) -> bool {
-        let label = labels
-            .iter()
-            .any(|label| self.labels.iter().any(|t| t.eq_ignore_ascii_case(label)));
-        let author = owner.is_some_and(|owner| {
-            self.authors
+        trusted(
+            Rule {
+                labels: &self.labels,
+                permission: TrustPermission::Off,
+                authors: &self.authors,
+                r#match: self.r#match,
+            },
+            labels,
+            owner,
+            None,
+        )
+    }
+}
+
+/// `ingest.trusted.permission` in `trust.yaml`: the least permission on the tracker an owner
+/// needs to be a trusted author, when the author list is empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustPermission {
+    /// Write access or higher.
+    Write,
+    /// Maintain access or higher.
+    Maintain,
+    /// Admin access.
+    Admin,
+    /// No permission is enough: the permission rule trusts no one.
+    Off,
+}
+
+impl TrustPermission {
+    /// Each value's name in `ingest.trusted.permission`.
+    pub const NAMES: [(&'static str, TrustPermission); 4] = [
+        ("write", TrustPermission::Write),
+        ("maintain", TrustPermission::Maintain),
+        ("admin", TrustPermission::Admin),
+        ("none", TrustPermission::Off),
+    ];
+
+    /// Whether an owner with the role `role` on the tracker has at least this permission.
+    pub fn admits(self, role: RepoRole) -> bool {
+        match self {
+            TrustPermission::Write => {
+                matches!(role, RepoRole::Write | RepoRole::Maintain | RepoRole::Admin)
+            }
+            TrustPermission::Maintain => matches!(role, RepoRole::Maintain | RepoRole::Admin),
+            TrustPermission::Admin => role == RepoRole::Admin,
+            TrustPermission::Off => false,
+        }
+    }
+}
+
+/// `ingest` in `trust.yaml`, typed. The default trusts nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntakeTrust {
+    /// `trusted.labels`.
+    pub labels: Vec<String>,
+    /// `trusted.permission`, `write` when absent from a present `ingest`.
+    pub permission: TrustPermission,
+    /// `trusted.authors`: when not empty, it replaces the permission rule.
+    pub authors: Vec<Login>,
+    /// `match`, `any` when absent.
+    pub r#match: TrustMatch,
+}
+
+impl Default for IntakeTrust {
+    fn default() -> Self {
+        IntakeTrust {
+            labels: Vec::new(),
+            permission: TrustPermission::Off,
+            authors: Vec::new(),
+            r#match: TrustMatch::Any,
+        }
+    }
+}
+
+impl IntakeTrust {
+    /// Whether an issue with `labels`, owned by `owner` whose role on the tracker is
+    /// `permission`, is trusted: it carries a trusted label or its owner is a trusted author
+    /// under `any`, and both under `all`.
+    ///
+    /// The owner is a trusted author when listed in a non-empty `authors`, which decides alone.
+    /// With `authors` empty, the owner's role must be known (`Some`) and admitted by
+    /// [`IntakeTrust::permission`]; [`TrustPermission::Off`] admits no one. An issue with no owner
+    /// never has a trusted author. Labels and logins are compared ASCII case-insensitively.
+    pub fn trusts_owner(
+        &self,
+        labels: &[String],
+        owner: Option<&Login>,
+        permission: Option<RepoRole>,
+    ) -> bool {
+        trusted(
+            Rule {
+                labels: &self.labels,
+                permission: self.permission,
+                authors: &self.authors,
+                r#match: self.r#match,
+            },
+            labels,
+            owner,
+            permission,
+        )
+    }
+}
+
+/// The settings the one issue-trust rule reads.
+struct Rule<'a> {
+    labels: &'a [String],
+    permission: TrustPermission,
+    authors: &'a [Login],
+    r#match: TrustMatch,
+}
+
+/// The one issue-trust rule, which [`Trust::trusts_owner`] calls with the permission rule off and
+/// [`IntakeTrust::trusts_owner`] with its own.
+fn trusted(
+    rule: Rule<'_>,
+    labels: &[String],
+    owner: Option<&Login>,
+    permission: Option<RepoRole>,
+) -> bool {
+    let label = labels
+        .iter()
+        .any(|label| rule.labels.iter().any(|t| t.eq_ignore_ascii_case(label)));
+    let author = owner.is_some_and(|owner| {
+        if rule.authors.is_empty() {
+            permission.is_some_and(|role| rule.permission.admits(role))
+        } else {
+            rule.authors
                 .iter()
                 .any(|t| t.0.eq_ignore_ascii_case(&owner.0))
-        });
-        match self.r#match {
-            TrustMatch::Any => label || author,
-            TrustMatch::All => label && author,
         }
+    });
+    match rule.r#match {
+        TrustMatch::Any => label || author,
+        TrustMatch::All => label && author,
     }
 }
 
@@ -122,6 +255,26 @@ impl Action {
     /// The action's name in `tracker.actions`.
     pub const fn as_str(self) -> &'static str {
         Action::NAMES[self as usize].0
+    }
+
+    /// The action named `name`, if one is.
+    pub fn from_name(name: &str) -> Option<Action> {
+        Action::NAMES
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, action)| *action)
+    }
+
+    /// The document the action's row belongs in: `settings.yaml` for the project's approvals,
+    /// and the repository settings document for [`Action::ApprovePr`] and [`Action::Merge`], which
+    /// act on a code repository.
+    pub fn home(self) -> DocumentKind {
+        match self {
+            Action::ApprovePlan | Action::ApproveDesign | Action::ApproveDecomposition => {
+                DocumentKind::Settings
+            }
+            Action::ApprovePr | Action::Merge => DocumentKind::RepositorySettings,
+        }
     }
 }
 
@@ -203,6 +356,43 @@ impl ActionTable {
     /// ```
     #[must_use]
     pub fn with(mut self, action: Action, row: ActionTrust) -> Self {
+        *self.get_mut(action) = row;
+        self
+    }
+}
+
+/// One row of a role-named actions block: `settings.yaml` `actions.<action>` or
+/// `actions.<action>` in a repository settings document. The default trusts no one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleActionTrust {
+    /// `people`.
+    pub people: People,
+    /// `apps`: App roles; empty in every row but [`Action::Merge`], whose only allowed role is
+    /// [`AppRole::Keeper`].
+    pub apps: Vec<AppRole>,
+}
+
+/// A role-named actions block, typed: one row for every [`Action`], an absent row trusting no
+/// one. The default trusts no one with any action.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleActionTable {
+    rows: [RoleActionTrust; ACTIONS],
+}
+
+impl RoleActionTable {
+    /// `action`'s row.
+    pub fn get(&self, action: Action) -> &RoleActionTrust {
+        &self.rows[action as usize]
+    }
+
+    pub(crate) fn get_mut(&mut self, action: Action) -> &mut RoleActionTrust {
+        &mut self.rows[action as usize]
+    }
+
+    /// The table with `action`'s row set to `row`, for a table built in code. Nothing here
+    /// checks the row against its action or its document.
+    #[must_use]
+    pub fn with(mut self, action: Action, row: RoleActionTrust) -> Self {
         *self.get_mut(action) = row;
         self
     }

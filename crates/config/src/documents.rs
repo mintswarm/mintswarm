@@ -1,5 +1,6 @@
-//! The typed documents of design #892 §5.1, one per YAML document: [`DefinitionsDocument`],
-//! [`RepositoryDocument`], [`SettingsDocument`] and [`MappingDocument`].
+//! The typed documents of design #892 §5.1 and design #900 §7–§8, one per YAML document:
+//! [`DefinitionsDocument`], [`RepositoryDocument`], [`SettingsDocument`], [`MappingDocument`],
+//! [`TrustDocument`] and [`RepositorySettingsDocument`].
 //!
 //! Each refuses unknown keys at every level down to the home leaves of [`HOMES`](crate::HOMES),
 //! and derives its JSON Schema. A home leaf is a string, a string list, the tenet settings or a
@@ -102,9 +103,10 @@ pub struct SettingsDocument {
     /// The pipeline settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline: Option<SettingsPipeline>,
-    /// The project-wide tracker settings.
+    /// Who may take each project action: `approve_plan`, `approve_design` and
+    /// `approve_decomposition`, with App roles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tracker: Option<SettingsTracker>,
+    pub actions: Option<Value>,
     /// The metrics settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<SettingsMetrics>,
@@ -254,18 +256,6 @@ pub struct LandingSettings {
     pub min_confidence: Option<Value>,
 }
 
-/// `tracker` in `settings.yaml`: intake trust and the action table, for every tracker.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SettingsTracker {
-    /// Which issues are trusted for intake.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ingest: Option<Value>,
-    /// Who may take each action.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actions: Option<Value>,
-}
-
 /// `metrics` in `settings.yaml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -278,7 +268,8 @@ pub struct SettingsMetrics {
 /// `mappings/<mapping-name>.yaml`: one tracker mapping, a factory setting each tracker names by
 /// its mapping name, so the trackers that name one share it. Its sections sit at its root and are
 /// all optional, so an empty document maps nothing. The tracker's kind is in the project record,
-/// and intake trust and the action table are in `settings.yaml`.
+/// intake trust is in `trust.yaml`, and the actions are in `settings.yaml` and the repository
+/// settings documents.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MappingDocument {
@@ -303,4 +294,23 @@ pub struct MappingDocument {
     /// The field mappings per role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Value>,
+}
+
+/// `trust.yaml`: the project's intake trust, a factory setting that only the maintainers own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrustDocument {
+    /// Which issues are trusted for intake: the trusted labels, the permission rule, the author
+    /// list that replaces it, and `match`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<Value>,
+}
+
+/// `repository-settings/<repo-key>.yaml`: one code repository's factory settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepositorySettingsDocument {
+    /// Who may take each action on the repository: `approve_pr` and `merge`, with App roles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Value>,
 }

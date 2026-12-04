@@ -5,10 +5,11 @@
 //! stand-in for the project record.
 //!
 //! The project's factory definitions and factory settings, split into the documents of design
-//! #892 §5.1 ([`DefinitionsDocument`], [`RepositoryDocument`], [`SettingsDocument`],
-//! [`MappingDocument`]) with one home per key ([`HOMES`]), are read from the project's two
-//! locations by [`load_project_config`], over a [`LocationReader`], and one tracker's mapping
-//! alone by [`load_tracker_mapping`].
+//! #892 §5.1 and design #900 §7–§8 ([`DefinitionsDocument`], [`RepositoryDocument`],
+//! [`SettingsDocument`], [`MappingDocument`], [`TrustDocument`], [`RepositorySettingsDocument`])
+//! with one home per key ([`HOMES`]), are read from the project's two locations by
+//! [`load_project_config`], over a [`LocationReader`], and one tracker's mapping alone by
+//! [`load_tracker_mapping`].
 //!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
 //! it, and the repository config is then checked as the dogfood floors check it.
@@ -34,13 +35,13 @@ pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
 pub use documents::{
     AgentBlock, DefinitionsDocument, DesignSettings, GatesSettings, LandingSettings,
     MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument, RepositoryGates,
-    RepositoryPipeline, ReviewSettings, SettingsComponent, SettingsDocument, SettingsMetrics,
-    SettingsPipeline, SettingsTracker,
+    RepositoryPipeline, RepositorySettingsDocument, ReviewSettings, SettingsComponent,
+    SettingsDocument, SettingsMetrics, SettingsPipeline, TrustDocument,
 };
 pub use homes::{
     CONFIG_FILE, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError, LocationKind, Lookup,
-    RECORD_HOMES, SINGLE_FILES, STAGES_FILE, Scope, SplitDocuments, TENETS_FILE, check_homes,
-    has_home_under, home_of, leaf_paths, normalise, split,
+    RECORD_HOMES, SINGLE_FILES, STAGES_FILE, Scope, SplitActions, SplitDocuments, TENETS_FILE,
+    UnmappedApp, check_homes, has_home_under, home_of, leaf_paths, normalise, split,
 };
 pub use plane::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
@@ -71,7 +72,10 @@ pub use state::{
     PLAN_APPROVED, PLANNING, QUEUED, REQUIRED_OPTIONS, StateEntry, StateOption, StateSection,
     StateSettings, StatusMode, TrackerField,
 };
-pub use trust::{Action, ActionTable, ActionTrust, People, Trust, TrustMatch};
+pub use trust::{
+    Action, ActionTable, ActionTrust, IntakeTrust, People, RoleActionTable, RoleActionTrust, Trust,
+    TrustMatch, TrustPermission,
+};
 pub use yaml::parse_yaml;
 
 /// Test fixtures this crate owns and exports to other crates' tests, behind the `test-fixtures`

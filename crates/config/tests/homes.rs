@@ -1,7 +1,8 @@
 //! The home table and the typed documents name the same keys: for each document type, the leaf
 //! paths its derived JSON Schema gives are the rows of `HOMES` homed in that document, with
 //! `<stage>` expanded over every stage and the document's prefix taken off. Also the mapping
-//! scope, the project-record home and misplaced keys named as written in both documents.
+//! scope, the trust and repository settings documents, the project-record home, misplaced keys
+//! named as written in both documents, and actions blocks named by their actions' homes.
 
 #![cfg(test)]
 
@@ -9,8 +10,8 @@ use std::collections::BTreeSet;
 
 use mintswarm_config::{
     DefinitionsDocument, DocumentKind, HOMES, HomeError, LocationKind, Lookup, MappingDocument,
-    RepositoryDocument, Scope, SettingsDocument, Stage, check_homes, home_of, leaf_paths,
-    parse_yaml, split,
+    RepositoryDocument, RepositorySettingsDocument, Scope, SettingsDocument, Stage, TrustDocument,
+    check_homes, home_of, leaf_paths, parse_yaml, split,
 };
 use schemars::{JsonSchema, schema_for};
 use serde_json::Value;
@@ -132,6 +133,57 @@ fn mapping_document_matches_its_homes() {
 }
 
 #[test]
+fn trust_document_matches_its_homes() {
+    let (leaves, homes) = leaves_of::<TrustDocument>(DocumentKind::Trust);
+    assert_eq!(leaves, homes);
+    assert_eq!(homes, BTreeSet::from(["ingest".to_owned()]));
+}
+
+#[test]
+fn repository_settings_document_matches_its_homes() {
+    let (leaves, homes) = leaves_of::<RepositorySettingsDocument>(DocumentKind::RepositorySettings);
+    assert_eq!(leaves, homes);
+    assert_eq!(homes, BTreeSet::from(["actions".to_owned()]));
+}
+
+#[test]
+fn trust_and_repository_settings_kinds() {
+    let trust = DocumentKind::Trust;
+    assert_eq!(trust.template(), "trust.yaml");
+    assert_eq!(trust.scope(), Scope::Project);
+    assert_eq!(trust.location_kind(), LocationKind::Settings);
+    assert_eq!(trust.prefix(), ["tracker"]);
+
+    let settings = DocumentKind::RepositorySettings;
+    assert_eq!(settings.template(), "repository-settings/<repo-key>.yaml");
+    assert_eq!(settings.scope(), Scope::Repository);
+    assert_eq!(settings.location_kind(), LocationKind::Settings);
+    assert_eq!(settings.prefix(), ["tracker"]);
+
+    for kind in [trust, settings] {
+        assert!(DocumentKind::ALL.contains(&kind), "{kind}");
+        assert_ne!(kind, DocumentKind::Repository);
+        assert_ne!(kind.template(), DocumentKind::Repository.template());
+    }
+    assert_eq!(
+        home_of(&["tracker", "ingest"]),
+        Lookup::Home(DocumentKind::Trust)
+    );
+    assert_eq!(home_of(&["actions"]), Lookup::Home(DocumentKind::Settings));
+    assert_eq!(
+        home_of(&["tracker", "actions"]),
+        Lookup::Home(DocumentKind::RepositorySettings)
+    );
+    check_homes(&yaml("ingest:\n  match: any\n"), trust).expect("ingest is at home");
+    check_homes(&yaml("actions:\n  merge: {}\n"), settings).expect("actions is at home");
+    check_homes(
+        &yaml("actions:\n  approve_plan: {}\n"),
+        DocumentKind::Settings,
+    )
+    .expect("actions is at home");
+}
+
+#[test]
 fn every_document_kind_has_homes() {
     for kind in DocumentKind::ALL {
         assert!(!rows(kind).is_empty(), "{kind} has no home");
@@ -190,15 +242,64 @@ fn misplaced_keys_are_named_as_written() {
             "ingest:\n  match: any\n",
             DocumentKind::Mapping,
             "ingest",
-            DocumentKind::Settings,
-            "tracker.ingest",
+            DocumentKind::Trust,
+            "ingest",
         ),
         (
             "actions:\n  merge: {}\n",
             DocumentKind::Mapping,
+            "actions.merge",
+            DocumentKind::RepositorySettings,
+            "actions.merge",
+        ),
+        (
+            "actions:\n  approve_plan: {}\n",
+            DocumentKind::Mapping,
+            "actions.approve_plan",
+            DocumentKind::Settings,
+            "actions.approve_plan",
+        ),
+        (
+            "actions:\n  merge: {}\n",
+            DocumentKind::Repository,
+            "actions.merge",
+            DocumentKind::RepositorySettings,
+            "actions.merge",
+        ),
+        (
+            "tracker:\n  actions:\n    approve_pr: {}\n",
+            DocumentKind::Settings,
+            "tracker.actions.approve_pr",
+            DocumentKind::RepositorySettings,
+            "actions.approve_pr",
+        ),
+        (
+            "actions:\n  bogus: {}\n",
+            DocumentKind::Mapping,
+            "actions",
+            DocumentKind::RepositorySettings,
+            "actions",
+        ),
+        (
+            "actions:\n  bogus: {}\n",
+            DocumentKind::Repository,
             "actions",
             DocumentKind::Settings,
-            "tracker.actions",
+            "actions",
+        ),
+        (
+            "actions: {}\n",
+            DocumentKind::Repository,
+            "actions",
+            DocumentKind::Settings,
+            "actions",
+        ),
+        (
+            "actions: [merge]\n",
+            DocumentKind::Trust,
+            "actions",
+            DocumentKind::RepositorySettings,
+            "actions",
         ),
         (
             "kinds:\n  source: labels\n",
@@ -218,8 +319,15 @@ fn misplaced_keys_are_named_as_written() {
             "ingest:\n  match: any\n",
             DocumentKind::Settings,
             "ingest",
-            DocumentKind::Settings,
-            "tracker.ingest",
+            DocumentKind::Trust,
+            "ingest",
+        ),
+        (
+            "ingest:\n  match: any\n",
+            DocumentKind::RepositorySettings,
+            "ingest",
+            DocumentKind::Trust,
+            "ingest",
         ),
     ];
     for (text, found, key, home, home_key) in cases {
@@ -247,7 +355,7 @@ fn split_refuses_root_mapping_section() {
     let config = yaml(
         "kinds:\n  source: labels\ntracker:\n  kind: github\n  short_title:\n    source: labels\n    label: \"t:{option}\"\n",
     );
-    let Err(HomeError::Schema(error)) = split(&config) else {
+    let Err(HomeError::Schema(error)) = split(&config, None) else {
         panic!("a root kinds is not refused as a schema error");
     };
     assert_eq!(error.path(), "kinds");
@@ -264,6 +372,50 @@ fn split_refuses_root_mapping_section() {
                 .iter()
                 .all(|path| path != "kinds" && path != "tracker.kinds"),
             "{document}: {paths:?}"
+        );
+    }
+}
+
+#[test]
+fn split_refuses_root_actions() {
+    let config = yaml("actions:\n  approve_plan: { people: issue_owner, apps: [] }\n");
+    let Err(HomeError::Schema(error)) = split(&config, None) else {
+        panic!("a root actions is not refused as a schema error");
+    };
+    assert_eq!(error.path(), "actions");
+    assert!(error.to_string().contains("unknown key"), "{error}");
+}
+
+#[test]
+fn mixed_actions_block_names_the_first_action_home() {
+    // Outside its document, a block holding actions of both homes names the home of its first
+    // row, in the block's order.
+    for (text, found, key, home) in [
+        (
+            "actions:\n  approve_plan: {}\n  merge: {}\n",
+            DocumentKind::Repository,
+            "actions.approve_plan",
+            DocumentKind::Settings,
+        ),
+        (
+            "actions:\n  approve_plan: {}\n  approve_pr: {}\n",
+            DocumentKind::Mapping,
+            "actions.approve_plan",
+            DocumentKind::Settings,
+        ),
+        (
+            "actions:\n  approve_pr: {}\n  merge: {}\n",
+            DocumentKind::Trust,
+            "actions.approve_pr",
+            DocumentKind::RepositorySettings,
+        ),
+    ] {
+        let error = check_homes(&yaml(text), found).expect_err("a misplaced block is refused");
+        let home_key = key.strip_prefix("tracker.").unwrap_or(key);
+        assert_eq!(
+            misplaced(&error),
+            (key, home, home_key),
+            "{text} in {found}"
         );
     }
 }

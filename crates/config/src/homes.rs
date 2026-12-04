@@ -31,8 +31,10 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use crate::schema::kind;
-use crate::{Error, Path, Stage};
+use mintswarm_domain::project::AppRole;
+
+use crate::schema::{check_actions, kind};
+use crate::{Action, Error, Path, Stage};
 
 /// The kind of content a location holds (§5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -89,30 +91,42 @@ pub enum DocumentKind {
     Settings,
     /// `mappings/<mapping-name>.yaml`: one tracker mapping, a factory setting.
     Mapping,
+    /// `trust.yaml`: the project's intake trust, a factory setting.
+    Trust,
+    /// `repository-settings/<repo-key>.yaml`: one code repository's factory settings, the
+    /// actions that act on it. It is apart from the repository file, which holds definitions.
+    RepositorySettings,
 }
 
 impl DocumentKind {
     /// Every document kind, in the order the loader reads them.
-    pub const ALL: [DocumentKind; 4] = [
+    pub const ALL: [DocumentKind; 6] = [
         DocumentKind::Definitions,
         DocumentKind::Repository,
         DocumentKind::Settings,
         DocumentKind::Mapping,
+        DocumentKind::Trust,
+        DocumentKind::RepositorySettings,
     ];
 
     /// The kind of location the document is kept at.
     pub fn location_kind(self) -> LocationKind {
         match self {
             DocumentKind::Definitions | DocumentKind::Repository => LocationKind::Definitions,
-            DocumentKind::Settings | DocumentKind::Mapping => LocationKind::Settings,
+            DocumentKind::Settings
+            | DocumentKind::Mapping
+            | DocumentKind::Trust
+            | DocumentKind::RepositorySettings => LocationKind::Settings,
         }
     }
 
     /// What the document is about.
     pub fn scope(self) -> Scope {
         match self {
-            DocumentKind::Definitions | DocumentKind::Settings => Scope::Project,
-            DocumentKind::Repository => Scope::Repository,
+            DocumentKind::Definitions | DocumentKind::Settings | DocumentKind::Trust => {
+                Scope::Project
+            }
+            DocumentKind::Repository | DocumentKind::RepositorySettings => Scope::Repository,
             DocumentKind::Mapping => Scope::Mapping,
         }
     }
@@ -125,14 +139,20 @@ impl DocumentKind {
             DocumentKind::Repository => "repositories/<repo-key>.yaml",
             DocumentKind::Settings => "settings.yaml",
             DocumentKind::Mapping => "mappings/<mapping-name>.yaml",
+            DocumentKind::Trust => "trust.yaml",
+            DocumentKind::RepositorySettings => "repository-settings/<repo-key>.yaml",
         }
     }
 
     /// The keys a document's home paths start with, which the document leaves out: `tracker`
-    /// for a tracker mapping, whose sections sit at its root, and none for the other documents.
+    /// for a tracker mapping, whose sections sit at its root, for `trust.yaml`, whose `ingest` is
+    /// `tracker.ingest`, and for a repository settings document, whose `actions` is
+    /// `tracker.actions`; none for the other documents.
     pub fn prefix(self) -> &'static [&'static str] {
         match self {
-            DocumentKind::Mapping => &["tracker"],
+            DocumentKind::Mapping | DocumentKind::Trust | DocumentKind::RepositorySettings => {
+                &["tracker"]
+            }
             DocumentKind::Definitions | DocumentKind::Repository | DocumentKind::Settings => &[],
         }
     }
@@ -169,7 +189,10 @@ const fn row(pattern: &'static str, document: DocumentKind) -> Home {
     Home { pattern, document }
 }
 
-use DocumentKind::{Definitions as D, Mapping as M, Repository as R, Settings as S};
+use DocumentKind::{
+    Definitions as D, Mapping as M, Repository as R, RepositorySettings as RS, Settings as S,
+    Trust as T,
+};
 
 /// The home table: every key path the documents may hold, with its document.
 pub const HOMES: &[Home] = &[
@@ -203,8 +226,9 @@ pub const HOMES: &[Home] = &[
     row("pipeline.landing.min_confidence", S),
     row("pipeline.gates.summary", S),
     row("pipeline.gates.report", S),
-    row("tracker.ingest", S),
-    row("tracker.actions", S),
+    row("tracker.ingest", T),
+    row("actions", S),
+    row("tracker.actions", RS),
     row("metrics.activity", S),
     row("tracker.kinds", M),
     row("tracker.components", M),
@@ -306,6 +330,12 @@ pub enum HomeError {
     },
     /// A key with no home, or a fixed-name level that is not a mapping.
     Schema(Error),
+    /// `tracker.actions` in `config.yaml` names an App slug that the split's slug-to-role pairs
+    /// do not map.
+    UnmappedApp {
+        /// The slug.
+        slug: String,
+    },
 }
 
 impl fmt::Display for HomeError {
@@ -319,6 +349,7 @@ impl fmt::Display for HomeError {
             } => f.write_str(&misplaced_text(&found.to_string(), key, *home, home_key)),
             HomeError::Record { found, key } => f.write_str(&record_text(&found.to_string(), key)),
             HomeError::Schema(error) => error.fmt(f),
+            HomeError::UnmappedApp { slug } => f.write_str(&unmapped_text(CONFIG_FILE, slug)),
         }
     }
 }
@@ -331,6 +362,15 @@ pub(crate) fn misplaced_text(found: &str, key: &str, home: DocumentKind, home_ke
         "{found}: {key} is a {noun}: its home is {home} at {location}, as {home_key}",
         noun = home.location_kind().noun(),
         location = home.location_kind().location(),
+    )
+}
+
+/// The text of an App slug `slug` under `tracker.actions` of `document` that no slug-to-role
+/// pair maps.
+pub(crate) fn unmapped_text(document: &str, slug: &str) -> String {
+    format!(
+        "{document}: tracker.actions names the App {slug}, which no App role is paired with, so \
+         its actions cannot be read"
     )
 }
 
@@ -521,10 +561,26 @@ fn unknown_key(keys: &[&str]) -> HomeError {
     HomeError::Schema(Error::schema(&path_of(keys), "unknown key"))
 }
 
+/// Whether `keys` is the path of an actions block: `actions` of `settings.yaml` or
+/// `tracker.actions` of a repository settings document.
+fn is_actions_block(keys: &[&str]) -> bool {
+    matches!(keys, ["actions"] | ["tracker", "actions"])
+}
+
+/// The first key of an actions block and its action, when the block is a mapping whose first key
+/// names an action.
+fn first_action(value: &Value) -> Option<(&str, Action)> {
+    let (name, _) = value.as_object()?.iter().next()?;
+    Some((name.as_str(), Action::from_name(name)?))
+}
+
 /// The home check of one document: refuses the first key homed in another document, or set at
 /// the wrong level, as [`HomeError::Misplaced`], the first key homed in the project record as
 /// [`HomeError::Record`], and the first key with no home as `unknown key` at its path. Keys are
 /// named as written in the found document and in the home document.
+///
+/// An actions block outside its document names, when its first key is an action, that action's
+/// home ([`Action::home`]) at `actions.<name>`, and otherwise the block's own home at `actions`.
 pub fn check_homes(value: &Value, document: DocumentKind) -> Result<(), HomeError> {
     struct Check(DocumentKind);
     impl Check {
@@ -538,12 +594,26 @@ pub fn check_homes(value: &Value, document: DocumentKind) -> Result<(), HomeErro
         }
     }
     impl Visitor for Check {
-        fn home(&mut self, keys: &[&str], home: DocumentKind, _: &Value) -> Result<(), HomeError> {
+        fn home(
+            &mut self,
+            keys: &[&str],
+            home: DocumentKind,
+            value: &Value,
+        ) -> Result<(), HomeError> {
             if home == self.0 {
-                Ok(())
-            } else {
-                Err(self.misplaced(keys, home, keys))
+                return Ok(());
             }
+            if is_actions_block(keys)
+                && let Some((name, action)) = first_action(value)
+            {
+                return Err(HomeError::Misplaced {
+                    found: self.0,
+                    key: format!("{}.{name}", as_written(keys, self.0)),
+                    home: action.home(),
+                    home_key: format!("actions.{name}"),
+                });
+            }
+            Err(self.misplaced(keys, home, keys))
         }
 
         fn record(&mut self, keys: &[&str]) -> Result<(), HomeError> {
@@ -633,20 +703,62 @@ pub struct SplitDocuments {
     pub definitions: Value,
     /// The repository file.
     pub repository: Value,
-    /// `settings.yaml`.
+    /// `settings.yaml`, without its `actions`, which [`SplitDocuments::actions`] holds.
     pub settings: Value,
     /// The tracker mapping, its sections at its root.
     pub mapping: Value,
+    /// `trust.yaml`.
+    pub trust: Value,
+    /// The actions of `tracker.actions`, with each App slug mapped to its role, or the first
+    /// slug the split could not map.
+    pub actions: Result<SplitActions, UnmappedApp>,
+}
+
+/// The actions [`split`] maps out of `tracker.actions`, divided by [`Action::home`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitActions {
+    /// The `actions` block of `settings.yaml`, when `tracker.actions` is present.
+    pub project: Option<Value>,
+    /// The repository settings document.
+    pub repository_settings: Value,
+}
+
+/// An App slug under `tracker.actions` that a split without slug-to-role pairs left unmapped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmappedApp {
+    /// The slug, the first in the block's order.
+    pub slug: String,
 }
 
 impl SplitDocuments {
-    /// The document of kind `kind`.
-    pub fn document(&self, kind: DocumentKind) -> &Value {
+    /// The document of kind `kind`: `settings.yaml` with the project actions in it when they
+    /// are mapped, and the repository settings document only when they are; `None` for that
+    /// document otherwise.
+    pub fn document(&self, kind: DocumentKind) -> Option<Value> {
         match kind {
-            DocumentKind::Definitions => &self.definitions,
-            DocumentKind::Repository => &self.repository,
-            DocumentKind::Settings => &self.settings,
-            DocumentKind::Mapping => &self.mapping,
+            DocumentKind::Definitions => Some(self.definitions.clone()),
+            DocumentKind::Repository => Some(self.repository.clone()),
+            DocumentKind::Settings => {
+                let mut settings = self.settings.clone();
+                if let (
+                    Ok(SplitActions {
+                        project: Some(actions),
+                        ..
+                    }),
+                    Value::Object(map),
+                ) = (&self.actions, &mut settings)
+                {
+                    map.insert("actions".to_owned(), actions.clone());
+                }
+                Some(settings)
+            }
+            DocumentKind::Mapping => Some(self.mapping.clone()),
+            DocumentKind::Trust => Some(self.trust.clone()),
+            DocumentKind::RepositorySettings => self
+                .actions
+                .as_ref()
+                .ok()
+                .map(|actions| actions.repository_settings.clone()),
         }
     }
 }
@@ -656,11 +768,22 @@ impl SplitDocuments {
 /// declaration (empty or null included) to the repository file, and `components` itself too.
 /// Keys homed in the project record ([`RECORD_HOMES`]) go to no document, nor do null and empty
 /// blocks at the fixed-name levels. A key with no home of its own is refused as `unknown key` at
-/// its path, even one that has a home under `tracker`.
-pub fn split(value: &Value) -> Result<SplitDocuments, HomeError> {
+/// its path, even one that has a home under `tracker`, and so is a root `actions`, whose home
+/// is `settings.yaml`, not `config.yaml`.
+///
+/// A present `tracker.actions` is checked as `config.yaml` checks it, with or without `pairs`,
+/// a failure being [`HomeError::Schema`]. Its rows are then divided by [`Action::home`] between
+/// `settings.yaml` `actions` and the repository settings document, each App slug replaced by the
+/// role `pairs` gives it. With `pairs`, a slug with no pair fails the split as
+/// [`HomeError::UnmappedApp`]; without them, a block that names a slug is left unmapped, as
+/// [`UnmappedApp`] for its first slug, and a block that names none is mapped.
+pub fn split(
+    value: &Value,
+    pairs: Option<&[(String, AppRole)]>,
+) -> Result<SplitDocuments, HomeError> {
     #[derive(Default)]
     struct Split {
-        documents: [Map<String, Value>; 4],
+        documents: [Map<String, Value>; 6],
     }
     impl Split {
         fn of(&mut self, document: DocumentKind) -> &mut Map<String, Value> {
@@ -678,6 +801,9 @@ pub fn split(value: &Value) -> Result<SplitDocuments, HomeError> {
             document: DocumentKind,
             value: &Value,
         ) -> Result<(), HomeError> {
+            if keys == ["actions"] {
+                return Err(unknown_key(keys));
+            }
             let keys = keys.strip_prefix(document.prefix()).unwrap_or(keys);
             insert_at(self.of(document), keys, value.clone());
             Ok(())
@@ -718,13 +844,81 @@ pub fn split(value: &Value) -> Result<SplitDocuments, HomeError> {
     }
     let mut split = Split::default();
     walk(root_mapping(value)?, &[], 0, &mut split)?;
-    let [definitions, repository, settings, mapping] = split.documents.map(Value::Object);
-    Ok(SplitDocuments {
+    let [
         definitions,
         repository,
         settings,
         mapping,
+        trust,
+        mut repository_settings,
+    ] = split.documents;
+    let actions = match repository_settings.remove("actions") {
+        None => Ok(SplitActions {
+            project: None,
+            repository_settings: Value::Object(repository_settings),
+        }),
+        Some(block) => map_actions(&block, pairs)?,
+    };
+    Ok(SplitDocuments {
+        definitions: Value::Object(definitions),
+        repository: Value::Object(repository),
+        settings: Value::Object(settings),
+        mapping: Value::Object(mapping),
+        trust: Value::Object(trust),
+        actions,
     })
+}
+
+/// `tracker.actions` of `config.yaml`, `block`, checked as `config.yaml` checks it and divided
+/// by [`Action::home`], each App slug mapped through `pairs`.
+fn map_actions(
+    block: &Value,
+    pairs: Option<&[(String, AppRole)]>,
+) -> Result<Result<SplitActions, UnmappedApp>, HomeError> {
+    let path = Path::root().key("tracker").key("actions");
+    check_actions(block, &path).map_err(HomeError::Schema)?;
+    let rows = block.as_object().cloned().unwrap_or_default();
+    let mut project = Map::new();
+    let mut repository = Map::new();
+    let mut unmapped = None;
+    for (name, mut row) in rows {
+        let Some(action) = Action::from_name(&name) else {
+            continue;
+        };
+        if let Some(Value::Array(apps)) = row.get_mut("apps") {
+            for app in apps.iter_mut() {
+                let Some(slug) = app.as_str().map(str::to_owned) else {
+                    continue;
+                };
+                let role = pairs.map(|pairs| {
+                    pairs
+                        .iter()
+                        .find(|(paired, _)| *paired == slug)
+                        .map(|(_, role)| *role)
+                });
+                match role {
+                    Some(Some(role)) => *app = Value::String(role.as_str().to_owned()),
+                    Some(None) => return Err(HomeError::UnmappedApp { slug }),
+                    None => {
+                        unmapped.get_or_insert(UnmappedApp { slug });
+                    }
+                }
+            }
+        }
+        match action.home() {
+            DocumentKind::Settings => project.insert(name, row),
+            _ => repository.insert(name, row),
+        };
+    }
+    if let Some(unmapped) = unmapped {
+        return Ok(Err(unmapped));
+    }
+    let mut repository_settings = Map::new();
+    repository_settings.insert("actions".to_owned(), Value::Object(repository));
+    Ok(Ok(SplitActions {
+        project: Some(Value::Object(project)),
+        repository_settings: Value::Object(repository_settings),
+    }))
 }
 
 /// The home-leaf paths a document of kind `document` holds, as `.`-joined `config.yaml` paths,

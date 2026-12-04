@@ -4,17 +4,23 @@
 //!
 //! The documents are `definitions.yaml`, one `repositories/<repo-key>.yaml` per code repository
 //! and `settings.yaml`, and one `mappings/<mapping-name>.yaml` per mapping name the project's
-//! trackers name, all required, and the single files `stages.md`, `tenets.yaml` and
-//! `glossary.yaml` at the definitions location, each optional. A mapping is read once, however
-//! many trackers name it. Every key is checked against its home ([`HOMES`](crate::HOMES)),
-//! component names must be unique across the repository files, and each repository's documents
-//! then go through the repository config's checks together, as one disjoint union, never an
-//! overlay. [`load_tracker_mapping`] reads and checks one tracker's mapping alone.
+//! trackers name, all required; `trust.yaml` and one `repository-settings/<repo-key>.yaml` per
+//! code repository at the settings location, each optional, an absent one trusting no one; and
+//! the single files `stages.md`, `tenets.yaml` and `glossary.yaml` at the definitions location,
+//! each optional. A mapping is read once, however many trackers name it. Every key is checked
+//! against its home ([`HOMES`](crate::HOMES)), component names must be unique across the
+//! repository files, and each repository's documents then go through the repository config's
+//! checks together, as one disjoint union, never an overlay. Intake trust is checked in
+//! `trust.yaml`, and the actions in `settings.yaml` `actions` and the repository settings
+//! documents, which name App roles. [`load_tracker_mapping`] reads and checks one tracker's
+//! mapping alone.
 //!
 //! Until mintswarm's own files move, a location whose project document is absent may hold today's
 //! `config.yaml` instead. That kind's documents are then split from it through the home table
 //! ([`split`]), which a project with one repository and one tracker only may do; the settings
-//! split yields the mapping `default`. Both entry points decide by one rule whether a settings
+//! split yields the mapping `default`, `trust.yaml` and, through the slug-to-role pairs the
+//! caller passes, the actions. Without pairs, actions that name an App slug stay unmapped, and
+//! reading them fails naming the slug. Both entry points decide by one rule whether a settings
 //! commit is read so: when it holds no `settings.yaml` but a `config.yaml`, whatever `mappings/`
 //! holds.
 
@@ -25,21 +31,23 @@ use std::future::Future;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
-use mintswarm_domain::project::{Location, ProjectRecord};
+use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
 use mintswarm_domain::role::roles;
 use mintswarm_domain::vcs::RepoPath;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::documents::{
-    DefinitionsDocument, MappingDocument, RepositoryDocument, SettingsDocument,
+    DefinitionsDocument, MappingDocument, RepositoryDocument, RepositorySettingsDocument,
+    SettingsDocument, TrustDocument,
 };
 use crate::homes::{
     CONFIG_FILE, DocumentKind, HomeError, LocationKind, Lookup, SINGLE_FILES, SplitDocuments,
-    check_homes, has_home_under, home_of, misplaced_text, normalise, record_text, split,
+    UnmappedApp, check_homes, has_home_under, home_of, misplaced_text, normalise, record_text,
+    split, unmapped_text,
 };
-use crate::schema::{check_mapping, mapping};
-use crate::{Error, Path, RepoConfig, parse_yaml};
+use crate::schema::{check_intake_trust, check_mapping, check_role_actions, mapping};
+use crate::{Error, IntakeTrust, Path, RepoConfig, RoleActionTable, parse_yaml};
 
 /// Reads a file at a commit of a location, without a clone.
 pub trait LocationReader: Send + Sync {
@@ -131,6 +139,11 @@ pub struct ProjectConfig {
     settings: Document<SettingsDocument>,
     mappings: Vec<(MappingName, Document<MappingDocument>)>,
     tracker_mappings: Vec<(TrackerKey, MappingName)>,
+    trust: Option<Document<TrustDocument>>,
+    intake_trust: IntakeTrust,
+    actions: Result<RoleActionTable, ProjectConfigError>,
+    repository_settings: Vec<(RepoKey, Option<Document<RepositorySettingsDocument>>)>,
+    repository_actions: Result<Vec<(RepoKey, RoleActionTable)>, ProjectConfigError>,
     files: Vec<SingleFile>,
 }
 
@@ -178,6 +191,50 @@ impl ProjectConfig {
             .iter()
             .find(|(tracker_key, _)| tracker_key == key)
             .and_then(|(_, name)| self.mapping(name))
+    }
+
+    /// `trust.yaml`, when the settings location holds it or it was split from `config.yaml`.
+    pub fn trust(&self) -> Option<&Document<TrustDocument>> {
+        self.trust.as_ref()
+    }
+
+    /// The intake trust of `trust.yaml`, trusting nothing when the document or its `ingest` is
+    /// absent.
+    pub fn intake_trust(&self) -> &IntakeTrust {
+        &self.intake_trust
+    }
+
+    /// The project actions of `settings.yaml` `actions`, trusting no one when absent; an
+    /// [`ProjectConfigError::UnmappedApp`] when they were split from `config.yaml` without a
+    /// pair for an App slug they name.
+    pub fn actions(&self) -> Result<&RoleActionTable, ProjectConfigError> {
+        self.actions.as_ref().map_err(Clone::clone)
+    }
+
+    /// The actions of the repository keyed `key`, from its repository settings document,
+    /// trusting no one when the document is absent; `None` for a key the project has no
+    /// repository of, and an [`ProjectConfigError::UnmappedApp`] as for
+    /// [`ProjectConfig::actions`].
+    pub fn repository_actions(
+        &self,
+        key: &RepoKey,
+    ) -> Result<Option<&RoleActionTable>, ProjectConfigError> {
+        let actions = self.repository_actions.as_ref().map_err(Clone::clone)?;
+        Ok(actions
+            .iter()
+            .find(|(repo_key, _)| repo_key == key)
+            .map(|(_, table)| table))
+    }
+
+    /// The repository settings document of the repository keyed `key`, when it is present.
+    pub fn repository_settings(
+        &self,
+        key: &RepoKey,
+    ) -> Option<&Document<RepositorySettingsDocument>> {
+        self.repository_settings
+            .iter()
+            .find(|(repo_key, _)| repo_key == key)
+            .and_then(|(_, document)| document.as_ref())
     }
 
     /// The single files, each present or absent.
@@ -271,6 +328,14 @@ pub enum ProjectConfigError {
         /// The component's name.
         name: String,
     },
+    /// `tracker.actions` in `config.yaml` names an App slug no slug-to-role pair maps: the split
+    /// with pairs is refused, and reading the actions of a split without pairs fails.
+    UnmappedApp {
+        /// The document the slug is in, `config.yaml`.
+        document: String,
+        /// The slug.
+        slug: String,
+    },
     /// A location holds only `config.yaml`, and the project has other than one repository and
     /// one tracker.
     TransitionalShape {
@@ -330,6 +395,7 @@ impl fmt::Display for ProjectConfigError {
                 f,
                 "{document}: components.{name} is not a component any repository file declares"
             ),
+            Self::UnmappedApp { document, slug } => f.write_str(&unmapped_text(document, slug)),
             Self::TransitionalShape {
                 kind,
                 repositories,
@@ -364,6 +430,11 @@ fn under(location: &Location, name: &str) -> String {
 /// The name of the repository file of `key`.
 fn repository_name(key: &RepoKey) -> String {
     format!("repositories/{key}.yaml")
+}
+
+/// The name of the repository settings document of `key`.
+fn repository_settings_name(key: &RepoKey) -> String {
+    format!("repository-settings/{key}.yaml")
 }
 
 /// The name of the mapping document of `name`.
@@ -413,6 +484,18 @@ impl<R: LocationReader> At<'_, R> {
                 error,
             })?;
         Ok((path, bytes))
+    }
+
+    /// The optional document `name`, parsed, or `None` when absent.
+    async fn optional(&self, name: &str) -> Result<Option<Raw>, ProjectConfigError> {
+        let (path, bytes) = self.read(name).await?;
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        Ok(Some(Raw {
+            value: parse_document(name, &bytes)?,
+            source: self.source(name, &path, &bytes),
+        }))
     }
 
     /// The required document `name`, parsed.
@@ -469,6 +552,18 @@ fn home_error(document: &str, error: HomeError) -> ProjectConfigError {
             document: document.to_owned(),
             error,
         },
+        HomeError::UnmappedApp { slug } => ProjectConfigError::UnmappedApp {
+            document: document.to_owned(),
+            slug,
+        },
+    }
+}
+
+/// Reading actions that a split without pairs left unmapped.
+fn unmapped(app: &UnmappedApp) -> ProjectConfigError {
+    ProjectConfigError::UnmappedApp {
+        document: CONFIG_FILE.to_owned(),
+        slug: app.slug.clone(),
     }
 }
 
@@ -496,15 +591,17 @@ struct Transitional {
 }
 
 impl Transitional {
-    /// `config.yaml` with `bytes` at `path`, split, under the transitional rule.
+    /// `config.yaml` with `bytes` at `path`, split with the slug-to-role pairs `apps`, under the
+    /// transitional rule.
     fn new(
         kind: LocationKind,
         project: &ProjectRecord,
         path: String,
         bytes: Vec<u8>,
+        apps: Option<&[(String, AppRole)]>,
     ) -> Result<Self, ProjectConfigError> {
         transitional_shape(kind, project)?;
-        let documents = split(&parse_document(CONFIG_FILE, &bytes)?)
+        let documents = split(&parse_document(CONFIG_FILE, &bytes)?, apps)
             .map_err(|error| home_error(CONFIG_FILE, error))?;
         Ok(Transitional {
             path,
@@ -513,17 +610,32 @@ impl Transitional {
         })
     }
 
-    /// The document of kind `kind`, named `name`, recording `config.yaml`'s path and sha256.
-    fn derived<R: LocationReader>(&self, at: &At<'_, R>, kind: DocumentKind, name: &str) -> Raw {
-        Raw {
+    /// The document of kind `kind`, named `name`, recording `config.yaml`'s path and sha256;
+    /// `None` for a repository settings document whose actions are unmapped.
+    fn derived_if<R: LocationReader>(
+        &self,
+        at: &At<'_, R>,
+        kind: DocumentKind,
+        name: &str,
+    ) -> Option<Raw> {
+        self.documents.document(kind).map(|value| Raw {
             source: at.source(name, &self.path, &self.bytes),
-            value: self.documents.document(kind).clone(),
-        }
+            value,
+        })
+    }
+
+    /// The document of kind `kind`, one the split always yields, named `name`.
+    fn derived<R: LocationReader>(&self, at: &At<'_, R>, kind: DocumentKind, name: &str) -> Raw {
+        self.derived_if(at, kind, name).unwrap_or_else(|| Raw {
+            source: at.source(name, &self.path, &self.bytes),
+            value: Value::Object(Map::new()),
+        })
     }
 }
 
 /// Reads `definitions.yaml` and the repository files, from their own files or, when
-/// `definitions.yaml` is absent and `config.yaml` is present, split from `config.yaml`.
+/// `definitions.yaml` is absent and `config.yaml` is present, split from `config.yaml` without
+/// slug-to-role pairs, since definitions never hold actions.
 async fn read_definitions<R: LocationReader>(
     at: &At<'_, R>,
     project: &ProjectRecord,
@@ -554,7 +666,7 @@ async fn read_definitions<R: LocationReader>(
             path: project_path,
         });
     };
-    let split = Transitional::new(at.kind, project, config_path, bytes)?;
+    let split = Transitional::new(at.kind, project, config_path, bytes, None)?;
     Ok((
         split.derived(at, DocumentKind::Definitions, project_name),
         names
@@ -570,16 +682,18 @@ enum SettingsShape {
     /// documents.
     Documents { path: String, bytes: Vec<u8> },
     /// Split from `config.yaml`.
-    Transitional(Transitional),
+    Transitional(Box<Transitional>),
 }
 
 /// How the settings commit of `at` is read, the one rule both entry points follow: from its
 /// documents when it holds `settings.yaml`; split from `config.yaml` when it holds that file
 /// alone, whatever `mappings/` holds, under the one-repository, one-tracker rule; and refused
-/// with `settings.yaml` missing when it holds neither.
+/// with `settings.yaml` missing when it holds neither. The split takes the slug-to-role pairs
+/// `apps`.
 async fn settings_shape<R: LocationReader>(
     at: &At<'_, R>,
     project: &ProjectRecord,
+    apps: Option<&[(String, AppRole)]>,
 ) -> Result<SettingsShape, ProjectConfigError> {
     let name = DocumentKind::Settings.template();
     let (path, bytes) = at.read(name).await?;
@@ -594,12 +708,13 @@ async fn settings_shape<R: LocationReader>(
             path,
         });
     };
-    Ok(SettingsShape::Transitional(Transitional::new(
+    Ok(SettingsShape::Transitional(Box::new(Transitional::new(
         at.kind,
         project,
         config_path,
         config_bytes,
-    )?))
+        apps,
+    )?)))
 }
 
 impl SettingsShape {
@@ -614,6 +729,45 @@ impl SettingsShape {
             SettingsShape::Transitional(split) => {
                 Ok(split.derived(at, DocumentKind::Settings, name))
             }
+        }
+    }
+
+    /// `trust.yaml`, parsed, or `None` when the documents hold none.
+    async fn trust<R: LocationReader>(
+        &self,
+        at: &At<'_, R>,
+    ) -> Result<Option<Raw>, ProjectConfigError> {
+        let name = DocumentKind::Trust.template();
+        match self {
+            SettingsShape::Documents { .. } => at.optional(name).await,
+            SettingsShape::Transitional(split) => {
+                Ok(Some(split.derived(at, DocumentKind::Trust, name)))
+            }
+        }
+    }
+
+    /// The repository settings document of `key`, parsed, or `None` when the documents hold
+    /// none; the unmapped slug when it is split from `config.yaml` with its actions unmapped.
+    async fn repository_settings<R: LocationReader>(
+        &self,
+        at: &At<'_, R>,
+        key: &RepoKey,
+    ) -> Result<Result<Option<Raw>, UnmappedApp>, ProjectConfigError> {
+        let name = repository_settings_name(key);
+        match self {
+            SettingsShape::Documents { .. } => Ok(Ok(at.optional(&name).await?)),
+            SettingsShape::Transitional(split) => Ok(match &split.documents.actions {
+                Ok(_) => Ok(split.derived_if(at, DocumentKind::RepositorySettings, &name)),
+                Err(app) => Err(app.clone()),
+            }),
+        }
+    }
+
+    /// The App slug that leaves the actions of a split unmapped, if one does.
+    fn unmapped(&self) -> Option<&UnmappedApp> {
+        match self {
+            SettingsShape::Transitional(split) => split.documents.actions.as_ref().err(),
+            SettingsShape::Documents { .. } => None,
         }
     }
 
@@ -742,31 +896,41 @@ fn finish<T: DeserializeOwned>(raw: Raw) -> Result<Document<T>, ProjectConfigErr
 }
 
 /// Reads and checks a project's config: its documents at `pins` of its definitions and settings
-/// locations, through `reads`.
+/// locations, through `reads`. `apps` are the slug-to-role pairs a settings split from
+/// `config.yaml` maps the App slugs of `tracker.actions` through.
 ///
 /// In order, it:
 ///
 /// 1. reads `definitions.yaml`, every repository file, `settings.yaml` and the mapping each
 ///    tracker names, each required and each mapping once, in the order the record's trackers
-///    first name them, at its kind's pin under its location's path, and the single files, each
+///    first name them, `trust.yaml` and each repository's `repository-settings/<repo-key>.yaml`,
+///    each optional, at its kind's pin under its location's path, and the single files, each
 ///    optional; a kind whose project document is absent but whose location holds `config.yaml`
 ///    is split from it instead, every derived document recording `config.yaml`'s path and
 ///    sha256, which only a project with one repository and one tracker may do, and the settings
-///    split yields the mapping `default` only;
+///    split yields the mapping `default` only, `trust.yaml`, and the actions mapped through
+///    `apps`; with `apps`, a slug with no pair is refused, and without them actions that name a
+///    slug are left unmapped, so that [`ProjectConfig::actions`] and
+///    [`ProjectConfig::repository_actions`] fail naming it;
 /// 2. parses each as YAML, a null document reading as an empty mapping;
 /// 3. refuses any key homed in another document, naming its home, and any key with no home;
-/// 4. refuses a component name two repository files declare, and a component setting in
+/// 4. checks the intake trust of `trust.yaml`, and each actions block, of `settings.yaml` and
+///    of each repository settings document: an action in the wrong document is refused naming
+///    its home, and `apps` lists App roles, only `merge` naming one, and only `keeper`;
+/// 5. refuses a component name two repository files declare, and a component setting in
 ///    `settings.yaml` for a name no repository file declares;
-/// 5. refuses a component declaration that is not a mapping;
-/// 6. checks each repository's documents together as the repository config is checked:
-///    `definitions.yaml`, its repository file and `settings.yaml`, with every repository's
-///    components, as one disjoint union, each error naming the document its key is homed in;
-/// 7. checks each mapping's sections;
-/// 8. parses each document into its typed form.
+/// 6. refuses a component declaration that is not a mapping;
+/// 7. checks each repository's documents together as the repository config is checked:
+///    `definitions.yaml`, its repository file and `settings.yaml` without its `actions`, with
+///    every repository's components, as one disjoint union, each error naming the document its
+///    key is homed in;
+/// 8. checks each mapping's sections;
+/// 9. parses each document into its typed form.
 pub async fn load_project_config<R: LocationReader>(
     reads: &R,
     project: &ProjectRecord,
     pins: &Pins,
+    apps: Option<&[(String, AppRole)]>,
 ) -> Result<ProjectConfig, ProjectConfigError> {
     let definitions_at = At {
         reads,
@@ -781,8 +945,24 @@ pub async fn load_project_config<R: LocationReader>(
         commit: &pins.settings,
     };
     let (definitions, repositories) = read_definitions(&definitions_at, project).await?;
-    let shape = settings_shape(&settings_at, project).await?;
+    let shape = settings_shape(&settings_at, project, apps).await?;
     let settings = shape.settings(&settings_at)?;
+    let trust = shape.trust(&settings_at).await?;
+    let mut repository_settings = Vec::with_capacity(project.repositories().len());
+    let mut repository_unmapped = None;
+    for repository in project.repositories() {
+        let raw = match shape
+            .repository_settings(&settings_at, &repository.repo_key)
+            .await?
+        {
+            Ok(raw) => raw,
+            Err(app) => {
+                repository_unmapped = Some(app);
+                None
+            }
+        };
+        repository_settings.push((repository.repo_key.clone(), raw));
+    }
     let mut tracker_mappings = Vec::with_capacity(project.trackers().len());
     let mut mappings: Vec<(MappingName, Raw)> = Vec::new();
     for tracker in project.trackers() {
@@ -814,6 +994,46 @@ pub async fn load_project_config<R: LocationReader>(
     for (_, mapping) in &mappings {
         check_document(mapping, DocumentKind::Mapping)?;
     }
+    if let Some(trust) = &trust {
+        check_document(trust, DocumentKind::Trust)?;
+    }
+    for raw in repository_settings
+        .iter()
+        .filter_map(|(_, raw)| raw.as_ref())
+    {
+        check_document(raw, DocumentKind::RepositorySettings)?;
+    }
+
+    // Intake trust and the actions.
+    let intake_trust = match trust.as_ref().and_then(|raw| raw.value.get("ingest")) {
+        Some(ingest) => {
+            check_intake_trust(ingest, &Path::root().key("ingest")).map_err(|error| {
+                ProjectConfigError::Document {
+                    document: DocumentKind::Trust.template().to_owned(),
+                    error,
+                }
+            })?
+        }
+        None => IntakeTrust::default(),
+    };
+    let actions = match shape.unmapped() {
+        Some(app) => Err(unmapped(app)),
+        None => Ok(actions_of(&settings, DocumentKind::Settings)?),
+    };
+    let repository_actions = match &repository_unmapped {
+        Some(app) => Err(unmapped(app)),
+        None => {
+            let mut tables = Vec::with_capacity(repository_settings.len());
+            for (key, raw) in &repository_settings {
+                let table = match raw {
+                    Some(raw) => actions_of(raw, DocumentKind::RepositorySettings)?,
+                    None => RoleActionTable::default(),
+                };
+                tables.push((key.clone(), table));
+            }
+            Ok(tables)
+        }
+    };
 
     // Component names, unique across the repository files.
     let mut declared: BTreeMap<String, &str> = BTreeMap::new();
@@ -878,6 +1098,7 @@ pub async fn load_project_config<R: LocationReader>(
                 continue;
             };
             map.remove("components");
+            map.remove("actions");
             merge(&mut union, map, &Path::root(), &raw.source.name)?;
         }
         if repository.value.get("components").is_some() {
@@ -896,7 +1117,10 @@ pub async fn load_project_config<R: LocationReader>(
                         .map_or_else(|| repository.source.name.clone(), |name| (*name).to_owned()),
                     _ => repository.source.name.clone(),
                 },
-                DocumentKind::Settings | DocumentKind::Mapping => settings.source.name.clone(),
+                DocumentKind::Settings
+                | DocumentKind::Mapping
+                | DocumentKind::Trust
+                | DocumentKind::RepositorySettings => settings.source.name.clone(),
             };
             return Err(ProjectConfigError::Document { document, error });
         }
@@ -922,8 +1146,26 @@ pub async fn load_project_config<R: LocationReader>(
             .map(|(name, raw)| Ok((name, finish(raw)?)))
             .collect::<Result<_, ProjectConfigError>>()?,
         tracker_mappings,
+        trust: trust.map(finish).transpose()?,
+        intake_trust,
+        actions,
+        repository_settings: repository_settings
+            .into_iter()
+            .map(|(key, raw)| Ok((key, raw.map(finish).transpose()?)))
+            .collect::<Result<_, ProjectConfigError>>()?,
+        repository_actions,
         files,
     })
+}
+
+/// The actions block of `raw`, a document of kind `document` whose homes are checked, trusting
+/// no one when it has none.
+fn actions_of(raw: &Raw, document: DocumentKind) -> Result<RoleActionTable, ProjectConfigError> {
+    match raw.value.get("actions") {
+        Some(actions) => check_role_actions(actions, document)
+            .map_err(|error| home_error(&raw.source.name, error)),
+        None => Ok(RoleActionTable::default()),
+    }
 }
 
 /// Reads and checks the mapping the tracker keyed `tracker` names, at the settings commit
@@ -953,7 +1195,7 @@ pub async fn load_tracker_mapping<R: LocationReader>(
         location: project.settings(),
         commit: settings,
     };
-    let shape = settings_shape(&at, project).await?;
+    let shape = settings_shape(&at, project, None).await?;
     let raw = shape
         .mapping(&at, &entry.tracker_key, &entry.mapping)
         .await?;

@@ -1,15 +1,17 @@
 //! `tracker.ingest` loads into a [`Trust`], and [`Trust::trusts_owner`] combines the trusted
 //! labels and owner as `match` says; [`Trust::trusts`] gives the same answer with the author as
 //! the owner. `tracker.actions` loads into an [`ActionTable`] with a row for
-//! every [`Action`], and the loader refuses a table that is not one.
+//! every [`Action`], and the loader refuses a table that is not one. [`IntakeTrust::trusts_owner`]
+//! adds the permission rule, and gives [`Trust::trusts_owner`]'s answer with that rule off.
 
 #![cfg(test)]
 
 use mintswarm_config::{
-    Action, ActionTable, ActionTrust, People, Trust, TrustMatch, load_repo_config,
+    Action, ActionTable, ActionTrust, IntakeTrust, People, Trust, TrustMatch, TrustPermission,
+    load_repo_config,
 };
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::tracker::{Issue, Login};
+use mintswarm_domain::tracker::{Issue, Login, RepoRole};
 use serde_json::{Value, json};
 
 const REPO_JSON: &str = include_str!("conformance/repo-config.json");
@@ -399,4 +401,244 @@ fn action_names_follow_the_variants() {
         assert_eq!(Action::ALL[n], action);
         assert_eq!(action.as_str(), name);
     }
+}
+
+/// Every owner permission the rule can be given: each [`RepoRole`], and `None` for unknown.
+const OWNER_ROLES: [Option<RepoRole>; 7] = [
+    Some(RepoRole::Admin),
+    Some(RepoRole::Maintain),
+    Some(RepoRole::Write),
+    Some(RepoRole::Triage),
+    Some(RepoRole::Read),
+    Some(RepoRole::NoAccess),
+    None,
+];
+
+/// Every configured permission.
+const PERMISSIONS: [TrustPermission; 4] = [
+    TrustPermission::Write,
+    TrustPermission::Maintain,
+    TrustPermission::Admin,
+    TrustPermission::Off,
+];
+
+/// Whether `role` is at or above `permission`, spelled out for the table.
+fn at_or_above(role: Option<RepoRole>, permission: TrustPermission) -> bool {
+    let rank = |role: RepoRole| match role {
+        RepoRole::Admin => 3,
+        RepoRole::Maintain => 2,
+        RepoRole::Write => 1,
+        RepoRole::Triage | RepoRole::Read | RepoRole::NoAccess => 0,
+    };
+    let needed = match permission {
+        TrustPermission::Write => 1,
+        TrustPermission::Maintain => 2,
+        TrustPermission::Admin => 3,
+        TrustPermission::Off => return false,
+    };
+    role.is_some_and(|role| rank(role) >= needed)
+}
+
+fn strings(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+fn logins(names: &[&str]) -> Vec<Login> {
+    names.iter().map(|name| Login((*name).to_owned())).collect()
+}
+
+/// One row of the intake trust table.
+struct Row {
+    authors: &'static [&'static str],
+    permission: TrustPermission,
+    owner: Option<&'static str>,
+    role: Option<RepoRole>,
+    labels: &'static [&'static str],
+    r#match: TrustMatch,
+    trusted: bool,
+}
+
+fn check(row: &Row) {
+    let trust = IntakeTrust {
+        labels: strings(&["mintswarm"]),
+        permission: row.permission,
+        authors: logins(row.authors),
+        r#match: row.r#match,
+    };
+    let owner = row.owner.map(|owner| Login(owner.to_owned()));
+    assert_eq!(
+        trust.trusts_owner(&strings(row.labels), owner.as_ref(), row.role),
+        row.trusted,
+        "authors {:?}, permission {:?}, owner {:?} ({:?}), labels {:?}, match {:?}",
+        row.authors,
+        row.permission,
+        row.owner,
+        row.role,
+        row.labels,
+        row.r#match
+    );
+}
+
+#[test]
+fn intake_trust_rule_table() {
+    let mut rows = Vec::new();
+    // Authors empty: the permission rule decides the author half, `none` trusting no one.
+    for permission in PERMISSIONS {
+        for role in OWNER_ROLES {
+            rows.push(Row {
+                authors: &[],
+                permission,
+                owner: Some("someone"),
+                role,
+                labels: &[],
+                r#match: TrustMatch::Any,
+                trusted: at_or_above(role, permission),
+            });
+        }
+    }
+    // Authors listed: the list decides alone, whatever the owner's permission and the rule.
+    for permission in PERMISSIONS {
+        for role in OWNER_ROLES {
+            for (owner, trusted) in [("zmij", true), ("ZMIJ", true), ("someone", false)] {
+                rows.push(Row {
+                    authors: &["zmij"],
+                    permission,
+                    owner: Some(owner),
+                    role,
+                    labels: &[],
+                    r#match: TrustMatch::Any,
+                    trusted,
+                });
+            }
+        }
+    }
+    // No owner: never a trusted author.
+    for permission in PERMISSIONS {
+        for authors in [&[][..], &["zmij"][..]] {
+            rows.push(Row {
+                authors,
+                permission,
+                owner: None,
+                role: Some(RepoRole::Admin),
+                labels: &[],
+                r#match: TrustMatch::Any,
+                trusted: false,
+            });
+        }
+    }
+    // Labels and `match`, as before.
+    let writer = Some(RepoRole::Write);
+    let reader = Some(RepoRole::Read);
+    for (labels, role, r#match, trusted) in [
+        (&["mintswarm"][..], reader, TrustMatch::Any, true),
+        (&["Mintswarm"][..], reader, TrustMatch::Any, true),
+        (&["other"][..], reader, TrustMatch::Any, false),
+        (&["other"][..], writer, TrustMatch::Any, true),
+        (&["mintswarm"][..], writer, TrustMatch::All, true),
+        (&["mintswarm"][..], reader, TrustMatch::All, false),
+        (&["other"][..], writer, TrustMatch::All, false),
+        (&[][..], writer, TrustMatch::All, false),
+    ] {
+        rows.push(Row {
+            authors: &[],
+            permission: TrustPermission::Write,
+            owner: Some("someone"),
+            role,
+            labels,
+            r#match,
+            trusted,
+        });
+    }
+    // `none` leaves only the label half: `any` needs the label, `all` trusts nothing.
+    for (labels, r#match, trusted) in [
+        (&["mintswarm"][..], TrustMatch::Any, true),
+        (&["other"][..], TrustMatch::Any, false),
+        (&["mintswarm"][..], TrustMatch::All, false),
+    ] {
+        rows.push(Row {
+            authors: &[],
+            permission: TrustPermission::Off,
+            owner: Some("someone"),
+            role: Some(RepoRole::Admin),
+            labels,
+            r#match,
+            trusted,
+        });
+    }
+    for row in &rows {
+        check(row);
+    }
+    assert!(!IntakeTrust::default().trusts_owner(
+        &strings(&["mintswarm"]),
+        Some(&Login("zmij".to_owned())),
+        Some(RepoRole::Admin)
+    ));
+}
+
+#[test]
+fn legacy_trust_is_the_rule_with_permission_off() {
+    let label_sets: [&[&str]; 4] = [&[], &["mintswarm"], &["MINTSWARM", "other"], &["other"]];
+    let owners = [None, Some("zmij"), Some("Zmij"), Some("someone")];
+    for authors in [&[][..], &["zmij"][..], &["zmij", "other"][..]] {
+        for labels in [&[][..], &["mintswarm"][..]] {
+            for r#match in [TrustMatch::Any, TrustMatch::All] {
+                let legacy = Trust {
+                    labels: strings(labels),
+                    authors: logins(authors),
+                    r#match,
+                };
+                let rule = IntakeTrust {
+                    labels: strings(labels),
+                    permission: TrustPermission::Off,
+                    authors: logins(authors),
+                    r#match,
+                };
+                for issue_labels in label_sets {
+                    for owner in owners {
+                        let owner = owner.map(|owner| Login(owner.to_owned()));
+                        let expected = legacy.trusts_owner(&strings(issue_labels), owner.as_ref());
+                        for role in OWNER_ROLES {
+                            assert_eq!(
+                                rule.trusts_owner(&strings(issue_labels), owner.as_ref(), role),
+                                expected,
+                                "authors {authors:?}, labels {labels:?}, {:?}, issue \
+                                 {issue_labels:?} by {owner:?} ({role:?})",
+                                r#match
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn permission_names_follow_the_variants() {
+    let names: Vec<&str> = TrustPermission::NAMES
+        .iter()
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(names, ["write", "maintain", "admin", "none"]);
+    let values: Vec<TrustPermission> = TrustPermission::NAMES
+        .iter()
+        .map(|(_, value)| *value)
+        .collect();
+    assert_eq!(values, PERMISSIONS);
+}
+
+#[test]
+fn action_homes() {
+    use mintswarm_config::DocumentKind;
+    for (action, home) in [
+        (Action::ApprovePlan, DocumentKind::Settings),
+        (Action::ApproveDesign, DocumentKind::Settings),
+        (Action::ApproveDecomposition, DocumentKind::Settings),
+        (Action::ApprovePr, DocumentKind::RepositorySettings),
+        (Action::Merge, DocumentKind::RepositorySettings),
+    ] {
+        assert_eq!(action.home(), home, "{}", action.as_str());
+        assert_eq!(Action::from_name(action.as_str()), Some(action));
+    }
+    assert_eq!(Action::from_name("approve"), None);
 }
