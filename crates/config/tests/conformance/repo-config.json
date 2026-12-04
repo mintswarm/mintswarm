@@ -617,6 +617,21 @@
           ]
         },
         {
+          "name": "github-selftest-rust",
+          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner bash .mintswarm/dogfood/github/selftest.sh",
+          "crates": [
+            "mintswarm-runner"
+          ],
+          "paths": [
+            ".mintswarm/dogfood/**",
+            ".mintswarm/config.yaml",
+            ".shellcheckrc",
+            ".github/CODEOWNERS",
+            "crates/config/tests/conformance/project-setup.json",
+            "crates/config/tests/conformance/tracker-state.json"
+          ]
+        },
+        {
           "name": "ancestor-decisions-selftest",
           "command": "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py",
           "paths": [
@@ -627,6 +642,27 @@
         {
           "name": "session-skills-selftest",
           "command": "python3 -I .claude/skills/msw-judged-land/selftest.py",
+          "paths": [
+            ".claude/skills/**",
+            ".claude/settings.json",
+            ".claude/agents/**",
+            ".github/CODEOWNERS",
+            ".mintswarm/dogfood/github/assign-approvers.py",
+            ".mintswarm/dogfood/github/watch-plan-approvals.py",
+            ".mintswarm/dogfood/github/ancestor-decisions.py",
+            ".mintswarm/dogfood/github/msw-state.py",
+            ".mintswarm/dogfood/github/bot-gh.sh",
+            ".mintswarm/dogfood/project-setup.py",
+            ".mintswarm/dogfood/project-setup.yaml",
+            ".mintswarm/dogfood/packs/pack.py"
+          ]
+        },
+        {
+          "name": "session-skills-selftest-rust",
+          "command": "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 -I .claude/skills/msw-judged-land/selftest.py",
+          "crates": [
+            "mintswarm-runner"
+          ],
           "paths": [
             ".claude/skills/**",
             ".claude/settings.json",
