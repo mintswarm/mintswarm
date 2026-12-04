@@ -16,17 +16,21 @@ use mintswarm_proto::runner::v1::{
     AttemptStartFailed, AttemptStartFailedReason, AttemptStarted, AttemptSuspended,
     AuthenticateRequest, AuthenticateResponse, BlobPurpose, CancelClaim, CapabilitiesUpdate,
     Checkpoint, CheckpointFile, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult,
-    ConnectRequest, ConnectResponse, Directive, DirectiveDisposition, DirectiveReceipt, EventBatch,
-    Facts, GateResult, GetBlobHeader, GetBlobRequest, GetBlobResponse, GoAway, GoAwayReason,
-    Goodbye, GoodbyeReason, Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted,
-    HelloAck, HelloRejected, HelloRejectionStatus, HelloRepository, InputFile, Lease, LeaseState,
-    LoadSummary, NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
-    ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse, Reauthenticate,
-    Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository, Resend, RunnerEvent,
-    RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StageResult, StageStatus,
-    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, SuspendReason, Telemetry, Usage,
-    Warning, assignment, connect_request, connect_response, directive, get_blob_response,
-    hello_ack, lease_state, probe_result, progress, put_blob_request, runner_event, usage,
+    CommitParameters, ConnectRequest, ConnectResponse, Credential, CredentialDenialReason,
+    CredentialPurpose, CredentialRequest, CredentialResponse, Denied, Directive,
+    DirectiveDisposition, DirectiveReceipt, EventBatch, Facts, FetchBinding, GateCommand,
+    GateResult, GatesParameters, GetBlobHeader, GetBlobRequest, GetBlobResponse, GoAway,
+    GoAwayReason, Goodbye, GoodbyeReason, Harness, Heartbeat, HeartbeatAck, HeldAttempt, Hello,
+    HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus, HelloRepository, InputRef,
+    KeepRoundKind, KeepRoundParameters, LandingFactsParameters, Lease, LeaseState, LoadSummary,
+    NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
+    ProjectRepository, PushBinding, PushParameters, PutBlobHeader, PutBlobRequest, PutBlobResponse,
+    Reauthenticate, Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository,
+    Resend, RunnerEvent, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
+    StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind,
+    SuspendReason, Telemetry, Usage, Warning, assignment, connect_request, connect_response,
+    credential_request, credential_response, directive, get_blob_response, hello_ack, lease_state,
+    probe_result, progress, put_blob_request, runner_event, step_job, usage,
 };
 
 const REQUEST: &str = "mintswarm.runner.v1.ConnectRequest";
@@ -336,10 +340,11 @@ fn suspended() -> AttemptSuspended {
     }
 }
 
-fn input() -> InputFile {
-    InputFile {
+fn input() -> InputRef {
+    InputRef {
         path: "issue.md".to_owned(),
         sha256: sha(),
+        size: 1,
     }
 }
 
@@ -376,6 +381,166 @@ fn step_job() -> StepJob {
         base: "ab".repeat(20),
         head: None,
         inputs: vec![input()],
+        parameters: Some(step_job::Parameters::Gates(gates_parameters())),
+    }
+}
+
+fn gates_parameters() -> GatesParameters {
+    GatesParameters {
+        gates: vec![GateCommand {
+            name: "rust-test".to_owned(),
+            command: "cargo nextest run".to_owned(),
+            timeout_seconds: None,
+        }],
+    }
+}
+
+/// A full, non-zero SHA-1 commit id.
+fn commit() -> String {
+    "9a".repeat(20)
+}
+
+fn push_parameters() -> PushParameters {
+    PushParameters {
+        remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+        branch: "mintswarm/467-runner-protos".to_owned(),
+        work_branch: "master".to_owned(),
+        expected_remote_head: Some(commit()),
+    }
+}
+
+fn keep_round_parameters() -> KeepRoundParameters {
+    KeepRoundParameters {
+        kind: KeepRoundKind::Review.into(),
+        round: 1,
+        no_address: true,
+    }
+}
+
+fn landing_facts_parameters() -> LandingFactsParameters {
+    LandingFactsParameters {
+        remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+        pull_request: 1,
+        issue: 467,
+        approver: "zmij".to_owned(),
+        approved_at: at(),
+        approval_url: None,
+        approval_id: None,
+    }
+}
+
+/// Each kind that takes parameters, with a valid instance of its case.
+fn kinds_with_parameters() -> Vec<(StepKind, step_job::Parameters)> {
+    vec![
+        (
+            StepKind::Push,
+            step_job::Parameters::Push(push_parameters()),
+        ),
+        (
+            StepKind::Gates,
+            step_job::Parameters::Gates(gates_parameters()),
+        ),
+        (
+            StepKind::Commit,
+            step_job::Parameters::Commit(CommitParameters {
+                message: "feat(api): a message".to_owned(),
+            }),
+        ),
+        (
+            StepKind::KeepRound,
+            step_job::Parameters::KeepRound(keep_round_parameters()),
+        ),
+        (
+            StepKind::LandingFacts,
+            step_job::Parameters::LandingFacts(landing_facts_parameters()),
+        ),
+    ]
+}
+
+/// Every kind a plane may name that takes no parameters.
+const KINDS_WITHOUT_PARAMETERS: [StepKind; 5] = [
+    StepKind::Prepare,
+    StepKind::Bundle,
+    StepKind::DependencyInputs,
+    StepKind::TrackerEffects,
+    StepKind::FileChildren,
+];
+
+/// A step assignment of `kind` with `parameters`.
+fn step_of(kind: StepKind, parameters: Option<step_job::Parameters>) -> Assignment {
+    Assignment {
+        work: Some(assignment::Work::Step(StepJob {
+            step: kind.into(),
+            parameters,
+            ..step_job()
+        })),
+        ..step_assignment()
+    }
+}
+
+/// A step assignment with `parameters` set to `case`.
+fn with_parameters(case: step_job::Parameters) -> Assignment {
+    let kind = kinds_with_parameters()
+        .into_iter()
+        .find(|(_, valid)| std::mem::discriminant(valid) == std::mem::discriminant(&case))
+        .map(|(kind, _)| kind)
+        .expect("a kind takes the case");
+    step_of(kind, Some(case))
+}
+
+/// The path of the first assignment's step parameters.
+fn parameters_path(case: &str) -> String {
+    format!("{FIRST}.work.step.parameters.{case}")
+}
+
+fn fetch_request() -> CredentialRequest {
+    CredentialRequest {
+        request_id: "c1".to_owned(),
+        purpose: CredentialPurpose::Fetch.into(),
+        job_id: "j2".to_owned(),
+        attempt_id: "a2".to_owned(),
+        lease_epoch: 1,
+        binding: Some(credential_request::Binding::Fetch(FetchBinding {
+            remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+        })),
+    }
+}
+
+fn push_binding() -> PushBinding {
+    PushBinding {
+        branch: "mintswarm/467-runner-protos".to_owned(),
+        commit: commit(),
+        expected_remote_head: Some("78".repeat(20)),
+        changes_bundle_sha256: sha(),
+    }
+}
+
+fn push_request() -> CredentialRequest {
+    CredentialRequest {
+        purpose: CredentialPurpose::Push.into(),
+        binding: Some(credential_request::Binding::Push(push_binding())),
+        ..fetch_request()
+    }
+}
+
+fn credential() -> CredentialResponse {
+    CredentialResponse {
+        request_id: "c1".to_owned(),
+        result: Some(credential_response::Result::Credential(Credential {
+            token: secret("token"),
+            expires_at: at(),
+            permissions: vec!["contents: write".to_owned()],
+        })),
+    }
+}
+
+fn denied() -> CredentialResponse {
+    CredentialResponse {
+        request_id: "c1".to_owned(),
+        result: Some(credential_response::Result::Denied(Denied {
+            reason: CredentialDenialReason::NotBound.into(),
+            detail: String::new(),
+        })),
     }
 }
 
@@ -385,6 +550,8 @@ fn stage_assignment() -> Assignment {
         work: Some(assignment::Work::Stage(stage_job())),
         lease: lease(),
         checkpoint: Some(checkpoint()),
+        attempt_number: 2,
+        api_key: secret("key"),
     }
 }
 
@@ -394,6 +561,8 @@ fn step_assignment() -> Assignment {
         work: Some(assignment::Work::Step(step_job())),
         lease: lease(),
         checkpoint: None,
+        attempt_number: 1,
+        api_key: None,
     }
 }
 
@@ -449,6 +618,18 @@ fn every_request() -> Vec<ConnectRequest> {
         })),
         request(connect_request::Body::Heartbeat(heartbeat())),
         events(every_event()),
+        request(connect_request::Body::CredentialRequest(fetch_request())),
+        request(connect_request::Body::CredentialRequest(push_request())),
+        request(connect_request::Body::CredentialRequest(
+            CredentialRequest {
+                binding: Some(credential_request::Binding::Push(PushBinding {
+                    expected_remote_head: None,
+                    commit: "9a".repeat(32),
+                    ..push_binding()
+                })),
+                ..push_request()
+            },
+        )),
         request(connect_request::Body::Reauthenticate(Reauthenticate {
             access_token: secret("token"),
         })),
@@ -532,6 +713,19 @@ fn every_response() -> Vec<ConnectResponse> {
             })),
         })),
         granted(vec![stage_assignment(), step_assignment()]),
+        granted(
+            kinds_with_parameters()
+                .into_iter()
+                .map(|(kind, case)| step_of(kind, Some(case)))
+                .chain(
+                    KINDS_WITHOUT_PARAMETERS
+                        .into_iter()
+                        .map(|kind| step_of(kind, None)),
+                )
+                .collect(),
+        ),
+        response(connect_response::Body::CredentialResponse(credential())),
+        response(connect_response::Body::CredentialResponse(denied())),
         response(connect_response::Body::ClaimResult(ClaimResult {
             request_id: "r1".to_owned(),
             assignments: Vec::new(),
@@ -616,6 +810,8 @@ fn a_valid_instance_of_each_type_is_accepted_unchanged() {
         })),
     });
     every_response().into_iter().for_each(accepted);
+    accepted(stage_assignment());
+    accepted(step_assignment());
 }
 
 #[test]
@@ -1038,6 +1234,7 @@ fn the_default_instance_of_every_checked_type_is_refused() {
     refuses::<PutBlobResponse>();
     refuses::<GetBlobResponse>();
     refuses::<ConnectResponse>();
+    refuses::<Assignment>();
 }
 
 #[test]
@@ -1075,6 +1272,15 @@ fn each_envelope_with_a_default_body_case_returns_without_a_panic() {
         }),
         Req::Goodbye(Goodbye::default()),
         Req::Telemetry(Telemetry::default()),
+        Req::CredentialRequest(CredentialRequest::default()),
+        Req::CredentialRequest(CredentialRequest {
+            binding: Some(credential_request::Binding::Fetch(FetchBinding::default())),
+            ..CredentialRequest::default()
+        }),
+        Req::CredentialRequest(CredentialRequest {
+            binding: Some(credential_request::Binding::Push(PushBinding::default())),
+            ..CredentialRequest::default()
+        }),
     ] {
         let _ = request(body).receive();
     }
@@ -1092,6 +1298,17 @@ fn each_envelope_with_a_default_body_case_returns_without_a_panic() {
         Res::NeedBlobs(NeedBlobs::default()),
         Res::Resend(Resend::default()),
         Res::GoAway(GoAway::default()),
+        Res::CredentialResponse(CredentialResponse::default()),
+        Res::CredentialResponse(CredentialResponse {
+            result: Some(credential_response::Result::Credential(
+                Credential::default(),
+            )),
+            ..CredentialResponse::default()
+        }),
+        Res::CredentialResponse(CredentialResponse {
+            result: Some(credential_response::Result::Denied(Denied::default())),
+            ..CredentialResponse::default()
+        }),
     ] {
         let _ = response(body).receive();
     }
@@ -1377,7 +1594,7 @@ fn a_stage_job_keeps_its_rules() {
     );
     refused(
         granted(vec![stage(StageJob {
-            inputs: vec![InputFile {
+            inputs: vec![InputRef {
                 sha256: "ab".repeat(31),
                 ..input()
             }],
@@ -1439,7 +1656,7 @@ fn a_step_job_keeps_its_rules() {
     );
     refused(
         granted(vec![step(StepJob {
-            inputs: vec![InputFile {
+            inputs: vec![InputRef {
                 sha256: String::new(),
                 ..input()
             }],
@@ -1452,17 +1669,559 @@ fn a_step_job_keeps_its_rules() {
     );
 }
 
-#[test]
-fn a_step_assignment_with_an_unknown_step_kind_is_kept() {
-    let job = StepJob {
-        step: 99,
-        ..step_job()
-    };
-    let message = granted(vec![Assignment {
-        work: Some(assignment::Work::Step(job)),
+const ASSIGNMENT: &str = "mintswarm.runner.v1.Assignment";
+
+/// A step assignment whose `StepKind` this build does not know.
+fn unknown_kind() -> Assignment {
+    Assignment {
+        work: Some(assignment::Work::Step(StepJob {
+            step: 99,
+            parameters: None,
+            ..step_job()
+        })),
         ..step_assignment()
-    }]);
-    accepted(message);
+    }
+}
+
+#[test]
+fn an_unknown_step_kind_passes_the_envelope_with_the_assignments_beside_it() {
+    let message = granted(vec![unknown_kind(), step_assignment()]);
+    let received = message.clone().receive().expect("the envelope is accepted");
+    assert_eq!(received, message);
+    let Some(connect_response::Body::ClaimResult(result)) = received.body else {
+        panic!("the claim result is kept");
+    };
+    assert_eq!(result.assignments, vec![unknown_kind(), step_assignment()]);
+    // An unknown kind skips the parameter checks, whatever case it carries.
+    let mut odd = unknown_kind();
+    if let Some(assignment::Work::Step(step)) = &mut odd.work {
+        step.parameters = Some(step_job::Parameters::Commit(CommitParameters::default()));
+    }
+    accepted(granted(vec![odd]));
+}
+
+#[test]
+fn assignment_receive_refuses_an_unknown_step_kind_as_unsupported() {
+    let error = unknown_kind()
+        .receive()
+        .expect_err("an unknown kind is refused");
+    assert_eq!(
+        (error.message.as_str(), error.field.as_str(), &error.rule),
+        (ASSIGNMENT, "work.step.step", &Rule::Unsupported { raw: 99 }),
+        "{error}"
+    );
+    assert!(!error.rule.closes_stream());
+    assert!(error.to_string().contains("unsupported"), "{error}");
+    accepted(stage_assignment());
+    accepted(step_assignment());
+}
+
+#[test]
+fn a_fatal_violation_beside_an_unknown_step_kind_is_still_refused() {
+    let mut broken = unknown_kind();
+    broken.lease = None;
+    refused(
+        granted(vec![broken.clone()]).receive(),
+        RESPONSE,
+        &format!("{FIRST}.lease"),
+        Rule::Missing,
+    );
+    let mut second = step_assignment();
+    second.lease = None;
+    refused(
+        granted(vec![unknown_kind(), second]).receive(),
+        RESPONSE,
+        "body.claim_result.assignments[1].lease",
+        Rule::Missing,
+    );
+    // The fatal rule comes first in the assignment's own check too.
+    let error = broken.receive().expect_err("a missing lease is refused");
+    assert_eq!(error.rule, Rule::Missing);
+    assert!(error.rule.closes_stream());
+}
+
+#[test]
+fn only_no_body_and_unsupported_keep_the_stream() {
+    assert!(!Rule::NoBody.closes_stream());
+    assert!(!Rule::Unsupported { raw: 99 }.closes_stream());
+    for rule in [
+        Rule::Missing,
+        Rule::Unspecified,
+        Rule::UnknownValue { raw: 99 },
+        Rule::EmptyId,
+        Rule::Zero,
+        Rule::Exclusive,
+        Rule::CaseMismatch,
+        Rule::MalformedCommit,
+    ] {
+        assert!(rule.closes_stream(), "{rule:?}");
+    }
+}
+
+#[test]
+fn each_step_kind_takes_its_own_parameters_case() {
+    let cases = kinds_with_parameters();
+    for (index, (kind, case)) in cases.iter().enumerate() {
+        accepted(granted(vec![step_of(*kind, Some(case.clone()))]));
+        refused(
+            granted(vec![step_of(*kind, None)]).receive(),
+            RESPONSE,
+            &format!("{FIRST}.work.step.parameters"),
+            Rule::Missing,
+        );
+        let (_, other) = &cases[(index + 1) % cases.len()];
+        let other_name = parameters_name(other);
+        refused(
+            granted(vec![step_of(*kind, Some(other.clone()))]).receive(),
+            RESPONSE,
+            &parameters_path(other_name),
+            Rule::CaseMismatch,
+        );
+    }
+    for kind in KINDS_WITHOUT_PARAMETERS {
+        accepted(granted(vec![step_of(kind, None)]));
+        for (_, case) in &cases {
+            refused(
+                granted(vec![step_of(kind, Some(case.clone()))]).receive(),
+                RESPONSE,
+                &parameters_path(parameters_name(case)),
+                Rule::CaseMismatch,
+            );
+        }
+    }
+}
+
+/// The oneof name of a step job's parameters.
+fn parameters_name(case: &step_job::Parameters) -> &'static str {
+    match case {
+        step_job::Parameters::Push(_) => "push",
+        step_job::Parameters::Gates(_) => "gates",
+        step_job::Parameters::Commit(_) => "commit",
+        step_job::Parameters::KeepRound(_) => "keep_round",
+        step_job::Parameters::LandingFacts(_) => "landing_facts",
+    }
+}
+
+/// Refuses `case` at `field` of its parameters message with `rule`.
+fn refused_parameters(case: step_job::Parameters, field: &str, rule: Rule) {
+    let name = parameters_name(&case);
+    refused(
+        granted(vec![with_parameters(case)]).receive(),
+        RESPONSE,
+        &format!("{}.{field}", parameters_path(name)),
+        rule,
+    );
+}
+
+#[test]
+fn push_parameters_need_their_fields_and_full_commit_ids() {
+    use step_job::Parameters::Push;
+    let push = |change: fn(&mut PushParameters)| {
+        let mut parameters = push_parameters();
+        change(&mut parameters);
+        Push(parameters)
+    };
+    refused_parameters(push(|p| p.remote.clear()), "remote", Rule::Missing);
+    refused_parameters(push(|p| p.branch.clear()), "branch", Rule::Missing);
+    refused_parameters(
+        push(|p| p.branch = "a..b".to_owned()),
+        "branch",
+        Rule::InvalidBranch,
+    );
+    refused_parameters(
+        push(|p| p.work_branch = "a..b".to_owned()),
+        "work_branch",
+        Rule::InvalidBranch,
+    );
+    for head in [
+        "9a9a9a9",
+        &"9A".repeat(20),
+        &"0".repeat(40),
+        &"0".repeat(64),
+    ] {
+        let mut parameters = push_parameters();
+        parameters.expected_remote_head = Some(head.to_owned());
+        refused_parameters(
+            Push(parameters),
+            "expected_remote_head",
+            Rule::MalformedCommit,
+        );
+    }
+    for head in [Some("9a".repeat(20)), Some("9a".repeat(32)), None] {
+        let mut parameters = push_parameters();
+        parameters.expected_remote_head = head;
+        accepted(granted(vec![with_parameters(Push(parameters))]));
+    }
+}
+
+#[test]
+fn gates_parameters_need_named_commands() {
+    use step_job::Parameters::Gates;
+    refused_parameters(
+        Gates(GatesParameters { gates: Vec::new() }),
+        "gates",
+        Rule::Missing,
+    );
+    let gates = |change: fn(&mut GateCommand)| {
+        let mut parameters = gates_parameters();
+        change(&mut parameters.gates[0]);
+        Gates(parameters)
+    };
+    refused_parameters(gates(|g| g.name.clear()), "gates[0].name", Rule::Missing);
+    refused_parameters(
+        gates(|g| g.command.clear()),
+        "gates[0].command",
+        Rule::Missing,
+    );
+    refused_parameters(
+        gates(|g| g.timeout_seconds = Some(0)),
+        "gates[0].timeout_seconds",
+        Rule::Zero,
+    );
+    accepted(granted(vec![with_parameters(gates(|g| {
+        g.timeout_seconds = Some(1);
+    }))]));
+}
+
+#[test]
+fn commit_parameters_need_a_message() {
+    refused_parameters(
+        step_job::Parameters::Commit(CommitParameters::default()),
+        "message",
+        Rule::Missing,
+    );
+}
+
+#[test]
+fn keep_round_parameters_need_a_kind_and_round() {
+    use step_job::Parameters::KeepRound;
+    let round = |change: fn(&mut KeepRoundParameters)| {
+        let mut parameters = keep_round_parameters();
+        change(&mut parameters);
+        KeepRound(parameters)
+    };
+    refused_parameters(round(|r| r.kind = 0), "kind", Rule::Unspecified);
+    refused_parameters(round(|r| r.kind = 9), "kind", Rule::UnknownValue { raw: 9 });
+    refused_parameters(round(|r| r.round = 0), "round", Rule::Zero);
+    refused_parameters(
+        round(|r| r.kind = KeepRoundKind::Gates.into()),
+        "no_address",
+        Rule::Exclusive,
+    );
+    accepted(granted(vec![with_parameters(round(|r| {
+        r.kind = KeepRoundKind::Gates.into();
+        r.no_address = false;
+    }))]));
+    accepted(granted(vec![with_parameters(round(|r| {
+        r.no_address = false
+    }))]));
+}
+
+#[test]
+fn landing_facts_parameters_need_the_landing_and_its_approval() {
+    use step_job::Parameters::LandingFacts;
+    let facts = |change: fn(&mut LandingFactsParameters)| {
+        let mut parameters = landing_facts_parameters();
+        change(&mut parameters);
+        LandingFacts(parameters)
+    };
+    refused_parameters(facts(|f| f.remote.clear()), "remote", Rule::Missing);
+    refused_parameters(facts(|f| f.pull_request = 0), "pull_request", Rule::Zero);
+    refused_parameters(facts(|f| f.issue = 0), "issue", Rule::Zero);
+    refused_parameters(facts(|f| f.approver.clear()), "approver", Rule::Missing);
+    refused_parameters(
+        facts(|f| f.approved_at = None),
+        "approved_at",
+        Rule::Missing,
+    );
+    accepted(granted(vec![with_parameters(facts(|f| {
+        f.approval_url = Some("https://example.com/approval".to_owned());
+        f.approval_id = Some("42".to_owned());
+    }))]));
+}
+
+#[test]
+fn an_assignment_needs_an_attempt_number_and_a_valued_api_key() {
+    let mut a = step_assignment();
+    a.attempt_number = 0;
+    refused(
+        granted(vec![a]).receive(),
+        RESPONSE,
+        &format!("{FIRST}.attempt_number"),
+        Rule::Zero,
+    );
+    let mut a = stage_assignment();
+    a.api_key = secret("");
+    refused(
+        granted(vec![a]).receive(),
+        RESPONSE,
+        &format!("{FIRST}.api_key.value"),
+        Rule::Missing,
+    );
+}
+
+const CREDENTIAL_REQUEST: &str = "body.credential_request";
+
+/// Refuses `m` as a `credential_request` at `field` with `rule`.
+fn refused_request(m: CredentialRequest, field: &str, rule: Rule) {
+    refused(
+        request(connect_request::Body::CredentialRequest(m)).receive(),
+        REQUEST,
+        &format!("{CREDENTIAL_REQUEST}.{field}"),
+        rule,
+    );
+}
+
+/// A push request with its binding changed by `change`.
+fn push_with(change: impl FnOnce(&mut PushBinding)) -> CredentialRequest {
+    let mut binding = push_binding();
+    change(&mut binding);
+    CredentialRequest {
+        binding: Some(credential_request::Binding::Push(binding)),
+        ..push_request()
+    }
+}
+
+#[test]
+fn a_credential_request_is_fenced_and_bound_to_its_purpose() {
+    for valid in [fetch_request(), push_request()] {
+        let m = CredentialRequest {
+            request_id: String::new(),
+            ..valid.clone()
+        };
+        refused_request(m, "request_id", Rule::EmptyId);
+        let m = CredentialRequest {
+            purpose: 0,
+            ..valid.clone()
+        };
+        refused_request(m, "purpose", Rule::Unspecified);
+        let m = CredentialRequest {
+            purpose: 9,
+            ..valid.clone()
+        };
+        refused_request(m, "purpose", Rule::UnknownValue { raw: 9 });
+        let m = CredentialRequest {
+            job_id: String::new(),
+            ..valid.clone()
+        };
+        refused_request(m, "job_id", Rule::EmptyId);
+        let m = CredentialRequest {
+            attempt_id: String::new(),
+            ..valid.clone()
+        };
+        refused_request(m, "attempt_id", Rule::EmptyId);
+        let m = CredentialRequest {
+            lease_epoch: 0,
+            ..valid.clone()
+        };
+        refused_request(m, "lease_epoch", Rule::Zero);
+        let m = CredentialRequest {
+            binding: None,
+            ..valid
+        };
+        refused_request(m, "binding", Rule::Missing);
+    }
+    let m = CredentialRequest {
+        binding: push_request().binding,
+        ..fetch_request()
+    };
+    refused_request(m, "binding.push", Rule::CaseMismatch);
+    let m = CredentialRequest {
+        binding: fetch_request().binding,
+        ..push_request()
+    };
+    refused_request(m, "binding.fetch", Rule::CaseMismatch);
+}
+
+#[test]
+fn a_credential_binding_needs_its_fields() {
+    let m = CredentialRequest {
+        binding: Some(credential_request::Binding::Fetch(FetchBinding::default())),
+        ..fetch_request()
+    };
+    refused_request(m, "binding.fetch.remote", Rule::Missing);
+    refused_request(
+        push_with(|b| b.branch.clear()),
+        "binding.push.branch",
+        Rule::Missing,
+    );
+    refused_request(
+        push_with(|b| b.branch = "a..b".to_owned()),
+        "binding.push.branch",
+        Rule::InvalidBranch,
+    );
+    refused_request(
+        push_with(|b| b.changes_bundle_sha256 = "AB".repeat(32)),
+        "binding.push.changes_bundle_sha256",
+        Rule::MalformedSha256,
+    );
+    for bad in [
+        String::new(),
+        "9a9a9a9".to_owned(),
+        "9A".repeat(20),
+        "0".repeat(40),
+        "0".repeat(64),
+        "9a".repeat(21),
+    ] {
+        let value = bad.clone();
+        refused_request(
+            push_with(move |b| b.commit = value),
+            "binding.push.commit",
+            Rule::MalformedCommit,
+        );
+        refused_request(
+            push_with(move |b| b.expected_remote_head = Some(bad)),
+            "binding.push.expected_remote_head",
+            Rule::MalformedCommit,
+        );
+    }
+    for good in ["9a".repeat(20), "9a".repeat(32)] {
+        let value = good.clone();
+        accepted(request(connect_request::Body::CredentialRequest(
+            push_with(move |b| b.commit = value),
+        )));
+        accepted(request(connect_request::Body::CredentialRequest(
+            push_with(move |b| b.expected_remote_head = Some(good)),
+        )));
+    }
+}
+
+#[test]
+fn a_credential_response_carries_a_credential_or_a_known_denial() {
+    let path = "body.credential_response";
+    let refused_response = |m: CredentialResponse, field: &str, rule: Rule| {
+        refused(
+            response(connect_response::Body::CredentialResponse(m)).receive(),
+            RESPONSE,
+            &format!("{path}.{field}"),
+            rule,
+        );
+    };
+    for valid in [credential(), denied()] {
+        let m = CredentialResponse {
+            request_id: String::new(),
+            ..valid.clone()
+        };
+        refused_response(m, "request_id", Rule::EmptyId);
+        let m = CredentialResponse {
+            result: None,
+            ..valid
+        };
+        refused_response(m, "result", Rule::Missing);
+    }
+    let with_credential = |change: fn(&mut Credential)| {
+        let mut granted = Credential {
+            token: secret("token"),
+            expires_at: at(),
+            permissions: Vec::new(),
+        };
+        change(&mut granted);
+        CredentialResponse {
+            result: Some(credential_response::Result::Credential(granted)),
+            ..credential()
+        }
+    };
+    refused_response(
+        with_credential(|c| c.token = None),
+        "result.credential.token",
+        Rule::Missing,
+    );
+    refused_response(
+        with_credential(|c| c.token = secret("")),
+        "result.credential.token.value",
+        Rule::Missing,
+    );
+    refused_response(
+        with_credential(|c| c.expires_at = None),
+        "result.credential.expires_at",
+        Rule::Missing,
+    );
+    accepted(response(connect_response::Body::CredentialResponse(
+        with_credential(|_| {}),
+    )));
+    for (reason, rule) in [(0, Rule::Unspecified), (9, Rule::UnknownValue { raw: 9 })] {
+        let m = CredentialResponse {
+            result: Some(credential_response::Result::Denied(Denied {
+                reason,
+                detail: String::new(),
+            })),
+            ..denied()
+        };
+        refused_response(m, "result.denied.reason", rule);
+    }
+}
+
+#[test]
+fn the_default_instance_of_each_new_checked_case_is_refused() {
+    let refused_field = |error: ReceiveError| assert!(!error.field.is_empty(), "{error}");
+    for case in [
+        step_job::Parameters::Push(PushParameters::default()),
+        step_job::Parameters::Gates(GatesParameters::default()),
+        step_job::Parameters::Gates(GatesParameters {
+            gates: vec![GateCommand::default()],
+        }),
+        step_job::Parameters::Commit(CommitParameters::default()),
+        step_job::Parameters::KeepRound(KeepRoundParameters::default()),
+        step_job::Parameters::LandingFacts(LandingFactsParameters::default()),
+    ] {
+        refused_field(
+            granted(vec![with_parameters(case)])
+                .receive()
+                .expect_err("the default parameters are refused"),
+        );
+    }
+    for body in [
+        CredentialRequest::default(),
+        CredentialRequest {
+            binding: Some(credential_request::Binding::Fetch(FetchBinding::default())),
+            ..fetch_request()
+        },
+        CredentialRequest {
+            binding: Some(credential_request::Binding::Push(PushBinding::default())),
+            ..push_request()
+        },
+    ] {
+        refused_field(
+            request(connect_request::Body::CredentialRequest(body))
+                .receive()
+                .expect_err("the default request is refused"),
+        );
+    }
+    for body in [
+        CredentialResponse::default(),
+        CredentialResponse {
+            result: Some(credential_response::Result::Credential(
+                Credential::default(),
+            )),
+            ..credential()
+        },
+        CredentialResponse {
+            result: Some(credential_response::Result::Denied(Denied::default())),
+            ..denied()
+        },
+    ] {
+        refused_field(
+            response(connect_response::Body::CredentialResponse(body))
+                .receive()
+                .expect_err("the default response is refused"),
+        );
+    }
+}
+
+#[test]
+fn the_new_rules_display_their_wording() {
+    assert_eq!(
+        Rule::CaseMismatch.to_string(),
+        "is a case that does not match its selector"
+    );
+    assert_eq!(
+        Rule::MalformedCommit.to_string(),
+        "is not a full non-zero commit id of 40 or 64 lowercase hex characters"
+    );
+    assert_eq!(
+        Rule::Unsupported { raw: 99 }.to_string(),
+        "has the step kind 99, which is unsupported"
+    );
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! The `mintswarm.runner.v1` `Connect` stream: the envelopes have the cases
-//! of design §5.1 at the design's field numbers, with 6 unused on both
-//! sides; the session, claim, heartbeat and directive messages carry every
-//! field of design §6.1, §6.2, §7.1, §7.3 and §7.6; and the enums have
-//! exactly their values.
+//! of design §5.1 at the design's field numbers, with the credential cases in
+//! 6 on both sides; the session, claim, assignment, heartbeat, directive and
+//! credential messages carry every field of design §6.1, §6.2, §7.1, §7.2,
+//! §7.3, §7.6 and §9.5; and the enums have exactly their values.
 //!
 //! The struct literals are exhaustive and the matches have no wildcard, so a
 //! field or case that is added, dropped or renamed fails compilation.
@@ -13,14 +13,18 @@ use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest;
 use mintswarm_proto::runner::v1::{
     Ack, ArtefactKind, Assignment, BlobPurpose, CancelClaim, CapabilitiesUpdate, Checkpoint,
-    CheckpointFile, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult, ConnectRequest,
-    ConnectResponse, Directive, EventBatch, GoAway, GoAwayReason, Goodbye, GoodbyeReason, Harness,
-    Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected,
-    HelloRejectionStatus, HelloRepository, InputFile, Lease, LeaseState, LoadSummary, NeedBlobs,
-    NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, ProjectRepository, Reauthenticate,
-    Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
-    StepJob, StepKind, SuspendReason, Telemetry, assignment, claim_result, connect_request,
-    connect_response, directive, hello_ack, lease_state, probe_result, usage,
+    CheckpointFile, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult, CommitParameters,
+    ConnectRequest, ConnectResponse, Credential, CredentialDenialReason, CredentialPurpose,
+    CredentialRequest, CredentialResponse, Denied, Directive, EventBatch, FetchBinding,
+    GateCommand, GatesParameters, GoAway, GoAwayReason, Goodbye, GoodbyeReason, Harness, Heartbeat,
+    HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
+    HelloRepository, InputRef, KeepRoundKind, KeepRoundParameters, LandingFactsParameters, Lease,
+    LeaseState, LoadSummary, NeedBlobs, NoWork, PlaneAttemptState, PlaneHeldAttempt, ProbeResult,
+    ProjectRepository, PushBinding, PushParameters, Reauthenticate, Reauthenticated, Resend,
+    RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StepJob, StepKind,
+    SuspendReason, Telemetry, assignment, claim_result, connect_request, connect_response,
+    credential_request, credential_response, directive, hello_ack, lease_state, probe_result,
+    step_job, usage,
 };
 use prost::Message;
 use std::collections::BTreeMap;
@@ -149,9 +153,10 @@ fn stage_assignment() -> Assignment {
             instructions: "cd".repeat(20),
             artefact: ArtefactKind::Handoff.into(),
             round: 1,
-            inputs: vec![InputFile {
+            inputs: vec![InputRef {
                 path: "issue.md".to_owned(),
                 sha256: "ef".repeat(32),
+                size: 2_048,
             }],
         })),
         lease: Some(Lease {
@@ -168,6 +173,10 @@ fn stage_assignment() -> Assignment {
                 size: 512,
             }],
         }),
+        attempt_number: 2,
+        api_key: Some(Secret {
+            value: "key".to_owned(),
+        }),
     }
 }
 
@@ -181,13 +190,134 @@ fn step_assignment() -> Assignment {
             base: "ab".repeat(20),
             head: Some("56".repeat(20)),
             inputs: Vec::new(),
+            parameters: Some(step_job::Parameters::Gates(gates_parameters())),
         })),
         lease: Some(Lease {
             epoch: 1,
             expires_at: at(1_800_000_060),
         }),
         checkpoint: None,
+        attempt_number: 1,
+        api_key: None,
     }
+}
+
+fn gates_parameters() -> GatesParameters {
+    GatesParameters {
+        gates: vec![GateCommand {
+            name: "rust-test".to_owned(),
+            command: "cargo nextest run".to_owned(),
+            timeout_seconds: Some(600),
+        }],
+    }
+}
+
+/// One `StepJob` per `parameters` case, in field-number order.
+fn step_jobs() -> Vec<StepJob> {
+    let job = |step: StepKind, parameters| StepJob {
+        job_id: "job-9".to_owned(),
+        attempt_id: "attempt-4".to_owned(),
+        step: step.into(),
+        base: "ab".repeat(20),
+        head: Some("56".repeat(20)),
+        inputs: vec![InputRef {
+            path: "issue.md".to_owned(),
+            sha256: "ef".repeat(32),
+            size: 1,
+        }],
+        parameters: Some(parameters),
+    };
+    vec![
+        job(
+            StepKind::Push,
+            step_job::Parameters::Push(PushParameters {
+                remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+                branch: "mintswarm/467-runner-protos".to_owned(),
+                work_branch: "master".to_owned(),
+                expected_remote_head: Some("78".repeat(20)),
+            }),
+        ),
+        job(
+            StepKind::Gates,
+            step_job::Parameters::Gates(gates_parameters()),
+        ),
+        job(
+            StepKind::Commit,
+            step_job::Parameters::Commit(CommitParameters {
+                message: "feat(api): assignment protos\n\nThe body.".to_owned(),
+            }),
+        ),
+        job(
+            StepKind::KeepRound,
+            step_job::Parameters::KeepRound(KeepRoundParameters {
+                kind: KeepRoundKind::Review.into(),
+                round: 2,
+                no_address: true,
+            }),
+        ),
+        job(
+            StepKind::LandingFacts,
+            step_job::Parameters::LandingFacts(LandingFactsParameters {
+                remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+                pull_request: 1_240,
+                issue: 467,
+                approver: "zmij".to_owned(),
+                approved_at: at(1_800_000_000),
+                approval_url: Some("https://example.com/approval".to_owned()),
+                approval_id: Some("7173079793".to_owned()),
+            }),
+        ),
+    ]
+}
+
+/// A credential request of each binding, fetch first.
+fn credential_requests() -> Vec<CredentialRequest> {
+    let request = |purpose: CredentialPurpose, binding| CredentialRequest {
+        request_id: "cred-1".to_owned(),
+        purpose: purpose.into(),
+        job_id: "job-8".to_owned(),
+        attempt_id: "attempt-3".to_owned(),
+        lease_epoch: 1,
+        binding: Some(binding),
+    };
+    vec![
+        request(
+            CredentialPurpose::Fetch,
+            credential_request::Binding::Fetch(FetchBinding {
+                remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+            }),
+        ),
+        request(
+            CredentialPurpose::Push,
+            credential_request::Binding::Push(PushBinding {
+                branch: "mintswarm/467-runner-protos".to_owned(),
+                commit: "9a".repeat(20),
+                expected_remote_head: None,
+                changes_bundle_sha256: "bc".repeat(32),
+            }),
+        ),
+    ]
+}
+
+/// A credential response of each result, the credential first.
+fn credential_responses() -> Vec<CredentialResponse> {
+    let response = |result| CredentialResponse {
+        request_id: "cred-1".to_owned(),
+        result: Some(result),
+    };
+    vec![
+        response(credential_response::Result::Credential(Credential {
+            token: Some(Secret {
+                value: "token".to_owned(),
+            }),
+            expires_at: at(1_800_003_600),
+            permissions: vec!["contents: write".to_owned()],
+        })),
+        response(credential_response::Result::Denied(Denied {
+            reason: CredentialDenialReason::StaleFence.into(),
+            detail: "the lease moved on".to_owned(),
+        })),
+    ]
 }
 
 /// One directive of every kind, in the order of design §7.6.
@@ -270,6 +400,9 @@ fn request_bodies() -> Vec<connect_request::Body> {
         }),
         connect_request::Body::Heartbeat(heartbeat()),
         connect_request::Body::Events(EventBatch { events: Vec::new() }),
+        connect_request::Body::CredentialRequest(
+            credential_requests().into_iter().next().expect("a request"),
+        ),
         connect_request::Body::Reauthenticate(Reauthenticate {
             access_token: Some(Secret {
                 value: "token".to_owned(),
@@ -316,6 +449,12 @@ fn response_bodies() -> Vec<connect_response::Body> {
         }),
         connect_response::Body::Ack(Ack { seq: 57 }),
         connect_response::Body::Directive(directive),
+        connect_response::Body::CredentialResponse(
+            credential_responses()
+                .into_iter()
+                .next()
+                .expect("a response"),
+        ),
         connect_response::Body::Reauthenticated(Reauthenticated {
             expires_at: at(1_800_003_600),
         }),
@@ -339,6 +478,7 @@ fn request_number(body: &connect_request::Body) -> u8 {
         connect_request::Body::CancelClaim(_) => 3,
         connect_request::Body::Heartbeat(_) => 4,
         connect_request::Body::Events(_) => 5,
+        connect_request::Body::CredentialRequest(_) => 6,
         connect_request::Body::Reauthenticate(_) => 7,
         connect_request::Body::Capabilities(_) => 8,
         connect_request::Body::Goodbye(_) => 10,
@@ -354,6 +494,7 @@ fn response_number(body: &connect_response::Body) -> u8 {
         connect_response::Body::HeartbeatAck(_) => 3,
         connect_response::Body::Ack(_) => 4,
         connect_response::Body::Directive(_) => 5,
+        connect_response::Body::CredentialResponse(_) => 6,
         connect_response::Body::Reauthenticated(_) => 7,
         connect_response::Body::NeedBlobs(_) => 8,
         connect_response::Body::Resend(_) => 9,
@@ -371,7 +512,7 @@ fn first_tag(encoded: &[u8]) -> u8 {
 fn connect_request_cases_have_the_design_numbers() {
     let bodies = request_bodies();
     let numbers: Vec<u8> = bodies.iter().map(request_number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 7, 8, 10, 11]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11]);
     for body in bodies {
         let n = request_number(&body);
         let request = ConnectRequest { body: Some(body) };
@@ -386,7 +527,7 @@ fn connect_request_cases_have_the_design_numbers() {
 fn connect_response_cases_have_the_design_numbers() {
     let bodies = response_bodies();
     let numbers: Vec<u8> = bodies.iter().map(response_number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 7, 8, 9, 10]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     for body in bodies {
         let n = response_number(&body);
         let response = ConnectResponse { body: Some(body) };
@@ -696,7 +837,11 @@ fn claim_result_carries_assignments() {
         work: _,
         lease,
         checkpoint,
+        attempt_number,
+        api_key,
     } = stage_assignment();
+    assert_eq!(attempt_number, 2);
+    assert!(api_key.is_some());
     let Lease { epoch, expires_at } = lease.expect("the lease is set");
     assert_eq!(epoch, 4);
     assert!(expires_at.is_some());
@@ -746,7 +891,17 @@ fn claim_result_field_2_is_repeated_assignment() {
         .fields()
         .map(|field| field.name().to_owned())
         .collect();
-    assert_eq!(fields, ["stage", "step", "lease", "checkpoint"]);
+    assert_eq!(
+        fields,
+        [
+            "stage",
+            "step",
+            "lease",
+            "checkpoint",
+            "attempt_number",
+            "api_key"
+        ]
+    );
     let lease: Vec<String> = message("Lease")
         .fields()
         .map(|field| field.name().to_owned())
@@ -1203,5 +1358,300 @@ fn smaller_enums() {
     assert_eq!(
         GoodbyeReason::from_str_name("GOODBYE_REASON_DRAINED"),
         Some(GoodbyeReason::Drained)
+    );
+}
+
+/// The oneof name of a step job's parameters; wildcard-free.
+fn parameters_name(parameters: &step_job::Parameters) -> &'static str {
+    match parameters {
+        step_job::Parameters::Push(_) => "push",
+        step_job::Parameters::Gates(_) => "gates",
+        step_job::Parameters::Commit(_) => "commit",
+        step_job::Parameters::KeepRound(_) => "keep_round",
+        step_job::Parameters::LandingFacts(_) => "landing_facts",
+    }
+}
+
+#[test]
+fn step_jobs_carry_one_parameters_case_each() {
+    let jobs = step_jobs();
+    let names: Vec<&str> = jobs
+        .iter()
+        .filter_map(|job| job.parameters.as_ref().map(parameters_name))
+        .collect();
+    assert_eq!(
+        names,
+        ["push", "gates", "commit", "keep_round", "landing_facts"]
+    );
+    for job in jobs {
+        let decoded = StepJob::decode(job.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(decoded, job);
+    }
+    let StepJob {
+        job_id,
+        attempt_id,
+        step,
+        base,
+        head,
+        inputs,
+        parameters,
+    } = step_jobs().remove(0);
+    assert_eq!(
+        (job_id.as_str(), attempt_id.as_str()),
+        ("job-9", "attempt-4")
+    );
+    assert_eq!(step, i32::from(StepKind::Push));
+    assert_eq!(base.len(), 40);
+    assert!(head.is_some());
+    let InputRef { path, sha256, size } = inputs.into_iter().next().expect("an input");
+    assert_eq!((path.as_str(), sha256.len(), size), ("issue.md", 64, 1));
+    let Some(step_job::Parameters::Push(PushParameters {
+        remote,
+        branch,
+        work_branch,
+        expected_remote_head,
+    })) = parameters
+    else {
+        panic!("the first job pushes");
+    };
+    assert!(remote.ends_with(".git"));
+    assert_eq!(branch, "mintswarm/467-runner-protos");
+    assert_eq!(work_branch, "master");
+    assert_eq!(expected_remote_head.map(|head| head.len()), Some(40));
+}
+
+#[test]
+fn credential_messages_carry_the_design_fields() {
+    for request in credential_requests() {
+        let decoded =
+            CredentialRequest::decode(request.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(decoded, request);
+    }
+    for response in credential_responses() {
+        let decoded =
+            CredentialResponse::decode(response.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(decoded, response);
+    }
+    let mut requests = credential_requests().into_iter();
+    let CredentialRequest {
+        request_id,
+        purpose,
+        job_id,
+        attempt_id,
+        lease_epoch,
+        binding,
+    } = requests.next().expect("a fetch request");
+    assert_eq!(request_id, "cred-1");
+    assert_eq!(purpose, i32::from(CredentialPurpose::Fetch));
+    assert_eq!(
+        (job_id.as_str(), attempt_id.as_str()),
+        ("job-8", "attempt-3")
+    );
+    assert_eq!(lease_epoch, 1);
+    let Some(credential_request::Binding::Fetch(FetchBinding { remote })) = binding else {
+        panic!("the first request fetches");
+    };
+    assert!(remote.ends_with(".git"));
+    let Some(credential_request::Binding::Push(PushBinding {
+        branch,
+        commit,
+        expected_remote_head,
+        changes_bundle_sha256,
+    })) = requests.next().expect("a push request").binding
+    else {
+        panic!("the second request pushes");
+    };
+    assert_eq!(branch, "mintswarm/467-runner-protos");
+    assert_eq!(commit.len(), 40);
+    assert!(expected_remote_head.is_none());
+    assert_eq!(changes_bundle_sha256.len(), 64);
+
+    let mut responses = credential_responses().into_iter();
+    let CredentialResponse { request_id, result } = responses.next().expect("a credential");
+    assert_eq!(request_id, "cred-1");
+    let Some(credential_response::Result::Credential(Credential {
+        token,
+        expires_at,
+        permissions,
+    })) = result
+    else {
+        panic!("the first response grants");
+    };
+    assert!(token.is_some());
+    assert!(expires_at.is_some());
+    assert_eq!(permissions, ["contents: write"]);
+    let Some(credential_response::Result::Denied(Denied { reason, detail })) =
+        responses.next().expect("a denial").result
+    else {
+        panic!("the second response denies");
+    };
+    assert_eq!(reason, i32::from(CredentialDenialReason::StaleFence));
+    assert!(!detail.is_empty());
+}
+
+#[test]
+fn field_6_of_each_envelope_is_its_credential_case() {
+    for (envelope, name, kind) in [
+        (
+            "ConnectRequest",
+            "credential_request",
+            "mintswarm.runner.v1.CredentialRequest",
+        ),
+        (
+            "ConnectResponse",
+            "credential_response",
+            "mintswarm.runner.v1.CredentialResponse",
+        ),
+    ] {
+        let field = message(envelope)
+            .get_field(6)
+            .unwrap_or_else(|| panic!("{envelope} has field 6"));
+        assert_eq!(field.name(), name);
+        assert_eq!(
+            field
+                .containing_oneof()
+                .map(|oneof| oneof.name().to_owned()),
+            Some("body".to_owned()),
+            "{envelope}"
+        );
+        assert_eq!(message_type(&field), kind);
+    }
+}
+
+#[test]
+fn step_job_parameters_has_one_message_per_kind_that_takes_parameters() {
+    let step_job = message("StepJob");
+    let oneof = step_job
+        .oneofs()
+        .find(|oneof| oneof.name() == "parameters")
+        .expect("StepJob has a parameters oneof");
+    let cases: Vec<(u32, String, String)> = oneof
+        .fields()
+        .map(|field| {
+            (
+                field.number(),
+                field.name().to_owned(),
+                message_type(&field),
+            )
+        })
+        .collect();
+    let expected: Vec<(u32, String, String)> = [
+        (10, "push", "PushParameters"),
+        (11, "gates", "GatesParameters"),
+        (12, "commit", "CommitParameters"),
+        (13, "keep_round", "KeepRoundParameters"),
+        (14, "landing_facts", "LandingFactsParameters"),
+    ]
+    .into_iter()
+    .map(|(number, name, kind)| {
+        (
+            number,
+            name.to_owned(),
+            format!("mintswarm.runner.v1.{kind}"),
+        )
+    })
+    .collect();
+    assert_eq!(cases, expected);
+}
+
+/// `StageJob` has a field for every field of `domain::work::StageJob` on
+/// `95083e6` (design §7.2, B14); the domain's `component` is `components`,
+/// after the multiple-components rule.
+#[test]
+fn stage_job_covers_the_domain_stage_job() {
+    let stage_job = message("StageJob");
+    for name in [
+        "job_id",
+        "attempt_id",
+        "issue",
+        "components",
+        "stage",
+        "harness",
+        "model",
+        "effort",
+        "base",
+        "instructions",
+        "artefact",
+        "inputs",
+    ] {
+        assert!(
+            stage_job.get_field_by_name(name).is_some(),
+            "StageJob has no field {name}"
+        );
+    }
+    let inputs = stage_job
+        .get_field_by_name("inputs")
+        .expect("StageJob has inputs");
+    assert_eq!(message_type(&inputs), "mintswarm.runner.v1.InputRef");
+    let input: Vec<String> = message("InputRef")
+        .fields()
+        .map(|field| field.name().to_owned())
+        .collect();
+    assert_eq!(input, ["path", "sha256", "size"]);
+    assert!(
+        pool()
+            .get_message_by_name("mintswarm.runner.v1.InputFile")
+            .is_none()
+    );
+}
+
+#[test]
+fn credential_and_parameter_enums() {
+    for purpose in [
+        CredentialPurpose::Unspecified,
+        CredentialPurpose::Fetch,
+        CredentialPurpose::Push,
+    ] {
+        // Wildcard-free: a value added to the enum fails compilation here.
+        match purpose {
+            CredentialPurpose::Unspecified | CredentialPurpose::Fetch | CredentialPurpose::Push => {
+            }
+        }
+    }
+    let reasons = [
+        CredentialDenialReason::Unspecified,
+        CredentialDenialReason::StaleFence,
+        CredentialDenialReason::NotBound,
+        CredentialDenialReason::Policy,
+        CredentialDenialReason::Unavailable,
+    ];
+    for reason in reasons {
+        // Wildcard-free: a value added to the enum fails compilation here.
+        match reason {
+            CredentialDenialReason::Unspecified
+            | CredentialDenialReason::StaleFence
+            | CredentialDenialReason::NotBound
+            | CredentialDenialReason::Policy
+            | CredentialDenialReason::Unavailable => {}
+        }
+    }
+    let names: Vec<&str> = reasons.iter().map(|reason| reason.as_str_name()).collect();
+    assert_eq!(
+        names,
+        [
+            "CREDENTIAL_DENIAL_REASON_UNSPECIFIED",
+            "CREDENTIAL_DENIAL_REASON_STALE_FENCE",
+            "CREDENTIAL_DENIAL_REASON_NOT_BOUND",
+            "CREDENTIAL_DENIAL_REASON_POLICY",
+            "CREDENTIAL_DENIAL_REASON_UNAVAILABLE",
+        ]
+    );
+    for kind in [
+        KeepRoundKind::Unspecified,
+        KeepRoundKind::Gates,
+        KeepRoundKind::Review,
+    ] {
+        // Wildcard-free: a value added to the enum fails compilation here.
+        match kind {
+            KeepRoundKind::Unspecified | KeepRoundKind::Gates | KeepRoundKind::Review => {}
+        }
+    }
+    assert_eq!(
+        CredentialPurpose::from_str_name("CREDENTIAL_PURPOSE_PUSH"),
+        Some(CredentialPurpose::Push)
+    );
+    assert_eq!(
+        KeepRoundKind::from_str_name("KEEP_ROUND_KIND_REVIEW"),
+        Some(KeepRoundKind::Review)
     );
 }

@@ -29,8 +29,8 @@ message ConnectRequest {
     // Outbox items, in contiguous `seq` order.
     EventBatch events = 5;
 
-    // Field 6 is left unused for the credential request case, which a later
-    // change adds; it is deliberately not `reserved`.
+    // Asks for a credential for an attempt (design §9.5).
+    CredentialRequest credential_request = 6;
 
     // Presents a refreshed access token.
     Reauthenticate reauthenticate = 7;
@@ -62,8 +62,8 @@ message ConnectResponse {
     // An operator or plane command for the runner.
     Directive directive = 5;
 
-    // Field 6 is left unused for the credential response case, which a later
-    // change adds; it is deliberately not `reserved`.
+    // Answers a credential request (design §9.5).
+    CredentialResponse credential_response = 6;
 
     // Accepts a refreshed access token.
     Reauthenticated reauthenticated = 7;
@@ -364,8 +364,9 @@ message ClaimResult {
   }
 }
 
-// One job handed to a runner under a lease (#753 design §14): the work, its
-// lease and, for a suspended job, its job checkpoint.
+// One job handed to a runner under a lease (#753 design §14, design §7.2):
+// the work, its lease, its attempt number and, for a suspended job, its job
+// checkpoint.
 message Assignment {
   // What the runner executes.
   oneof work {
@@ -379,6 +380,12 @@ message Assignment {
   // The job checkpoint to resume from, for a suspended job; absent for a
   // fresh start.
   Checkpoint checkpoint = 4;
+  // The attempt's number within its job, from 1 (design §7.2).
+  uint32 attempt_number = 5;
+  // The harness API key, only for a harness account that uses one (design
+  // §7.2, §9.5). The runner sets it in the harness process's environment,
+  // never on disk or in the outbox.
+  mintswarm.common.v1.Secret api_key = 6;
 }
 
 // A lease on an assigned job (#753 design §14).
@@ -390,7 +397,8 @@ message Lease {
   google.protobuf.Timestamp expires_at = 2;
 }
 
-// One attempt at a stage, run by a harness.
+// One attempt at a stage, run by a harness (design §7.2): the protocol's
+// definition and every side's type (B14).
 message StageJob {
   // The job's id.
   string job_id = 1;
@@ -417,10 +425,10 @@ message StageJob {
   // The stage round, from 1; the stage's outcome echoes it.
   uint32 round = 12;
   // The files written into the job's inputs.
-  repeated InputFile inputs = 13;
+  repeated InputRef inputs = 13;
 }
 
-// One attempt at a step.
+// One attempt at a step (design §7.2).
 message StepJob {
   // The job's id.
   string job_id = 1;
@@ -433,15 +441,112 @@ message StepJob {
   // The branch head the step works on, when it has one.
   optional string head = 5;
   // The files written into the job's inputs.
-  repeated InputFile inputs = 6;
+  repeated InputRef inputs = 6;
+
+  // The step's typed parameters: one message per kind that takes parameters
+  // from the plane (design §7.2, B16). A kind with no case here takes none.
+  oneof parameters {
+    // For `push`.
+    PushParameters push = 10;
+    // For `gates`.
+    GatesParameters gates = 11;
+    // For `commit`.
+    CommitParameters commit = 12;
+    // For `keep_round`.
+    KeepRoundParameters keep_round = 13;
+    // For `landing_facts`.
+    LandingFactsParameters landing_facts = 14;
+  }
 }
 
-// A file written into a job's inputs, bound by its sha256.
-message InputFile {
+// What a `push` step pushes, and where (design §7.2, B16).
+//
+// Whether the push may change `.github/workflows/` is not a parameter: it
+// follows from the granted `Credential.permissions` holding
+// `workflows: write` (design §9.5).
+message PushParameters {
+  // The repository's remote URL.
+  string remote = 1;
+  // The job branch to push.
+  string branch = 2;
+  // The repository's work branch, which the push never writes.
+  string work_branch = 3;
+  // The full commit id the branch is expected at on the remote; when unset
+  // the push never forces, so only a fast-forward goes through.
+  optional string expected_remote_head = 4;
+}
+
+// The gates a `gates` step runs (design §7.2, B16).
+message GatesParameters {
+  // The gates, in the order they run; never empty.
+  repeated GateCommand gates = 1;
+}
+
+// One gate a `gates` step runs.
+message GateCommand {
+  // The gate's name.
+  string name = 1;
+  // The shell command that runs the gate.
+  string command = 2;
+  // How long the gate may run, in whole seconds; unset means the tool's
+  // default.
+  optional uint32 timeout_seconds = 3;
+}
+
+// What a `commit` step commits with (design §7.2, B16).
+message CommitParameters {
+  // The whole commit message, with its paragraphs.
+  string message = 1;
+}
+
+// Which review round a `keep_round` step keeps (design §7.2, B16).
+message KeepRoundParameters {
+  // The round's kind.
+  KeepRoundKind kind = 1;
+  // The round's number, from 1.
+  uint32 round = 2;
+  // Whether a review round has no address document; never set for a gates
+  // round.
+  bool no_address = 3;
+}
+
+// The kind of round a `keep_round` step keeps.
+enum KeepRoundKind {
+  // Not set; never sent.
+  KEEP_ROUND_KIND_UNSPECIFIED = 0;
+  // A gates round.
+  KEEP_ROUND_KIND_GATES = 1;
+  // A review round.
+  KEEP_ROUND_KIND_REVIEW = 2;
+}
+
+// The landing a `landing_facts` step gathers facts for (design §7.2, B16).
+message LandingFactsParameters {
+  // The repository's remote URL.
+  string remote = 1;
+  // The pull request's number.
+  uint64 pull_request = 2;
+  // The issue the pull request lands.
+  uint64 issue = 3;
+  // The login of the person who approved the landing.
+  string approver = 4;
+  // When the landing was approved.
+  google.protobuf.Timestamp approved_at = 5;
+  // The approval's URL, when it has one.
+  optional string approval_url = 6;
+  // The approval's id on the tracker, when it has one.
+  optional string approval_id = 7;
+}
+
+// A file written into a job's inputs, bound by its sha256 and fetched with
+// `GetBlob` (design §7.2, contract C6).
+message InputRef {
   // The path under `.mintswarm/job/inputs/`.
   string path = 1;
   // The lowercase hex sha256 of the file's bytes.
   string sha256 = 2;
+  // The file's size in bytes.
+  uint64 size = 3;
 }
 
 // Nothing eligible for a claim within `claim_wait_seconds` (design §7.1).
@@ -650,6 +755,109 @@ message Reauthenticate {
 message Reauthenticated {
   // When the new access token expires.
   google.protobuf.Timestamp expires_at = 1;
+}
+
+// Asks the plane for a credential for an attempt, fenced by its lease
+// (design §9.5).
+message CredentialRequest {
+  // The runner's id for this request, unique within the stream; the
+  // response echoes it.
+  string request_id = 1;
+  // What the credential is for; the binding's case matches it.
+  CredentialPurpose purpose = 2;
+  // The job's id.
+  string job_id = 3;
+  // The attempt's id.
+  string attempt_id = 4;
+  // The attempt's lease epoch.
+  uint64 lease_epoch = 5;
+
+  // What the credential is bound to.
+  oneof binding {
+    // A fetch from one repository.
+    FetchBinding fetch = 6;
+    // A push of one branch to one commit.
+    PushBinding push = 7;
+  }
+}
+
+// What a credential is for (design §9.5). An open enum; there is no tracker
+// purpose in `v1` (contract C2).
+enum CredentialPurpose {
+  // Not set; never sent.
+  CREDENTIAL_PURPOSE_UNSPECIFIED = 0;
+  // Read access to a repository.
+  CREDENTIAL_PURPOSE_FETCH = 1;
+  // Write access to push one branch.
+  CREDENTIAL_PURPOSE_PUSH = 2;
+}
+
+// Binds a fetch credential to one repository (design §9.5).
+message FetchBinding {
+  // The repository's remote URL.
+  string remote = 1;
+}
+
+// Binds a push credential to one branch, one commit and the changes bundle
+// the runner put (design §9.5).
+message PushBinding {
+  // The job branch to push.
+  string branch = 1;
+  // The full commit id to push the branch to.
+  string commit = 2;
+  // The full commit id the branch is expected at on the remote; unset when
+  // the branch does not exist there yet.
+  optional string expected_remote_head = 3;
+  // The lowercase hex sha256 of the `bundle` record of `base..commit`,
+  // already acknowledged by the plane.
+  string changes_bundle_sha256 = 4;
+}
+
+// Answers a credential request (design §9.5).
+message CredentialResponse {
+  // The request's `request_id`.
+  string request_id = 1;
+
+  // The credential, or why there is none.
+  oneof result {
+    // The granted credential.
+    Credential credential = 2;
+    // The refusal.
+    Denied denied = 3;
+  }
+}
+
+// A short-lived credential: the one credential type (design §9.5).
+message Credential {
+  // The token.
+  mintswarm.common.v1.Secret token = 1;
+  // When the token expires.
+  google.protobuf.Timestamp expires_at = 2;
+  // The permissions the token grants, as the hosting service names them,
+  // for example `contents: write` or `workflows: write`.
+  repeated string permissions = 3;
+}
+
+// A refused credential request (design §9.5).
+message Denied {
+  // Why the plane refuses.
+  CredentialDenialReason reason = 1;
+  // A human-readable explanation.
+  string detail = 2;
+}
+
+// Why the plane refuses a credential (design §9.5).
+enum CredentialDenialReason {
+  // Not set; never sent.
+  CREDENTIAL_DENIAL_REASON_UNSPECIFIED = 0;
+  // The request's fence is not the attempt's current one.
+  CREDENTIAL_DENIAL_REASON_STALE_FENCE = 1;
+  // The binding does not match the job: its branch, commit or bundle.
+  CREDENTIAL_DENIAL_REASON_NOT_BOUND = 2;
+  // Policy refuses the credential.
+  CREDENTIAL_DENIAL_REASON_POLICY = 3;
+  // The plane cannot mint a credential now.
+  CREDENTIAL_DENIAL_REASON_UNAVAILABLE = 4;
 }
 
 // The runner's full set of probe results, sent whenever they change (design

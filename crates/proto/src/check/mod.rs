@@ -8,13 +8,21 @@
 //! edge, before anything reads it.
 //!
 //! The wire checks stop at the first violation, since a failed check only
-//! closes the stream (design §5.3 rule 6). The [`StageResult`] check returns
-//! every violation at once, so that a stage can be told every fix in one reply.
+//! closes the stream (design §5.3 rule 6); [`Rule::closes_stream`] names the
+//! two rules that do not. The [`StageResult`] check returns every violation at
+//! once, so that a stage can be told every fix in one reply.
+//!
+//! [`Rule::Unsupported`] comes only from the [`Assignment`] check, which a
+//! runner calls on each assignment it takes: the envelope and `ClaimResult`
+//! checks let a `StepKind` this build does not know pass, so the assignments
+//! beside it are kept, and the runner fails only that attempt with
+//! `attempt_start_failed{reason: unsupported}` (design §10).
 //!
 //! The checks are stage-independent: the artefact name, the outputs path and a
 //! failed outcome's reason are checked by the rules that know the stage.
 //!
 //! [`StageResult`]: crate::runner::v1::StageResult
+//! [`Assignment`]: crate::runner::v1::Assignment
 
 use std::fmt;
 
@@ -104,6 +112,21 @@ pub enum Rule {
     /// A question of a stage result, or the result's status, breaks the stage
     /// contract.
     Question(QuestionViolation),
+    /// A `StepJob`'s `StepKind` is one this build does not know, so the runner
+    /// cannot run it. Only the `Assignment` check reports it, and it does not
+    /// close the stream: the runner answers `attempt_start_failed{reason:
+    /// unsupported}` for that attempt alone (design §10).
+    Unsupported {
+        /// The kind as received.
+        raw: i32,
+    },
+    /// A `oneof` case does not match the field that selects it, such as a
+    /// `StepJob.parameters` case for another kind, or a `CredentialRequest`
+    /// binding for another purpose.
+    CaseMismatch,
+    /// A commit id, such as `PushBinding.commit`, is not a full commit id of
+    /// 40 or 64 lowercase hex characters, or is the all-zero id.
+    MalformedCommit,
 }
 
 impl fmt::Display for Rule {
@@ -122,7 +145,24 @@ impl fmt::Display for Rule {
             Rule::InvalidBranch => f.write_str("is not a valid branch name"),
             Rule::InvalidRepoKey => f.write_str("is not a valid repo key"),
             Rule::Question(violation) => violation.fmt(f),
+            Rule::Unsupported { raw } => {
+                write!(f, "has the step kind {raw}, which is unsupported")
+            }
+            Rule::CaseMismatch => f.write_str("is a case that does not match its selector"),
+            Rule::MalformedCommit => {
+                f.write_str("is not a full non-zero commit id of 40 or 64 lowercase hex characters")
+            }
         }
+    }
+}
+
+impl Rule {
+    /// Whether a receiver closes the stream on a message refused with this
+    /// rule (design §5.3 rule 6). [`NoBody`](Rule::NoBody) is ignored and
+    /// counted, and [`Unsupported`](Rule::Unsupported) fails only its
+    /// attempt; every other rule closes the stream.
+    pub fn closes_stream(&self) -> bool {
+        !matches!(self, Rule::NoBody | Rule::Unsupported { .. })
     }
 }
 
@@ -257,6 +297,15 @@ impl<'a> At<'a> {
         Ok(())
     }
 
+    /// `MalformedCommit` unless `value` is a full commit id: 40 or 64
+    /// lowercase hex characters, and not all zeros.
+    fn commit(&self, name: &str, value: &str) -> Result<(), ReceiveError> {
+        if !is_commit(value) {
+            return Err(self.fail(name, Rule::MalformedCommit));
+        }
+        Ok(())
+    }
+
     /// Each entry of `values` is a well-formed sha256.
     fn sha256_each(&self, name: &str, values: &[String]) -> Result<(), ReceiveError> {
         for (index, value) in values.iter().enumerate() {
@@ -297,6 +346,16 @@ fn is_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `value` is a full commit id: 40 (SHA-1) or 64 (SHA-256) lowercase
+/// hex characters, not all zeros.
+fn is_commit(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && value.bytes().any(|b| b != b'0')
 }
 
 /// The full proto name of `M`.

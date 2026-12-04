@@ -6,13 +6,15 @@ use super::{At, Receive, ReceiveError, Rule, full_name, stage};
 use crate::runner::v1::{
     ArtefactKind, Assignment, AttemptStartFailedReason, AuthenticateRequest, AuthenticateResponse,
     BlobPurpose, Checkpoint, ClaimRefusalReason, ClaimResult, ConnectRequest, ConnectResponse,
-    Directive, DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason,
-    GoodbyeReason, Harness, HeldAttempt, Hello, HelloAck, HelloRejectionStatus, InputFile,
+    CredentialDenialReason, CredentialPurpose, CredentialRequest, CredentialResponse, Directive,
+    DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason, GoodbyeReason,
+    Harness, HeldAttempt, Hello, HelloAck, HelloRejectionStatus, InputRef, KeepRoundKind,
     PlaneAttemptState, ProbeResult, ProjectRepository, PutBlobRequest, PutBlobResponse,
     RegisterRequest, RegisterResponse, RunnerEvent, RunnerMode, RunnerState, StageJob,
     StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, SuspendReason, assignment,
-    claim_result, connect_request, connect_response, directive, get_blob_response, hello_ack,
-    lease_state, probe_result, progress, put_blob_request, runner_event,
+    claim_result, connect_request, connect_response, credential_request, credential_response,
+    directive, get_blob_response, hello_ack, lease_state, probe_result, progress, put_blob_request,
+    runner_event, step_job,
 };
 
 /// Implements [`Receive`] for `$message` through `$check`, which checks a
@@ -44,6 +46,7 @@ receive! {
     PutBlobResponse => put_blob_response;
     GetBlobResponse => get_blob_response;
     ConnectResponse => connect_response;
+    Assignment => assignment_alone;
 }
 
 type Checked = Result<(), ReceiveError>;
@@ -134,6 +137,9 @@ fn connect_request(at: &At<'_>, m: &ConnectRequest) -> Checked {
             let at = at.child("body.capabilities");
             probe_results(&at, &update.capabilities)?;
             harnesses(&at, &update.harnesses)
+        }
+        Body::CredentialRequest(request) => {
+            credential_request(&at.child("body.credential_request"), request)
         }
         Body::Telemetry(telemetry) => {
             // The OTLP content is left to the receiver.
@@ -321,6 +327,40 @@ fn runner_event(at: &At<'_>, m: &RunnerEvent) -> Checked {
     }
 }
 
+/// A fenced credential request whose binding matches its purpose.
+fn credential_request(at: &At<'_>, m: &CredentialRequest) -> Checked {
+    use credential_request::Binding;
+    at.id("request_id", &m.request_id)?;
+    let purpose = at.required::<CredentialPurpose>("purpose", m.purpose)?;
+    at.id("job_id", &m.job_id)?;
+    at.id("attempt_id", &m.attempt_id)?;
+    at.non_zero("lease_epoch", m.lease_epoch)?;
+    let binding = at.present("binding", &m.binding)?;
+    let case = match binding {
+        Binding::Fetch(_) => "fetch",
+        Binding::Push(_) => "push",
+    };
+    let matches = matches!(
+        (purpose, binding),
+        (CredentialPurpose::Fetch, Binding::Fetch(_)) | (CredentialPurpose::Push, Binding::Push(_))
+    );
+    if !matches {
+        return Err(at.child("binding").fail(case, Rule::CaseMismatch));
+    }
+    let at = at.child("binding").child(case);
+    match binding {
+        Binding::Fetch(fetch) => at.text("remote", &fetch.remote),
+        Binding::Push(push) => {
+            at.branch("branch", &push.branch)?;
+            at.commit("commit", &push.commit)?;
+            if let Some(head) = &push.expected_remote_head {
+                at.commit("expected_remote_head", head)?;
+            }
+            at.sha256("changes_bundle_sha256", &push.changes_bundle_sha256)
+        }
+    }
+}
+
 /// A body that may be runner-level carries the whole fence or none of it.
 fn runner_fence(at: &At<'_>, m: &RunnerEvent) -> Checked {
     let set = [
@@ -393,6 +433,9 @@ fn connect_response(at: &At<'_>, m: &ConnectResponse) -> Checked {
             Ok(())
         }
         Body::Directive(directive) => self::directive(&at.child("body.directive"), directive),
+        Body::CredentialResponse(response) => {
+            credential_response(&at.child("body.credential_response"), response)
+        }
         Body::Reauthenticated(reauthenticated) => {
             at.child("body.reauthenticated")
                 .present("expires_at", &reauthenticated.expires_at)?;
@@ -434,6 +477,40 @@ fn claim_result(at: &At<'_>, m: &ClaimResult) -> Checked {
     }
 }
 
+/// A credential, or a refusal with a known reason.
+fn credential_response(at: &At<'_>, m: &CredentialResponse) -> Checked {
+    use credential_response::Result;
+    at.id("request_id", &m.request_id)?;
+    match at.present("result", &m.result)? {
+        Result::Credential(credential) => {
+            let at = at.child("result.credential");
+            at.secret("token", &credential.token)?;
+            at.present("expires_at", &credential.expires_at)?;
+            Ok(())
+        }
+        Result::Denied(denied) => {
+            at.child("result.denied")
+                .required::<CredentialDenialReason>("reason", denied.reason)?;
+            Ok(())
+        }
+    }
+}
+
+/// An assignment the runner takes: the rules of [`assignment`], then a step
+/// kind this build does not know is `Unsupported`, which fails only this
+/// attempt (design §10).
+fn assignment_alone(at: &At<'_>, m: &Assignment) -> Checked {
+    assignment(at, m)?;
+    if let Some(assignment::Work::Step(step)) = &m.work
+        && StepKind::try_from(step.step).is_err()
+    {
+        return Err(at
+            .child("work.step")
+            .fail("step", Rule::Unsupported { raw: step.step }));
+    }
+    Ok(())
+}
+
 fn assignment(at: &At<'_>, m: &Assignment) -> Checked {
     match at.present("work", &m.work)? {
         assignment::Work::Stage(stage) => stage_job(&at.child("work.stage"), stage)?,
@@ -443,6 +520,10 @@ fn assignment(at: &At<'_>, m: &Assignment) -> Checked {
     let lease_at = at.child("lease");
     lease_at.non_zero("epoch", lease.epoch)?;
     lease_at.present("expires_at", &lease.expires_at)?;
+    at.non_zero("attempt_number", m.attempt_number.into())?;
+    if m.api_key.is_some() {
+        at.secret("api_key", &m.api_key)?;
+    }
     match &m.checkpoint {
         Some(found) => checkpoint(&at.child("checkpoint"), found),
         None => Ok(()),
@@ -460,22 +541,112 @@ fn stage_job(at: &At<'_>, m: &StageJob) -> Checked {
     at.text("instructions", &m.instructions)?;
     at.required::<ArtefactKind>("artefact", m.artefact)?;
     at.non_zero("round", m.round.into())?;
-    input_files(at, &m.inputs)
+    input_refs(at, &m.inputs)
 }
 
 fn step_job(at: &At<'_>, m: &StepJob) -> Checked {
     at.id("job_id", &m.job_id)?;
     at.id("attempt_id", &m.attempt_id)?;
-    // A step kind this build does not know is kept, as in `Hello.step_kinds`:
-    // the runner answers `attempt_start_failed{reason: unsupported}`.
+    // A step kind this build does not know passes here, so the assignments
+    // beside it are kept; `Assignment::receive` refuses it as `Unsupported`.
     if m.step == StepKind::Unspecified as i32 {
         return Err(at.fail("step", Rule::Unspecified));
     }
     at.text("base", &m.base)?;
-    input_files(at, &m.inputs)
+    input_refs(at, &m.inputs)?;
+    match StepKind::try_from(m.step) {
+        Ok(kind) => step_parameters(at, kind, m.parameters.as_ref()),
+        Err(_) => Ok(()),
+    }
 }
 
-fn input_files(at: &At<'_>, inputs: &[InputFile]) -> Checked {
+/// The `parameters` case a step kind takes, if any.
+fn parameters_case(kind: StepKind) -> Option<&'static str> {
+    match kind {
+        StepKind::Push => Some("push"),
+        StepKind::Gates => Some("gates"),
+        StepKind::Commit => Some("commit"),
+        StepKind::KeepRound => Some("keep_round"),
+        StepKind::LandingFacts => Some("landing_facts"),
+        StepKind::Unspecified
+        | StepKind::Prepare
+        | StepKind::Bundle
+        | StepKind::DependencyInputs
+        | StepKind::TrackerEffects
+        | StepKind::FileChildren => None,
+    }
+}
+
+/// A known kind's parameters: its own case, or none for a kind that takes
+/// none, and the case's required fields.
+fn step_parameters(
+    at: &At<'_>,
+    kind: StepKind,
+    parameters: Option<&step_job::Parameters>,
+) -> Checked {
+    use step_job::Parameters;
+    let expected = parameters_case(kind);
+    let Some(parameters) = parameters else {
+        return match expected {
+            Some(_) => Err(at.fail("parameters", Rule::Missing)),
+            None => Ok(()),
+        };
+    };
+    let case = match parameters {
+        Parameters::Push(_) => "push",
+        Parameters::Gates(_) => "gates",
+        Parameters::Commit(_) => "commit",
+        Parameters::KeepRound(_) => "keep_round",
+        Parameters::LandingFacts(_) => "landing_facts",
+    };
+    let at = at.child("parameters");
+    if expected != Some(case) {
+        return Err(at.fail(case, Rule::CaseMismatch));
+    }
+    let at = at.child(case);
+    match parameters {
+        Parameters::Push(push) => {
+            at.text("remote", &push.remote)?;
+            at.branch("branch", &push.branch)?;
+            at.branch("work_branch", &push.work_branch)?;
+            match &push.expected_remote_head {
+                Some(head) => at.commit("expected_remote_head", head),
+                None => Ok(()),
+            }
+        }
+        Parameters::Gates(gates) => {
+            at.non_empty("gates", &gates.gates)?;
+            for (index, gate) in gates.gates.iter().enumerate() {
+                let at = at.item("gates", index);
+                at.text("name", &gate.name)?;
+                at.text("command", &gate.command)?;
+                if let Some(timeout) = gate.timeout_seconds {
+                    at.non_zero("timeout_seconds", timeout.into())?;
+                }
+            }
+            Ok(())
+        }
+        Parameters::Commit(commit) => at.text("message", &commit.message),
+        Parameters::KeepRound(round) => {
+            let kind = at.required::<KeepRoundKind>("kind", round.kind)?;
+            at.non_zero("round", round.round.into())?;
+            if kind == KeepRoundKind::Gates && round.no_address {
+                return Err(at.fail("no_address", Rule::Exclusive));
+            }
+            Ok(())
+        }
+        Parameters::LandingFacts(facts) => {
+            at.text("remote", &facts.remote)?;
+            at.non_zero("pull_request", facts.pull_request)?;
+            at.non_zero("issue", facts.issue)?;
+            at.text("approver", &facts.approver)?;
+            at.present("approved_at", &facts.approved_at)?;
+            Ok(())
+        }
+    }
+}
+
+fn input_refs(at: &At<'_>, inputs: &[InputRef]) -> Checked {
     for (index, input) in inputs.iter().enumerate() {
         let at = at.item("inputs", index);
         at.text("path", &input.path)?;

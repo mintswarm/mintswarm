@@ -8,11 +8,13 @@ use std::collections::BTreeSet;
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
-    AuthenticateRequest, AuthenticateResponse, BlobPurpose, ConnectRequest, ConnectResponse,
-    GetBlobHeader, GetBlobRequest, GetBlobResponse, ProjectRepository, PutBlobHeader,
-    PutBlobRequest, PutBlobResponse, Reauthenticate, RegisterRequest, RegisterResponse, Repository,
-    StatBlobsRequest, StatBlobsResponse, connect_request, get_blob_response, put_blob_request,
-    runner_service_client, runner_service_server,
+    Assignment, AuthenticateRequest, AuthenticateResponse, BlobPurpose, ClaimResult,
+    ConnectRequest, ConnectResponse, Credential, CredentialResponse, GetBlobHeader, GetBlobRequest,
+    GetBlobResponse, Lease, ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse,
+    Reauthenticate, RegisterRequest, RegisterResponse, Repository, StatBlobsRequest,
+    StatBlobsResponse, StepJob, StepKind, assignment, connect_request, connect_response,
+    credential_response, get_blob_response, put_blob_request, runner_service_client,
+    runner_service_server,
 };
 
 /// A value no formatting should ever print.
@@ -67,6 +69,44 @@ fn authenticate_response() -> AuthenticateResponse {
     }
 }
 
+fn timestamp() -> Option<mintswarm_proto::prost_types::Timestamp> {
+    Some(mintswarm_proto::prost_types::Timestamp {
+        seconds: 1_800_000_000,
+        nanos: 0,
+    })
+}
+
+/// A granted credential holding the sentinel token.
+fn credential() -> Credential {
+    Credential {
+        token: secret(),
+        expires_at: timestamp(),
+        permissions: vec!["contents: write".to_owned()],
+    }
+}
+
+/// A step assignment holding the sentinel API key.
+fn assignment() -> Assignment {
+    Assignment {
+        work: Some(assignment::Work::Step(StepJob {
+            job_id: "j1".to_owned(),
+            attempt_id: "a1".to_owned(),
+            step: StepKind::Prepare.into(),
+            base: "ab".repeat(20),
+            head: None,
+            inputs: Vec::new(),
+            parameters: None,
+        })),
+        lease: Some(Lease {
+            epoch: 1,
+            expires_at: timestamp(),
+        }),
+        checkpoint: None,
+        attempt_number: 1,
+        api_key: secret(),
+    }
+}
+
 /// Covers every message that contains a `Secret`, directly or nested. A
 /// change that adds a `Secret` to another message must add that message here.
 #[test]
@@ -85,6 +125,25 @@ fn secrets_are_redacted() {
             reauthenticate.clone(),
         )),
     };
+    let credential = credential();
+    let credential_response = CredentialResponse {
+        request_id: "c1".to_owned(),
+        result: Some(credential_response::Result::Credential(credential.clone())),
+    };
+    let credential_envelope = ConnectResponse {
+        body: Some(connect_response::Body::CredentialResponse(
+            credential_response.clone(),
+        )),
+    };
+    let assignment = assignment();
+    let claim_result = ClaimResult {
+        request_id: "r1".to_owned(),
+        assignments: vec![assignment.clone()],
+        result: None,
+    };
+    let claim_envelope = ConnectResponse {
+        body: Some(connect_response::Body::ClaimResult(claim_result.clone())),
+    };
     let json = [
         ("Secret", to_json(&secret)),
         ("RegisterRequest", to_json(&register)),
@@ -92,6 +151,12 @@ fn secrets_are_redacted() {
         ("AuthenticateResponse", to_json(&authenticated)),
         ("Reauthenticate", to_json(&reauthenticate)),
         ("ConnectRequest", to_json(&connect)),
+        ("Credential", to_json(&credential)),
+        ("CredentialResponse", to_json(&credential_response)),
+        ("ConnectResponse credential", to_json(&credential_envelope)),
+        ("Assignment", to_json(&assignment)),
+        ("ClaimResult", to_json(&claim_result)),
+        ("ConnectResponse claim", to_json(&claim_envelope)),
     ];
     for (name, written) in json {
         assert!(
@@ -103,13 +168,19 @@ fn secrets_are_redacted() {
             "{name} does not write the redaction: {written}"
         );
     }
-    let messages: [(&str, &dyn std::fmt::Debug); 6] = [
+    let messages: [(&str, &dyn std::fmt::Debug); 12] = [
         ("Secret", &secret),
         ("RegisterRequest", &register),
         ("AuthenticateRequest", &authenticate),
         ("AuthenticateResponse", &authenticated),
         ("Reauthenticate", &reauthenticate),
         ("ConnectRequest", &connect),
+        ("Credential", &credential),
+        ("CredentialResponse", &credential_response),
+        ("ConnectResponse credential", &credential_envelope),
+        ("Assignment", &assignment),
+        ("ClaimResult", &claim_result),
+        ("ConnectResponse claim", &claim_envelope),
     ];
     for (name, message) in messages {
         for printed in [format!("{message:?}"), format!("{message:#?}")] {
@@ -203,6 +274,8 @@ fn secret_lives_in_common_v1() {
         ("AuthenticateRequest", "client_assertion"),
         ("AuthenticateResponse", "access_token"),
         ("Reauthenticate", "access_token"),
+        ("Credential", "token"),
+        ("Assignment", "api_key"),
     ] {
         assert_eq!(
             field_type(message, field),

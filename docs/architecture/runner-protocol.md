@@ -39,6 +39,7 @@ The envelope rules, as the proto comments state them (design §5.3):
 | runner | `cancel_claim` | `CancelClaim` | withdraws a claim |
 | runner | `heartbeat` | `Heartbeat` | the runner's periodic state; renews its leases |
 | runner | `events` | `EventBatch` | outbox items, in contiguous `seq` order |
+| runner | `credential_request` | `CredentialRequest` | asks for a credential for an attempt |
 | runner | `reauthenticate` | `Reauthenticate` | presents a refreshed access token |
 | runner | `capabilities` | `CapabilitiesUpdate` | the runner's full set of probe results, sent when they change |
 | runner | `goodbye` | `Goodbye` | the runner's last message before it closes the stream |
@@ -48,6 +49,7 @@ The envelope rules, as the proto comments state them (design §5.3):
 | plane | `heartbeat_ack` | `HeartbeatAck` | answers a heartbeat with the state of each lease |
 | plane | `ack` | `Ack` | acknowledges outbox items up to a `seq` |
 | plane | `directive` | `Directive` | an operator or plane command for the runner |
+| plane | `credential_response` | `CredentialResponse` | answers a credential request |
 | plane | `reauthenticated` | `Reauthenticated` | accepts a refreshed access token |
 | plane | `need_blobs` | `NeedBlobs` | asks for the blobs an outbox item names |
 | plane | `resend` | `Resend` | asks the runner to resend its outbox from a `seq` |
@@ -94,10 +96,27 @@ Claims (design §7.1, #753 design §8.3, §14):
   - `assignments`: up to `slots` jobs assigned to the runner, each granted a lease;
   - `NoWork` when nothing is eligible within `claim_wait_seconds`, after which the runner claims again;
   - `ClaimRefused` with a `ClaimRefusalReason` of `draining`, `throttled`, `observer` or `paused`.
-- An `Assignment` carries:
-  - its `work`: a `StageJob` (job and attempt ids, issue, components, stage, harness, model, optional effort, base, instructions commit, `ArtefactKind`, stage round and input files) or a `StepJob` (job and attempt ids, `StepKind`, base, optional head and input files), the shapes of `crates/domain/src/work.rs`. Each `InputFile` names a path under `.mintswarm/job/inputs/` and its sha256;
+- An `Assignment` (design §7.2) carries:
+  - its `work`: a `StageJob` (job and attempt ids, issue, components, stage, harness, model, optional effort, base, instructions commit, `ArtefactKind`, stage round and input files) or a `StepJob` (job and attempt ids, `StepKind`, base, optional head, input files and typed `parameters`). Each input file is an `InputRef`: a path under `.mintswarm/job/inputs/`, its sha256 and its size, fetched with `GetBlob` (contract C6);
   - its `Lease`: the `epoch`, which is the attempt's `lease_epoch`, and `expires_at`;
+  - its `attempt_number`, from 1;
+  - `api_key`, a `Secret`, only for a harness account that uses one. The runner sets it in the harness process's environment, never on disk or in the outbox;
   - for a suspended job, the `Checkpoint` to resume from (see [Events and acknowledgement](#events-and-acknowledgement)); absent for a fresh start.
+- `StepJob.parameters` (design §7.2, B16) is a oneof of one typed message per kind that takes parameters from the plane; the other kinds (`prepare`, `bundle`, `dependency_inputs`, `tracker_effects`, `file_children`) take none:
+  - `push`: `PushParameters`, the `remote`, the job `branch`, the `work_branch` and an optional `expected_remote_head`, the full commit id the branch is expected at on the remote. Whether the push may change `.github/workflows/` is not a parameter: it follows from the granted `Credential.permissions` holding `workflows: write`;
+  - `gates`: `GatesParameters`, the `gates` in the order they run, each a `GateCommand` of `name`, `command` and an optional `timeout_seconds` in whole seconds;
+  - `commit`: `CommitParameters`, the whole commit `message`;
+  - `keep_round`: `KeepRoundParameters`, a `KeepRoundKind` of `gates` or `review`, the `round` and `no_address`, for a review round without an address document;
+  - `landing_facts`: `LandingFactsParameters`, the `remote`, the `pull_request` and the `issue` it lands, the `approver`, `approved_at` and an optional `approval_url` and `approval_id`.
+
+Credentials (design §9.5):
+
+- The runner asks with `CredentialRequest`: a `request_id` unique within the stream, a `CredentialPurpose` of `fetch` or `push`, the fence (`job_id`, `attempt_id`, `lease_epoch`) and a `binding` whose case matches the purpose. There is no tracker purpose in `v1` (contract C2).
+  - `FetchBinding` names the repository by its `remote`.
+  - `PushBinding` names the job `branch`, the full `commit` to push it to, an optional `expected_remote_head` (unset when the branch does not exist on the remote yet) and the `changes_bundle_sha256` of the `bundle` record of `base..commit`, which the runner puts first and the plane has acknowledged.
+- The plane answers with `CredentialResponse`, echoing the `request_id`, with one `result`:
+  - `Credential`: the `token`, a `Secret`, its `expires_at` and the `permissions` it grants, as the hosting service names them (`contents: write`, and `workflows: write` only when the bundle changes `.github/workflows/` and policy allows);
+  - `Denied`: a `CredentialDenialReason` of `stale_fence`, `not_bound` (the binding does not match the job's branch, commit or bundle), `policy` or `unavailable`, with a `detail`.
 
 Heartbeats and leases (design §7.3, #753 design §8.1, §10):
 
@@ -171,6 +190,7 @@ The fence is the design's `(attempt_id, lease_epoch)` pair (design §7.4), writt
 
 - every job event (`RunnerEvent`);
 - the blob calls (`PutBlobHeader`, `GetBlobRequest`);
+- the credential requests (`CredentialRequest`);
 - the attempts each side holds (`HeldAttempt`, `PlaneHeldAttempt`), the leases (`LeaseState`) and the attempt-scoped directives.
 
 The plane drops a fenced event whose fence is stale in serve mode. In observe mode the plane holds no lease for the runner's attempts, so observed events and records are stored with their fence as given. A stale fence does not fail `PutBlob`: the blob is still stored, since it is content-addressed. A checkpoint blob is readable only under the job's current fence, which keeps it private to the attempt that resumes the job.
@@ -191,13 +211,24 @@ The plane drops a fenced event whose fence is stale in serve mode. In observe mo
   - `PartialFence`: a `RunnerEvent` sets some of its fence fields but not all;
   - `InvalidBranch`: a branch name, such as `RegisterResponse.repositories[].work_branch`, is not a valid branch name;
   - `InvalidRepoKey`: a repo key, such as `Hello.repositories[].repo_key`, is not one path component;
-  - `Question`: a `StageResult` question, or its status, breaks the stage contract.
-- The wire checks return the first violation; a receiver closes the stream on a refused message (design §5.3 rule 6). The `StageResult` check returns every violation at once, in this order: `status` `Unspecified` or `UnknownValue`; `artefact` `Unspecified` or `UnknownValue`; `round` `Zero`; for each output, its `kind` `Unspecified` or `UnknownValue` and its `sha256` `MalformedSha256`; then the question and status rules.
+  - `Question`: a `StageResult` question, or its status, breaks the stage contract;
+  - `Unsupported`: a `StepJob`'s `StepKind` is one this build does not know;
+  - `CaseMismatch`: a `oneof` case does not match the field that selects it, such as a `StepJob.parameters` case for another kind or a `CredentialRequest` binding for another purpose;
+  - `MalformedCommit`: a commit id is not a full commit id of 40 or 64 lowercase hex characters, or is the all-zero id.
+- The wire checks return the first violation; a receiver closes the stream on a refused message (design §5.3 rule 6) when `Rule::closes_stream` says so, which it does for every rule but `NoBody` and `Unsupported`. The `StageResult` check returns every violation at once, in this order: `status` `Unspecified` or `UnknownValue`; `artefact` `Unspecified` or `UnknownValue`; `round` `Zero`; for each output, its `kind` `Unspecified` or `UnknownValue` and its `sha256` `MalformedSha256`; then the question and status rules.
 - `NoBody` is the exception: prost decodes a body case added by a newer peer as no body, so a receiver ignores and counts such an envelope rather than closing the stream (design §5.3 rule 5).
 - An `AttemptOutcome` keeps an `AttemptOutcomeKind` it does not know as its raw value, and `effective_kind` reads it as `failed` (design §10).
 - A `ClaimResult` with neither `assignments` nor a `result` case is `Missing` on `result`; with both, it is `Exclusive` on `result`.
-- Each `Assignment` needs its `work` and its `lease`, with a non-zero `epoch` and an `expires_at`. A `StageJob` needs its job and attempt ids, a non-zero `issue` and `round`, its stage, harness, model, base and instructions, and a known `artefact`; a `StepJob` its job and attempt ids, a `step` that is not `unspecified`, and its base. Every input file needs a path and a well-formed sha256.
-- A `StepJob` keeps a `StepKind` it does not know, as `Hello.step_kinds` does: the runner answers `AttemptStartFailed` with reason `unsupported` rather than the stream closing.
+- Each `Assignment` needs its `work`, its `lease`, with a non-zero `epoch` and an `expires_at`, and a non-zero `attempt_number`; an `api_key`, when set, needs a value. A `StageJob` needs its job and attempt ids, a non-zero `issue` and `round`, its stage, harness, model, base and instructions, and a known `artefact`; a `StepJob` its job and attempt ids, a `step` that is not `unspecified`, and its base. Every input file needs a path and a well-formed sha256.
+- A `StepJob` of a known kind that takes parameters without its case is `Missing` on `parameters`. A case for another kind, or any case on a kind that takes none, is `CaseMismatch` on `parameters.<case>`. Each case needs its fields:
+  - push: a `remote`, a valid `branch` and `work_branch`, and an `expected_remote_head`, when set, that is a full, non-zero commit id;
+  - gates: at least one gate, each with a `name` and a `command`, and a `timeout_seconds`, when set, that is not zero;
+  - commit: a `message`;
+  - keep round: a known `kind` and a non-zero `round`; `no_address` on a `gates` round is `Exclusive`;
+  - landing facts: a `remote`, a non-zero `pull_request` and `issue`, an `approver` and `approved_at`.
+- The envelope and `ClaimResult` checks let a `StepKind` this build does not know pass, skipping its parameter checks, so the message comes back whole with every assignment in it. `Assignment::receive`, which the runner calls on each assignment it takes, applies the same rules and then refuses an unknown kind as `Unsupported` on `work.step.step`. That does not close the stream: the runner answers `AttemptStartFailed` with reason `unsupported` for that attempt alone (design §10).
+- A `CredentialRequest` needs its `request_id`, a known `purpose`, the full fence and a `binding` whose case matches the purpose (`CaseMismatch` on `binding.<case>` otherwise). A fetch binding needs its `remote`. A push binding needs a valid `branch`, a `commit` and any set `expected_remote_head` that are full, non-zero commit ids, and a well-formed `changes_bundle_sha256`.
+- A `CredentialResponse` needs its `request_id` and a `result`: a `Credential` with a `token` that holds a value and an `expires_at`, or a `Denied` with a known `reason`.
 - A `Checkpoint`, in an `Assignment` or an `AttemptSuspended`, needs its `attempt_id`, `wip_ref` and `wip_commit`, and each file a path and a well-formed sha256. An `AttemptSuspended` needs its fence, a `SuspendReason` and its checkpoint, whose `attempt_id` must equal the event's `attempt_id` (`Mismatch` otherwise).
 - A `Facts` needs its fence and `spans` or `logs` (`Missing` on `spans` otherwise), and a `Telemetry` needs `metrics`. The OTLP content of either is left to the receiver.
 - Every `suspended_kept` entry of a `Heartbeat` is an id, and every `budget` entry has a `name`. Both blob calls need a `BlobPurpose`.
@@ -242,7 +273,3 @@ A stage artefact of a kind with frontmatter opens with a YAML block, its frontma
 - **Schemas:** `crates/proto/src/schema.rs` generates one JSON Schema per kind with frontmatter, `api/schemas/runner/v1/frontmatter/<kind>.schema.json`: the header and the data fields, any other key refused, and `artefact` accepting only the kind's own name. `mintswarm-server check --frontmatter-schemas api/schemas/runner/v1/frontmatter` fails when a file differs from the descriptors, is missing or is no kind's; with `--write` it writes the directory and removes stray schemas. The `plane-check` gate runs the check.
 - **Domain reader:** `domain::Frontmatter<D = NoData>` holds a `Header` and the kind's data, and `Frontmatter::from_value(kind, value)` reads a kind's frontmatter by the schema's rules: it splits the keys by the serde field names of `Header` and `D`, checks each question, option, recommendation and reference against the serde field names of its domain type, and refuses a kind without frontmatter, a line break, an unknown key at any depth, a header or data that does not read, and another kind's `artefact`. The question types themselves still accept unknown keys, so result blocks read as before. `crates/proto/tests/frontmatter.rs` checks that every kind's schema and the reader accept and refuse the same samples.
 - **Document reader and tool:** `rules::frontmatter::read` splits a canonical document at its `---` lines: line 1 is exactly `---`, and the block ends at the next line that is exactly `---`. It parses the block as YAML, resolves `artefact` to a kind and reads it through `domain::read_kind`, the one `match` on the kind where each kind's data type has its arm; a kind that names a data message without an arm is refused. Each refusal has its own error class: no block, an unclosed block, YAML that does not parse, no `artefact`, an unknown `artefact`, and a frontmatter the domain reader refuses. `rules::frontmatter::Renderers` holds one renderer per data key, `questions` among them, which writes the Question bullets of `.mintswarm/stages.md` and states that format in its rustdoc. `mintswarm-runner tool frontmatter show <doc>` prints the validated frontmatter as JSON, and `render <doc> --key K` prints the markdown of key K's renderer; the tool passes the key to the table and knows none itself. Scripts read frontmatter only through `show`.
-
-## Not yet defined
-
-Credential messages are not yet defined. In the protos, field 6 of `ConnectRequest` and of `ConnectResponse` is unused, and not `reserved`. The protocol has no `Connect` case that requests or delivers a credential for an attempt.
