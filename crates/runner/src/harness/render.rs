@@ -7,9 +7,8 @@
 //! model and effort per key from `pipeline.<stage>.agent`, then `pipeline.agent`, and the model
 //! last from the stage's tier, out of a repository config: [`render`] takes it from the
 //! repository's view of the project config ([`RepoView`]). [`render`] splices in the fragments
-//! the stage includes, read
-//! at the same commit from `.mintswarm/stages/fragments/<name>.md`, at each one's
-//! `<!-- fragment: <name> -->` marker line or else appended in `includes` order, as
+//! the stage includes, read at the same commit from `.mintswarm/stages/fragments/<name>.md`, at
+//! each one's `<!-- fragment: <name> -->` marker line or else appended in `includes` order, as
 //! [`splice`] does; it binds the stage file, `.mintswarm/stages.md` and each fragment to the
 //! sha256 of the bytes read. [`check_fragments`] checks the whole tree at a commit: every
 //! fragment file is a fragment some stage includes.

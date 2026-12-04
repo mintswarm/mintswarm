@@ -116,8 +116,9 @@ impl Ran {
     }
 }
 
-/// A job: a bare remote holding `master` with the config, the setup file and `status.txt`, a checkout on
-/// [`BRANCH`] forked from it with `src.txt` staged, the job's files, and a bee config.
+/// A job: a bare remote holding `master` with the config, the setup file and `status.txt`, a
+/// checkout on [`BRANCH`] forked from it with `src.txt` staged, the job's files, and a bee
+/// config.
 pub(crate) struct Job {
     pub dir: TempDir,
     pub env: HashMap<String, OsString>,

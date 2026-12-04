@@ -797,3 +797,25 @@ fn no_head_with_a_setup_file_and_a_config_staged_runs_no_formatter() {
     assert_eq!(f.committed("x.fmt"), "lower\n");
     assert!(!stderr(&output).contains("commit: running"));
 }
+
+#[test]
+fn an_out_of_tree_settings_location_exits_2_and_commits_nothing() {
+    let f = Fixture::new();
+    f.write(
+        SETUP_FILE,
+        &SETUP.replace(
+            "settings: { repo: acme/widgets, ref: trunk,",
+            "settings: { repo: acme/widgets, ref: mintswarm-settings,",
+        ),
+    );
+    f.git(&["add", SETUP_FILE]);
+    f.git(&["commit", "-q", "-m", "settings elsewhere"]);
+    let head = f.head();
+    f.write("y.fmt", "lower\n");
+    refused(
+        &f.tool(&["-m", "x", "--", "y.fmt"]),
+        2,
+        "unusable config at HEAD",
+    );
+    assert_eq!(f.head(), head);
+}

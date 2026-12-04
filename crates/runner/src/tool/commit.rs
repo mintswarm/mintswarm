@@ -30,8 +30,13 @@
 //!    [`load_repo_config`]. The project config is the checkout's repository's view: the record
 //!    from the setup file in the checkout, and the documents read at `HEAD` through the git
 //!    location reader. Without `HEAD`, without a setup file, or without a definitions document
-//!    or the config file that stands in for it, no formatter runs. Those with a `paths` glob
-//!    ([`Glob`]) that matches a staged path are selected, in declaration order.
+//!    or the config file that stands in for it, no formatter runs. Every other load failure
+//!    exits 2 with `unusable config at HEAD: …`, so the hook refuses every commit while it
+//!    lasts. Among them: a setup file that cannot be read or is not a valid project record; a
+//!    record whose definitions location is not in the tree of a code repository's work branch;
+//!    and a settings location the git location reader refuses as out of repository, on another
+//!    ref or in another repository, until out-of-tree locations can be read. Those with a
+//!    `paths` glob ([`Glob`]) that matches a staged path are selected, in declaration order.
 //! 6. Only when a formatter is selected, the tool records every non-ignored work-tree path
 //!    outside the staged set, runs each selected command with `sh -c` at the top of the work tree,
 //!    its stdout on stderr, then puts back every recorded file or link a formatter changed or
