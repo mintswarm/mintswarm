@@ -31,12 +31,12 @@
 //!   whether the last attempt failed or lost its lease: when it fails the job for the last
 //!   time, when an expiry reports an exhausted job, and, at once, at start. A task of its own
 //!   makes the re-opening, trying again every [`Timings::poll`] until the queue answers.
-//! - **Re-opened kinds.** A handler whose [`PlaneJobHandler::reopen_exhausted`] gives
-//!   `Some(after)` runs project service jobs, such as `evaluate`, or the item kind `pin`
-//!   ([`pin`]), for which no escalation is raised either. The same task re-opens every exhausted job of each such kind `after` from
-//!   the plane's clock, with [`PgJobQueue::repeat_exhausted_kind`], at the same moments: when
-//!   the executor fails such a job for the last time, when an expiry reports an exhausted job,
-//!   and, at once, at start.
+//! - **Re-opened kinds.** A handler whose [`PlaneJobHandler::reopen_exhausted`] gives `Some(after)`
+//!   runs project service jobs, such as `evaluate`, or the item kind `pin` ([`pin`]), for which no
+//!   escalation is raised either. The same task re-opens every exhausted job of each such kind
+//!   `after` from the plane's clock, with [`PgJobQueue::repeat_exhausted_kind`], at the same
+//!   moments: when the executor fails such a job for the last time, when an expiry reports an
+//!   exhausted job, and, at once, at start.
 //!
 //! Dropping the [`PlaneExecutor`] aborts every task, handlers included; an aborted job's lease
 //! lapses and the expiry pass of any instance takes it back as `lost`.

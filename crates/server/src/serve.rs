@@ -912,8 +912,8 @@ pub struct PinSetup<H> {
 /// which reads through that host and keeps its pins, blobs and job-log events in the queue's
 /// database. It plans the four repeating jobs, and uses the default retry settings and the default
 /// timings, listening on `database`. Without reads `reconcile` is not registered, and without a
-/// host `pin` is not, so their jobs wait untaken and burn no attempt. Beside it, it runs
-/// the instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
+/// host `pin` is not, so their jobs wait untaken and burn no attempt. Beside it, it runs the
+/// instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
 /// `queue.assignment_timeout`, the default timings' lease as the liveness window and the default
 /// retry settings. Dropping the returned set aborts the task and, with it, the executor and the
 /// assigner.
@@ -1031,8 +1031,8 @@ pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
 /// [`GITHUB_API`], and the plane executor with [`spawn_executor`] once the job queue opens, which
 /// prunes the attempt log, folds the job log's old attempts, polls GitHub's status page and runs
-/// `reconcile`, `replan` and `pin` jobs, beside the assigner loop under `config.queue`, and holds them
-/// until it returns.
+/// `reconcile`, `replan` and `pin` jobs, beside the assigner loop under `config.queue`, and holds
+/// them until it returns.
 ///
 /// A stop at any point returns `Ok` once the servers and the host task have stopped, within
 /// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`]. An error from the start, the server or
