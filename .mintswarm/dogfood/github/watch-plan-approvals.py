@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report plan approvals and other commands given on the tracker, with a verdict on each; never write.
+"""Report plan approvals and other commands given on the tracker, with a verdict on each, and record the approvals.
 
     watch-plan-approvals.py ISSUE... [--base origin/<work branch>]
     watch-plan-approvals.py --commands CONTEXT
@@ -8,9 +8,9 @@ Dogfooding stand-in for the control plane's handler of `/approve-plan`, of
 `/help` and of a hand-set `plan approved` msw-state
 (`.mintswarm/dogfood/plan-approval/README.md`, "Approval from the tracker").
 The session's monitor runs it every polling interval and acts on each line it
-prints (Session procedure, step 14, in this directory's README). It only reads;
-every GitHub call goes through bot-gh.sh, and the session posts every reaction
-and reply.
+prints (Session procedure, step 14, in this directory's README). It never writes
+to the tracker: every GitHub call is a read through bot-gh.sh, and the session
+posts every reaction and reply. Its one write is to the fact journal, below.
 
 It reads tracker.state with msw-state.py's settings() at the base ref (--base,
 resolved in the current directory). An issue's one trusted approver is its
@@ -125,9 +125,23 @@ it. An unknown CONTEXT, or `--commands` with issues, exits 2.
 Per issue, in the order given, it prints the react lines, the approve line,
 the refuse lines in comment order, the help and hint lines in comment order
 and then the hand-set or set-back line. Nothing is printed until
-every issue has been read. Exits 0 when everything was read, with or without
-findings; 1 when git, yq or a request fails; 2 on bad arguments or
-configuration. Standard library only.
+every issue has been read.
+
+After printing, it records each decision it reports in the fact journal
+(docs/architecture/metrics.md, "Who records what"), the one writer of these
+two: for each approve line, `fact decision --repo OWNER/NAME --issue N --kind
+plan_approval --stage plan --url URL --request-url PKG --time CREATED
+--actor-kind human --actor LOGIN --verdict approved`, URL and CREATED the
+command comment's html_url and created_at; for each hand-set line the same,
+with the package's URL as --url and the labeled event's created_at and actor.
+The command is the seam: $MSW_RUST_BIN tool fact ... when MSW_RUST_BIN is set,
+and bash ../runner-at-base.sh fact ... otherwise, in the current directory;
+neither needs a token. Every call runs even when one fails, and each failure is
+one stderr line. A decision reported on two polls derives the same fact id.
+
+Exits 0 when everything was read and recorded, with or without findings; 3
+when the lines were printed but a fact was not recorded; 1 when git, yq or a
+request fails; 2 on bad arguments or configuration. Standard library only.
 """
 
 import argparse
@@ -137,6 +151,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -144,6 +159,10 @@ from pathlib import Path
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts it loads
 
 HERE = Path(__file__).resolve().parent
+RUNNER_AT_BASE = HERE.parent / "runner-at-base.sh"
+REPO = "mintswarm/mintswarm"
+# The exit of a poll whose lines were printed but whose facts were not all recorded.
+NOT_RECORDED = 3
 COMMAND = "/approve-plan"
 HELP = "/help"
 PACKAGE = "<!-- mintswarm: plan approval package -->"
@@ -361,7 +380,12 @@ def answered(comments: list) -> tuple:
     return ids, replied
 
 
-def commands(number: int, value: str, comments: list, package, trusted: set) -> list:
+def decision(number: int, url, created, who: str, package: dict) -> dict:
+    """The decision a reported approval records: its URL, GitHub's time, the login and the package."""
+    return {"issue": number, "url": url, "time": created, "actor": who, "request": package.get("html_url")}
+
+
+def commands(number: int, value: str, comments: list, package, trusted: set, records=None) -> list:
     (done, replied), where = answered(comments), context(value, comments)
     reacts, approves, refusals, replies, approved = [], [], [], [], False
     for comment in comments:
@@ -402,12 +426,14 @@ def commands(number: int, value: str, comments: list, package, trusted: set) -> 
             reason, approved = None, True
         if reason is None:
             approves.append(f"approve {head} {describe(package)}")
+            if records is not None:
+                records.append(decision(number, comment.get("html_url"), comment.get("created_at"), who, package))
         else:
             refusals.append(f"refuse {head}: {reason}")
     return reacts + approves + refusals + replies
 
 
-def hand_set(number: int, config: dict, comments: list, package, trusted: set) -> list:
+def hand_set(number: int, config: dict, comments: list, package, trusted: set, records=None) -> list:
     after = order(package) if package is not None else ("", -1)
     if any(answers(c) and first_line(c) == RECORD and order(c) > after for c in comments):
         return []
@@ -431,6 +457,8 @@ def hand_set(number: int, config: dict, comments: list, package, trusted: set) -
     elif order(event) <= order(package):
         reason = "it predates the current approval package"
     else:
+        if records is not None:
+            records.append(decision(number, package.get("html_url"), event.get("created_at"), who, package))
         return [f"hand-set #{number} by {who} {describe(package)}"]
     return [f"set-back #{number} by {who}: {reason}"]
 
@@ -464,7 +492,7 @@ def trusted_of(number: int) -> set:
     return {owner.lower()}
 
 
-def watch(number: int, config: dict) -> list:
+def watch(number: int, config: dict, records=None) -> list:
     trusted = trusted_of(number)
     if config["source"] == "field":
         value = ms.read_field(number, config)
@@ -473,10 +501,40 @@ def watch(number: int, config: dict) -> list:
     got = ms.pages(f"repos/{{owner}}/{{repo}}/issues/{number}/comments", number)
     comments = sorted((c for c in got if isinstance(c, dict)), key=order)
     package = package_of(comments)
-    found = commands(number, value, comments, package, trusted)
+    found = commands(number, value, comments, package, trusted, records)
     if value == APPROVED:
-        found += hand_set(number, config, comments, package, trusted)
+        found += hand_set(number, config, comments, package, trusted, records)
     return found
+
+
+def fact_command(args: list) -> list:
+    """The seam: $MSW_RUST_BIN tool fact ARGS when MSW_RUST_BIN is set, else runner-at-base.sh fact ARGS."""
+    rust = os.environ.get("MSW_RUST_BIN")
+    if rust:
+        return [rust, "tool", "fact"] + args
+    return ["bash", str(RUNNER_AT_BASE), "fact"] + args
+
+
+def record(records: list) -> bool:
+    """Runs fact decision for each record, every one even after a failure; whether all succeeded."""
+    recorded = True
+    for item in records:
+        args = ["decision", "--repo", REPO, "--issue", str(item["issue"]), "--kind", "plan_approval", "--stage", "plan"]
+        args += ["--url", str(item["url"]), "--request-url", str(item["request"]), "--time", str(item["time"])]
+        args += ["--actor-kind", "human", "--actor", item["actor"], "--verdict", "approved"]
+        try:
+            done = subprocess.run(fact_command(args), capture_output=True, text=True)
+        except OSError as err:
+            print(f"watch-plan-approvals.py: fact not recorded: #{item['issue']}: {err}", file=sys.stderr)
+            recorded = False
+            continue
+        if done.returncode != 0:
+            print(
+                f"watch-plan-approvals.py: fact not recorded: #{item['issue']} {item['url']}: {done.stderr.strip()}",
+                file=sys.stderr,
+            )
+            recorded = False
+    return recorded
 
 
 def main(argv: list) -> int:
@@ -501,7 +559,8 @@ def main(argv: list) -> int:
         if args.base is None:
             args.base = ms.default_base()
         config = ms.settings(args.base)
-        found = [line for number in args.issues for line in watch(number, config)]
+        records = []
+        found = [line for number in args.issues for line in watch(number, config, records)]
     except ms.UsageError as err:
         print(f"watch-plan-approvals.py: {err}", file=sys.stderr)
         return 2
@@ -509,8 +568,8 @@ def main(argv: list) -> int:
         print(f"watch-plan-approvals.py: {err}", file=sys.stderr)
         return 1
     if found:
-        print("\n".join(found))
-    return 0
+        print("\n".join(found), flush=True)
+    return 0 if record(records) else NOT_RECORDED
 
 
 if __name__ == "__main__":

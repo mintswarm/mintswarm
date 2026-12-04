@@ -60,6 +60,17 @@
 # listening line appears, and a run in which the listener was gone first is
 # repeated, at most 3 attempts.
 #
+# The facts land.py and watch-plan-approvals.py record go through the seam
+# (../README.md, "Running a ported tool"): MSW_RUST_BIN is a fake runner that
+# logs each call as a JSON line, its argv and whether MSW_TOKEN was set, and can
+# be made to fail its Nth call, and MINTSWARM_JOURNAL a sandbox directory. With
+# MSW_IMPL=rust and MSW_RUST_BIN the path of a mintswarm-runner binary, the
+# fact cases also pass fact request, fact decision and plain fact append to that
+# binary, after seeding the journal with real stage_run_started and
+# confidence_scored lines, and read each journal line's eventName and attribute
+# keys; root and append --issue, which read the tracker, stay faked. The other
+# cases run as without MSW_IMPL.
+#
 # Prints one line per check and exits 0 only if every check passed.
 # Needs shellcheck, jq, yq, openssl, python3 and git.
 #
@@ -71,6 +82,14 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+case "${MSW_IMPL:-}" in
+  "") real_runner="" ;;
+  rust)
+    [ -x "${MSW_RUST_BIN:-}" ] || { echo "selftest: MSW_IMPL=rust needs MSW_RUST_BIN, a mintswarm-runner binary" >&2; exit 2; }
+    real_runner="$(cd "$(dirname "$MSW_RUST_BIN")" && pwd)/$(basename "$MSW_RUST_BIN")" ;;
+  *) echo "selftest: MSW_IMPL must be unset, empty or rust" >&2; exit 2 ;;
+esac
+unset MSW_RUST_BIN MINTSWARM_JOURNAL MSW_FAKE_FACT_FAIL MSW_FAKE_FACT_REAL
 sandbox="$(mktemp -d "${TMPDIR:-/tmp}/msw-selftest.XXXXXX")"
 sandbox="$(cd "$sandbox" && pwd -P)"
 bg_groups=""   # process groups started in the background, killed on exit if still there
@@ -556,7 +575,7 @@ elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+", a)
     pr = dict(versions[min(seen, len(versions) - 1)])
     merges_path = os.path.join(STATE, "merges.json")
     if os.path.exists(merges_path) and n in json.load(open(merges_path)).get("merged", []):
-        pr.update({"state": "closed", "merged": True, "merge_commit_sha": "f" * 40,
+        pr.update({"state": "closed", "merged": True, "merge_commit_sha": "f" * 40, "merged_at": "2026-11-23T12:30:00Z",
                    "merged_by": {"login": "mintswarm-dev-keeper[bot]"}})
     print(json.dumps(pr))
 elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/commits/[0-9a-f]+/(check-runs|check-suites|status)(\?.*)?", a) for a in argv):
@@ -3050,6 +3069,55 @@ refused_with_1() { local rc=0; rc check-parent 33 --base "$real_base" >/dev/null
 check "the refusal exits 1" refused_with_1
 check "check-parent with a bad number exits 2" exits_2 rc check-parent 0 --base "$real_base"
 
+# --- the fact seam ------------------------------------------------------------
+
+# Every fact call of land.py and the watcher goes to this fake runner, which logs it to $fact_log. In
+# MSW_IMPL=rust, a call made with MSW_FAKE_FACT_REAL set and needing no tracker read goes on to it.
+fact_log="$sandbox/fact-calls.jsonl"
+fact_journal="$sandbox/fact-journal"
+mkdir -p "$fact_journal"
+cat > "$sandbox/fake-runner" <<'FAKE'
+#!/usr/bin/env bash
+log="${MSW_FAKE_FACT_LOG:?}"
+n=1
+if [ -f "$log" ]; then n=$(( $(wc -l < "$log") + 1 )); fi
+python3 -I -c 'import json, os, sys; print(json.dumps({"argv": sys.argv[1:], "token": bool(os.environ.get("MSW_TOKEN"))}))' "$@" >> "$log"
+if [ "${MSW_FAKE_FACT_FAIL:-0}" = "$n" ]; then echo "fake runner: call $n fails" >&2; exit 2; fi
+if [ -n "${MSW_FAKE_FACT_REAL:-}" ]; then
+  case "$3" in
+    request|decision) exec "$MSW_FAKE_FACT_REAL" "$@" ;;
+    append) case " $* " in *" --repo "*) ;; *) exec "$MSW_FAKE_FACT_REAL" "$@" ;; esac ;;
+  esac
+fi
+echo "fake-$n"
+FAKE
+chmod +x "$sandbox/fake-runner"
+export MSW_RUST_BIN="$sandbox/fake-runner" MSW_FAKE_FACT_LOG="$fact_log" MINTSWARM_JOURNAL="$fact_journal"
+fact_calls() { if [ -f "$fact_log" ]; then wc -l < "$fact_log" | tr -d ' '; else echo 0; fi; }
+fact_since() { if [ -f "$fact_log" ]; then tail -n "+$(( $1 + 1 ))" "$fact_log"; fi; }  # fact_since N: the calls after the Nth
+# journal_keys: each journal line as [eventName or span name, attribute keys...], one JSON array a line
+journal_keys() {
+  cat "$fact_journal"/*.jsonl 2>/dev/null | jq -c '(.resourceLogs[]?.scopeLogs[].logRecords[] | [.eventName] + [.attributes[].key]),
+    (.resourceSpans[]?.scopeSpans[].spans[] | [.name] + [.attributes[].key])'
+}
+# real_fact ARGS...: the real binary's tool fact ARGS on the sandbox journal (MSW_IMPL=rust only)
+real_fact() { "$real_runner" tool fact "$@" >/dev/null; }
+# seed_started ISSUE RUN STAGE TIME_NS and seed_confidence ISSUE JUDGE TIME_NS: real lines for issue ISSUE
+fact_item() { jq -nc --argjson n "$1" '{"mintswarm.item.tracker": "github.com", "mintswarm.item.repository": "mintswarm/mintswarm",
+  "mintswarm.item.number": $n, "mintswarm.item.kind": "plan", "mintswarm.item.components": ["agents"]}'; }
+seed_started() {
+  real_fact append --json "$(jq -nc --argjson item "$(fact_item "$1")" --arg run "$2" --arg stage "$3" --argjson t "$4" \
+    '{kind: "stage_run_started", item: $item, time: $t, concerns: {span: "stage_run", local: [$run]},
+      attributes: {"mintswarm.provenance": "live", "mintswarm.provenance.source": "session", "mintswarm.stage": $stage,
+        "mintswarm.harness": "claude", "mintswarm.round": 1, "mintswarm.run.id": $run, "mintswarm.trigger": "pipeline"}}')"
+}
+seed_confidence() {
+  real_fact append --json "$(jq -nc --argjson item "$(fact_item "$1")" --arg judge "$2" --argjson t "$3" \
+    '{kind: "confidence_scored", item: $item, time: $t, concerns: {span: "stage_run", local: ["agent-judge"]},
+      attributes: {"mintswarm.provenance": "live", "mintswarm.provenance.source": "session", "mintswarm.judge": $judge,
+        "mintswarm.confidence.value": 0.82, "mintswarm.confidence.band": "likely-safe", "mintswarm.confidence.threshold": 0.75}}')"
+}
+
 # --- land.py -----------------------------------------------------------------
 
 L="$here/land.py"
@@ -3101,7 +3169,11 @@ land_config() {  # land_config YAML: commit YAML as the land repository's .mints
 land_apps() { land_config "tracker: {actions: {merge: {people: none, apps: $1}}}"; }  # land_apps APPS: a config with merge.apps APPS
 land_base="$(land_apps '[mintswarm-dev-keeper]')"
 land_at="$land_base"
-land() { ( cd "$land_repo" && env MSW_LAND_RETRY_DELAY=0 "$L" "$@" --base "$land_at" ); }
+land() {  # land N ARGS...: land.py N ARGS --base $land_at, with --issue N unless ARGS name --issue or --glossary
+  local arg issue=(--issue "$1")
+  for arg in "$@"; do case "$arg" in --issue|--glossary) issue=() ;; esac; done
+  ( cd "$land_repo" && env MSW_LAND_RETRY_DELAY=0 "$L" "$@" ${issue[@]+"${issue[@]}"} --base "$land_at" )
+}
 at_base() { local base="$1"; shift; ( land_at="$base"; "$@" ); }  # at_base REV COMMAND...: COMMAND with land.py's --base REV
 merge_calls() { jq --arg n "$1" '[.calls // [] | .[] | select(.pr == $n)] | length' "$MSW_STUB_STATE/merges.json"; }
 mints() { jq -r 'select(.cmd == "curl") | .argv | select(index("https://api.github.com/app/installations/4242/access_tokens")) | "x"' "$argv_log" | wc -l | tr -d ' '; }
@@ -3139,9 +3211,9 @@ check "it asked for the commit's check suites" \
 
 check "exactly one access token was minted" eq "$(( $(mints) - land_mints_before ))" 1
 land_argv() { tail -n "+$((land_argv_start + 1))" "$argv_log"; }
-check "it asked for contents and pull_requests write, checks, statuses and metadata read" \
+check "it asked for contents and pull_requests write, checks, statuses, metadata and issues read" \
   eq "$(land_argv | jq -r 'select(.cmd == "curl") | .argv | index("-d") as $i | if $i then .[$i + 1] else empty end' | jq -cS .permissions)" \
-     '{"checks":"read","contents":"write","metadata":"read","pull_requests":"write","statuses":"read"}'
+     '{"checks":"read","contents":"write","issues":"read","metadata":"read","pull_requests":"write","statuses":"read"}'
 check "it read the keeper's key, and only from the recorded keychain store, with no other security call" \
   eq "$(land_argv | jq -c 'select(.cmd == "security") | .argv' | sort -u)" \
      "[\"find-generic-password\",\"-s\",\"mintswarm-dev-keeper-private-key\",\"-a\",\"$CLIENT_ID\",\"-w\"]"
@@ -3153,6 +3225,52 @@ check "and not in land.py's output" absent "$MINTED" "$sandbox/land90.out"
 check "the check runs and review threads were read over more than one page" \
   sh -c 'jq -e "select(.cmd == \"gh\") | .argv | select(index(\"--paginate\") and index(\"--slurp\")) | .[-1] | select(test(\"check-runs[?]filter=latest\"))" "$1" >/dev/null \
          && jq -e "select(.cmd == \"gh\") | .argv | select(index(\"after=2\"))" "$1" >/dev/null' sh "$argv_log"
+
+# land.py's facts: pr_merged, and the item root of a Closes #N PR, through the seam with the keeper's token.
+land_fact_merged() {  # land_fact_merged N BODY [RC [FAIL]]: land.py N exits RC (0) for a PR with BODY, the fake failing call FAIL
+  local before rc=0
+  fixture "$1"
+  stub_update pulls '.[$n][0].body = $b' --arg n "$1" --arg b "$2"
+  before="$(fact_calls)"
+  ( export MSW_FAKE_FACT_FAIL="${4:-0}"; MSW_TOKEN="$DUMMY" land "$1" --sha "$(sha_of "$1")" ) > "$sandbox/land-fact.out" 2>&1 || rc=$?
+  cat "$sandbox/land-fact.out"
+  fact_since "$before" > "$sandbox/land-facts.jsonl"
+  eq "$rc" "${3:-0}"
+}
+land_fact_argv() { jq -c ".argv[${2:-0}:]" "$sandbox/land-facts.jsonl" | sed -n "${1}p"; }  # land_fact_argv LINE [FROM]
+check "land.py records pr_merged and the root of a Closes #391 PR" land_fact_merged 391 "$(printf 'Implements it.\n\nCloses #391')"
+check "with two calls through the seam, each with the keeper's token" \
+  eq "$(jq -c '[.argv[2], .token]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '["append",true] ["root",true] '
+land_commit="$(git -C "$land_repo" rev-parse "$land_base")"
+check "the append names the issue and the commit of --base" \
+  eq "$(jq -c '.argv[0:9]' "$sandbox/land-facts.jsonl" | head -n 1)" \
+     "$(jq -nc --arg c "$land_commit" '["tool","fact","append","--repo","mintswarm/mintswarm","--issue","391","--base",$c]')"
+check "and holds a pr_merged by the factory at merged_at" \
+  eq "$(jq -c '.argv[10] | fromjson' "$sandbox/land-facts.jsonl" | head -n 1 | jq -cS .)" \
+     "$(jq -ncS '{kind: "pr_merged", time: 1795437000000000000, attributes: {"mintswarm.provenance": "live",
+        "mintswarm.provenance.source": "tool", "mintswarm.pr.number": 391, "mintswarm.pr.authored_by": "factory"}}')"
+check "the root is merged, landed by the PR, ending at merged_at, for an implementation issue" \
+  eq "$(jq -c '.argv[9:]' "$sandbox/land-facts.jsonl" | sed -n 2p)" \
+     '["--outcome","merged","--landed-by","391","--end","2026-11-23T12:30:00Z","--require-kind","implementation"]'
+check "a Refs #392 PR records pr_merged and no root" land_fact_merged 392 "$(printf 'Part of it.\n\nRefs #392')"
+check "one call only" eq "$(jq -c '.argv[2]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '"append" '
+fixture 393
+land_dry_before="$(fact_calls)"
+check "--dry-run records nothing" land 393 --sha "$(sha_of 393)" --dry-run
+check "no fact call in --dry-run" eq "$(fact_calls)" "$land_dry_before"
+check "a failing first call: land.py still makes the second and exits 3" \
+  land_fact_merged 394 "$(printf 'x\n\nCloses #394')" 3 "$(( $(fact_calls) + 1 ))"
+check "both calls were made" eq "$(jq -c '.argv[2]' "$sandbox/land-facts.jsonl" | tr '\n' ' ')" '"append" "root" '
+check "the first failure is reported" grep -qF "land.py: fact not recorded: append" "$sandbox/land-fact.out"
+check "and the merge went through" eq "$(merge_calls 394)" 1
+fixture 395
+land_mismatch_before="$(fact_calls)"
+check "a head that names another issue is refused before any other check, with no merge call" \
+  refused_land "is not mintswarm/396-...: the PR is not for #396" 395 --issue 396
+check "and no fact call" eq "$(fact_calls)" "$land_mismatch_before"
+check "without --issue, outside --glossary, land.py exits 2" \
+  exits_2 sh -c 'cd "$1" && MSW_LAND_RETRY_DELAY=0 "$2" 395 --sha "$3" --base "$4"' sh "$land_repo" "$L" "$(sha_of 395)" "$land_base"
+land_glossary_before="$(fact_calls)"
 
 # --- land.py --glossary ------------------------------------------------------
 [ -f "$MSW_STUB_STATE/pull-files.json" ] || printf '{}\n' > "$MSW_STUB_STATE/pull-files.json"
@@ -3559,6 +3677,8 @@ check "after one merge call, and #112 is not merged" \
   eq "$(merge_calls 112) $(jq -r '.merged // [] | index("112")' "$MSW_STUB_STATE/merges.json")" "1 null"
 stub_update merges 'del(.merge_refused)'
 check "TMPDIR is empty after land.py" tmp_empty
+
+check "land.py --glossary records no fact" eq "$(fact_calls)" "$land_glossary_before"
 
 # --- msw-state.py ------------------------------------------------------------
 
@@ -4478,6 +4598,77 @@ check "msw-state.py sets plan approved in labels mode, with In progress" \
   "set #86 msw-state to plan approved (was awaiting approval)
 set #86 status to In progress (was In review) msw-state:plan approved In progress"
 
+# The watcher records the decisions it reports, one fact decision call each, through the seam.
+wpa_decision() {  # wpa_decision ISSUE URL REQUEST TIME LOGIN: the argv of the decision call the watcher makes
+  jq -nc --arg n "$1" --arg url "$2" --arg req "$3" --arg t "$4" --arg who "$5" \
+    '["tool","fact","decision","--repo","mintswarm/mintswarm","--issue",$n,"--kind","plan_approval","--stage","plan",
+      "--url",$url,"--request-url",$req,"--time",$t,"--actor-kind","human","--actor",$who,"--verdict","approved"]'
+}
+wpa_facts() {  # wpa_facts ARGS...: the watcher's stdout, and the argv of each fact call it made, one a line
+  local before
+  before="$(fact_calls)"
+  wpa_lines "$@"
+  printf '\n'
+  fact_since "$before" | jq -c .argv
+}
+wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
+check "an approve line records the decision at the comment's time, with the package as its request" \
+  eq "$(wpa_facts 81 --base "$real_base")" "react #81 comment 11
+approve #81 comment 11 by zmij $p81
+$(wpa_decision 81 "$(wpa_url 81 11)" "$(wpa_url 81 10)" "${wpa_day}T10:05:00Z" zmij)"
+check "a second poll makes the identical call, so the fact id is the same" \
+  eq "$(wpa_facts 81 --base "$real_base" | tail -n 1)" "$(wpa_decision 81 "$(wpa_url 81 11)" "$(wpa_url 81 10)" "${wpa_day}T10:05:00Z" zmij)"
+wpa_seed_labels 83 "[$(wpa_labeled 1 zmij 05)]" "$(wpa_package 83 30 00)"
+check "a hand-set line records the decision with the package's URL and the labeled event's time and actor" \
+  eq "$(wpa_facts 83 --base "$wpa_labels_base")" "hand-set #83 by zmij $p83
+$(wpa_decision 83 "$(wpa_url 83 30)" "$(wpa_url 83 30)" "${wpa_day}T10:05:00Z" zmij)"
+wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 mallory 05 '/approve-plan')"
+check "a refuse line records nothing" eq "$(wpa_facts 81 --base "$real_base" | tail -n 1)" \
+  "refuse #81 comment 11 by mallory: mallory is not a trusted approver"
+wpa_seed 81 "awaiting approval" "$(wpa_package 81 10 00)" "$(wpa_comment 81 11 zmij 05 '/approve-plan')"
+wpa_failed() {  # wpa_failed: the watcher over #81 and #83 with the first fact call failing exits 3, its lines printed
+  local before rc=0
+  before="$(fact_calls)"
+  MSW_FAKE_FACT_FAIL="$(( before + 1 ))" python3 -I "$W" 81 83 --base "$real_base" >"$sandbox/wpa-fail.out" 2>"$sandbox/wpa-fail.err" || rc=$?
+  cat "$sandbox/wpa-fail.out" "$sandbox/wpa-fail.err"
+  eq "$rc" 3 || return 1
+  eq "$(fact_since "$before" | wc -l | tr -d ' ')" 2 || return 1
+  grep -qF "watch-plan-approvals.py: fact not recorded: #81" "$sandbox/wpa-fail.err" || return 1
+  eq "$(cat "$sandbox/wpa-fail.out")" "react #81 comment 11
+approve #81 comment 11 by zmij $p81
+react #83 comment 31
+approve #83 comment 31 by zmij package $(wpa_url 83 30) sha256 $wpa_sha"
+}
+wpa_seed 83 "awaiting approval" "$(wpa_package 83 30 00)" "$(wpa_comment 83 31 zmij 05 '/approve-plan')"
+check "a failing call exits 3 with the lines unchanged, and the later call still runs" wpa_failed
+
+if [ -n "$real_runner" ]; then
+  # The real binary records the watcher's decisions on a journal seeded with real lines.
+  export MSW_FAKE_FACT_REAL="$real_runner"
+  seed_started 88 agent-plan-88 plan 1795996800000000000
+  seed_confidence 88 plan 1795996900000000000
+  real_fact request --repo mintswarm/mintswarm --issue 88 --kind plan_approval --stage plan \
+    --url "$(wpa_url 88 10)" --time "${wpa_day}T10:00:00Z"
+  wpa_seed 88 "awaiting approval" "$(wpa_package 88 10 00)" "$(wpa_comment 88 11 zmij 05 '/approve-plan')"
+  check "rust: the real decision call succeeds" eq "$(wpa 88 --base "$real_base" >/dev/null 2>&1; echo "rc=$?")" "rc=0"
+  check "rust: the journal holds the started run, the confidence, the request, its wait, the decision and the wait span" \
+    eq "$(journal_keys | jq -r '.[0]' | tr '\n' ' ')" \
+       "mintswarm.stage_run.started mintswarm.confidence.scored mintswarm.decision.requested mintswarm.wait.started mintswarm.decision.taken mintswarm.wait human "
+  check "rust: the decision carries its URL, actor, verdict and the judge's confidence fact" \
+    eq "$(journal_keys | jq -c 'select(.[0] == "mintswarm.decision.taken") | [.[] | select(test("decision.url|actor|verdict|confidence_fact"))]')" \
+       '["mintswarm.actor.kind","mintswarm.actor.id","mintswarm.decision.url","mintswarm.decision.verdict","mintswarm.decision.confidence_fact"]'
+  # No started run and no request: the decision goes on the placeholder run, with both gaps.
+  seed_confidence 89 plan 1795996900000000000
+  wpa_seed 89 "awaiting approval" "$(wpa_package 89 10 00)" "$(wpa_comment 89 11 zmij 05 '/approve-plan')"
+  check "rust: without a started run the decision is still recorded" eq "$(wpa 89 --base "$real_base" >/dev/null 2>&1; echo "rc=$?")" "rc=0"
+  check "rust: and carries its gaps" \
+    eq "$(cat "$fact_journal"/*.jsonl | jq -c '.resourceLogs[]?.scopeLogs[].logRecords[] | select(.eventName == "mintswarm.decision.taken")
+          | select(any(.attributes[]; .key == "mintswarm.item.number" and .value.intValue == "89"))
+          | [.attributes[] | select(.key == "mintswarm.provenance.gaps") | .value.arrayValue.values[].stringValue]')" \
+       '["request_unrecorded","run_unrecorded"]'
+  unset MSW_FAKE_FACT_REAL
+fi
+
 # --- a work branch other than master ------------------------------------------
 
 # A copy of this directory and project-setup.py whose project-setup.yaml names
@@ -4547,8 +4738,8 @@ check "assign-approvers.py owners --branch diffs against origin/develop by defau
 cd "$back"
 
 DL="$dev/github/land.py"
-dev_land() {  # dev_land N: the copy's land.py N --sha $(sha_of N) --dry-run, its output in dev-land.out
-  ( cd "$land_repo" && env MSW_LAND_RETRY_DELAY=0 "$DL" "$1" --sha "$(sha_of "$1")" --base "$land_base" --dry-run ) \
+dev_land() {  # dev_land N: the copy's land.py N --sha $(sha_of N) --issue N --dry-run, its output in dev-land.out
+  ( cd "$land_repo" && env MSW_LAND_RETRY_DELAY=0 "$DL" "$1" --sha "$(sha_of "$1")" --issue "$1" --base "$land_base" --dry-run ) \
     >"$sandbox/dev-land.out" 2>&1
 }
 fixture 160 '.[0].base.ref = "develop"'

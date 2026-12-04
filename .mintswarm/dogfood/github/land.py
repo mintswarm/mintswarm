@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Land one mintswarm PR as the keeper, at the head the maintainer approved.
 
-    land.py PR --sha SHA --base REF [--dry-run]
+    land.py PR --sha SHA --base REF --issue N [--dry-run]
+    land.py PR --sha SHA --base REF --glossary [--dry-run]
 
 The session runs it from the main checkout, with --base origin/WORK, when the
 maintainer approves a PR in the session (README.md, "Session procedure", step
@@ -25,8 +26,9 @@ anything: it works on a remote runner.
 
 Token: one installation token is minted with mint-token.sh token (with
 MSW_APP_CONFIG set to the keeper's config) and the permissions contents and
-pull_requests write, checks (check runs and suites), statuses and metadata
-read. It must start with
+pull_requests write, checks (check runs and suites), statuses, metadata and
+issues read; issues read is for the facts it records after the merge, which
+read the issue. It must start with
 ghs_. It is held in a variable and passed to every bot-gh.sh call as MSW_TOKEN
 in the child's environment only; it is never printed and never in any argv.
 
@@ -134,8 +136,33 @@ these:
   out of the glossary workflow, and it lands like any other, on an approval
   steer.
 
-Exit codes: 0 when merged, or when --dry-run passes every check; 1 on any
-refusal or GitHub failure, including a refused merge call, which is what
+The issue: outside --glossary, --issue N names the issue the PR is for, and is
+required. Right after the first pulls/PR read, before any other check, a
+mintswarm/* head ref that is not mintswarm/N-... is refused with exit 1 and
+nothing merged; a head outside mintswarm/* is refused by the pulls/PR check.
+
+Facts: after the merge, its last tracker write, and only outside --dry-run and
+--glossary, it records the merge in the fact journal
+(docs/architecture/metrics.md, "Who records what") through the seam: the
+command is $MSW_RUST_BIN tool fact ... when MSW_RUST_BIN is set, and bash
+../runner-at-base.sh fact ... otherwise, run in the current directory with the
+keeper's token as MSW_TOKEN in its environment only. It runs, in order:
+
+- fact append --repo mintswarm/mintswarm --issue N --base COMMIT, COMMIT the
+  commit --base names, with a pr_merged fact at the PR's merged_at:
+  mintswarm.pr.number the PR and mintswarm.pr.authored_by factory, the head
+  being a mintswarm/* branch;
+- when a line of the PR body is exactly Closes #N, fact root --repo
+  mintswarm/mintswarm --issue N --base COMMIT --outcome merged --landed-by PR
+  --end MERGED_AT --require-kind implementation, the item root of an
+  implementation issue; a Refs #N PR leaves its issue open and records none.
+
+Each failing call is one land.py: line on stderr, and the second call runs even
+when the first fails. When any call fails it exits 3: merged, a fact not
+recorded.
+
+Exit codes: 0 when merged, or when --dry-run passes every check; 3 when merged
+with a fact not recorded; 1 on any refusal or GitHub failure, including a refused merge call, which is what
 removing the keeper from the bypass list of the ruleset on the work branch
 (`master` here; the kill switch) causes; 2 on bad arguments or when the work
 branch cannot be read. Standard library only.
@@ -150,10 +177,12 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BOT_GH = HERE / "bot-gh.sh"
+RUNNER_AT_BASE = HERE.parent / "runner-at-base.sh"
 MINT_TOKEN = HERE / "mint-token.sh"
 
 REPO = "mintswarm/mintswarm"
@@ -183,7 +212,12 @@ PERMISSIONS = {
     "checks": "read",
     "statuses": "read",
     "metadata": "read",
+    "issues": "read",
 }
+# A line of a PR body that closes its issue.
+CLOSES_RE = re.compile(r"Closes #([0-9]+)")
+# The exit of a merge whose facts were not all recorded.
+NOT_RECORDED = 3
 MERGEABLE_RETRIES = 5
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SLUG_RE = re.compile(r"[A-Za-z0-9-]+")
@@ -717,6 +751,72 @@ def merge(keeper: Keeper, pr: int, sha: str, title: str) -> dict:
     return data
 
 
+def fact_command(args: list) -> list:
+    """The seam: $MSW_RUST_BIN tool fact ARGS when MSW_RUST_BIN is set, else runner-at-base.sh fact ARGS."""
+    rust = os.environ.get("MSW_RUST_BIN")
+    if rust:
+        return [rust, "tool", "fact"] + args
+    return ["bash", str(RUNNER_AT_BASE), "fact"] + args
+
+
+def nanos(stamp: str) -> int:
+    """GitHub's YYYY-MM-DDTHH:MM:SSZ as Unix nanoseconds."""
+    moment = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return int(moment.timestamp()) * 1_000_000_000
+
+
+def record_merge(keeper: Keeper, issue: int, base: str, merged: dict) -> bool:
+    """Records pr_merged and, for a Closes #ISSUE PR, the item root; whether every call succeeded.
+
+    Every call runs, even after one fails; each failure is one stderr line.
+    """
+    pr = merged.get("number")
+    stamp = merged.get("merged_at")
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"], capture_output=True, text=True
+    )
+    commit = proc.stdout.strip()
+    if proc.returncode != 0 or not commit:
+        print(f"land.py: fact not recorded: {base!r} names no commit", file=sys.stderr)
+        return False
+    if not isinstance(stamp, str):
+        print(f"land.py: fact not recorded: #{pr} has no merged_at", file=sys.stderr)
+        return False
+    head = str((merged.get("head") or {}).get("ref") or "")
+    fact = {
+        "kind": "pr_merged",
+        "time": nanos(stamp),
+        "attributes": {
+            "mintswarm.provenance": "live",
+            "mintswarm.provenance.source": "tool",
+            "mintswarm.pr.number": pr,
+            "mintswarm.pr.authored_by": "factory" if head.startswith(BRANCH_PREFIX) else "human",
+        },
+    }
+    item = ["--repo", REPO, "--issue", str(issue), "--base", commit]
+    calls = [["append"] + item + ["--json", json.dumps(fact, separators=(",", ":"))]]
+    body = merged.get("body") if isinstance(merged.get("body"), str) else ""
+    closes = [m.group(1) for line in body.replace("\r\n", "\n").split("\n") if (m := CLOSES_RE.fullmatch(line.strip()))]
+    if str(issue) in closes:
+        calls.append(
+            ["root"]
+            + item
+            + ["--outcome", "merged", "--landed-by", str(pr), "--end", stamp, "--require-kind", "implementation"]
+        )
+    recorded = True
+    for args in calls:
+        try:
+            done = subprocess.run(fact_command(args), env=keeper.env, capture_output=True, text=True)
+        except OSError as err:
+            print(f"land.py: fact not recorded: {args[0]}: {err}", file=sys.stderr)
+            recorded = False
+            continue
+        if done.returncode != 0:
+            print(f"land.py: fact not recorded: {args[0]}: {done.stderr.strip()}", file=sys.stderr)
+            recorded = False
+    return recorded
+
+
 def refuse(pr: int, reasons: list) -> int:
     for reason in reasons:
         print(f"land.py: refused: {reason}", file=sys.stderr)
@@ -735,6 +835,7 @@ def main(argv: list) -> int:
         required=True,
         help="the revision whose .mintswarm/config.yaml gives tracker.actions.merge.apps, for example origin/WORK, WORK being the work branch",
     )
+    parser.add_argument("--issue", type=int, help="the issue the PR is for; required outside --glossary")
     parser.add_argument("--dry-run", action="store_true", help="check everything, merge nothing")
     parser.add_argument(
         "--glossary",
@@ -759,10 +860,19 @@ def main(argv: list) -> int:
 
         if args.base.startswith("-") or not args.base:
             raise UsageError("--base must name a revision")
+        if not args.glossary and (args.issue is None or args.issue <= 0):
+            raise UsageError("--issue N is required outside --glossary, a positive number")
         bee_login()
         config = keeper_config(args.base)
         keeper = Keeper(config, mint(config))
         data = pull_settled(keeper, args.pr, delay)
+        if not args.glossary:
+            head = str((data.get("head") or {}).get("ref") or "")
+            # A head outside mintswarm/* is refused by check_pull, naming the branch rule.
+            if head.startswith(BRANCH_PREFIX) and not head.startswith(f"{BRANCH_PREFIX}{args.issue}-"):
+                raise Refused(
+                    f"the head branch {head!r} is not {BRANCH_PREFIX}{args.issue}-...: the PR is not for #{args.issue}"
+                )
         reasons = check_pull(data, args.sha, args.glossary)
         reasons += check_runs(keeper, args.sha, args.glossary)
         reasons += check_statuses(keeper, args.sha)
@@ -780,6 +890,9 @@ def main(argv: list) -> int:
         print(f"merged #{args.pr} at {args.sha}")
         print(f"merge_commit_sha: {merged.get('merge_commit_sha')}")
         print(f"merged_by: {(merged.get('merged_by') or {}).get('login')}")
+        if not args.glossary and not record_merge(keeper, args.issue, args.base, merged):
+            print(f"land.py: #{args.pr} is merged, but a fact was not recorded", file=sys.stderr)
+            return NOT_RECORDED
         return 0
     except UsageError as err:
         print(f"land.py: {err}", file=sys.stderr)
