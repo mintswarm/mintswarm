@@ -416,13 +416,14 @@ enum Tool {
         operands: Vec<OsString>,
     },
     /// Append one fact, as JSON from --json or stdin, to the fact journal and print its id
+    /// (append), or write a stage run's spans from its transcript (end)
     #[command(
         name = "fact",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool fact append [--json TEXT]"
+        override_usage = "mintswarm-runner tool fact append [--json TEXT] | mintswarm-runner tool fact end --run ID --outcome PATH"
     )]
     Fact {
-        /// `append [--json TEXT]`, checked by the tool itself
+        /// `append [--json TEXT]` or `end --run ID --outcome PATH`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -826,15 +827,19 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::Fact { .. }) => {
-            let (argv, _) = operands_and_cwd();
-            let journal = journal::directory(
-                std::env::var_os(JOURNAL_ENV).as_deref(),
-                std::env::var_os("HOME").as_deref(),
-            );
-            fact::run(
+            let (argv, cwd) = operands_and_cwd();
+            let home = std::env::var_os("HOME");
+            let journal =
+                journal::directory(std::env::var_os(JOURNAL_ENV).as_deref(), home.as_deref());
+            fact::dispatch(
                 &argv,
                 &mut io::stdin().lock(),
-                journal,
+                fact::end::Context {
+                    journal,
+                    home,
+                    claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
+                    cwd,
+                },
                 &fact::origin(),
                 SystemTime::now,
                 &mut io::stdout().lock(),
