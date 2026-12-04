@@ -401,7 +401,9 @@ impl Session {
                 }
             }
             Body::Goodbye(_) => Flow::Exit,
-            Body::Capabilities(_) | Body::Telemetry(_) => self.checked(|_| {}),
+            Body::Capabilities(_) | Body::Telemetry(_) | Body::CredentialRequest(_) => {
+                self.checked(|_| {})
+            }
         }
     }
 
