@@ -1,0 +1,755 @@
+//! Pins (design #892 §5.4): the commits every job of a work item reads at, taken by its entry
+//! job `pin` before `prepare` runs, and the documents read at them.
+//!
+//! - **Pinning.** [`pin_item`] runs outside any lock. It takes the head of every code
+//!   repository's work branch as that repository's base, then each location's commit: the base
+//!   of its repository when the location is in tree, and the head of its ref otherwise. It
+//!   reads the definitions and settings at both commits through
+//!   [`load_project_config`], stage files included, over a [`PinHost`], and puts every distinct
+//!   blob it read into a [`BlobStore`]. Each document read gives a [`ConfigRow`]; an optional
+//!   file absent at its commit gives one with no sha256.
+//! - **Storing.** [`PgPins::insert`] writes the pins, the bases and the rows in one locked
+//!   transaction of the job queue, only when the work item has no pins yet, so the first writer
+//!   wins and config pushed later changes nothing. [`PgPins::repin`] replaces all of them
+//!   together, the one way pins move. Both stamp `pinned_at` with the plane's clock. Every
+//!   statement is in `pins/sql.rs`.
+//! - **Failures.** A [`PinError`] is classed with labels of our own ([`PinError::class`]). A
+//!   rate limit, a transport error and a failing blob store are transient; every other error is
+//!   permanent, and the `pin` handler retries it later all the same, so the item stays `queued`.
+//!
+//! [`github::GitHubPinHost`] is the GitHub host; `crate::testing::host` has a fake one.
+
+pub mod github;
+mod sql;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::future::Future;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use deadpool_postgres::PoolError;
+use mintswarm_config::{
+    LocationKind, LocationReader, Pins, ProjectConfig, ProjectConfigError, load_project_config,
+};
+use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::hosting::{Host, RepoReadError};
+use mintswarm_domain::ids::{IssueNumber, ProjectId, RepoKey, RevId, WorkItemId};
+use mintswarm_domain::project::{CodeRepository, Location, ProjectRecord};
+use mintswarm_domain::vcs::{BranchName, RepoPath};
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{IsolationLevel, Row};
+
+use crate::blob::{BlobStore, PutError};
+use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
+
+/// A hosted repository: its host and its locator there, such as `owner/name`. It names no
+/// installation: the host's token client resolves it from the repository.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HostedRepo {
+    /// The host.
+    pub host: Host,
+    /// The locator on the host, such as `owner/name`.
+    pub repository: String,
+}
+
+impl HostedRepo {
+    /// The repository of `location`.
+    pub fn of_location(location: &Location) -> Self {
+        Self {
+            host: location.host,
+            repository: location.repository.clone(),
+        }
+    }
+
+    /// The code repository `repository`.
+    pub fn of_repository(repository: &CodeRepository) -> Self {
+        Self {
+            host: repository.host,
+            repository: repository.repository.clone(),
+        }
+    }
+}
+
+/// Reads of hosted repositories without a clone, any repository a project names.
+pub trait PinHost: Send + Sync {
+    /// The commit at the head of `branch` of `repo`.
+    fn branch_head(
+        &self,
+        repo: &HostedRepo,
+        branch: &BranchName,
+    ) -> impl Future<Output = Result<RevId, RepoReadError>> + Send;
+
+    /// The bytes of the file at `path` in commit `rev` of `repo`; `None` when there is none.
+    fn read_file(
+        &self,
+        repo: &HostedRepo,
+        rev: &RevId,
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send;
+}
+
+/// A [`LocationReader`] over a [`PinHost`] that keeps the bytes of each read, by sha256, for
+/// this reader only.
+#[derive(Debug)]
+pub struct HostedLocations<'a, H> {
+    host: &'a H,
+    read: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl<'a, H: PinHost> HostedLocations<'a, H> {
+    /// A reader over `host` that has read nothing yet.
+    pub fn new(host: &'a H) -> Self {
+        Self {
+            host,
+            read: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The bytes read, by their sha256.
+    pub fn into_read(self) -> BTreeMap<String, Vec<u8>> {
+        self.read
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<H: PinHost> LocationReader for HostedLocations<'_, H> {
+    fn read(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send {
+        let repo = HostedRepo::of_location(location);
+        async move {
+            let bytes = self.host.read_file(&repo, commit, path).await?;
+            if let Some(bytes) = &bytes {
+                self.read
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(sha256_hex(bytes), bytes.clone());
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+/// One document read at a pinned commit: a row of `job_config`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigRow {
+    /// The kind of location it was read from.
+    pub location: LocationKind,
+    /// The document's name under its location, such as `settings.yaml` or `stages/plan.md`.
+    pub document: String,
+    /// The path read, from the repository's root: the document's own, or `config.yaml`'s when
+    /// it was split from it.
+    pub path: RepoPath,
+    /// The commit read.
+    pub commit: RevId,
+    /// The sha256 of the bytes read, as lower-case hex; `None` for an optional file absent at
+    /// the commit.
+    pub sha256: Option<String>,
+}
+
+/// A work item's pins: the base of each code repository, the definitions and settings commits,
+/// and the documents read at them, ordered by location and then document name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemPins {
+    /// The base commit of each code repository, by its key.
+    pub bases: BTreeMap<RepoKey, RevId>,
+    /// The definitions and settings commits.
+    pub pins: Pins,
+    /// The documents read.
+    pub rows: Vec<ConfigRow>,
+}
+
+/// Why pinning failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinError {
+    /// A branch head could not be read: a code repository's work branch, or the ref of a
+    /// location out of tree.
+    Head {
+        /// The location whose ref was read, `None` for a code repository's work branch.
+        location: Option<LocationKind>,
+        /// The repository read.
+        repository: String,
+        /// The branch read.
+        branch: BranchName,
+        /// Why it failed.
+        error: RepoReadError,
+    },
+    /// The definitions or settings could not be read or are refused.
+    Config(ProjectConfigError),
+    /// A blob read could not be stored.
+    Blob {
+        /// Its sha256.
+        sha256: String,
+        /// True when the store refused it, false when the store failed.
+        refused: bool,
+        /// What went wrong.
+        detail: String,
+    },
+    /// The work item's project is not one the plane serves.
+    UnknownProject,
+}
+
+/// A read error's class.
+fn read_class(error: &RepoReadError) -> &'static str {
+    match error {
+        RepoReadError::RateLimited { .. } => "read_rate_limited",
+        RepoReadError::Inaccessible => "read_inaccessible",
+        RepoReadError::InvalidBranch => "read_invalid_branch",
+        RepoReadError::InvalidPath => "read_invalid_path",
+        RepoReadError::InvalidRev => "read_invalid_rev",
+        RepoReadError::TooLarge => "read_too_large",
+        RepoReadError::NotText => "read_not_text",
+        RepoReadError::Unexpected => "read_unexpected",
+        RepoReadError::Transport(_) => "read_transport",
+    }
+}
+
+impl PinError {
+    /// The read error behind it, when it is one.
+    fn read_error(&self) -> Option<&RepoReadError> {
+        match self {
+            Self::Head { error, .. } | Self::Config(ProjectConfigError::Read { error, .. }) => {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
+
+    /// The error's class, a label of our own: `read_<class>` for a failed read, such as
+    /// `read_rate_limited`, `missing_document`, `invalid_config`, `blob_refused`, `blob_store`
+    /// or `unknown_project`.
+    pub fn class(&self) -> &'static str {
+        if let Some(error) = self.read_error() {
+            return read_class(error);
+        }
+        match self {
+            Self::Config(
+                ProjectConfigError::Missing { .. } | ProjectConfigError::MissingMapping { .. },
+            ) => "missing_document",
+            Self::Config(_) => "invalid_config",
+            Self::Blob { refused: true, .. } => "blob_refused",
+            Self::Blob { refused: false, .. } => "blob_store",
+            Self::UnknownProject => "unknown_project",
+            Self::Head { .. } => "read_unexpected",
+        }
+    }
+
+    /// Whether a retry may cure it: a rate limit, a transport error or a failing blob store.
+    /// Every other error is permanent.
+    pub fn is_transient(&self) -> bool {
+        match self.read_error() {
+            Some(RepoReadError::RateLimited { .. } | RepoReadError::Transport(_)) => true,
+            Some(_) => false,
+            None => matches!(self, Self::Blob { refused: false, .. }),
+        }
+    }
+
+    /// The wait the host asked for, for a rate limit that named one.
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.read_error().and_then(RepoReadError::retry_after)
+    }
+
+    /// The kind of location the failure concerns, when it concerns one.
+    pub fn location(&self) -> Option<LocationKind> {
+        match self {
+            Self::Head { location, .. } => *location,
+            Self::Config(
+                ProjectConfigError::Read { kind, .. } | ProjectConfigError::Missing { kind, .. },
+            ) => Some(*kind),
+            Self::Config(ProjectConfigError::MissingMapping { .. }) => Some(LocationKind::Settings),
+            _ => None,
+        }
+    }
+
+    /// The document the failure concerns, when it concerns one.
+    pub fn document(&self) -> Option<&str> {
+        match self {
+            Self::Config(
+                ProjectConfigError::Read { document, .. }
+                | ProjectConfigError::Missing { document, .. }
+                | ProjectConfigError::Document { document, .. }
+                | ProjectConfigError::Misplaced { document, .. }
+                | ProjectConfigError::InRecord { document, .. }
+                | ProjectConfigError::UnknownComponent { document, .. },
+            ) => Some(document),
+            _ => None,
+        }
+    }
+
+    /// The path the failure concerns, when it concerns one.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Config(
+                ProjectConfigError::Read { path, .. }
+                | ProjectConfigError::Missing { path, .. }
+                | ProjectConfigError::MissingMapping { path, .. },
+            ) => Some(path),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Head {
+                repository,
+                branch,
+                error,
+                ..
+            } => write!(
+                f,
+                "reading the head of {} in {repository} failed: {error}",
+                branch.0
+            ),
+            Self::Config(error) => write!(f, "{error}"),
+            Self::Blob {
+                sha256,
+                refused: true,
+                detail,
+            } => write!(f, "the blob {sha256} was refused: {detail}"),
+            Self::Blob {
+                sha256,
+                refused: false,
+                detail,
+            } => write!(f, "storing the blob {sha256} failed: {detail}"),
+            Self::UnknownProject => f.write_str("the work item's project is not served here"),
+        }
+    }
+}
+
+impl std::error::Error for PinError {}
+
+/// The commit of `location`, of kind `kind`: the base of its repository when it is in tree,
+/// and the head of its ref otherwise.
+async fn location_commit<H: PinHost>(
+    host: &H,
+    record: &ProjectRecord,
+    bases: &BTreeMap<RepoKey, RevId>,
+    kind: LocationKind,
+    location: &Location,
+) -> Result<RevId, PinError> {
+    if record.in_tree(location) {
+        let locator = location.repository.to_ascii_lowercase();
+        let base = record
+            .repositories()
+            .iter()
+            .find(|repository| {
+                repository.host == location.host
+                    && repository.repository.to_ascii_lowercase() == locator
+                    && repository.setup.work_branch == location.git_ref
+            })
+            .and_then(|repository| bases.get(&repository.repo_key));
+        if let Some(base) = base {
+            return Ok(base.clone());
+        }
+    }
+    host.branch_head(&HostedRepo::of_location(location), &location.git_ref)
+        .await
+        .map_err(|error| PinError::Head {
+            location: Some(kind),
+            repository: location.repository.clone(),
+            branch: location.git_ref.clone(),
+            error,
+        })
+}
+
+/// One row per document of `config`, and per single or stage file, present or absent, ordered
+/// by location and then document name.
+fn config_rows(config: &ProjectConfig, pins: &Pins) -> Vec<ConfigRow> {
+    let mut sources = vec![config.definitions().source()];
+    sources.extend(config.repositories().iter().map(|(_, doc)| doc.source()));
+    sources.push(config.settings().source());
+    sources.extend(config.mappings().iter().map(|(_, doc)| doc.source()));
+    let mut rows: Vec<ConfigRow> = sources
+        .into_iter()
+        .map(|source| ConfigRow {
+            location: source.kind,
+            document: source.name.clone(),
+            path: source.path.clone(),
+            commit: source.commit.clone(),
+            sha256: Some(source.sha256.clone()),
+        })
+        .collect();
+    rows.extend(config.files().iter().map(|file| match &file.entry {
+        Some(entry) => ConfigRow {
+            location: entry.source.kind,
+            document: entry.source.name.clone(),
+            path: entry.source.path.clone(),
+            commit: entry.source.commit.clone(),
+            sha256: Some(entry.source.sha256.clone()),
+        },
+        None => ConfigRow {
+            location: LocationKind::Definitions,
+            document: file.name.to_owned(),
+            path: file.path.clone(),
+            commit: pins.definitions.clone(),
+            sha256: None,
+        },
+    }));
+    rows.sort_by(|a, b| (a.location, &a.document).cmp(&(b.location, &b.document)));
+    rows
+}
+
+/// Pins the work item of project `record` through `host`, outside any lock, and puts every blob
+/// it read into `blobs`. In order:
+///
+/// 1. the head of every code repository's work branch, its base;
+/// 2. each location's commit: its repository's base when it is in tree
+///    ([`ProjectRecord::in_tree`]), and the head of its ref otherwise;
+/// 3. [`load_project_config`] at both commits;
+/// 4. one row per document and per single or stage file, with no sha256 for an absent file;
+/// 5. a [`BlobStore::put`] for every distinct sha256 read.
+pub async fn pin_item<H: PinHost, B: BlobStore>(
+    host: &H,
+    record: &ProjectRecord,
+    blobs: &B,
+) -> Result<ItemPins, PinError> {
+    let mut bases = BTreeMap::new();
+    for repository in record.repositories() {
+        let branch = &repository.setup.work_branch;
+        let head = host
+            .branch_head(&HostedRepo::of_repository(repository), branch)
+            .await
+            .map_err(|error| PinError::Head {
+                location: None,
+                repository: repository.repository.clone(),
+                branch: branch.clone(),
+                error,
+            })?;
+        bases.insert(repository.repo_key.clone(), head);
+    }
+    let pins = Pins {
+        definitions: location_commit(
+            host,
+            record,
+            &bases,
+            LocationKind::Definitions,
+            record.definitions(),
+        )
+        .await?,
+        settings: location_commit(
+            host,
+            record,
+            &bases,
+            LocationKind::Settings,
+            record.settings(),
+        )
+        .await?,
+    };
+    let reads = HostedLocations::new(host);
+    let config = load_project_config(&reads, record, &pins)
+        .await
+        .map_err(PinError::Config)?;
+    let rows = config_rows(&config, &pins);
+    let read = reads.into_read();
+    let mut stored = BTreeSet::new();
+    for sha256 in rows.iter().filter_map(|row| row.sha256.as_deref()) {
+        if !stored.insert(sha256) {
+            continue;
+        }
+        let Some(bytes) = read.get(sha256) else {
+            return Err(PinError::Blob {
+                sha256: sha256.to_owned(),
+                refused: true,
+                detail: "no bytes were read for it".to_owned(),
+            });
+        };
+        blobs
+            .put(sha256, bytes)
+            .await
+            .map_err(|error| match error {
+                PutError::Refused(refusal) => PinError::Blob {
+                    sha256: sha256.to_owned(),
+                    refused: true,
+                    detail: refusal.to_string(),
+                },
+                PutError::Store(error) => PinError::Blob {
+                    sha256: sha256.to_owned(),
+                    refused: false,
+                    detail: error.to_string(),
+                },
+            })?;
+    }
+    Ok(ItemPins { bases, pins, rows })
+}
+
+/// Why a [`PgPins`] call failed.
+#[derive(Debug, thiserror::Error)]
+pub enum PgPinsError {
+    /// No connection could be taken from the pool.
+    #[error("no connection to the pins' database")]
+    Pool(#[source] PoolError),
+    /// The database refused a statement, or the connection failed.
+    #[error("the pins' database failed")]
+    Postgres(#[source] tokio_postgres::Error),
+    /// The job queue's lock wait ran out; the call can be retried.
+    #[error("the job queue's lock was not granted in time")]
+    Lock(#[source] tokio_postgres::Error),
+    /// The locked transaction could not begin.
+    #[error("the job queue failed")]
+    Queue(#[source] PgJobQueueError),
+    /// A value does not fit its column, or a stored one is not of its type.
+    #[error("a pin value is out of range: {0}")]
+    OutOfRange(String),
+}
+
+impl From<TxError> for PgPinsError {
+    fn from(error: TxError) -> Self {
+        match error {
+            TxError::Pool(error) => Self::Pool(error),
+            TxError::Postgres(error) => Self::Postgres(error),
+            TxError::Lock(error) => Self::Lock(error),
+        }
+    }
+}
+
+impl TxFailure for PgPinsError {
+    fn keeps_session(&self) -> bool {
+        match self {
+            Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
+            Self::Pool(_) | Self::Queue(_) => false,
+            Self::OutOfRange(_) => true,
+        }
+    }
+}
+
+/// The stored name of a location kind.
+fn location_name(kind: LocationKind) -> &'static str {
+    match kind {
+        LocationKind::Definitions => "definitions",
+        LocationKind::Settings => "settings",
+    }
+}
+
+/// The location kind of a stored name.
+fn location_kind(name: &str) -> Result<LocationKind, PgPinsError> {
+    match name {
+        "definitions" => Ok(LocationKind::Definitions),
+        "settings" => Ok(LocationKind::Settings),
+        other => Err(PgPinsError::OutOfRange(format!("location {other:?}"))),
+    }
+}
+
+/// The work item's stored id.
+fn item_key(item: &WorkItemId) -> Result<i64, PgPinsError> {
+    item.0
+        .parse()
+        .map_err(|_| PgPinsError::OutOfRange(format!("work item {:?}", item.0)))
+}
+
+/// Column `index` of `row`.
+fn get<'a, T: tokio_postgres::types::FromSql<'a>>(
+    row: &'a Row,
+    index: usize,
+) -> Result<T, PgPinsError> {
+    row.try_get(index).map_err(PgPinsError::Postgres)
+}
+
+/// The bases and rows of `pins` as the columns the inserts bind.
+struct Columns {
+    repo_keys: Vec<String>,
+    base_commits: Vec<String>,
+    locations: Vec<String>,
+    documents: Vec<String>,
+    paths: Vec<String>,
+    commits: Vec<String>,
+    sha256s: Vec<Option<String>>,
+}
+
+impl Columns {
+    fn of(pins: &ItemPins) -> Result<Self, PgPinsError> {
+        let mut columns = Self {
+            repo_keys: Vec::new(),
+            base_commits: Vec::new(),
+            locations: Vec::new(),
+            documents: Vec::new(),
+            paths: Vec::new(),
+            commits: Vec::new(),
+            sha256s: Vec::new(),
+        };
+        for (key, base) in &pins.bases {
+            columns.repo_keys.push(key.as_str().to_owned());
+            columns.base_commits.push(base.0.clone());
+        }
+        for row in &pins.rows {
+            columns
+                .locations
+                .push(location_name(row.location).to_owned());
+            columns.documents.push(row.document.clone());
+            columns.paths.push(
+                String::from_utf8(row.path.0.clone())
+                    .map_err(|_| PgPinsError::OutOfRange(format!("path of {}", row.document)))?,
+            );
+            columns.commits.push(row.commit.0.clone());
+            columns.sha256s.push(row.sha256.clone());
+        }
+        Ok(columns)
+    }
+
+    /// Stores the bases and rows of work item `key` in `tx`.
+    async fn insert(&self, tx: &LockedTx, key: i64) -> Result<(), PgPinsError> {
+        tx.execute(
+            sql::INSERT_BASES,
+            &[&key, &self.repo_keys, &self.base_commits],
+        )
+        .await?;
+        let params: [&(dyn ToSql + Sync); 6] = [
+            &key,
+            &self.locations,
+            &self.documents,
+            &self.paths,
+            &self.commits,
+            &self.sha256s,
+        ];
+        tx.execute(sql::INSERT_ROWS, &params).await?;
+        Ok(())
+    }
+}
+
+/// The pins in Postgres, written under the job queue's lock. Every statement is in
+/// `pins/sql.rs`.
+#[derive(Clone, Debug)]
+pub struct PgPins {
+    queue: PgJobQueue,
+}
+
+impl PgPins {
+    /// The pins in the database of `queue`, written in its locked transactions.
+    pub fn new(queue: PgJobQueue) -> Self {
+        Self { queue }
+    }
+
+    /// The project and tracker number of work item `item`, or `None` when it is gone.
+    pub async fn project_of(
+        &self,
+        item: &WorkItemId,
+    ) -> Result<Option<(ProjectId, IssueNumber)>, PgPinsError> {
+        let key = item_key(item)?;
+        let client = self.queue.pool().get().await.map_err(PgPinsError::Pool)?;
+        let Some(row) = client
+            .query_opt(sql::ITEM_PROJECT, &[&key])
+            .await
+            .map_err(PgPinsError::Postgres)?
+        else {
+            return Ok(None);
+        };
+        let issue: i64 = get(&row, 1)?;
+        let issue =
+            u64::try_from(issue).map_err(|_| PgPinsError::OutOfRange(format!("issue {issue}")))?;
+        Ok(Some((ProjectId(get(&row, 0)?), IssueNumber(issue))))
+    }
+
+    /// Writes `pins` for work item `item` in one locked transaction, only when the item exists
+    /// and has no pins yet. Returns whether it wrote.
+    pub async fn insert(&self, item: &WorkItemId, pins: &ItemPins) -> Result<bool, PgPinsError> {
+        let key = item_key(item)?;
+        let columns = Columns::of(pins)?;
+        let tx = self
+            .queue
+            .begin_locked()
+            .await
+            .map_err(PgPinsError::Queue)?;
+        let result = async {
+            let written = tx
+                .query_opt(
+                    sql::INSERT_PINS,
+                    &[&key, &pins.pins.definitions.0, &pins.pins.settings.0],
+                )
+                .await?;
+            if written.is_none() {
+                return Ok(false);
+            }
+            columns.insert(&tx, key).await?;
+            Ok(true)
+        }
+        .await;
+        tx.finish(result).await
+    }
+
+    /// Replaces every pin, base and row of work item `item` with `pins` in one locked
+    /// transaction, when the item exists. Returns whether it wrote.
+    pub async fn repin(&self, item: &WorkItemId, pins: &ItemPins) -> Result<bool, PgPinsError> {
+        let key = item_key(item)?;
+        let columns = Columns::of(pins)?;
+        let tx = self
+            .queue
+            .begin_locked()
+            .await
+            .map_err(PgPinsError::Queue)?;
+        let result = async {
+            let written = tx
+                .query_opt(
+                    sql::UPSERT_PINS,
+                    &[&key, &pins.pins.definitions.0, &pins.pins.settings.0],
+                )
+                .await?;
+            if written.is_none() {
+                return Ok(false);
+            }
+            tx.execute(sql::DELETE_BASES, &[&key]).await?;
+            tx.execute(sql::DELETE_ROWS, &[&key]).await?;
+            columns.insert(&tx, key).await?;
+            Ok(true)
+        }
+        .await;
+        tx.finish(result).await
+    }
+
+    /// The pins of work item `item`, read in one read-only snapshot without the lock, or
+    /// `None` when it has none.
+    pub async fn get(&self, item: &WorkItemId) -> Result<Option<ItemPins>, PgPinsError> {
+        let key = item_key(item)?;
+        let mut client = self.queue.pool().get().await.map_err(PgPinsError::Pool)?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(PgPinsError::Postgres)?;
+        let Some(row) = tx
+            .query_opt(sql::PINS, &[&key])
+            .await
+            .map_err(PgPinsError::Postgres)?
+        else {
+            return Ok(None);
+        };
+        let pins = Pins {
+            definitions: RevId(get(&row, 0)?),
+            settings: RevId(get(&row, 1)?),
+        };
+        let mut bases = BTreeMap::new();
+        for row in tx
+            .query(sql::BASES, &[&key])
+            .await
+            .map_err(PgPinsError::Postgres)?
+        {
+            let repo_key: String = get(&row, 0)?;
+            let repo_key = RepoKey::new(repo_key)
+                .map_err(|error| PgPinsError::OutOfRange(format!("repo key {:?}", error.key)))?;
+            bases.insert(repo_key, RevId(get(&row, 1)?));
+        }
+        let mut rows = Vec::new();
+        for row in tx
+            .query(sql::ROWS, &[&key])
+            .await
+            .map_err(PgPinsError::Postgres)?
+        {
+            rows.push(ConfigRow {
+                location: location_kind(get(&row, 0)?)?,
+                document: get(&row, 1)?,
+                path: RepoPath(get::<String>(&row, 2)?.into_bytes()),
+                commit: RevId(get(&row, 3)?),
+                sha256: get(&row, 4)?,
+            });
+        }
+        tx.commit().await.map_err(PgPinsError::Postgres)?;
+        Ok(Some(ItemPins { bases, pins, rows }))
+    }
+}

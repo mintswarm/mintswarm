@@ -9,7 +9,8 @@
 //! runner's outbox position, notified on `msw_job_log` and folded into summaries after 90 days.
 //! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
 //! `Hello`, `Claim` and `Heartbeat` from the job queue. [`registry`] keeps the registered
-//! runners, their registration tokens and their capability history.
+//! runners, their registration tokens and their capability history. [`pins`] pins a work item's
+//! commits and reads its definitions and settings at them through the hosting integration.
 
 pub mod approvals;
 pub mod assigner;
@@ -22,6 +23,7 @@ pub mod keeper;
 pub mod keeper_client;
 pub mod migrations;
 pub mod mint;
+pub mod pins;
 pub mod plane;
 pub mod projects;
 pub mod queue;

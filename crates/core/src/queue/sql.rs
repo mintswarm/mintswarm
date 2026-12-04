@@ -702,11 +702,12 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
     ", 'reassigned', $5::text::jsonb FROM mintswarm.jobs j WHERE j.id = $1"
 );
 
-/// Whether the queue's schema, as the `20261203193607_plane`, `20261203193837_refused_jobs` and
-/// `20261203221632_runner_registry` migrations create it, is in place: the plane-wide jobs'
-/// `jobs_scope` constraint, the GitHub status table, the job log, the `jobs_service_kind`
-/// constraint admitting `evaluate` and `sweep_commit`, the runners' `mode` column, the jobs'
-/// `refused_at` column and the registration tokens table. False until the leader has migrated.
+/// Whether the queue's schema, as the `20261203193607_plane`, `20261203193837_refused_jobs`,
+/// `20261203221632_runner_registry` and `20261203231555_pins` migrations create it, is in place:
+/// the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
+/// `jobs_service_kind` constraint admitting `evaluate` and `sweep_commit`, the runners' `mode`
+/// column, the jobs' `refused_at` column, the registration tokens table and the pins'
+/// `job_config` table. False until the leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
      AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
@@ -720,7 +721,8 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.jobs') AND attname = 'refused_at' \
          AND NOT attisdropped) \
-     AND to_regclass('mintswarm.registration_tokens') IS NOT NULL";
+     AND to_regclass('mintswarm.registration_tokens') IS NOT NULL \
+     AND to_regclass('mintswarm.job_config') IS NOT NULL";
 
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
@@ -1242,6 +1244,9 @@ mod tests {
             include_str!("../item_dag/postgres.rs"),
             include_str!("../runner_link.rs"),
             include_str!("../assigner.rs"),
+            include_str!("../pins.rs"),
+            include_str!("../pins/github.rs"),
+            include_str!("../executor/pin.rs"),
         ]
         .into_iter()
         .flat_map(string_literals)
