@@ -76,6 +76,8 @@ The envelope rules, as the proto comments state them (design §5.3):
   - the `pending_directives` sent before and not yet receipted;
   - the project's current `repositories`, never empty, as `ProjectRepository` entries, so a repository added to the project reaches the runner on its next stream.
 
+On the plane, `RunnerLink::hello(info, remotes, outbox_epoch)` in `crates/core/src/runner_link.rs` answers a `Hello`. It refuses a runner that is not registered, answers `HelloOutcome::Revoked` with nothing written for a revoked one ([runner-registry.md](runner-registry.md#revocation)) and `HelloOutcome::RepositoryMismatch` for a foreign remote. Otherwise it answers `HelloOutcome::Accepted` with the `acked_seq` of the runner's `outbox_epoch`, 0 when nothing is acknowledged, and the `SessionLimits`: 4 MiB messages, 1024 items and 4 MiB in flight, the blob store's size limit (64 MiB by default) and the link's claim wait.
+
 During the session:
 
 - The runner refreshes its access token with `Reauthenticate`, and the plane answers `Reauthenticated` with the new `expires_at` (design §9.4).
@@ -148,6 +150,14 @@ Acknowledgement (design §8.3):
 - `NeedBlobs` names an item's `seq` and the sha256 of each blob it names that the plane lacks. The plane acknowledges the item once they arrive.
 - On a new stream, `Hello` reports the runner's `first_unacked_seq` and `last_seq`, and `HelloAccepted` the plane's `acked_seq` for the runner's `outbox_epoch`.
 
+On the plane, `RunnerLink::ingest(runner, outbox_epoch, events)` in `crates/core/src/runner_link/ingest.rs` serves observers, and `RunnerLink::put_blob(runner, sha256, bytes)` stores the bytes an item names through the blob store, which checks them against the sha256 and the size limit:
+
+- Ingest refuses an unregistered or revoked runner, and one whose last `Hello` was not in observe mode (`NotObserving`), before it stores anything.
+- Each `ObservedEvent` carries its seq, time, the runner's job id, its attempt and lease epoch as given, the body case's name and bytes, every sha256 it names (a `RecordPut`'s or `ArtefactPut`'s, or each `CheckpointFile` of an `AttemptSuspended`), and for a `RecordPut` its kind and version. The transport fills the digests.
+- Ingest takes the events in order, one READ COMMITTED transaction each: a `RecordPut`'s row in `records`, then the event in the [job log](job-log.md#subjects), committed together. A replayed position stores nothing again.
+- It stops at the first item that names a blob the plane lacks and answers `NeedBlobs` with that seq and every missing digest; nothing is stored for that seq or after it. It stops at a malformed digest, and at an event whose transaction fails, reporting the seq and its error.
+- Whichever way it stops, the answer carries the committed watermark, so the `Ack` never covers more than was committed and never hides what was.
+
 Blobs (design §8.2):
 
 - `StatBlobs` returns the sha256 of each given blob the plane lacks.
@@ -163,7 +173,7 @@ The fence is the design's `(attempt_id, lease_epoch)` pair (design §7.4), writt
 - the blob calls (`PutBlobHeader`, `GetBlobRequest`);
 - the attempts each side holds (`HeldAttempt`, `PlaneHeldAttempt`), the leases (`LeaseState`) and the attempt-scoped directives.
 
-The plane drops a fenced event whose fence is stale. A stale fence does not fail `PutBlob`: the blob is still stored, since it is content-addressed. A checkpoint blob is readable only under the job's current fence, which keeps it private to the attempt that resumes the job.
+The plane drops a fenced event whose fence is stale in serve mode. In observe mode the plane holds no lease for the runner's attempts, so observed events and records are stored with their fence as given. A stale fence does not fail `PutBlob`: the blob is still stored, since it is content-addressed. A checkpoint blob is readable only under the job's current fence, which keeps it private to the attempt that resumes the job.
 
 ## Receive checks
 

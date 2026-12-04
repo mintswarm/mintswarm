@@ -1,12 +1,13 @@
 # Job log
 
-The job log is the control plane's single append-only history log: every event about a job or a runner, from runners' outboxes and from the plane itself. One UUIDv7 sequence orders it across the whole log, in commit order. A runner's events are deduplicated on their outbox position, every stored event is notified on `msw_job_log`, and each attempt's events are folded into one summary row 90 days after its newest one; a runner's own events are kept. This document describes its tables, the subjects of its rows, the sequencing, the `append_in` contract, dedupe, the acknowledgement watermark, the notification and the retention. The design is §5.3 of [#155](https://github.com/mintswarm/mintswarm/issues/155).
+The job log is the control plane's single append-only history log: every event about a job or a runner, from runners' outboxes and from the plane itself. One UUIDv7 sequence orders it across the whole log, in commit order. A runner's events are deduplicated on their outbox position, every stored event is notified on `msw_job_log`, and each attempt's events are folded into one summary row 90 days after its newest one; a runner's own events are kept. This document describes its tables, the subjects of its rows, the sequencing, the `append_in` contract, dedupe, the acknowledgement watermark, the notification, the retention and the records an observer puts. The design is §5.3 of [#155](https://github.com/mintswarm/mintswarm/issues/155).
 
 ## Where it lives
 
 - [`crates/core/src/job_log.rs`](../../crates/core/src/job_log.rs): `PgJobLog`, the store in Postgres, with every SQL text it sends, `NewEvent`, `Source`, `Appended`, `Pruned`, `Notification` and `PgJobLogError`.
 - [`crates/core/src/executor/prune.rs`](../../crates/core/src/executor/prune.rs): the `prune_job_log` handler and `JOB_LOG_RETENTION`.
-- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`, whose `jobs_service_kind` and `jobs_scope` CHECKs on `jobs` admit `prune_job_log`, a job with neither a work item nor a project. The migration `20261203221632_runner_registry` makes `job_id` optional and adds the subject CHECK.
+- The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`, whose `jobs_service_kind` and `jobs_scope` CHECKs on `jobs` admit `prune_job_log`, a job with neither a work item nor a project. The migration `20261203221632_runner_registry` makes `job_id` optional and adds the subject CHECK. The migration `20261204014144_runner_service` adds `runner_job` with its index, and the `records` table.
+- [`crates/core/src/runner_link/ingest.rs`](../../crates/core/src/runner_link/ingest.rs): observe-mode ingest, which appends an observer's events and writes its records ([runner-protocol.md](runner-protocol.md#events-and-acknowledgement)).
 - [`crates/core/src/registry.rs`](../../crates/core/src/registry.rs): the runner registry, which appends the plane's runner events ([runner-registry.md](runner-registry.md)).
 - [`crates/core/tests/job_log_pg.rs`](../../crates/core/tests/job_log_pg.rs): the Postgres tests.
 
@@ -16,12 +17,14 @@ The job log is the control plane's single append-only history log: every event a
   - `item_seq`, a UUIDv7, the primary key and the event's place in the log;
   - `job_id`, the job queue's `jobs.id`, with no foreign key, since the log outlives the job; null for a runner-level event;
   - `project_id`, `issue`, `attempt` (never empty) and `lease_epoch`, each optional;
+  - `runner_job`, the runner's own job id for an observed event, which has no plane job; optional, never empty;
   - `runner_id`, the runner the event comes from or is about;
   - `outbox_epoch` and `runner_seq` (from 1), with `runner_id` the runner's outbox position: both set, with the runner, for a runner's event, and neither for a plane event; unique together;
   - the CHECK `job_log_subject`: a row names a job, a runner or both;
   - `at`, when the source says the event happened; `recorded_at`, the plane's `statement_timestamp()` at the insert; `kind`; and `body`, the bytes as received.
 - **`job_log_head`**, one seeded row holding the newest `item_seq` ever given, null before the first. It is never pruned.
 - **`job_log_acks`**, per `runner_id` and `outbox_epoch`, `acked_seq`: the acknowledgement watermark.
+- **`records`**, one row per record ([Records](#records)).
 - **`job_log_summaries`**, one row per folded (`job_id`, `attempt`), unique on `job_id` and `coalesce(attempt, '')`: `events`, `kinds` (the count of each kind, as a JSON object), the first and last `item_seq` and `recorded_at` among the folded events, `project_id`, `issue` and `folded_at`.
 
 ## Subjects
@@ -30,9 +33,10 @@ Every row is about a job, a runner or both:
 
 - **A job event** names its job: a runner's event about an attempt, or a plane event about a job.
 - **A runner-level event from an outbox** names its runner and its outbox position and no job, such as a change of the runner's state. It is stored, deduplicated and acknowledged like any runner event.
-- **A plane event about a runner** names the runner and no job or position. The [runner registry](runner-registry.md) appends `runner_registered` at registration, `capabilities_changed` when a `Hello`'s capabilities differ from the latest stored ones, and `runner_removed` for each runner the cleanup deletes.
+- **An observed event** is an observer's outbox event. The plane has no job for it, so it is a runner-level row with the runner's own job id in `runner_job`, never folded. Its attempt and lease epoch are stored as given.
+- **A plane event about a runner** names the runner and no job or position. The [runner registry](runner-registry.md) appends `runner_registered` at registration, `capabilities_changed` when a `Hello`'s capabilities differ from the latest stored ones, `runner_revoked` when it revokes a runner, and `runner_removed` for each runner the cleanup deletes.
 
-`NewEvent.job_id` is optional, and `Source::Plane { runner }` names the runner a plane event is about. An event that names neither a job nor a runner is refused with `PgJobLogError::NoSubject` before any statement runs; the CHECK is the backstop. `job_log_runner`, a partial index on `(runner_id, item_seq)` of the rows with no job, reads a runner's history.
+`NewEvent.job_id` is optional, and `Source::Plane { runner }` names the runner a plane event is about. An event that names neither a job nor a runner is refused with `PgJobLogError::NoSubject` before any statement runs; the CHECK is the backstop. `job_log_runner`, a partial index on `(runner_id, item_seq)` of the rows with no job, reads a runner's history. `job_log_runner_job`, a partial index on `(runner_id, runner_job, item_seq)` of the rows with a `runner_job`, reads an observed job's events.
 
 ## Sequencing
 
@@ -45,7 +49,7 @@ The one row serialises every append in the plane: the price of one commit-ordere
 `PgJobLog::append_in(tx, event)` appends in the caller's transaction:
 
 1. `tx` must be READ COMMITTED. The first statement reads `transaction_isolation` and returns `PgJobLogError::Isolation` for any other level, without writing: under REPEATABLE READ the head lock would fail whenever another append committed first, and the duplicate check would read a stale snapshot.
-2. A `runner_seq`, `issue` or `lease_epoch` above `i64::MAX`, and an empty attempt, return `PgJobLogError::OutOfRange`, and an event with neither a job nor a runner `PgJobLogError::NoSubject`, before any statement runs.
+2. A `runner_seq`, `issue` or `lease_epoch` above `i64::MAX`, and an empty attempt or `runner_job`, return `PgJobLogError::OutOfRange`, and an event with neither a job nor a runner `PgJobLogError::NoSubject`, before any statement runs.
 3. The head lock is the last lock `tx` takes. A caller that also takes the job queue's advisory lock takes that one first, then calls `append_in`, and takes no further lock before it commits. The lock order is therefore always queue lock, then head row, and neither can deadlock against the other. Only the isolation level is enforced in code.
 4. Commit or rollback is the caller's.
 
@@ -75,9 +79,25 @@ Runner-level events, the rows with no job, are never folded: they are kept, so a
 
 A runner resending a position whose row was already pruned would store it again; a runner prunes acknowledged items long before 90 days, and the watermark row is never pruned.
 
+## Records
+
+A record is indexed in `records`, with its bytes kept by their sha256 in the `blobs` table, which `PgBlobs` in [`crates/core/src/blob.rs`](../../crates/core/src/blob.rs) writes. Each row holds:
+
+- `sha256`, referencing `blobs`;
+- `job_id`, the plane's job, and `runner_job`, the runner's own job id, each optional;
+- `project_id`, `kind` (never empty), `version` (any `uint32`) and `source`, `runner` or `plane`;
+- `runner_id`, `outbox_epoch` and `runner_seq`, the runner's outbox position: all three set exactly for a runner's record, and unique together;
+- `attempt` and `lease_epoch`, as given;
+- `recorded_at`, the plane's `statement_timestamp()` at the insert.
+
+There is no foreign key to `runners` or `job_log`, since records outlive both. `records_runner_job`, an index on `(runner_id, runner_job, kind)`, reads an observed job's records.
+
+Observe-mode ingest writes a record put's row with `ON CONFLICT (runner_id, outbox_epoch, runner_seq) DO NOTHING`, then appends its event, in one transaction, so the row and the event commit or roll back together and a replayed position stores neither again. The record's bindings stay in its bytes.
+
 ## Decisions
 
 - One table, `job_log`, named apart from the watch log, with `NOTIFY msw_job_log` and `job_log_summaries`: [#231](https://github.com/mintswarm/mintswarm/issues/231).
 - `item_seq` is a UUIDv7 sequenced across the whole log, not per job or per work item: [#231, maintainer decision of 2026-12-03](https://github.com/mintswarm/mintswarm/issues/231#issuecomment-7372233524).
 - The 90-day retention folded into summaries: design §5.3 of [#155](https://github.com/mintswarm/mintswarm/issues/155).
+- Observed events are runner-level rows with the runner's own job id in `runner_job`, and records are indexed in `records`, written in the same transaction as their event: [#235](https://github.com/mintswarm/mintswarm/issues/235).
 - `job_log` is the plane's single history log: `job_id` is optional, each row names a job or a runner, runner-level events get a row in the same sequence as job events, and they are exempt from the fold. `runner_capabilities` stays beside it, so runner selection never searches the log: [#234, maintainer decision on the AC3 event](https://github.com/mintswarm/mintswarm/issues/234).
