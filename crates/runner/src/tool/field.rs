@@ -3,15 +3,23 @@
 //! [`StatusClient`]. Its contract is in `.mintswarm/dogfood/github/README.md`, step 12.
 //!
 //! - `<name> set <value> --issue N --base COMMIT --repo OWNER/NAME` writes `value` to the role
-//!   [`TrackerField`] maps `name` to, `state` (`tracker.state`) or `short-title`
-//!   (`tracker.short_title`), in field or labels mode as that block of `.mintswarm/config.yaml`
-//!   at the base commit says, never the worktree's.
+//!   [`TrackerField`] maps `name` to, `state` or `short-title`, in field or labels mode as that
+//!   section of the tracker mapping at the base commit says, never the worktree's.
+//!
+//! The mapping is the one the project's tracker on `--repo` names, read at the base commit's
+//! settings location through the git location reader, from the checkout's own repository: the
+//! project record comes from the setup file in the checkout. Its `state` may take either form,
+//! flat `options` or `states` and `extra`, read through [`TrackerMapping`]. The tool reads no
+//! `actions` from the mapping or the settings.
 //!
 //! The checks run in this order, and each refusal exits 2 with one `field: ` line on stderr
-//! before any request: the arguments, with `--base` a full commit id; the name, which must have a
-//! role this tool writes; the config at the base and the role's block in it; the value, one of
-//! `tracker.state.options` for `state`, or [`short_title::is_name`]'s shape for `short-title`;
-//! and a non-empty `MSW_TOKEN`, the only credential, which the tool never mints.
+//! before any request: the arguments; the `--repo` shape; `--issue`; `--base`, a full commit id;
+//! the name, which must have a role this tool writes; the repository's owner and name as GitHub
+//! names them; the setup file in the checkout; the checkout's repository, which must hold the
+//! definitions location in tree; the project's tracker on `--repo`; its mapping at the base; the
+//! role's section in it and the value, one of the state's options for `state`, or
+//! [`short_title::is_name`]'s shape for `short-title`; and a non-empty `MSW_TOKEN`, the only
+//! credential, which the tool never mints.
 //!
 //! - **`state`** reads the current value first. When the issue already holds it, the field or
 //!   label write is skipped and the tool prints `state: unchanged`; otherwise it writes the value
@@ -46,12 +54,13 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::{RepoConfig, StateSettings, StatusMode, TrackerField, load_repo_config};
+use mintswarm_config::{
+    StateSettings, StatusMode, TrackerField, TrackerMapping, load_tracker_mapping,
+};
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::short_title;
-use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_github::{FieldClient, FieldPass, GitHubFieldCatalogue, StatusClient, Token};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use serde_json::Value;
@@ -59,10 +68,10 @@ use serde_json::Value;
 use super::changed::{failure, setup_error};
 use super::msw_vcs::checked_base;
 use super::plan_args::{self, Spec};
-use super::pr_labels::CONFIG;
+use super::project_setup::{checkout_repository, record};
 use super::run_gates::Env;
 use super::tracker::{read_token, runtime, split_repo};
-use crate::exec::git::{GitError, GitStore};
+use crate::exec::git::{GitError, GitLocationReader, GitStore};
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool field <name> set <value> --issue N --base COMMIT --repo OWNER/NAME";
@@ -189,22 +198,21 @@ async fn command(
         .required("--issue")
         .parse::<u64>()
         .map_err(|_| Stop::Unusable(format!("--issue is out of range; {USAGE}")))?;
-    let (store, base) = base_commit(cwd, flags.required("--base"))?;
+    let (store, top, base) = base_commit(cwd, flags.required("--base"))?;
 
     let field = TrackerField::from_name(name).ok_or_else(|| {
         Stop::Unusable(format!(
             "{name:?} names no tracker role this tool writes: state or short-title"
         ))
     })?;
-    let config = load_repo_config(&base_config(&store, &base)?)
-        .map_err(|e| Stop::Unusable(format!("{CONFIG} at the base: {e}")))?;
-    let role = Role::of(field, &config, value)?;
     // The clients check the repository's owner and name as GitHub names them, so a name GitHub
-    // refuses is an argument refused before the token is read.
+    // refuses is an argument refused before the setup is read.
     let fields = FieldClient::new(api_base, owner, repo)
         .map_err(|e| Stop::Unusable(format!("--repo: {e}")))?;
     let statuses = StatusClient::new(api_base, owner, repo)
         .map_err(|e| Stop::Unusable(format!("--repo: {e}")))?;
+    let mapping = base_mapping(&store, &top, &base, flags.required("--repo")).await?;
+    let role = Role::of(field, &mapping, value)?;
     let token = read_token(env).map_err(Stop::Unusable)?;
     let request = Request {
         owner,
@@ -220,8 +228,9 @@ async fn command(
     Ok((field, (*value).to_owned(), done))
 }
 
-/// The repository at `cwd` and `base`, which must be a full commit id of it.
-fn base_commit(cwd: &Path, base: &str) -> Result<(GitStore, RevId), Stop> {
+/// The repository at `cwd`, the top of its work tree, and `base`, which must be a full commit id
+/// of it.
+fn base_commit(cwd: &Path, base: &str) -> Result<(GitStore, PathBuf, RevId), Stop> {
     let checkout = match GitStore::open_checkout(cwd) {
         Ok(checkout) => checkout,
         Err(GitError::NotInRepository(_)) => {
@@ -231,17 +240,35 @@ fn base_commit(cwd: &Path, base: &str) -> Result<(GitStore, RevId), Stop> {
     };
     let base =
         checked_base(&checkout.store, base).map_err(|setup| setup_error(&setup, "--base"))?;
-    Ok((checkout.store, base))
+    Ok((checkout.store, checkout.top, base))
 }
 
-/// The text of [`CONFIG`] at `base`.
-fn base_config(store: &GitStore, base: &RevId) -> Result<String, Stop> {
-    let bytes = store
-        .read_blob(base, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(|error| failure(&error))?
-        .ok_or_else(|| Stop::Unusable(format!("no {CONFIG} at the base")))?;
-    String::from_utf8(bytes)
-        .map_err(|_| Stop::Unusable(format!("{CONFIG} at the base is not UTF-8")))
+/// The typed mapping of the project's tracker on `repo` at `base`: the record from the setup
+/// file in the work tree `top`, and the mapping read through the git location reader over the
+/// checkout's repository in `store`.
+async fn base_mapping(
+    store: &GitStore,
+    top: &Path,
+    base: &RevId,
+    repo: &str,
+) -> Result<TrackerMapping, Stop> {
+    let record = record(top).map_err(|error| Stop::Unusable(error.to_string()))?;
+    let repository = checkout_repository(&record).map_err(Stop::Unusable)?;
+    let tracker = record
+        .trackers()
+        .iter()
+        .find(|tracker| tracker.locator.eq_ignore_ascii_case(repo))
+        .ok_or_else(|| {
+            Stop::Unusable(format!(
+                "--repo {repo} is the repository of no tracker of the project"
+            ))
+        })?;
+    let reader = GitLocationReader::new(store, repository);
+    let mapping = load_tracker_mapping(&reader, &record, &tracker.tracker_key, base)
+        .await
+        .map_err(|error| Stop::Unusable(format!("the tracker mapping at the base: {error}")))?;
+    TrackerMapping::from_document(mapping.typed())
+        .map_err(|error| Stop::Unusable(format!("{} at the base: {error}", mapping.source().name)))
 }
 
 /// The field id cache's path: [`CACHE_VAR`] when set and non-empty, else [`HOME_CACHE`] under
@@ -265,17 +292,22 @@ enum Role<'a> {
 }
 
 impl<'a> Role<'a> {
-    /// `field`'s role in `config`, with `value` checked against it.
-    fn of(field: TrackerField, config: &'a RepoConfig, value: &str) -> Result<Role<'a>, Stop> {
-        let missing = || Stop::Unusable(format!("{CONFIG} at the base has no {}", field.role()));
+    /// `field`'s role in `mapping`, with `value` checked against it.
+    fn of(field: TrackerField, mapping: &'a TrackerMapping, value: &str) -> Result<Role<'a>, Stop> {
+        let missing = || {
+            Stop::Unusable(format!(
+                "the tracker mapping at the base has no {} section",
+                field.role().trim_start_matches("tracker.")
+            ))
+        };
         match field {
             TrackerField::State => {
-                let settings = config.state().ok_or_else(missing)?;
+                let settings = mapping.state().ok_or_else(missing)?;
                 let option = settings.option(value).ok_or_else(|| {
                     let names: Vec<&str> =
                         settings.options.iter().map(|o| o.name.as_str()).collect();
                     Stop::Unusable(format!(
-                        "{value:?} is not one of tracker.state.options: {}",
+                        "{value:?} is not one of the mapping's state options: {}",
                         names.join(", ")
                     ))
                 })?;
@@ -286,7 +318,7 @@ impl<'a> Role<'a> {
                 Ok(Role::State { settings, status })
             }
             TrackerField::ShortTitle => {
-                let source = config.short_title().ok_or_else(missing)?;
+                let source = mapping.short_title().ok_or_else(missing)?;
                 if !short_title::is_name(value) {
                     return Err(Stop::Unusable(format!(
                         "{value:?} is not a short title: two or three words of ASCII letters and \

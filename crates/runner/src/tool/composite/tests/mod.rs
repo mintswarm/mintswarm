@@ -15,8 +15,10 @@ use mintswarm_rules::exit::Outcome;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use mintswarm_config::{CONFIG_FILE, SETUP_FILE};
+
 use super::{Settings, read_status};
-use crate::exec::git::tests::fixture_command;
+use crate::exec::git::tests::{SETUP_LOCATION, fixture_command, setup_yaml};
 use crate::tool::run_gates::Env;
 
 /// The bee's slug and bot user id in the fixtures.
@@ -114,7 +116,7 @@ impl Ran {
     }
 }
 
-/// A job: a bare remote holding `master` with the config and `status.txt`, a checkout on
+/// A job: a bare remote holding `master` with the config, the setup file and `status.txt`, a checkout on
 /// [`BRANCH`] forked from it with `src.txt` staged, the job's files, and a bee config.
 pub(crate) struct Job {
     pub dir: TempDir,
@@ -160,9 +162,12 @@ impl Job {
             &["init", "--quiet", "-b", "master", "work"],
             ADA,
         );
+        let config_path = format!("{SETUP_LOCATION}/{CONFIG_FILE}");
+        let setup = setup_yaml("acme/widgets", "master");
         job.fork = job.commit(
             &[
-                (".mintswarm/config.yaml", Some(config(gate).as_str())),
+                (config_path.as_str(), Some(config(gate).as_str())),
+                (SETUP_FILE, Some(setup.as_str())),
                 ("status.txt", Some("bad\n")),
                 ("README", Some("hello\n")),
             ],

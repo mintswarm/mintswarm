@@ -6,6 +6,7 @@ mod commit_files;
 mod fresh_store;
 mod history;
 mod landing_bundle;
+mod location;
 mod push;
 mod read;
 mod retry;
@@ -326,6 +327,35 @@ pub(crate) fn text(out: &[u8]) -> String {
         .unwrap()
         .trim_end()
         .to_owned()
+}
+
+/// The path of both locations in the setup files [`setup_yaml`] writes.
+pub(crate) const SETUP_LOCATION: &str = ".mintswarm";
+
+/// A setup file for one repository, `repo` (`owner/name`) with the work branch `branch`, and one
+/// tracker on it, with both locations at [`SETUP_LOCATION`] on `branch`.
+pub(crate) fn setup_yaml(repo: &str, branch: &str) -> String {
+    let key = repo.replace('/', "--");
+    format!(
+        "project: fixture
+repositories:
+  - {{ repo_key: {key}, repo: {repo}, work_branch: {branch} }}
+trackers:
+  - {{ tracker_key: {key}, repo: {repo} }}
+locations:
+  definitions: {{ repo: {repo}, ref: {branch}, path: {SETUP_LOCATION} }}
+  settings: {{ repo: {repo}, ref: {branch}, path: {SETUP_LOCATION} }}
+memories: {{ backend: github-branch, repo: {repo}, branch: mintswarm-memories }}
+decision_tracker: {key}
+"
+    )
+}
+
+/// Writes [`setup_yaml`] at the setup file's path under the work tree `top`.
+pub(crate) fn write_setup(top: &Path, repo: &str, branch: &str) {
+    let path = top.join(mintswarm_config::SETUP_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, setup_yaml(repo, branch)).unwrap();
 }
 
 /// A repository path.

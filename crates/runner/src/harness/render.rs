@@ -5,14 +5,16 @@
 //! instructions. [`parse`] reads its frontmatter by `.mintswarm/stages/README.md`'s subset, as
 //! `render-agents.py` does, and keeps the body byte for byte. [`choose_agent`] picks harness,
 //! model and effort per key from `pipeline.<stage>.agent`, then `pipeline.agent`, and the model
-//! last from the stage's tier. [`render`] splices in the fragments the stage includes, read
+//! last from the stage's tier, out of a repository config: [`render`] takes it from the
+//! repository's view of the project config ([`RepoView`]). [`render`] splices in the fragments
+//! the stage includes, read
 //! at the same commit from `.mintswarm/stages/fragments/<name>.md`, at each one's
 //! `<!-- fragment: <name> -->` marker line or else appended in `includes` order, as
 //! [`splice`] does; it binds the stage file, `.mintswarm/stages.md` and each fragment to the
 //! sha256 of the bytes read. [`check_fragments`] checks the whole tree at a commit: every
 //! fragment file is a fragment some stage includes.
 
-use mintswarm_config::RepoConfig;
+use mintswarm_config::{RepoConfig, RepoView};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::Bound;
 use mintswarm_domain::vcs::{RepoPath, Vcs};
@@ -645,13 +647,13 @@ fn read<V: Vcs>(vcs: &V, commit: &RevId, path: &str) -> Result<Option<Vec<u8>>, 
         })
 }
 
-/// Render `stage` from the trusted store at `commit`, a full commit id, with the agent
-/// `config` chooses.
+/// Render `stage` from the trusted store at `commit`, a full commit id, with the agent the
+/// repository config of `view` chooses.
 pub fn render<V: Vcs>(
     vcs: &V,
     commit: &RevId,
     stage: &str,
-    config: &RepoConfig,
+    view: &RepoView,
 ) -> Result<RenderedStage, RenderError> {
     if !valid_name(stage) {
         return Err(RenderError::InvalidName(stage.to_owned()));
@@ -687,7 +689,7 @@ pub fn render<V: Vcs>(
         &frontmatter.includes,
         &texts,
     )?;
-    let agent = choose_agent(config, stage, frontmatter.tier)?;
+    let agent = choose_agent(view.config(), stage, frontmatter.tier)?;
     Ok(RenderedStage {
         frontmatter,
         body,

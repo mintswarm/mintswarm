@@ -1,6 +1,9 @@
 //! `mintswarm-runner tool field` against a scripted local GitHub, in temporary git repositories
-//! whose configs are committed at a base: `field::set` is called with an environment closure and
-//! the responder's address, so the caller's `MSW_TOKEN`, field id cache and `HOME` play no part.
+//! whose configs are committed at a base, with a setup file for `acme/widgets` in the work tree:
+//! `field::set` is called with an environment closure and the responder's address, so the
+//! caller's `MSW_TOKEN`, field id cache and `HOME` play no part. The documents form, with
+//! `settings.yaml` and `mappings/default.yaml` at the base, carries a mapping in either state
+//! form.
 //! Failures are checked by exit class, the stderr prefix and the requests sent, and by the
 //! tool's own words only where two failures must be told apart.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
@@ -39,6 +42,22 @@ pipeline:
   landing:
     mode: human
     footprint: { lines_factor: 1.5 }
+";
+
+/// The setup file's path in the work tree.
+const SETUP_FILE: &str = ".mintswarm/dogfood/project-setup.yaml";
+
+/// A setup file for `acme/widgets` on `master`, with both locations at `.mintswarm`.
+const SETUP: &str = "project: widgets
+repositories:
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: master }
+trackers:
+  - { tracker_key: acme--widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: master, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: master, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: acme--widgets
 ";
 
 /// How a test config sets its roles.
@@ -133,6 +152,7 @@ impl Fixture {
             outside,
             base: String::new(),
         };
+        fixture.write(SETUP_FILE, SETUP);
         fixture.base = fixture.commit_config(text);
         fixture
     }
@@ -1068,5 +1088,119 @@ async fn no_dogfood_script_runs() {
         };
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         assert!(!marker.exists(), "a dogfood script ran");
+    }
+}
+
+#[tokio::test]
+async fn without_a_setup_file_the_tool_exits_2_and_sends_nothing() {
+    let fixture = Fixture::new(LABELS);
+    fs::remove_file(fixture.dir().join(SETUP_FILE)).unwrap();
+    refused(&fixture, &["state", "set", "implementing"]).await;
+}
+
+/// The lifecycle options of a flat state, each with no status.
+const LIFECYCLE: [&str; 10] = [
+    "none",
+    "queued",
+    "blocked",
+    "planning",
+    "awaiting approval",
+    "implementing",
+    "in review",
+    "awaiting merge",
+    "escalated",
+    "done",
+];
+
+/// A mapping whose state is in labels mode with the status left alone, in the flat form with the
+/// lifecycle options and `parked`.
+fn flat_mapping() -> String {
+    let options: String = LIFECYCLE
+        .iter()
+        .chain(["parked"].iter())
+        .map(|name| format!("    - {{ name: {name} }}\n"))
+        .collect();
+    format!(
+        "state:\n  source: labels\n  label: \"msw-state:{{option}}\"\n  status: off\n  \
+         options:\n{options}"
+    )
+}
+
+/// The section form: `implementing` writes `building`, and `parked` is an extra.
+const SECTION_MAPPING: &str = "state:
+  source: labels
+  label: \"msw-state:{option}\"
+  status: off
+  states:
+    implementing: { option: building }
+  extra:
+    - { name: parked }
+";
+
+impl Fixture {
+    /// A fixture whose base holds the documents form at `.mintswarm`: `settings.yaml` and
+    /// `mappings/default.yaml` holding `mapping`.
+    fn with_mapping(mapping: &str) -> Fixture {
+        let mut fixture = Fixture::new(FIELDS);
+        fixture.write(".mintswarm/settings.yaml", "{}\n");
+        fixture.write(".mintswarm/mappings/default.yaml", mapping);
+        fixture.git(&["add", ".mintswarm/settings.yaml", ".mintswarm/mappings"]);
+        fixture.git(&["commit", "-q", "-m", "documents"]);
+        fixture.base = fixture.git(&["rev-parse", "HEAD"]);
+        fixture
+    }
+}
+
+/// Sets `value` in labels mode on an issue with no state label, and checks that it exits 0 and
+/// that the label request carries `value`.
+async fn accepted(fixture: &Fixture, value: &str) {
+    let responder = Responder::start().await;
+    responder.reply(200, issue(&["bug"], None));
+    responder.reply(200, "[]");
+    let ran = fixture
+        .run(&responder.base, &["state", "set", value], true)
+        .await;
+    assert_eq!(
+        (ran.code, ran.stdout.clone()),
+        (0, format!("state: {value}\n")),
+        "{value}: {}",
+        ran.stderr
+    );
+    let requests = responder.requests();
+    assert_eq!(
+        methods_and_paths(&requests),
+        expect(&[("GET", ISSUE_PATH), ("POST", LABELS_PATH)]),
+        "{value}"
+    );
+    assert_eq!(
+        body(&requests[1]),
+        json!({ "labels": [format!("msw-state:{value}")] })
+    );
+}
+
+#[tokio::test]
+async fn a_flat_mapping_option_is_accepted() {
+    accepted(&Fixture::with_mapping(&flat_mapping()), "parked").await;
+}
+
+#[tokio::test]
+async fn a_section_mapping_option_and_extra_are_accepted() {
+    let fixture = Fixture::with_mapping(SECTION_MAPPING);
+    accepted(&fixture, "building").await;
+    accepted(&fixture, "parked").await;
+}
+
+#[tokio::test]
+async fn a_value_in_neither_form_is_refused_with_a_token() {
+    for mapping in [flat_mapping(), SECTION_MAPPING.to_owned()] {
+        let fixture = Fixture::with_mapping(&mapping);
+        let responder = Responder::start().await;
+        let ran = fixture
+            .run(&responder.base, &["state", "set", "bogus"], true)
+            .await;
+        assert_eq!(ran.code, 2, "{ran:?}");
+        assert!(ran.stderr.starts_with("field: "), "{}", ran.stderr);
+        assert!(ran.stderr.contains("\"bogus\""), "{}", ran.stderr);
+        assert!(responder.requests().is_empty());
     }
 }

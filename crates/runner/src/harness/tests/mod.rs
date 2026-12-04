@@ -1,12 +1,20 @@
 //! Tests of stage rendering: one case per rule, fragments as `render-agents-selftest.py` checks
-//! them, the agent precedence, and reads from the trusted store only.
+//! them, the agent precedence, reads from the trusted store only, and the agent a settings
+//! document names, through the repository's view of the project config.
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-use mintswarm_config::{RepoConfig, load_repo_config, parse_yaml};
+use std::future::{Future, ready};
+
+use mintswarm_config::{
+    CONFIG_FILE, LocationReader, RepoConfig, RepoView, load_project_config, load_project_setup,
+    load_repo_config, parse_yaml,
+};
+use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{RepoKey, RevId};
-use mintswarm_domain::vcs::{RefOrId, Remote, Vcs};
+use mintswarm_domain::project::{Location, ProjectRecord};
+use mintswarm_domain::vcs::{RefOrId, Remote, RepoPath, Vcs};
 use mintswarm_rules::binding::digest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -15,8 +23,10 @@ use super::render::{
     Agent, CONVENTIONS, Capability, Frontmatter, RenderError, Tier, body_line, check_fragments,
     choose_agent, fragment_path, fragment_text, parse, render, splice,
 };
-use crate::exec::git::tests::{fixture_command, git_probe, run_fixture, text};
-use crate::exec::git::{GitStore, store_path};
+use crate::exec::git::tests::{
+    SETUP_LOCATION, fixture_command, git_probe, run_fixture, setup_yaml, text,
+};
+use crate::exec::git::{GitLocationReader, GitStore, store_path};
 
 /// A definition of `plan` with `frontmatter` lines and a body.
 fn definition(frontmatter: &str) -> String {
@@ -214,6 +224,64 @@ fn repository_config() -> RepoConfig {
     load_repo_config(mintswarm_config::test_fixtures::REPO_CONFIG).unwrap()
 }
 
+/// The repository of the setup files these tests load, on `main`.
+const REPO: &str = "acme/widgets";
+
+/// The record of a setup file for [`REPO`] on `main`.
+fn record() -> ProjectRecord {
+    load_project_setup(&setup_yaml(REPO, "main"))
+        .unwrap()
+        .into_record()
+        .unwrap()
+}
+
+/// Runs a load on a runtime of its own.
+fn block_on<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+/// Files by path, the same at every location and commit.
+struct MemoryReader(Vec<(String, Vec<u8>)>);
+
+impl LocationReader for MemoryReader {
+    fn read(
+        &self,
+        _: &Location,
+        _: &RevId,
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send {
+        ready(Ok(self
+            .0
+            .iter()
+            .find(|(name, _)| name.as_bytes() == path.0.as_slice())
+            .map(|(_, bytes)| bytes.clone())))
+    }
+}
+
+/// This repository's config snapshot, as the view of a project whose locations hold it alone.
+fn repository_view() -> RepoView {
+    let reader = MemoryReader(vec![(
+        format!("{SETUP_LOCATION}/{CONFIG_FILE}"),
+        mintswarm_config::test_fixtures::REPO_CONFIG
+            .as_bytes()
+            .to_vec(),
+    )]);
+    let record = record();
+    let commit = RevId("1111111111111111111111111111111111111111".to_owned());
+    let pins = mintswarm_config::Pins {
+        definitions: commit.clone(),
+        settings: commit,
+    };
+    let config = block_on(load_project_config(&reader, &record, &pins, None)).unwrap();
+    config
+        .view(&record.repositories()[0].repo_key)
+        .unwrap()
+        .clone()
+}
+
 /// This repository's config snapshot with its agents replaced: `pipeline.agent` by `default` and each
 /// block's `agent` by the one `stages` gives it, every other agent removed.
 fn config_with_agents(default: Option<Value>, stages: &[(&str, Value)]) -> RepoConfig {
@@ -407,7 +475,7 @@ fn a_worktree_change_has_no_effect() {
         changed.as_bytes()
     );
 
-    let rendered = render(&repo.store, &commit, "plan", &repository_config()).unwrap();
+    let rendered = render(&repo.store, &commit, "plan", &repository_view()).unwrap();
     assert_eq!(rendered.body, "body\n");
     assert_eq!(rendered.frontmatter.description, "d");
     assert_eq!(rendered.instructions, commit);
@@ -421,7 +489,7 @@ fn a_worktree_change_has_no_effect() {
 #[test]
 fn render_rejects_bad_names_and_missing_files() {
     let repo = Repo::new();
-    let config = repository_config();
+    let config = repository_view();
     let only_stage = repo.commit(&[(STAGE_FILE, definition(VALID).as_bytes())]);
     assert!(matches!(
         render(&repo.store, &only_stage, "plan", &config),
@@ -607,7 +675,7 @@ fn render_splices_the_fragments_and_binds_them() {
         (CONVENTIONS, b"conventions\n"),
         (&shared_path, b"Shared.\n"),
     ]);
-    let rendered = render(&repo.store, &commit, "plan", &repository_config()).unwrap();
+    let rendered = render(&repo.store, &commit, "plan", &repository_view()).unwrap();
     assert_eq!(rendered.body, "# Probe\nShared.\n");
     assert_eq!(rendered.fragments.len(), 1);
     assert_eq!(rendered.fragments[0].path, shared_path);
@@ -623,7 +691,7 @@ fn render_rejects_a_missing_fragment() {
         (STAGE_FILE, stage.as_bytes()),
         (CONVENTIONS, b"conventions\n"),
     ]);
-    let error = render(&repo.store, &commit, "plan", &repository_config()).unwrap_err();
+    let error = render(&repo.store, &commit, "plan", &repository_view()).unwrap_err();
     assert_eq!(
         error.to_string(),
         "includes fragment `absent`, but .mintswarm/stages/fragments/absent.md does not exist"
@@ -651,4 +719,47 @@ fn check_fragments_rejects_an_orphan_and_a_bad_file_name() {
         check_fragments(&repo.store, &commit),
         Err(RenderError::InvalidFragmentName(name)) if name == "Bad"
     ));
+}
+
+#[test]
+fn render_takes_the_agent_a_settings_document_names() {
+    let repo = Repo::new();
+    let at = |name: &str| format!("{SETUP_LOCATION}/{name}");
+    let settings = "pipeline:
+  agent: { harness: claude, model: opus }
+  plan:
+    agent: { harness: codex, model: gpt-5, effort: high }
+    approval:
+      mode: human
+      limits: { files: 10, lines: 500, new_files: 3 }
+  landing:
+    mode: human
+    footprint: { lines_factor: 1.5 }
+";
+    let record = record();
+    let repository = &record.repositories()[0];
+    let commit = repo.commit(&[
+        (STAGE_FILE, definition(VALID).as_bytes()),
+        (CONVENTIONS, b"conventions\n"),
+        (&at("definitions.yaml"), b"{}\n"),
+        (
+            &at(&format!("repositories/{}.yaml", repository.repo_key)),
+            b"components:\n  runner:\n    paths: [\"src/**\"]\n",
+        ),
+        (&at("settings.yaml"), settings.as_bytes()),
+        (&at("mappings/default.yaml"), b"{}\n"),
+    ]);
+    let reader = GitLocationReader::new(&repo.store, repository);
+    let pins = mintswarm_config::Pins {
+        definitions: commit.clone(),
+        settings: commit.clone(),
+    };
+    let config = block_on(load_project_config(&reader, &record, &pins, None)).unwrap();
+    let view = config.view(&repository.repo_key).unwrap();
+    let rendered = render(&repo.store, &commit, "plan", view).unwrap();
+    assert_eq!(rendered.agent, agent("codex", "gpt-5", Some("high")));
+    assert_eq!(
+        rendered.agent,
+        choose_agent(view.config(), "plan", Tier::Strong).unwrap()
+    );
 }

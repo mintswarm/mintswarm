@@ -25,10 +25,13 @@
 //! 4. An unmerged path, then a staged path that also has unstaged changes, is refused, naming
 //!    each path and committing nothing. The staged set is every path the index adds or modifies
 //!    against `HEAD`, or every staged path before the first commit; deletions are not part of it.
-//! 5. When the staged set is not empty, the formatters come from `pipeline.gates.format` in
-//!    `HEAD:.mintswarm/config.yaml`, or in PATH with `--config`, through
-//!    [`load_repo_config`]; without `HEAD` or without that file no formatter runs. Those with a
-//!    `paths` glob ([`Glob`]) that matches a staged path are selected, in declaration order.
+//! 5. When the staged set is not empty, the formatters come from `pipeline.gates.format` in the
+//!    project config at `HEAD`, or in PATH with `--config`, parsed alone through
+//!    [`load_repo_config`]. The project config is the checkout's repository's view: the record
+//!    from the setup file in the checkout, and the documents read at `HEAD` through the git
+//!    location reader. Without `HEAD`, without a setup file, or without a definitions document
+//!    or the config file that stands in for it, no formatter runs. Those with a `paths` glob
+//!    ([`Glob`]) that matches a staged path are selected, in declaration order.
 //! 6. Only when a formatter is selected, the tool records every non-ignored work-tree path
 //!    outside the staged set, runs each selected command with `sh -c` at the top of the work tree,
 //!    its stdout on stderr, then puts back every recorded file or link a formatter changed or
@@ -59,11 +62,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use mintswarm_config::{Formatter, load_repo_config};
+use mintswarm_config::{
+    DocumentKind, Formatter, LocationKind, ProjectConfigError, load_repo_config,
+};
 use mintswarm_github::{BEE_CONFIG_VAR, BotIdentity};
-use mintswarm_rules::gate_select::CONFIG;
 use mintswarm_rules::glob::Glob;
 use sha2::{Digest, Sha256};
+
+use super::project_setup::{self, LoadError, SetupError};
+use crate::exec::git::GitStore;
 
 /// The usage line.
 pub const USAGE: &str =
@@ -320,23 +327,14 @@ fn git_path(top: &Path, name: &str) -> Outcome<PathBuf> {
     Ok(top.join(OsString::from_vec(found)))
 }
 
-/// The formatters of the config at `config`, or at `HEAD` without it; none without `HEAD` or
-/// without a config there.
+/// The formatters of the config at `config`, or of the project config at `HEAD` without it.
 fn formatters(top: &Path, config: Option<&Path>) -> Outcome<Vec<Formatter>> {
     let (text, what) = match config {
         Some(path) => match fs::read(path) {
             Ok(bytes) => (bytes, path.display().to_string()),
             Err(err) => return unusable(format!("cannot read {}: {err}", path.display())),
         },
-        None => {
-            let blob = format!("HEAD:{CONFIG}");
-            if !succeeds(top, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])?
-                || !succeeds(top, &["cat-file", "-e", &blob])?
-            {
-                return Ok(Vec::new());
-            }
-            (git(top, &["cat-file", "blob", &blob])?, blob)
-        }
+        None => return head_formatters(top),
     };
     let Ok(text) = String::from_utf8(text) else {
         return unusable(format!("{what} is not UTF-8"));
@@ -344,6 +342,45 @@ fn formatters(top: &Path, config: Option<&Path>) -> Outcome<Vec<Formatter>> {
     match load_repo_config(&text) {
         Ok(config) => Ok(config.formatters().to_vec()),
         Err(err) => unusable(format!("unusable config {what}: {err}")),
+    }
+}
+
+/// The formatters of the checkout's repository's view of the project config at `HEAD`; none
+/// without `HEAD`, without a setup file in the checkout, or without a definitions document.
+fn head_formatters(top: &Path) -> Outcome<Vec<Formatter>> {
+    let at_head = |message: String| unusable(format!("unusable config at HEAD: {message}"));
+    let checkout = match GitStore::open_checkout(top) {
+        Ok(checkout) => checkout,
+        Err(error) => return unusable(format!("cannot open the checkout: {error}")),
+    };
+    let Some(head) = &checkout.head else {
+        return Ok(Vec::new());
+    };
+    let record = match project_setup::record(&checkout.top) {
+        Ok(record) => record,
+        Err(SetupError::Missing) => return Ok(Vec::new()),
+        Err(error) => return at_head(error.to_string()),
+    };
+    let config = match project_setup::load_blocking(&checkout.store, &record, head) {
+        Ok(config) => config,
+        Err(LoadError::Config(ProjectConfigError::Missing { document, kind, .. }))
+            if kind == LocationKind::Definitions
+                && document == DocumentKind::Definitions.template() =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(error) => return at_head(error.to_string()),
+    };
+    let repository = match project_setup::checkout_repository(&record) {
+        Ok(repository) => repository,
+        Err(message) => return at_head(message),
+    };
+    match config.view(&repository.repo_key) {
+        Some(view) => Ok(view.config().formatters().to_vec()),
+        None => at_head(format!(
+            "the project config has no view of {}",
+            repository.repo_key
+        )),
     }
 }
 
@@ -638,21 +675,6 @@ fn git(dir: &Path, args: &[&str]) -> Outcome<Vec<u8>> {
     let mut command = Command::new("git");
     command.current_dir(dir).args(args);
     output(&mut command, None, &format!("git {}", args[0]))
-}
-
-/// Whether `git ARGS` in `dir` succeeds.
-fn succeeds(dir: &Path, args: &[&str]) -> Outcome<bool> {
-    match Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) => Ok(status.success()),
-        Err(err) => unusable(format!("cannot run git: {err}")),
-    }
 }
 
 /// Runs `command`, giving it `input` on stdin; its stdout, or a failure naming `what`.

@@ -1,7 +1,9 @@
 //! The git VCS adapter, design §8: the trusted bare store, the neutral git environment, fetch,
 //! push and the checkout reads behind `tool push`'s refusals, the read operations and commit
 //! records, read-only snapshots, the plan floor's, the decomposition floor's and the landing
-//! floor's input bundles, and the floors' fresh object store, on the git command-line tool.
+//! floor's input bundles, the floors' fresh object store, and the location reader the project
+//! config loader reads a code repository's in-tree locations through, on the git command-line
+//! tool.
 //!
 //! Every git command runs through [`GitStore`]'s command builder, which applies the neutral
 //! environment; nothing else in this module starts git.
@@ -13,6 +15,7 @@ mod diff;
 mod env;
 mod fetch;
 mod fresh_store;
+mod location;
 mod push;
 mod read;
 mod retry;
@@ -40,6 +43,7 @@ pub use commit_files::FileChange;
 pub use diff::{DIFF_OPTIONS, HUNK_OPTIONS, PATCH_OPTIONS, PINNED_OPTIONS};
 pub(crate) use env::remove_dropped_env;
 pub use fresh_store::{FreshStore, FreshStoreError, STORE_PREFIX};
+pub use location::GitLocationReader;
 pub use push::{BranchPush, CommitIdentities};
 pub use retry::{FetchFailure, UnrecognisedFailure};
 pub use snapshot::{Pinned, Snapshots, snapshots_path};

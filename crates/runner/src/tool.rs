@@ -58,7 +58,10 @@
 //! the script refuses before anything reaches the network.
 //!
 //! [`field`] replaces `msw-state.py set` and `short-title set` with a command line of its own, as
-//! [`run_gates`] does, and is checked by `rust-test` rather than a self-test.
+//! [`run_gates`] does, and is checked by `rust-test` rather than a self-test. It and [`commit`]
+//! read project config at a commit of their own checkout through `project_setup`: the record
+//! from the setup file in the checkout, and the checkout's repository, read through the git
+//! location reader.
 //!
 //! [`ship`] is the first-push composite over the single-step tools, under the `ship` step record:
 //! it commits the staged work as the bot, writes the review inputs, runs the local gates round
@@ -129,6 +132,7 @@ pub mod plan_decision;
 pub mod plan_floor;
 pub mod pr;
 pub mod pr_labels;
+pub(crate) mod project_setup;
 pub mod push;
 pub mod readiness;
 pub mod render_agents;

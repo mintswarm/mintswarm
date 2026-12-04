@@ -7,8 +7,9 @@
 //! links, a blocker that puts a link where an untracked file was, a waller that puts a directory
 //! there and fails, and a flattener that puts a file where a directory was. The hook cases install
 //! a `pre-commit` hook that runs `tool commit --hook` and run a real `git commit`, also from a
-//! linked worktree. Failures are checked by exit code and the tool's own wording, never by text
-//! git writes.
+//! linked worktree. Each repository has a setup file for its branch `trunk` in its work tree,
+//! which [`Fixture::new`] commits with the config. Failures are checked by exit code and the
+//! tool's own wording, never by text git writes.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -29,6 +30,22 @@ const PIPELINE: &str = "components: {}\n\
                           plan:\n    approval:\n      mode: human\n      \
                             limits: { files: 10, lines: 500, new_files: 3 }\n  \
                           landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
+
+/// The setup file's path in the work tree.
+const SETUP_FILE: &str = ".mintswarm/dogfood/project-setup.yaml";
+
+/// A setup file for one repository on the branch `trunk`, with both locations at `.mintswarm`.
+const SETUP: &str = "project: fixture
+repositories:
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: trunk }
+trackers:
+  - { tracker_key: acme--widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: trunk, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: trunk, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: acme--widgets
+";
 
 /// Upper-cases every `*.fmt` file of the work tree, keeping its mode.
 const UPPER: &str = "find . -name '*.fmt' ! -path './.git/*' | while read -r f; do \
@@ -73,7 +90,8 @@ impl Fixture {
         fixture
     }
 
-    /// A repository without commits, and the scripts and bee config beside it.
+    /// A repository without commits, with the setup file in its work tree, and the scripts and
+    /// bee config beside it.
     fn bare() -> Fixture {
         let tmp = TempDir::new().expect("a temporary directory");
         let repo = tmp.path().join("repo");
@@ -94,6 +112,7 @@ impl Fixture {
         .expect("bee-app.json");
         let fixture = Fixture { tmp, repo };
         fixture.git(&["init", "-q", "-b", "trunk"]);
+        fixture.write(SETUP_FILE, SETUP);
         fixture
     }
 
@@ -754,4 +773,27 @@ fn puts_back_a_file_whose_directory_a_formatter_replaced_with_a_file() {
         );
     }
     assert_eq!(f.committed("flat/a.txt"), "a\n");
+}
+
+#[test]
+fn a_head_without_a_setup_file_runs_no_formatter() {
+    let f = Fixture::new();
+    f.git(&["rm", "-q", SETUP_FILE]);
+    f.git(&["commit", "-q", "-m", "no setup"]);
+    f.write("z.fmt", "lower\n");
+    let output = f.tool(&["-m", "x", "--", "z.fmt"]);
+    exits(&output, 0);
+    assert_eq!(f.committed("z.fmt"), "lower\n");
+    assert!(!stderr(&output).contains("commit: running"));
+}
+
+#[test]
+fn no_head_with_a_setup_file_and_a_config_staged_runs_no_formatter() {
+    let f = Fixture::bare();
+    f.write(".mintswarm/config.yaml", &f.config());
+    f.write("x.fmt", "lower\n");
+    let output = f.tool(&["-m", "first", "--", ".mintswarm/config.yaml", "x.fmt"]);
+    exits(&output, 0);
+    assert_eq!(f.committed("x.fmt"), "lower\n");
+    assert!(!stderr(&output).contains("commit: running"));
 }

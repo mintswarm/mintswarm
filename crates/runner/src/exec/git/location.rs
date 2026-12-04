@@ -1,0 +1,65 @@
+//! The runner's [`LocationReader`] over the git store: it reads a location's files at a commit
+//! with [`Vcs::read_blob`], for the in-tree locations of one code repository only.
+//!
+//! A location is in the tree of the repository the reader serves when its host and locator are
+//! that repository's, the locator compared in ASCII lower case, and its ref is the repository's
+//! work branch. Any other location, in another repository or on another ref of this one, is
+//! refused with [`RepoReadError::OutOfRepository`] before the store is asked: a read of the
+//! store's tree for it would read the wrong files.
+
+use std::future::{Future, ready};
+
+use mintswarm_config::LocationReader;
+use mintswarm_domain::hosting::RepoReadError;
+use mintswarm_domain::ids::RevId;
+use mintswarm_domain::project::{CodeRepository, Location};
+use mintswarm_domain::vcs::{RepoPath, Vcs};
+
+use super::GitStore;
+
+/// Reads the in-tree locations of one code repository from its git store.
+pub struct GitLocationReader<'a> {
+    store: &'a GitStore,
+    repository: &'a CodeRepository,
+}
+
+impl<'a> GitLocationReader<'a> {
+    /// A reader of `repository`'s in-tree locations from `store`, which holds its commits.
+    pub fn new(store: &'a GitStore, repository: &'a CodeRepository) -> Self {
+        GitLocationReader { store, repository }
+    }
+
+    /// Whether `location` is in the tree of the repository this reader serves.
+    fn serves(&self, location: &Location) -> bool {
+        location.host == self.repository.host
+            && location
+                .repository
+                .eq_ignore_ascii_case(&self.repository.repository)
+            && location.git_ref == self.repository.setup.work_branch
+    }
+
+    fn read_now(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        if !self.serves(location) {
+            return Err(RepoReadError::OutOfRepository);
+        }
+        self.store
+            .read_blob(commit, path)
+            .map_err(|error| RepoReadError::Transport(error.to_string()))
+    }
+}
+
+impl LocationReader for GitLocationReader<'_> {
+    fn read(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send {
+        ready(self.read_now(location, commit, path))
+    }
+}

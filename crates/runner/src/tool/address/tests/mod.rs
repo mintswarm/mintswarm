@@ -557,7 +557,12 @@ async fn tripwire_run() {
     };
     let job = pushed("true");
     job.stage("fix.txt", "fixed\n");
-    assert!(!job.path(".mintswarm/dogfood").exists());
+    // The setup file is the only thing under the dogfood directory: no dogfood script is there.
+    let dogfood: Vec<_> = std::fs::read_dir(job.path(".mintswarm/dogfood"))
+        .expect("the dogfood directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(dogfood, ["project-setup.yaml"]);
     let responder = Responder::start().await;
     script_from_artefact(&responder, 1);
     let ran = job.address(&responder.base, 1, &job.local_gates()).await;
