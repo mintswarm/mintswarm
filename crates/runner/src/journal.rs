@@ -1,5 +1,6 @@
-//! The journal writer and reader: the one append path to the fact journal, which `mintswarm-runner
-//! tool fact append` and `tool fact end` write through, and the reader `tool fact end` reads with. `docs/architecture/metrics.md`, under "The journal", is the
+//! The journal writer and reader: the one append path to the fact journal, which
+//! `mintswarm-runner tool fact append` and `tool fact end` write through, and the reader `tool
+//! fact end` reads with. `docs/architecture/metrics.md`, under "The journal", is the
 //! specification it follows.
 //!
 //! The journal is a directory: `MINTSWARM_JOURNAL` when it is set and not empty, else
