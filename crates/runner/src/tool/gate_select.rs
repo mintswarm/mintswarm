@@ -444,32 +444,34 @@ fn inputs(entries: Vec<TreeEntry>) -> Option<Vec<Input>> {
 
 #[cfg(test)]
 mod tests {
-    use mintswarm_config::load_project_setup;
+    use mintswarm_config::{CONFIG_FILE, DEFINITIONS_DIR, load_project_setup};
 
     use super::super::project_setup::{WorkingTreeReader, load_blocking_with};
     use super::*;
 
     #[test]
     fn the_loader_words_a_non_utf8_document_as_not_utf8_text() {
+        let config = format!("{DEFINITIONS_DIR}/{CONFIG_FILE}");
         let top = tempfile::tempdir().expect("a temporary directory");
-        std::fs::create_dir(top.path().join(".mintswarm")).expect("the location directory");
-        std::fs::write(top.path().join(".mintswarm/config.yaml"), b"\xff\n").expect("a config");
-        let record = load_project_setup(
+        std::fs::create_dir(top.path().join(DEFINITIONS_DIR)).expect("the location directory");
+        std::fs::write(top.path().join(&config), b"\xff\n").expect("a config");
+        let record = load_project_setup(&format!(
             "project: widgets\n\
              repositories:\n\
-             \x20 - { repo_key: acme--widgets, repo: acme/widgets, work_branch: main }\n\
-             trackers:\n  - { tracker_key: acme--widgets, repo: acme/widgets }\n\
+             \x20 - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: main }}\n\
+             trackers:\n  - {{ tracker_key: acme--widgets, repo: acme/widgets }}\n\
              locations:\n\
-             \x20 definitions: { repo: acme/widgets, ref: main, path: .mintswarm }\n\
-             \x20 settings: { repo: acme/widgets, ref: main, path: .mintswarm }\n\
-             memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }\n\
+             \x20 definitions: {{ repo: acme/widgets, ref: main, path: {DEFINITIONS_DIR} }}\n\
+             \x20 settings: {{ repo: acme/widgets, ref: main, path: {DEFINITIONS_DIR} }}\n\
+             memories:\n\
+             \x20 {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}\n\
              decision_tracker: acme--widgets\n",
-        )
+        ))
         .expect("the setup file loads")
         .into_record()
         .expect("the setup file is a record");
         let repository = project_setup::checkout_repository(&record).expect("in tree");
-        let reader = WorkingTreeReader::new(top.path(), repository, ".mintswarm");
+        let reader = WorkingTreeReader::new(top.path(), repository, DEFINITIONS_DIR);
         let error = load_blocking_with(&reader, &record, &RevId("0".repeat(40)))
             .expect_err("a config that is not UTF-8 does not load");
         match &error {
@@ -481,7 +483,7 @@ mod tests {
         }
         assert_eq!(
             unloadable("the working tree", &record, error).message(),
-            "config: .mintswarm/config.yaml at the working tree is not UTF-8"
+            format!("config: {config} at the working tree is not UTF-8")
         );
     }
 
