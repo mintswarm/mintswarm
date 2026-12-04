@@ -1,20 +1,24 @@
 //! The wire checks: one [`Receive`] impl for each top-level `runner/v1`
 //! message that a runner or the plane receives, stopping at the first
 //! violation. A field these checks do not name is free.
+//!
+//! `HelloAccepted`, `HelloRejected`, `Directive` and `Credential` have their
+//! own impls too, beside `Assignment`: they are what a `PlaneLink` returns,
+//! outside any envelope, and the conformance suite checks each of them.
 
 use super::{At, Receive, ReceiveError, Rule, full_name, stage};
 use crate::runner::v1::{
     ArtefactKind, Assignment, AttemptStartFailedReason, AuthenticateRequest, AuthenticateResponse,
     BlobPurpose, Checkpoint, ClaimRefusalReason, ClaimResult, ConnectRequest, ConnectResponse,
-    CredentialDenialReason, CredentialPurpose, CredentialRequest, CredentialResponse, Directive,
-    DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason, GoodbyeReason,
-    Harness, HeldAttempt, Hello, HelloAck, HelloRejectionStatus, InputRef, KeepRoundKind,
-    PlaneAttemptState, ProbeResult, ProjectRepository, PutBlobRequest, PutBlobResponse,
-    RegisterRequest, RegisterResponse, RunnerEvent, RunnerMode, RunnerState, StageJob,
-    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, SuspendReason, assignment,
-    claim_result, connect_request, connect_response, credential_request, credential_response,
-    directive, get_blob_response, hello_ack, lease_state, probe_result, progress, put_blob_request,
-    runner_event, step_job,
+    Credential, CredentialDenialReason, CredentialPurpose, CredentialRequest, CredentialResponse,
+    Directive, DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason,
+    GoodbyeReason, Harness, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected,
+    HelloRejectionStatus, InputRef, KeepRoundKind, PlaneAttemptState, ProbeResult,
+    ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse,
+    RunnerEvent, RunnerMode, RunnerState, StageJob, StatBlobsRequest, StatBlobsResponse, StepJob,
+    StepKind, SuspendReason, assignment, claim_result, connect_request, connect_response,
+    credential_request, credential_response, directive, get_blob_response, hello_ack, lease_state,
+    probe_result, progress, put_blob_request, runner_event, step_job,
 };
 
 /// Implements [`Receive`] for `$message` through `$check`, which checks a
@@ -47,6 +51,10 @@ receive! {
     GetBlobResponse => get_blob_response;
     ConnectResponse => connect_response;
     Assignment => assignment_alone;
+    HelloAccepted => hello_accepted;
+    HelloRejected => hello_rejected;
+    Directive => directive;
+    Credential => credential;
 }
 
 type Checked = Result<(), ReceiveError>;
@@ -482,21 +490,23 @@ fn credential_response(at: &At<'_>, m: &CredentialResponse) -> Checked {
     use credential_response::Result;
     at.id("request_id", &m.request_id)?;
     match at.present("result", &m.result)? {
-        Result::Credential(credential) => {
-            let at = at.child("result.credential");
-            at.secret("token", &credential.token)?;
-            at.present("expires_at", &credential.expires_at)?;
-            for (index, permission) in credential.permissions.iter().enumerate() {
-                at.item("permissions", index).text("", permission)?;
-            }
-            Ok(())
-        }
+        Result::Credential(found) => credential(&at.child("result.credential"), found),
         Result::Denied(denied) => {
             at.child("result.denied")
                 .required::<CredentialDenialReason>("reason", denied.reason)?;
             Ok(())
         }
     }
+}
+
+/// A credential: a token that holds a value, its expiry and any permissions.
+fn credential(at: &At<'_>, m: &Credential) -> Checked {
+    at.secret("token", &m.token)?;
+    at.present("expires_at", &m.expires_at)?;
+    for (index, permission) in m.permissions.iter().enumerate() {
+        at.item("permissions", index).text("", permission)?;
+    }
+    Ok(())
 }
 
 /// An assignment the runner takes: the rules of [`assignment`], then a step
@@ -685,28 +695,34 @@ fn checkpoint(at: &At<'_>, m: &Checkpoint) -> Checked {
 fn hello_ack(at: &At<'_>, m: &HelloAck) -> Checked {
     match at.present("result", &m.result)? {
         hello_ack::Result::Rejected(rejected) => {
-            at.child("result.rejected")
-                .required::<HelloRejectionStatus>("status", rejected.status)?;
-            Ok(())
+            hello_rejected(&at.child("result.rejected"), rejected)
         }
         hello_ack::Result::Accepted(accepted) => {
-            let at = at.child("result.accepted");
-            at.id("session_id", &accepted.session_id)?;
-            at.present("limits", &accepted.limits)?;
-            at.present("timings", &accepted.timings)?;
-            project_repositories(&at, &accepted.repositories)?;
-            for (index, attempt) in accepted.held_attempts.iter().enumerate() {
-                let at = at.item("held_attempts", index);
-                at.id("attempt_id", &attempt.attempt_id)?;
-                at.non_zero("lease_epoch", attempt.lease_epoch)?;
-                at.required::<PlaneAttemptState>("state", attempt.state)?;
-            }
-            for (index, directive) in accepted.pending_directives.iter().enumerate() {
-                self::directive(&at.item("pending_directives", index), directive)?;
-            }
-            Ok(())
+            hello_accepted(&at.child("result.accepted"), accepted)
         }
     }
+}
+
+fn hello_rejected(at: &At<'_>, m: &HelloRejected) -> Checked {
+    at.required::<HelloRejectionStatus>("status", m.status)?;
+    Ok(())
+}
+
+fn hello_accepted(at: &At<'_>, m: &HelloAccepted) -> Checked {
+    at.id("session_id", &m.session_id)?;
+    at.present("limits", &m.limits)?;
+    at.present("timings", &m.timings)?;
+    project_repositories(at, &m.repositories)?;
+    for (index, attempt) in m.held_attempts.iter().enumerate() {
+        let at = at.item("held_attempts", index);
+        at.id("attempt_id", &attempt.attempt_id)?;
+        at.non_zero("lease_epoch", attempt.lease_epoch)?;
+        at.required::<PlaneAttemptState>("state", attempt.state)?;
+    }
+    for (index, directive) in m.pending_directives.iter().enumerate() {
+        self::directive(&at.item("pending_directives", index), directive)?;
+    }
+    Ok(())
 }
 
 fn directive(at: &At<'_>, m: &Directive) -> Checked {
