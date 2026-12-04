@@ -2021,6 +2021,9 @@ const REGISTRY_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261203221632_runner_registry.up.sql");
 const REGISTRY_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261203221632_runner_registry.down.sql");
+const PINS_UP: &str = include_str!("../migrations/mintswarm/migrations/20261203231555_pins.up.sql");
+const PINS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261203231555_pins.down.sql");
 
 /// Runs migration text `sql` on `admin` in one transaction, in the `mintswarm` schema.
 async fn run_migration(admin: &Client, sql: &str, what: &str) {
@@ -2090,6 +2093,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, PINS_DOWN, "the pins' down migration").await;
     run_migration(&admin, REGISTRY_DOWN, "the registry's down migration").await;
     admin
         .batch_execute(&format!(
@@ -2113,6 +2117,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         .await
         .expect("the up migration applies again");
     run_migration(&admin, REGISTRY_UP, "the registry's up migration").await;
+    run_migration(&admin, PINS_UP, "the pins' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
