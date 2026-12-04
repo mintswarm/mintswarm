@@ -23,10 +23,10 @@
 //!
 //! A directory a script names is expanded to its files, which are loads but are not read.
 //! Strings in no load-site position, comments and docstrings are data and give nothing. A file
-//! is covered by a glob of the gate's `paths`, or of `gates.run_all` other than [`CONFIG`]
-//! itself, that matches it; a command-word directory only by `**` or a glob ending in `/**`
-//! whose part before it matches the directory or one of its ancestors. So [`CONFIG`] is never
-//! covered implicitly. Each uncovered path gives one [`Finding::Uncovered`] per gate, at its
+//! is covered by a glob of the gate's `paths`, or of `gates.run_all` other than the config's
+//! source paths themselves, that matches it; a command-word directory only by `**` or a glob
+//! ending in `/**` whose part before it matches the directory or one of its ancestors. So a
+//! source path of the config is never covered implicitly. Each uncovered path gives one [`Finding::Uncovered`] per gate, at its
 //! first site in sorted order.
 //!
 //! **Package names.** A `crates` list entry or a `gates.crate_inputs` key that names no
@@ -75,7 +75,7 @@ use std::ops::Bound;
 use mintswarm_config::{RepoConfig, RunGate, shlex_split};
 
 use crate::exit::Unusable;
-use crate::gate_select::{CONFIG, Member};
+use crate::gate_select::Member;
 use crate::glob::Glob;
 use crate::plan_floor::config::command_words;
 
@@ -91,14 +91,18 @@ pub struct Inputs<'a> {
     pub run_all: &'a [String],
     /// `pipeline.gates.crate_inputs`, by crate name.
     pub crate_inputs: &'a BTreeMap<String, Vec<String>>,
+    /// The paths of the config's source documents, which `run_all` never covers implicitly.
+    pub sources: &'a [String],
 }
 
-impl<'a> From<&'a RepoConfig> for Inputs<'a> {
-    fn from(config: &'a RepoConfig) -> Self {
+impl<'a> Inputs<'a> {
+    /// The parts of `config` the rule reads, with the paths of its source documents `sources`.
+    pub fn new(config: &'a RepoConfig, sources: &'a [String]) -> Self {
         Inputs {
             run: config.gates(),
             run_all: config.run_all(),
             crate_inputs: config.crate_inputs(),
+            sources,
         }
     }
 }
@@ -301,13 +305,20 @@ fn covers_dir(glob: &str, dir: &str) -> bool {
 }
 
 /// Whether `path`, a directory when `dir` is set, is covered for `gate`: by a glob of its `paths`
-/// or of `run_all` other than [`CONFIG`] itself, a file when the glob matches it and a directory
-/// when the glob is `**` or ends in `/**` with its part before matching the directory or an
-/// ancestor. Globs match case-insensitively, as selection matches them.
-pub fn covered(gate: &RunGate, run_all: &[String], path: &str, dir: bool) -> bool {
+/// or of `run_all` other than one of the config's source paths `sources`, a file when the glob
+/// matches it and a directory when the glob is `**` or ends in `/**` with its part before
+/// matching the directory or an ancestor. Globs match case-insensitively, as selection matches
+/// them.
+pub fn covered(
+    gate: &RunGate,
+    run_all: &[String],
+    sources: &[String],
+    path: &str,
+    dir: bool,
+) -> bool {
     let own = gate.paths.as_deref().unwrap_or_default();
     own.iter()
-        .chain(run_all.iter().filter(|glob| glob.as_str() != CONFIG))
+        .chain(run_all.iter().filter(|glob| !sources.contains(glob)))
         .any(|glob| {
             if dir {
                 covers_dir(glob, path)
@@ -337,7 +348,9 @@ pub fn findings(
         out.extend(
             loads
                 .into_iter()
-                .filter(|(load, _)| !covered(gate, inputs.run_all, &load.path, load.dir))
+                .filter(|(load, _)| {
+                    !covered(gate, inputs.run_all, inputs.sources, &load.path, load.dir)
+                })
                 .map(|(load, site)| Finding::Uncovered {
                     gate: gate.name.clone(),
                     path: load.shown(),

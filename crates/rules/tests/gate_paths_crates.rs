@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use mintswarm_config::{Crates, RunGate};
+use mintswarm_config::{CONFIG_FILE, Crates, DEFINITIONS_DIR, RunGate};
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::gate_paths::{Finding, Inputs, findings};
 use mintswarm_rules::gate_select::Member;
@@ -36,10 +36,12 @@ fn report(
             ((*name).to_owned(), globs)
         })
         .collect();
+    let sources = [format!("{DEFINITIONS_DIR}/{CONFIG_FILE}")];
     let inputs = Inputs {
         run: gates,
         run_all: &[],
         crate_inputs: &crate_inputs,
+        sources: &sources,
     };
     let contents: BTreeMap<&str, &str> = files.iter().copied().collect();
     let names: Vec<String> = contents.keys().map(|name| (*name).to_owned()).collect();

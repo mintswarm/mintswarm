@@ -8,10 +8,15 @@
 
 use std::collections::BTreeMap;
 
-use mintswarm_config::{Crates, RunGate};
+use mintswarm_config::{CONFIG_FILE, Crates, DEFINITIONS_DIR, RunGate};
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::gate_paths::{Finding, Inputs, Site, findings};
 use mintswarm_rules::gate_select::load;
+
+/// The paths of the config's source documents: the one transitional `config.yaml`.
+fn sources() -> Vec<String> {
+    vec![format!("{DEFINITIONS_DIR}/{CONFIG_FILE}")]
+}
 
 /// The sections every config needs besides `pipeline.gates`.
 const PIPELINE: &str = "components: {}
@@ -56,7 +61,7 @@ fn report(gates: &[GateSpec<'_>], run_all: &[&str], files: &[(&str, &str)]) -> V
     // The schema needs a gate without paths; it covers everything, so it reports nothing.
     yaml.push_str("      - name: whitespace\n        command: \"true\"\n");
     let config = load(yaml.as_bytes()).expect("the config loads");
-    run(Inputs::from(&config), files)
+    run(Inputs::new(&config, &sources()), files)
         .iter()
         .map(Finding::to_string)
         .collect()
@@ -77,10 +82,12 @@ fn run(inputs: Inputs<'_>, files: &[(&str, &str)]) -> Vec<Finding> {
 /// `files`; with no members, the package names of `crates` are not checked here.
 fn report_gates(gates: &[RunGate], run_all: &[String], files: &[(&str, &str)]) -> Vec<String> {
     let crate_inputs = BTreeMap::new();
+    let sources = sources();
     let inputs = Inputs {
         run: gates,
         run_all,
         crate_inputs: &crate_inputs,
+        sources: &sources,
     };
     run(inputs, files)
         .iter()

@@ -44,8 +44,9 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::RepoConfig;
+use mintswarm_config::{Error as ConfigError, ProjectConfigError, RepoConfig};
 use mintswarm_domain::ids::RevId;
+use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::vcs::{RepoPath, TreeEntry, Vcs};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::gate_select::{
@@ -56,6 +57,7 @@ use mintswarm_rules::gate_select::{
 use super::changed::{self, failure, setup_error};
 use super::msw_vcs::{JobScope, checked_base};
 use super::plan_args::{self, Spec};
+use super::project_setup::{LoadError, document_path};
 use crate::exec::git::{Checkout, GitError, GitStore};
 
 pub(super) mod checkout;
@@ -357,6 +359,34 @@ fn read_inputs(
     let declarations = gate_select::load_at_merge_base(at_merge_base.as_deref())?;
     let paths = changed::paths(store, scope)?;
     Ok((config, declarations, paths))
+}
+
+/// Our loader's message for a document that is not UTF-8 text.
+const NOT_UTF8_TEXT: &str = "is not UTF-8 text";
+
+/// The project config of `record` that does not load at `at`, such as `the tree`, as the tools
+/// word it after `config: `: a document our loader finds not UTF-8 is `<path> at <at> is not
+/// UTF-8`, any other YAML failure `<path> at <at> is not valid YAML`, by its class alone, with
+/// `<path>` the document's [`document_path`]; any other refusal is `the project config at <at>
+/// does not load: ` and the loader's message. A setup failure keeps its own message.
+pub(super) fn unloadable(at: &str, record: &ProjectRecord, error: LoadError) -> Unusable {
+    Unusable::new(match error {
+        LoadError::Setup(message) => message,
+        LoadError::Config(ProjectConfigError::Document {
+            document,
+            error: error @ ConfigError::Yaml { .. },
+        }) => {
+            let path = document_path(record, &document);
+            if error.message() == NOT_UTF8_TEXT {
+                format!("config: {path} at {at} is not UTF-8")
+            } else {
+                format!("config: {path} at {at} is not valid YAML")
+            }
+        }
+        LoadError::Config(error) => {
+            format!("config: the project config at {at} does not load: {error}")
+        }
+    })
 }
 
 /// The head's tree `entries` as key inputs, or `None` when a path is not UTF-8.

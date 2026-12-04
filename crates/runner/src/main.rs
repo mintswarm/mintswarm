@@ -151,16 +151,18 @@ enum Tool {
         operands: Vec<OsString>,
     },
     /// Check the gate paths rule and exit 1 on any finding: loads a gate's paths do not cover,
-    /// unknown package names and crate reads that leave their crate, from the config given, the
-    /// tree at HEAD and the workspace members. A command word naming the repository root, such as
-    /// `.`, is not a load: only `**` could cover it, which would select the gate on every change
+    /// unknown package names and crate reads that leave their crate, from the project config of
+    /// the setup file `--setup` with its in-tree location at `--location`, both read from the
+    /// working tree, the scripts in the tree at HEAD and the workspace members. A command word
+    /// naming the repository root, such as `.`, is not a load: only `**` could cover it, which
+    /// would select the gate on every change
     #[command(
         name = "gate-paths",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool gate-paths --config FILE"
+        override_usage = "mintswarm-runner tool gate-paths --setup FILE --location DIR"
     )]
     GatePaths {
-        /// `--config FILE`, checked by the tool itself
+        /// `--setup FILE --location DIR`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
