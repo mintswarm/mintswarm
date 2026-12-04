@@ -1,5 +1,8 @@
-//! `mintswarm-runner tool fact append [--json TEXT]`: appends one fact to the fact journal and
-//! prints its id.
+//! `mintswarm-runner tool fact append [--json TEXT] | mintswarm-runner tool fact end --run ID
+//! --outcome PATH`: `append` appends one fact to the fact journal and prints its id; `end`, in
+//! [`end`], writes a stage run's spans from its transcript.
+//!
+//! The rest of this page describes `append`.
 //!
 //! The fact is read as JSON from `--json`, or without it from the whole of stdin. It is
 //! deserialised into [`Fact`], which is the whole validation: the types
@@ -33,8 +36,10 @@ use crate::journal::{self, JournalError};
 
 pub mod end;
 
-/// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool fact append [--json TEXT]";
+/// The usage line, printed for wrong arguments to `append` and for an unknown subcommand; it
+/// lists both subcommands, as `main.rs` does.
+pub const USAGE: &str = "usage: mintswarm-runner tool fact append [--json TEXT] | \
+                         mintswarm-runner tool fact end --run ID --outcome PATH";
 
 /// The `service.name` of the facts the runner writes.
 pub const SERVICE_NAME: &str = "mintswarm-runner";
