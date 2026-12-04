@@ -10,9 +10,8 @@ use super::names::Domain;
 use super::system::System;
 use super::tenet::Kind;
 
-/// A component's target system and domains, from `components.<name>` in
-/// `.mintswarm/config.yaml`. A tenet's `applies.system` and `applies.domain` are matched
-/// against it.
+/// A component's target system and domains, from `components.<name>` of the factory
+/// definitions. A tenet's `applies.system` and `applies.domain` are matched against it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {

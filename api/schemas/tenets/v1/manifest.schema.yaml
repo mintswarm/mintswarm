@@ -37,8 +37,8 @@ $schema: "https://json-schema.org/draft/2020-12/schema"
 additionalProperties: false
 description: |-
   `.mintswarm/tenets.yaml`, at that path in every tenet source: a git commit, or the root of
-  an https archive. It is the export declaration; the `tenets` section of
-  `.mintswarm/config.yaml` is the import configuration.
+  an https archive. It is the export declaration; the `tenets` section of the factory
+  definitions is the import configuration.
 properties:
   namespace:
     $ref: "#/$defs/Namespace"
