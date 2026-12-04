@@ -438,7 +438,8 @@ message StepJob {
   StepKind step = 3;
   // The commit the step starts from.
   string base = 4;
-  // The branch head the step works on, when it has one.
+  // The branch head the step works on, when it has one; a full commit id,
+  // required for `keep_round` and `landing_facts`.
   optional string head = 5;
   // The files written into the job's inputs.
   repeated InputRef inputs = 6;

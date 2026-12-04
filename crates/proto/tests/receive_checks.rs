@@ -466,11 +466,12 @@ const KINDS_WITHOUT_PARAMETERS: [StepKind; 5] = [
     StepKind::FileChildren,
 ];
 
-/// A step assignment of `kind` with `parameters`.
+/// A step assignment of `kind` with `parameters`, on a full head.
 fn step_of(kind: StepKind, parameters: Option<step_job::Parameters>) -> Assignment {
     Assignment {
         work: Some(assignment::Work::Step(StepJob {
             step: kind.into(),
+            head: Some("56".repeat(20)),
             parameters,
             ..step_job()
         })),
@@ -1938,6 +1939,65 @@ fn landing_facts_parameters_need_the_landing_and_its_approval() {
         f.approval_url = Some("https://example.com/approval".to_owned());
         f.approval_id = Some("42".to_owned());
     }))]));
+}
+
+#[test]
+fn keep_round_and_landing_facts_need_a_full_head() {
+    for (kind, case) in kinds_with_parameters() {
+        let needs_head = matches!(kind, StepKind::KeepRound | StepKind::LandingFacts);
+        let with_head = |head: Option<String>| {
+            let mut a = step_of(kind, Some(case.clone()));
+            if let Some(assignment::Work::Step(step)) = &mut a.work {
+                step.head = head;
+            }
+            granted(vec![a])
+        };
+        if !needs_head {
+            accepted(with_head(None));
+            continue;
+        }
+        let field = format!("{FIRST}.work.step.head");
+        refused(with_head(None).receive(), RESPONSE, &field, Rule::Missing);
+        for bad in [
+            String::new(),
+            "5656565".to_owned(),
+            "5A".repeat(20),
+            "0".repeat(40),
+        ] {
+            refused(
+                with_head(Some(bad)).receive(),
+                RESPONSE,
+                &field,
+                Rule::MalformedCommit,
+            );
+        }
+        accepted(with_head(Some("56".repeat(32))));
+    }
+}
+
+#[test]
+fn set_optional_texts_and_permissions_are_not_empty() {
+    use step_job::Parameters::LandingFacts;
+    let mut facts = landing_facts_parameters();
+    facts.approval_url = Some(String::new());
+    refused_parameters(LandingFacts(facts), "approval_url", Rule::Missing);
+    let mut facts = landing_facts_parameters();
+    facts.approval_id = Some(String::new());
+    refused_parameters(LandingFacts(facts), "approval_id", Rule::Missing);
+    let m = CredentialResponse {
+        result: Some(credential_response::Result::Credential(Credential {
+            token: secret("token"),
+            expires_at: at(),
+            permissions: vec!["contents: write".to_owned(), String::new()],
+        })),
+        ..credential()
+    };
+    refused(
+        response(connect_response::Body::CredentialResponse(m)).receive(),
+        RESPONSE,
+        "body.credential_response.result.credential.permissions[1]",
+        Rule::Missing,
+    );
 }
 
 #[test]

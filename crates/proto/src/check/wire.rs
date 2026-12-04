@@ -486,6 +486,9 @@ fn credential_response(at: &At<'_>, m: &CredentialResponse) -> Checked {
             let at = at.child("result.credential");
             at.secret("token", &credential.token)?;
             at.present("expires_at", &credential.expires_at)?;
+            for (index, permission) in credential.permissions.iter().enumerate() {
+                at.item("permissions", index).text("", permission)?;
+            }
             Ok(())
         }
         Result::Denied(denied) => {
@@ -555,7 +558,7 @@ fn step_job(at: &At<'_>, m: &StepJob) -> Checked {
     at.text("base", &m.base)?;
     input_refs(at, &m.inputs)?;
     match StepKind::try_from(m.step) {
-        Ok(kind) => step_parameters(at, kind, m.parameters.as_ref()),
+        Ok(kind) => step_parameters(at, kind, m),
         Err(_) => Ok(()),
     }
 }
@@ -578,15 +581,12 @@ fn parameters_case(kind: StepKind) -> Option<&'static str> {
 }
 
 /// A known kind's parameters: its own case, or none for a kind that takes
-/// none, and the case's required fields.
-fn step_parameters(
-    at: &At<'_>,
-    kind: StepKind,
-    parameters: Option<&step_job::Parameters>,
-) -> Checked {
+/// none, and the case's required fields. A kind whose step reads the job's
+/// head (`keep_round`, `landing_facts`) also needs `head`, a full commit id.
+fn step_parameters(at: &At<'_>, kind: StepKind, m: &StepJob) -> Checked {
     use step_job::Parameters;
     let expected = parameters_case(kind);
-    let Some(parameters) = parameters else {
+    let Some(parameters) = m.parameters.as_ref() else {
         return match expected {
             Some(_) => Err(at.fail("parameters", Rule::Missing)),
             None => Ok(()),
@@ -599,9 +599,17 @@ fn step_parameters(
         Parameters::KeepRound(_) => "keep_round",
         Parameters::LandingFacts(_) => "landing_facts",
     };
+    let job_at = at;
     let at = at.child("parameters");
     if expected != Some(case) {
         return Err(at.fail(case, Rule::CaseMismatch));
+    }
+    if matches!(
+        parameters,
+        Parameters::KeepRound(_) | Parameters::LandingFacts(_)
+    ) {
+        let head = job_at.present("head", &m.head)?;
+        job_at.commit("head", head)?;
     }
     let at = at.child(case);
     match parameters {
@@ -641,6 +649,12 @@ fn step_parameters(
             at.non_zero("issue", facts.issue)?;
             at.text("approver", &facts.approver)?;
             at.present("approved_at", &facts.approved_at)?;
+            if let Some(url) = &facts.approval_url {
+                at.text("approval_url", url)?;
+            }
+            if let Some(id) = &facts.approval_id {
+                at.text("approval_id", id)?;
+            }
             Ok(())
         }
     }

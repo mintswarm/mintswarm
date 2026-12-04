@@ -224,11 +224,11 @@ The plane drops a fenced event whose fence is stale in serve mode. In observe mo
   - push: a `remote`, a valid `branch` and `work_branch`, and an `expected_remote_head`, when set, that is a full, non-zero commit id;
   - gates: at least one gate, each with a `name` and a `command`, and a `timeout_seconds`, when set, that is not zero;
   - commit: a `message`;
-  - keep round: a known `kind` and a non-zero `round`; `no_address` on a `gates` round is `Exclusive`;
-  - landing facts: a `remote`, a non-zero `pull_request` and `issue`, an `approver` and `approved_at`.
+  - keep round: a known `kind` and a non-zero `round`; `no_address` on a `gates` round is `Exclusive`. The `StepJob` needs a `head` that is a full, non-zero commit id (`Missing` when absent, `MalformedCommit` otherwise);
+  - landing facts: a `remote`, a non-zero `pull_request` and `issue`, an `approver` and `approved_at`, and an `approval_url` and `approval_id` that are not empty when set. The `StepJob` needs a `head` that is a full, non-zero commit id, as for keep round.
 - The envelope and `ClaimResult` checks let a `StepKind` this build does not know pass, skipping its parameter checks, so the message comes back whole with every assignment in it. `Assignment::receive`, which the runner calls on each assignment it takes, applies the same rules and then refuses an unknown kind as `Unsupported` on `work.step.step`. That does not close the stream: the runner answers `AttemptStartFailed` with reason `unsupported` for that attempt alone (design §10).
 - A `CredentialRequest` needs its `request_id`, a known `purpose`, the full fence and a `binding` whose case matches the purpose (`CaseMismatch` on `binding.<case>` otherwise). A fetch binding needs its `remote`. A push binding needs a valid `branch`, a `commit` and any set `expected_remote_head` that are full, non-zero commit ids, and a well-formed `changes_bundle_sha256`.
-- A `CredentialResponse` needs its `request_id` and a `result`: a `Credential` with a `token` that holds a value and an `expires_at`, or a `Denied` with a known `reason`.
+- A `CredentialResponse` needs its `request_id` and a `result`: a `Credential` with a `token` that holds a value, an `expires_at` and no empty `permissions` entry, or a `Denied` with a known `reason`.
 - A `Checkpoint`, in an `Assignment` or an `AttemptSuspended`, needs its `attempt_id`, `wip_ref` and `wip_commit`, and each file a path and a well-formed sha256. An `AttemptSuspended` needs its fence, a `SuspendReason` and its checkpoint, whose `attempt_id` must equal the event's `attempt_id` (`Mismatch` otherwise).
 - A `Facts` needs its fence and `spans` or `logs` (`Missing` on `spans` otherwise), and a `Telemetry` needs `metrics`. The OTLP content of either is left to the receiver.
 - Every `suspended_kept` entry of a `Heartbeat` is an id, and every `budget` entry has a `name`. Both blob calls need a `BlobPurpose`.
