@@ -1,6 +1,6 @@
 //! `pin_item` against the fake host: the bases and location commits it pins, the rows of the
-//! documents it reads, absent optional documents and files, the blobs it stores, and how its failures are
-//! classed and retried. Only error classes are checked.
+//! documents it reads, absent optional documents and files, the blobs it stores, and how its
+//! failures are classed and retried. Only error classes are checked.
 
 #![cfg(test)]
 
