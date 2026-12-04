@@ -1237,8 +1237,9 @@ fn check_action_row(action: Action, value: &Value, path: &Path) -> Result<Action
 /// document (`document`), built into a [`RoleActionTable`]. In this order:
 ///
 /// 1. a row whose action belongs in another document ([`Action::home`]) is
-///    [`HomeError::Misplaced`], naming that home, the first such row in the block's order; any
-///    other key that is not an action is `unknown key`;
+///    [`HomeError::Misplaced`], naming that home, the first such row in key order, the order
+///    of the action names, whatever order the block is written in; any other key that is not
+///    an action is `unknown key`;
 /// 2. each row is optional, an absent row trusting no one, and a present row holds `people` and
 ///    `apps`, both required, and no other key;
 /// 3. `people` follows the rules of `tracker.actions`;

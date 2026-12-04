@@ -278,7 +278,9 @@ impl Action {
     }
 }
 
-/// `tracker.actions.<action>.people`: which people are trusted with an action.
+/// `people` of an action row, in `tracker.actions` and in the role-named actions blocks of
+/// `settings.yaml` and the repository settings documents: which people are trusted with an
+/// action.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum People {
     /// The issue's owner, with write access and not a bot; issue approvals only.
@@ -291,7 +293,7 @@ pub enum People {
 }
 
 impl People {
-    /// Each rule's name in `tracker.actions.<action>.people`.
+    /// Each rule's name in `people` of an action row, in every actions block.
     pub const NAMES: [(&'static str, People); 3] = [
         ("issue_owner", People::IssueOwner),
         ("codeowners", People::Codeowners),
@@ -387,13 +389,5 @@ impl RoleActionTable {
 
     pub(crate) fn get_mut(&mut self, action: Action) -> &mut RoleActionTrust {
         &mut self.rows[action as usize]
-    }
-
-    /// The table with `action`'s row set to `row`, for a table built in code. Nothing here
-    /// checks the row against its action or its document.
-    #[must_use]
-    pub fn with(mut self, action: Action, row: RoleActionTrust) -> Self {
-        *self.get_mut(action) = row;
-        self
     }
 }

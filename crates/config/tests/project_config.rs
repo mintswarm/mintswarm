@@ -1276,8 +1276,8 @@ fn action_in_the_wrong_document_names_its_home() {
 #[test]
 fn mixed_actions_block_names_the_first_misplaced_home() {
     let project = one_repo();
-    // In settings.yaml, the project rows pass and the first misplaced row, in the block's
-    // order, names its home. The block is written in the order it is read in, by key.
+    // In settings.yaml, the project rows pass and the first misplaced row in key order, the
+    // order of the action names, names its home. The block is written in that order.
     let block: String = [
         Action::ApproveDecomposition,
         Action::ApproveDesign,

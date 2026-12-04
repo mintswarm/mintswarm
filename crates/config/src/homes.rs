@@ -726,7 +726,7 @@ pub struct SplitActions {
 /// An App slug under `tracker.actions` that a split without slug-to-role pairs left unmapped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnmappedApp {
-    /// The slug, the first in the block's order.
+    /// The slug, the first in key order: by action name, then in its `apps` list.
     pub slug: String,
 }
 

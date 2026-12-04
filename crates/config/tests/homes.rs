@@ -389,8 +389,14 @@ fn split_refuses_root_actions() {
 #[test]
 fn mixed_actions_block_names_the_first_action_home() {
     // Outside its document, a block holding actions of both homes names the home of its first
-    // row, in the block's order.
+    // row in key order, the order of the action names, whatever order it is written in.
     for (text, found, key, home) in [
+        (
+            "actions:\n  merge: {}\n  approve_plan: {}\n",
+            DocumentKind::Repository,
+            "actions.approve_plan",
+            DocumentKind::Settings,
+        ),
         (
             "actions:\n  approve_plan: {}\n  merge: {}\n",
             DocumentKind::Repository,
