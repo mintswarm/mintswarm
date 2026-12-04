@@ -111,6 +111,8 @@ pub(crate) fn script_from_pr(responder: &Responder, opened: bool) {
     } else {
         responder.reply(200, open_pull());
     }
+    // the issue read for pr_opened
+    responder.reply(200, issue(&["mintswarm"]));
     // handoff-artefact
     responder.reply(200, artefacts(&["Pipeline state"]));
     responder.reply(201, ARTIFACT_CREATED);
@@ -125,9 +127,10 @@ pub(crate) fn script_from_pr(responder: &Responder, opened: bool) {
     responder.reply(200, both.clone());
     responder.reply(200, ARTIFACT_UPDATED);
     responder.reply(200, both);
-    // state
+    // state, then the issue read for state_changed
     responder.reply(200, issue(&["mintswarm"]));
     responder.reply(200, "[]");
+    responder.reply(200, issue(&["mintswarm", "msw-state:in review"]));
 }
 
 /// The requests of a run from the `pr` step to the end, the PR opened when `opened`.
@@ -137,6 +140,7 @@ fn requests_from_pr(opened: bool) -> Vec<(String, String)> {
         pairs.push(("POST", PULLS_PATH));
     }
     pairs.extend([
+        ("GET", ISSUE_PATH),
         ("GET", LIST_PATH),
         ("POST", ARTIFACTS_PATH),
         ("GET", LIST_PATH),
@@ -148,6 +152,7 @@ fn requests_from_pr(opened: bool) -> Vec<(String, String)> {
         ("GET", LIST_PATH),
         ("GET", ISSUE_PATH),
         ("POST", LABELS_PATH),
+        ("GET", ISSUE_PATH),
     ]);
     pairs
         .into_iter()
@@ -237,9 +242,9 @@ async fn a_full_run_with_local_gates_takes_the_fourteen_steps_in_order() {
     assert_eq!(opened["base"], "master");
     assert_eq!(opened["title"], TITLE);
     assert_eq!(opened["body"], "The body.\n\nCloses #1\n");
-    assert_eq!(body(&requests[3])["name"], "Handoff");
+    assert_eq!(body(&requests[4])["name"], "Handoff");
     let date = format_utc_seconds(NOW);
-    let state = body(&requests[9]);
+    let state = body(&requests[10]);
     assert_eq!(
         state["body"],
         format!(
@@ -247,8 +252,11 @@ async fn a_full_run_with_local_gates_takes_the_fourteen_steps_in_order() {
             &date[..10]
         )
     );
-    let last = requests.last().expect("a request");
-    assert_eq!(body(last), json!({ "labels": ["msw-state:in review"] }));
+    let label = &requests[requests.len() - 2];
+    assert_eq!(body(label), json!({ "labels": ["msw-state:in review"] }));
+    // pr_opened after the pr step, state_changed after the state step
+    let recorded: Vec<&str> = job.facts().iter().map(|fact| fact.kind().tag()).collect();
+    assert_eq!(recorded, ["pr_opened", "state_changed"]);
     assert!(
         ran.stdout
             .lines()
@@ -273,7 +281,7 @@ async fn without_local_gates_no_gate_runs() {
     assert!(!job.path(".mintswarm/job/outputs/gates.md").exists());
     assert!(!job.rounds().exists());
     assert!(
-        body(&responder.requests()[9])["body"]
+        body(&responder.requests()[10])["body"]
             .as_str()
             .is_some_and(|text| text.contains("gates left to CI; pushed; draft PR #42"))
     );

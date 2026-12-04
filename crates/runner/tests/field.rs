@@ -5,7 +5,8 @@
 //! `settings.yaml` and `mappings/default.yaml` at the base, carries a mapping in either state
 //! form.
 //! Failures are checked by exit class, the stderr prefix and the requests sent, and by the
-//! tool's own words only where two failures must be told apart.
+//! tool's own words only where two failures must be told apart. A `state` write records
+//! `state_changed` in the fixture's temporary `MINTSWARM_JOURNAL`, after one more issue read.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -15,8 +16,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use mintswarm_domain::facts::Fact;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_rules::exit;
+use mintswarm_runner::journal;
 use mintswarm_runner::tool::field;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -84,6 +87,11 @@ const LABELS: Modes = Modes {
 fn config(modes: Modes) -> String {
     format!(
         "tracker:
+  kinds:
+    implementation: {{ issue_type: Task }}
+  components:
+    source: labels
+    label: \"component:{{name}}\"
   state:
     source: {state}
     field: msw-state
@@ -129,6 +137,7 @@ struct Ran {
 struct Fixture {
     repo: TempDir,
     outside: TempDir,
+    journal: TempDir,
     base: String,
 }
 
@@ -150,6 +159,7 @@ impl Fixture {
         let mut fixture = Fixture {
             repo,
             outside,
+            journal: TempDir::new().unwrap(),
             base: String::new(),
         };
         fixture.write(SETUP_FILE, SETUP);
@@ -199,6 +209,14 @@ impl Fixture {
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
+    /// The facts in the journal, in line order.
+    fn facts(&self) -> Vec<Fact> {
+        journal::read(self.journal.path())
+            .unwrap()
+            .flat_map(|day| day.unwrap().facts)
+            .collect()
+    }
+
     /// The field id cache's path, outside the repository.
     fn cache(&self) -> PathBuf {
         self.outside.path().join("issue-fields.json")
@@ -225,9 +243,11 @@ impl Fixture {
             argv.push(OsString::from(arg));
         }
         let cache = self.cache();
+        let journal = self.journal.path().as_os_str().to_owned();
         let env = |name: &str| match name {
             "MSW_TOKEN" if token => Some(OsString::from(TOKEN)),
             "MSW_FIELD_CACHE" => Some(cache.clone().into_os_string()),
+            "MINTSWARM_JOURNAL" => Some(journal.clone()),
             _ => None,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -329,6 +349,39 @@ fn with_status(pairs: &[(&'static str, &'static str)]) -> Vec<(String, String)> 
     expect(&all)
 }
 
+/// [`with_status`], then the issue read that gives `state_changed` its item.
+fn written(pairs: &[(&'static str, &'static str)]) -> Vec<(String, String)> {
+    let mut all = with_status(pairs);
+    all.push(("GET".to_owned(), ISSUE_PATH.to_owned()));
+    all
+}
+
+/// The issue as the read for `state_changed` sees it: a Task with the runner component.
+fn recorded_issue() -> String {
+    json!({
+        "number": 7,
+        "type": { "name": "Task" },
+        "labels": [{ "name": "component:runner" }, { "name": "msw-state:implementing" }],
+        "created_at": "2026-11-26T12:00:00Z",
+    })
+    .to_string()
+}
+
+/// The `state_changed` facts in `facts`, as `(from, to)`.
+fn state_changes(facts: &[Fact]) -> Vec<(String, String)> {
+    facts
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::StateChanged(log) => {
+                assert_eq!(log.item.key().to_string(), "github.com/acme/widgets#7");
+                assert_eq!(log.item.components(), ["runner"]);
+                Some((log.attributes.from.clone(), log.attributes.to.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The field-mode write of `implementing` with id 11 from the issue's own entry, and its status.
 async fn state_in_field_mode(fixture: &Fixture, responder: &Responder) -> Ran {
     responder.reply(
@@ -344,6 +397,7 @@ async fn state_in_field_mode(fixture: &Fixture, responder: &Responder) -> Ran {
         json!([select(11, "msw-state", "implementing")]).to_string(),
     );
     script_status(responder, Some("Todo"), "In progress");
+    responder.reply(200, recorded_issue());
     fixture
         .run(&responder.base, &["state", "set", "implementing"], true)
         .await
@@ -355,6 +409,7 @@ async fn state_in_labels_mode(fixture: &Fixture, responder: &Responder) -> Ran {
     responder.reply(200, "[]");
     responder.reply(200, "[]");
     script_status(responder, Some("Todo"), "In progress");
+    responder.reply(200, recorded_issue());
     fixture
         .run(&responder.base, &["state", "set", "implementing"], true)
         .await
@@ -375,7 +430,7 @@ async fn state_is_written_to_the_field_in_field_mode() {
     let requests = responder.requests();
     assert_eq!(
         methods_and_paths(&requests),
-        with_status(&[("GET", VALUES_PATH), ("POST", VALUES_PATH)])
+        written(&[("GET", VALUES_PATH), ("POST", VALUES_PATH)])
     );
     assert_eq!(
         body(&requests[1]),
@@ -393,6 +448,7 @@ async fn state_is_written_to_the_field_in_field_mode() {
         json!([select(12, "msw-state", "implementing")]).to_string(),
     );
     script_status(&responder, None, "In progress");
+    responder.reply(200, recorded_issue());
     let ran = fixture
         .run(&responder.base, &["state", "set", "implementing"], true)
         .await;
@@ -405,7 +461,7 @@ async fn state_is_written_to_the_field_in_field_mode() {
     let requests = responder.requests();
     assert_eq!(
         methods_and_paths(&requests),
-        with_status(&[("GET", VALUES_PATH), ("POST", VALUES_PATH)])
+        written(&[("GET", VALUES_PATH), ("POST", VALUES_PATH)])
     );
     assert_eq!(body(&requests[1])["issue_field_values"][0]["field_id"], 12);
 
@@ -422,6 +478,7 @@ async fn state_is_written_to_the_field_in_field_mode() {
         json!([select(13, "msw-state", "implementing")]).to_string(),
     );
     script_status(&responder, None, "In progress");
+    responder.reply(200, recorded_issue());
     let ran = fixture
         .run(&responder.base, &["state", "set", "implementing"], true)
         .await;
@@ -434,7 +491,7 @@ async fn state_is_written_to_the_field_in_field_mode() {
     let requests = responder.requests();
     assert_eq!(
         methods_and_paths(&requests),
-        with_status(&[
+        written(&[
             ("GET", VALUES_PATH),
             ("GET", ORG_PATH),
             ("POST", VALUES_PATH)
@@ -457,7 +514,7 @@ async fn state_is_written_as_the_one_label_in_labels_mode() {
     let requests = responder.requests();
     assert_eq!(
         methods_and_paths(&requests),
-        with_status(&[
+        written(&[
             ("GET", ISSUE_PATH),
             ("POST", LABELS_PATH),
             (
@@ -484,6 +541,7 @@ async fn the_base_config_chooses_the_mode_not_the_worktree() {
     responder.reply(200, "[]");
     responder.reply(200, "[]");
     script_status(&responder, Some("Todo"), "In progress");
+    responder.reply(200, recorded_issue());
     let ran = fixture
         .run_at(
             &responder.base,
@@ -570,6 +628,7 @@ async fn a_rejected_write_resolves_again_once() {
         json!([select(14, "msw-state", "implementing")]).to_string(),
     );
     script_status(&responder, None, "In progress");
+    responder.reply(200, recorded_issue());
     let ran = fixture
         .run(&responder.base, &["state", "set", "implementing"], true)
         .await;
@@ -582,7 +641,7 @@ async fn a_rejected_write_resolves_again_once() {
     let requests = responder.requests();
     assert_eq!(
         methods_and_paths(&requests),
-        with_status(&[
+        written(&[
             ("GET", VALUES_PATH),
             ("POST", VALUES_PATH),
             ("GET", VALUES_PATH),
@@ -836,6 +895,7 @@ async fn status_off_leaves_the_status_alone() {
         200,
         json!([select(11, "msw-state", "implementing")]).to_string(),
     );
+    responder.reply(200, recorded_issue());
     let ran = fixture
         .run(&responder.base, &["state", "set", "implementing"], true)
         .await;
@@ -847,7 +907,11 @@ async fn status_off_leaves_the_status_alone() {
     );
     assert_eq!(
         methods_and_paths(&responder.requests()),
-        expect(&[("GET", VALUES_PATH), ("POST", VALUES_PATH)])
+        expect(&[
+            ("GET", VALUES_PATH),
+            ("POST", VALUES_PATH),
+            ("GET", ISSUE_PATH)
+        ])
     );
 }
 
@@ -857,6 +921,7 @@ async fn an_option_without_status_leaves_it_alone() {
     let responder = Responder::start().await;
     responder.reply(200, json!([select(11, "msw-state", "queued")]).to_string());
     responder.reply(200, json!([select(11, "msw-state", "none")]).to_string());
+    responder.reply(200, recorded_issue());
     let ran = fixture
         .run(&responder.base, &["state", "set", "none"], true)
         .await;
@@ -868,7 +933,15 @@ async fn an_option_without_status_leaves_it_alone() {
     );
     assert_eq!(
         methods_and_paths(&responder.requests()),
-        expect(&[("GET", VALUES_PATH), ("POST", VALUES_PATH)])
+        expect(&[
+            ("GET", VALUES_PATH),
+            ("POST", VALUES_PATH),
+            ("GET", ISSUE_PATH)
+        ])
+    );
+    assert_eq!(
+        state_changes(&fixture.facts()),
+        [("queued".to_owned(), "none".to_owned())]
     );
 }
 
@@ -1157,6 +1230,7 @@ async fn accepted(fixture: &Fixture, value: &str) {
     let responder = Responder::start().await;
     responder.reply(200, issue(&["bug"], None));
     responder.reply(200, "[]");
+    responder.reply(200, recorded_issue());
     let ran = fixture
         .run(&responder.base, &["state", "set", value], true)
         .await;
@@ -1169,7 +1243,11 @@ async fn accepted(fixture: &Fixture, value: &str) {
     let requests = responder.requests();
     assert_eq!(
         methods_and_paths(&requests),
-        expect(&[("GET", ISSUE_PATH), ("POST", LABELS_PATH)]),
+        expect(&[
+            ("GET", ISSUE_PATH),
+            ("POST", LABELS_PATH),
+            ("GET", ISSUE_PATH)
+        ]),
         "{value}"
     );
     assert_eq!(
@@ -1203,4 +1281,87 @@ async fn a_value_in_neither_form_is_refused_with_a_token() {
         assert!(ran.stderr.contains("\"bogus\""), "{}", ran.stderr);
         assert!(responder.requests().is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_changed_state_records_from_and_to() {
+    // Field mode: the check read queued.
+    let fixture = Fixture::new(FIELDS);
+    let responder = Responder::start().await;
+    let ran = state_in_field_mode(&fixture, &responder).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        state_changes(&fixture.facts()),
+        [("queued".to_owned(), "implementing".to_owned())]
+    );
+
+    // Labels mode: the label read queued.
+    let fixture = Fixture::new(LABELS);
+    let responder = Responder::start().await;
+    let ran = state_in_labels_mode(&fixture, &responder).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        state_changes(&fixture.facts()),
+        [("queued".to_owned(), "implementing".to_owned())]
+    );
+
+    // No value held: from is none.
+    let fixture = Fixture::new(FIELDS);
+    fixture.cache_ids(json!({ "msw-state": 12 }));
+    let responder = Responder::start().await;
+    responder.reply(200, "[]");
+    responder.reply(
+        200,
+        json!([select(12, "msw-state", "implementing")]).to_string(),
+    );
+    script_status(&responder, None, "In progress");
+    responder.reply(200, recorded_issue());
+    let ran = fixture
+        .run(&responder.base, &["state", "set", "implementing"], true)
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        state_changes(&fixture.facts()),
+        [("none".to_owned(), "implementing".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_state_records_nothing() {
+    let fixture = Fixture::new(FIELDS);
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        json!([select(11, "msw-state", "implementing")]).to_string(),
+    );
+    script_status(&responder, Some("In progress"), "In progress");
+    let ran = fixture
+        .run(&responder.base, &["state", "set", "implementing"], true)
+        .await;
+    assert_eq!(
+        (ran.code, ran.stdout.as_str()),
+        (0, "state: unchanged\n"),
+        "{}",
+        ran.stderr
+    );
+    assert!(fixture.facts().is_empty());
+}
+
+#[tokio::test]
+async fn an_unrecorded_state_change_exits_1_after_the_write() {
+    let fixture = Fixture::new(FIELDS);
+    // The journal is a regular file, so the append fails.
+    let journal = fixture.journal.path().to_owned();
+    fs::remove_dir(&journal).unwrap();
+    fs::write(&journal, "").unwrap();
+    let responder = Responder::start().await;
+    let ran = state_in_field_mode(&fixture, &responder).await;
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert!(ran.stdout.is_empty());
+    assert!(ran.stderr.starts_with("field: "), "{}", ran.stderr);
+    // The write and the status sync were sent, then the issue read.
+    assert_eq!(
+        methods_and_paths(&responder.requests()),
+        written(&[("GET", VALUES_PATH), ("POST", VALUES_PATH)])
+    );
 }

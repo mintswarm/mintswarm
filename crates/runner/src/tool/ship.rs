@@ -50,7 +50,8 @@
 //!    kept round is at HEAD already; without it, nothing.
 //! 9. `push`: `tool push` of the branch.
 //! 10. `pr`: opens the draft PR with the body and the closing line, or finds the branch's open
-//!     one.
+//!     one, and records `pr_opened` for the issue with the config at `origin/<work branch>`, as
+//!     `tool pr open` does.
 //! 11. `handoff-artefact`: publishes the handoff as the issue's `Handoff` artefact.
 //! 12. `review-inputs`: moves `.mintswarm/job/inputs/artefacts` to `.mintswarm/job/held/`, then
 //!     writes `.mintswarm/job/inputs/diff.patch` from `msw-vcs diff --job`.
@@ -402,9 +403,24 @@ impl Ship<'_> {
         composite::save_document(&mut self.core, &source, HANDOFF, self.round)
     }
 
-    /// Step 10: opens the draft PR, or finds the branch's open one.
+    /// Step 10: opens the draft PR, or finds the branch's open one, and records it.
     fn pr(&mut self) -> StepResult {
         let number = self.open_pr()?;
+        let core = &self.core;
+        let checkout = core.checkout()?;
+        let base = core.work_head(&checkout)?;
+        let recorded = pr::recorded_with(
+            &core.top,
+            &base.0,
+            &core.common.repo,
+            core.common.issue,
+            number,
+            core.env,
+            core.settings.api_base,
+            &core.runtime,
+        );
+        recorded
+            .map_err(|error| Stop::Failed(format!("pr: {}", pr::not_recorded(number, &error))))?;
         Ok(format!("PR #{number}"))
     }
 

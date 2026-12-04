@@ -13,8 +13,9 @@
 //! opened and given a service file by [`runner_dir`]. The gate
 //! result cache's store, which `tool gate-select` reads and `tool run-gates`, the gate runner,
 //! reads, records to and evicts, is [`gate_cache`]. The fact journal's one writer, which
-//! `tool fact append` and `tool fact end` write through, and its reader, which `tool fact end`
-//! reads with, are [`journal`].
+//! `tool fact append`, `end`, `request`, `decision` and `root`, `tool field state set` and `tool
+//! pr open` (and `tool ship` through it) write through, and its reader, which `tool fact end`,
+//! `request` and `decision` read with, are [`journal`].
 
 /// What stays on the runner whoever owns the job loop.
 pub mod exec {

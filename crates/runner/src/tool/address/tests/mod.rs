@@ -101,7 +101,8 @@ impl Job {
 }
 
 /// Scripts the replies of round `round` from the `address-artefact` step to the end: the
-/// artefact created, then the issue read without the `in review` label and the label written.
+/// artefact created, then the issue read without the `in review` label, the label written and the
+/// issue read once more for `state_changed`.
 fn script_from_artefact(responder: &Responder, round: u32) {
     let name = format!("Address round {round}");
     responder.reply(200, artefacts(&["Pipeline state", "Handoff"]));
@@ -109,6 +110,7 @@ fn script_from_artefact(responder: &Responder, round: u32) {
     responder.reply(200, artefacts(&["Pipeline state", "Handoff", &name]));
     responder.reply(200, issue(&["mintswarm"]));
     responder.reply(200, "[]");
+    responder.reply(200, issue(&["mintswarm", "msw-state:in review"]));
 }
 
 /// The requests of one round from the `address-artefact` step to the end.
@@ -119,6 +121,7 @@ fn requests_from_artefact() -> Vec<(String, String)> {
         ("GET", LIST_PATH),
         ("GET", ISSUE_PATH),
         ("POST", LABELS_PATH),
+        ("GET", ISSUE_PATH),
     ]
     .into_iter()
     .map(|(method, path)| (method.to_owned(), path.to_owned()))
@@ -216,8 +219,8 @@ async fn a_full_run_with_local_gates_takes_the_eleven_steps_in_order() {
     assert_eq!(methods_and_paths(&requests), requests_from_artefact());
     assert_eq!(body(&requests[1])["name"], "Address round 1");
     assert_eq!(body(&requests[1])["body"], document(1));
-    let last = requests.last().expect("a request");
-    assert_eq!(body(last), json!({ "labels": ["msw-state:in review"] }));
+    let label = &requests[requests.len() - 2];
+    assert_eq!(body(label), json!({ "labels": ["msw-state:in review"] }));
     assert_eq!(
         ran.stdout
             .lines()
@@ -315,8 +318,10 @@ async fn address_1_after_a_completed_ship_runs_every_step() {
         methods_and_paths(&requests[shipped..]),
         requests_from_artefact()
     );
-    let last = requests.last().expect("a request");
-    assert_eq!(body(last), json!({ "labels": ["msw-state:in review"] }));
+    let label = &requests[requests.len() - 2];
+    assert_eq!(body(label), json!({ "labels": ["msw-state:in review"] }));
+    let recorded: Vec<&str> = job.facts().iter().map(|fact| fact.kind().tag()).collect();
+    assert!(recorded.ends_with(&["state_changed"]), "{recorded:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -340,10 +345,10 @@ async fn two_rounds_in_a_row_with_nothing_staged_each_run_every_step() {
     both.extend(requests_from_artefact());
     assert_eq!(methods_and_paths(&requests), both);
     assert_eq!(body(&requests[1])["name"], "Address round 1");
-    assert_eq!(body(&requests[6])["name"], "Address round 2");
+    assert_eq!(body(&requests[7])["name"], "Address round 2");
     let labels = json!({ "labels": ["msw-state:in review"] });
     assert_eq!(body(&requests[4]), labels);
-    assert_eq!(body(&requests[9]), labels);
+    assert_eq!(body(&requests[10]), labels);
 }
 
 #[tokio::test(flavor = "multi_thread")]

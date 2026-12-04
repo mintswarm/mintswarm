@@ -2,7 +2,7 @@
 //! GitHub, a bee config and `HOME` of their own, gate slots and kept rounds in directories of
 //! their own, and the scripted responder's helpers. A composite runs in-process through its
 //! `run_with` on a blocking thread of a multi-thread test runtime, so its own runtime does not
-//! nest in the test's.
+//! nest in the test's. The facts the tools record go to a temporary `MINTSWARM_JOURNAL`.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -57,6 +57,11 @@ pub(crate) fn config(gate: &str) -> String {
   runner:
     paths: [\"src/**\"]
 tracker:
+  kinds:
+    implementation: {{ issue_type: Task }}
+  components:
+    source: labels
+    label: \"component:{{name}}\"
   state:
     source: labels
     field: msw-state
@@ -155,6 +160,7 @@ impl Job {
             ("MSW_APP_CONFIG", job.bee_config().into()),
             ("MSW_GATE_SLOTS", "1".into()),
             ("MSW_GATE_WAIT_SECS", "60".into()),
+            ("MINTSWARM_JOURNAL", job.journal().into()),
         ] {
             job.env.insert(name.to_owned(), value);
         }
@@ -204,6 +210,19 @@ impl Job {
 
     pub(crate) fn home(&self) -> PathBuf {
         self.dir.path().join("home")
+    }
+
+    /// The fact journal the tools write to.
+    pub(crate) fn journal(&self) -> PathBuf {
+        self.dir.path().join("journal")
+    }
+
+    /// The facts in the journal, in line order.
+    pub(crate) fn facts(&self) -> Vec<mintswarm_domain::facts::Fact> {
+        crate::journal::read(&self.journal())
+            .expect("the journal reads")
+            .flat_map(|day| day.expect("a day file").facts)
+            .collect()
     }
 
     pub(crate) fn bee_config(&self) -> PathBuf {
@@ -424,10 +443,18 @@ pub(crate) fn artefacts(names: &[&str]) -> String {
     Value::from(listed).to_string()
 }
 
-/// The issue with these label names.
+/// The issue with these label names, a Task.
 pub(crate) fn issue(labels: &[&str]) -> String {
     let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
-    json!({ "number": 1, "node_id": "I_kwDOAcme1", "labels": labels, "status": null }).to_string()
+    json!({
+        "number": 1,
+        "node_id": "I_kwDOAcme1",
+        "type": { "name": "Task" },
+        "labels": labels,
+        "status": null,
+        "created_at": "2026-12-01T08:00:00Z",
+    })
+    .to_string()
 }
 
 pub(crate) fn methods_and_paths(requests: &[Request]) -> Vec<(String, String)> {

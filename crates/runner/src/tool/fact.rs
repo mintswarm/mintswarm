@@ -19,27 +19,42 @@
 //! journal as it was, except a failed `fsync` of the day file: the whole line is written by then
 //! and may remain, so a retry may write it twice, which deduplication on read absorbs.
 //!
-//! [`dispatch`] runs `tool fact end` through [`end`], the writer of a stage run's spans, and
-//! every other command line through [`run`].
+//! [`dispatch`] runs `tool fact end` through [`end`], the writer of a stage run's spans; `tool
+//! fact request` and `tool fact decision` through [`decision`], the writers of a decision's
+//! request, its wait, the decision taken and the human wait span; `tool fact root` and `tool fact
+//! append --repo --issue --base` through [`root`], which read the issue from GitHub; and every
+//! other command line through [`run`]. Every writer appends through [`write`], so through
+//! [`journal::append`]. Only `root` and `append --repo` read `MSW_TOKEN`.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::time::SystemTime;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use mintswarm_domain::facts::ids::ItemKey;
 use mintswarm_domain::facts::{self, Fact};
 use mintswarm_proto::otlp::{self, Origin};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use serde_json::Value;
 
-use crate::journal::{self, JournalError};
+use serde::de::DeserializeOwned;
 
+use crate::journal::{self, JournalError};
+use crate::tool::run_gates::Env;
+
+pub mod decision;
 pub mod end;
+pub mod item;
+pub mod root;
 
 /// The usage line, printed for wrong arguments to `append` and for an unknown subcommand; it
-/// lists both subcommands, as `main.rs` does.
+/// lists every subcommand, as `main.rs` does.
 pub const USAGE: &str = "usage: mintswarm-runner tool fact append [--json TEXT] | \
-                         mintswarm-runner tool fact end --run ID --outcome PATH";
+                         mintswarm-runner tool fact append --repo OWNER/NAME --issue N --base COMMIT [--json TEXT] | \
+                         mintswarm-runner tool fact end --run ID --outcome PATH | \
+                         mintswarm-runner tool fact request ... | \
+                         mintswarm-runner tool fact decision ... | \
+                         mintswarm-runner tool fact root ...";
 
 /// The `service.name` of the facts the runner writes.
 pub const SERVICE_NAME: &str = "mintswarm-runner";
@@ -58,22 +73,58 @@ pub fn origin() -> Origin {
     }
 }
 
-/// Runs `tool fact` on `argv`, the arguments after `tool fact`: `end ...` through [`end::run`]
-/// with `context`, anything else through [`run`] with `stdin` and the context's journal.
+/// What `tool fact` reads from its environment: what `end` reads, and the environment and API
+/// the tracker-reading subcommands use.
+pub struct Context<'a> {
+    /// What `tool fact end` reads; its journal serves every subcommand.
+    pub end: end::Context,
+    /// The environment, read for `MSW_TOKEN` by `root` and `append --repo` only.
+    pub env: Env<'a>,
+    /// The GitHub API `root` and `append --repo` read from.
+    pub api_base: &'a str,
+}
+
+/// Runs `tool fact` on `argv`, the arguments after `tool fact`: `end ...` through [`end::run`],
+/// `request ...` and `decision ...` through [`decision`], `root ...` and `append` with `--repo`
+/// through [`root`], anything else through [`run`] with `stdin` and the context's journal.
 pub fn dispatch(
     argv: &[OsString],
     stdin: &mut impl Read,
-    context: end::Context,
+    context: Context<'_>,
     origin: &Origin,
     clock: impl Fn() -> SystemTime,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
+    let tracker = root::Tracker {
+        cwd: &context.end.cwd,
+        env: context.env,
+        api_base: context.api_base,
+    };
+    let journal = &context.end.journal;
     match argv.split_first() {
         Some((command, rest)) if command == "end" => {
-            end::run(rest, &context, origin, clock, stdout, stderr)
+            end::run(rest, &context.end, origin, clock, stdout, stderr)
         }
-        _ => run(argv, stdin, context.journal, origin, clock, stdout, stderr),
+        Some((command, rest)) if command == "request" => {
+            decision::request(rest, journal, origin, clock, stdout, stderr)
+        }
+        Some((command, rest)) if command == "decision" => {
+            decision::decision(rest, journal, origin, clock, stdout, stderr)
+        }
+        Some((command, rest)) if command == "root" => {
+            root::root(rest, journal, tracker, origin, clock, stdout, stderr)
+        }
+        Some((command, rest)) if command == "append" && rest.iter().any(|a| a == "--repo") => {
+            root::append_issue(rest, stdin, journal, tracker, origin, clock, stdout, stderr)
+        }
+        _ => {
+            let journal = match journal {
+                Ok(dir) => Ok(dir.clone()),
+                Err(_) => journal::directory(None, None),
+            };
+            run(argv, stdin, journal, origin, clock, stdout, stderr)
+        }
     }
 }
 
@@ -127,19 +178,216 @@ fn append(
     };
     let value: Value = serde_json::from_str(&text)
         .map_err(|e| Unusable::new(format!("$: not one JSON value: {e}")))?;
-    let fact: Fact = serde_json::from_value(value.clone()).map_err(|e| {
-        let refusal = facts::refusal(&value).unwrap_or(facts::Refusal {
+    let fact = checked(&value)?;
+    let dir = journal.map_err(|e| Unusable::new(e.to_string()))?;
+    write(&fact, &dir, origin, clock)
+}
+
+/// `value` deserialised as a [`Fact`], or a refusal naming the member [`facts::refusal`] names,
+/// `$` for the value as a whole.
+pub(crate) fn checked(value: &Value) -> Result<Fact, Unusable> {
+    serde_json::from_value(value.clone()).map_err(|e| {
+        let refusal = facts::refusal(value).unwrap_or(facts::Refusal {
             path: "$".to_owned(),
             detail: e.to_string(),
         });
         Unusable::new(format!("{}: {}", refusal.path, refusal.detail))
-    })?;
-    let line = otlp::encode_line(&fact, origin)
+    })
+}
+
+/// Encodes `fact` with `origin`, appends it to the journal `dir` through [`journal::append`],
+/// reading `clock` under the lock, and returns its id: a log's fact id, a span's span id.
+pub fn write(
+    fact: &Fact,
+    dir: &Path,
+    origin: &Origin,
+    clock: impl FnOnce() -> SystemTime,
+) -> Result<String, Unusable> {
+    let line = otlp::encode_line(fact, origin)
         .map_err(|e| Unusable::new(format!("cannot encode the fact: {e}")))?;
-    let dir = journal.map_err(|e| Unusable::new(e.to_string()))?;
-    journal::append(&dir, &line, clock).map_err(|e| Unusable::new(e.to_string()))?;
+    journal::append(dir, &line, clock).map_err(|e| Unusable::new(e.to_string()))?;
     Ok(match fact.fact_id() {
         Some(id) => id.to_string(),
         None => fact.span_id().to_string(),
     })
+}
+
+/// Writes each of `facts` in order through [`write`], once every one encodes; their ids.
+pub(crate) fn write_all(
+    facts: &[Fact],
+    dir: &Path,
+    origin: &Origin,
+    clock: &impl Fn() -> SystemTime,
+) -> Result<Vec<String>, Stopped> {
+    for fact in facts {
+        otlp::encode_line(fact, origin)
+            .map_err(|e| Unusable::new(format!("cannot encode the fact: {e}")))?;
+    }
+    facts
+        .iter()
+        .map(|fact| write(fact, dir, origin, clock).map_err(Stopped::from))
+        .collect()
+}
+
+/// Why a subcommand wrote nothing more: input it cannot use, exit 2, or no fact for the item,
+/// exit 1.
+#[derive(Debug)]
+pub(crate) enum Stopped {
+    Unusable(Unusable),
+    Hit(String),
+}
+
+impl From<Unusable> for Stopped {
+    fn from(unusable: Unusable) -> Self {
+        Stopped::Unusable(unusable)
+    }
+}
+
+/// The outcome of a subcommand's `result`: its lines on stdout, or one `<name>: ` line on stderr.
+pub(crate) fn finish(
+    name: &str,
+    result: Result<Vec<String>, Stopped>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Outcome {
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                let _ = writeln!(stdout, "{line}");
+            }
+            let _ = stdout.flush();
+            Ok(Verdict::Clean)
+        }
+        Err(Stopped::Hit(message)) => {
+            let _ = writeln!(stderr, "{name}: {message}");
+            Ok(Verdict::Hit)
+        }
+        Err(Stopped::Unusable(unusable)) => {
+            let _ = writeln!(stderr, "{name}: {unusable}");
+            Err(unusable)
+        }
+    }
+}
+
+/// `text` as the catalogue value of type `T`, or a refusal naming `flag`.
+pub(crate) fn parse_value<T: DeserializeOwned>(flag: &str, text: &str) -> Result<T, Unusable> {
+    serde_json::from_value(Value::from(text))
+        .map_err(|_| Unusable::new(format!("{flag}: {text:?} is not a catalogue value")))
+}
+
+/// A positive decimal issue or PR number.
+pub(crate) fn issue_number(text: &str) -> Result<u64, Unusable> {
+    text.parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0 && !text.starts_with('+') && !text.starts_with('0'))
+        .ok_or_else(|| {
+            Unusable::new(format!(
+                "--issue must be a positive decimal integer: {text:?}"
+            ))
+        })
+}
+
+/// `time` in Unix nanoseconds.
+pub(crate) fn now_nanos(time: SystemTime) -> Result<u64, Unusable> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_nanos()).ok())
+        .ok_or_else(|| Unusable::new("the clock reads before the Unix epoch"))
+}
+
+/// Every fact of the item `key` in the journal `dir`, oldest day first and in line order within
+/// a day; each skipped part is one `<name>: <path>: skipped <reason>` line on `stderr`.
+pub(crate) fn item_facts(
+    dir: &Path,
+    key: &ItemKey,
+    name: &str,
+    stderr: &mut impl Write,
+) -> Result<Vec<Fact>, Unusable> {
+    let mut days = Vec::new();
+    for day in journal::read(dir).map_err(|e| Unusable::new(e.to_string()))? {
+        let day = day.map_err(|e| Unusable::new(e.to_string()))?;
+        for skipped in &day.skipped {
+            let _ = writeln!(
+                stderr,
+                "{name}: {}: skipped {}",
+                skipped.path.display(),
+                skipped.reason
+            );
+        }
+        days.push(day.facts);
+    }
+    Ok(days
+        .into_iter()
+        .rev()
+        .flatten()
+        .filter(|fact| fact.item().key() == key)
+        .collect())
+}
+
+/// The flags of a subcommand: each valued, each given once unless it may repeat.
+#[derive(Debug)]
+pub(crate) struct Flags {
+    values: Vec<(String, String)>,
+}
+
+impl Flags {
+    /// `argv` read as `required` and `optional` flags, each followed by its value; only the
+    /// flags in `repeated` may be given more than once.
+    pub(crate) fn parse(
+        argv: &[OsString],
+        required: &[&str],
+        optional: &[&str],
+        repeated: &[&str],
+        usage: &str,
+    ) -> Result<Flags, Unusable> {
+        let refuse = |why: String| Unusable::new(format!("{why}; {usage}"));
+        let mut values: Vec<(String, String)> = Vec::new();
+        let mut rest = argv.iter();
+        while let Some(flag) = rest.next() {
+            let flag = flag
+                .to_str()
+                .ok_or_else(|| refuse("arguments must be UTF-8".to_owned()))?;
+            if !required.contains(&flag) && !optional.contains(&flag) {
+                return Err(refuse(format!("unknown argument {flag:?}")));
+            }
+            if !repeated.contains(&flag) && values.iter().any(|(known, _)| known == flag) {
+                return Err(refuse(format!("{flag} given twice")));
+            }
+            let value = rest
+                .next()
+                .and_then(|value| value.to_str())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| refuse(format!("{flag} needs a value")))?;
+            values.push((flag.to_owned(), value.to_owned()));
+        }
+        if let Some(missing) = required
+            .iter()
+            .find(|flag| !values.iter().any(|(known, _)| known == *flag))
+        {
+            return Err(refuse(format!("missing {missing}")));
+        }
+        Ok(Flags { values })
+    }
+
+    /// The value of `flag`, the first when it repeats.
+    pub(crate) fn get(&self, flag: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .find(|(known, _)| known == flag)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Every value of `flag`, in order.
+    pub(crate) fn all(&self, flag: &str) -> Vec<&str> {
+        self.values
+            .iter()
+            .filter(|(known, _)| known == flag)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    /// The value of a required flag, which [`Flags::parse`] checked.
+    pub(crate) fn required(&self, flag: &str) -> &str {
+        self.get(flag).unwrap_or_default()
+    }
 }

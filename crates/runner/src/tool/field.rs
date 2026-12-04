@@ -18,7 +18,8 @@
 //! names them; the setup file in the checkout; the checkout's repository, which must hold the
 //! definitions location in tree; the project's tracker on `--repo`; its mapping at the base; the
 //! role's section in it and the value, one of the state's options for `state`, or
-//! [`short_title::is_name`]'s shape for `short-title`; and a non-empty `MSW_TOKEN`, the only
+//! [`short_title::is_name`]'s shape for `short-title`; `.mintswarm/config.yaml` at the base,
+//! which the `state_changed` item is read with; and a non-empty `MSW_TOKEN`, the only
 //! credential, which the tool never mints.
 //!
 //! - **`state`** reads the current value first. When the issue already holds it, the field or
@@ -26,6 +27,15 @@
 //!   and prints `state: <value>`. Either way, with `tracker.state.status: issue_status` and an
 //!   option that names a `status`, it then reads the issue status and, when it is another, sets
 //!   it and reads it back in a fresh pass, so a rerun repairs a status GitHub moved.
+//! - **Recording.** Only after a `state` write that changed the value, and after the status
+//!   sync, the tool's last tracker write, it reads the issue once more (`GET issues/N`) for the
+//!   fact's item, through [`fact::item`] and the config at the base, and appends a
+//!   `state_changed` fact to the fact journal (`MINTSWARM_JOURNAL`, else under `HOME`, read
+//!   through the environment closure) with `mintswarm.state.from` the value its check read, or
+//!   `none` when the issue held no value of `tracker.state.options`, `mintswarm.state.to` the
+//!   value, and provenance `live` from `tool`. `state: unchanged` records nothing. A failed read
+//!   or append is one `field: wrote <value> but state_changed was not recorded: …` line on
+//!   stderr and exit 1: the write stands.
 //! - **`short-title`** writes only when the issue holds none: a non-blank text in field mode
 //!   (the literal `none` included) or a label matching the pattern in labels mode means it is
 //!   set, and the tool prints `short-title: already set`; otherwise it writes the value and
@@ -50,13 +60,17 @@
 //! The environment is read only through the closure the caller passes in, and the tool starts
 //! no process other than git, through [`GitStore`].
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use mintswarm_config::{
-    StateSettings, StatusMode, TrackerField, TrackerMapping, load_tracker_mapping,
+    RepoConfig, StateSettings, StatusMode, TrackerField, TrackerMapping, load_tracker_mapping,
 };
+use mintswarm_domain::facts::catalogue::{Provenance, ProvenanceKind, ProvenanceSource};
+use mintswarm_domain::facts::{Fact, LogFact, kinds};
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::ids::RevId;
@@ -66,12 +80,14 @@ use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use serde_json::Value;
 
 use super::changed::{failure, setup_error};
+use super::fact;
 use super::msw_vcs::checked_base;
 use super::plan_args::{self, Spec};
 use super::project_setup::{checkout_repository, record};
 use super::run_gates::Env;
-use super::tracker::{read_token, runtime, split_repo};
+use super::tracker::{read_token, reads, runtime, split_repo};
 use crate::exec::git::{GitError, GitLocationReader, GitStore};
+use crate::journal::{self, JOURNAL_ENV};
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool field <name> set <value> --issue N --base COMMIT --repo OWNER/NAME";
@@ -213,6 +229,11 @@ async fn command(
         .map_err(|e| Stop::Unusable(format!("--repo: {e}")))?;
     let mapping = base_mapping(&store, &top, &base, flags.required("--repo")).await?;
     let role = Role::of(field, &mapping, value)?;
+    let config = fact::item::base_config(cwd, flags.required("--base")).map_err(|e| {
+        Stop::Unusable(format!(
+            "the config at the base, for the state_changed item: {e}"
+        ))
+    })?;
     let token = read_token(env).map_err(Stop::Unusable)?;
     let request = Request {
         owner,
@@ -224,8 +245,61 @@ async fn command(
         fields,
         statuses,
     };
-    let done = role.write(&request, value).await?;
+    let (done, from) = role.write(&request, value).await?;
+    if field == TrackerField::State && done == Done::Written {
+        record_state(&request, &config, from, value, env)
+            .await
+            .map_err(|e| {
+                Stop::Failed(format!(
+                    "wrote {value} but state_changed was not recorded: {e}"
+                ))
+            })?;
+    }
     Ok((field, (*value).to_owned(), done))
+}
+
+/// The value `state_changed` records as `from` when the issue holds none.
+pub const NO_STATE: &str = "none";
+
+/// Appends `state_changed` from `from` to `to` on the request's issue, read once more for the
+/// item, to the journal the environment names.
+async fn record_state(
+    request: &Request<'_>,
+    config: &RepoConfig,
+    from: Option<String>,
+    to: &str,
+    env: Env<'_>,
+) -> Result<(), String> {
+    let reads = reads(request.api_base, request.owner, request.repo)?;
+    let resolved = fact::item::read(
+        &reads,
+        &request.token,
+        config,
+        request.owner,
+        request.repo,
+        request.issue,
+    )
+    .await?;
+    let dir = journal::directory(env(JOURNAL_ENV).as_deref(), env("HOME").as_deref())
+        .map_err(|e| e.to_string())?;
+    let time = fact::now_nanos(SystemTime::now()).map_err(|e| e.message().to_owned())?;
+    let state = Fact::StateChanged(LogFact {
+        item: resolved.item,
+        time,
+        concerns: None,
+        attributes: kinds::StateChanged {
+            provenance: Provenance {
+                kind: ProvenanceKind::Live,
+                source: ProvenanceSource::Tool,
+                gaps: None,
+            },
+            from: from.unwrap_or_else(|| NO_STATE.to_owned()),
+            to: to.to_owned(),
+        },
+    });
+    fact::write(&state, &dir, &fact::origin(), SystemTime::now)
+        .map(|_| ())
+        .map_err(|e| e.message().to_owned())
 }
 
 /// The repository at `cwd`, the top of its work tree, and `base`, which must be a full commit id
@@ -331,13 +405,19 @@ impl<'a> Role<'a> {
         }
     }
 
-    /// Writes `value` to the role on the request's issue, and syncs the status for `state`.
-    async fn write(&self, request: &Request<'_>, value: &str) -> Result<Done, Stop> {
+    /// Writes `value` to the role on the request's issue, and syncs the status for `state`; with
+    /// what, done, and the `state` value the last check read before the write.
+    async fn write(
+        &self,
+        request: &Request<'_>,
+        value: &str,
+    ) -> Result<(Done, Option<String>), Stop> {
         let client = &request.fields;
         let write = Writer {
             role: self,
             value,
             issue: request.issue,
+            from: RefCell::new(None),
         };
         let done = match self.source() {
             FieldSource::Field { name } => write.field_mode(client, request, name).await?,
@@ -353,7 +433,7 @@ impl<'a> Role<'a> {
         {
             sync_status(request, status).await?;
         }
-        Ok(done)
+        Ok((done, write.from.into_inner()))
     }
 
     fn source(&self) -> &FieldSource {
@@ -369,6 +449,8 @@ struct Writer<'a> {
     role: &'a Role<'a>,
     value: &'a str,
     issue: u64,
+    /// The `state` value the last check before a write read, `None` when the issue held none.
+    from: RefCell<Option<String>>,
 }
 
 impl Writer<'_> {
@@ -429,13 +511,15 @@ impl Writer<'_> {
         match self.role {
             Role::State { settings, .. } => {
                 let field = settings.field_ref();
-                match pass.read_field(IssueNumber(self.issue), &field, id).await {
+                let current = match pass.read_field(IssueNumber(self.issue), &field, id).await {
                     Ok(FieldRead::Value(current)) if current.name == self.value => {
                         return Ok(Done::Unchanged);
                     }
-                    Ok(_) | Err(FieldError::Field(FieldFinding::OptionUnmapped)) => {}
+                    Ok(FieldRead::Value(current)) => Some(current.name),
+                    Ok(_) | Err(FieldError::Field(FieldFinding::OptionUnmapped)) => None,
                     Err(error) => return Err(error),
-                }
+                };
+                self.from.replace(current);
                 pass.set_field(IssueNumber(self.issue), &field, id, Some(self.value))
                     .await?;
             }
