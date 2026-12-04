@@ -7,6 +7,10 @@
 #   package, with `approve` (or, for a plan, `/approve-plan`) as its first line.
 #   Then the keeper's approval record, the maintainer object in the decision record and the shadow
 #   record (plans), the release and, for a plan, `plan approved` then `implementing`.
+#   Last, the decision_taken facts watch-plan-approvals.py does not record: a plan comment whose
+#   first line is `approve`, and every design or decomposition comment, with the root of a
+#   decomposed issue; --hand-set and `/approve-plan` record nothing, the watcher being the writer.
+#   A fact not recorded, the watcher's exit 3 included, refuses fact-not-recorded at the end.
 # Refuses factory-branch first; digest-mismatch unless outputs/<kind>.md is the package digest; on
 #   a failed check passes its refusal code through and posts nothing.
 set -euo pipefail
@@ -40,6 +44,9 @@ cd "$MSW_ROOT"
 if [ "$kind" = plan ] && [ -z "$comment" ]; then
     watch_exit=0
     python3 -I "$MSW_GITHUB/watch-plan-approvals.py" "$issue" --base "$base" >"$tmp/watch" || watch_exit=$?
+    if [ "$watch_exit" -eq 3 ]; then
+        MSW_FACT_FAILED=1
+    fi
     checked="$(msw_check python3 -I "$precondition" approval --issue "$issue" --hand-set --sha "$sha" \
         --watch "$tmp/watch" --watch-exit "$watch_exit")"
     at="$(date -u +%FT%TZ)"
@@ -63,6 +70,8 @@ json.dump(found[-1] if found else {}, open(sys.argv[4], "w"))
     [ "$(sed -n 3p <<<"$checked")" = "$sha" ] ||
         msw_refuse digest-mismatch "outputs/$kind.md is not the package's digest $(sed -n 3p <<<"$checked")"
     at="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["created_at"])' "$tmp/comment.json")"
+    first="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["body"].replace("\r\n", "\n").split("\n", 1)[0].strip().lower())' \
+        "$tmp/comment.json")"
 fi
 login="$(sed -n 1p <<<"$checked")" package="$(sed -n 2p <<<"$checked")"
 
@@ -101,3 +110,16 @@ if [ "$kind" = plan ]; then
     msw_state "$issue" "plan approved"
     msw_state "$issue" implementing
 fi
+if [ -n "$comment" ] && { [ "$kind" != plan ] || [ "$first" != /approve-plan ]; }; then
+    case "$kind" in
+    plan) stage=plan ;;
+    design) stage=design ;;
+    decomposition) stage=decompose ;;
+    esac
+    msw_fact decision --issue "$issue" --kind "${kind}_approval" --stage "$stage" --url "$source_" \
+        --request-url "$package" --time "$at" --actor-kind human --actor "$login" --verdict approved
+    if [ "$kind" = decomposition ]; then
+        msw_fact root --issue "$issue" --outcome decomposed --end "$at"
+    fi
+fi
+msw_facts_done

@@ -4,9 +4,13 @@
 #   decomposition passes on the assessment (confidence of at least 80, no unwaived hard trigger).
 #   Then the Decomposition and assessment artefacts, the verdict, the package, the keeper's
 #   `decomposition approved` record, the release, the children (check-parent before each) and
-#   `implementing` (Session procedure, step 11).
+#   `implementing` (Session procedure, step 11). file-children.py gets a bee token with issues read
+#   for its link_changed facts, and its exit 3 (filed, a fact not recorded) counts as filed. Last,
+#   the package's decision_requested, the record's decision_taken by a delegated actor and the
+#   root of the decomposed issue, ending at the record's created_at.
 # Refuses factory-branch first; no-job-dir; document-invalid; on a failed check passes its refusal
-#   code through, having published nothing.
+#   code through, having published nothing; fact-not-recorded at the end when a fact was not
+#   recorded.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -43,7 +47,7 @@ sha="$(shasum -a 256 "$decomposition" | cut -c1-64)"
     printf "%s\n\n" "- **Judged-80:** approved by the session under the maintainer's standing policy at confidence of at least 80."
     python3 -I "$MSW_GITHUB/watch-plan-approvals.py" --commands decomposition
 } >"$tmp/package.md"
-package="$(msw_comment "$issue" "$tmp/package.md")"
+read -r package package_at < <(msw_comment_at "$issue" "$tmp/package.md")
 echo "package $package"
 ids="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
 {
@@ -53,13 +57,25 @@ ids="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
     printf -- '- Package: %s\n- Decomposition sha256: %s\n\n> Judged: %s, floor clean ([assessment](%s)).\n' \
         "$package" "$sha" "$confidence" "$assessed"
 } >"$tmp/record.md"
-record="$(msw_keeper_comment "$issue" "$tmp/record.md")"
+read -r record record_at < <(msw_keeper_comment_at "$issue" "$tmp/record.md")
 echo "record $record"
 python3 -I "$MSW_GITHUB/assign-approvers.py" release "$issue" plan | tail -1
-python3 -I "$MSW_SKILLS/msw-judged-decomposition/file-children.py" "$issue" "$decomposition" "$job/outputs/children-map.json" \
-    "$link" "$record" "$work" || {
+filed=0
+msw_mint '{"issues":"read"}' || msw_fail "cannot mint the read token file-children.py records its facts with"
+MSW_TOKEN="$msw_token" python3 -I "$MSW_SKILLS/msw-judged-decomposition/file-children.py" "$issue" "$decomposition" \
+    "$job/outputs/children-map.json" "$link" "$record" "$work" || filed=$?
+case "$filed" in
+0) ;;
+3) MSW_FACT_FAILED=1 ;;
+*)
     msw_state "$issue" escalated
     msw_fail "filing stopped; #$issue is escalated until a person looks (step 11, item 6)"
-}
+    ;;
+esac
 msw_pipeline_state "$issue" "Decomposed (tracked through its children)" "Decomposition approved under the judged-80 policy; children filed"
 msw_state "$issue" implementing
+msw_fact request --issue "$issue" --kind decomposition_approval --stage decompose --url "$package" --time "$package_at"
+msw_fact decision --issue "$issue" --kind decomposition_approval --stage decompose --url "$record" \
+    --request-url "$package" --time "$record_at" --actor-kind delegated --actor "$(sed -n 2p <<<"$ids")" --verdict approved
+msw_fact root --issue "$issue" --outcome decomposed --end "$record_at"
+msw_facts_done

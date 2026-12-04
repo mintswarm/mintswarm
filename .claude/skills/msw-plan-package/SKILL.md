@@ -14,9 +14,11 @@ bash .claude/skills/msw-plan-package/plan-package.sh ISSUE SLUG ASSESSMENT NOTE_
 
 ASSESSMENT is the assess stage's saved document or transcript. NOTE_FILE holds the package's own lines (approach and footprint in brief, size, glossary changes, open questions), as `.mintswarm/dogfood/plan-approval/README.md` ("The approval package") lists them. The script publishes `Plan` (or `Plan widened`) and `Plan assessment`, runs `tool plan-decision` once into `outputs/decision.json`, publishes `Plan approval decision`, posts the shadow record and the TL;DR comment as the bee, records the plan verdict band, posts the package with the floor's hits and the confidence, assigns the issue's owner, writes the Pipeline state and sets `awaiting approval` (Session procedure, steps 9 and 16).
 
+**Facts:** last, it records the package as the plan's `decision_requested` (`tool fact request --kind plan_approval --stage plan`, the package's URL and GitHub's `created_at`). Every fact call runs; when one fails, the script prints `fact not recorded: …` and, after its last tracker write, refuses `fact-not-recorded`: the tracker writes stand, and only the fact is missing.
+
 `--widened` publishes the plan as `Plan widened` and refreshes the held copy the landing stage reads. A widened footprint always needs a new approval.
 
-**Refusals:** `document-invalid`, `no-job-dir`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+**Refusals:** `document-invalid`, `no-job-dir`, `fact-not-recorded`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
 Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.
 

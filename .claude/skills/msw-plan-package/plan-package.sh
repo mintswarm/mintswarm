@@ -4,6 +4,8 @@
 #   `Plan assessment` artefacts, the decision, the shadow record, the TL;DR, the approval package
 #   with NOTE_FILE's lines, the owner's assignment, the Pipeline state and `awaiting approval`.
 #   --widened publishes the plan as `Plan widened` and refreshes the held copy landing reads.
+#   Last, it records the package's decision_requested (plan_approval) with msw_fact, and exits 1
+#   (fact-not-recorded) after every tracker write when it was not recorded.
 # Refuses document-invalid, no-job-dir.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
@@ -40,7 +42,10 @@ trap 'rm -rf "$tmp"' EXIT
     printf -- '- **Floor:** %s.\n- **Confidence: %s** ([Plan assessment](%s)): %s\n' "$hits" "$confidence" "$ASSESSMENT_URL" "$why"
     printf -- '- **Mode `%s`:** decision **%s** ([decision](%s), [shadow record](%s)).\n' "$mode" "$decision" "$DECISION_URL" "$SHADOW_URL"
 } >"$tmp/package.md"
-echo "package $(msw_comment "$issue" "$tmp/package.md")"
+read -r package_url package_at < <(msw_comment_at "$issue" "$tmp/package.md")
+echo "package $package_url"
 (cd "$MSW_ROOT" && python3 -I "$MSW_GITHUB/assign-approvers.py" assign "$issue" plan --base "$base")
 msw_pipeline_state "$issue" "Awaiting plan approval" "Plan; floor run once; assess $confidence; decision $decision ($mode); TL;DR comment, shadow record and approval package posted; assigned"
 msw_state "$issue" "awaiting approval"
+msw_fact request --issue "$issue" --kind plan_approval --stage plan --url "$package_url" --time "$package_at"
+msw_facts_done

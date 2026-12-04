@@ -9,20 +9,33 @@ created with the `mintswarm` label and one `component:<name>` label per componen
 type set by name from `tracker.kinds.<kind>.issue_type` in `.mintswarm/config.yaml` at BASE,
 added as a sub-issue of its parent, and recorded in MAP_JSON (key to number), so a rerun files
 only the children still missing. Then the blocked-by dependencies are added. Every GitHub call
-goes through bot-gh.sh, and every script runs from the checkout this file sits in. Exits 1 when
-check-parent refuses or a call fails, 2 on usage.
+goes through bot-gh.sh, and every script runs from the checkout this file sits in.
+
+After its last tracker write it records the links it made, one `link_changed` each, with
+`tool fact append --repo $MSW_REPO --issue N --base BASE` through the seam ($MSW_RUST_BIN tool
+fact when set, else runner-at-base.sh fact) and the token its caller puts in MSW_TOKEN: on the
+parent, `sub_issue` to each child filed in this run, at the child's created_at; on a blocked
+issue, `blocked_by` to each blocker added in this run (an `already` answer records nothing), at
+the time it was added. Every call runs; a failure is one stderr line.
+
+Exits 1 when check-parent refuses or a call fails, 2 on usage, 3 when everything was filed but a
+fact was not recorded.
 """
 
 import json
 import re
 import subprocess
+import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 GITHUB = ROOT / ".mintswarm" / "dogfood" / "github"
+RUNNER_AT_BASE = ROOT / ".mintswarm" / "dogfood" / "runner-at-base.sh"
+NOT_RECORDED = 3
 
 
 def gh(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -37,6 +50,60 @@ def issue_types(base: str) -> dict:
     if kinds.get("source") != "issue_types":
         raise SystemExit("file-children.py: tracker.kinds.source is not issue_types")
     return {name: entry["issue_type"] for name, entry in kinds.items() if isinstance(entry, dict)}
+
+
+def nanos(stamp: str) -> int:
+    """GitHub's YYYY-MM-DDTHH:MM:SSZ as Unix nanoseconds."""
+    moment = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return int(moment.timestamp()) * 1_000_000_000
+
+
+def link_fact(issue: str, kind: str, target: str, time: int) -> tuple:
+    """The link_changed fact on ISSUE: a KIND link to TARGET, added at TIME."""
+    repo = os.environ.get("MSW_REPO", "")
+    fact = {
+        "kind": "link_changed",
+        "time": time,
+        "attributes": {
+            "mintswarm.provenance": "live",
+            "mintswarm.provenance.source": "tool",
+            "mintswarm.link.kind": kind,
+            "mintswarm.link.target": f"github.com/{repo.lower()}#{target}",
+            "mintswarm.link.op": "added",
+        },
+    }
+    return issue, fact
+
+
+def fact_command(args: list) -> list:
+    """The seam: $MSW_RUST_BIN tool fact ARGS when MSW_RUST_BIN is set, else runner-at-base.sh fact ARGS."""
+    rust = os.environ.get("MSW_RUST_BIN")
+    if rust:
+        return [rust, "tool", "fact"] + args
+    return ["bash", str(RUNNER_AT_BASE), "fact"] + args
+
+
+def record(facts: list, base: str) -> bool:
+    """Appends each (issue, fact) through the seam; whether every call succeeded."""
+    repo = os.environ.get("MSW_REPO")
+    if facts and not repo:
+        print("file-children.py: fact not recorded: MSW_REPO is not set", file=sys.stderr)
+        return False
+    recorded = True
+    for issue, fact in facts:
+        args = ["append", "--repo", repo, "--issue", issue, "--base", base, "--json", json.dumps(fact)]
+        try:
+            done = subprocess.run(fact_command(args), cwd=ROOT, capture_output=True, text=True, input="")
+        except OSError as err:
+            print(f"file-children.py: fact not recorded: #{issue}: {err}", file=sys.stderr)
+            recorded = False
+            continue
+        if done.returncode != 0:
+            detail = done.stderr.strip()[:200]
+            print(f"file-children.py: fact not recorded: #{issue} {fact['attributes']['mintswarm.link.kind']}: {detail}",
+                  file=sys.stderr)  # fmt: skip
+            recorded = False
+    return recorded
 
 
 def body(child: dict, parent: str, link: str, approval: str) -> str:
@@ -70,6 +137,7 @@ def main(argv: list) -> int:
         numbers = json.loads(Path(mapfile).read_text())
     except (OSError, ValueError):
         numbers = {}
+    facts = []
     for child in children:
         key = child["key"]
         if key in numbers:
@@ -83,7 +151,7 @@ def main(argv: list) -> int:
         args += ["-f", f"body={body(child, parent, link, approval)}", "-f", f"type={types[child['kind']]}"]
         for label in ["mintswarm"] + [f"component:{c}" for c in child.get("components") or []]:
             args += ["-f", f"labels[]={label}"]
-        created = json.loads(gh(*args, "--jq", "{number, id}").stdout)
+        created = json.loads(gh(*args, "--jq", "{number, id, created_at}").stdout)
         gh(
             "api",
             "-X",
@@ -92,6 +160,7 @@ def main(argv: list) -> int:
             "-F",
             f"sub_issue_id={created['id']}",
         )
+        facts.append(link_fact(par, "sub_issue", str(created["number"]), nanos(created["created_at"])))
         numbers[key] = str(created["number"])
         Path(mapfile).write_text(json.dumps(numbers))
         print(key, created["number"], flush=True)
@@ -110,8 +179,11 @@ def main(argv: list) -> int:
                       "-F", f"issue_id={ident}", check=False)  # fmt: skip
             if done.returncode and "already" not in done.stderr:
                 print(f"dependency not added: #{blocked} blocked by #{blocker}: {done.stderr[:120]}")
-    print("filed", parent)
-    return 0
+            elif not done.returncode:
+                now = int(datetime.now(timezone.utc).timestamp()) * 1_000_000_000
+                facts.append(link_fact(blocked, "blocked_by", blocker, now))
+    print("filed", parent, flush=True)
+    return 0 if record(facts, base) else NOT_RECORDED
 
 
 if __name__ == "__main__":

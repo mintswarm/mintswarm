@@ -2,8 +2,11 @@
 # land.sh PR : lands a job's PR the maintainer approved on GitHub: requires APPROVED and CLEAN and
 #   not a draft, posts the keeper's approval steer quoting the review time, runs land.py, then
 #   finish.sh for the job its head branch mintswarm/<issue>-<slug> names (Session procedure, step 13).
+#   land.py gets --issue and records pr_merged and the item root; its exit 3 (merged, a fact not
+#   recorded) counts as merged. Last, the maintainer's review as the landing's decision_taken.
 # land.sh --glossary PR : lands a green glossary PR with land.py --glossary and no steer (step 18).
-# Refuses factory-branch first; pr-not-approved; checks-not-green.
+# Refuses factory-branch first; pr-not-approved; checks-not-green; fact-not-recorded after
+#   finish.sh when a fact was not recorded.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -55,5 +58,22 @@ trap 'rm -rf "$tmp"' EXIT
     printf '> Approved by the maintainer in GitHub (review, %s).\n' "$at"
 } >"$tmp/approve.md"
 echo "steer $(msw_keeper_comment "$pr" "$tmp/approve.md")"
-python3 -I "$MSW_GITHUB/land.py" "$pr" --sha "$head" --base "origin/$MSW_WORK_BRANCH" || msw_fail "land.py did not merge PR #$pr"
+land_exit=0
+python3 -I "$MSW_GITHUB/land.py" "$pr" --sha "$head" --base "origin/$MSW_WORK_BRANCH" --issue "$issue" || land_exit=$?
+case "$land_exit" in
+0) ;;
+3) MSW_FACT_FAILED=1 ;;
+*) msw_fail "land.py did not merge PR #$pr" ;;
+esac
 bash "$(msw_helper finish.sh)" "$issue" "$slug"
+review="$(msw_gh api --paginate --slurp "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" \
+    --jq '[.[][] | select(.state == "APPROVED")] | last | "\(.html_url) \(.submitted_at) \(.user.login)"')" || review=""
+read -r review_url review_at reviewer <<<"$review" || true
+if [ -n "${reviewer:-}" ] && [ "$reviewer" != null ]; then
+    msw_fact decision --issue "$issue" --kind landing_approval --stage landing --stage review --stage address \
+        --url "$review_url" --time "$review_at" --actor-kind human --actor "$reviewer" --verdict approved
+else
+    printf 'fact not recorded: decision landing_approval: no APPROVED review of PR #%s read\n' "$pr" >&2
+    MSW_FACT_FAILED=1
+fi
+msw_facts_done

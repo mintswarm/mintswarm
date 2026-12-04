@@ -243,6 +243,58 @@ msw_keeper_comment() {
     msw_keeper api -X POST "repos/{owner}/{repo}/issues/$1/comments" -F "body=@$2" --jq .html_url
 }
 
+# msw_comment_at ISSUE_OR_PR FILE: a comment as the bee, printing its URL and GitHub's created_at,
+# space-separated; msw_keeper_comment_at: the same as the keeper. Use as
+# `read -r url at < <(msw_comment_at ...)`.
+msw_comment_at() {
+    msw_gh api -X POST "repos/{owner}/{repo}/issues/$1/comments" -F "body=@$2" --jq '.html_url + " " + .created_at'
+}
+
+msw_keeper_comment_at() {
+    msw_keeper api -X POST "repos/{owner}/{repo}/issues/$1/comments" -F "body=@$2" --jq '.html_url + " " + .created_at'
+}
+
+# msw_fact SUBCOMMAND ARGS...: records a fact with `mintswarm-runner tool fact SUBCOMMAND --repo
+# <repo> ARGS`, built at the work branch (docs/architecture/metrics.md, "Who records what"). For
+# `root` and `append`, which read the issue, it adds `--base <origin/work branch>` and mints a bee
+# token with issues read into MSW_TOKEN; `request` and `decision` read only the journal. A failure
+# prints `fact not recorded: SUBCOMMAND ...` on stderr, sets MSW_FACT_FAILED=1 and returns 0, so
+# the calls after it still run; msw_facts_done ends the script.
+msw_fact() {
+    local sub="$1" status=0
+    shift
+    msw_setup
+    case "$sub" in
+    root | append)
+        local base
+        base="$(git -C "$MSW_ROOT" rev-parse "origin/$MSW_WORK_BRANCH")" || base=""
+        if [ -z "$base" ] || ! msw_mint '{"issues":"read"}'; then
+            printf 'fact not recorded: %s %s: no base or no token\n' "$sub" "$*" >&2
+            MSW_FACT_FAILED=1
+            return 0
+        fi
+        (cd "$MSW_ROOT" && MSW_TOKEN="$msw_token" msw_tool --head "origin/$MSW_WORK_BRANCH" \
+            fact "$sub" --repo "$MSW_REPO" --base "$base" "$@") >/dev/null || status=$?
+        ;;
+    *)
+        (cd "$MSW_ROOT" && msw_tool --head "origin/$MSW_WORK_BRANCH" fact "$sub" --repo "$MSW_REPO" "$@") \
+            >/dev/null || status=$?
+        ;;
+    esac
+    if [ "$status" -ne 0 ]; then
+        printf 'fact not recorded: %s %s (exit %s)\n' "$sub" "$*" "$status" >&2
+        MSW_FACT_FAILED=1
+    fi
+    return 0
+}
+
+# msw_facts_done: refuses fact-not-recorded (exit 1) when an msw_fact call failed; the last line of
+# a script that records facts, after its last tracker write.
+msw_facts_done() {
+    [ -z "${MSW_FACT_FAILED:-}" ] ||
+        msw_refuse fact-not-recorded "the tracker writes are done, but a fact was not recorded; see the lines above"
+}
+
 # msw_pipeline_state ISSUE STATUS EVENT: rewrites the Pipeline state artefact's Status line and
 # appends one history row dated today in UTC.
 msw_pipeline_state() {

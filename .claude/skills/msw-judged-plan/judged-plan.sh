@@ -4,9 +4,11 @@
 #   floor whose hits are waived (or blocking questions a keeper Q&A record answers), confidence of
 #   at least 80, no unwaived hard trigger, the plan's digest and the job base bound, and no
 #   protected path in the footprint. Then the decision, shadow record and TL;DR, the keeper's
-#   `plan approved` record with the plan digest, `plan approved` and `implementing`.
+#   `plan approved` record with the plan digest, `plan approved` and `implementing`. Last, the
+#   record as the plan's decision_taken, by a delegated actor, at the record's created_at.
 # Refuses factory-branch first; on a failed check passes its refusal code through, having
-#   published only the idempotent Plan and `Plan assessment` artefacts: run msw-plan-package then.
+#   published only the idempotent Plan and `Plan assessment` artefacts: run msw-plan-package then;
+#   fact-not-recorded at the end when the decision was not recorded.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -39,7 +41,11 @@ sha="$(shasum -a 256 "$job/inputs/artefacts/plan.md" | cut -c1-64)"
     printf '> Judged: %s; floor, judgement, digest, base and footprint checked by msw-judged-plan ([assessment](%s), [shadow record](%s)).\n' \
         "$confidence" "$ASSESSMENT_URL" "$SHADOW_URL"
 } >"$tmp/record.md"
-echo "record $(msw_keeper_comment "$issue" "$tmp/record.md")"
+read -r record_url record_at < <(msw_keeper_comment_at "$issue" "$tmp/record.md")
+echo "record $record_url"
 msw_pipeline_state "$issue" "Implementing" "Plan approved under the judged-80 policy ($confidence); implement dispatched"
 msw_state "$issue" "plan approved"
 msw_state "$issue" implementing
+msw_fact decision --issue "$issue" --kind plan_approval --stage plan --url "$record_url" --time "$record_at" \
+    --actor-kind delegated --actor "$keeper" --verdict approved
+msw_facts_done

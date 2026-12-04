@@ -4,9 +4,13 @@
 #   floor whose hits are waived, confidence of at least 80, no unwaived hard trigger), then the
 #   record bound to the PR head, green checks and no protected changed path. Then the fixed
 #   threads resolved, the keeper's APPROVE review and approval steer, land.py and finish.sh.
+#   land.py gets --issue and records pr_merged and the item root; its exit 3 (merged, a fact not
+#   recorded) counts as merged. Last, the keeper's review as the landing's decision_taken, by a
+#   delegated actor.
 # Refuses factory-branch first; no-job-dir; not-mergeable when the PR does not become mergeable;
 #   head-mismatch when the record, the PR head and the pushed branch differ; on a failed check
-#   passes its refusal code through, having touched nothing.
+#   passes its refusal code through, having touched nothing; fact-not-recorded after finish.sh when
+#   a fact was not recorded.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -54,12 +58,24 @@ esac
 record="$(msw_gh api --paginate "repos/{owner}/{repo}/issues/$issue/artifacts?per_page=100" \
     --jq '.[] | select(.name == "Landing record") | .html_url' | head -1)"
 bash "$(msw_helper resolve-threads.sh)" fixed "$issue" "$pr" "$head"
-msw_keeper api -X POST "repos/{owner}/{repo}/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$head" \
-    -f body="Judged landing approval under the maintainer's standing judged-80 policy: ${record:-the landing record}" --jq .state
+review="$(msw_keeper api -X POST "repos/{owner}/{repo}/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$head" \
+    -f body="Judged landing approval under the maintainer's standing judged-80 policy: ${record:-the landing record}" \
+    --jq '"\(.state) \(.html_url) \(.submitted_at) \(.user.login)"')"
+read -r review_state review_url review_at reviewer <<<"$review"
+echo "$review_state"
 {
     printf '<!-- mintswarm: steer -->\n<!-- mintswarm: steer approval -->\nApproved head: %s\n\n' "$head"
     printf "> Approved by the keeper under the maintainer's standing judged-80 policy (landing record: %s).\n" "${record:-none found}"
 } >"$tmp/approve.md"
 echo "steer $(msw_keeper_comment "$pr" "$tmp/approve.md")"
-python3 -I "$MSW_GITHUB/land.py" "$pr" --sha "$head" --base "origin/$MSW_WORK_BRANCH" || msw_fail "land.py did not merge PR #$pr"
+land_exit=0
+python3 -I "$MSW_GITHUB/land.py" "$pr" --sha "$head" --base "origin/$MSW_WORK_BRANCH" --issue "$issue" || land_exit=$?
+case "$land_exit" in
+0) ;;
+3) MSW_FACT_FAILED=1 ;;
+*) msw_fail "land.py did not merge PR #$pr" ;;
+esac
 bash "$(msw_helper finish.sh)" "$issue" "$slug"
+msw_fact decision --issue "$issue" --kind landing_approval --stage landing --stage review --stage address \
+    --url "$review_url" --time "$review_at" --actor-kind delegated --actor "$reviewer" --verdict approved
+msw_facts_done

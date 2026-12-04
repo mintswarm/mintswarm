@@ -28,7 +28,8 @@ alone, offline. The full form also binds the record to the PR head and requires 
 (`bot-gh.sh pr checks --json bucket,name` and its exit status) and a non-empty changed-path list
 (`git diff --no-renames --name-only`) with no protected path. `plan` checks the plan approval
 decision record against the plan, the job base and the issue's comments. `approval` checks a
-tracker approval: for a plan set by hand, the `hand-set` line `watch-plan-approvals.py` printed;
+tracker approval: for a plan set by hand, the `hand-set` line `watch-plan-approvals.py` printed,
+with its exit 0 or 3 (lines printed, a fact not recorded) and any other exit refused;
 for a plan, a design or a decomposition approved by comment, the cited comment against the issue
 owner and the latest package, with `approve` (or, for a plan, `/approve-plan`) as its first line;
 it prints the approver's login, the package URL and, for `--kind`, the package digest. `decomposition` checks
@@ -305,7 +306,9 @@ def plan(args: dict) -> str:
 def approval(args: dict) -> str:
     if "--kind" in args:
         return approval_comment(args)
-    if args["--watch-exit"] != "0":
+    # 3 is the watcher's "lines printed, a fact not recorded": its lines stand, and the caller
+    # reports the unrecorded fact.
+    if args["--watch-exit"] not in ("0", "3"):
         refuse("watcher-failed", f"watch-plan-approvals.py exited {args['--watch-exit']}")
     issue, sha = args["--issue"], args["--sha"]
     pattern = re.compile(rf"^hand-set #{re.escape(issue)} by (\S+) package (\S+) sha256 ([0-9a-f]{{64}})$")
