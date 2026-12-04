@@ -23,7 +23,8 @@ named_enum! {
     pub enum LifecycleState {
         /// An issue with no work at hand: not a mintswarm item, de-admitted, or with no own jobs.
         None => "none",
-        /// An issue whose entry job waits for its first runner.
+        /// An issue whose work has not started: its entry job `pin` is pinning it, or its
+        /// `prepare` waits for its first runner.
         Queued => "queued",
         /// An issue whose job at hand waits only on other issues.
         Blocked => "blocked",
@@ -57,7 +58,8 @@ impl LifecycleState {
 /// The value of an issue with no work at hand: not a mintswarm item, de-admitted, or with no
 /// own jobs.
 pub const NONE: &str = LifecycleState::None.as_str();
-/// The value of an issue whose entry job waits for its first runner.
+/// The value of an issue whose work has not started: its entry job `pin` is pinning it, or its
+/// `prepare` waits for its first runner.
 pub const QUEUED: &str = LifecycleState::Queued.as_str();
 /// The value of an issue whose job at hand waits only on other issues.
 pub const BLOCKED: &str = LifecycleState::Blocked.as_str();
