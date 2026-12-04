@@ -256,16 +256,16 @@ fn limit_lines_reads_production_lines_without_a_non_production_path() {
         })
         .expect("a captured clean docs run");
     assert_eq!(
-        reasons(&with_lines(&clean.bundle, 2000, 300), "limit-lines"),
+        reasons(&with_lines(&clean.bundle, 2000, 500), "limit-lines"),
         Vec::<String>::new()
     );
     assert_eq!(
-        reasons(&with_lines(&clean.bundle, 2000, 301), "limit-lines"),
-        ["production_lines is 301, over the limit of 300"]
+        reasons(&with_lines(&clean.bundle, 2000, 501), "limit-lines"),
+        ["production_lines is 501, over the limit of 500"]
     );
     assert_eq!(
-        reasons(&with_lines(&clean.bundle, 301, 301), "limit-lines"),
-        ["lines is 301, over the limit of 300"]
+        reasons(&with_lines(&clean.bundle, 501, 501), "limit-lines"),
+        ["lines is 501, over the limit of 500"]
     );
 }
 

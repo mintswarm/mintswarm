@@ -371,7 +371,7 @@
         },
         "limits": {
           "files": 10,
-          "lines": 300,
+          "lines": 500,
           "new_files": 3
         },
         "limits_by_component": {

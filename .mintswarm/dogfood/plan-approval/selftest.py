@@ -142,12 +142,13 @@ Checks:
   `footprint` hit, `dependency-screen` is not evaluated;
 - per-component limits, at `component-limits` (docs lines 400, web lines
   500 and files 12, cli lines 400): a docs plan of 350 lines is clean, of
-  401 a hit naming the override, a tooling plan of 350 lines a hit, and the
-  docs plan's files limit stays 10; with several components each key takes
-  the largest override: `docs,web` and `web,docs` are clean at 500 lines
-  and a hit at 501 naming web's override, `docs,web` is clean at 12 files,
-  `docs,tooling` keeps the flat files limit, and the tie of `docs,cli` and
-  `cli,docs` at 400 lines names the first component's override;
+  401 a hit naming the override, a tooling plan one line over the flat
+  lines limit a hit, and the docs plan's files limit stays 10; with several
+  components each key takes the largest override: `docs,web` and `web,docs`
+  are clean at 500 lines and a hit at 501 naming web's override, `docs,web`
+  is clean at 12 files, `docs,tooling` keeps the flat files limit, and the
+  tie of `docs,cli` and `cli,docs` at 400 lines names the first component's
+  override;
 - unusable input: bad arguments (among them an empty, a repeated and an
   undefined name in --components, each with its reason), plans, documents (missing, unreadable, not
   UTF-8, given twice or with an empty value), refs and configs (among them
@@ -470,7 +471,7 @@ EXPECTED_APPROVAL = {
             ".github/workflows/**",
         ],
     },
-    "limits": {"files": 10, "lines": 300, "new_files": 3},
+    "limits": {"files": 10, "lines": 500, "new_files": 3},
     "limits_by_component": {
         "domain": {"lines": 2000, "files": 15, "new_files": 12},
         "runner": {"lines": 2000, "files": 15, "new_files": 12},
@@ -519,7 +520,6 @@ HISTORIC = {
         {
             "require-human-components",
             "limit-files",
-            "limit-lines",
             "gate-changes",
         },
     ),
@@ -1575,10 +1575,10 @@ def check_component_limits(r: Runner, limits: dict) -> None:
     )
     expect_hit(
         r,
-        "tooling default at 350",
-        base(files=tooling, estimated_lines=350),
+        f"tooling default at {limits['lines'] + 1}",
+        base(files=tooling, estimated_lines=limits["lines"] + 1),
         "limit-lines",
-        reasons=[f"lines is 350, over the limit of {limits['lines']}"],
+        reasons=[f"lines is {limits['lines'] + 1}, over the limit of {limits['lines']}"],
         components="tooling",
         config=config,
     )
