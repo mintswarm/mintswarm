@@ -22,9 +22,9 @@
 //!
 //! `Authenticate` checks the client assertion as design §9.2 states: an EdDSA
 //! JWT signed by the key registered for its `sub`, with `iss` equal to `sub`,
-//! `aud` equal to the plane's audience, an `exp` that has not passed and is at
-//! most [`MAX_ASSERTION_LIFETIME`] after `iat`, an `iat` within [`CLOCK_SKEW`]
-//! of now, and a non-empty `jti` the plane has not seen. Any failure is
+//! `aud` equal to the plane's audience, an `exp` no more than [`CLOCK_SKEW`] in
+//! the past and at most [`MAX_ASSERTION_LIFETIME`] after `iat`, an `iat` within
+//! [`CLOCK_SKEW`] of now, and a non-empty `jti` the plane has not seen. Any failure is
 //! `UNAUTHENTICATED`, and the `jti` is recorded only when every check passes.
 //!
 //! `Connect` checks the bearer token and then answers `UNIMPLEMENTED`; the

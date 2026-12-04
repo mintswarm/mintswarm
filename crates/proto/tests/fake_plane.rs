@@ -281,6 +281,18 @@ async fn authenticate_accepts_a_valid_assertion() {
 }
 
 #[tokio::test]
+async fn authenticate_rejects_an_empty_jti() {
+    let (_running, mut client) = start(plane()).await;
+    let registered = register(&mut client).await;
+    let mut claims = claims(&registered.runner_id, &registered.audience);
+    claims["jti"] = json!("");
+
+    let status = authenticate(&mut client, sign(&claims)).await.unwrap_err();
+
+    assert_eq!(status.code(), Code::Unauthenticated);
+}
+
+#[tokio::test]
 async fn authenticate_rejects_a_reused_jti() {
     let (_running, mut client) = start(plane()).await;
     let registered = register(&mut client).await;
