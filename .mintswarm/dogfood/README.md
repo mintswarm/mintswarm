@@ -128,7 +128,7 @@ The steps, in order, with the names the record and the `step <name>: ` lines on 
 3. `fetch`: fetches the work branch and sets `refs/remotes/origin/<work branch>` to it. Ship never rebases; a real conflict with the work branch goes to a separate rebase round.
 4. `vcs-json`: writes `inputs/vcs.json` with the merge base of HEAD and `origin/<work branch>`.
 5. `handoff`: saves the handoff to `outputs/handoff.md`.
-6. `base-config`: writes the work branch's `.mintswarm/config.yaml` to `inputs/base-config.yaml`, and its `pipeline.gates.run` to `inputs/gates.json`.
+6. `base-config`: writes the project config's source document at `origin/<work branch>` to `inputs/base-config.yaml`, and the config's `pipeline.gates.run` to `inputs/gates.json`.
 7. `gates`: `report-gates --clean`, `run-gates`, the verdict, and `report-gates --config` with the base config.
 8. `keep-gates`: writes `outputs/gates.md` from the CTRF report and keeps the round under `--rounds` as the next `gates-K` at HEAD.
 9. `push`: `tool push` of the branch.
@@ -167,7 +167,7 @@ The steps, in order, with the names the record and the `step <name>: ` lines on 
 1. `worktree`: the same refusal as ship's.
 2. `commit`: commits the staged work as the bot with `tool commit`, the title and the Refs line; with nothing staged it does nothing.
 3. `address`: saves the address document to `outputs/address.md`.
-4. `base-config`: writes the work branch's `.mintswarm/config.yaml` to `inputs/base-config.yaml`, and its `pipeline.gates.run` to `inputs/gates.json`.
+4. `base-config`: writes the project config's source document at `origin/<work branch>` to `inputs/base-config.yaml`, and the config's `pipeline.gates.run` to `inputs/gates.json`.
 5. `gates`: `report-gates --clean`, `run-gates`, the verdict, and `report-gates --config` with the base config.
 6. `keep-gates`: writes `outputs/gates.md` from the CTRF report and keeps the round under `--rounds` as the next `gates-K` at HEAD.
 7. `vcs-json`: writes `inputs/vcs.json` with the merge base of HEAD and `origin/<work branch>`.
