@@ -39,7 +39,26 @@ The journal is where every writer appends its facts, and this section is the spe
   5. `fsync` the day file;
   6. release the lock.
 - **Readers** skip a trailing partial line and report it. A fact may be written more than once, for example live and reconstructed, so deduplication by id happens on read, never on write. The runner's reader, `journal::read`, takes no lock: it is a lazy iterator over the day files, newest first, reading each whole only when it reaches it, and it skips and reports, without failing, a trailing partial line and a line that does not decode.
-- **The one append path** is the runner's `journal` module (`crates/runner/src/journal.rs`); every writer appends through it. `mintswarm-runner tool fact append` writes one fact through it, and `mintswarm-runner tool fact end` a stage run's spans (see "Run harvest").
+- **The one append path** is the runner's `journal` module (`crates/runner/src/journal.rs`); every writer appends through it. `mintswarm-runner tool fact append` writes one fact through it, with `--repo --issue --base` its item read from the tracker; `tool fact end` a stage run's spans (see "Run harvest"); `tool fact request`, `tool fact decision` and `tool fact root` a decision request, a decision and an item's root; and `tool field state set`, `tool pr open` and `tool ship` the `state_changed` and `pr_opened` of their own writes. The dogfood scripts and the session skills reach it only through these subcommands (see "Who records what").
+
+## Who records what
+
+Each fact has one writer, so no event is recorded twice under different ids; a writer that runs again derives the same ids. A writer records its facts after the tracker writes they describe, every call runs even when one fails, and a fact not recorded is reported, never undoing the write: the Rust tools exit 1 or 2 with a line naming the write, the dogfood scripts exit 3, and the session skills refuse `fact-not-recorded` after their last tracker write.
+
+- **The session:** `stage_run_started` at each dispatch, with the agent's id as the run id, and `tool fact end` on its return; `confidence_scored` from each judge's result; `picked_up` at an item's first dispatch; `intervention` when it relays a steer or overrules an assumption; `regression_linked` at triage; a question round's `decision_requested` (`--kind question_round`) and its `decision_taken` (`--verdict answered`); any other decision given in the session, `round_cap` answers included, before acting on it; and the root of a `Refs` issue when it closes after its external steps.
+- **`tool field state set`:** `state_changed`, from the value it replaced to the value written, when the write changed the state.
+- **`tool pr open` and `tool ship`:** `pr_opened`, authored by the factory, for the issue the PR is for.
+- **`tool fact request`, `decision` and `root`:** the writers the scripts call. `request` writes `decision_requested` and the `wait_started` it opens; `decision` writes `decision_taken`, with the judge's latest `confidence_scored` for a plan, decomposition or landing approval, and the human `wait` span from the request; `root` writes the item's root span, with a parent link. A decision with no started run goes on a placeholder run, `unrecorded-<stage>`, with the gap `run_unrecorded`, and one with no recorded request carries the gap `request_unrecorded`.
+- **`land.py`:** `pr_merged`, and the root of an implementation issue its PR closes (`merged`, landed by the PR).
+- **`watch-plan-approvals.py`:** the plan's `decision_taken` for each `/approve-plan` and hand-set approval it reports, by a human.
+- **`land.sh`:** the landing's `decision_taken` from the maintainer's approving review; **`judged-land.sh`:** the same from the keeper's review, by a delegated actor.
+- **`judged-plan.sh`:** the plan's `decision_taken` from the keeper's record, by a delegated actor.
+- **`plan-package.sh` and `pr-ready.sh`:** the plan's and the landing's `decision_requested`, at their packages.
+- **`package-request.sh`:** the `decision_requested` of a design or decomposition package the session posted by hand.
+- **`record-approval.sh`:** the `decision_taken` of a bare `approve` comment on a plan, and of every design or decomposition approval comment, with the root of a decomposed issue (`decomposed`).
+- **`judged-decomposition.sh`:** the decomposition's `decision_requested`, its `decision_taken` by a delegated actor and the decomposed root, ending at the decision.
+- **`file-children.py`:** `link_changed` for each sub-issue and each blocked-by dependency it adds.
+- **`msw-state.py set` and `push.sh`:** nothing; the state changes and PRs they once led to are recorded by the Rust tools, `tool field state set` and `tool pr open` or `tool ship`.
 
 ## Provenance
 
