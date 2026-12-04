@@ -17,7 +17,9 @@ gate-select` and gate-match.py on it with the same base, head and `--all`. gate-
 block through `yq -o=json -I=0 '.pipeline.gates // {}'`, as CI gives it. The two must exit with
 the same code, print `gates` arrays of one length whose entries agree on `name`, `command`,
 `timeout`, `run` and `reason` on success, and nothing on stdout on failure, and give what `expect`
-says. gate-select's `units` have no counterpart in gate-match.py, which knows no crates.
+says. Each scratch repository also commits a setup file at .mintswarm/dogfood/project-setup.yaml at
+the base, with one repository, one tracker and both locations at .mintswarm, so `RUNNER tool
+gate-select` finds a project record; no case's change touches it. gate-select's `units` have no counterpart in gate-match.py, which knows no crates.
 
 The other cases run gate-match.py's rule in process: shared inputs by run_all and by
 .mintswarm/config.yaml, no paths, the affected path and glob, not affected, config order, `--all`,
@@ -43,6 +45,18 @@ SCRIPT = HERE / "gate-match.py"
 SOURCE = HERE.parent.parent
 SCRATCH = SOURCE / "build" / "gate-match-selftest"
 CONFIG = ".mintswarm/config.yaml"
+SETUP = ".mintswarm/dogfood/project-setup.yaml"
+SETUP_TEXT = """project: scratch
+repositories:
+  - { repo_key: scratch--scratch, repo: scratch/scratch, work_branch: main }
+trackers:
+  - { tracker_key: scratch--scratch, repo: scratch/scratch }
+locations:
+  definitions: { repo: scratch/scratch, ref: main, path: .mintswarm }
+  settings: { repo: scratch/scratch, ref: main, path: .mintswarm }
+memories: { backend: github-branch, repo: scratch/scratch, branch: mintswarm-memories }
+decision_tracker: scratch--scratch
+"""
 USAGE = "usage: gate-match-selftest.py --runner RUNNER --cases CASES"
 NOT_AFFECTED = "not affected: no changed path or crate selects it"
 # The fields of each gates entry the parity cases compare.
@@ -123,6 +137,7 @@ def scratch_repo(scratch: Path, name: str, block: dict, case: dict) -> tuple:
     repo = Path(tempfile.mkdtemp(dir=scratch, prefix=f"{name}-"))
     git(repo, "init", "--quiet")
     write(repo, CONFIG, config_text(block))
+    write(repo, SETUP, SETUP_TEXT)
     write(repo, "README", "scratch\n")
     for path, content in case.get("base", {}).items():
         write(repo, path, content)
