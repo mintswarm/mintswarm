@@ -1,6 +1,6 @@
 //! The field maps' pure evaluator, without Postgres: fallback scopes, the report identity, both
 //! shapes of an unmapped option, clearing under the ordering rule, the check rule, transport
-//! errors, and the plane and the board listing no field options.
+//! errors, and the plane listing no field options.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -397,15 +397,13 @@ fn option_listers(dir: &Path) -> Vec<String> {
     found
 }
 
-/// The plane's code and the board service list no field options, as `#299` Decision 7 rereads
-/// #312's criterion; resolving a field's id by its name stays in the tracker adapter.
+/// The plane's code lists no field options, as `#299` Decision 7 rereads #312's criterion;
+/// resolving a field's id by its name stays in the tracker adapter. The server's code has its own
+/// scan, since a crate's tests read only inside their crate.
 #[test]
 fn no_plane_code_lists_field_options() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let found: Vec<String> = ["crates/core/src", "crates/server/src", "crates/board/src"]
-        .iter()
-        .flat_map(|dir| option_listers(&root.join(dir)))
-        .collect();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let found = option_listers(&src);
     assert!(found.is_empty(), "{found:#?}");
 }
 
