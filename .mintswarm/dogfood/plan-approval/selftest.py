@@ -349,6 +349,18 @@ FIXTURES = HERE / "fixtures"
 ROOT = HERE.parents[2]
 CONFIG = ROOT / ".mintswarm" / "config.yaml"
 CONFIG_PATH = ".mintswarm/config.yaml"
+SETUP_PATH = ".mintswarm/dogfood/project-setup.yaml"
+SETUP = """project: selftest
+repositories:
+  - { repo_key: selftest--repo, repo: selftest/repo, work_branch: master }
+trackers:
+  - { tracker_key: selftest--repo, repo: selftest/repo }
+locations:
+  definitions: { repo: selftest/repo, ref: master, path: .mintswarm }
+  settings: { repo: selftest/repo, ref: master, path: .mintswarm }
+memories: { backend: github-branch, repo: selftest/repo, branch: mintswarm-memories }
+decision_tracker: selftest--repo
+"""
 GLOSSARY_PATH = ".mintswarm/glossary.yaml"
 VERDICT = Path(".mintswarm/job/outputs/floor.json")
 RECORD = Path(".mintswarm/job/outputs/decision.json")
@@ -608,6 +620,11 @@ class Sandbox:
         self.repo.mkdir()
         self.cases.mkdir()
         self.git("init", "-q", "-b", "master")
+        # The project setup file the Rust floor tools read the project record from, untracked, so no committed tree
+        # changes: one repository on master, with both locations at .mintswarm.
+        setup = self.repo / SETUP_PATH
+        setup.parent.mkdir(parents=True)
+        setup.write_text(SETUP, encoding="utf-8")
         self.counter = 0
 
     def git(self, *args: str) -> str:
