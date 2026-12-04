@@ -142,7 +142,9 @@ impl<H: PinHost + 'static, B: BlobStore + 'static> PinHandler<H, B> {
         }
     }
 
-    /// Appends the `pin_failed` event of `error`; a failed append only loses the event.
+    /// Appends the `pin_failed` event of `error`. A failed append loses the event but not the
+    /// failure: it is reported as a `tracing` warning naming the job, the pin failure's class and
+    /// the append's error, and the attempt fails all the same.
     async fn log_failure(
         &self,
         job: &Job,
@@ -164,7 +166,10 @@ impl<H: PinHost + 'static, B: BlobStore + 'static> PinHandler<H, B> {
             kind: PIN_FAILED.to_owned(),
             body: failure_body(error).to_string().into_bytes(),
         };
-        let _ = self.log.append(event).await;
+        if let Err(append) = self.log.append(event).await {
+            tracing::warn!(target: "pin", job = %job.id.0, class = error.class(), error = %append,
+                "the pin_failed event cannot be appended to the job log");
+        }
     }
 }
 
