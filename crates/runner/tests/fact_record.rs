@@ -70,6 +70,20 @@ struct Setup {
     api: String,
 }
 
+/// The setup file the item config is read through: `acme/widgets` on `master`, with both
+/// locations at `.mintswarm`.
+const SETUP: &str = "project: widgets
+repositories:
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: master }
+trackers:
+  - { tracker_key: acme--widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: master, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: master, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: acme--widgets
+";
+
 const CONFIG: &str = "tracker:
   kinds:
     implementation: { issue_type: Task }
@@ -97,6 +111,8 @@ impl Setup {
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(repo.join(".mintswarm")).unwrap();
         std::fs::write(repo.join(".mintswarm/config.yaml"), CONFIG).unwrap();
+        std::fs::create_dir_all(repo.join(".mintswarm/dogfood")).unwrap();
+        std::fs::write(repo.join(".mintswarm/dogfood/project-setup.yaml"), SETUP).unwrap();
         let git = |args: &[&str]| {
             let output = Command::new("git")
                 .args(args)

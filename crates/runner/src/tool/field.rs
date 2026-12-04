@@ -18,8 +18,10 @@
 //! names them; the setup file in the checkout; the checkout's repository, which must hold the
 //! definitions location in tree; the project's tracker on `--repo`; its mapping at the base; the
 //! role's section in it and the value, one of the state's options for `state`, or
-//! [`short_title::is_name`]'s shape for `short-title`; `.mintswarm/config.yaml` at the base,
-//! which the `state_changed` item is read with; and a non-empty `MSW_TOKEN`, the only
+//! [`short_title::is_name`]'s shape for `short-title`; for `state` only, the repository config
+//! at the base, read through the same setup file and location reader
+//! ([`fact::item::base_config`]), which the `state_changed` item is read with; and a non-empty
+//! `MSW_TOKEN`, the only
 //! credential, which the tool never mints.
 //!
 //! - **`state`** reads the current value first. When the issue already holds it, the field or
@@ -32,7 +34,8 @@
 //!   fact's item, through [`fact::item`] and the config at the base, and appends a
 //!   `state_changed` fact to the fact journal (`MINTSWARM_JOURNAL`, else under `HOME`, read
 //!   through the environment closure) with `mintswarm.state.from` the value its check read, or
-//!   `none` when the issue held no value of `tracker.state.options`, `mintswarm.state.to` the
+//!   `none` when the issue held no single value of `tracker.state.options` (none, several, or
+//!   one that is not among them), `mintswarm.state.to` the
 //!   value, and provenance `live` from `tool`. `state: unchanged` records nothing. A failed read
 //!   or append is one `field: wrote <value> but state_changed was not recorded: …` line on
 //!   stderr and exit 1: the write stands.
@@ -229,11 +232,19 @@ async fn command(
         .map_err(|e| Stop::Unusable(format!("--repo: {e}")))?;
     let mapping = base_mapping(&store, &top, &base, flags.required("--repo")).await?;
     let role = Role::of(field, &mapping, value)?;
-    let config = fact::item::base_config(cwd, flags.required("--base")).map_err(|e| {
-        Stop::Unusable(format!(
-            "the config at the base, for the state_changed item: {e}"
-        ))
-    })?;
+    // Only a state write records a fact, so only `state` reads the config its item needs.
+    let config = match field {
+        TrackerField::State => Some(
+            fact::item::base_config_async(cwd, flags.required("--base"))
+                .await
+                .map_err(|e| {
+                    Stop::Unusable(format!(
+                        "the config at the base, for the state_changed item: {e}"
+                    ))
+                })?,
+        ),
+        _ => None,
+    };
     let token = read_token(env).map_err(Stop::Unusable)?;
     let request = Request {
         owner,
@@ -246,8 +257,8 @@ async fn command(
         statuses,
     };
     let (done, from) = role.write(&request, value).await?;
-    if field == TrackerField::State && done == Done::Written {
-        record_state(&request, &config, from, value, env)
+    if let (Some(config), Done::Written) = (&config, done) {
+        record_state(&request, config, from, value, env)
             .await
             .map_err(|e| {
                 Stop::Failed(format!(

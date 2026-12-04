@@ -13,24 +13,27 @@
 //! - **The creation time** is the reply's `created_at`, `YYYY-MM-DDTHH:MM:SSZ`, in Unix
 //!   nanoseconds.
 //!
-//! [`base_config`] reads `.mintswarm/config.yaml` at a full commit id of the repository at the
-//! working directory, never the worktree's.
+//! [`base_config`] reads the repository config at a full commit id of the repository at the
+//! working directory, never the worktree's, as `tool field` reads its tracker mapping: the
+//! project record from the setup file in the checkout, the checkout's repository the one whose
+//! work branch holds the definitions location in tree, and both locations read through the git
+//! location reader at that commit. The config is that repository's view of the project config.
 
 use std::path::Path;
 
-use mintswarm_config::{RepoConfig, load_repo_config};
+use mintswarm_config::{RepoConfig, load_project_config};
 use mintswarm_domain::facts::Item;
 use mintswarm_domain::facts::ids::ItemKey;
 use mintswarm_domain::field::LabelPattern;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::time::parse_utc_seconds;
-use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_github::{GitHubReads, Token};
 use serde_json::Value;
 
-use crate::exec::git::GitStore;
+use crate::exec::git::{GitLocationReader, GitStore};
 use crate::tool::msw_vcs::checked_base;
-use crate::tool::pr_labels::CONFIG;
+use crate::tool::project_setup::{checkout_repository, pins, record};
+use crate::tool::tracker::runtime;
 
 /// The tracker host of every item these tools key.
 pub const HOST: &str = "github.com";
@@ -152,22 +155,39 @@ pub async fn read(
     resolve(&reply, config, owner, repo, number)
 }
 
-/// [`CONFIG`] at `base`, a full commit id of the repository at `cwd`.
+/// The repository config at `base`, a full commit id of the repository at `cwd`, read through
+/// the setup file's definitions location; blocks on a runtime of its own, so never call it
+/// where a runtime is running.
 pub fn base_config(cwd: &Path, base: &str) -> Result<RepoConfig, String> {
+    runtime()?.block_on(base_config_async(cwd, base))
+}
+
+/// [`base_config`], for a caller already on a runtime.
+pub async fn base_config_async(cwd: &Path, base: &str) -> Result<RepoConfig, String> {
     let checkout = GitStore::open_checkout(cwd).map_err(|_| "not in a repository".to_owned())?;
-    let store = checkout.store;
-    let id = checked_base(&store, base).map_err(|_| format!("{base:?} is not a full commit id"))?;
-    let bytes = store
-        .read_blob(&id, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(|e| format!("cannot read {CONFIG} at {base}: {e}"))?
-        .ok_or_else(|| format!("no {CONFIG} at {base}"))?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("{CONFIG} at {base} is not UTF-8"))?;
-    load_repo_config(&text).map_err(|e| format!("{CONFIG} at {base}: {e}"))
+    let id = checked_base(&checkout.store, base)
+        .map_err(|_| format!("{base:?} is not a full commit id"))?;
+    let record = record(&checkout.top).map_err(|error| error.to_string())?;
+    let repository = checkout_repository(&record)?;
+    let reader = GitLocationReader::new(&checkout.store, repository);
+    let config = load_project_config(&reader, &record, &pins(&id), None)
+        .await
+        .map_err(|error| format!("the project config at {base}: {error}"))?;
+    config
+        .view(&repository.repo_key)
+        .map(|view| view.config().clone())
+        .ok_or_else(|| {
+            format!(
+                "the project config at {base} has no view of {}",
+                repository.repo_key
+            )
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mintswarm_config::load_repo_config;
     use mintswarm_domain::tracker::IssueType;
     use serde_json::json;
 

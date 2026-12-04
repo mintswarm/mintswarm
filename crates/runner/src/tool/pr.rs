@@ -2,16 +2,17 @@
 //! counterpart, over `mintswarm_github`. Its contract is in `.mintswarm/dogfood/README.md`.
 //!
 //! - `open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH
-//!   --issue N --config-commit COMMIT [--labels NAMES]` opens a draft pull request from the head branch into the base, with the
-//!   title and the UTF-8 text of PATH as its body, adds the comma-separated labels, each trimmed of
-//!   surrounding whitespace, and prints
-//!   the pull request's number alone. When the head already has an open pull request, it opens
+//!   --issue N --config-commit COMMIT [--labels NAMES]` opens a draft pull request from the
+//!   head branch into the base, with the title and the UTF-8 text of PATH as its body, adds the
+//!   comma-separated labels, each trimmed of surrounding whitespace, and prints the pull
+//!   request's number alone. When the head already has an open pull request, it opens
 //!   none: it adds the labels to the first one found and prints its number.
 //!
 //! Once the pull request is open and labelled, found or new, it records it: it reads issue N
-//! (`GET issues/N`) for the fact's item, through [`fact::item`] and `.mintswarm/config.yaml` at
+//! (`GET issues/N`) for the fact's item, through [`fact::item`] and the repository config at
 //! `--config-commit` (a full commit id of the repository at the working directory; `--base`
-//! stays the target branch), and appends `pr_opened` with the number and
+//! stays the target branch), read through the setup file's definitions location as `tool field`
+//! reads its mapping, and appends `pr_opened` with the number and
 //! `mintswarm.pr.authored_by: factory` to the fact journal (`MINTSWARM_JOURNAL`, else under
 //! `HOME`), `live` from `tool`. A found pull request derives the same fact id, so a rerun adds no
 //! new fact. A failed read or append exits 2 with one `pr: PR #N is open but pr_opened was not

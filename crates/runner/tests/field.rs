@@ -1194,13 +1194,30 @@ fn flat_mapping() -> String {
         .map(|name| format!("    - {{ name: {name} }}\n"))
         .collect();
     format!(
-        "state:\n  source: labels\n  label: \"msw-state:{{option}}\"\n  status: off\n  \
+        "{KINDS}state:\n  source: labels\n  label: \"msw-state:{{option}}\"\n  status: off\n  \
          options:\n{options}"
     )
 }
 
+/// The kinds a mapping gives the issues, which a `state` write's item is read with.
+const KINDS: &str = "kinds:\n  source: issue_types\n  implementation: { issue_type: Task }\n";
+
+/// The settings document of the documents form: the pipeline block alone.
+const SETTINGS: &str = "pipeline:
+  plan:
+    approval:
+      mode: human
+      limits: { files: 10, lines: 500, new_files: 3 }
+  landing:
+    mode: human
+    footprint: { lines_factor: 1.5 }
+";
+
 /// The section form: `implementing` writes `building`, and `parked` is an extra.
-const SECTION_MAPPING: &str = "state:
+const SECTION_MAPPING: &str = "kinds:
+  source: issue_types
+  implementation: { issue_type: Task }
+state:
   source: labels
   label: \"msw-state:{option}\"
   status: off
@@ -1215,7 +1232,8 @@ impl Fixture {
     /// `mappings/default.yaml` holding `mapping`.
     fn with_mapping(mapping: &str) -> Fixture {
         let mut fixture = Fixture::new(FIELDS);
-        fixture.write(".mintswarm/settings.yaml", "{}\n");
+        // The settings carry the pipeline, which a `state` write's item config checks.
+        fixture.write(".mintswarm/settings.yaml", SETTINGS);
         fixture.write(".mintswarm/mappings/default.yaml", mapping);
         fixture.git(&["add", ".mintswarm/settings.yaml", ".mintswarm/mappings"]);
         fixture.git(&["commit", "-q", "-m", "documents"]);
@@ -1320,6 +1338,36 @@ async fn a_changed_state_records_from_and_to() {
         .run(&responder.base, &["state", "set", "implementing"], true)
         .await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        state_changes(&fixture.facts()),
+        [("none".to_owned(), "implementing".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_state_replacing_several_values_records_from_none() {
+    // Labels mode, two state labels: no single value was held, so from is none.
+    let fixture = Fixture::new(LABELS);
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        issue(&["msw-state:queued", "msw-state:planning"], None),
+    );
+    responder.reply(200, "[]");
+    responder.reply(200, "[]");
+    responder.reply(200, "[]");
+    script_status(&responder, Some("Todo"), "In progress");
+    responder.reply(200, recorded_issue());
+    let ran = fixture
+        .run(&responder.base, &["state", "set", "implementing"], true)
+        .await;
+    assert_eq!(
+        (ran.code, ran.stdout.as_str()),
+        (0, "state: implementing\n"),
+        "{} {:?}",
+        ran.stderr,
+        methods_and_paths(&responder.requests())
+    );
     assert_eq!(
         state_changes(&fixture.facts()),
         [("none".to_owned(), "implementing".to_owned())]

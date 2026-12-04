@@ -46,6 +46,20 @@ enum Tool {
     Pr,
 }
 
+/// The setup file the item config is read through: `acme/widgets` on `master`, with both
+/// locations at `.mintswarm`.
+const SETUP: &str = "project: widgets
+repositories:
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: master }
+trackers:
+  - { tracker_key: acme--widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: master, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: master, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: acme--widgets
+";
+
 /// The config committed in the repository `pr open` runs in.
 const CONFIG: &str = "tracker:
   kinds:
@@ -97,6 +111,12 @@ impl Repo {
         git(&["-c", "init.defaultBranch=master", "init", "-q"]);
         std::fs::create_dir_all(dir.path().join(".mintswarm")).unwrap();
         std::fs::write(dir.path().join(".mintswarm/config.yaml"), CONFIG).unwrap();
+        std::fs::create_dir_all(dir.path().join(".mintswarm/dogfood")).unwrap();
+        std::fs::write(
+            dir.path().join(".mintswarm/dogfood/project-setup.yaml"),
+            SETUP,
+        )
+        .unwrap();
         git(&["add", ".mintswarm/config.yaml"]);
         git(&["commit", "-q", "-m", "config"]);
         let commit = git(&["rev-parse", "HEAD"]);
