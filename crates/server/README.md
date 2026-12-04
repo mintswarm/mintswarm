@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; and `assign` and `release` assign and release an issue's owner as the keeper.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log and serves that log to watch clients; `migrate` applies its database migrations; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; and `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents.
 
 ## Running the control plane
 
@@ -227,6 +227,48 @@ On success `assign` prints the assigned owner's login and a newline on stdout, a
 - `0`: done; for `assign`, the owner's login is on stdout.
 - `2`: refused before GitHub is reached: a bad argument, `assign` with `pr` or `merge` (the line names `#358` and says nothing was sent), an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server assign: ` or `mintswarm-server release: ` line on stderr says why.
 - `1`: anything else: a failure while reaching GitHub or answered by it; an issue with no person-filed ancestor, whose line names the issue and says no one was assigned; GitHub leaving an assignee unchanged, as it does for a login it cannot assign; or an owner's login that could not be written to stdout after the assignment. Nothing is on stdout, and one line on stderr says why.
+
+## Proposing the settings location and writing the default repository settings
+
+```sh
+mintswarm-server project setup settings --setup FILE --dir DIR [--definitions-on-main]
+```
+
+`project setup settings` is the setup step that proposes a project's settings location and writes the default repository settings document of each code repository (see [The settings location](../../docs/architecture/project-trackers.md#the-settings-location)). It works offline.
+
+- `--setup FILE`: the project setup file, loaded as `load_project_setup` loads it. It may omit `locations.settings`.
+- `--dir DIR`: a checkout of the settings location, or an empty directory when the location does not exist yet. It must exist. The settings location's path is joined under it, and the documents go below that.
+- `--definitions-on-main`: the project chose its main branch for its factory definitions, so its settings are kept at the definitions location.
+
+When the file names `locations.settings`, the step leaves the file's bytes as they are, whatever `--definitions-on-main` says. Otherwise it adds one line as the last entry of the block-style `locations` mapping, with the block's indentation and the `locations:` line's ending, and leaves every other line's bytes as they are:
+
+- without `--definitions-on-main`, the settings branch at the root of the definitions repository: `settings: { repo: <definitions repo>, ref: mintswarm-settings, path: "" }`;
+- with it, the definitions location's `repo`, `ref` and `path`, also when that ref is a code repository's work branch.
+
+A value that would not read back as itself in the flow mapping is double-quoted, and `path` always is. The edited text is checked before it is written: it must parse as the original with `locations.settings` added, and load into a project record with that settings location. It then replaces the file through a temporary file beside it, renamed over it, with the original's permissions.
+
+Then, for each code repository in the file's order, the step writes `repository-settings/<repo-key>.yaml` under the location's path in `DIR` when nothing is there:
+
+```yaml
+actions:
+  approve_pr: { people: codeowners, apps: [] }
+  merge:      { people: none, apps: [keeper] }
+```
+
+A document already there, or a symlink, is never read or overwritten, and is reported as kept.
+
+stdout carries one line per outcome, the location first, and nothing else:
+
+- `settings location kept: repo R, ref F, path "P"` or `settings location added: repo R, ref F, path "P"`;
+- `repository settings written: REL` or `repository settings kept: REL` for each code repository, with `REL` the document's path relative to `DIR`.
+
+Exit codes:
+
+- `0`: done.
+- `2`: refused before anything is written: a setup file that cannot be read, is not UTF-8 or does not load; a `locations` that is not a block mapping, such as a flow mapping, or an edit that does not read back as intended; a `DIR` that is missing or not a directory; or a directory on the way to the documents, from the location's path segments to `repository-settings`, that is a symlink or not a directory. Nothing is on stdout, and one `mintswarm-server project setup settings: ` line on stderr says why.
+- `1`: a write failed after the checks. One `mintswarm-server project setup settings: ` line on stderr says why, and the stdout lines already printed say what was done.
+
+The step sends no request to GitHub and reads no environment, so it gives no work-branch advice. It commits and pushes nothing, and creates no branch: committing the documents is the setup PR's work.
 
 ## Receiving webhooks
 

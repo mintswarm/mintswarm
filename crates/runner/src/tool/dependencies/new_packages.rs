@@ -12,12 +12,15 @@
 //! --end-of-options <ref>^{commit}` resolves them, so `--base origin/<work branch>` reads that
 //! ref; the tool never fetches.
 //!
-//! The base's `.mintswarm/config.yaml` is read from the base commit; the worktree's is never
-//! opened. A base without one, a config that is not UTF-8, not valid YAML or not a mapping, and a
-//! config without `pipeline.plan.approval` (the shape before the stage blocks included) exit 2,
-//! the last naming that key. The config is then loaded by the runner's config loader, whose
-//! refusal exits 2 as `config: <its error>`, and `pipeline.review.dependencies` read from it:
-//! `off`, or absent, prints `dependency review: off` and writes nothing.
+//! The project config is loaded at the base commit, from the record of the project setup file
+//! in the checkout; the worktree's documents are never opened. `pipeline.review.dependencies` is
+//! read from the checkout repository's view: `off`, or absent, prints `dependency review: off`
+//! and writes nothing. A checkout without a usable project setup file exits 2. When the project
+//! config does not load, the definitions location's config file at the base is checked as it
+//! stands: a base without one, a config that is not UTF-8, not valid YAML or not a mapping, and
+//! a config without `pipeline.plan.approval` (the shape before the stage blocks included) exit 2,
+//! each naming the file and the last naming that key, and any other refusal exits 2 as
+//! `config: <the loader's error>`.
 //!
 //! With `agent`, it lists the dependency-relevant paths the diff of the two trees reports, with
 //! renames off: files named `Cargo.toml`, `Cargo.lock`, `package.json`, `pnpm-lock.yaml`,
@@ -51,7 +54,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
-use mintswarm_config::{DependencyReview, load_repo_config, parse_yaml};
+use mintswarm_config::{DependencyReview, parse_yaml};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::Json;
 use mintswarm_domain::vcs::{DiffOpts, RepoPath, Vcs};
@@ -63,6 +66,7 @@ use serde_json::{Map, Value};
 use crate::exec::git::GitStore;
 use crate::tool::atomic_write;
 use crate::tool::plan_args::{self, Spec};
+use crate::tool::project_setup::{ConfigAt, checkout_view, config_at};
 
 /// The usage line, given with every argument refusal.
 pub const USAGE: &str = "usage: mintswarm-runner tool new-packages --base REF --head REV --out DIR";
@@ -74,8 +78,6 @@ const SPEC: Spec = Spec {
     issue: false,
 };
 
-/// The repository config, read at the base.
-const CONFIG: &str = ".mintswarm/config.yaml";
 /// The output file's name under `--out`.
 const OUTPUT: &str = "packages.json";
 /// The manifests, by file name, with their ecosystem.
@@ -227,7 +229,7 @@ fn execute(argv: &[OsString], cwd: &Path, summary_path: &mut String) -> Result<D
     let base = resolve("--base")?;
     let head = resolve("--head")?;
 
-    if review_mode(store, &base)? == DependencyReview::Off {
+    if review_mode(&checkout.top, store, &base)? == DependencyReview::Off {
         return Ok(Done::Off);
     }
     let changed = changed_paths(store, &base, &head)?;
@@ -271,19 +273,27 @@ fn python_path(text: &str) -> String {
     }
 }
 
-/// `pipeline.review.dependencies` from the base's config.
-fn review_mode(store: &GitStore, base: &RevId) -> Result<DependencyReview, Unusable> {
+/// `pipeline.review.dependencies` from the checkout repository's view of the project config at
+/// `base`, in the checkout whose work tree's top is `top`; when the project config does not load,
+/// why, from the definitions location's config file at `base`.
+fn review_mode(top: &Path, store: &GitStore, base: &RevId) -> Result<DependencyReview, Unusable> {
+    let (path, bytes, error) = match config_at(top, store, base).map_err(Unusable::new)? {
+        ConfigAt::Loaded { config, repository } => {
+            let view = checkout_view(&config, &repository).map_err(Unusable::new)?;
+            return Ok(view.config().dependency_review());
+        }
+        ConfigAt::Unloaded { path, bytes, error } => (path, bytes, error),
+    };
     let at = &base.0;
-    let bytes = match store.read_blob(base, &RepoPath(CONFIG.as_bytes().to_vec())) {
-        Ok(Some(bytes)) => bytes,
-        _ => return Err(Unusable::new(format!("no {CONFIG} at {at}"))),
+    let Some(bytes) = bytes else {
+        return Err(Unusable::new(format!("no {path} at {at}")));
     };
     let text = std::str::from_utf8(&bytes)
-        .map_err(|_| Unusable::new(format!("{CONFIG} at {at} is not UTF-8")))?;
-    let config = parse_yaml(text)
-        .map_err(|_| Unusable::new(format!("{CONFIG} at {at} is not valid YAML")))?;
+        .map_err(|_| Unusable::new(format!("{path} at {at} is not UTF-8")))?;
+    let config =
+        parse_yaml(text).map_err(|_| Unusable::new(format!("{path} at {at} is not valid YAML")))?;
     let Value::Object(config) = config else {
-        return Err(Unusable::new(format!("{CONFIG} at {at} is not a mapping")));
+        return Err(Unusable::new(format!("{path} at {at} is not a mapping")));
     };
     let plan = match config.get("pipeline") {
         Some(Value::Object(pipeline)) => pipeline.get("plan"),
@@ -292,9 +302,7 @@ fn review_mode(store: &GitStore, base: &RevId) -> Result<DependencyReview, Unusa
     if !matches!(plan, Some(Value::Object(plan)) if plan.contains_key("approval")) {
         return Err(Unusable::new("config: pipeline.plan.approval is missing"));
     }
-    let loaded =
-        load_repo_config(text).map_err(|error| Unusable::new(format!("config: {error}")))?;
-    Ok(loaded.dependency_review())
+    Err(Unusable::new(format!("config: {error}")))
 }
 
 /// The sorted dependency paths the diff of the two trees reports, with their modes.

@@ -1,4 +1,4 @@
-//! The import configuration: the `tenets` section of `.mintswarm/config.yaml`.
+//! The import configuration: the `tenets` section of the factory definitions.
 //!
 //! What needs the imported packs themselves is checked elsewhere: an override that lowers a
 //! tenet's declared strength gives a reason, importing another repository's internal pack gives
@@ -100,7 +100,7 @@ pub struct Source {
     pub overrides: BTreeMap<Slug, Override>,
 }
 
-/// The `tenets` section of `.mintswarm/config.yaml`.
+/// The `tenets` section of the factory definitions.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(title = "Tenet settings")]

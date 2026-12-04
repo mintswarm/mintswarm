@@ -144,7 +144,7 @@ $defs:
 $id: "https://github.com/mintswarm/mintswarm/blob/master/api/schemas/tenets/v1/settings.schema.yaml"
 $schema: "https://json-schema.org/draft/2020-12/schema"
 additionalProperties: false
-description: "The `tenets` section of `.mintswarm/config.yaml`."
+description: "The `tenets` section of the factory definitions."
 properties:
   conventions:
     $ref: "#/$defs/Conventions"

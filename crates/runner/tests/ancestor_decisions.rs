@@ -45,6 +45,32 @@ const MARKER: &str = "<!-- mintswarm: steer -->";
 const REVERSAL: &str =
     "An approval stands until the plan changes, whatever happens to the issue after it.";
 
+/// The project setup file for the fixture's repository on `master`, with both locations at
+/// the definitions directory. It is written untracked, so no committed tree changes.
+fn setup() -> String {
+    let location = mintswarm_config::DEFINITIONS_DIR;
+    format!(
+        "project: widgets
+repositories:
+  - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: master }}
+trackers:
+  - {{ tracker_key: acme--widgets, repo: acme/widgets }}
+locations:
+  definitions: {{ repo: acme/widgets, ref: master, path: {location} }}
+  settings: {{ repo: acme/widgets, ref: master, path: {location} }}
+memories: {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}
+decision_tracker: acme--widgets
+"
+    )
+}
+
+/// Writes [`setup`] at the setup file's path under `repo`.
+fn write_setup(repo: &Path) {
+    let path = repo.join(mintswarm_config::SETUP_FILE);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, setup()).unwrap();
+}
+
 /// The components and pipeline blocks every config needs.
 const PIPELINE: &str = "components:
   runner:
@@ -419,6 +445,7 @@ impl Fixture {
         };
         fs::create_dir_all(fixture.repo()).unwrap();
         fixture.git(&["-c", "init.defaultBranch=master", "init", "-q"]);
+        write_setup(&fixture.repo());
         fixture.base = fixture.commit_config(config);
         let apps = fixture.home().join(".config/mintswarm");
         fs::create_dir_all(&apps).unwrap();

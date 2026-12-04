@@ -3,6 +3,8 @@
 //! plan-floor`, `tool plan-decision`, `tool decomposition-floor` and `tool landing-floor`), which
 //! take the path of the config's source document from it ([`config_source`]).
 //! The `base-config` step of ship and address takes its source document from [`single_source`].
+//! `tool pr-labels`, `tool ancestor-decisions` and `tool new-packages` take the loaded config, or
+//! the definitions location's config file when it does not load, from [`config_at`].
 //!
 //! The record comes from the setup file ([`SETUP_FILE`]) in the checkout, through
 //! [`load_project_setup`] and
@@ -30,6 +32,7 @@ use mintswarm_config::{
 };
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::project::{CodeRepository, Location, ProjectRecord};
+use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_rules::io_phrase::read_phrase;
 
 use super::tracker::runtime;
@@ -222,6 +225,58 @@ fn joined(path: &str, name: &str) -> String {
         name.to_owned()
     } else {
         format!("{path}/{name}")
+    }
+}
+
+/// The project config at a commit, or what a tool words its refusal from when it does not load.
+#[derive(Debug)]
+pub(crate) enum ConfigAt {
+    /// The project config loaded.
+    Loaded {
+        /// The project config, boxed since it is far larger than the other variant.
+        config: Box<ProjectConfig>,
+        /// The checkout's repository, whose view the tool reads.
+        repository: CodeRepository,
+    },
+    /// The loader refused the project config.
+    Unloaded {
+        /// The path of the definitions location's [`CONFIG_FILE`].
+        path: String,
+        /// That file's bytes at the commit, `None` when it is not there.
+        bytes: Option<Vec<u8>>,
+        /// The loader's refusal.
+        error: ProjectConfigError,
+    },
+}
+
+/// The project config at `commit` of the checkout whose work tree's top is `top`, read through
+/// `store`, with the checkout's repository; or, when the loader refuses it, the definitions
+/// location's [`CONFIG_FILE`] with its bytes at `commit` and the loader's error, so a tool words
+/// a config that does not load as it reads it.
+///
+/// Refused, as its message: a setup file that is missing or unusable, a checkout repository that
+/// cannot be found or no runtime, and a failed read of the config file.
+pub(crate) fn config_at(top: &Path, store: &GitStore, commit: &RevId) -> Result<ConfigAt, String> {
+    let record = record(top).map_err(|error| error.to_string())?;
+    match load_blocking(store, &record, commit) {
+        Ok(config) => {
+            let repository = checkout_repository(&record)?.clone();
+            Ok(ConfigAt::Loaded {
+                config: Box::new(config),
+                repository,
+            })
+        }
+        Err(LoadError::Setup(message)) => Err(message),
+        Err(LoadError::Config(error)) => {
+            let path = config_file_under(&record.definitions().path);
+            let bytes = store
+                .read_blob(commit, &RepoPath(path.as_bytes().to_vec()))
+                .map_err(|error| {
+                    tracing::warn!(error = %error, "the VCS failed");
+                    "the VCS failed".to_owned()
+                })?;
+            Ok(ConfigAt::Unloaded { path, bytes, error })
+        }
     }
 }
 

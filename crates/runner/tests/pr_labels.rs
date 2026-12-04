@@ -32,8 +32,27 @@ fn config(runner: &str) -> String {
     )
 }
 
-/// A repository on `master` with the config and one file per component, and a directory for
-/// the label files outside it.
+/// The project setup file for the fixture's repository on `master`, with both locations at
+/// the definitions directory.
+fn setup() -> String {
+    let location = mintswarm_config::DEFINITIONS_DIR;
+    format!(
+        "project: widgets
+repositories:
+  - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: master }}
+trackers:
+  - {{ tracker_key: acme--widgets, repo: acme/widgets }}
+locations:
+  definitions: {{ repo: acme/widgets, ref: master, path: {location} }}
+  settings: {{ repo: acme/widgets, ref: master, path: {location} }}
+memories: {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}
+decision_tracker: acme--widgets
+"
+    )
+}
+
+/// A repository on `master` with the config and one file per component, an untracked setup file
+/// that git excludes, and a directory for the label files outside it.
 struct Fixture {
     repo: TempDir,
     files: TempDir,
@@ -41,6 +60,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
+        Fixture::with(&[(".mintswarm/config.yaml", &config("runner"))])
+    }
+
+    /// A fixture whose base commit holds the config `documents`, each a path and its text,
+    /// beside the component files.
+    fn with(documents: &[(&str, &str)]) -> Fixture {
         let fixture = Fixture {
             repo: TempDir::new().expect("a temporary repository"),
             files: TempDir::new().expect("a temporary directory for the label files"),
@@ -52,7 +77,12 @@ impl Fixture {
             .status()
             .expect("git init runs");
         assert!(status.success(), "git init");
-        fixture.write(".mintswarm/config.yaml", &config("runner"));
+        let setup_file = mintswarm_config::SETUP_FILE;
+        fixture.write(".git/info/exclude", &format!("/{setup_file}\n"));
+        fixture.write(setup_file, &setup());
+        for (path, text) in documents {
+            fixture.write(path, text);
+        }
         fixture.write("crates/runner/a.rs", "runner\n");
         fixture.write("crates/cli/x.rs", "cli\n");
         fixture.write("web/a.ts", "web\n");
@@ -350,6 +380,38 @@ fn unresolvable_head_exits_2() {
     for head in ["0123456789abcdef0123456789abcdef01234567", "pr", short] {
         assert_unusable(&fixture.run(&base, &["--head", head]));
     }
+}
+
+#[test]
+fn components_in_the_tracker_mapping_give_the_same_labels() {
+    let components = "components:\n  \
+                        runner:\n    paths: [\"crates/runner/**\"]\n  \
+                        cli:\n    paths: [\"crates/cli/**\"]\n  \
+                        web:\n    paths: [\"web/**\"]\n";
+    let single = format!(
+        "tracker:\n  components: {{ source: labels, label: \"area/{{name}}\" }}\n\
+         {components}{PIPELINE}"
+    );
+    let single = Fixture::with(&[(".mintswarm/config.yaml", &single)]);
+    let split = Fixture::with(&[
+        (".mintswarm/definitions.yaml", "{}\n"),
+        (".mintswarm/repositories/acme--widgets.yaml", components),
+        (".mintswarm/settings.yaml", PIPELINE),
+        (
+            ".mintswarm/mappings/default.yaml",
+            "components: { source: labels, label: \"area/{name}\" }\n",
+        ),
+    ]);
+    let mut outputs = Vec::new();
+    for fixture in [&single, &split] {
+        let base = fixture.branch();
+        fixture.write("crates/runner/a.rs", "changed\n");
+        fixture.git(&["add", "crates/runner/a.rs"]);
+        fixture.commit("change the runner");
+        outputs.push(changes(&fixture.run(&base, &[])));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(names(&outputs[1], "add"), ["area/runner"]);
 }
 
 /// `tool glossary propose` reaches GitHub through `mintswarm-github`, and the dependency tools'

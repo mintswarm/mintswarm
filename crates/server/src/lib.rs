@@ -7,11 +7,14 @@
 //! prints alone on stdout. [`comment`] posts a body from a file as one comment as the keeper,
 //! which the `comment` subcommand does, printing the comment's URL. [`assign`] assigns an
 //! issue to its owner, or releases the plane's assignments, as the keeper, which the `assign`
-//! and `release` subcommands do.
+//! and `release` subcommands do. [`setup`] fills in a project setup file's settings location
+//! and writes the default repository settings documents, offline, which the `project setup
+//! settings` subcommand does.
 
 pub mod assign;
 pub mod check;
 pub mod comment;
 pub mod serve;
+pub mod setup;
 pub mod token;
 pub mod webhooks;

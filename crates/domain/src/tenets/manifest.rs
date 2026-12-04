@@ -31,8 +31,8 @@ pub struct ExportedPack {
 }
 
 /// `.mintswarm/tenets.yaml`, at that path in every tenet source: a git commit, or the root of
-/// an https archive. It is the export declaration; the `tenets` section of
-/// `.mintswarm/config.yaml` is the import configuration.
+/// an https archive. It is the export declaration; the `tenets` section of the factory
+/// definitions is the import configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(title = "Tenet manifest")]

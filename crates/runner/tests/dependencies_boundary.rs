@@ -1,7 +1,7 @@
 //! The dependency tools' boundary: only the dependency transport, `src/tool/dependencies/
 //! transport.rs`, may build an HTTP client, and no module of the tree names a process itself or
 //! a path under the dogfood tree; `new_packages.rs` reads git only through the runner's git
-//! store.
+//! store, directly or through the project setup helpers.
 //!
 //! The scan reads `src/tool/dependencies.rs` and every `.rs` file under `src/tool/dependencies/`.
 //! Its needle checks run on each file's raw text, comments included. Its path rules run on a
@@ -17,7 +17,8 @@
 //! allowed crate inherits is out of its reach, and the dependency review sees it as a change to
 //! the root `Cargo.toml`. So is a dependency that sets its own `[lib] name`. `new_packages.rs`,
 //! which reads lockfiles from git and writes a report, has its own further allowlist of crates, std
-//! modules and runner modules, none of them an HTTP client, and so do `archive.rs` and its tests,
+//! modules and runner modules (the argument parser, the atomic writer and the project setup
+//! helpers), none of them an HTTP client, and so do `archive.rs` and its tests,
 //! and so do the prefetch sources (`prefetch.rs`, `prefetch/registry.rs` and `prefetch/select.rs`),
 //! whose needles run on their raw text as every other file's do, and their tests; of `std::os`,
 //! these name only `std::os::unix::fs`. The screen sources (`screen.rs`, `screen/record.rs` and
@@ -99,8 +100,8 @@ const NEW_PACKAGES_CRATES: [&str; 4] = [
 const NEW_PACKAGES_STD_MODULES: [&str; 4] = ["ffi", "fs", "io", "path"];
 
 /// The further runner modules `new_packages.rs` may name: its argument parser, the atomic
-/// writer and the git store.
-const NEW_PACKAGES_MODULES: [&str; 2] = ["plan_args", "atomic_write"];
+/// writer and the project setup helpers, which load the project config through the git store.
+const NEW_PACKAGES_MODULES: [&str; 3] = ["plan_args", "atomic_write", "project_setup"];
 
 /// The further crates `archive.rs` may name: base64 and the digests for integrity, Unicode case
 /// and normalisation for path collisions, and gzip and tar for the archives. None is an HTTP
@@ -178,9 +179,15 @@ const SCREEN_TESTS_CRATES: [&str; 1] = ["tempfile"];
 /// symlinks and file modes, and nothing else of `std::os`.
 const SCREEN_TESTS_STD_PATHS: [&str; 1] = ["os::unix::fs"];
 
-/// The `crate::` paths outside `crate::tool::dependencies::` that `new_packages.rs` may name.
-const NEW_PACKAGES_CRATE_PATHS: [&str; 3] =
-    ["exec::git::", "tool::atomic_write", "tool::plan_args::"];
+/// The `crate::` paths outside `crate::tool::dependencies::` that `new_packages.rs` may name:
+/// the git store, the atomic writer, the argument parser and the project setup helpers, none of
+/// which builds an HTTP client or runs a process other than git.
+const NEW_PACKAGES_CRATE_PATHS: [&str; 4] = [
+    "exec::git::",
+    "tool::atomic_write",
+    "tool::plan_args::",
+    "tool::project_setup::",
+];
 
 /// The text no scanned file but the transport's tests may hold: a process, the dogfood tree, or
 /// source pulled in from outside the tree. The archive tests are checked on their comment- and

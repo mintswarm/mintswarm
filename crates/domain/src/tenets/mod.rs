@@ -5,7 +5,7 @@
 //! - [`Manifest`] is a repository's export declaration, `.mintswarm/tenets.yaml`.
 //! - [`Pack`] is a pack's own description, `pack.yaml`, with its parameters, tools and gates.
 //! - [`FrontMatter`] heads each tenet, `tenets/<slug>.md`.
-//! - [`Settings`] is the import configuration, the `tenets` section of `.mintswarm/config.yaml`.
+//! - [`Settings`] is the import configuration, the `tenets` section of the factory definitions.
 //! - [`Selection`] is what a stage renders its tenets for, and [`Profile`] the target system
 //!   and domains a repository declares for a component.
 //! - [`names`] holds the name types, each defined once by a grammar that gives both its schema
