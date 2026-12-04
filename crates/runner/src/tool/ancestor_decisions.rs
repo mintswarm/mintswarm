@@ -38,12 +38,12 @@
 //! `assemble --responses DIR --issue N --base COMMIT` first removes any stale output, before it
 //! reads its arguments, then reads, in this order: `request.json` in DIR, whose `issue` must be N
 //! and whose `ancestors` must be at most 10 distinct positive integers without N; the trusted
-//! authors, `tracker.ingest.trusted.authors` of `.mintswarm/config.yaml` at the base commit
-//! (none when the block is absent), through the typed config; and, per ancestor, nearest first,
-//! `issue-<a>.json`, `permission-<login>.json` of its owner when it is needed, `edited-<a>.json`
-//! when its body has a decision section, and its comment pages `comments-<a>.<K>.json`, numbered
-//! 1 to k, each but the last holding exactly 100 comments and the last fewer. Every response is
-//! strict JSON in UTF-8, and neither DIR nor a response may be a symbolic link.
+//! authors of the project config's intake trust at the base commit (none when the block is
+//! absent); and, per ancestor, nearest first, `issue-<a>.json`, `permission-<login>.json` of its
+//! owner when it is needed, `edited-<a>.json` when its body has a decision section, and its
+//! comment pages `comments-<a>.<K>.json`, numbered 1 to k, each but the last holding exactly 100
+//! comments and the last fewer. Every response is strict JSON in UTF-8, and neither DIR nor a
+//! response may be a symbolic link.
 //!
 //! An ancestor's owner is the nearest person, from that ancestor up the chain, who filed one: a
 //! user that is not of type `Bot` and whose login does not end in `[bot]`. The owner is trusted
@@ -85,12 +85,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mintswarm_config::load_repo_config;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::records::Json;
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_domain::tracker::Login;
-use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_github::{AppConfig, GitHubReads, ReadError, Token};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::json::{self, Style};
@@ -101,7 +99,7 @@ use super::atomic_write;
 use super::changed::{failure, setup_error};
 use super::msw_vcs::checked_base;
 use super::plan_args::{self, Spec};
-use super::pr_labels::CONFIG;
+use super::project_setup::{ConfigAt, config_at};
 use super::run_gates::Env;
 use super::tracker::{read_token, reads, runtime, split_repo};
 use crate::exec::git::{GitError, GitStore};
@@ -651,7 +649,7 @@ fn is_page(text: &str) -> bool {
 
 // --- trust --------------------------------------------------------------------
 
-/// `tracker.ingest.trusted.authors` at the base commit, in lower case.
+/// The trusted authors of the project config's intake trust at the base commit, in lower case.
 fn trusted_authors(cwd: &Path, base: &str) -> Result<HashSet<String>> {
     let checkout = match GitStore::open_checkout(cwd) {
         Ok(checkout) => checkout,
@@ -660,20 +658,21 @@ fn trusted_authors(cwd: &Path, base: &str) -> Result<HashSet<String>> {
     };
     let store = checkout.store;
     let base = checked_base(&store, base).map_err(|setup| setup_error(&setup, "--base"))?;
-    let bytes = store
-        .read_blob(&base, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(|error| failure(&error))?
-        .ok_or_else(|| unusable(format!("no {CONFIG} at the base")))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| unusable(format!("{CONFIG} at the base is not UTF-8")))?;
-    let config = load_repo_config(&text)
-        .map_err(|error| unusable(format!("{CONFIG} at the base: {error}")))?;
-    Ok(config
-        .trust()
-        .authors
-        .iter()
-        .map(|login| lower(&login.0))
-        .collect())
+    match config_at(&checkout.top, &store, &base).map_err(unusable)? {
+        ConfigAt::Loaded { config, .. } => Ok(config
+            .intake_trust()
+            .authors
+            .iter()
+            .map(|login| lower(&login.0))
+            .collect()),
+        ConfigAt::Unloaded { path, bytes, error } => {
+            let bytes = bytes.ok_or_else(|| unusable(format!("no {path} at the base")))?;
+            if String::from_utf8(bytes).is_err() {
+                return Err(unusable(format!("{path} at the base is not UTF-8")));
+            }
+            Err(unusable(format!("{path} at the base: {error}")))
+        }
+    }
 }
 
 /// `user`'s login when a person: not of type `Bot` and no login ending in `[bot]`.

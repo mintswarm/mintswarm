@@ -1,11 +1,13 @@
 //! `mintswarm-runner tool pr-labels`: the label changes [`mintswarm_rules::pr_labels`] decides
 //! for a PR, from git alone.
 //!
-//! It opens the working directory's repository as [`super::msw_vcs`] does, reads
-//! `.mintswarm/config.yaml` at the base commit, never from the worktree, and takes the changed
-//! paths from the diff between the merge base of base and head, and head. The base is a full commit
-//! id; the head is `HEAD`, the default, or a full commit id, and nothing else, such as a branch
-//! name or a short id, is resolved. The changed paths are those [`super::changed`] gives: both
+//! It opens the working directory's repository as [`super::msw_vcs`] does, and reads the project
+//! config at the base commit, never from the worktree, through the project setup helpers: the
+//! rule takes the checkout repository's view, whose `tracker` holds its tracker's mapping. When
+//! the project config does not load, the definitions location's config file at the base is
+//! worded as the rule words it. It takes the changed paths from the diff between the merge base
+//! of base and head, and head. The base is a full commit id; the head is `HEAD`, the default, or
+//! a full commit id, and nothing else, such as a branch name or a short id, is resolved. The changed paths are those [`super::changed`] gives: both
 //! paths of a rename, the new path of a copy and every deleted path. The PR's labels and the
 //! repository's labels come from two files holding GitHub's arrays of label objects, of which only
 //! `name` is read.
@@ -18,7 +20,6 @@ use std::io::Write;
 use std::path::Path;
 
 use mintswarm_domain::records::{Band, Json};
-use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::json;
 use mintswarm_rules::plan_decision::envelope::BANDS;
@@ -27,14 +28,12 @@ use mintswarm_rules::pr_labels;
 use super::changed::{self, failure, setup_error};
 use super::msw_vcs::{JobScope, checked_base};
 use super::plan_args::{self, Spec};
+use super::project_setup::{ConfigAt, checkout_view, config_at};
 use crate::exec::git::{GitError, GitStore};
 
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool pr-labels --base COMMIT --pr-labels PATH \
                          --repo-labels PATH [--head COMMIT] [--band BAND]";
-
-/// The config the rule reads, relative to the top of the repository.
-pub const CONFIG: &str = ".mintswarm/config.yaml";
 
 /// The arguments.
 const SPEC: Spec = Spec {
@@ -90,11 +89,18 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
     };
     let scope = JobScope::new(store, base, head).map_err(|setup| setup_error(&setup, ""))?;
 
-    let config = store
-        .read_blob(&scope.base, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(|error| failure(&error))?
-        .ok_or_else(|| Unusable::new(format!("no {CONFIG} at the base")))?;
-    let view = pr_labels::view(CONFIG, &config)?;
+    let view = match config_at(&checkout.top, store, &scope.base).map_err(Unusable::new)? {
+        ConfigAt::Loaded { config, repository } => pr_labels::view_of(
+            checkout_view(&config, &repository)
+                .map_err(Unusable::new)?
+                .config(),
+        )?,
+        ConfigAt::Unloaded { path, bytes, error } => {
+            let bytes = bytes.ok_or_else(|| Unusable::new(format!("no {path} at the base")))?;
+            pr_labels::view(&path, &bytes)?;
+            return Err(Unusable::new(format!("config: {error}")));
+        }
+    };
 
     let paths = changed::paths(store, &scope)?;
 

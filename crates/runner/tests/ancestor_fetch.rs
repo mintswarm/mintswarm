@@ -795,6 +795,32 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// The repository config assemble reads at the base: `zmij` a trusted author.
+/// The project setup file for the fixture's repository on `master`, with both locations at
+/// the definitions directory. It is written untracked, so no committed tree changes.
+fn setup() -> String {
+    let location = mintswarm_config::DEFINITIONS_DIR;
+    format!(
+        "project: widgets
+repositories:
+  - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: master }}
+trackers:
+  - {{ tracker_key: acme--widgets, repo: acme/widgets }}
+locations:
+  definitions: {{ repo: acme/widgets, ref: master, path: {location} }}
+  settings: {{ repo: acme/widgets, ref: master, path: {location} }}
+memories: {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}
+decision_tracker: acme--widgets
+"
+    )
+}
+
+/// Writes [`setup`] at the setup file's path under `repo`.
+fn write_setup(repo: &Path) {
+    let path = repo.join(mintswarm_config::SETUP_FILE);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, setup()).unwrap();
+}
+
 const CONFIG: &str = "tracker:
   ingest:
     trusted:
@@ -831,6 +857,7 @@ async fn assemble_reads_what_fetch_saves() {
     let fixture = Fixture::new().await;
     let cwd = fixture.cwd();
     git(&cwd, &["-c", "init.defaultBranch=master", "init", "-q"]);
+    write_setup(&cwd);
     let config = cwd.join(".mintswarm/config.yaml");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(&config, CONFIG).unwrap();
