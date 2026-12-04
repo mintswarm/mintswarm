@@ -45,7 +45,7 @@ The journal is where every writer appends its facts, and this section is the spe
 
 Each fact has one writer, so no event is recorded twice under different ids; a writer that runs again derives the same ids. A writer records its facts after the tracker writes they describe, every call runs even when one fails, and a fact not recorded is reported, never undoing the write: the Rust tools exit 1 or 2 with a line naming the write, the dogfood scripts exit 3, and the session skills refuse `fact-not-recorded` after their last tracker write.
 
-- **The session:** `stage_run_started` at each dispatch, with the agent's id as the run id, and `tool fact end` on its return; `confidence_scored` from each judge's result; `picked_up` at an item's first dispatch; `intervention` when it relays a steer or overrules an assumption; `regression_linked` at triage; a question round's `decision_requested` (`--kind question_round`) and its `decision_taken` (`--verdict answered`); any other decision given in the session, `round_cap` answers included, before acting on it; and the root of a `Refs` issue when it closes after its external steps.
+- **The session:** `stage_run_started` at each dispatch, with the agent's id as the run id, and `tool fact end` on its return; `confidence_scored` from each judge's result; `picked_up` at an item's first dispatch; `intervention` when it relays a steer, overrules an assumption or relays a human review; `regression_linked` at triage; a question round's `decision_requested` (`--kind question_round`) with the `wait_started` it opens, and on the answer its `decision_taken` (`--verdict answered`) with the `human` `wait` span from the question round to the answer; any other decision given in the session, `round_cap` answers included, before acting on it; and the root of a `Refs` issue when it closes after its external steps.
 - **`tool field state set`:** `state_changed`, from the value it replaced to the value written, when the write changed the state.
 - **`tool pr open` and `tool ship`:** `pr_opened`, authored by the factory, for the issue the PR is for.
 - **`tool fact request`, `decision` and `root`:** the writers the scripts call. `request` writes `decision_requested` and the `wait_started` it opens; `decision` writes `decision_taken`, with the judge's latest `confidence_scored` for a plan, decomposition or landing approval, and the human `wait` span from the request; `root` writes the item's root span, with a parent link. A decision with no started run goes on a placeholder run, `unrecorded-<stage>`, with the gap `run_unrecorded`, and one with no recorded request carries the gap `request_unrecorded`.
@@ -58,7 +58,7 @@ Each fact has one writer, so no event is recorded twice under different ids; a w
 - **`record-approval.sh`:** the `decision_taken` of a bare `approve` comment on a plan, and of every design or decomposition approval comment, with the root of a decomposed issue (`decomposed`).
 - **`judged-decomposition.sh`:** the decomposition's `decision_requested`, its `decision_taken` by a delegated actor and the decomposed root, ending at the decision.
 - **`file-children.py`:** `link_changed` for each sub-issue and each blocked-by dependency it adds.
-- **`msw-state.py set` and `push.sh`:** nothing; the state changes and PRs they once led to are recorded by the Rust tools, `tool field state set` and `tool pr open` or `tool ship`.
+- **`msw-state.py set` and `push.sh`:** nothing; `tool field state set` and `tool pr open` or `tool ship` record those facts.
 
 ## Provenance
 
