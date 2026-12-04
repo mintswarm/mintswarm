@@ -400,9 +400,9 @@ pipeline:
         crates: [mintswarm-server]
         paths: [".mintswarm/config.yaml", ".mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json", "docs/architecture/authentication.md", "docs/architecture/metrics.md", "api/schemas/runner/v1/stage_result.schema.json", "api/schemas/runner/v1/frontmatter/**"]
       - name: gate-paths
-        command: "cargo build --locked -p mintswarm-runner && build/target/debug/mintswarm-runner tool gate-paths --config .mintswarm/config.yaml"
+        command: "cargo build --locked -p mintswarm-runner && build/target/debug/mintswarm-runner tool gate-paths --setup .mintswarm/dogfood/project-setup.yaml --location .mintswarm"
         crates: [mintswarm-runner]
-        paths: ["**/*.py", "**/*.sh", "crates/**", "xtask/**", ".mintswarm/dogfood/**", ".mintswarm/config.yaml"]
+        paths: ["**/*.py", "**/*.sh", "crates/**", "xtask/**", ".mintswarm/dogfood/**", ".mintswarm/**"]
       - name: run-gates-selftest
         command: "python3 .mintswarm/dogfood/run-gates-selftest.py"
         paths: [".mintswarm/dogfood/run-gates-selftest.py", ".mintswarm/dogfood/run-gates.py"]
