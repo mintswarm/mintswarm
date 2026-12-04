@@ -44,6 +44,32 @@ const PNPM_HEAD: &str = "lockfileVersion: '9.0'\n\
     importers:\n  .:\n    dependencies:\n      left-pad:\n        specifier: ^1.0.0\n        version: 1.3.0\n\
     packages:\n  left-pad@1.3.0:\n    resolution: { integrity: \"sha512-\u{e9}\" }\n";
 
+/// The project setup file for the fixture's repository on `master`, with both locations at
+/// the definitions directory. It is written untracked, so no committed tree changes.
+fn setup() -> String {
+    let location = mintswarm_config::DEFINITIONS_DIR;
+    format!(
+        "project: widgets
+repositories:
+  - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: master }}
+trackers:
+  - {{ tracker_key: acme--widgets, repo: acme/widgets }}
+locations:
+  definitions: {{ repo: acme/widgets, ref: master, path: {location} }}
+  settings: {{ repo: acme/widgets, ref: master, path: {location} }}
+memories: {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}
+decision_tracker: acme--widgets
+"
+    )
+}
+
+/// Writes [`setup`] at the setup file's path under `repo`.
+fn write_setup(repo: &Path) {
+    let path = repo.join(mintswarm_config::SETUP_FILE);
+    fs::create_dir_all(path.parent().expect("a parent")).expect("the setup directory");
+    fs::write(path, setup()).expect("the setup file");
+}
+
 /// A temporary repository, its `HOME`, and a place for outputs.
 struct Fixture {
     dir: TempDir,
@@ -61,6 +87,7 @@ impl Fixture {
             counter: std::cell::Cell::new(0),
         };
         fixture.git(&["init", "-q", "-b", "master"], b"");
+        write_setup(&fixture.repo());
         fixture
     }
 

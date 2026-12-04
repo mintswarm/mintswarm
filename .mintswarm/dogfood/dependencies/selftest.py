@@ -226,6 +226,22 @@ PNPM_EXPECTED = [
 ]
 
 
+# The project setup file for the sandbox's repository on `master`, with both locations at
+# `.mintswarm`.
+PROJECT_SETUP = """\
+project: widgets
+repositories:
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: master }
+trackers:
+  - { tracker_key: acme--widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: master, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: master, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: acme--widgets
+"""
+
+
 class Sandbox:
     def __init__(self, tmp: Path):
         self.tmp = tmp
@@ -251,6 +267,11 @@ class Sandbox:
         self.env = env
         self.counter = 0
         self.git("init", "-q", "-b", "master")
+        # An untracked project setup file, so the Rust tool loads the project config; the
+        # Python script ignores it.
+        setup = self.repo / ".mintswarm" / "dogfood" / "project-setup.yaml"
+        setup.parent.mkdir(parents=True)
+        setup.write_text(PROJECT_SETUP)
 
     def raw(self, *args: str, data: bytes = None, env: dict = None) -> bytes:
         proc = subprocess.run(["git", *args], cwd=self.repo, env=env or self.env, input=data, capture_output=True)
