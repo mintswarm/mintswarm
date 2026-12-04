@@ -902,35 +902,46 @@ pub struct PinSetup<H> {
     pub projects: Vec<ProjectRecord>,
 }
 
+/// What the plane executor's handlers need beside the job queue and its settings: the status
+/// page client of `github_status_poll`, the setup of `reconcile` and the setup of `pin`.
+#[derive(Debug)]
+pub struct HandlerSetup<R, H> {
+    /// The client `github_status_poll` reads GitHub's status page with.
+    pub status_page: StatusPageClient,
+    /// The setup of the `reconcile` handler.
+    pub reconcile: ReconcileSetup<R>,
+    /// The setup of the `pin` handler.
+    pub pins: PinSetup<H>,
+}
+
 /// Spawns the task that waits for `open`, the job queue, and then runs the instance's
 /// [`PlaneExecutor`] with the `prune_attempts` handler, the `prune_job_log` handler, which folds
-/// the job log's old attempts in the queue's database, the `prune_runners` handler, which
-/// removes the runners offline for more than 14 days, the `github_status_poll` handler, which
-/// reads the status page with `status_page` into the queue's database every
-/// `github_status.interval`, the `replan` stub handler, when `reconcile.reads` is set, the
-/// `reconcile` handler over the queue's database, and, when `pins.host` is set, the `pin` handler,
-/// which reads through that host and keeps its pins, blobs and job-log events in the queue's
-/// database. It plans the four repeating jobs, and uses the default retry settings and the default
-/// timings, listening on `database`. Without reads `reconcile` is not registered, and without a
-/// host `pin` is not, so their jobs wait untaken and burn no attempt. Beside it, it runs the
-/// instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
+/// the job log's old attempts in the queue's database, the `prune_runners` handler, which removes
+/// the runners offline for more than 14 days, the `github_status_poll` handler, which reads the
+/// status page with `handlers.status_page` into the queue's database every
+/// `github_status.interval`, the `replan` stub handler, when `handlers.reconcile.reads` is set, the
+/// `reconcile` handler over the queue's database, and, when `handlers.pins.host` is set, the `pin`
+/// handler, which reads through that host and keeps its pins, blobs and job-log events in the
+/// queue's database. It plans the four repeating jobs, and uses the default retry settings and the
+/// default timings, listening on `database`. Without reads `reconcile` is not registered, and
+/// without a host `pin` is not, so their jobs wait untaken and burn no attempt. Beside it, it runs
+/// the instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
 /// `queue.assignment_timeout`, the default timings' lease as the liveness window and the default
 /// retry settings. Dropping the returned set aborts the task and, with it, the executor and the
 /// assigner.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each is the setting or setup of one part the task runs"
-)]
 pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
     open: impl Future<Output = PgJobQueue> + Send + 'static,
     database: plane::Config,
     github_status: GithubStatusSettings,
     queue_settings: QueueSettings,
-    status_page: StatusPageClient,
-    reconcile: ReconcileSetup<R>,
-    pins: PinSetup<H>,
+    handlers: HandlerSetup<R, H>,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> JoinSet<()> {
+    let HandlerSetup {
+        status_page,
+        reconcile,
+        pins,
+    } = handlers;
     let report = Arc::new(report);
     let mut task = JoinSet::new();
     task.spawn(async move {
@@ -1134,9 +1145,11 @@ pub async fn run(
         database.clone(),
         config.github_status.clone(),
         config.queue.clone(),
-        status_page,
-        reconcile,
-        pins,
+        HandlerSetup {
+            status_page,
+            reconcile,
+            pins,
+        },
         write_report,
     );
     let mut host = tokio::spawn(host_when_open(
