@@ -9,6 +9,7 @@ A project's work lives on its trackers. Each tracker has a role, tracking or sou
 - [`crates/config/src/trust.rs`](../../crates/config/src/trust.rs): `IntakeTrust` and `TrustPermission`, the permission rule, `Action::home`, and `RoleActionTable`, the actions naming App roles, beside the legacy `Trust` and `ActionTable`.
 - [`crates/config/src/project_config.rs`](../../crates/config/src/project_config.rs): `load_project_config` and `load_tracker_mapping`, which read the mappings, `trust.yaml` and the repository settings documents at the settings location.
 - [`crates/config/src/mapping.rs`](../../crates/config/src/mapping.rs): `TrackerMapping`, the typed mapping sections: the state in either form as one `StateSettings`, the short title, the verdicts and the fields with each field's mode.
+- [`crates/server/src/setup.rs`](../../crates/server/src/setup.rs): `mintswarm-server project setup settings`, the setup step that proposes the settings location and writes the default repository settings documents.
 - `RepoView`, in `project_config.rs`: each code repository's view of the loaded config.
 - [`crates/runner/src/exec/git/location.rs`](../../crates/runner/src/exec/git/location.rs): `GitLocationReader`, the runner's location reader over its git store, and [`crates/runner/src/tool/field.rs`](../../crates/runner/src/tool/field.rs): `tool field`, which reads its tracker's mapping through it.
 - [`crates/config/src/state.rs`](../../crates/config/src/state.rs): the state section of a mapping, `StateSection`.
@@ -76,6 +77,8 @@ A row names `people` and `apps`, both required. `people` is `issue_owner`, `code
 ## The settings location
 
 The settings documents, the mappings among them, are read at the project's settings location (see [The record](projects.md#the-record)). By default it is the settings branch. A project may instead choose its main branch for its factory definitions and keep its settings there, also when that branch is its work branch. Settings on a work branch are discouraged, never refused: a fork's work branch would carry them upstream with every pull request. Advising against it in setup and `check` is planned. This project keeps its definitions and settings on its work branch, `master`.
+
+Setup proposes the settings location in a project setup file that names none, with `mintswarm-server project setup settings`: the settings branch, `mintswarm-settings`, at the root of the definitions repository, or the definitions location when the project chose its main branch for its definitions. It never refuses a work branch. It writes a default `repository-settings/<repo-key>.yaml` for each code repository that has none, with `approve_pr` trusted to the code owners and `merge` to the keeper, and never overwrites one. It sends no request and commits nothing. Requiring a repository settings document for each code repository in record validation is planned.
 
 ## Reading
 

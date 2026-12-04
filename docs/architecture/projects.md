@@ -31,7 +31,7 @@ The role is optional on installations for now, and making it required is planned
 
 ### The setup file
 
-The project setup file, `.mintswarm/dogfood/project-setup.yaml` while mintswarm is dogfooded, stands in for a project's record and has two readers, `load_project_setup` and `.mintswarm/dogfood/project-setup.py`, held to one case table. Its tracker entries take `role` (`tracking` when absent), `mapping` (`default` when absent) and `target`. It may omit `locations.settings`, which setup proposes later, and it then loads as a `ProjectDraft` that makes no record.
+The project setup file, `.mintswarm/dogfood/project-setup.yaml` while mintswarm is dogfooded, stands in for a project's record and has two readers, `load_project_setup` and `.mintswarm/dogfood/project-setup.py`, held to one case table. Its tracker entries take `role` (`tracking` when absent), `mapping` (`default` when absent) and `target`. It may omit `locations.settings`, which the setup step `mintswarm-server project setup settings` fills in, and it then loads as a `ProjectDraft` that makes no record.
 
 ## The tables
 
