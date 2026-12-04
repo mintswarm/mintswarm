@@ -1001,6 +1001,9 @@ impl JobQueue for PgJobQueue {
         .await
     }
 
+    /// Takes as the trait says. A take for a runner first locks the runner's row `FOR SHARE`,
+    /// after the queue's lock, and takes nothing, giving an empty list, for a revoked runner, as
+    /// [`PgJobQueue::take_unless_revoked`] does.
     async fn take(
         &self,
         filter: TakeFilter,
