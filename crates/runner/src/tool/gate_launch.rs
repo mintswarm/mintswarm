@@ -19,11 +19,11 @@
 //! environment applied to them, never to the tool's own process.
 //!
 //! When the merge base has no `gate-select.sh`, or its `--protocol` fails, prints anything but a
-//! list of numbers, or lists neither 1 nor 2, the tool prints the fallback: the tree's config,
-//! the checkout repository's view of the project config at the tree as
-//! [`super::gate_select`] reads it, selected by [`gate_select`] in [`Mode::Fallback`], or [`Mode::All`]
-//! with `--all`, with nothing declared at the merge base, so every gate runs over the whole
-//! workspace and no unit has a key. The `selection` block's `cache` names the reason.
+//! list of numbers, or lists neither 1 nor 2, the tool prints the fallback: the tree's config, the
+//! checkout repository's view of the project config at the tree as [`super::gate_select`] reads it,
+//! selected by [`gate_select`] in [`Mode::Fallback`], or [`Mode::All`] with `--all`, with nothing
+//! declared at the merge base, so every gate runs over the whole workspace and no unit has a key.
+//! The `selection` block's `cache` names the reason.
 //!
 //! `--checkout DIR`, which `runner-at-base.sh --checkout` appends, is accepted once and ignored:
 //! the tool reads the merge base only from git objects, and the copied `gate-select.sh` passes

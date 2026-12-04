@@ -6,7 +6,9 @@
 //! whose path is the one it was given. Any other location is refused with
 //! [`RepoReadError::OutOfRepository`] before the disk is read. A file that is a symbolic link, a
 //! directory or anything else that is not a regular file is refused with
-//! [`RepoReadError::Transport`] without being followed, so a read never leaves the tree.
+//! [`RepoReadError::Transport`] without being followed, and so is a file whose directory,
+//! symbolic links followed, resolves outside the location directory, so a read never leaves the
+//! location.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -21,6 +23,8 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_domain::project::{CodeRepository, Location};
 use mintswarm_domain::vcs::RepoPath;
 use mintswarm_rules::io_phrase::read_phrase;
+
+use super::in_tree;
 
 /// Reads one in-tree location of a code repository from the working tree whose top is `top`.
 pub(crate) struct WorkingTreeReader<'a> {
@@ -42,12 +46,38 @@ impl<'a> WorkingTreeReader<'a> {
 
     /// Whether this reader serves `location`: in the repository's tree, at its path.
     fn serves(&self, location: &Location) -> bool {
-        location.host == self.repository.host
-            && location
-                .repository
-                .eq_ignore_ascii_case(&self.repository.repository)
-            && location.git_ref == self.repository.setup.work_branch
-            && location.path == self.location
+        in_tree(location, self.repository) && location.path == self.location
+    }
+
+    /// Whether the directory that holds `file`, shown as `shown`, resolves, symbolic links
+    /// followed, to a directory under the location directory in the top; `false` when either is
+    /// not there. A directory that resolves elsewhere is refused with
+    /// [`RepoReadError::Transport`], naming the file.
+    fn inside_location(&self, file: &Path, shown: &str) -> Result<bool, RepoReadError> {
+        let resolve = |path: &Path| match path.canonicalize() {
+            Ok(path) => Ok(Some(path)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(RepoReadError::Transport(format!(
+                "cannot read {shown}: {}",
+                read_phrase(error.kind())
+            ))),
+        };
+        let Some(root) = resolve(&self.top.join(self.location))? else {
+            return Ok(false);
+        };
+        let Some(parent) = file.parent() else {
+            return Ok(false);
+        };
+        let Some(parent) = resolve(parent)? else {
+            return Ok(false);
+        };
+        if parent.starts_with(&root) {
+            Ok(true)
+        } else {
+            Err(RepoReadError::Transport(format!(
+                "the directory of {shown} in the working tree resolves outside the location"
+            )))
+        }
     }
 
     fn read_now(
@@ -66,6 +96,9 @@ impl<'a> WorkingTreeReader<'a> {
                 read_phrase(error.kind())
             ))
         };
+        if !self.inside_location(&file, &shown)? {
+            return Ok(None);
+        }
         let metadata = match fs::symlink_metadata(&file) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -199,6 +232,32 @@ mod tests {
             "factory/settings.yaml",
         );
         assert!(matches!(read, Err(RepoReadError::Transport(_))), "{read:?}");
+    }
+
+    #[test]
+    fn a_linked_directory_out_of_the_top_is_refused_unread() {
+        let top = tree();
+        let outside = tempfile::tempdir().expect("a temporary directory");
+        fs::write(outside.path().join("acme--widgets.yaml"), "gates: {}\n").expect("a target");
+        std::os::unix::fs::symlink(outside.path(), top.path().join("factory/repositories"))
+            .expect("a symbolic link");
+        let read = read(
+            top.path(),
+            &location("acme/widgets", "factory"),
+            "factory/repositories/acme--widgets.yaml",
+        );
+        assert!(matches!(read, Err(RepoReadError::Transport(_))), "{read:?}");
+    }
+
+    #[test]
+    fn a_file_in_a_missing_directory_is_none() {
+        let top = tree();
+        let read = read(
+            top.path(),
+            &location("acme/widgets", "factory"),
+            "factory/mappings/github.yaml",
+        );
+        assert_eq!(read, Ok(None));
     }
 
     #[test]

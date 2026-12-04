@@ -1,18 +1,17 @@
 //! `mintswarm-runner tool readiness --ref REF [--json PATH] [--run-gates]`, the port of
 //! `.mintswarm/dogfood/readiness/check.py`.
 //!
-//! It reports, at the commit REF resolves to in the working directory's repository, which
-//! pipeline features the repository is missing, as the signals of
-//! [`mintswarm_rules::readiness`]. The commit is read through git alone, with the neutral git
-//! environment of [`GitStore`]: the file list with `ls-tree`, blobs with `cat-file`, and the
-//! config parsed with [`parse_yaml`], section by section, never with the strict loader. The
-//! config's path is [`CONFIG_FILE`](mintswarm_config::CONFIG_FILE) under the definitions location's path of the setup file in
-//! the checkout, or under [`DEFINITIONS_DIR`] when the checkout holds no setup file; the setup
-//! file is the one file read from the working tree, and a setup file that is unusable, or whose
-//! definitions are out of the tree, is unusable input. No script under `.mintswarm/dogfood/`
-//! and no `yq` is run: agents-drift
-//! renders with [`render_agents`]'s renderer over a temporary copy of the commit's stage sources
-//! and agents.
+//! It reports, at the commit REF resolves to in the working directory's repository, which pipeline
+//! features the repository is missing, as the signals of [`mintswarm_rules::readiness`]. The commit
+//! is read through git alone, with the neutral git environment of [`GitStore`]: the file list with
+//! `ls-tree`, blobs with `cat-file`, and the config parsed with [`parse_yaml`], section by section,
+//! never with the strict loader. The config's path is
+//! [`CONFIG_FILE`](mintswarm_config::CONFIG_FILE) under the definitions location's path of the
+//! setup file in the checkout, or under [`DEFINITIONS_DIR`] when the checkout holds no setup file;
+//! the setup file is the one file read from the working tree, and a setup file that is unusable, or
+//! whose definitions are out of the tree, is unusable input. No script under `.mintswarm/dogfood/`
+//! and no `yq` is run: agents-drift renders with [`render_agents`]'s renderer over a temporary copy
+//! of the commit's stage sources and agents.
 //!
 //! `--ref` is required, `--json` and `--run-gates` optional; each is given at most once. Anything
 //! else, an empty value, a value that is an argument name or a REF starting with `-` is unusable
@@ -261,8 +260,8 @@ fn readiness(argv: &[OsString], cwd: &Path) -> Result<(Verdict, String), Unusabl
 
 /// The config's path, from the setup file in the checkout whose top is `top`:
 /// [`CONFIG_FILE`](mintswarm_config::CONFIG_FILE) under its definitions location's path, or under
-/// [`DEFINITIONS_DIR`] when the checkout holds no setup file; a setup file that is unusable, or whose definitions are out of the tree, is
-/// unusable.
+/// [`DEFINITIONS_DIR`] when the checkout holds no setup file; a setup file that is unusable, or
+/// whose definitions are out of the tree, is unusable.
 fn config_path(top: &Path) -> Result<String, Unusable> {
     match record(top) {
         Ok(record) => {

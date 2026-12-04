@@ -10,10 +10,9 @@
 //!    `crate_inputs` of every member in the merge-base forward closure of its crates;
 //! 3. the merge base's `pipeline.gates.run_all`.
 //!
-//! A source document of the config, one of the tree's [`Gates::sources`], is kept only when
-//! source 1 matches it, so the config enters a key only through an explicit `paths` declaration
-//! (N8). Blob ids are git's content hashes; no modification time is
-//! read.
+//! A source document of the config, one of the tree's [`Gates::sources`], is kept only when source
+//! 1 matches it, so the config enters a key only through an explicit `paths` declaration (N8). Blob
+//! ids are git's content hashes; no modification time is read.
 //!
 //! A unit has no key when:
 //!

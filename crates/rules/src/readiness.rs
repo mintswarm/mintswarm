@@ -2,12 +2,12 @@
 //! part of `.mintswarm/dogfood/readiness/check.py`.
 //!
 //! [`evaluate`] gives the 24 static signals of [`SIGNALS`], in order, over a [`Tree`] built from
-//! the commit's file list, the config as the [`Value`] `mintswarm_config::parse_yaml` gives, and
-//! a [`Reads`] the caller implements for blob bytes, the tools on `PATH` and the agents-drift
-//! render. A signal marked as reading the config fails with `no <config path> at <commit>`
-//! ([`no_config`]) when the commit has none, the config path being the caller's. The config is never put through the strict loader: the
-//! five signals that delegate to a section check call `mintswarm_config`'s public section checks,
-//! so a malformed section fails only the signals that read it.
+//! the commit's file list, the config as the [`Value`] `mintswarm_config::parse_yaml` gives, and a
+//! [`Reads`] the caller implements for blob bytes, the tools on `PATH` and the agents-drift render.
+//! A signal marked as reading the config fails with `no <config path> at <commit>` ([`no_config`])
+//! when the commit has none, the config path being the caller's. The config is never put through
+//! the strict loader: the five signals that delegate to a section check call `mintswarm_config`'s
+//! public section checks, so a malformed section fails only the signals that read it.
 //!
 //! - [`grammar`]: the gate-command reader, an allow-list grammar over a command's raw text;
 //! - [`signals`]: the signals themselves.

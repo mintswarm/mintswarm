@@ -25,7 +25,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
-use mintswarm_domain::project::{CodeRepository, Location, ProjectRecord};
+use mintswarm_domain::project::{CodeRepository, ProjectRecord};
 use mintswarm_domain::vcs::{RepoPath, Vcs};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::gate_paths::{self, Inputs};
@@ -36,8 +36,8 @@ use super::changed::failure;
 use super::check::file_flags;
 use super::gate_select::{checkout, unloadable};
 use super::project_setup::{
-    SetupError, WorkingTreeReader, checkout_repository, load_blocking_with, record_from,
-    source_paths,
+    SetupError, WorkingTreeReader, checkout_repository, checkout_view, in_tree, load_blocking_with,
+    record_from, source_paths,
 };
 use crate::exec::git::{GitError, GitStore};
 
@@ -95,17 +95,12 @@ fn report(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         Err(error) => return Err(Unusable::new(error.to_string())),
     };
     let repository = checkout_repository(&record).map_err(Unusable::new)?;
-    let location = in_tree(&checkout.top, &location)?;
+    let location = relative_to_top(&checkout.top, &location)?;
     check_locations(&record, repository, &location)?;
     let reader = WorkingTreeReader::new(&checkout.top, repository, &location);
     let config = load_blocking_with(&reader, &record, &head)
         .map_err(|error| unloadable("the working tree", &record, error))?;
-    let view = config.view(&repository.repo_key).ok_or_else(|| {
-        Unusable::new(format!(
-            "the project config has no view of {}",
-            repository.repo_key
-        ))
-    })?;
+    let view = checkout_view(&config, repository).map_err(Unusable::new)?;
     let sources = source_paths(view.sources());
 
     let files: Vec<String> = store
@@ -144,7 +139,7 @@ fn report(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
 
 /// The directory `dir` as a path from the top of the worktree `top`, `/`-separated and empty for
 /// the top itself; refused when it cannot be resolved or is outside the top.
-fn in_tree(top: &Path, dir: &Path) -> Result<String, Unusable> {
+fn relative_to_top(top: &Path, dir: &Path) -> Result<String, Unusable> {
     let shown = dir.display();
     let resolve = |path: &Path| {
         path.canonicalize().map_err(|error| {
@@ -183,7 +178,7 @@ fn check_locations(
         ("settings", record.settings()),
     ];
     for (kind, at) in locations {
-        if in_repository(at, repository) && at.path != location {
+        if in_tree(at, repository) && at.path != location {
             return Err(Unusable::new(format!(
                 "the {kind} location is at {:?}, not at --location {location:?}",
                 at.path
@@ -191,14 +186,4 @@ fn check_locations(
         }
     }
     Ok(())
-}
-
-/// Whether `location` is in the tree of `repository`: its host and locator, the locator in any
-/// ASCII case, on its work branch.
-fn in_repository(location: &Location, repository: &CodeRepository) -> bool {
-    location.host == repository.host
-        && location
-            .repository
-            .eq_ignore_ascii_case(&repository.repository)
-        && location.git_ref == repository.setup.work_branch
 }

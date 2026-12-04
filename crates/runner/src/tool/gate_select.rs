@@ -61,7 +61,7 @@ use super::changed::{self, failure, setup_error};
 use super::msw_vcs::{JobScope, checked_base};
 use super::plan_args::{self, Spec};
 use super::project_setup::{
-    self, LoadError, checkout_repository, document_path, load_blocking, source_paths,
+    self, LoadError, checkout_repository, checkout_view, document_path, load_blocking, source_paths,
 };
 use crate::exec::git::{Checkout, GitError, GitStore};
 
@@ -376,12 +376,7 @@ pub(super) fn view_at(
     let config =
         load_blocking(store, &record, commit).map_err(|error| unloadable(at, &record, error))?;
     let repository = checkout_repository(&record).map_err(Unusable::new)?;
-    let view = config.view(&repository.repo_key).ok_or_else(|| {
-        Unusable::new(format!(
-            "the project config has no view of {}",
-            repository.repo_key
-        ))
-    })?;
+    let view = checkout_view(&config, repository).map_err(Unusable::new)?;
     Ok((view.config().clone(), source_paths(view.sources())))
 }
 
@@ -399,12 +394,7 @@ fn declarations_at(
         Err(error) => Err(unloadable("the merge base", &record, error)),
         Ok(config) => {
             let repository = checkout_repository(&record).map_err(Unusable::new)?;
-            let view = config.view(&repository.repo_key).ok_or_else(|| {
-                Unusable::new(format!(
-                    "the project config has no view of {} at the merge base",
-                    repository.repo_key
-                ))
-            })?;
+            let view = checkout_view(&config, repository).map_err(Unusable::new)?;
             Ok(Declarations::from(view.config()))
         }
     }
@@ -454,7 +444,46 @@ fn inputs(entries: Vec<TreeEntry>) -> Option<Vec<Input>> {
 
 #[cfg(test)]
 mod tests {
+    use mintswarm_config::load_project_setup;
+
+    use super::super::project_setup::{WorkingTreeReader, load_blocking_with};
     use super::*;
+
+    #[test]
+    fn the_loader_words_a_non_utf8_document_as_not_utf8_text() {
+        let top = tempfile::tempdir().expect("a temporary directory");
+        std::fs::create_dir(top.path().join(".mintswarm")).expect("the location directory");
+        std::fs::write(top.path().join(".mintswarm/config.yaml"), b"\xff\n").expect("a config");
+        let record = load_project_setup(
+            "project: widgets\n\
+             repositories:\n\
+             \x20 - { repo_key: acme--widgets, repo: acme/widgets, work_branch: main }\n\
+             trackers:\n  - { tracker_key: acme--widgets, repo: acme/widgets }\n\
+             locations:\n\
+             \x20 definitions: { repo: acme/widgets, ref: main, path: .mintswarm }\n\
+             \x20 settings: { repo: acme/widgets, ref: main, path: .mintswarm }\n\
+             memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }\n\
+             decision_tracker: acme--widgets\n",
+        )
+        .expect("the setup file loads")
+        .into_record()
+        .expect("the setup file is a record");
+        let repository = project_setup::checkout_repository(&record).expect("in tree");
+        let reader = WorkingTreeReader::new(top.path(), repository, ".mintswarm");
+        let error = load_blocking_with(&reader, &record, &RevId("0".repeat(40)))
+            .expect_err("a config that is not UTF-8 does not load");
+        match &error {
+            LoadError::Config(ProjectConfigError::Document {
+                error: error @ ConfigError::Yaml { .. },
+                ..
+            }) => assert_eq!(error.message(), NOT_UTF8_TEXT),
+            other => panic!("a YAML document error, not {other:?}"),
+        }
+        assert_eq!(
+            unloadable("the working tree", &record, error).message(),
+            "config: .mintswarm/config.yaml at the working tree is not UTF-8"
+        );
+    }
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()

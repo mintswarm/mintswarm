@@ -21,13 +21,13 @@
 //! - a loaded shell script (`.sh`, or a `#!` line naming `sh` or `bash`) is read for `source`,
 //!   `.`, `bash` and `python3` with a literal path.
 //!
-//! A directory a script names is expanded to its files, which are loads but are not read.
-//! Strings in no load-site position, comments and docstrings are data and give nothing. A file
-//! is covered by a glob of the gate's `paths`, or of `gates.run_all` other than the config's
-//! source paths themselves, that matches it; a command-word directory only by `**` or a glob
-//! ending in `/**` whose part before it matches the directory or one of its ancestors. So a
-//! source path of the config is never covered implicitly. Each uncovered path gives one [`Finding::Uncovered`] per gate, at its
-//! first site in sorted order.
+//! A directory a script names is expanded to its files, which are loads but are not read. Strings
+//! in no load-site position, comments and docstrings are data and give nothing. A file is covered
+//! by a glob of the gate's `paths`, or of `gates.run_all` other than the config's source paths
+//! themselves, that matches it; a command-word directory only by `**` or a glob ending in `/**`
+//! whose part before it matches the directory or one of its ancestors. So a source path of the
+//! config is never covered implicitly. Each uncovered path gives one [`Finding::Uncovered`] per
+//! gate, at its first site in sorted order.
 //!
 //! **Package names.** A `crates` list entry or a `gates.crate_inputs` key that names no
 //! workspace member is a [`Finding::UnknownCrate`].

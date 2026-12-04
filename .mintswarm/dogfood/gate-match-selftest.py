@@ -12,14 +12,15 @@ files ({path: content}), the `head` change (`write` {path: content}, `delete` [p
 [[old, new]] and `touch_config`, which rewrites .mintswarm/config.yaml), an optional `all` and an
 `expect` ({"exit": 0, "run": [names]} or {"exit": 2}). For each case the self-test builds a scratch
 git repository under build/gate-match-selftest/ of this repository, commits a config carrying the
-block and the base files at the base and the change at the head, and runs `RUNNER tool
-gate-select` and gate-match.py on it with the same base, head and `--all`. gate-match.py gets the
-block through `yq -o=json -I=0 '.pipeline.gates // {}'`, as CI gives it. The two must exit with
-the same code, print `gates` arrays of one length whose entries agree on `name`, `command`,
-`timeout`, `run` and `reason` on success, and nothing on stdout on failure, and give what `expect`
-says. Each scratch repository also commits a setup file at .mintswarm/dogfood/project-setup.yaml at
-the base, with one repository, one tracker and both locations at .mintswarm, so `RUNNER tool
-gate-select` finds a project record; no case's change touches it. gate-select's `units` have no counterpart in gate-match.py, which knows no crates.
+block and the base files at the base and the change at the head, and runs `RUNNER tool gate-select`
+and gate-match.py on it with the same base, head and `--all`. gate-match.py gets the block through
+`yq -o=json -I=0 '.pipeline.gates // {}'`, as CI gives it. The two must exit with the same code,
+print `gates` arrays of one length whose entries agree on `name`, `command`, `timeout`, `run` and
+`reason` on success, and nothing on stdout on failure, and give what `expect` says. Each scratch
+repository also commits a setup file at .mintswarm/dogfood/project-setup.yaml at the base, with one
+repository, one tracker and both locations at .mintswarm, so `RUNNER tool gate-select` finds a
+project record; no case's change touches it. gate-select's `units` have no counterpart in
+gate-match.py, which knows no crates.
 
 The other cases run gate-match.py's rule in process: shared inputs by run_all and by
 .mintswarm/config.yaml, no paths, the affected path and glob, not affected, config order, `--all`,

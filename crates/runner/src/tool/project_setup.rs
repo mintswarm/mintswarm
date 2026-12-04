@@ -4,14 +4,14 @@
 //! take the path of the config's source document from it ([`config_source`]).
 //!
 //! The record comes from the setup file ([`SETUP_FILE`]) in the checkout, through
-//! [`load_project_setup`] and [`ProjectDraft::into_record`](mintswarm_domain::project::ProjectDraft::into_record),
-//! or from a setup file at any path ([`record_from`]).
-//! The checkout's repository is the code repository whose work branch holds the definitions
-//! location in tree; a record whose definitions are out of tree is refused, since the git
-//! location reader serves in-tree locations only. Both locations are read at the one commit the
-//! tool reads at ([`pins`]), through the git location reader ([`load_blocking`]) or any other
-//! ([`load_blocking_with`]), such as the working-tree reader `tool gate-paths` reads through
-//! ([`WorkingTreeReader`]).
+//! [`load_project_setup`] and
+//! [`ProjectDraft::into_record`](mintswarm_domain::project::ProjectDraft::into_record), or from a
+//! setup file at any path ([`record_from`]). The checkout's repository is the code repository whose
+//! work branch holds the definitions location in tree; a record whose definitions are out of tree
+//! is refused, since the git location reader serves in-tree locations only. Both locations are read
+//! at the one commit the tool reads at ([`pins`]), through the git location reader
+//! ([`load_blocking`]) or any other ([`load_blocking_with`]), such as the working-tree reader `tool
+//! gate-paths` reads through ([`WorkingTreeReader`]).
 //!
 //! The gate tools take every distinct source path of a view ([`source_paths`]), and word a
 //! document a load names with the path it is kept at ([`document_path`]).
@@ -28,7 +28,7 @@ use mintswarm_config::{
     ProjectConfigError, RepoView, SETUP_FILE, Scope, load_project_config, load_project_setup,
 };
 use mintswarm_domain::ids::{RepoKey, RevId};
-use mintswarm_domain::project::{CodeRepository, ProjectRecord};
+use mintswarm_domain::project::{CodeRepository, Location, ProjectRecord};
 use mintswarm_rules::io_phrase::read_phrase;
 
 use super::tracker::runtime;
@@ -88,13 +88,7 @@ pub(crate) fn checkout_repository(record: &ProjectRecord) -> Result<&CodeReposit
     record
         .repositories()
         .iter()
-        .find(|repository| {
-            repository.host == definitions.host
-                && repository
-                    .repository
-                    .eq_ignore_ascii_case(&definitions.repository)
-                && repository.setup.work_branch == definitions.git_ref
-        })
+        .find(|repository| in_tree(definitions, repository))
         .ok_or_else(|| {
             format!(
                 "the definitions location ({} at {}, path {:?}) is not in the tree of a code \
@@ -102,6 +96,27 @@ pub(crate) fn checkout_repository(record: &ProjectRecord) -> Result<&CodeReposit
                 definitions.repository, definitions.git_ref.0, definitions.path
             )
         })
+}
+
+/// Whether `location` is in the tree of `repository`: its host and locator, the locator in any
+/// ASCII case, on its work branch.
+pub(crate) fn in_tree(location: &Location, repository: &CodeRepository) -> bool {
+    location.host == repository.host
+        && location
+            .repository
+            .eq_ignore_ascii_case(&repository.repository)
+        && location.git_ref == repository.setup.work_branch
+}
+
+/// The view `config` gives of the checkout's `repository`; refused, naming the repository, when
+/// the project config has none.
+pub(crate) fn checkout_view<'c>(
+    config: &'c ProjectConfig,
+    repository: &CodeRepository,
+) -> Result<&'c RepoView, String> {
+    config
+        .view(&repository.repo_key)
+        .ok_or_else(|| format!("the project config has no view of {}", repository.repo_key))
 }
 
 /// Both pins at `commit`.
@@ -357,12 +372,14 @@ mod tests {
     fn setup(definitions: &str, settings: &str) -> ProjectRecord {
         let text = format!(
             "project: widgets\n\
-             repositories:\n  - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: main }}\n\
+             repositories:\n\
+             \x20 - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: main }}\n\
              trackers:\n  - {{ tracker_key: acme--widgets, repo: acme/widgets }}\n\
              locations:\n\
              \x20 definitions: {{ repo: acme/widgets, ref: main, path: \"{definitions}\" }}\n\
              \x20 settings: {{ repo: acme/widgets, ref: main, path: \"{settings}\" }}\n\
-             memories: {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}\n\
+             memories:\n\
+             \x20 {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}\n\
              decision_tracker: acme--widgets\n"
         );
         load_project_setup(&text)
