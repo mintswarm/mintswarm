@@ -1,6 +1,6 @@
 # Factory metrics and facts
 
-mintswarm measures itself from facts: small records of what happened to an item, written from the first dogfooding journal line onwards and later sent as OpenTelemetry (OTLP) spans and log records. This document describes the fact model, provenance and the ids. The keys, value sets and kinds are defined once, as Rust types in `domain::facts` ([`crates/domain/src/facts.rs`](../../crates/domain/src/facts.rs) and its submodules; `cargo doc -p mintswarm-domain` renders them), and the JSON Schema [`api/schemas/fact.schema.json`](../../api/schemas/fact.schema.json) is generated from those types. The schema is the place for attribute keys and values; the envelope keys, which carry a fact's envelope in its OTLP record, are declared in `domain::facts::envelope`. Read them there; this document does not restate them. The design is in [#412](https://github.com/mintswarm/mintswarm/issues/412).
+mintswarm measures itself from facts: small records of what happened to an item, written from the first dogfooding journal line onwards and later sent as OpenTelemetry (OTLP) spans and log records. This document describes the fact model, the journal, provenance, the ids, activity rules and the run harvest. The keys, value sets and kinds are defined once, as Rust types in `domain::facts` ([`crates/domain/src/facts.rs`](../../crates/domain/src/facts.rs) and its submodules; `cargo doc -p mintswarm-domain` renders them), and the JSON Schema [`api/schemas/fact.schema.json`](../../api/schemas/fact.schema.json) is generated from those types. The schema is the place for attribute keys and values; the envelope keys, which carry a fact's envelope in its OTLP record, are declared in `domain::facts::envelope`. Read them there; this document does not restate them. The design is in [#412](https://github.com/mintswarm/mintswarm/issues/412).
 
 ## The fact model
 
@@ -38,8 +38,8 @@ The journal is where every writer appends its facts, and this section is the spe
   4. write the whole line and its `\n` in one `O_APPEND` write; if the write fails or is short, truncate the file back to the length read and report the failure;
   5. `fsync` the day file;
   6. release the lock.
-- **Readers** skip a trailing partial line and report it. A fact may be written more than once, for example live and reconstructed, so deduplication by id happens on read, never on write.
-- **The one append path** is `mintswarm-runner tool fact append`, which writes through the runner's `journal` module (`crates/runner/src/journal.rs`); every writer appends through it.
+- **Readers** skip a trailing partial line and report it. A fact may be written more than once, for example live and reconstructed, so deduplication by id happens on read, never on write. The runner's reader, `journal::read`, takes no lock: it is a lazy iterator over the day files, newest first, reading each whole only when it reaches it, and it skips and reports, without failing, a trailing partial line and a line that does not decode.
+- **The one append path** is the runner's `journal` module (`crates/runner/src/journal.rs`); every writer appends through it. `mintswarm-runner tool fact append` writes one fact through it, and `mintswarm-runner tool fact end` a stage run's spans (see "Run harvest").
 
 ## Provenance
 
@@ -78,3 +78,26 @@ A tool call's activity (`mintswarm.activity`) comes from rules applied to the ca
 - **Matching** is in `crates/rules` (`activity` module, pure). A harness tool is matched by `tool` rules on its name, a shell command by `command` rules on its program and leading arguments, and an MCP call (Claude Code's `mcp__<server>__<tool>`) by `mcp` rules on its server and tool, all with globs. A glob's `*` and `?` do not cross `/` and `**` does, every other character is literal, and a pattern matches the whole name or argument, case-sensitively. A rule may be limited to some harnesses.
 - **Shell normalisation** finds a command's program: it splits the command into words and commands, drops leading `cd` commands and variable assignments, unwraps `env`, `command`, `time` and `bash`/`sh`/`zsh -c`, and takes the basename of the first word. A command it cannot read, such as a subshell, a command substitution, a heredoc or unbalanced quotes, is `other` with source `unparsed`.
 - **Precedence.** Of the rules that match, the first difference decides: more argument patterns, then more exact (non-glob) patterns, then project over default, then earlier in its file. The winner's origin is the source, `default` or `project`; a call no rule matches is `other` with source `none`.
+
+## Run harvest
+
+`mintswarm-runner tool fact end --run <agent id> --outcome <name>.result.json` is the writer of the stage-run, phase, turn and tool-call spans. Its rules are in the rustdoc of [`crates/runner/src/tool/fact/end.rs`](../../crates/runner/src/tool/fact/end.rs), which `cargo doc -p mintswarm-runner` renders, and the span rules in `rules::run_facts`. It reads the run's Claude Code subagent transcript (`projects/*/*/subagents/agent-<id>.jsonl` under `CLAUDE_CONFIG_DIR` or `~/.claude`) with `rules::output::harvest`, the transcript decoding `save-output` uses, finds the run's `mintswarm.stage_run.started` record in the journal, newest day first, and takes the outcome from the `StageOutcome` the stage's result record holds.
+
+- **Spans.** One stage-run span, one phase span per declared phase, one turn span per distinct `message.id` and one tool-call span per tool use, with the ids above. Turns and tool calls name their phase as parent, or the run when the transcript declares no phase. Rerunning it for one run writes lines with the same ids.
+- **Tokens.** Each `message.id` counts once, from the usage of its last record; a record without an id, or with model `<synthetic>`, carries no usage, and a message whose records are all `<synthetic>` is a turn of zero tokens. A turn's input tokens are its uncached input plus both cache classes, as `gen_ai.usage.input_tokens` counts all input; output, cache-read and cache-creation tokens are kept as given, each in its own key, with no total. The run's tokens are the sum over its turns.
+- **Times.** A turn runs from its first record to its last, a tool call from its `tool_use` record to its `tool_result` record (to the run's end without one), and a phase from the record that declares it to the next phase or the run's end. The run starts at its started record, otherwise at the transcript's first record, and ends at the transcript's last.
+- **The model** asked for is `meta.json`'s `model` when it starts with `claude-`, otherwise the model of the first message that is not `<synthetic>`; each turn's response model is its message's.
+- **Without a started record** the stage comes from `meta.json`'s `agentType` (`msw-<stage>`, or `address` for an address round), the round from the outcome, the item from the job's `inputs/issue.md` and the repository's `origin` remote, the trigger is `pipeline`, and the run carries the gaps `start_unrecorded` and `trigger_unknown`. The run span has no trigger link yet.
+- **Tool calls** are classified by the activity rules above; `mintswarm.tool.program` holds the shell program alone, and no command line or other tool input goes into any attribute.
+
+### Fact markers
+
+A stage agent declares facts about its own run with a fact marker, a line of its turn's text that, trimmed, is exactly:
+
+```text
+<!-- mintswarm: fact <kind> <value> -->
+```
+
+with single spaces, and `<kind>` and `<value>` each ASCII lower-case letters, digits and `-`, starting with a letter or digit; a line that breaks this is not a marker. Only the `text` blocks of assistant records are read, never thinking or tool input, and a marker inside a backtick or tilde fenced block is not read, so a document quoting markers declares nothing; a fence left open at the end of a text block closes there.
+
+`phase` is the first kind: `<!-- mintswarm: fact phase <name> -->` starts a phase named `<name>`, which lasts until the next phase marker or the run's end. A phase's ordinal is its 1-based count among the run's phases of that name, so a second `build` phase is `build` with ordinal 2. Other kinds are read and ignored until a writer records them. `.mintswarm/stages.md` tells every stage agent to write the markers.
