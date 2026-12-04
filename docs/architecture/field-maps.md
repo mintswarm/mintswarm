@@ -103,4 +103,4 @@ Every write sets the transaction's `lock_timeout` to `FIELD_MAPS_LOCK_WAIT`, one
 
 A recording failure gives the reading evaluated against the unlocked row. Both failures are logged with `tracing::warn!` and record nothing. Nothing is written to the tracker when the mapping cannot be resolved.
 
-The plane never lists a field's options: no plane code names the `FieldCatalogue` trait, `field_options` or `label_options`, or imports `mintswarm_domain::field::*`, and one test in `crates/core/tests/field_maps.rs` checks it over `crates/core/src`, `crates/server/src` and `crates/board/src`. Resolving a field's id by its name stays in the tracker adapter.
+The plane never lists a field's options: no plane code names the `FieldCatalogue` trait, `field_options` or `label_options`, or imports `mintswarm_domain::field::*`, and a scan in each crate's own tests checks it: `crates/core/tests/field_maps.rs` over `crates/core/src`, and `crates/server/tests/field_catalogue.rs` over `crates/server/src`. Resolving a field's id by its name stays in the tracker adapter.
