@@ -1309,6 +1309,7 @@ dependencies = [
 name = "mintswarm-proto"
 version = "0.1.0"
 dependencies = [
+ "jsonwebtoken",
  "mintswarm-domain",
  "mintswarm-proto",
  "prost",
@@ -1316,6 +1317,8 @@ dependencies = [
  "protox",
  "serde",
  "serde_json",
+ "sha2",
+ "tokio",
  "tonic",
  "tonic-build",
  "tonic-prost",
