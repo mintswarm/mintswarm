@@ -45,7 +45,6 @@ const MARKER: &str = "<!-- mintswarm: steer -->";
 const REVERSAL: &str =
     "An approval stands until the plan changes, whatever happens to the issue after it.";
 
-/// The components and pipeline blocks every config needs.
 /// The project setup file for the fixture's repository on `master`, with both locations at
 /// the definitions directory. It is written untracked, so no committed tree changes.
 fn setup() -> String {
@@ -72,6 +71,7 @@ fn write_setup(repo: &Path) {
     fs::write(path, setup()).unwrap();
 }
 
+/// The components and pipeline blocks every config needs.
 const PIPELINE: &str = "components:
   runner:
     paths: [\"crates/runner/**\"]

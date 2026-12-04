@@ -794,7 +794,6 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-/// The repository config assemble reads at the base: `zmij` a trusted author.
 /// The project setup file for the fixture's repository on `master`, with both locations at
 /// the definitions directory. It is written untracked, so no committed tree changes.
 fn setup() -> String {
@@ -821,6 +820,7 @@ fn write_setup(repo: &Path) {
     fs::write(path, setup()).unwrap();
 }
 
+/// The repository config assemble reads at the base: `zmij` a trusted author.
 const CONFIG: &str = "tracker:
   ingest:
     trusted:

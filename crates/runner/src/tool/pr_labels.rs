@@ -2,15 +2,15 @@
 //! for a PR, from git alone.
 //!
 //! It opens the working directory's repository as [`super::msw_vcs`] does, and reads the project
-//! config at the base commit, never from the worktree, through the project setup helpers: the
-//! rule takes the checkout repository's view, whose `tracker` holds its tracker's mapping. When
-//! the project config does not load, the definitions location's config file at the base is
-//! worded as the rule words it. It takes the changed paths from the diff between the merge base
-//! of base and head, and head. The base is a full commit id; the head is `HEAD`, the default, or
-//! a full commit id, and nothing else, such as a branch name or a short id, is resolved. The changed paths are those [`super::changed`] gives: both
-//! paths of a rename, the new path of a copy and every deleted path. The PR's labels and the
-//! repository's labels come from two files holding GitHub's arrays of label objects, of which only
-//! `name` is read.
+//! config at the base commit, never from the worktree, through the project setup helpers: the rule
+//! takes the checkout repository's view, whose `tracker` holds its tracker's mapping. When the
+//! project config does not load, the definitions location's config file at the base is worded as
+//! the rule words it. It takes the changed paths from the diff between the merge base of base and
+//! head, and head. The base is a full commit id; the head is `HEAD`, the default, or a full commit
+//! id, and nothing else, such as a branch name or a short id, is resolved. The changed paths are
+//! those [`super::changed`] gives: both paths of a rename, the new path of a copy and every deleted
+//! path. The PR's labels and the repository's labels come from two files holding GitHub's arrays of
+//! label objects, of which only `name` is read.
 //!
 //! On success it prints the rule's JSON on stdout and exits 0; any unusable input is one
 //! `pr-labels: ` line on stderr, exit 2 and nothing on stdout. It makes no GitHub call.
