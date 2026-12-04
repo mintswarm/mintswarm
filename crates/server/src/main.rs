@@ -17,6 +17,7 @@ use mintswarm_server::assign::{self, ReasonArg};
 use mintswarm_server::check;
 use mintswarm_server::comment;
 use mintswarm_server::serve::{self, ServeSettings};
+use mintswarm_server::setup;
 use mintswarm_server::token;
 use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
@@ -66,6 +67,55 @@ enum Command {
     /// those a person made, whatever REASON, as the keeper: exit 0 when done, 2 for a bad
     /// argument or a refusal before GitHub is reached, 1 for anything else
     Release(AssignArgs),
+    /// Work on a project's setup, offline
+    Project(ProjectArgs),
+}
+
+/// The `project` options.
+#[derive(Debug, Args)]
+struct ProjectArgs {
+    #[command(subcommand)]
+    action: ProjectAction,
+}
+
+/// The `project` subcommands.
+#[derive(Debug, Subcommand)]
+enum ProjectAction {
+    /// The steps of a project's setup
+    Setup(SetupArgs),
+}
+
+/// The `project setup` options.
+#[derive(Debug, Args)]
+struct SetupArgs {
+    #[command(subcommand)]
+    action: SetupAction,
+}
+
+/// The `project setup` steps.
+#[derive(Debug, Subcommand)]
+enum SetupAction {
+    /// Fill in the setup file's settings location when it names none, and write the default
+    /// repository-settings/<repo-key>.yaml for each code repository that has none under DIR,
+    /// sending no request: exit 0 when done, 2 when refused before anything is written, 1 when
+    /// a write fails
+    Settings(SetupSettingsArgs),
+}
+
+/// The `project setup settings` options.
+#[derive(Debug, Args)]
+struct SetupSettingsArgs {
+    /// The project setup file, rewritten only to add `locations.settings`
+    #[arg(long, value_name = "FILE")]
+    setup: PathBuf,
+    /// A checkout of the settings location, or an empty directory when it does not exist yet;
+    /// it must exist, and the location's path is joined under it
+    #[arg(long, value_name = "DIR")]
+    dir: PathBuf,
+    /// The project chose its main branch for its definitions: the settings location is the
+    /// definitions location, instead of the settings branch
+    #[arg(long)]
+    definitions_on_main: bool,
 }
 
 /// The default path of the plane's settings, in the current directory.
@@ -385,7 +435,30 @@ fn main() -> ExitCode {
         Command::Comment(args) => run_comment(args),
         Command::Assign(args) => run_assign(assign::Action::Assign, args),
         Command::Release(args) => run_assign(assign::Action::Release, args),
+        Command::Project(ProjectArgs {
+            action:
+                ProjectAction::Setup(SetupArgs {
+                    action: SetupAction::Settings(args),
+                }),
+        }) => run_project_setup_settings(args),
     }
+}
+
+/// Runs `project setup settings` on the files given, with no runtime and no request: exit 0
+/// when done, 2 when refused before anything is written, 1 when a write fails, each failure with
+/// one line on stderr.
+fn run_project_setup_settings(args: SetupSettingsArgs) -> ExitCode {
+    let request = setup::Request {
+        setup: args.setup,
+        dir: args.dir,
+        definitions_on_main: args.definitions_on_main,
+    };
+    let code = setup::run(
+        &request,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    );
+    ExitCode::from(code)
 }
 
 /// Runs `assign` or `release` against GitHub's API with the process's environment: exit 0 when
