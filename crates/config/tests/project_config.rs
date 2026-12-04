@@ -3,7 +3,9 @@
 //! tracker mappings each tracker names, read once per name at the pinned settings commit, and
 //! the transitional path that splits today's `config.yaml`, checked against the documents built
 //! from it. Also `trust.yaml`, the actions of `settings.yaml` and the repository settings
-//! documents, which name App roles, and the slug-to-role pairs of the transitional split.
+//! documents, which name App roles, and the slug-to-role pairs of the transitional split; and
+//! the per-repository view, with the tracker's mapping and the record's kind, and the typed
+//! mapping sections in both state forms.
 
 #![cfg(test)]
 
@@ -16,9 +18,9 @@ use std::task::{Context, Poll, Waker};
 use mintswarm_config::{
     Action, Document, DocumentKind, HomeError, IntakeTrust, LocationKind, LocationReader,
     MappingDocument, People, Pins, ProjectConfig, ProjectConfigError, RECORD_HOMES,
-    REQUIRED_OPTIONS, RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE, TENETS_FILE,
-    TrustPermission, UnmappedApp, leaf_paths, load_project_config, load_project_setup,
-    load_repo_config, load_tracker_mapping, normalise, parse_yaml, split,
+    REQUIRED_OPTIONS, RepoConfig, RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE,
+    TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp, leaf_paths, load_project_config,
+    load_project_setup, load_repo_config, load_tracker_mapping, normalise, parse_yaml, split,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
@@ -1685,4 +1687,255 @@ fn the_optional_settings_documents_keep_the_path_read_present_or_absent() {
             ("b", "cfg/repository-settings/b.yaml", Some(sha256.as_str())),
         ]
     );
+}
+
+/// A purpose-built `config.yaml` whose view must equal it: `tracker.kind` is the record's, the
+/// tracker block holds mapping keys and neither intake trust nor actions, which the view leaves
+/// to `trust.yaml` and the actions blocks, and no fixed-name block is empty.
+const VIEW_CONFIG: &str = "tracker:
+  kind: github
+  kinds:
+    source: labels
+    plan: { label: plan }
+  state:
+    source: labels
+    label: \"s:{option}\"
+    status: off
+    options:
+      - { name: none }
+      - { name: queued }
+      - { name: blocked }
+      - { name: planning }
+      - { name: awaiting approval }
+      - { name: implementing }
+      - { name: in review }
+      - { name: awaiting merge }
+      - { name: escalated }
+      - { name: done }
+      - { name: plan approved }
+  short_title:
+    source: labels
+    label: \"t:{option}\"
+components:
+  api:
+    paths: [\"api/**\"]
+    reviewers: [ada]
+pipeline:
+  plan:
+    agent: { harness: claude }
+    approval:
+      mode: human
+      limits: { files: 10, lines: 500, new_files: 5 }
+  landing:
+    mode: human
+    footprint: { lines_factor: 1.5 }
+  gates:
+    run:
+      - name: check
+        command: \"true\"
+";
+
+/// The config of `text` without `tracker.ingest` and `tracker.actions`, which the split sends to
+/// `trust.yaml` and the actions blocks, outside the view.
+fn without_trust_and_actions(text: &str) -> RepoConfig {
+    let mut value = parse_yaml(text).expect("the config is YAML");
+    if let Some(tracker) = value.get_mut("tracker").and_then(Value::as_object_mut) {
+        tracker.remove("ingest");
+        tracker.remove("actions");
+    }
+    RepoConfig::from_value(value).expect("the config loads alone")
+}
+
+/// The transitional view of `text`, as `config.yaml` alone at both locations of one
+/// repository's project whose definitions sit at `o/a` `.mintswarm`: the config of `text`,
+/// without intake trust and actions.
+fn transitional_view(text: &str) {
+    let project = project(&["a"], ("o/a", ".mintswarm"), ("o/a", ".mintswarm"));
+    let mut reader = FakeReader::default();
+    for commit in [DEFINITIONS_PIN, SETTINGS_PIN] {
+        reader.put(project.definitions(), commit, "config.yaml", text);
+    }
+    let config = load(&reader, &project).expect("config.yaml loads");
+    let view = config.view(&repo_key("a")).expect("the repository's view");
+    assert_eq!(view.config(), &without_trust_and_actions(text));
+    assert_eq!(view.sources().len(), 4);
+    for source in view.sources() {
+        assert_eq!(source.path, RepoPath(b".mintswarm/config.yaml".to_vec()));
+        assert_eq!(source.sha256, sha256_hex(text.as_bytes()));
+    }
+    let names: Vec<&str> = view
+        .sources()
+        .iter()
+        .map(|source| source.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "definitions.yaml",
+            "repositories/a.yaml",
+            "settings.yaml",
+            "mappings/default.yaml"
+        ]
+    );
+}
+
+#[test]
+fn the_transitional_view_is_the_config() {
+    transitional_view(VIEW_CONFIG);
+    assert_eq!(
+        without_trust_and_actions(VIEW_CONFIG),
+        load_repo_config(VIEW_CONFIG).expect("the config loads alone")
+    );
+}
+
+#[test]
+fn the_snapshot_view_is_the_snapshot() {
+    transitional_view(CONFIG_YAML);
+}
+
+#[test]
+fn the_view_takes_a_flat_state_and_leaves_a_section_state_out() {
+    let project = one_repo();
+    let options: String = REQUIRED_OPTIONS
+        .iter()
+        .map(|name| format!("    - {{ name: {name} }}\n"))
+        .collect();
+    let flat = format!("{STATE_LOCATION}  options:\n{options}");
+    let reader = with_mappings(&project, &[("default", &flat)]);
+    let config = load(&reader, &project).expect("the documents load");
+    let view = config.view(&repo_key("a")).expect("the view");
+    let state = view
+        .config()
+        .state()
+        .expect("the flat state is in the view");
+    let names: Vec<&str> = state.options.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, REQUIRED_OPTIONS);
+    assert_eq!(view.sources()[3].name, "mappings/default.yaml");
+
+    let sectioned = format!("{STATE_LOCATION}  states:\n    queued: {{ option: waiting }}\n");
+    let reader = with_mappings(&project, &[("default", &sectioned)]);
+    let config = load(&reader, &project).expect("a section-form state loads");
+    let view = config.view(&repo_key("a")).expect("the view");
+    assert!(view.config().state().is_none());
+    assert!(view.config().value()["tracker"].get("state").is_none());
+}
+
+#[test]
+fn the_view_takes_the_record_kind() {
+    let project = one_repo();
+    let reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    let config = load(&reader, &project).expect("the documents load");
+    let view = config.view(&repo_key("a")).expect("the view");
+    assert_eq!(view.config().value()["tracker"]["kind"], "github");
+    assert!(config.view(&repo_key("b")).is_none());
+}
+
+#[test]
+fn a_repository_takes_its_own_tracker_else_the_decision_tracker() {
+    let text = "project: p
+repositories:
+  - { repo_key: a, repo: o/a, work_branch: main }
+  - { repo_key: b, repo: o/b, work_branch: main }
+trackers:
+  - { tracker_key: issues, repo: o/t, mapping: default }
+  - { tracker_key: own, repo: O/A, mapping: own }
+locations:
+  definitions: { repo: o/a, ref: main, path: .mintswarm }
+  settings: { repo: o/s, ref: main, path: \"\" }
+memories: { backend: github-branch, repo: o/s, branch: mem }
+decision_tracker: issues
+";
+    let project = load_project_setup(text)
+        .expect("a valid setup")
+        .into_record()
+        .expect("a settings location");
+    let mut reader = documents(
+        &project,
+        &[("a", REPOSITORY), ("b", "components:\n  web: {}\n")],
+        SETTINGS,
+    );
+    reader.put(
+        project.settings(),
+        SETTINGS_PIN,
+        "mappings/own.yaml",
+        "kinds:\n  source: issue_types\n",
+    );
+    let config = load(&reader, &project).expect("the documents load");
+    let source_of = |key: &str| {
+        let view = config.view(&repo_key(key)).expect("the view");
+        (
+            view.config().value()["tracker"]["kinds"]["source"].clone(),
+            view.sources()[3].name.clone(),
+        )
+    };
+    assert_eq!(
+        source_of("a"),
+        (Value::from("issue_types"), "mappings/own.yaml".to_owned())
+    );
+    assert_eq!(
+        source_of("b"),
+        (Value::from("labels"), "mappings/default.yaml".to_owned())
+    );
+}
+
+#[test]
+fn both_state_forms_give_the_same_options() {
+    let flat = parse_yaml(
+        "state:
+  source: labels
+  label: \"s:{option}\"
+  status: issue_status
+  options:
+    - { name: none }
+    - { name: waiting, status: Todo }
+    - { name: blocked }
+    - { name: planning }
+    - { name: awaiting approval }
+    - { name: implementing, status: In progress }
+    - { name: in review }
+    - { name: awaiting merge }
+    - { name: escalated }
+    - { name: done, status: Done }
+    - { name: queued }
+",
+    )
+    .expect("YAML");
+    let sectioned = parse_yaml(
+        "state:
+  source: labels
+  label: \"s:{option}\"
+  status: issue_status
+  states:
+    implementing: { status: In progress }
+    done: { status: Done }
+    queued: { option: waiting, status: Todo }
+  extra:
+    - { name: queued }
+",
+    )
+    .expect("YAML");
+    let typed = |value: Value| {
+        let document: MappingDocument = serde_json::from_value(value).expect("a mapping");
+        TrackerMapping::from_document(&document).expect("the mapping is typed")
+    };
+    let flat = typed(flat);
+    let sectioned = typed(sectioned);
+    let (flat, sectioned) = (
+        flat.state().expect("a flat state"),
+        sectioned.state().expect("a section state"),
+    );
+    let names = |state: &mintswarm_config::StateSettings| -> BTreeSet<String> {
+        state.options.iter().map(|o| o.name.clone()).collect()
+    };
+    assert_eq!(names(flat), names(sectioned));
+    for option in &flat.options {
+        assert_eq!(
+            sectioned.option(&option.name).map(|o| &o.status),
+            Some(&option.status),
+            "{}",
+            option.name
+        );
+    }
+    assert_eq!(flat.source, sectioned.source);
+    assert_eq!(flat.status, sectioned.status);
 }

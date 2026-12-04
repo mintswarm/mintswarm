@@ -206,6 +206,7 @@ fn read_class(error: &RepoReadError) -> &'static str {
         RepoReadError::NotText => "read_not_text",
         RepoReadError::Unexpected => "read_unexpected",
         RepoReadError::Transport(_) => "read_transport",
+        RepoReadError::OutOfRepository => "read_out_of_repository",
     }
 }
 

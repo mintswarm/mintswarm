@@ -226,6 +226,7 @@ pub fn load_error(error: &LoadTrustError) -> TrustError {
             RepoReadError::TooLarge => permanent("read_too_large", error),
             RepoReadError::NotText => permanent("read_not_text", error),
             RepoReadError::Unexpected => permanent("read_unexpected", error),
+            RepoReadError::OutOfRepository => permanent("read_out_of_repository", error),
         },
         LoadTrustError::Missing => permanent("config_missing", error),
         LoadTrustError::NotText => permanent("config_not_text", error),
@@ -594,6 +595,7 @@ mod tests {
             (RepoReadError::TooLarge, false),
             (RepoReadError::NotText, false),
             (RepoReadError::Unexpected, false),
+            (RepoReadError::OutOfRepository, false),
         ];
         let mut classes = Vec::new();
         for (read, transient) in cases {
@@ -603,7 +605,7 @@ mod tests {
         }
         // Both rate limits share a class; every other variant has its own.
         classes.dedup();
-        assert_eq!(classes.len(), 9, "{classes:?}");
+        assert_eq!(classes.len(), 10, "{classes:?}");
     }
 
     #[test]

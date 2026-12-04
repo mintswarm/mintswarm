@@ -9,7 +9,8 @@
 //! [`SettingsDocument`], [`MappingDocument`], [`TrustDocument`], [`RepositorySettingsDocument`])
 //! with one home per key ([`HOMES`]), are read from the project's two locations by
 //! [`load_project_config`], over a [`LocationReader`], and one tracker's mapping alone by
-//! [`load_tracker_mapping`].
+//! [`load_tracker_mapping`]. A loaded project config gives each code repository's checked
+//! config as a [`RepoView`], and [`TrackerMapping`] types a mapping's sections.
 //!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
 //! it, and the repository config is then checked as the dogfood floors check it.
@@ -17,6 +18,7 @@
 mod activity;
 mod documents;
 mod homes;
+mod mapping;
 mod plane;
 mod probes;
 mod project_config;
@@ -40,9 +42,11 @@ pub use documents::{
 };
 pub use homes::{
     CONFIG_FILE, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError, LocationKind, Lookup,
-    RECORD_HOMES, SINGLE_FILES, STAGE_FILES, STAGES_FILE, Scope, SplitActions, SplitDocuments,
-    TENETS_FILE, UnmappedApp, check_homes, has_home_under, home_of, leaf_paths, normalise, split,
+    RECORD_HOMES, SETUP_FILE, SINGLE_FILES, STAGE_FILES, STAGES_FILE, Scope, SplitActions,
+    SplitDocuments, TENETS_FILE, UnmappedApp, check_homes, has_home_under, home_of, leaf_paths,
+    normalise, split,
 };
+pub use mapping::TrackerMapping;
 pub use plane::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
     DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL, DatabaseSettings, FILE_SUFFIX,
@@ -55,7 +59,7 @@ pub use probes::{
 };
 pub use project_config::{
     Document, DocumentSource, FileEntry, LocationReader, OptionalDocument, Pins, ProjectConfig,
-    ProjectConfigError, SingleFile, load_project_config, load_tracker_mapping,
+    ProjectConfigError, RepoView, SingleFile, load_project_config, load_tracker_mapping,
 };
 pub use record::DEFAULT_MEMORY_BRANCH;
 pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};

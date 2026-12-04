@@ -1,0 +1,131 @@
+//! The typed sections of a tracker mapping, `mappings/<mapping-name>.yaml`: [`TrackerMapping`]
+//! reads a [`MappingDocument`]'s state, short title, verdicts and fields.
+//!
+//! The state takes either form a mapping may hold, and both give one [`StateSettings`]. The flat
+//! form's `options` stay as written. The section form, `states` and `extra` beside the location
+//! keys, gives each lifecycle state's option, in lifecycle order, with its option name and status
+//! as [`StateSection`](crate::StateSection) resolves them, then the extra options in mapping
+//! order.
+
+use mintswarm_domain::field::{FieldMap, FieldSource};
+use mintswarm_domain::projection::LifecycleState;
+use mintswarm_domain::role::Role;
+use serde_json::Value;
+
+use crate::documents::MappingDocument;
+use crate::schema::{check_location, field_spec, known, mapping};
+use crate::state::{check_options, check_state_section};
+use crate::{Error, Path, StateOption, StateSettings};
+
+/// A tracker mapping's sections, typed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackerMapping {
+    state: Option<StateSettings>,
+    short_title: Option<FieldSource>,
+    plan_verdict: Option<FieldSource>,
+    decomp_verdict: Option<FieldSource>,
+    fields: Option<Value>,
+}
+
+impl TrackerMapping {
+    /// The typed sections of `document`, each checked as the loader checks it, with the key path
+    /// from the mapping's root.
+    pub fn from_document(document: &MappingDocument) -> Result<TrackerMapping, Error> {
+        let root = Path::root();
+        let location = |value: &Option<Value>, key: &str| -> Result<Option<FieldSource>, Error> {
+            value
+                .as_ref()
+                .map(|block| {
+                    let path = root.key(key);
+                    check_location(mapping(block, &path)?, &path, false).map(|(source, _)| source)
+                })
+                .transpose()
+        };
+        Ok(TrackerMapping {
+            state: document
+                .state
+                .as_ref()
+                .map(|block| state(block, &root.key("state")))
+                .transpose()?,
+            short_title: location(&document.short_title, "short_title")?,
+            plan_verdict: location(&document.plan_verdict, "plan_verdict")?,
+            decomp_verdict: location(&document.decomp_verdict, "decomp_verdict")?,
+            fields: document.fields.clone(),
+        })
+    }
+
+    /// `state`, in either form, `None` when the mapping has none.
+    pub fn state(&self) -> Option<&StateSettings> {
+        self.state.as_ref()
+    }
+
+    /// Where `short_title` lives on the tracker, `None` when the mapping has none.
+    pub fn short_title(&self) -> Option<&FieldSource> {
+        self.short_title.as_ref()
+    }
+
+    /// Where `plan_verdict` lives on the tracker, `None` when the mapping has none.
+    pub fn plan_verdict(&self) -> Option<&FieldSource> {
+        self.plan_verdict.as_ref()
+    }
+
+    /// Where `decomp_verdict` lives on the tracker, `None` when the mapping has none.
+    pub fn decomp_verdict(&self) -> Option<&FieldSource> {
+        self.decomp_verdict.as_ref()
+    }
+
+    /// The role's map from `fields.<role>`, with its mode, `None` when the entry is absent or
+    /// `off`, as [`RepoConfig::field_map`](crate::RepoConfig::field_map) gives it.
+    pub fn field_map<R: Role>(&self) -> Option<FieldMap<R::Scale>> {
+        let entry = self.fields.as_ref()?.get(R::NAME)?;
+        let path = Path::root().key("fields").key(R::NAME);
+        let spec = field_spec(entry, &path).ok()??;
+        FieldMap::new(spec).ok()
+    }
+}
+
+/// Whether the state block `block` is in the section form: it holds `states` or `extra`.
+pub(crate) fn is_section_form(block: &Value) -> bool {
+    block
+        .as_object()
+        .is_some_and(|state| state.contains_key("states") || state.contains_key("extra"))
+}
+
+/// The state block `block` at `path`, in either form, as one [`StateSettings`].
+fn state(block: &Value, path: &Path) -> Result<StateSettings, Error> {
+    let map = mapping(block, path)?;
+    if !is_section_form(block) {
+        known(
+            map,
+            path,
+            &["source", "field", "label", "status", "options"],
+        )?;
+        let (source, status) = check_location(map, path, true)?;
+        let options = check_options(map.get("options"), &path.key("options"))?;
+        return Ok(StateSettings {
+            source,
+            status: status.ok_or_else(|| Error::schema(&path.key("status"), "is missing"))?,
+            options,
+        });
+    }
+    known(
+        map,
+        path,
+        &["source", "field", "label", "status", "states", "extra"],
+    )?;
+    let (source, status) = check_location(map, path, true)?;
+    let section = check_state_section(block, path)?;
+    let mut options: Vec<StateOption> = LifecycleState::ALL
+        .iter()
+        .map(|&state| StateOption {
+            name: section.option(state).to_owned(),
+            status: section.status(state).map(str::to_owned),
+        })
+        .collect();
+    options.extend(section.extra.iter().cloned());
+    Ok(StateSettings {
+        source,
+        status: status.ok_or_else(|| Error::schema(&path.key("status"), "is missing"))?,
+        options,
+    })
+}

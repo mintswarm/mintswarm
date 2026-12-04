@@ -1368,7 +1368,7 @@ fn check_tracker_value(
 
 /// The location keys of a tracker value block at `path`: `source`, `field` and `label`, built
 /// into its [`FieldSource`], and, `with_status`, `status`. The block's other keys are not read.
-fn check_location(
+pub(crate) fn check_location(
     block: &Map<String, Value>,
     path: &Path,
     with_status: bool,
@@ -1481,7 +1481,7 @@ fn check_fields(value: &Value, path: &Path, roles: &[&dyn RoleDescriptor]) -> Re
 }
 
 /// One `tracker.fields.<role>` entry, `None` for `source: off`, whose keys are still checked.
-fn field_spec(value: &Value, path: &Path) -> Result<Option<FieldMapSpec>, Error> {
+pub(crate) fn field_spec(value: &Value, path: &Path) -> Result<Option<FieldMapSpec>, Error> {
     let entry = mapping(value, path)?;
     known(
         entry,

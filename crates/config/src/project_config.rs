@@ -16,6 +16,15 @@
 //! documents, which name App roles. [`load_tracker_mapping`] reads and checks one tracker's
 //! mapping alone.
 //!
+//! Once every check passes, the loader keeps one [`RepoView`] per code repository: that checked
+//! union, with the mapping of the repository's tracker merged under `tracker` and `tracker.kind`
+//! set from the record, as one repository config, with the sources of the documents it was built
+//! from. A mapping whose `state` is in the section form leaves its `state` out of the view, since
+//! the repository config takes the flat form only; [`TrackerMapping`](crate::TrackerMapping)
+//! reads it. Intake trust and the actions are not in the view: they are read from
+//! [`ProjectConfig::intake_trust`], [`ProjectConfig::actions`] and
+//! [`ProjectConfig::repository_actions`], which name App roles.
+//!
 //! Until mintswarm's own files move, a location whose project document is absent may hold today's
 //! `config.yaml` instead. That kind's documents are then split from it through the home table
 //! ([`split`]), which a project with one repository and one tracker only may do; the settings
@@ -32,7 +41,7 @@ use std::future::Future;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
-use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
+use mintswarm_domain::project::{AppRole, CodeRepository, Location, ProjectRecord, Tracker};
 use mintswarm_domain::role::roles;
 use mintswarm_domain::vcs::RepoPath;
 use serde::de::DeserializeOwned;
@@ -47,6 +56,7 @@ use crate::homes::{
     SplitDocuments, UnmappedApp, check_homes, has_home_under, home_of, misplaced_text, normalise,
     record_text, split, unmapped_text,
 };
+use crate::mapping::is_section_form;
 use crate::schema::{check_intake_trust, check_mapping, check_role_actions, mapping};
 use crate::{Error, IntakeTrust, Path, RepoConfig, RoleActionTable, parse_yaml};
 
@@ -149,6 +159,28 @@ pub struct OptionalDocument<T> {
     pub document: Option<Document<T>>,
 }
 
+/// One code repository's checked config, as [`ProjectConfig::view`] gives it: the definitions,
+/// repository and settings union, with the mapping of the repository's tracker under `tracker`
+/// and `tracker.kind` from the record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoView {
+    config: RepoConfig,
+    sources: Vec<DocumentSource>,
+}
+
+impl RepoView {
+    /// The repository config.
+    pub fn config(&self) -> &RepoConfig {
+        &self.config
+    }
+
+    /// The sources of the documents it was built from: the definitions, the repository file,
+    /// the settings and the mapping, in that order.
+    pub fn sources(&self) -> &[DocumentSource] {
+        &self.sources
+    }
+}
+
 /// A project's config, read and checked by [`load_project_config`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectConfig {
@@ -163,6 +195,7 @@ pub struct ProjectConfig {
     repository_settings: Vec<(RepoKey, OptionalDocument<RepositorySettingsDocument>)>,
     repository_actions: Result<Vec<(RepoKey, RoleActionTable)>, ProjectConfigError>,
     files: Vec<SingleFile>,
+    views: Vec<(RepoKey, RepoView)>,
 }
 
 impl ProjectConfig {
@@ -276,6 +309,15 @@ impl ProjectConfig {
     /// The single or stage file named `name`, such as `stages.md` or `stages/plan.md`.
     pub fn file(&self, name: &str) -> Option<&SingleFile> {
         self.files.iter().find(|file| file.name == name)
+    }
+
+    /// The view of the code repository keyed `key`, `None` when the project has no such
+    /// repository.
+    pub fn view(&self, key: &RepoKey) -> Option<&RepoView> {
+        self.views
+            .iter()
+            .find(|(repo_key, _)| repo_key == key)
+            .map(|(_, view)| view)
     }
 }
 
@@ -908,6 +950,56 @@ fn attribute(path: &str) -> DocumentKind {
     }
 }
 
+/// The tracker whose issues `repository` is read with: the first whose kind and locator are the
+/// repository's host and locator, compared in ASCII lower case, else the decision tracker.
+fn tracker_of<'a>(project: &'a ProjectRecord, repository: &CodeRepository) -> Option<&'a Tracker> {
+    project
+        .trackers()
+        .iter()
+        .find(|tracker| {
+            tracker.kind == repository.host
+                && tracker.locator.eq_ignore_ascii_case(&repository.repository)
+        })
+        .or_else(|| {
+            project
+                .trackers()
+                .iter()
+                .find(|tracker| tracker.tracker_key == *project.decision_tracker())
+        })
+}
+
+/// The view of one repository: `union`, its checked union, with `mapping`, the mapping of its
+/// tracker, merged under `tracker` (a section-form `state` left out) and `tracker.kind` set to
+/// the tracker's kind; `sources` are the documents it was built from.
+fn build_view(
+    mut union: Map<String, Value>,
+    tracker: &Tracker,
+    mapping: &Raw,
+    sources: Vec<DocumentSource>,
+) -> Result<RepoView, ProjectConfigError> {
+    let document_error = |error| ProjectConfigError::Document {
+        document: mapping.source.name.clone(),
+        error,
+    };
+    let mut sections = match normalise(&mapping.value) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    if sections.get("state").is_some_and(is_section_form) {
+        sections.remove("state");
+    }
+    sections.insert(
+        "kind".to_owned(),
+        Value::String(tracker.kind.name().to_owned()),
+    );
+    let mut wrapped = Map::new();
+    wrapped.insert("tracker".to_owned(), Value::Object(sections));
+    merge(&mut union, wrapped, &Path::root(), &mapping.source.name)?;
+    let config =
+        RepoConfig::from_value_with_roles(Value::Object(union), roles()).map_err(document_error)?;
+    Ok(RepoView { config, sources })
+}
+
 /// `value` parsed as `T`, an error naming `document` at its root.
 fn typed<T: DeserializeOwned>(value: &Value, document: &str) -> Result<T, ProjectConfigError> {
     serde_json::from_value(value.clone()).map_err(|error| ProjectConfigError::Document {
@@ -955,7 +1047,12 @@ fn finish<T: DeserializeOwned>(raw: Raw) -> Result<Document<T>, ProjectConfigErr
 ///    `definitions.yaml`, its repository file and `settings.yaml` without its `actions`, with
 ///    every repository's components, as one disjoint union, each error naming the document its
 ///    key is homed in;
-/// 8. checks each mapping's sections;
+/// 8. checks each mapping's sections, and builds each repository's [`RepoView`]: its union from
+///    step 7, with the mapping of its tracker merged under `tracker` (a section-form `state` left
+///    out) and `tracker.kind` set to that tracker's kind, through the repository config's checks
+///    again, an error naming the mapping; the repository's tracker is the first whose kind and
+///    locator are the repository's host and locator, in ASCII lower case, else the decision
+///    tracker;
 /// 9. parses each document into its typed form.
 pub async fn load_project_config<R: LocationReader>(
     reads: &R,
@@ -1124,6 +1221,7 @@ pub async fn load_project_config<R: LocationReader>(
             )?;
         }
     }
+    let mut unions = Vec::with_capacity(repositories.len());
     for repository in &repositories {
         let mut union = Map::new();
         for raw in [&definitions, repository, &settings] {
@@ -1140,7 +1238,8 @@ pub async fn load_project_config<R: LocationReader>(
                 Value::Object(union_components.clone()),
             );
         }
-        if let Err(error) = RepoConfig::from_value_with_roles(Value::Object(union), roles()) {
+        if let Err(error) = RepoConfig::from_value_with_roles(Value::Object(union.clone()), roles())
+        {
             let keys = error_keys(error.path());
             let document = match attribute(error.path()) {
                 DocumentKind::Definitions => definitions.source.name.clone(),
@@ -1157,10 +1256,33 @@ pub async fn load_project_config<R: LocationReader>(
             };
             return Err(ProjectConfigError::Document { document, error });
         }
+        unions.push(union);
     }
 
     for (_, mapping) in &mappings {
         check_mapping_sections(mapping)?;
+    }
+
+    // Each repository's view, built once every check has passed.
+    let mut views = Vec::with_capacity(repositories.len());
+    for ((code, repository), union) in project.repositories().iter().zip(&repositories).zip(unions)
+    {
+        let Some(tracker) = tracker_of(project, code) else {
+            continue;
+        };
+        let Some((_, mapping)) = mappings.iter().find(|(name, _)| *name == tracker.mapping) else {
+            continue;
+        };
+        let sources = vec![
+            definitions.source.clone(),
+            repository.source.clone(),
+            settings.source.clone(),
+            mapping.source.clone(),
+        ];
+        views.push((
+            code.repo_key.clone(),
+            build_view(union, tracker, mapping, sources)?,
+        ));
     }
 
     let repository_keys = project
@@ -1204,6 +1326,7 @@ pub async fn load_project_config<R: LocationReader>(
             .collect::<Result<_, ProjectConfigError>>()?,
         repository_actions,
         files,
+        views,
     })
 }
 

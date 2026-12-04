@@ -120,6 +120,9 @@ pub enum RepoReadError {
     Unexpected,
     /// The request could not be sent or its answer not read.
     Transport(String),
+    /// The location is outside the tree of the repository the reader serves: in another
+    /// repository, or on another ref of the same one.
+    OutOfRepository,
 }
 
 impl fmt::Display for RepoReadError {
@@ -137,6 +140,9 @@ impl fmt::Display for RepoReadError {
             Self::NotText => f.write_str("the file is not UTF-8 text"),
             Self::Unexpected => f.write_str("the host's answer is not of the expected shape"),
             Self::Transport(detail) => write!(f, "transport error: {detail}"),
+            Self::OutOfRepository => {
+                f.write_str("the location is outside the tree of the repository this reader serves")
+            }
         }
     }
 }
@@ -280,7 +286,7 @@ mod tests {
         assert!(!remote.matches(Host::Github, "owner/other"));
     }
 
-    fn others() -> [RepoReadError; 8] {
+    fn others() -> [RepoReadError; 9] {
         [
             RepoReadError::Inaccessible,
             RepoReadError::InvalidBranch,
@@ -290,6 +296,7 @@ mod tests {
             RepoReadError::NotText,
             RepoReadError::Unexpected,
             RepoReadError::Transport("GET /repos/a/b: the request failed".into()),
+            RepoReadError::OutOfRepository,
         ]
     }
 
