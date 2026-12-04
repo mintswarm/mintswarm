@@ -2,7 +2,8 @@
 //!
 //! It deletes a stale `.mintswarm/job/outputs/floor.json` first, checks its arguments with
 //! [`super::plan_args`], reads the base from a [`FreshStore`] of the working directory's
-//! repository, builds the bundle with [`plan_floor_bundle`], applies
+//! repository, takes the config's source path from the project config at the base
+//! ([`config_source`]), builds the bundle with [`plan_floor_bundle`], applies
 //! [`mintswarm_rules::plan_floor::floor`], writes `floor.json` atomically, and prints one line
 //! per rule and then `floor: hit` or `floor: clean`. Each config warning, one for each mode set to
 //! `dangerously-auto`, goes to stderr as a `warning: ` line, as `floor.py` prints it. The arguments, files,
@@ -19,8 +20,9 @@ use mintswarm_rules::exit::{Outcome, Unusable};
 use mintswarm_rules::plan_floor;
 
 use super::plan_args::{self, Spec};
+use super::project_setup;
 use super::save_output::write_both;
-use crate::exec::git::{Documents, FreshStore, plan_floor_bundle};
+use crate::exec::git::{Documents, FreshStore, GitStore, plan_floor_bundle};
 
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool plan-floor --plan PATH --components NAMES \
@@ -44,6 +46,15 @@ pub(super) fn git_probe() -> ProbeResult {
         value: ProbeValue::Unknown,
         observed_at: String::new(),
     }
+}
+
+/// The path of the config's source document at the base of `fresh`, from the project config of
+/// the checkout in `cwd` ([`project_setup::config_source`]); a refusal is unusable input.
+pub(super) fn config_source(cwd: &Path, fresh: &FreshStore) -> Result<String, Unusable> {
+    let checkout = GitStore::open_checkout(cwd)
+        .map_err(|error| Unusable::new(format!("cannot open the checkout: {error}")))?;
+    project_setup::config_source(&checkout.top, fresh.store(), &fresh.base().commit)
+        .map_err(Unusable::new)
 }
 
 /// Delete `path` under `cwd` when it exists; `false` when it exists and cannot be deleted, a
@@ -96,8 +107,10 @@ fn floor(argv: &[OsString], cwd: &Path) -> Result<(String, Vec<String>, Outcome)
     };
     let fresh = FreshStore::from_checkout(cwd, args.required("--base"), &git_probe())
         .map_err(|error| error.unusable())?;
+    let config = config_source(cwd, &fresh)?;
     let bundle = plan_floor_bundle(
         fresh.store(),
+        &config,
         fresh.base().clone(),
         &components,
         cwd,

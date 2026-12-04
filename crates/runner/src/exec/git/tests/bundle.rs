@@ -16,6 +16,16 @@ use tempfile::TempDir;
 use super::super::{BundleError, Documents, GitError, GitStore, plan_floor_bundle, read};
 use super::{Fixture, commit_with, fixture_command, fixture_git, git_probe, run_fixture, text};
 
+/// The config's source path in the fixture repository: the in-tree definitions directory's
+/// `config.yaml`.
+fn config_path() -> String {
+    format!(
+        "{}/{}",
+        mintswarm_config::DEFINITIONS_DIR,
+        mintswarm_config::CONFIG_FILE
+    )
+}
+
 const LOG: &[&str] = &["-c", "log.showSignature=false", "log", "-z", "--format=%s"];
 
 #[test]
@@ -271,6 +281,7 @@ fn plan_floor_from_the_bundle_equals_the_capture() {
         let components: Vec<String> = names.iter().map(|n| string(n).to_owned()).collect();
         let bundle = plan_floor_bundle(
             &replayed.store,
+            &config_path(),
             base(case),
             &components,
             &root,
@@ -314,7 +325,14 @@ fn extraction_failures_are_unusable() {
     };
     let widgets = ["widgets".to_owned()];
     let extract = |base: BaseRef, documents: &Documents| {
-        plan_floor_bundle(&replayed.store, base, &widgets, &root, documents)
+        plan_floor_bundle(
+            &replayed.store,
+            &config_path(),
+            base,
+            &widgets,
+            &root,
+            documents,
+        )
     };
 
     let bundle = extract(at(&head), &full).unwrap();
@@ -352,7 +370,7 @@ fn extraction_failures_are_unusable() {
                 assert_eq!(exit::code(&Err(error.unusable())), 2, "{name}");
                 match error {
                     BundleError::Base { .. } => "base",
-                    BundleError::NoConfig(_) => "no config",
+                    BundleError::NoConfig { .. } => "no config",
                     BundleError::Document { .. } => "document",
                     BundleError::Store { .. } => "store",
                     BundleError::NoMergeBase { .. }

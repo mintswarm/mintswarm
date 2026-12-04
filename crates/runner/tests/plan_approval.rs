@@ -7,7 +7,9 @@
 //! - `the_store_is_fresh_in_tmpdir_and_removed`: every content read and fetch runs in a fresh
 //!   object store in TMPDIR, which is empty again after the run;
 //! - `a_failed_write_is_one_line_exit_2`: with read-only outputs, the floor exits 2 with one line
-//!   naming the verdict and leaves no file.
+//!   naming the verdict and leaves no file;
+//! - `the_floor_records_the_config_source_path`: with both locations at `factory`, the floor
+//!   reads `factory/config.yaml` and records that path.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -26,8 +28,26 @@ fn real_git() -> PathBuf {
         .expect("git is on PATH")
 }
 
-/// A job repository with the repository's config committed, a plan and the documents, and a
-/// TMPDIR of its own.
+/// The project setup file for the sandbox's repository on `master`, with both locations at
+/// `location`. It is written untracked, so no committed tree changes.
+fn setup(location: &str) -> String {
+    format!(
+        "project: widgets
+repositories:
+  - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: master }}
+trackers:
+  - {{ tracker_key: acme--widgets, repo: acme/widgets }}
+locations:
+  definitions: {{ repo: acme/widgets, ref: master, path: {location} }}
+  settings: {{ repo: acme/widgets, ref: master, path: {location} }}
+memories: {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}
+decision_tracker: acme--widgets
+"
+    )
+}
+
+/// A job repository with the repository's config committed, an untracked setup file, a plan and
+/// the documents, and a TMPDIR of its own.
 struct Sandbox {
     dir: TempDir,
     repo: PathBuf,
@@ -37,10 +57,16 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Sandbox {
+        Sandbox::at(mintswarm_config::DEFINITIONS_DIR)
+    }
+
+    /// A sandbox whose definitions and settings are both at `location`.
+    fn at(location: &str) -> Sandbox {
         let dir = TempDir::new().expect("a temporary directory");
         let repo = dir.path().join("repo");
         let tmp = dir.path().join("tmpdir");
-        fs::create_dir_all(repo.join(".mintswarm")).expect("the repository");
+        let config = format!("{location}/{}", mintswarm_config::CONFIG_FILE);
+        fs::create_dir_all(repo.join(location)).expect("the repository");
         fs::create_dir(&tmp).expect("a TMPDIR");
         let sandbox = Sandbox {
             dir,
@@ -50,14 +76,17 @@ impl Sandbox {
         };
         // The repository config snapshot the config crate exports.
         fs::write(
-            sandbox.repo.join(".mintswarm/config.yaml"),
+            sandbox.repo.join(&config),
             mintswarm_config::test_fixtures::REPO_CONFIG,
         )
         .expect("the config");
         sandbox.git(&["init", "-q", "-b", "master"]);
-        sandbox.git(&["add", ".mintswarm/config.yaml"]);
+        sandbox.git(&["add", &config]);
         sandbox.git(&["commit", "-q", "-m", "chore(agents): config"]);
         let base = sandbox.git(&["rev-parse", "HEAD"]);
+        let setup_file = sandbox.repo.join(mintswarm_config::SETUP_FILE);
+        fs::create_dir_all(setup_file.parent().expect("a parent")).expect("the setup directory");
+        fs::write(&setup_file, setup(location)).expect("the setup file");
         for (name, text) in [
             ("plan.md", "# Plan: a case\n\nNo footprint.\n"),
             ("issue.md", "# An issue\n"),
@@ -332,4 +361,23 @@ fn a_failed_write_is_one_line_exit_2() {
     );
     assert!(floor.stdout.is_empty());
     assert_eq!(names, Vec::<String>::new());
+}
+
+/// With both locations at `factory`, plan-floor reads the config at `factory/config.yaml` and
+/// records that path as the verdict's `config`.
+#[test]
+fn the_floor_records_the_config_source_path() {
+    let sandbox = Sandbox::at("factory");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let floor = sandbox.run("plan-floor", &sandbox.floor_args(), &path);
+    assert!(
+        matches!(floor.status.code(), Some(0 | 1)),
+        "{}",
+        String::from_utf8_lossy(&floor.stderr)
+    );
+    let verdict: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(sandbox.outputs().join("floor.json")).expect("the verdict"),
+    )
+    .expect("the verdict is JSON");
+    assert_eq!(verdict["config"], "factory/config.yaml");
 }

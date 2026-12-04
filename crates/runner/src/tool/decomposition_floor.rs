@@ -3,7 +3,8 @@
 //!
 //! It deletes a stale `.mintswarm/job/outputs/floor.json` first, checks its arguments with
 //! [`super::plan_args`], reads the base from a [`FreshStore`] of the working directory's
-//! repository, builds the bundle with [`decomposition_floor_bundle`], applies
+//! repository, takes the config's source path from the project config at the base
+//! ([`config_source`]), builds the bundle with [`decomposition_floor_bundle`], applies
 //! [`mintswarm_rules::decomposition_floor::floor`], writes `floor.json` atomically, and prints one
 //! line per rule and then `floor: hit` or `floor: clean`. The arguments, files, stdout and exit
 //! codes follow `floor.py`; an unusable run's stderr is one `decomposition-floor: ` line in Rust's
@@ -17,7 +18,7 @@ use mintswarm_rules::decomposition_floor;
 use mintswarm_rules::exit::{Outcome, Unusable};
 
 use super::plan_args::{self, Spec};
-use super::plan_floor::{git_probe, remove_stale};
+use super::plan_floor::{config_source, git_probe, remove_stale};
 use super::save_output::write_both;
 use crate::exec::git::{FreshStore, decomposition_floor_bundle};
 
@@ -67,8 +68,10 @@ fn floor(argv: &[OsString], cwd: &Path) -> Result<(String, Outcome), Unusable> {
     let args = plan_args::parse(argv, &SPEC)?;
     let fresh = FreshStore::from_checkout(cwd, args.required("--base"), &git_probe())
         .map_err(|error| error.unusable())?;
+    let config = config_source(cwd, &fresh)?;
     let bundle = decomposition_floor_bundle(
         fresh.store(),
+        &config,
         fresh.base().clone(),
         cwd,
         args.required("--decomposition"),

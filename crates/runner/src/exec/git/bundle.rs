@@ -15,7 +15,7 @@ use mintswarm_rules::decomposition_floor;
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::io_phrase;
 use mintswarm_rules::landing_floor::{self, BINARY_PROBE, DiffEntry, TreeEntry};
-use mintswarm_rules::plan_floor::{Bundle, CONFIG, Item, Subjects, config};
+use mintswarm_rules::plan_floor::{Bundle, Item, Subjects, config};
 use mintswarm_rules::py::repr_str;
 use mintswarm_rules::render::glossary::is_glossary_path;
 use rustix::fs::{FileType, Mode, OFlags};
@@ -65,9 +65,14 @@ pub enum BundleError {
         #[source]
         source: GitError,
     },
-    /// The base commit has no config.
-    #[error("no {CONFIG} at {0}")]
-    NoConfig(String),
+    /// The base commit has no config at the path given.
+    #[error("no {path} at {commit}")]
+    NoConfig {
+        /// The config's path.
+        path: String,
+        /// The base commit.
+        commit: String,
+    },
     /// The store could not be read at the base commit.
     #[error("cannot read the {what} at {commit}")]
     Store {
@@ -125,11 +130,12 @@ impl BundleError {
     }
 }
 
-/// The plan floor's bundle for the plan at `base` and the issue's `components`: the config and the
-/// raw subjects from `store` at `base.commit`, and the documents and the result records beside the
-/// analysis and the plan read under `root`.
+/// The plan floor's bundle for the plan at `base` and the issue's `components`: the config at the
+/// path `config` and the raw subjects from `store` at `base.commit`, and the documents and the
+/// result records beside the analysis and the plan read under `root`.
 pub fn plan_floor_bundle(
     store: &GitStore,
+    config: &str,
     base: BaseRef,
     components: &[String],
     root: &Path,
@@ -150,10 +156,7 @@ pub fn plan_floor_bundle(
             source,
         }
     };
-    let config = store
-        .read_blob(&commit, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(at("config"))?
-        .ok_or_else(|| BundleError::NoConfig(commit.0.clone()))?;
+    let bytes = config_at(store, config, &commit)?;
     let plan = document(root, &documents.plan, "plan")?;
     let optional = |path: &Option<String>, what| {
         path.as_deref()
@@ -170,7 +173,7 @@ pub fn plan_floor_bundle(
     let plan_record = record(root, &documents.plan)?;
     let subjects = read::subjects(store, &commit).map_err(at("history"))?;
     Ok(Bundle {
-        config: Item::new(CONFIG, config),
+        config: Item::new(config, bytes),
         subjects: Subjects::new(subjects),
         base: BaseRef {
             reference: base.reference,
@@ -187,9 +190,11 @@ pub fn plan_floor_bundle(
 }
 
 /// The decomposition floor's bundle for the decomposition and the issue document at `base`: the
-/// raw config from `store` at `base.commit`, and both documents read under `root`.
+/// config at the path `config` from `store` at `base.commit`, and both documents read under
+/// `root`.
 pub fn decomposition_floor_bundle(
     store: &GitStore,
+    config: &str,
     base: BaseRef,
     root: &Path,
     decomposition: &str,
@@ -202,14 +207,7 @@ pub fn decomposition_floor_bundle(
             commit: base.commit.0.clone(),
             source,
         })?;
-    let config = store
-        .read_blob(&commit, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(|source| BundleError::Store {
-            what: "config",
-            commit: commit.0.clone(),
-            source,
-        })?
-        .ok_or_else(|| BundleError::NoConfig(commit.0.clone()))?;
+    let bytes = config_at(store, config, &commit)?;
     let decomposition = document(root, decomposition, "decomposition")?;
     let issue_document = document(root, issue_document, "issue document")?;
     Ok(decomposition_floor::Bundle {
@@ -219,12 +217,27 @@ pub fn decomposition_floor_bundle(
             reference: base.reference,
             commit,
         },
-        config,
+        config: Item::new(config, bytes),
     })
 }
 
+/// The bytes of the config at the path `config` at `commit` in `store`.
+fn config_at(store: &GitStore, config: &str, commit: &RevId) -> Result<Vec<u8>, BundleError> {
+    store
+        .read_blob(commit, &RepoPath(config.as_bytes().to_vec()))
+        .map_err(|source| BundleError::Store {
+            what: "config",
+            commit: commit.0.clone(),
+            source,
+        })?
+        .ok_or_else(|| BundleError::NoConfig {
+            path: config.to_owned(),
+            commit: commit.0.clone(),
+        })
+}
+
 /// The landing floor's bundle for the change from `base` to `head`, both commits in `store`, a
-/// fresh store holding both: the config at the base, the merge base, the diff from it to the head
+/// fresh store holding both: the config at the path `config` at the base, the merge base, the diff from it to the head
 /// with its modes, blob ids, hunks, probes and contents, the base's root and `.github` listings,
 /// and the plan and the facts read under `root`.
 ///
@@ -238,6 +251,7 @@ pub fn decomposition_floor_bundle(
 /// plan are read. A path or name that is not UTF-8 is [`BundleError::Path`].
 pub fn landing_floor_bundle(
     store: &GitStore,
+    config: &str,
     base: BaseRef,
     head: BaseRef,
     root: &Path,
@@ -261,10 +275,7 @@ pub fn landing_floor_bundle(
     let head_commit = store
         .resolve(&head.commit.0)
         .map_err(at("head", &head.commit))?;
-    let config = store
-        .read_blob(&base_commit, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(at("config", &base_commit))?
-        .ok_or_else(|| BundleError::NoConfig(base_commit.0.clone()))?;
+    let bytes = config_at(store, config, &base_commit)?;
     let merge_base = read::merge_base(store, &base_commit, &head_commit)
         .map_err(at("merge base", &head_commit))?
         .ok_or_else(|| BundleError::NoMergeBase {
@@ -299,7 +310,7 @@ pub fn landing_floor_bundle(
             hunks: None,
         });
     }
-    let needed = match config::view(&config, inputs.components) {
+    let needed = match config::view(config, &bytes, inputs.components) {
         Ok(view) => {
             let hunks = diff::hunks(store, &merge_base, &head_commit, &changes.files)
                 .map_err(at("hunks", &head_commit))?;
@@ -336,7 +347,7 @@ pub fn landing_floor_bundle(
     let facts = read_facts(root, inputs.facts)?;
     let plan = document(root, inputs.plan, "plan")?;
     Ok(landing_floor::Bundle {
-        config: Item::new(CONFIG, config),
+        config: Item::new(config, bytes),
         plan,
         facts,
         components: inputs.components.to_vec(),

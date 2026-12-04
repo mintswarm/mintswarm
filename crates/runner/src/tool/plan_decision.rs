@@ -27,7 +27,7 @@ use mintswarm_rules::exit::{Outcome, Unusable};
 use mintswarm_rules::plan_decision::{self, Assessment, Input, Inputs};
 
 use super::plan_args::{self, Spec};
-use super::plan_floor::{self, git_probe, remove_stale};
+use super::plan_floor::{self, config_source, git_probe, remove_stale};
 use super::save_output::write_both;
 use crate::exec::git::{Documents, FreshStore, glossary_files, plan_floor_bundle};
 
@@ -136,8 +136,10 @@ fn decision(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
     };
     let fresh = FreshStore::from_checkout(cwd, args.required("--base"), &git_probe())
         .map_err(|error| error.unusable())?;
+    let config = config_source(cwd, &fresh)?;
     let bundle = plan_floor_bundle(
         fresh.store(),
+        &config,
         fresh.base().clone(),
         &components,
         cwd,

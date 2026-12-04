@@ -94,7 +94,7 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         .read_blob(&scope.base, &RepoPath(CONFIG.as_bytes().to_vec()))
         .map_err(|error| failure(&error))?
         .ok_or_else(|| Unusable::new(format!("no {CONFIG} at the base")))?;
-    let view = pr_labels::view(&config)?;
+    let view = pr_labels::view(CONFIG, &config)?;
 
     let paths = changed::paths(store, &scope)?;
 

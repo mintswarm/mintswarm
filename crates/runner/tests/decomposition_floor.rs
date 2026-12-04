@@ -56,6 +56,25 @@ fn decomposition(components: &str) -> String {
 
 const ISSUE: &str = "# An issue\n\n## Acceptance criteria\n\n1. It works.\n2. It ships.\n";
 
+/// The project setup file for the sandbox's repository on `master`, with both locations at the
+/// in-tree definitions directory. It is written untracked, so no committed tree changes.
+fn setup() -> String {
+    let location = mintswarm_config::DEFINITIONS_DIR;
+    format!(
+        "project: widgets
+repositories:
+  - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: master }}
+trackers:
+  - {{ tracker_key: acme--widgets, repo: acme/widgets }}
+locations:
+  definitions: {{ repo: acme/widgets, ref: master, path: {location} }}
+  settings: {{ repo: acme/widgets, ref: master, path: {location} }}
+memories: {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}
+decision_tracker: acme--widgets
+"
+    )
+}
+
 struct Sandbox {
     dir: TempDir,
     repo: PathBuf,
@@ -71,6 +90,9 @@ impl Sandbox {
         fs::create_dir(&tmp).expect("a TMPDIR");
         let sandbox = Sandbox { dir, repo, tmp };
         sandbox.git(&["init", "-q", "-b", "master"]);
+        let setup_file = sandbox.repo.join(mintswarm_config::SETUP_FILE);
+        fs::create_dir_all(setup_file.parent().expect("a parent")).expect("the setup directory");
+        fs::write(&setup_file, setup()).expect("the setup file");
         sandbox.git(&["commit", "-q", "--allow-empty", "-m", "noconfig"]);
         sandbox.git(&["tag", "noconfig"]);
         sandbox.commit_config(&config_yaml(&["agents", "docs", "web"], ""), "base");

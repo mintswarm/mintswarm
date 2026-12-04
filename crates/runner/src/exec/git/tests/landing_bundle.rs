@@ -145,6 +145,15 @@ impl Repo {
     }
 }
 
+/// The config's source path: the in-tree definitions directory's `config.yaml`.
+fn config_path() -> String {
+    format!(
+        "{}/{}",
+        mintswarm_config::DEFINITIONS_DIR,
+        mintswarm_config::CONFIG_FILE
+    )
+}
+
 fn file<'a>(path: &'a str, data: &'a [u8]) -> File<'a> {
     (path.as_bytes(), "100644", data)
 }
@@ -628,7 +637,7 @@ const NEW: &str = "crates/core/src/new.rs";
 fn landing_case(repo: &Repo) -> (String, String) {
     let base = repo.commit(
         &[
-            file(".mintswarm/config.yaml", config("shadow").as_bytes()),
+            file(&config_path(), config("shadow").as_bytes()),
             file(LIB, b"fn a() {}\n"),
             file(".github/dependabot.yml", b"version: 2\n"),
         ],
@@ -636,14 +645,14 @@ fn landing_case(repo: &Repo) -> (String, String) {
     );
     let head = repo.commit(
         &[
-            file(".mintswarm/config.yaml", b"loosened: true\n"),
+            file(&config_path(), b"loosened: true\n"),
             file(LIB, b"// a comment\nfn a() {}\nfn b() {}\n"),
             file(NEW, b"fn c() {}\n"),
             file(".github/dependabot.yml", b"version: 2\n"),
         ],
         &[&base],
     );
-    let plan = plan(&[".mintswarm/config.yaml", LIB, NEW], &[NEW]);
+    let plan = plan(&[config_path().as_str(), LIB, NEW], &[NEW]);
     repo.write("plan.md", plan.as_bytes());
     repo.write(
         "facts.json",
@@ -656,6 +665,7 @@ fn bundle_of(repo: &Repo, fresh: &FreshStore) -> Result<landing_floor::Bundle, B
     let components = vec!["core".to_owned()];
     landing_floor_bundle(
         fresh.store(),
+        &config_path(),
         fresh.base().clone(),
         fresh.head().unwrap().clone(),
         &repo.work,
@@ -700,12 +710,12 @@ fn the_landing_bundle_reads_the_config_at_the_base() {
     let repo = Repo::new();
     let (base, head) = landing_case(&repo);
     // a loosened config in the working tree too
-    std::fs::create_dir_all(repo.work.join(".mintswarm")).unwrap();
-    repo.write(".mintswarm/config.yaml", b"loosened: worktree\n");
+    std::fs::create_dir_all(repo.work.join(mintswarm_config::DEFINITIONS_DIR)).unwrap();
+    repo.write(&config_path(), b"loosened: worktree\n");
     let fresh = repo.fresh(&base, &head).unwrap();
     let bundle = bundle_of(&repo, &fresh).unwrap();
     assert_eq!(bundle.config.bytes, config("shadow").as_bytes());
-    assert_eq!(bundle.config.path, ".mintswarm/config.yaml");
+    assert_eq!(bundle.config.path, config_path());
 }
 
 #[test]
@@ -716,6 +726,7 @@ fn a_config_that_does_not_load_gives_no_hunks_and_no_contents() {
     let components = vec!["nosuch".to_owned()];
     let bundle = landing_floor_bundle(
         fresh.store(),
+        &config_path(),
         fresh.base().clone(),
         fresh.head().unwrap().clone(),
         &repo.work,
@@ -771,7 +782,7 @@ fn a_non_utf8_name_in_the_base_root_or_github_listing_is_refused() {
         let repo = Repo::new();
         let base = repo.commit(
             &[
-                file(".mintswarm/config.yaml", config("shadow").as_bytes()),
+                file(&config_path(), config("shadow").as_bytes()),
                 file(".github/ok.yml", b"ok\n"),
                 (odd, "100644", b"x\n"),
             ],
@@ -779,7 +790,7 @@ fn a_non_utf8_name_in_the_base_root_or_github_listing_is_refused() {
         );
         let head = repo.commit(
             &[
-                file(".mintswarm/config.yaml", config("shadow").as_bytes()),
+                file(&config_path(), config("shadow").as_bytes()),
                 file(".github/ok.yml", b"ok\n"),
                 (odd, "100644", b"x\n"),
                 file(LIB, b"fn a() {}\n"),
@@ -801,13 +812,10 @@ fn a_non_utf8_name_in_the_base_root_or_github_listing_is_refused() {
 #[test]
 fn a_non_utf8_diff_path_is_refused() {
     let repo = Repo::new();
-    let base = repo.commit(
-        &[file(".mintswarm/config.yaml", config("shadow").as_bytes())],
-        &[],
-    );
+    let base = repo.commit(&[file(&config_path(), config("shadow").as_bytes())], &[]);
     let head = repo.commit(
         &[
-            file(".mintswarm/config.yaml", config("shadow").as_bytes()),
+            file(&config_path(), config("shadow").as_bytes()),
             (b"crates/core/odd\xff.rs", "100644", b"x\n"),
         ],
         &[&base],
@@ -829,10 +837,7 @@ fn a_non_utf8_diff_path_is_refused() {
 #[test]
 fn unrelated_base_and_head_have_no_merge_base() {
     let repo = Repo::new();
-    let base = repo.commit(
-        &[file(".mintswarm/config.yaml", config("shadow").as_bytes())],
-        &[],
-    );
+    let base = repo.commit(&[file(&config_path(), config("shadow").as_bytes())], &[]);
     let head = repo.commit(&[file(LIB, b"x\n")], &[]);
     repo.write("plan.md", b"plan");
     repo.write("facts.json", b"{}");

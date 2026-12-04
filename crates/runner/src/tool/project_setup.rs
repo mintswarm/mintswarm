@@ -1,5 +1,7 @@
 //! The project record and the checkout's repository, for the tools that read project config at
-//! a commit of their own checkout: `tool field` and `tool commit`.
+//! a commit of their own checkout: `tool field`, `tool commit` and the floor tools (`tool
+//! plan-floor`, `tool plan-decision`, `tool decomposition-floor` and `tool landing-floor`), which
+//! take the path of the config's source document from it ([`config_source`]).
 //!
 //! The record comes from the setup file ([`SETUP_FILE`]) in the checkout, through
 //! [`load_project_setup`] and [`ProjectDraft::into_record`](mintswarm_domain::project::ProjectDraft::into_record).
@@ -12,7 +14,8 @@ use std::fmt;
 use std::path::Path;
 
 use mintswarm_config::{
-    Pins, ProjectConfig, ProjectConfigError, SETUP_FILE, load_project_config, load_project_setup,
+    CONFIG_FILE, DocumentSource, Pins, ProjectConfig, ProjectConfigError, SETUP_FILE,
+    load_project_config, load_project_setup,
 };
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::project::{CodeRepository, ProjectRecord};
@@ -124,4 +127,149 @@ pub(crate) fn load_blocking(
     runtime
         .block_on(load_project_config(&reader, record, &pins(commit), None))
         .map_err(LoadError::Config)
+}
+
+/// The path of the repository config's source document at `commit` of the checkout whose work
+/// tree's top is `top`, read through `store`: the one distinct source of the checkout
+/// repository's view, which the floors read and their records name.
+///
+/// When the project config does not load, the path is the definitions location's
+/// [`CONFIG_FILE`], so a floor words a config that does not load itself. Refused, as its message:
+/// a setup file that is missing or unusable, a checkout repository that cannot be found or no
+/// runtime, a project config with no view of the checkout's repository, and a view built from
+/// several distinct source documents, naming each.
+pub(crate) fn config_source(
+    top: &Path,
+    store: &GitStore,
+    commit: &RevId,
+) -> Result<String, String> {
+    let record = record(top).map_err(|error| error.to_string())?;
+    let config = match load_blocking(store, &record, commit) {
+        Ok(config) => config,
+        Err(LoadError::Setup(message)) => return Err(message),
+        Err(LoadError::Config(_)) => return Ok(fallback(&record.definitions().path)),
+    };
+    let repository = checkout_repository(&record)?;
+    let view = config
+        .view(&repository.repo_key)
+        .ok_or_else(|| format!("the project config has no view of {}", repository.repo_key))?;
+    single_source(view.sources())
+}
+
+/// The definitions location's [`CONFIG_FILE`], under its `path`: the file alone at the root.
+fn fallback(path: &str) -> String {
+    if path.is_empty() {
+        CONFIG_FILE.to_owned()
+    } else {
+        format!("{path}/{CONFIG_FILE}")
+    }
+}
+
+/// The path of the one distinct source among `sources`, the same path with the same sha256 in
+/// each; refused, naming every distinct path in order, when there are several or none.
+fn single_source(sources: &[DocumentSource]) -> Result<String, String> {
+    let mut distinct: Vec<&DocumentSource> = Vec::new();
+    for source in sources {
+        if !distinct
+            .iter()
+            .any(|seen| seen.path == source.path && seen.sha256 == source.sha256)
+        {
+            distinct.push(source);
+        }
+    }
+    match distinct.as_slice() {
+        [one] => Ok(String::from_utf8_lossy(&one.path.0).into_owned()),
+        _ => {
+            let paths: Vec<String> = distinct
+                .iter()
+                .map(|source| String::from_utf8_lossy(&source.path.0).into_owned())
+                .collect();
+            Err(format!(
+                "the repository config is built from {} source documents ({}), and the floors \
+                 bind one",
+                distinct.len(),
+                paths.join(", ")
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mintswarm_config::LocationKind;
+    use mintswarm_domain::hosting::Host;
+    use mintswarm_domain::project::Location;
+    use mintswarm_domain::vcs::{BranchName, RepoPath};
+
+    use super::*;
+
+    fn source(path: &str, sha256: &str) -> DocumentSource {
+        DocumentSource {
+            name: "config.yaml".to_owned(),
+            kind: LocationKind::Definitions,
+            location: Location {
+                host: Host::Github,
+                repository: "owner/name".to_owned(),
+                git_ref: BranchName("master".to_owned()),
+                path: "factory".to_owned(),
+                installation_id: None,
+            },
+            path: RepoPath(path.as_bytes().to_vec()),
+            commit: RevId("0".repeat(40)),
+            sha256: sha256.to_owned(),
+        }
+    }
+
+    #[test]
+    fn one_source_gives_its_path() {
+        let sources = [source("factory/config.yaml", "a")];
+        assert_eq!(
+            single_source(&sources).as_deref(),
+            Ok("factory/config.yaml")
+        );
+    }
+
+    #[test]
+    fn the_same_source_repeated_is_one_source() {
+        let sources = [
+            source("factory/config.yaml", "a"),
+            source("factory/config.yaml", "a"),
+            source("factory/config.yaml", "a"),
+        ];
+        assert_eq!(
+            single_source(&sources).as_deref(),
+            Ok("factory/config.yaml")
+        );
+    }
+
+    #[test]
+    fn several_distinct_sources_are_refused_naming_each() {
+        let sources = [
+            source("factory/definitions.yaml", "a"),
+            source("factory/settings.yaml", "b"),
+            source("factory/definitions.yaml", "a"),
+        ];
+        let message = single_source(&sources).unwrap_err();
+        assert!(message.contains("factory/definitions.yaml, factory/settings.yaml"));
+    }
+
+    #[test]
+    fn the_same_path_with_other_bytes_is_another_source() {
+        let sources = [
+            source("factory/config.yaml", "a"),
+            source("factory/config.yaml", "b"),
+        ];
+        assert!(single_source(&sources).is_err());
+    }
+
+    #[test]
+    fn no_source_is_refused() {
+        assert!(single_source(&[]).is_err());
+    }
+
+    #[test]
+    fn the_fallback_is_the_definitions_config_file() {
+        assert_eq!(fallback(".mintswarm"), ".mintswarm/config.yaml");
+        assert_eq!(fallback(""), "config.yaml");
+    }
 }

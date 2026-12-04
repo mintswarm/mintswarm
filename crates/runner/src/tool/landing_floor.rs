@@ -2,7 +2,8 @@
 //!
 //! It deletes a stale `.mintswarm/job/outputs/landing-floor.json` first, checks its arguments
 //! with [`super::plan_args`], reads the base and the head from one [`FreshStore`] of the working
-//! directory's repository, builds the bundle with [`landing_floor_bundle`], applies
+//! directory's repository, takes the config's source path from the project config at the base
+//! ([`config_source`]), builds the bundle with [`landing_floor_bundle`], applies
 //! [`mintswarm_rules::landing_floor::floor`], writes `landing-floor.json` atomically, and prints
 //! one line per rule, an `evidence: ` line for each line-limit overrun and then `floor: hit` or
 //! `floor: clean`. Each config warning, one for each mode set to `dangerously-auto`, goes to
@@ -21,7 +22,7 @@ use mintswarm_rules::py::repr_str;
 use mintswarm_rules::readiness::printable;
 
 use super::plan_args::{self, Spec};
-use super::plan_floor::{git_probe, remove_stale};
+use super::plan_floor::{config_source, git_probe, remove_stale};
 use super::save_output::write_both;
 use crate::exec::git::{FreshStore, LandingInputs, landing_floor_bundle};
 
@@ -99,8 +100,16 @@ fn floor(argv: &[OsString], cwd: &Path) -> Result<(String, Vec<String>, Outcome)
         facts: args.required("--facts"),
         components: &components,
     };
-    let bundle = landing_floor_bundle(fresh.store(), fresh.base().clone(), head, cwd, &inputs)
-        .map_err(|error| error.unusable())?;
+    let config = config_source(cwd, &fresh)?;
+    let bundle = landing_floor_bundle(
+        fresh.store(),
+        &config,
+        fresh.base().clone(),
+        head,
+        cwd,
+        &inputs,
+    )
+    .map_err(|error| error.unusable())?;
     drop(fresh);
     let floor = landing_floor::floor(&bundle)?;
     write_both(&[(cwd.join(VERDICT), &floor.text())])

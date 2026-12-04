@@ -1,5 +1,5 @@
-//! `tool landing-floor` run as the built binary in a sandbox repository with no
-//! `.mintswarm/dogfood/`. The tag `base` holds a config with `require_human.paths`, no
+//! `tool landing-floor` run as the built binary in a sandbox repository whose
+//! `.mintswarm/dogfood/` holds only an untracked project setup file. The tag `base` holds a config with `require_human.paths`, no
 //! `.github/workflows` and landing mode `shadow`; `clean` edits the library with a comment line
 //! and adds a file; `loose` adds a secret and loosens the config at the head; `sub` adds a gitlink
 //! with a `.gitmodules` `ignore = all`; `humanbase` is a base under landing mode `human` with
@@ -9,7 +9,7 @@
 //! - every unusable class: exit 2, no verdict even where a stale one was, one stderr line;
 //! - the hardening: the config at the base alone, the environment, `diff.external`, `.gitmodules`
 //!   and a head the base contains;
-//! - the facts refusals, the tripwire stubs, and the missing dogfood directory.
+//! - the facts refusals, the tripwire stubs, and no dogfood script.
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
@@ -124,6 +124,25 @@ fn facts(base: &str, head: &str, plan_sha: &str) -> String {
         + "\n"
 }
 
+/// The project setup file for the sandbox's repository on `master`, with both locations at the
+/// in-tree definitions directory. It is written untracked, so no committed tree changes.
+fn setup() -> String {
+    let location = mintswarm_config::DEFINITIONS_DIR;
+    format!(
+        "project: widgets
+repositories:
+  - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: master }}
+trackers:
+  - {{ tracker_key: acme--widgets, repo: acme/widgets }}
+locations:
+  definitions: {{ repo: acme/widgets, ref: master, path: {location} }}
+  settings: {{ repo: acme/widgets, ref: master, path: {location} }}
+memories: {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}
+decision_tracker: acme--widgets
+"
+    )
+}
+
 struct Sandbox {
     dir: TempDir,
     repo: PathBuf,
@@ -182,6 +201,7 @@ impl Sandbox {
 
         sandbox.git(&["checkout", "-q", "-f", "master"]);
         sandbox.git(&["clean", "-q", "-f", "-d", "-e", "cases"]);
+        sandbox.write(mintswarm_config::SETUP_FILE, &setup());
         sandbox.write("cases/plan.md", &plan(&[LIB, NEW], &[NEW]));
         sandbox.write("cases/small.md", &plan(&[LIB], &[]));
         // the secret is left undeclared, so the base's require_human covers it
@@ -193,7 +213,7 @@ impl Sandbox {
                 &[NEW, ".gitmodules", "vendor/sub"],
             ),
         );
-        assert!(!sandbox.repo.join(".mintswarm/dogfood").exists());
+        assert_eq!(dogfood_entries(&sandbox), ["project-setup.yaml"]);
         sandbox
     }
 
@@ -655,10 +675,24 @@ fn spawns_nothing_but_git() {
     );
 }
 
+/// The names in the sandbox's `.mintswarm/dogfood/`.
+fn dogfood_entries(sandbox: &Sandbox) -> Vec<String> {
+    fs::read_dir(sandbox.repo.join(".mintswarm/dogfood"))
+        .expect("the dogfood directory")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
 #[test]
-fn works_without_a_dogfood_directory() {
+fn works_with_no_dogfood_script() {
     let sandbox = Sandbox::new();
-    assert!(!sandbox.repo.join(".mintswarm/dogfood").exists());
+    assert_eq!(dogfood_entries(&sandbox), ["project-setup.yaml"]);
     let output = sandbox.case("cases/plan.md", "base", "clean");
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(sandbox.record()["verdict"], "clean");
