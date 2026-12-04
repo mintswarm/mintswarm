@@ -13,8 +13,20 @@ use std::path::{Path, PathBuf};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{BaseRef, Verdict as RuleVerdict};
 use mintswarm_rules::exit::{self, Outcome};
-use mintswarm_rules::plan_floor::{self, Bundle, CONFIG, Item, Subjects, footprint};
+use mintswarm_rules::plan_floor::{self, Bundle, Item, Subjects, footprint};
 use serde_json::Value;
+
+/// The config's source path in the capture: the in-tree definitions directory's `config.yaml`.
+fn config_path() -> String {
+    format!(
+        "{}/{}",
+        mintswarm_config::DEFINITIONS_DIR,
+        mintswarm_config::CONFIG_FILE
+    )
+}
+
+/// A source path other than the in-tree default.
+const ELSEWHERE: &str = "factory/config.yaml";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -68,7 +80,7 @@ fn runs() -> Vec<Run> {
             blobs[&(kind.to_owned(), digest)].clone()
         };
         let bundle = Bundle {
-            config: Item::new(CONFIG, blob("config")),
+            config: Item::new(config_path(), blob("config")),
             subjects: Subjects::new(blob("history")),
             base: BaseRef {
                 reference: entry["base"]["ref"].as_str().expect("a ref").to_owned(),
@@ -449,4 +461,60 @@ fn a_mismatched_binding_is_unusable() {
             "{name}"
         );
     }
+}
+
+/// `bundle` with its plan's footprint replaced by one that declares only `files`.
+fn declaring(bundle: &Bundle, files: &[&str]) -> Bundle {
+    let text = String::from_utf8(bundle.plan.bytes.clone()).expect("a UTF-8 plan");
+    let (head, rest) = text.split_once("```json\n").expect("a footprint block");
+    let (_, tail) = rest
+        .split_once("\n```\n")
+        .expect("a closed footprint block");
+    let files = serde_json::to_string(files).expect("the files as JSON");
+    let footprint = format!(
+        "{{\n  \"footprint\": {{\n    \"files\": {files},\n    \"new_files\": [],\n    \
+         \"estimated_lines\": 10,\n    \"production_lines\": 10,\n    \
+         \"new_dependencies\": [],\n    \"external_steps\": [],\n    \"gate_changes\": [],\n    \
+         \"overridden_assumptions\": []\n  }}\n}}"
+    );
+    Bundle {
+        plan: Item::new(
+            &bundle.plan.path,
+            format!("{head}```json\n{footprint}\n```\n{tail}").into_bytes(),
+        ),
+        ..bundle.clone()
+    }
+}
+
+/// The `gate-changes` reasons on `bundle` that name the config as the gate definitions.
+fn config_reasons(bundle: &Bundle) -> Vec<String> {
+    reasons(bundle, "gate-changes")
+        .into_iter()
+        .filter(|reason| reason.ends_with(" holds the gate definitions (pipeline.gates.run)"))
+        .collect()
+}
+
+#[test]
+fn the_source_path_is_recorded_and_protected() {
+    let runs = runs();
+    let clean = runs
+        .iter()
+        .find(|run| run.exit == 0 && run.bundle.components == ["docs"])
+        .expect("a captured clean docs run");
+    let mut moved = clean.bundle.clone();
+    moved.config = Item::new(ELSEWHERE, moved.config.bytes.clone());
+
+    let floor = plan_floor::floor(&moved).expect("a usable bundle");
+    assert_eq!(floor.record().config, ELSEWHERE);
+
+    assert_eq!(
+        config_reasons(&declaring(&moved, &[ELSEWHERE])),
+        [format!(
+            "{ELSEWHERE} holds the gate definitions (pipeline.gates.run)"
+        )]
+    );
+    assert_eq!(
+        config_reasons(&declaring(&moved, &[&config_path()])),
+        Vec::<String>::new()
+    );
 }

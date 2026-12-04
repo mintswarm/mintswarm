@@ -144,7 +144,14 @@ fn bundle_of(decomposition: Vec<u8>, issue: Vec<u8>, config: Vec<u8>) -> Bundle 
             reference: "base".to_owned(),
             commit: RevId(COMMIT.to_owned()),
         },
-        config,
+        config: Item::new(
+            format!(
+                "{}/{}",
+                mintswarm_config::DEFINITIONS_DIR,
+                mintswarm_config::CONFIG_FILE
+            ),
+            config,
+        ),
     }
 }
 

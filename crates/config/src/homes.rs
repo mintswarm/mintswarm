@@ -189,6 +189,9 @@ pub const STAGE_FILES: [&str; 10] = [
 /// Today's single repository config, which a location may hold instead of its documents until
 /// mintswarm's files move.
 pub const CONFIG_FILE: &str = "config.yaml";
+/// The in-tree definitions directory, from the repository's root: where a repository that keeps
+/// its factory definitions in its tree holds them on its work branch.
+pub const DEFINITIONS_DIR: &str = ".mintswarm";
 /// The project setup file, from the repository's root: the dogfood stand-in for the project
 /// record, read from the checkout, never at a ref.
 pub const SETUP_FILE: &str = ".mintswarm/dogfood/project-setup.yaml";

@@ -45,7 +45,7 @@ use crate::plan_floor::rules::any_hit;
 use crate::plan_floor::{config, rule, verdict_name};
 use crate::py::lower;
 
-pub use crate::plan_floor::{CONFIG, Item};
+pub use crate::plan_floor::Item;
 
 /// The rules, in the order they are evaluated and reported.
 pub const RULES: [&str; 11] = [
@@ -157,7 +157,8 @@ pub struct TreeEntry {
 /// What the landing floor reads, each file bound by its sha256.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bundle {
-    /// `.mintswarm/config.yaml` at the base commit.
+    /// The repository config's source document at the base commit, at its own path, which the
+    /// record names and the policy protects.
     pub config: Item,
     /// The approved plan.
     pub plan: Item,
@@ -598,7 +599,7 @@ pub fn floor(bundle: &Bundle) -> Result<Floor, Unusable> {
             )));
         }
     }
-    let config = config::load(&bundle.config.bytes)?;
+    let config = config::load(&bundle.config.path, &bundle.config.bytes)?;
     let view = config::view_of(&config, &bundle.components)?;
     let landing = config.landing();
     if landing.mode == Mode::Human {
@@ -672,7 +673,7 @@ pub fn floor(bundle: &Bundle) -> Result<Floor, Unusable> {
             base: bundle.base.clone(),
             head: bundle.head.clone(),
             merge_base: bundle.merge_base.clone(),
-            config: CONFIG.to_owned(),
+            config: bundle.config.path.clone(),
             mode: landing.mode,
             verdict,
             rules: results,

@@ -13,6 +13,15 @@ const REPOSITORY: &[u8] = mintswarm_config::test_fixtures::REPO_CONFIG.as_bytes(
 
 const NONE: [&str; 0] = [];
 
+/// The config's source path, the in-tree definitions directory's `config.yaml`.
+fn path() -> String {
+    format!(
+        "{}/{}",
+        mintswarm_config::DEFINITIONS_DIR,
+        mintswarm_config::CONFIG_FILE
+    )
+}
+
 /// The sections every config needs besides `tracker`, `components` and `shared`.
 const PIPELINE: &str = "pipeline:
   plan:
@@ -30,7 +39,7 @@ fn one_component(name: &str) -> Vec<u8> {
 }
 
 fn repository() -> View {
-    view(REPOSITORY).expect("the repository config gives a view")
+    view(&path(), REPOSITORY).expect("the repository config gives a view")
 }
 
 /// A small config with components `core` and `web`, `shared` docs, and the given
@@ -48,7 +57,7 @@ fn config(components: &str) -> Vec<u8> {
 }
 
 fn small(components: &str) -> View {
-    view(&config(components)).expect("the small config gives a view")
+    view(&path(), &config(components)).expect("the small config gives a view")
 }
 
 fn run(view: &View, paths: &[&str], band: Option<Band>, pr: &[&str]) -> Changes {
@@ -114,7 +123,7 @@ fn field_mode_names_labels_component_name() {
 }
 
 fn view_of(bytes: &[u8]) -> View {
-    view(bytes).expect("a view")
+    view(&path(), bytes).expect("a view")
 }
 
 #[test]
@@ -181,7 +190,7 @@ fn a_pattern_that_builds_mintswarm_labels_is_refused() {
     ] {
         let yaml = config(&format!("    source: labels\n    label: \"{label}\"\n"));
         assert!(
-            matches!(view(&yaml), Err(Error::Pattern { .. })),
+            matches!(view(&path(), &yaml), Err(Error::Pattern { .. })),
             "{label:?}"
         );
         let by_hand = View {
@@ -197,7 +206,7 @@ fn a_pattern_that_builds_mintswarm_labels_is_refused() {
         );
     }
     let yaml = config("    source: labels\n    label: \"msw-{name}\"\n");
-    assert!(view(&yaml).is_ok());
+    assert!(view(&path(), &yaml).is_ok());
 }
 
 #[test]
@@ -213,7 +222,7 @@ fn a_component_name_that_builds_mintswarm_labels_is_refused() {
         );
         assert!(
             matches!(
-                view(yaml.as_bytes()),
+                view(&path(), yaml.as_bytes()),
                 Err(Error::ComponentLabel { component: ref c, .. }) if c == component
             ),
             "{label:?} {component:?}"
@@ -237,12 +246,12 @@ fn a_pattern_that_would_match_every_label_is_refused() {
     for label in ["{name}", "{name}{name}", "component", ""] {
         let yaml = config(&format!("    source: labels\n    label: \"{label}\"\n"));
         assert!(
-            matches!(view(&yaml), Err(Error::Pattern { .. })),
+            matches!(view(&path(), &yaml), Err(Error::Pattern { .. })),
             "{label:?}"
         );
     }
     let yaml = config("    source: labels\n");
-    assert!(matches!(view(&yaml), Err(Error::Pattern { .. })));
+    assert!(matches!(view(&path(), &yaml), Err(Error::Pattern { .. })));
 
     let by_hand = View {
         label: "{name}".to_owned(),
@@ -495,13 +504,13 @@ fn output_is_sorted_deduplicated_and_stable() {
 
 #[test]
 fn a_config_that_does_not_load_is_a_config_error() {
-    assert!(matches!(view(b"a: [1\n"), Err(Error::Config(_))));
-    assert!(matches!(view(b"\xff"), Err(Error::Config(_))));
+    assert!(matches!(view(&path(), b"a: [1\n"), Err(Error::Config(_))));
+    assert!(matches!(view(&path(), b"\xff"), Err(Error::Config(_))));
     let yaml = config("    source: issues\n");
-    assert!(matches!(view(&yaml), Err(Error::Config(_))));
+    assert!(matches!(view(&path(), &yaml), Err(Error::Config(_))));
 
     // The future tool reports every error as unusable input, exit 2.
-    let error = view(b"a: [1\n").expect_err("does not load");
+    let error = view(&path(), b"a: [1\n").expect_err("does not load");
     let Error::Config(inner) = error.clone() else {
         unreachable!()
     };

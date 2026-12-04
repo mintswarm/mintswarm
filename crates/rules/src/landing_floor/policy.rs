@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::records::{DecisionRecord, Json, RuleResult};
 
+use super::Bundle;
 use super::facts::{get, is_hash};
-use super::{Bundle, CONFIG};
 use crate::glob::matching;
 use crate::json::{Style, dumps};
 use crate::landing_facts::{BOT_SUFFIX, approver_login};
@@ -119,10 +119,10 @@ pub fn plan_approval(approval: Option<&Json>, plan_sha: &str) -> Option<String> 
     }
 }
 
-/// The protected targets: the config, the CODEOWNERS locations, the protected directory and the
-/// gate words, as given.
-fn targets(view: &View) -> Vec<&str> {
-    let mut targets = vec![CONFIG];
+/// The protected targets: the `config` source path, the CODEOWNERS locations, the protected
+/// directory and the gate words, as given.
+fn targets<'a>(config: &'a str, view: &'a View) -> Vec<&'a str> {
+    let mut targets = vec![config];
     targets.extend(CODEOWNERS);
     targets.push(PROTECTED_DIR);
     targets.extend(view.gate_words.iter().map(|(_, word)| word.as_str()));
@@ -130,9 +130,9 @@ fn targets(view: &View) -> Vec<&str> {
 }
 
 /// Each lowercased directory above a protected target, with the first target it is above.
-fn above(view: &View) -> BTreeMap<String, String> {
+fn above(config: &str, view: &View) -> BTreeMap<String, String> {
     let mut above = BTreeMap::new();
-    for target in targets(view) {
+    for target in targets(config, view) {
         let lowered = lower(target);
         let segments: Vec<&str> = lowered.split('/').collect();
         for end in 1..segments.len() {
@@ -157,6 +157,7 @@ fn coverage(
     changed: &[&str],
     footprint: Option<&Footprint>,
     cause: Option<&str>,
+    config: &str,
     view: &View,
     above: &BTreeMap<String, String>,
 ) -> Coverage {
@@ -178,7 +179,7 @@ fn coverage(
         .iter()
         .map(|(_, word)| lower(word))
         .collect();
-    gates.insert(lower(CONFIG));
+    gates.insert(lower(config));
     for path in changed {
         let lowered = lower(path);
         if !declared.contains(path) || lowered == PROTECTED_DIR || above.contains_key(&lowered) {
@@ -241,8 +242,9 @@ pub fn evaluate(
         .iter()
         .map(|entry| entry.path.as_str())
         .collect();
-    let above = above(view);
-    let coverage = coverage(&changed, footprint, cause, view, &above);
+    let config = bundle.config.path.as_str();
+    let above = above(config, view);
+    let coverage = coverage(&changed, footprint, cause, config, view, &above);
     let uncovered: Vec<&str> = changed
         .iter()
         .copied()
@@ -304,7 +306,7 @@ pub fn evaluate(
     for path in &uncovered {
         let before = reasons.len();
         let lowered = lower(path);
-        if lowered == lower(CONFIG) {
+        if lowered == lower(config) {
             reasons.push(format!("{path} holds the gates and the landing policy"));
         }
         if CODEOWNERS.contains(&lowered.as_str()) {

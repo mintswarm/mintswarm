@@ -5,7 +5,7 @@ use mintswarm_domain::records::{Json, RuleResult, Verdict};
 
 use super::config::View;
 use super::footprint::Footprint;
-use super::{CONFIG, rule};
+use super::rule;
 use crate::glob::matching;
 use crate::json;
 use crate::py::{flat, lower};
@@ -179,11 +179,13 @@ fn screen_reasons(footprint: &Footprint, screen: Option<&str>) -> Vec<String> {
 }
 
 /// The rules from `require-human-paths` to `overridden-assumptions`, in order, as `evaluate`
-/// gives them; `screen` is the screen record's text, or `None` when none is given.
+/// gives them; `config` is the path of the config's source document, which holds the gate
+/// definitions, and `screen` is the screen record's text, or `None` when none is given.
 pub fn evaluate(
     footprint: &Footprint,
     components: &[String],
     view: &View,
+    config: &str,
     screen: Option<&str>,
 ) -> Vec<RuleResult> {
     let declared = footprint.declared();
@@ -301,7 +303,7 @@ pub fn evaluate(
         .iter()
         .map(|change| format!("declared gate change: {change}"))
         .collect();
-    let config = lower(CONFIG);
+    let config = lower(config);
     for path in &declared {
         let lowered = lower(path);
         if lowered == config {

@@ -28,7 +28,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use mintswarm_config::{Trust, load_repo_config};
+use mintswarm_config::{CONFIG_FILE, DEFINITIONS_DIR, Trust, load_repo_config};
 use mintswarm_domain::hosting::{RepoReadError, RepoReads};
 use mintswarm_domain::ids::{ProjectId, RevId};
 use mintswarm_domain::tracker::Login;
@@ -37,7 +37,6 @@ use mintswarm_github::{
     AppConfig, ClientError, ConfigError, GitHubReads, GitHubRepoReads, Kinds, TokenError,
     valid_slug,
 };
-use mintswarm_rules::plan_floor::CONFIG;
 
 use super::ProjectSenders;
 use crate::tracker::github::InstallationTokens;
@@ -75,14 +74,19 @@ pub enum LoadTrustError {
     #[error(transparent)]
     Read(RepoReadError),
     /// There is no config at the work branch's head.
-    #[error("{CONFIG} is missing at the work branch's head")]
+    #[error("{} is missing at the work branch's head", config_path())]
     Missing,
     /// The config is not UTF-8 text.
-    #[error("{CONFIG} is not UTF-8 text")]
+    #[error("{} is not UTF-8 text", config_path())]
     NotText,
     /// The config does not parse or is not valid.
-    #[error("{CONFIG} is not valid: {0}")]
+    #[error("{path} is not valid: {error}", path = config_path(), error = .0)]
     Config(mintswarm_config::Error),
+}
+
+/// The repository config's path, `config.yaml` under the in-tree definitions directory.
+fn config_path() -> String {
+    format!("{DEFINITIONS_DIR}/{CONFIG_FILE}")
 }
 
 /// The admission settings `.mintswarm/config.yaml` gives at the head of `work_branch`, read only
@@ -96,7 +100,7 @@ pub async fn load_admission(
         .branch_head(work_branch)
         .await
         .map_err(LoadTrustError::Read)?;
-    let path = RepoPath(CONFIG.as_bytes().to_vec());
+    let path = RepoPath(config_path().into_bytes());
     let bytes = reads
         .read_file(&head, &path)
         .await

@@ -30,7 +30,7 @@ use crate::exit::{Outcome, Unusable, Verdict};
 use crate::json::{self, Style};
 use crate::markdown::{document_lines, issue_body, py_rstrip, py_strip, section};
 use crate::plan_floor::documents::{is_separator, table_cells};
-use crate::plan_floor::{CONFIG, Item, rule, verdict_name};
+use crate::plan_floor::{Item, rule, verdict_name};
 use crate::py::{repr, repr_str};
 
 /// The tool's name, as the verdict records it.
@@ -74,8 +74,9 @@ pub struct Bundle {
     pub issue_document: Item,
     /// The base ref as given and the commit it resolves to.
     pub base: BaseRef,
-    /// The raw bytes of `.mintswarm/config.yaml` at the base commit.
-    pub config: Vec<u8>,
+    /// The repository config's source document at the base commit, at its own path, which the
+    /// record names.
+    pub config: Item,
 }
 
 /// The verdict the floor reaches.
@@ -129,13 +130,15 @@ impl Floor {
 
 /// The verdict `floor.py` reaches on the inputs `bundle` holds, or why they cannot be used.
 ///
-/// Each document's binding is checked first. Then the config at the base must be UTF-8, must
+/// Each document's binding, the config's last, is checked first. Then the config at the base must
+/// be UTF-8, must
 /// parse as YAML, must be a mapping, and its `components` must be a mapping; the documents must
 /// be UTF-8. The rules run in [`RULES`] order.
 pub fn floor(bundle: &Bundle) -> Result<Floor, Unusable> {
     for (what, item) in [
         ("decomposition", &bundle.decomposition),
         ("issue document", &bundle.issue_document),
+        ("config", &bundle.config),
     ] {
         if digest(&item.bytes) != item.sha256 {
             return Err(Unusable::new(format!(
@@ -161,15 +164,16 @@ pub fn floor(bundle: &Bundle) -> Result<Floor, Unusable> {
     })
 }
 
-/// The component names of the config at `commit`, sorted.
-fn components(config: &[u8], commit: &str) -> Result<Vec<String>, Unusable> {
-    let text = std::str::from_utf8(config)
-        .map_err(|_| Unusable::new(format!("config: {CONFIG} at the base is not UTF-8")))?;
+/// The component names of the config `item` at `commit`, sorted; the lines name its path.
+fn components(item: &Item, commit: &str) -> Result<Vec<String>, Unusable> {
+    let path = &item.path;
+    let text = std::str::from_utf8(&item.bytes)
+        .map_err(|_| Unusable::new(format!("config: {path} at the base is not UTF-8")))?;
     let value = parse_yaml(text)
-        .map_err(|_| Unusable::new(format!("config: {CONFIG} at the base is not valid YAML")))?;
+        .map_err(|_| Unusable::new(format!("config: {path} at the base is not valid YAML")))?;
     let Value::Object(config) = value else {
         return Err(Unusable::new(format!(
-            "{CONFIG} at {commit} is not a mapping"
+            "{path} at {commit} is not a mapping"
         )));
     };
     let Some(Value::Object(components)) = config.get("components") else {
@@ -237,7 +241,7 @@ fn record_json(
                 ("commit".into(), string(&bundle.base.commit.0)),
             ]),
         ),
-        ("config".into(), string(CONFIG)),
+        ("config".into(), string(&bundle.config.path)),
         ("components".into(), strings(components)),
         ("verdict".into(), string(verdict_name(verdict))),
         ("rules".into(), Json::Array(rules)),

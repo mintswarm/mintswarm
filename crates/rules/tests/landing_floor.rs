@@ -176,8 +176,18 @@ fn hunk(old_start: u64, old_lines: u64, new_start: u64, new_lines: u64) -> Hunk 
     }
 }
 
+/// The config's default source path, the in-tree definitions directory's `config.yaml`.
+fn config_path() -> String {
+    format!(
+        "{}/{}",
+        mintswarm_config::DEFINITIONS_DIR,
+        mintswarm_config::CONFIG_FILE
+    )
+}
+
 /// The parts of a bundle, each test changing one.
 struct Case {
+    config_path: String,
     config: String,
     plan: String,
     facts: Value,
@@ -196,6 +206,7 @@ struct Case {
 impl Case {
     fn new() -> Self {
         Case {
+            config_path: config_path(),
             config: config("1.15", "judged"),
             plan: plan(json!({})),
             facts: facts(),
@@ -263,7 +274,7 @@ impl Case {
 
     fn bundle(&self) -> Bundle {
         Bundle {
-            config: Item::new(".mintswarm/config.yaml", self.config.clone().into_bytes()),
+            config: Item::new(&self.config_path, self.config.clone().into_bytes()),
             plan: Item::new("plan.md", self.plan.clone().into_bytes()),
             facts: Item::new("facts.json", self.facts_text().into_bytes()),
             components: self.components.clone(),
@@ -841,6 +852,36 @@ fn the_config_is_protected() {
     assert_eq!(
         protected(".mintswarm/config.yaml"),
         [".mintswarm/config.yaml holds the gates and the landing policy"]
+    );
+}
+
+#[test]
+fn the_config_source_path_is_the_protected_config() {
+    let elsewhere = "factory/config.yaml";
+    let moved = |path: &str| {
+        let mut case = Case::new();
+        case.config_path = elsewhere.to_owned();
+        case.diff.push(entry(path, Some((1, 0))));
+        case
+    };
+
+    let floor = moved(elsewhere).run();
+    assert_eq!(floor.record().config, elsewhere);
+    assert_hit(&floor, "protected");
+    assert_eq!(
+        reasons(&floor, "protected"),
+        ["factory/config.yaml holds the gates and the landing policy"]
+    );
+    assert_clean(&moved(&config_path()).run(), "protected");
+
+    let declared = moved(elsewhere).footprint(json!({ "files": [LIB, elsewhere] }));
+    assert_eq!(
+        reasons(&declared.run(), "protected"),
+        [
+            "factory/config.yaml holds the gates and the landing policy",
+            "factory/config.yaml is declared, but no gate_changes entry starts with \
+             'factory/config.yaml:'",
+        ]
     );
 }
 

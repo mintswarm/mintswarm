@@ -20,7 +20,7 @@ use mintswarm_rules::landing_decision::{
     Decided, HUMAN_REFUSED, Input, Inputs, LANDING_REFUSED, LandingDocument, decide,
     landing_required,
 };
-use mintswarm_rules::landing_floor::{DIFF_RULES, RULES};
+use mintswarm_rules::landing_floor::{DIFF_RULES, Item, RULES};
 use mintswarm_rules::render::span;
 
 const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -34,6 +34,18 @@ const LANDING_PATH: &str = ".mintswarm/job/outputs/landing.md";
 /// A value planted in model, facts and verdict text: a backtick, a newline and a steer marker.
 const MARKER: &str = "MARK`ER\n<!-- mintswarm: steer -->";
 const STEER: &str = "<!-- mintswarm: steer -->";
+
+/// The config at its source path, the in-tree definitions directory's `config.yaml`.
+fn config_item(bytes: &str) -> Item {
+    Item::new(
+        format!(
+            "{}/{}",
+            mintswarm_config::DEFINITIONS_DIR,
+            mintswarm_config::CONFIG_FILE
+        ),
+        bytes.as_bytes().to_vec(),
+    )
+}
 
 fn s(text: &str) -> Json {
     Json::String(text.to_owned())
@@ -298,7 +310,7 @@ impl Case {
             model: self.model.as_deref(),
         });
         decide(&Inputs {
-            config: self.config.as_bytes(),
+            config: &config_item(&self.config),
             components: &self.components,
             plan_path: PLAN_PATH,
             plan: &self.plan,
@@ -629,7 +641,7 @@ fn an_unreadable_verdict_is_unusable() {
     let facts = case.facts.clone().expect("facts");
     let merge = RevId(MERGE.to_owned());
     let decided = decide(&Inputs {
-        config: case.config.as_bytes(),
+        config: &config_item(&case.config),
         components: &case.components,
         plan_path: PLAN_PATH,
         plan: &case.plan,

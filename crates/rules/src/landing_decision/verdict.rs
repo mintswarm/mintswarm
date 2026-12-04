@@ -11,7 +11,7 @@ use mintswarm_domain::records::{
 };
 
 use crate::binding::digest;
-use crate::landing_floor::{CONFIG, DIFF_RULES, RULES};
+use crate::landing_floor::{DIFF_RULES, RULES};
 use crate::plan_decision::Input;
 use crate::plan_decision::envelope::read_keeping_surrogates;
 use crate::plan_decision::verdict::{get, is, is_rule};
@@ -158,7 +158,8 @@ pub fn approval_inputs(facts: Option<&Json>) -> ApprovalInputs {
 }
 
 /// What the verdict is held to: the digests of the plan and the facts file, the resolved commits
-/// and their merge base, the components and the landing mode at the base.
+/// and their merge base, the components, the config's source path and the landing mode at the
+/// base.
 #[derive(Clone, Copy, Debug)]
 pub struct Binding<'a> {
     /// The plan's sha256.
@@ -173,6 +174,8 @@ pub struct Binding<'a> {
     pub merge_base: Option<&'a str>,
     /// The issue's components, in the issue's order.
     pub components: &'a [String],
+    /// The path of the config's source document at the base.
+    pub config: &'a str,
     /// `pipeline.landing.mode` at the base.
     pub mode: &'a str,
 }
@@ -234,8 +237,11 @@ pub fn verdict_problems(verdict: &Json, binding: &Binding<'_>) -> Vec<String> {
     if !is(Some(field(9)), binding.mode) {
         push("the floor verdict's mode does not match the base config");
     }
-    if !is(Some(field(8)), CONFIG) {
-        push(&format!("the floor verdict's config is not {CONFIG}"));
+    if !is(Some(field(8)), binding.config) {
+        push(&format!(
+            "the floor verdict's config is not {}",
+            binding.config
+        ));
     }
     let rules = match field(11) {
         Json::Array(rules) if rules.iter().all(is_rule) => rules,

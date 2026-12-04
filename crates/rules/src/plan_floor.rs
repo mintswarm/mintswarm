@@ -30,9 +30,6 @@ use crate::binding::digest;
 use crate::exit::{Outcome, Unusable, Verdict};
 use crate::json::{self, Style};
 
-/// The config's path, which the verdict names.
-pub const CONFIG: &str = ".mintswarm/config.yaml";
-
 /// The rules that read the footprint, not evaluated after a `footprint` hit: `floor.py`'s
 /// `FOOTPRINT_RULES`.
 pub const FOOTPRINT_RULES: std::ops::Range<usize> = 1..13;
@@ -111,7 +108,8 @@ impl Subjects {
 /// What the plan floor reads, each content item bound by its sha256.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bundle {
-    /// `.mintswarm/config.yaml` at the base commit.
+    /// The repository config's source document at the base commit, at its own path, which the
+    /// verdict names.
     pub config: Item,
     /// The subjects of every commit reachable from the base commit.
     pub subjects: Subjects,
@@ -336,7 +334,11 @@ pub(crate) fn evaluate(bundle: &Bundle) -> Result<Evaluation, Unusable> {
         }
     }
     let plan = text("plan", &bundle.plan)?;
-    let view = config::view(&bundle.config.bytes, &bundle.components)?;
+    let view = config::view(
+        &bundle.config.path,
+        &bundle.config.bytes,
+        &bundle.components,
+    )?;
     if view.mode == Mode::Human {
         return Err(Unusable::new(HUMAN_REFUSED));
     }
@@ -358,7 +360,13 @@ pub(crate) fn evaluate(bundle: &Bundle) -> Result<Evaluation, Unusable> {
         ),
         Ok(parsed) => {
             let mut results = vec![rule("footprint", Vec::new())];
-            results.extend(rules::evaluate(&parsed, &bundle.components, &view, screen));
+            results.extend(rules::evaluate(
+                &parsed,
+                &bundle.components,
+                &view,
+                &bundle.config.path,
+                screen,
+            ));
             (results, Some(parsed))
         }
     };
@@ -415,7 +423,7 @@ pub fn floor(bundle: &Bundle) -> Result<Floor, Unusable> {
             screen: bundle.screen.as_ref().map(bound),
             components: bundle.components.clone(),
             base: bundle.base.clone(),
-            config: CONFIG.to_owned(),
+            config: bundle.config.path.clone(),
             mode: evaluation.view.mode,
             verdict,
             rules: evaluation.rules,

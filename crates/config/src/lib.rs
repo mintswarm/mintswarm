@@ -41,10 +41,10 @@ pub use documents::{
     SettingsDocument, SettingsMetrics, SettingsPipeline, TrustDocument,
 };
 pub use homes::{
-    CONFIG_FILE, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError, LocationKind, Lookup,
-    RECORD_HOMES, SETUP_FILE, SINGLE_FILES, STAGE_FILES, STAGES_FILE, Scope, SplitActions,
-    SplitDocuments, TENETS_FILE, UnmappedApp, check_homes, has_home_under, home_of, leaf_paths,
-    normalise, split,
+    CONFIG_FILE, DEFINITIONS_DIR, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError,
+    LocationKind, Lookup, RECORD_HOMES, SETUP_FILE, SINGLE_FILES, STAGE_FILES, STAGES_FILE, Scope,
+    SplitActions, SplitDocuments, TENETS_FILE, UnmappedApp, check_homes, has_home_under, home_of,
+    leaf_paths, normalise, split,
 };
 pub use mapping::TrackerMapping;
 pub use plane::{

@@ -29,7 +29,7 @@ use serde_json::Value;
 use crate::binding::{bind, digest};
 use crate::exit::{Outcome, Unusable, Verdict};
 use crate::json::{self, Style};
-use crate::landing_floor::{CONFIG, RULES};
+use crate::landing_floor::{Item, RULES};
 use crate::landing_judgement::{self, AUTHORITY_TRIGGERS, LandingJudgement};
 use crate::plan_decision::envelope::BANDS;
 use crate::plan_floor::config;
@@ -72,8 +72,9 @@ pub struct LandingDocument<'a> {
 /// What the landing decision reads.
 #[derive(Clone, Copy, Debug)]
 pub struct Inputs<'a> {
-    /// `.mintswarm/config.yaml` at the base commit.
-    pub config: &'a [u8],
+    /// The repository config's source document at the base commit, at its own path, which the
+    /// record names and the floor verdict must name.
+    pub config: &'a Item,
     /// The issue's components, in the issue's order.
     pub components: &'a [String],
     /// The approved plan's path, as the record names it.
@@ -400,7 +401,7 @@ fn issue_of(facts: Option<&Json>) -> Option<IssueNumber> {
 /// Under `dangerously-auto` the judgement layer is `not-run`, and `would_be` and `effective` are
 /// `auto` exactly on a usable clean floor. `acts` is always false.
 pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
-    let config = config::load(inputs.config)?;
+    let config = config::load(&inputs.config.path, &inputs.config.bytes)?;
     let view = config::view_of(&config, inputs.components)?;
     std::str::from_utf8(inputs.plan).map_err(|error| {
         Unusable::new(format!(
@@ -435,6 +436,7 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
         head: &inputs.head.commit.0,
         merge_base: inputs.merge_base.map(|m| m.0.as_str()),
         components: inputs.components,
+        config: &inputs.config.path,
         mode: mode.name(),
     };
     let floor = verdict::floor_layer(inputs.verdict, &binding, &facts.problems);
@@ -454,7 +456,7 @@ pub fn decide(inputs: &Inputs<'_>) -> Result<Decided, Unusable> {
             base: inputs.base.clone(),
             head: inputs.head.clone(),
             config: ConfigRef {
-                path: CONFIG.to_owned(),
+                path: inputs.config.path.clone(),
                 commit: inputs.base.commit.clone(),
             },
         },

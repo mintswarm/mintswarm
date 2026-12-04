@@ -15,7 +15,7 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{BaseRef, Decision, LayerStatus, Mode, Verdict};
 use mintswarm_rules::exit;
 use mintswarm_rules::plan_decision::{self, ASSESSMENT_REFUSED, Assessment, Input, Inputs};
-use mintswarm_rules::plan_floor::{self, Bundle, CONFIG, Item, Subjects};
+use mintswarm_rules::plan_floor::{self, Bundle, Item, Subjects};
 use mintswarm_rules::render::{AUTHORITY_TRIGGERS, HARD_TRIGGERS};
 use serde_json::Value;
 
@@ -122,7 +122,14 @@ fn fixture() -> Fixture {
             blobs[&(kind.to_owned(), digest)].clone()
         };
         let base = Bundle {
-            config: Item::new(CONFIG, blob("config")),
+            config: Item::new(
+                format!(
+                    "{}/{}",
+                    mintswarm_config::DEFINITIONS_DIR,
+                    mintswarm_config::CONFIG_FILE
+                ),
+                blob("config"),
+            ),
             subjects: Subjects::new(blob("history")),
             base: BaseRef {
                 reference: entry["base"]["ref"].as_str().expect("a ref").to_owned(),

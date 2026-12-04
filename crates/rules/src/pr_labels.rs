@@ -126,12 +126,12 @@ pub struct View {
     pub label: String,
 }
 
-/// The rule's view of the config `bytes` at the base.
+/// The rule's view of the config `bytes` at the base, read from the source document at `path`.
 ///
 /// The pattern is `tracker.components.label` when `tracker.components.source` is `labels`, and
 /// [`FIELD_COMPONENT_LABEL`] when it is `field` or absent.
-pub fn view(bytes: &[u8]) -> Result<View, Error> {
-    let config = load(bytes).map_err(Error::Config)?;
+pub fn view(path: &str, bytes: &[u8]) -> Result<View, Error> {
+    let config = load(path, bytes).map_err(Error::Config)?;
     let value = config.value();
     let (paths, shared) = layout(value);
     let block = value.get("tracker").and_then(|t| t.get("components"));

@@ -101,21 +101,20 @@ pub fn expected_judge(value: &Value) -> ExpectedJudge {
 /// `floor.py`, which sees only whether yq converts the config and whether the JSON it gives is
 /// strict, can name no key path for any of them. A schema failure keeps `mintswarm_config`'s own
 /// wording.
-fn load_message(error: &ConfigError) -> String {
+fn load_message(path: &str, error: &ConfigError) -> String {
     match error {
-        ConfigError::Yaml { .. } => {
-            "config: .mintswarm/config.yaml at the base is not valid YAML".to_owned()
-        }
+        ConfigError::Yaml { .. } => format!("config: {path} at the base is not valid YAML"),
         ConfigError::Schema { .. } => format!("config: {error}"),
     }
 }
 
-/// The config `bytes` at the base, loaded with `mintswarm_config`'s loader; unusable when the
-/// bytes are not UTF-8 or the config does not load.
-pub fn load(bytes: &[u8]) -> Result<RepoConfig, Unusable> {
+/// The config `bytes` at the base, read from the source document at `path`, loaded with
+/// `mintswarm_config`'s loader; unusable, naming `path`, when the bytes are not UTF-8 or the
+/// config does not load.
+pub fn load(path: &str, bytes: &[u8]) -> Result<RepoConfig, Unusable> {
     let text = std::str::from_utf8(bytes)
-        .map_err(|_| Unusable::new("config: .mintswarm/config.yaml at the base is not UTF-8"))?;
-    load_repo_config(text).map_err(|error| Unusable::new(load_message(&error)))
+        .map_err(|_| Unusable::new(format!("config: {path} at the base is not UTF-8")))?;
+    load_repo_config(text).map_err(|error| Unusable::new(load_message(path, &error)))
 }
 
 /// The repository layout a loaded config `value` gives: `components.<name>.paths` of every
@@ -130,12 +129,12 @@ pub fn layout(value: &Value) -> (BTreeMap<String, Vec<String>>, Vec<String>) {
     (paths, strings(value.get("shared")))
 }
 
-/// The floor's view of the config `bytes` at the base, for the issue's `components`; unusable
-/// when the bytes are not UTF-8, the config does not load, a gate command does not split, there
+/// The floor's view of the config `bytes` at the base, read from the source document at `path`,
+/// for the issue's `components`; unusable when the bytes are not UTF-8, the config does not load, a gate command does not split, there
 /// are no `components`, or a name in them is empty, given twice or not a defined component,
 /// checked in that order.
-pub fn view(bytes: &[u8], components: &[String]) -> Result<View, Unusable> {
-    view_of(&load(bytes)?, components)
+pub fn view(path: &str, bytes: &[u8], components: &[String]) -> Result<View, Unusable> {
+    view_of(&load(path, bytes)?, components)
 }
 
 /// The floor's view of a `config` [`load`] has loaded, for the issue's `components`; unusable
@@ -262,25 +261,37 @@ pub fn command_words(words: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// A source path other than the in-tree default, so the lines are seen to take the path.
+    const PATH: &str = "factory/config.yaml";
+
     fn split(text: &str) -> Vec<String> {
         shlex_split(text).unwrap_or_default()
     }
 
     #[test]
     fn a_yaml_failure_is_worded_by_its_class_alone() {
-        let unbalanced = view(b"a: [1\n", &["core".to_owned()])
+        let unbalanced = view(PATH, b"a: [1\n", &["core".to_owned()])
             .map(|_| ())
             .unwrap_err();
         assert_eq!(
             unbalanced.message(),
-            "config: .mintswarm/config.yaml at the base is not valid YAML"
+            "config: factory/config.yaml at the base is not valid YAML"
         );
-        let duplicate = view(b"a: 1\na: 2\n", &["core".to_owned()])
+        let duplicate = view(PATH, b"a: 1\na: 2\n", &["core".to_owned()])
             .map(|_| ())
             .unwrap_err();
         assert_eq!(
             duplicate.message(),
-            "config: .mintswarm/config.yaml at the base is not valid YAML"
+            "config: factory/config.yaml at the base is not valid YAML"
+        );
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_worded_with_the_path() {
+        let error = load(PATH, b"\xff\n").map(|_| ()).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "config: factory/config.yaml at the base is not UTF-8"
         );
     }
 
