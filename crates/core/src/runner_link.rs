@@ -1,11 +1,20 @@
 //! The plane's side of a runner's stream: [`RunnerLink`] answers `Hello`, `Claim` and
-//! `Heartbeat` from the job queue and the runner presence table (design §8.2 and §8.3 of #753).
-//! A stream service calls it; it holds no stream itself.
+//! `Heartbeat` from the job queue and the runner presence table (design §8.2 and §8.3 of #753),
+//! and stores an observer's outbox events and blobs through the job log and the blob store
+//! (design §4.2 of #155). A stream service calls it; it holds no stream itself.
 //!
-//! - **Hello** is answered only for a registered runner. Every remote it lists must be among its
+//! - **Hello** is answered only for a registered runner, and a revoked one is answered
+//!   [`HelloOutcome::Revoked`] with nothing written. Every remote it lists must be among its
 //!   project's repositories, or it is rejected with nothing written. Otherwise it records its
 //!   capabilities in the registry, which adds a history row and a runner event only when they
-//!   changed, and then writes the runner's presence, without the lock.
+//!   changed, and then writes the runner's presence, without the lock. The answer carries the
+//!   acknowledged seq of the runner's outbox epoch and the session limits.
+//! - **Revocation** is checked at every call: claim, heartbeat, ingest and blob puts of a
+//!   revoked runner fail with [`RunnerLinkError::Revoked`] before they take, renew or store
+//!   anything.
+//! - **Ingest** stores an observer's outbox events in order, one transaction each, and answers
+//!   the committed acknowledgement watermark; see [`RunnerLink::ingest`]. **Blob puts** store
+//!   the bytes an item names, checked against its sha256.
 //! - **Claim** is refused for an observer, a draining, paused or throttled runner, and one whose
 //!   budget is used up. Otherwise it takes up to `slots` of the jobs assigned to the runner, each
 //!   under a lease, and long-polls outside the lock, up to its claim wait, when there are none. A
@@ -35,9 +44,39 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_postgres::Config;
 
+use crate::blob::{BlobStore, PgBlobError, PgBlobs, PutError, Refusal};
 use crate::executor::listen;
+use crate::job_log::{PgJobLog, PgJobLogError};
 use crate::queue::{PgJobQueue, PgJobQueueError, PresenceWritten, capabilities_json};
-use crate::registry::{PgRegistry, RegistryError};
+use crate::registry::{PgRegistry, RegistryError, RunnerRegistration};
+
+mod ingest;
+
+pub use ingest::{EventError, FailedEvent, Ingested, NeedBlobs, ObservedEvent, RecordMeta};
+
+/// The largest message either side sends on a stream, by default: 4 MiB.
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How many outbox items may be unacknowledged on a stream at once, by default.
+pub const DEFAULT_MAX_IN_FLIGHT_EVENTS: u32 = 1024;
+
+/// How many bytes of outbox items may be unacknowledged on a stream at once, by default: 4 MiB.
+pub const DEFAULT_MAX_IN_FLIGHT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The limits a `Hello` answer gives the runner for its session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLimits {
+    /// The largest message either side sends on the stream, in bytes.
+    pub max_message_bytes: u64,
+    /// The largest blob the plane stores, in bytes.
+    pub max_blob_bytes: u64,
+    /// How many outbox items may be unacknowledged on the stream at once.
+    pub max_in_flight_events: u32,
+    /// How many bytes of outbox items may be unacknowledged at once.
+    pub max_in_flight_bytes: u64,
+    /// How long the plane holds a claim before it answers that there is no work.
+    pub claim_wait: Duration,
+}
 
 /// A runner link's timings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +146,17 @@ pub struct HeartbeatAnswer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HelloOutcome {
     /// The runner's presence was written.
-    Accepted(PresenceWritten),
+    Accepted {
+        /// What the presence write did.
+        presence: PresenceWritten,
+        /// The acknowledgement watermark of the runner's outbox epoch: the highest seq below
+        /// which every seq is committed, 0 when nothing is acknowledged.
+        acked_seq: u64,
+        /// The session's limits.
+        limits: SessionLimits,
+    },
+    /// The runner is revoked; nothing was written.
+    Revoked,
     /// A remote the runner lists is not among its project's repositories; nothing was written.
     RepositoryMismatch {
         /// The remote, as the runner gave it.
@@ -130,6 +179,21 @@ pub enum RunnerLinkError {
     /// The runner is not registered.
     #[error("runner {} is not registered", .0.0)]
     UnknownRunner(RunnerId),
+    /// The runner is revoked.
+    #[error("runner {} is revoked", .0.0)]
+    Revoked(RunnerId),
+    /// The runner's last `Hello` was not in observe mode, so it may not send events to ingest.
+    #[error("runner {} is not observing", .0.0)]
+    NotObserving(RunnerId),
+    /// The job log failed.
+    #[error("the job log failed")]
+    Log(#[source] PgJobLogError),
+    /// The blob put was refused; nothing was stored.
+    #[error("the blob was refused")]
+    BlobRefused(#[source] Refusal),
+    /// The blob store failed.
+    #[error("the blob store failed")]
+    Blob(#[source] PgBlobError),
 }
 
 /// What a runner link reports.
@@ -157,6 +221,8 @@ pub enum LinkReport<'a> {
 pub struct RunnerLink {
     queue: PgJobQueue,
     registry: PgRegistry,
+    log: PgJobLog,
+    blobs: PgBlobs,
     instance: String,
     settings: LinkSettings,
     retries: RetrySettings,
@@ -206,6 +272,8 @@ impl RunnerLink {
         });
         Self {
             registry: PgRegistry::new(queue.pool().clone()),
+            log: PgJobLog::new(queue.pool().clone()),
+            blobs: PgBlobs::new(queue.pool().clone()),
             queue,
             instance: instance.into(),
             settings,
@@ -217,16 +285,25 @@ impl RunnerLink {
     }
 
     /// Answers the `Hello` of the registered runner `info` describes, which lists the stores
-    /// it holds by their `remotes`: checks every remote against its project's repositories,
-    /// then records its capabilities, then writes its presence. A mismatch writes nothing, and
-    /// a failure before the presence write leaves the runner not live.
+    /// it holds by their `remotes` and sends from outbox epoch `outbox_epoch`: answers
+    /// [`HelloOutcome::Revoked`] for a revoked runner, checks every remote against its
+    /// project's repositories, then records its capabilities, then writes its presence, and
+    /// answers the epoch's acknowledged seq and the session limits. A revoked runner or a
+    /// mismatch writes nothing, and a failure before the presence write leaves the runner not
+    /// live. A revocation that races the presence write is answered `Revoked` too.
     /// [`RunnerLinkError::UnknownRunner`] for a runner that is not registered.
     pub async fn hello(
         &self,
         info: &RunnerInfo,
         remotes: &[String],
+        outbox_epoch: &str,
     ) -> Result<HelloOutcome, RunnerLinkError> {
         let unknown = || RunnerLinkError::UnknownRunner(info.runner.clone());
+        match self.registration(&info.runner).await? {
+            None => return Err(unknown()),
+            Some(RunnerRegistration { revoked: true, .. }) => return Ok(HelloOutcome::Revoked),
+            Some(_) => {}
+        }
         match self.registry.check_remotes(&info.runner, remotes).await {
             Ok(_) => {}
             Err(RegistryError::RepositoryMismatch { remote }) => {
@@ -246,17 +323,95 @@ impl RunnerLink {
             Err(RegistryError::UnknownRunner(_)) => return Err(unknown()),
             Err(error) => return Err(RunnerLinkError::Registry(error)),
         }
-        let written = self
+        let Some(presence) = self
             .queue
             .hello_presence(info, &self.instance, self.settings.lease)
             .await?
-            .ok_or_else(unknown)?;
-        Ok(HelloOutcome::Accepted(written))
+        else {
+            // The presence write skips a revoked runner, so a revocation since the check above
+            // is answered as one.
+            return match self.registration(&info.runner).await? {
+                Some(RunnerRegistration { revoked: true, .. }) => Ok(HelloOutcome::Revoked),
+                _ => Err(unknown()),
+            };
+        };
+        let acked_seq = self
+            .log
+            .acked_seq(&info.runner, outbox_epoch)
+            .await
+            .map_err(RunnerLinkError::Log)?
+            .unwrap_or(0);
+        Ok(HelloOutcome::Accepted {
+            presence,
+            acked_seq,
+            limits: self.limits(),
+        })
+    }
+
+    /// The limits every session gets: the defaults, the blob store's size limit and the claim
+    /// wait.
+    fn limits(&self) -> SessionLimits {
+        SessionLimits {
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            max_blob_bytes: self.blobs.max_bytes(),
+            max_in_flight_events: DEFAULT_MAX_IN_FLIGHT_EVENTS,
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
+            claim_wait: self.settings.claim_wait,
+        }
+    }
+
+    /// `runner`'s registration, `None` when it is not registered.
+    async fn registration(
+        &self,
+        runner: &RunnerId,
+    ) -> Result<Option<RunnerRegistration>, RunnerLinkError> {
+        self.registry
+            .runner_registration(runner)
+            .await
+            .map_err(RunnerLinkError::Registry)
+    }
+
+    /// `runner`'s registration when it is registered and not revoked;
+    /// [`RunnerLinkError::UnknownRunner`] or [`RunnerLinkError::Revoked`] otherwise.
+    async fn admitted(&self, runner: &RunnerId) -> Result<RunnerRegistration, RunnerLinkError> {
+        match self.registration(runner).await? {
+            None => Err(RunnerLinkError::UnknownRunner(runner.clone())),
+            Some(RunnerRegistration { revoked: true, .. }) => {
+                Err(RunnerLinkError::Revoked(runner.clone()))
+            }
+            Some(registration) => Ok(registration),
+        }
+    }
+
+    /// Stores `bytes` under `sha256` for `runner`, once the blob store's check accepts them; a
+    /// put of bytes already stored succeeds and changes nothing.
+    /// [`RunnerLinkError::UnknownRunner`] or [`RunnerLinkError::Revoked`] before anything is
+    /// stored, [`RunnerLinkError::BlobRefused`] for a put the store refuses.
+    pub async fn put_blob(
+        &self,
+        runner: &RunnerId,
+        sha256: &str,
+        bytes: &[u8],
+    ) -> Result<(), RunnerLinkError> {
+        self.admitted(runner).await?;
+        self.blobs
+            .put(sha256, bytes)
+            .await
+            .map_err(|error| match error {
+                PutError::Refused(refusal) => RunnerLinkError::BlobRefused(refusal),
+                PutError::Store(error) => RunnerLinkError::Blob(error),
+            })
     }
 
     /// Renews every attempt `hb` holds, then writes its presence, and answers one lease state
-    /// per held attempt with the plane's clock.
+    /// per held attempt with the plane's clock. [`RunnerLinkError::Revoked`] for a revoked
+    /// runner, before anything is renewed.
     pub async fn heartbeat(&self, hb: &Heartbeat) -> Result<HeartbeatAnswer, RunnerLinkError> {
+        if let Some(RunnerRegistration { revoked: true, .. }) =
+            self.registration(&hb.runner).await?
+        {
+            return Err(RunnerLinkError::Revoked(hb.runner.clone()));
+        }
         let plane_time = self.queue.plane_time().await?;
         let fences: Vec<Fence> = hb
             .held
@@ -303,6 +458,8 @@ impl RunnerLink {
 
     /// Takes up to `slots` of the jobs assigned to `runner`, each under a lease, waiting up to
     /// the claim wait outside the lock when there are none.
+    /// [`RunnerLinkError::UnknownRunner`] or [`RunnerLinkError::Revoked`] before anything is
+    /// taken.
     pub async fn claim(
         &self,
         runner: &RunnerId,
@@ -311,6 +468,7 @@ impl RunnerLink {
         if slots == 0 {
             return Err(RunnerLinkError::NoSlots);
         }
+        self.admitted(runner).await?;
         let presence = self
             .queue
             .runner_presence(runner)

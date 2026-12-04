@@ -2,7 +2,7 @@
 //! UUIDv7 `item_seq` in commit order under the head lock, the READ COMMITTED check, the
 //! acknowledgement watermark that never covers a rolled-back event, `NOTIFY msw_job_log` on
 //! commit only, the fold of old attempts into summaries, runner-level events that are never
-//! folded, and the plane-wide `prune_job_log` job.
+//! folded, an observed event's runner job id, and the plane-wide `prune_job_log` job.
 //!
 //! Every wait is bounded. Runs only with `--features pg-tests` and a local Postgres or container
 //! image.
@@ -122,6 +122,7 @@ fn runner_event(job_id: i64, attempt: &str, runner: &str, epoch: &str, seq: u64)
         at: Some(SystemTime::now()),
         kind: "progress".into(),
         body: b"{}".to_vec(),
+        runner_job: None,
     }
 }
 
@@ -137,6 +138,7 @@ fn plane_event(job_id: i64, attempt: Option<&str>, kind: &str) -> NewEvent {
         at: None,
         kind: kind.into(),
         body: Vec::new(),
+        runner_job: None,
     }
 }
 
@@ -781,6 +783,7 @@ fn runner_level_event(runner: &str, epoch: &str, seq: u64) -> NewEvent {
         at: Some(SystemTime::now()),
         kind: "runner_state".into(),
         body: b"{}".to_vec(),
+        runner_job: None,
     }
 }
 
@@ -798,6 +801,7 @@ fn plane_runner_event(runner: &str, kind: &str) -> NewEvent {
         at: None,
         kind: kind.into(),
         body: Vec::new(),
+        runner_job: None,
     }
 }
 
@@ -958,4 +962,28 @@ async fn a_runner_event_notifies_an_empty_job_id() {
             item_seq
         }
     );
+}
+
+#[tokio::test]
+async fn an_observed_events_runner_job_is_stored_and_an_empty_one_is_refused() {
+    let (db, admin) = setup().await;
+    let log = log_on(&db);
+    let mut event = runner_level_event("r", "e", 1);
+    event.runner_job = Some("job-7".to_owned());
+    stored(log.append(event).await.unwrap());
+    let runner_job: Option<String> =
+        scalar(&admin, "SELECT runner_job FROM mintswarm.job_log").await;
+    assert_eq!(runner_job.as_deref(), Some("job-7"));
+
+    let mut empty = runner_level_event("r", "e", 2);
+    empty.runner_job = Some(String::new());
+    let head_before = head(&admin).await;
+    let refused = log.append(empty).await;
+    assert!(
+        matches!(refused, Err(PgJobLogError::OutOfRange(_))),
+        "{refused:?}"
+    );
+    assert_eq!(rows(&admin).await, 1);
+    assert_eq!(head(&admin).await, head_before);
+    assert_eq!(acked(&log, "r", "e").await, Some(1));
 }

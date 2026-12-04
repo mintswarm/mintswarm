@@ -165,6 +165,7 @@ impl<H: PinHost + 'static, B: BlobStore + 'static> PinHandler<H, B> {
             at: None,
             kind: PIN_FAILED.to_owned(),
             body: failure_body(error).to_string().into_bytes(),
+            runner_job: None,
         };
         if let Err(append) = self.log.append(event).await {
             tracing::warn!(target: "pin", job = %job.id.0, class = error.class(), error = %append,

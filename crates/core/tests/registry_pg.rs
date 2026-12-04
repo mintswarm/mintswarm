@@ -1,8 +1,9 @@
 //! The runner registry against a real database: registration tokens kept only as their hash and
 //! refused past expiry, after revocation or beyond their use limit; the remote rule at
 //! registration and at every `Hello`; `Hello` answered only for registered runners; the
-//! capability history with its runner events; and the cleanup of runners offline for more than
-//! 14 days, directly and as the plane-wide `prune_runners` job.
+//! capability history with its runner events; the cleanup of runners offline for more than 14
+//! days, directly and as the plane-wide `prune_runners` job; and runner revocation, refused at
+//! every call, skipped by the presence writes and kept by the cleanup.
 //!
 //! Every wait is bounded. Runs only with `--features pg-tests` and a local Postgres or container
 //! image.
@@ -20,8 +21,8 @@ use mintswarm_core::executor::{
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::registry::{
-    CAPABILITIES_CHANGED, PgRegistry, RUNNER_REGISTERED, RUNNER_REMOVED, Registration,
-    RegistryError,
+    CAPABILITIES_CHANGED, PgRegistry, RUNNER_REGISTERED, RUNNER_REMOVED, RUNNER_REVOKED,
+    Registration, RegistryError, RunnerRegistration,
 };
 use mintswarm_core::runner_link::{HelloOutcome, LinkSettings, RunnerLink, RunnerLinkError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
@@ -42,6 +43,9 @@ const PROJECT: &str = "p";
 const OTHER_PROJECT: &str = "q";
 const LEASE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3600);
+
+/// The outbox epoch every runner here says hello from.
+const EPOCH: &str = "epoch-1";
 
 /// Short timings: a 1 s lease renewed every 200 ms, a 200 ms expiry tick and a 100 ms poll.
 const TIMINGS: Timings = Timings {
@@ -387,6 +391,7 @@ async fn a_hello_with_a_foreign_remote_is_rejected() {
         .hello(
             &info("a", "1"),
             &["git@github.com:other/thing.git".to_owned()],
+            EPOCH,
         )
         .await
         .expect("the hello is answered");
@@ -407,11 +412,12 @@ async fn a_hello_with_a_foreign_remote_is_rejected() {
         .hello(
             &info("a", "1"),
             &["https://github.com/owner/repo".to_owned()],
+            EPOCH,
         )
         .await
         .expect("the hello is answered");
     assert!(
-        matches!(accepted, HelloOutcome::Accepted(_)),
+        matches!(accepted, HelloOutcome::Accepted { .. }),
         "{accepted:?}"
     );
 }
@@ -420,7 +426,7 @@ async fn a_hello_with_a_foreign_remote_is_rejected() {
 async fn an_unregistered_hello_is_refused() {
     let (db, _registry, admin) = setup().await;
     let link = link_on(&db);
-    let refused = link.hello(&info("nobody", "1"), &[]).await;
+    let refused = link.hello(&info("nobody", "1"), &[], EPOCH).await;
     assert!(
         matches!(&refused, Err(RunnerLinkError::UnknownRunner(runner)) if runner.0 == "nobody"),
         "{refused:?}"
@@ -525,7 +531,10 @@ async fn a_heartbeat_before_the_first_hello_writes_and_notifies_nothing() {
     );
     quiet(&mut notes).await;
     // After its hello, the same heartbeat is written.
-    link_on(&db).hello(&info("a", "1"), &[]).await.unwrap();
+    link_on(&db)
+        .hello(&info("a", "1"), &[], EPOCH)
+        .await
+        .unwrap();
     assert!(
         queue
             .heartbeat_presence(&heartbeat, "i-1", LEASE)
@@ -544,8 +553,11 @@ async fn a_changed_hello_adds_one_capabilities_row_and_one_runner_event() {
     register(&registry, "a").await;
     let link = link_on(&db);
     for (round, version) in ["1", "2"].into_iter().enumerate() {
-        let outcome = link.hello(&info("a", version), &[]).await.unwrap();
-        assert!(matches!(outcome, HelloOutcome::Accepted(_)), "{outcome:?}");
+        let outcome = link.hello(&info("a", version), &[], EPOCH).await.unwrap();
+        assert!(
+            matches!(outcome, HelloOutcome::Accepted { .. }),
+            "{outcome:?}"
+        );
         let expected = i64::try_from(round).unwrap() + 1;
         assert_eq!(capability_rows(&admin, "a").await, expected);
         let changes = runner_events(&admin, "a")
@@ -582,10 +594,10 @@ async fn an_identical_hello_adds_neither() {
     let (db, registry, admin) = setup().await;
     register(&registry, "a").await;
     let link = link_on(&db);
-    link.hello(&info("a", "1"), &[]).await.unwrap();
+    link.hello(&info("a", "1"), &[], EPOCH).await.unwrap();
     let rows = capability_rows(&admin, "a").await;
     let events = runner_events(&admin, "a").await;
-    link.hello(&info("a", "1"), &[]).await.unwrap();
+    link.hello(&info("a", "1"), &[], EPOCH).await.unwrap();
     assert_eq!(capability_rows(&admin, "a").await, rows);
     assert_eq!(runner_events(&admin, "a").await, events);
 }
@@ -612,7 +624,10 @@ async fn a_runner_offline_over_fourteen_days_is_removed_and_one_of_thirteen_is_n
     let (db, registry, admin) = setup().await;
     register(&registry, "gone").await;
     register(&registry, "kept").await;
-    link_on(&db).hello(&info("gone", "1"), &[]).await.unwrap();
+    link_on(&db)
+        .hello(&info("gone", "1"), &[], EPOCH)
+        .await
+        .unwrap();
     assert_eq!(capability_rows(&admin, "gone").await, 1);
     last_seen_ago(&admin, "gone", 14.0 * DAY_SECONDS + 60.0).await;
     last_seen_ago(&admin, "kept", 13.0 * DAY_SECONDS).await;
@@ -740,7 +755,7 @@ async fn a_failed_capability_record_leaves_the_runner_not_live() {
         .await
         .expect("the fault is injected");
     let link = link_on(&db);
-    let failed = link.hello(&info("a", "1"), &[]).await;
+    let failed = link.hello(&info("a", "1"), &[], EPOCH).await;
     assert!(
         matches!(failed, Err(RunnerLinkError::Registry(_))),
         "{failed:?}"
@@ -757,9 +772,9 @@ async fn a_failed_capability_record_leaves_the_runner_not_live() {
         .batch_execute("DROP TRIGGER refuse ON mintswarm.runner_capabilities")
         .await
         .expect("the fault is removed");
-    let accepted = link.hello(&info("a", "1"), &[]).await.unwrap();
+    let accepted = link.hello(&info("a", "1"), &[], EPOCH).await.unwrap();
     assert!(
-        matches!(accepted, HelloOutcome::Accepted(_)),
+        matches!(accepted, HelloOutcome::Accepted { .. }),
         "{accepted:?}"
     );
     assert!(
@@ -767,4 +782,142 @@ async fn a_failed_capability_record_leaves_the_runner_not_live() {
         "the retried hello makes it live"
     );
     assert_eq!(capability_rows(&admin, "a").await, 1);
+}
+
+// Revocation.
+
+#[tokio::test]
+async fn a_revoked_runners_hello_is_refused_and_writes_nothing() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "a").await;
+    assert!(registry.revoke_runner(&rid("a")).await.unwrap());
+    let outcome = link_on(&db)
+        .hello(&info("a", "1"), &[], EPOCH)
+        .await
+        .expect("the hello is answered");
+    assert_eq!(outcome, HelloOutcome::Revoked);
+    let (instance, _, _, _, live) = presence_row(&admin, "a").await;
+    assert_eq!(instance, None, "no presence was written");
+    assert!(!live);
+    assert_eq!(capability_rows(&admin, "a").await, 0);
+}
+
+#[tokio::test]
+async fn a_revoked_runner_is_refused_on_an_open_stream() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "a").await;
+    let link = link_on(&db);
+    let accepted = link.hello(&info("a", "1"), &[], EPOCH).await.unwrap();
+    assert!(
+        matches!(accepted, HelloOutcome::Accepted { acked_seq: 0, .. }),
+        "{accepted:?}"
+    );
+    assert!(presence_row(&admin, "a").await.4, "the runner is live");
+
+    assert!(registry.revoke_runner(&rid("a")).await.unwrap());
+    assert_eq!(
+        runner_events(&admin, "a").await.last().map(String::as_str),
+        Some(RUNNER_REVOKED)
+    );
+    let (instance, _, _, _, live) = presence_row(&admin, "a").await;
+    assert_eq!(instance, None, "the revocation clears the instance");
+    assert!(!live);
+    assert!(
+        !registry.revoke_runner(&rid("a")).await.unwrap(),
+        "a second revocation changes nothing"
+    );
+    assert_eq!(
+        runner_events(&admin, "a")
+            .await
+            .iter()
+            .filter(|kind| *kind == RUNNER_REVOKED)
+            .count(),
+        1
+    );
+    assert!(matches!(
+        registry.revoke_runner(&rid("nobody")).await,
+        Err(RegistryError::UnknownRunner(_))
+    ));
+    assert_eq!(
+        registry.runner_registration(&rid("a")).await.unwrap(),
+        Some(RunnerRegistration {
+            project: project(),
+            revoked: true
+        })
+    );
+
+    let revoked = |result: &Result<_, RunnerLinkError>| matches!(result, Err(RunnerLinkError::Revoked(runner)) if runner.0 == "a");
+    let claim = link.claim(&rid("a"), 1).await;
+    assert!(revoked(&claim.map(|_| ())), "claim");
+    let heartbeat = Heartbeat {
+        runner: rid("a"),
+        state: RunnerState::Online,
+        workers_free: 2,
+        workers_total: 2,
+        load: 0.0,
+        throttled_until: None,
+        held: vec![],
+        suspended_kept: vec![],
+        budget: vec![],
+    };
+    let beat = link.heartbeat(&heartbeat).await;
+    assert!(revoked(&beat.map(|_| ())), "heartbeat");
+    let ingest = link.ingest(&rid("a"), EPOCH, Vec::new()).await;
+    assert!(revoked(&ingest.map(|_| ())), "ingest");
+    let bytes = b"bytes";
+    let put = link.put_blob(&rid("a"), &sha256_hex(bytes), bytes).await;
+    assert!(revoked(&put), "put_blob");
+
+    // The presence writes skip a revoked runner, so it never becomes live again.
+    let queue = PgJobQueue::new(pool_on(&db));
+    assert_eq!(
+        queue
+            .hello_presence(&info("a", "1"), "i-1", LEASE)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        queue
+            .heartbeat_presence(&heartbeat, "i-1", LEASE)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(!presence_row(&admin, "a").await.4);
+    assert_eq!(
+        link.hello(&info("a", "1"), &[], EPOCH).await.unwrap(),
+        HelloOutcome::Revoked
+    );
+}
+
+#[tokio::test]
+async fn cleanup_keeps_a_revoked_runner() {
+    let (db, registry, admin) = setup().await;
+    register(&registry, "a").await;
+    assert!(registry.revoke_runner(&rid("a")).await.unwrap());
+    last_seen_ago(&admin, "a", 30.0 * DAY_SECONDS).await;
+    assert_eq!(
+        registry
+            .prune_offline(RUNNER_OFFLINE_RETENTION)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(runners(&admin).await, ["a"]);
+    assert_eq!(
+        link_on(&db)
+            .hello(&info("a", "1"), &[], EPOCH)
+            .await
+            .unwrap(),
+        HelloOutcome::Revoked
+    );
+    token(&registry, "token-again", 1).await;
+    let again = registry
+        .register(registration("a", "token-again", &[]))
+        .await;
+    assert!(
+        matches!(&again, Err(RegistryError::RunnerExists(runner)) if runner.0 == "a"),
+        "{again:?}"
+    );
 }

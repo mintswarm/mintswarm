@@ -1,7 +1,8 @@
 //! The job log (design §5.3 of #155, #231, #234): the plane's single append-only history log,
 //! in the `job_log` table the embedded migration tree creates. Every row is an event about a
 //! job, a runner or both, from a runner's outbox or from the plane itself: a job event names its
-//! job, a runner-level event names its runner and no job.
+//! job, a runner-level event names its runner and no job. An observer's event is runner-level,
+//! with the runner's own job id in `runner_job`.
 //!
 //! - **Sequencing.** Every row's `item_seq` is a UUIDv7 from one sequence across the whole log.
 //!   Each append locks the one-row `job_log_head` `FOR UPDATE` as the last lock of its
@@ -54,9 +55,9 @@ const LOCK_HEAD: &str = "SELECT item_seq FROM mintswarm.job_log_head FOR UPDATE"
 /// Stores one event, unless its outbox position is already stored.
 const INSERT: &str = "INSERT INTO mintswarm.job_log \
      (item_seq, job_id, project_id, issue, attempt, lease_epoch, runner_id, outbox_epoch, \
-      runner_seq, at, kind, body) \
+      runner_seq, at, kind, body, runner_job) \
      VALUES ($1::uuid, $2::bigint, $3::text, $4::bigint, $5::text, $6::bigint, $7::text, \
-             $8::text, $9::bigint, $10::timestamptz, $11::text, $12::bytea) \
+             $8::text, $9::bigint, $10::timestamptz, $11::text, $12::bytea, $13::text) \
      ON CONFLICT (runner_id, outbox_epoch, runner_seq) DO NOTHING \
      RETURNING item_seq";
 
@@ -153,8 +154,8 @@ pub enum PgJobLogError {
         /// The isolation level the transaction runs at.
         found: String,
     },
-    /// A value the log cannot store: an unsigned number above `i64::MAX`, an empty attempt, or
-    /// a cut before the epoch. Refused before any statement runs.
+    /// A value the log cannot store: an unsigned number above `i64::MAX`, an empty attempt or
+    /// runner job, or a cut before the epoch. Refused before any statement runs.
     #[error("{0} cannot be stored in the job log")]
     OutOfRange(&'static str),
     /// No `item_seq` can follow the head's.
@@ -212,6 +213,8 @@ pub struct NewEvent {
     pub kind: String,
     /// The event's body, stored as received.
     pub body: Vec<u8>,
+    /// The runner's own job id for an observed event, which has no plane job; never empty.
+    pub runner_job: Option<String>,
 }
 
 /// What an append did.
@@ -382,8 +385,8 @@ impl PgJobLog {
     ///    [`PgJobLogError::Isolation`] for any other, without writing: under REPEATABLE READ the
     ///    head lock would fail whenever another append committed first, and the duplicate
     ///    check would read a stale snapshot.
-    /// 2. A `runner_seq`, `issue` or `lease_epoch` above `i64::MAX`, and an empty attempt,
-    ///    return [`PgJobLogError::OutOfRange`], and an event with neither a job nor a runner
+    /// 2. A `runner_seq`, `issue` or `lease_epoch` above `i64::MAX`, and an empty attempt or
+    ///    runner job, return [`PgJobLogError::OutOfRange`], and an event with neither a job nor a runner
     ///    [`PgJobLogError::NoSubject`], before any statement runs.
     /// 3. The head lock is the last lock `tx` takes. A caller that also takes the job queue's
     ///    transaction advisory lock takes that one first, then calls `append_in`, and takes no
@@ -430,6 +433,9 @@ impl PgJobLog {
         if event.attempt.as_ref().is_some_and(|a| a.0.is_empty()) {
             return Err(PgJobLogError::OutOfRange("an empty attempt"));
         }
+        if event.runner_job.as_ref().is_some_and(String::is_empty) {
+            return Err(PgJobLogError::OutOfRange("an empty runner job"));
+        }
         check_isolation(tx).await?;
         let head = lock_head(tx).await?;
         let item_seq = next_id(head).map_err(PgJobLogError::Id)?;
@@ -459,6 +465,7 @@ impl PgJobLog {
                         &event.at,
                         &event.kind,
                         &event.body,
+                        &event.runner_job,
                     ],
                 )
                 .await

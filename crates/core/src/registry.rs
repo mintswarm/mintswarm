@@ -16,9 +16,13 @@
 //! - **Capabilities.** [`PgRegistry::record_capabilities`] adds a `runner_capabilities` row and
 //!   a `capabilities_changed` runner event in the job log only when the capabilities' sha256
 //!   differs from the latest row's.
+//! - **Revocation.** [`PgRegistry::revoke_runner`] sets `revoked_at`, clears the instance
+//!   holding the runner's stream and logs a `runner_revoked` event. A revoked runner is refused
+//!   at every call of the runner link, its presence is never written again, and it is never
+//!   cleaned up, so the revocation sticks and its id is never registered again.
 //! - **Cleanup.** [`PgRegistry::prune_offline`] deletes the runners not seen within the
-//!   retention that no job is assigned to, with their capability history, and logs one
-//!   `runner_removed` event for each.
+//!   retention that no job is assigned to and that are not revoked, with their capability
+//!   history, and logs one `runner_removed` event for each.
 //!
 //! Every write that also appends to the job log takes its row locks first and appends last, as
 //! [`PgJobLog::append_in`] requires. Every time is the plane's clock, `statement_timestamp()`.
@@ -49,6 +53,9 @@ pub const CAPABILITIES_CHANGED: &str = "capabilities_changed";
 /// The job-log kind of a runner's removal by the cleanup.
 pub const RUNNER_REMOVED: &str = "runner_removed";
 
+/// The job-log kind of a runner's revocation.
+pub const RUNNER_REVOKED: &str = "runner_revoked";
+
 /// Stores token `$2` for project `$1` with tags `$3`, expiring `$4` seconds after the plane's
 /// clock, usable `$5` times; gives its id.
 const CREATE_TOKEN: &str = "INSERT INTO mintswarm.registration_tokens \
@@ -76,6 +83,17 @@ const RUNNER_EXISTS: &str =
 
 /// The project of runner `$1`.
 const RUNNER_PROJECT: &str = "SELECT project_id FROM mintswarm.runners WHERE runner_id = $1::text";
+
+/// The project of runner `$1` and whether it is revoked.
+const RUNNER_REGISTRATION: &str = "SELECT project_id, revoked_at IS NOT NULL \
+     FROM mintswarm.runners WHERE runner_id = $1::text";
+
+/// Revokes the locked runner `$1` unless it is revoked already, and clears the instance holding
+/// its stream; gives a row when it revoked it.
+const REVOKE_RUNNER: &str = "UPDATE mintswarm.runners \
+     SET revoked_at = statement_timestamp(), connected_instance = NULL \
+     WHERE runner_id = $1::text AND revoked_at IS NULL \
+     RETURNING runner_id";
 
 /// The repositories of project `$1`: each one's host name and `owner/name`.
 const PROJECT_REPOSITORIES: &str = "SELECT host, repository FROM mintswarm.project_repositories \
@@ -109,9 +127,10 @@ const RECORD_CAPABILITIES: &str = "WITH observed AS (\
      RETURNING hello_sha256";
 
 /// Deletes every runner last seen more than `$1` seconds before the plane's clock that no job
-/// is assigned to; gives each one's id and project.
+/// is assigned to and that is not revoked; gives each one's id and project.
 const PRUNE_OFFLINE: &str = "DELETE FROM mintswarm.runners r \
      WHERE r.last_seen < statement_timestamp() + make_interval(secs => -$1::double precision) \
+       AND r.revoked_at IS NULL \
        AND NOT EXISTS (SELECT 1 FROM mintswarm.jobs j WHERE j.assigned_runner = r.runner_id) \
      RETURNING r.runner_id, r.project_id";
 
@@ -212,6 +231,15 @@ pub struct Registered {
     pub tags: Vec<String>,
 }
 
+/// A registered runner's project and whether it is revoked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunnerRegistration {
+    /// The project it registered to.
+    pub project: ProjectId,
+    /// Whether it is revoked.
+    pub revoked: bool,
+}
+
 /// `duration` in seconds, as a statement binds a window, capped at [`DELAY_MAX`].
 fn seconds(duration: Duration) -> f64 {
     duration.min(DELAY_MAX).as_secs_f64()
@@ -262,6 +290,7 @@ fn runner_event(
         at: None,
         kind: kind.to_owned(),
         body: body.to_string().into_bytes(),
+        runner_job: None,
     }
 }
 
@@ -452,6 +481,53 @@ impl PgRegistry {
         Ok(project)
     }
 
+    /// The project of `runner` and whether it is revoked, or `None` when it is not registered.
+    pub async fn runner_registration(
+        &self,
+        runner: &RunnerId,
+    ) -> Result<Option<RunnerRegistration>, RegistryError> {
+        let client = self.pool.get().await.map_err(RegistryError::Pool)?;
+        let row = client
+            .query_opt(RUNNER_REGISTRATION, &[&runner.0])
+            .await
+            .map_err(RegistryError::Query)?;
+        Ok(row.map(|row| RunnerRegistration {
+            project: ProjectId(row.get(0)),
+            revoked: row.get(1),
+        }))
+    }
+
+    /// Revokes `runner` for good, in one READ COMMITTED transaction under the runner row's
+    /// lock: sets `revoked_at` by the plane's clock, clears the instance holding its stream and
+    /// appends a `runner_revoked` event about it to the job log, last. True when it revoked the
+    /// runner; false, having written nothing, when it was revoked already.
+    /// [`RegistryError::UnknownRunner`] for a runner that is not registered.
+    pub async fn revoke_runner(&self, runner: &RunnerId) -> Result<bool, RegistryError> {
+        let mut client = self.pool.get().await.map_err(RegistryError::Pool)?;
+        let tx = Self::begin(&mut client).await?;
+        let project: Option<String> = tx
+            .query_opt(LOCK_RUNNER, &[&runner.0])
+            .await
+            .map_err(RegistryError::Query)?
+            .ok_or_else(|| RegistryError::UnknownRunner(runner.clone()))?
+            .get(0);
+        let revoked = tx
+            .query_opt(REVOKE_RUNNER, &[&runner.0])
+            .await
+            .map_err(RegistryError::Query)?;
+        if revoked.is_none() {
+            return Ok(false);
+        }
+        PgJobLog::append_in(
+            &tx,
+            runner_event(runner, project.map(ProjectId), RUNNER_REVOKED, &json!({})),
+        )
+        .await
+        .map_err(RegistryError::Log)?;
+        tx.commit().await.map_err(RegistryError::Query)?;
+        Ok(true)
+    }
+
     /// Records `capabilities` as `runner`'s latest, in one transaction under the runner row's
     /// lock: when their sha256 differs from the latest stored row's, adds a
     /// `runner_capabilities` row and appends a `capabilities_changed` event about the runner,
@@ -491,9 +567,10 @@ impl PgRegistry {
     }
 
     /// Deletes every runner last seen more than `retention` before the plane's clock that no
-    /// job is assigned to, with its capability history, and appends one `runner_removed` event
+    /// job is assigned to and that is not revoked, with its capability history, and appends one `runner_removed` event
     /// for each to the job log, after the delete, in one transaction. Gives how many it deleted.
-    /// The job log's acknowledgement watermarks are left as they are.
+    /// The job log's acknowledgement watermarks are left as they are. A revoked runner is
+    /// kept, so its revocation is never undone and its id is never registered again.
     pub async fn prune_offline(&self, retention: Duration) -> Result<u64, RegistryError> {
         let mut client = self.pool.get().await.map_err(RegistryError::Pool)?;
         let tx = Self::begin(&mut client).await?;
@@ -541,8 +618,8 @@ async fn repositories_in(
 mod tests {
     use super::{
         CREATE_TOKEN, INSERT_RUNNER, LOCK_RUNNER, PROJECT_REPOSITORIES, PRUNE_OFFLINE,
-        RECORD_CAPABILITIES, REVOKE_TOKEN, RUNNER_EXISTS, RUNNER_PROJECT, Registration,
-        RegistryError, USE_TOKEN, check_against,
+        RECORD_CAPABILITIES, REVOKE_RUNNER, REVOKE_TOKEN, RUNNER_EXISTS, RUNNER_PROJECT,
+        RUNNER_REGISTRATION, Registration, RegistryError, USE_TOKEN, check_against,
     };
     use mintswarm_domain::ids::RunnerId;
 
@@ -568,6 +645,8 @@ mod tests {
         USE_TOKEN,
         RUNNER_EXISTS,
         RUNNER_PROJECT,
+        RUNNER_REGISTRATION,
+        REVOKE_RUNNER,
         PROJECT_REPOSITORIES,
         INSERT_RUNNER,
         LOCK_RUNNER,

@@ -8,9 +8,11 @@
 //! the append-only log of job events, sequenced across the whole log, deduplicated on the
 //! runner's outbox position, notified on `msw_job_log` and folded into summaries after 90 days.
 //! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
-//! `Hello`, `Claim` and `Heartbeat` from the job queue. [`registry`] keeps the registered
-//! runners, their registration tokens and their capability history. [`pins`] pins a work item's
-//! commits and reads its definitions and settings at them through the hosting integration.
+//! `Hello`, `Claim` and `Heartbeat` from the job queue and stores an observer's events and blobs
+//! through the job log and the blob store. [`registry`] keeps the registered runners, their
+//! registration tokens, their revocation and their capability history. [`pins`] pins a work
+//! item's commits and reads its definitions and settings at them through the hosting
+//! integration.
 
 pub mod approvals;
 pub mod assigner;
