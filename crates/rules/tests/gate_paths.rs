@@ -60,8 +60,9 @@ fn report(gates: &[GateSpec<'_>], run_all: &[&str], files: &[(&str, &str)]) -> V
     }
     // The schema needs a gate without paths; it covers everything, so it reports nothing.
     yaml.push_str("      - name: whitespace\n        command: \"true\"\n");
-    let config = load(yaml.as_bytes()).expect("the config loads");
-    run(Inputs::new(&config, &sources()), files)
+    let sources = sources();
+    let config = load(&sources[0], yaml.as_bytes()).expect("the config loads");
+    run(Inputs::new(&config, &sources), files)
         .iter()
         .map(Finding::to_string)
         .collect()

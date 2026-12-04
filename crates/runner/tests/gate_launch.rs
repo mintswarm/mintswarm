@@ -20,6 +20,22 @@ const FALLBACK: &str = "full run: the merge base has no compatible gate selectio
 /// Where the helper files are in a tree.
 const HELPERS: &str = ".mintswarm/dogfood";
 
+/// The setup file the tools read the project record from.
+const SETUP: &str = ".mintswarm/dogfood/project-setup.yaml";
+
+/// A setup file with one repository on `work` and both locations at `.mintswarm`.
+const SETUP_TEXT: &str = "project: widgets
+repositories:
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: work }
+trackers:
+  - { tracker_key: acme--widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: work, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: work, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: acme--widgets
+";
+
 /// What the recording stub prints on a run.
 const STUB_DOCUMENT: &str = "{\"stub\":\"selection\"}\n";
 
@@ -76,7 +92,8 @@ exit {exit}
 
 /// A repository whose first commit, the merge base, holds the config, `a/x` and `helpers`, each
 /// a file name under [`HELPERS`] and its text; a base line after it and a head line `pr` from it
-/// with one commit that changes `a/x`.
+/// with one commit that changes `a/x`. When the trees do not track [`SETUP`], it is written
+/// untracked and excluded.
 struct Fixture {
     repo: TempDir,
     /// A directory for the record and other files outside the repository.
@@ -128,6 +145,13 @@ impl Fixture {
         }
         fixture.git(&["add", "."]);
         fixture.head = fixture.commit("change a");
+        if !helpers
+            .iter()
+            .any(|(name, _)| format!("{HELPERS}/{name}") == SETUP)
+        {
+            fixture.write(".git/info/exclude", &format!("/{SETUP}\n"));
+            fixture.write(SETUP, SETUP_TEXT);
+        }
         fixture
     }
 

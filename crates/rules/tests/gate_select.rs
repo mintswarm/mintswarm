@@ -4,12 +4,18 @@
 //! parser's. The declaration cases read a curated copy of design #725 section 4's `pipeline.gates`
 //! declarations and a curated member graph of the workspace, both under `fixtures/gate_select/`.
 
-use mintswarm_config::{Crates, RepoConfig, RunGate};
+use std::sync::LazyLock;
+
+use mintswarm_config::{CONFIG_FILE, Crates, DEFINITIONS_DIR, RepoConfig, RunGate};
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::gate_select::{
     Base, Declarations, Error, FALLBACK, Gate, Gates, Graph, Mode, Selection, Unit, load, select,
     select_from,
 };
+
+/// The paths of the config's source documents: the one transitional `config.yaml`.
+static SOURCES: LazyLock<Vec<String>> =
+    LazyLock::new(|| vec![format!("{DEFINITIONS_DIR}/{CONFIG_FILE}")]);
 
 /// The sections every config needs besides `pipeline.gates`.
 const PIPELINE: &str = "components: {}
@@ -56,6 +62,7 @@ fn selection(run: &[RunGate], run_all: &[&str], changed: &[&str], mode: Mode) ->
         Gates {
             run,
             run_all: &run_all,
+            sources: &SOURCES,
         },
         &strings(changed),
         mode,
@@ -199,6 +206,7 @@ fn affected_names_first_glob_in_config_order() {
         Gates {
             run: &run,
             run_all: &[],
+            sources: &SOURCES,
         },
         &strings(&["c/x", "b/x"]),
         Mode::Diff,
@@ -255,6 +263,46 @@ fn config_yaml_runs_every_gate_without_run_all() {
 }
 
 #[test]
+fn the_config_runs_every_gate_at_its_source_path_only() {
+    let run = three();
+    let sources = strings(&["factory/config.yaml"]);
+    let select_for = |changed: &[&str]| {
+        select(
+            Gates {
+                run: &run,
+                run_all: &[],
+                sources: &sources,
+            },
+            &strings(changed),
+            Mode::Diff,
+        )
+        .expect("a selection")
+    };
+    let moved = select_for(&["c/x", "factory/config.yaml"]);
+    for gate in &moved.gates {
+        assert!(gate.run, "{} runs", gate.name);
+        assert_eq!(gate.reason, "shared input changed: factory/config.yaml");
+    }
+    let old = select_for(&[".mintswarm/config.yaml"]);
+    assert_eq!(
+        decisions(&old),
+        [
+            ("whitespace", true, "no paths declared"),
+            (
+                "alpha",
+                false,
+                "not affected: no changed path or crate selects it"
+            ),
+            (
+                "beta",
+                false,
+                "not affected: no changed path or crate selects it"
+            ),
+        ]
+    );
+}
+
+#[test]
 fn case_differing_path_matches() {
     let run = vec![gate("whitespace", None), gate("web", Some(&["web/**"]))];
     let by_paths = selection(&run, &[], &["Web/app.ts"], Mode::Diff);
@@ -301,6 +349,7 @@ fn no_gate_selected_is_an_error() {
         Gates {
             run: &run,
             run_all: &[],
+            sources: &SOURCES,
         },
         &strings(&["c/x"]),
         Mode::Diff,
@@ -316,6 +365,7 @@ fn no_gate_selected_is_an_error() {
 #[test]
 fn gates_view_reads_the_loaded_config() {
     let config = load(
+        &SOURCES[0],
         format!(
             "{PIPELINE}  gates:\n    run_all: [\"Cargo.toml\"]\n    run:\n      \
              - name: whitespace\n        command: \"true\"\n      \
@@ -324,7 +374,7 @@ fn gates_view_reads_the_loaded_config() {
         .as_bytes(),
     )
     .expect("the config loads");
-    let view = Gates::from(&config);
+    let view = Gates::new(&config, &SOURCES);
     assert_eq!(view.run_all, ["Cargo.toml"]);
     assert_eq!(view.run.len(), 2);
     assert_eq!(view.run[1].paths.as_deref(), Some(&["a/**".to_owned()][..]));
@@ -332,7 +382,7 @@ fn gates_view_reads_the_loaded_config() {
 
 #[test]
 fn load_reports_the_tree() {
-    let message = |bytes: &[u8]| match load(bytes) {
+    let message = |bytes: &[u8]| match load(&SOURCES[0], bytes) {
         Err(Error::Config(unusable)) => unusable.message().to_owned(),
         other => panic!("a config error, not {other:?}"),
     };
@@ -421,7 +471,7 @@ const RUN_ALL: [&str; 5] = [
 
 /// The curated fixture's config.
 fn fixture_config() -> RepoConfig {
-    load(GATES.as_bytes()).expect("the curated fixture loads")
+    load(&SOURCES[0], GATES.as_bytes()).expect("the curated fixture loads")
 }
 
 /// The curated member graph.
@@ -445,7 +495,7 @@ fn fixture(changed: &[&str]) -> Selection {
     let declarations = Declarations::from(&config);
     let graph = fixture_graph();
     select_from(
-        Gates::from(&config),
+        Gates::new(&config, &SOURCES),
         Base {
             declarations: &declarations,
             graph: Some(&graph),
@@ -805,7 +855,7 @@ fn crate_inputs_hold_the_build_inputs() {
 #[test]
 fn every_gate_but_whitespace_declares_paths_or_crates() {
     let config = fixture_config();
-    let view = Gates::from(&config);
+    let view = Gates::new(&config, &SOURCES);
     for name in RUST_GATES.iter().chain(&TYPESCRIPT_GATES) {
         assert!(
             view.run.iter().any(|gate| gate.name == *name),
@@ -901,7 +951,7 @@ const AUDITED_PYTHON_GATES: [&str; 18] = [
 #[test]
 fn a_github_crate_change_selects_no_audited_python_gate() {
     let config = fixture_config();
-    let view = Gates::from(&config);
+    let view = Gates::new(&config, &SOURCES);
     for name in AUDITED_PYTHON_GATES {
         assert!(
             view.run.iter().any(|gate| gate.name == name),

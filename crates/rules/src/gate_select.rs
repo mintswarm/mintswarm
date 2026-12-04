@@ -8,8 +8,8 @@
 //!
 //! 1. a full run was requested: `full run requested`; or, in the fallback a caller takes when the
 //!    merge base has no compatible gate selection, every gate runs with [`FALLBACK`];
-//! 2. a changed path matches `pipeline.gates.run_all` or is `.mintswarm/config.yaml`:
-//!    `shared input changed: <path>`;
+//! 2. a changed path matches `pipeline.gates.run_all` or is a source document of the config,
+//!    one of [`Gates::sources`]: `shared input changed: <path>`;
 //! 3. the gate declares no `paths` at the tree and no `crates` at the merge base:
 //!    `no paths declared`;
 //! 4. a changed path matches one of the gate's `paths`: `affected: <path> matches <glob>`;
@@ -72,8 +72,6 @@ use crate::glob::Glob;
 
 /// The version of the gates.json `selection` block.
 pub const PROTOCOL: u64 = 2;
-/// The config whose change runs every gate, whether or not `pipeline.gates.run_all` lists it.
-pub const CONFIG: &str = ".mintswarm/config.yaml";
 /// The reason of every gate in a full run.
 pub const FULL_RUN: &str = "full run requested";
 /// The reason of every gate in the fallback: the merge base has no gate selection the caller
@@ -107,13 +105,18 @@ pub struct Gates<'a> {
     pub run: &'a [RunGate],
     /// `pipeline.gates.run_all`.
     pub run_all: &'a [String],
+    /// The paths of the config's source documents, whose change runs every gate whether or not
+    /// `pipeline.gates.run_all` lists them.
+    pub sources: &'a [String],
 }
 
-impl<'a> From<&'a RepoConfig> for Gates<'a> {
-    fn from(config: &'a RepoConfig) -> Self {
+impl<'a> Gates<'a> {
+    /// The parts of `config` the rule reads, with the paths of its source documents `sources`.
+    pub fn new(config: &'a RepoConfig, sources: &'a [String]) -> Self {
         Gates {
             run: config.gates(),
             run_all: config.run_all(),
+            sources,
         }
     }
 }
@@ -324,33 +327,33 @@ impl From<Error> for Unusable {
     }
 }
 
-/// The config `bytes` read at the tree, loaded with `mintswarm_config`'s loader. A YAML failure
-/// is worded from its class alone, since its message may carry the parser's own text; a schema
-/// failure names the place and keeps the loader's wording after it.
-pub fn load(bytes: &[u8]) -> Result<RepoConfig, Error> {
-    load_at(bytes, "the tree")
+/// The config `bytes` read from `path` at the tree, loaded with `mintswarm_config`'s loader. A
+/// YAML failure is worded from its class alone, since its message may carry the parser's own
+/// text; a schema failure names the place and keeps the loader's wording after it.
+pub fn load(path: &str, bytes: &[u8]) -> Result<RepoConfig, Error> {
+    load_at(path, bytes, "the tree")
 }
 
-/// The declarations of the config `bytes` read at the merge base, or none when the merge base
-/// has no config. A config that does not load is an error worded as [`load`] words it, naming
-/// the merge base.
-pub fn load_at_merge_base(bytes: Option<&[u8]>) -> Result<Declarations, Error> {
+/// The declarations of the config `bytes` read from `path` at the merge base, or none when the
+/// merge base has no config. A config that does not load is an error worded as [`load`] words
+/// it, naming the merge base.
+pub fn load_at_merge_base(path: &str, bytes: Option<&[u8]>) -> Result<Declarations, Error> {
     match bytes {
         None => Ok(Declarations::default()),
-        Some(bytes) => Ok(Declarations::from(&load_at(bytes, "the merge base")?)),
+        Some(bytes) => Ok(Declarations::from(&load_at(path, bytes, "the merge base")?)),
     }
 }
 
-fn load_at(bytes: &[u8], at: &str) -> Result<RepoConfig, Error> {
+fn load_at(path: &str, bytes: &[u8], at: &str) -> Result<RepoConfig, Error> {
     let text = std::str::from_utf8(bytes).map_err(|_| {
         Error::Config(Unusable::new(format!(
-            "config: {CONFIG} at {at} is not UTF-8"
+            "config: {path} at {at} is not UTF-8"
         )))
     })?;
     load_repo_config(text).map_err(|error| {
         Error::Config(Unusable::new(match error {
-            ConfigError::Yaml { .. } => format!("config: {CONFIG} at {at} is not valid YAML"),
-            ConfigError::Schema { .. } => format!("config: {CONFIG} at {at}: {error}"),
+            ConfigError::Yaml { .. } => format!("config: {path} at {at} is not valid YAML"),
+            ConfigError::Schema { .. } => format!("config: {path} at {at}: {error}"),
         }))
     })
 }
@@ -398,9 +401,8 @@ pub fn select_from(
     let shared: Vec<Glob> = config
         .run_all
         .iter()
-        .map(String::as_str)
-        .chain(std::iter::once(CONFIG))
-        .map(Glob::new)
+        .chain(config.sources)
+        .map(|glob| Glob::new(glob))
         .collect();
     let shared = changed
         .iter()

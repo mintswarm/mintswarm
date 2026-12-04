@@ -407,7 +407,24 @@ fn config(extra: &str) -> String {
     )
 }
 
-/// A job in a git repository whose first commit holds `files`.
+/// The setup file the selection reads the project record from, untracked and excluded.
+const SETUP: &str = ".mintswarm/dogfood/project-setup.yaml";
+
+/// A setup file with one repository on `work` and both locations at `.mintswarm`.
+const SETUP_TEXT: &str = "project: widgets
+repositories:
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: work }
+trackers:
+  - { tracker_key: acme--widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: work, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: work, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: acme--widgets
+";
+
+/// A job in a git repository whose first commit holds `files`, with the setup file untracked
+/// and excluded.
 struct Repo {
     job: Job,
     /// The first commit.
@@ -422,8 +439,11 @@ impl Repo {
             root: String::new(),
         };
         repo.git(&["-c", "init.defaultBranch=work", "init", "-q"]);
-        repo.job
-            .write(".git/info/exclude", ".mintswarm/job/\n/ignored/\n");
+        repo.job.write(
+            ".git/info/exclude",
+            &format!(".mintswarm/job/\n/ignored/\n/{SETUP}\n"),
+        );
+        repo.job.write(SETUP, SETUP_TEXT);
         for (path, text) in files {
             repo.job.write(path, text);
         }

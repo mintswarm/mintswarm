@@ -11,12 +11,17 @@
 //! Its `run_all` holds no `Cargo.toml`, so a root manifest change reaches the rule's own step.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
-use mintswarm_config::{Crates, LIB_PACKAGES, PACKAGES, RunGate};
+use mintswarm_config::{CONFIG_FILE, Crates, DEFINITIONS_DIR, LIB_PACKAGES, PACKAGES, RunGate};
 use mintswarm_rules::gate_select::{
     Base, Declarations, Error, Gate, Gates, Graph, Mode, Pass, Selection, Unit, load_at_merge_base,
     needs_graph, select_from,
 };
+
+/// The paths of the config's source documents: the one transitional `config.yaml`.
+static SOURCES: LazyLock<Vec<String>> =
+    LazyLock::new(|| vec![format!("{DEFINITIONS_DIR}/{CONFIG_FILE}")]);
 
 const METADATA: &[u8] = include_bytes!("fixtures/gate_select/metadata.json");
 
@@ -281,6 +286,7 @@ fn try_select(
         Gates {
             run,
             run_all: &run_all,
+            sources: &SOURCES,
         },
         Base {
             declarations,
@@ -767,15 +773,20 @@ pipeline:
         command: \"cargo test {packages}\"
         crates: workspace
 ";
-    let declarations = load_at_merge_base(Some(config.as_bytes())).expect("the config loads");
+    let declarations =
+        load_at_merge_base(&SOURCES[0], Some(config.as_bytes())).expect("the config loads");
     assert_eq!(
         declarations.crates.get("rust-test"),
         Some(&Crates::Workspace)
     );
     assert!(!declarations.crates.contains_key("whitespace"));
     assert_eq!(declarations.crate_inputs["mid"], strings(&["assets/**"]));
-    assert!(load_at_merge_base(None).expect("no config").is_empty());
-    match load_at_merge_base(Some(b"gates: [unclosed")) {
+    assert!(
+        load_at_merge_base(&SOURCES[0], None)
+            .expect("no config")
+            .is_empty()
+    );
+    match load_at_merge_base(&SOURCES[0], Some(b"gates: [unclosed")) {
         Err(Error::Config(unusable)) => assert_eq!(
             unusable.message(),
             "config: .mintswarm/config.yaml at the merge base is not valid YAML"
@@ -783,7 +794,7 @@ pipeline:
         other => panic!("a config error, not {other:?}"),
     }
     let invalid = format!("{config}bogus: 1\n");
-    match load_at_merge_base(Some(invalid.as_bytes())) {
+    match load_at_merge_base(&SOURCES[0], Some(invalid.as_bytes())) {
         // Only our own prefix: the rest is the loader's wording.
         Err(Error::Config(unusable)) => assert!(
             unusable

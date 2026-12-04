@@ -7,14 +7,19 @@
 //! declarations, so that a difference between the two never nulls a key unseen.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
-use mintswarm_config::{Crates, LIB_PACKAGES, PACKAGES, RunGate};
+use mintswarm_config::{CONFIG_FILE, Crates, DEFINITIONS_DIR, LIB_PACKAGES, PACKAGES, RunGate};
 use mintswarm_rules::gate_select::key::{canonical, probe_hash};
 use mintswarm_rules::gate_select::{
     Base, Declarations, Gates, Graph, Input, Keying, Mode, Pass, ProbeStatus, Selection, Toolchain,
     mark, select_keyed,
 };
 use sha2::{Digest, Sha256};
+
+/// The paths of the config's source documents: the one transitional `config.yaml`.
+static SOURCES: LazyLock<Vec<String>> =
+    LazyLock::new(|| vec![format!("{DEFINITIONS_DIR}/{CONFIG_FILE}")]);
 
 const METADATA: &[u8] = include_bytes!("fixtures/gate_select/metadata.json");
 
@@ -201,6 +206,7 @@ impl Case {
             Gates {
                 run: &self.run,
                 run_all: &self.run_all,
+                sources: &SOURCES,
             },
             Base {
                 declarations: &self.declarations,
@@ -694,6 +700,7 @@ fn a_round_where_only_xtask_is_uncached() {
     let gates = Gates {
         run: &case.run,
         run_all: &case.run_all,
+        sources: &SOURCES,
     };
     mark(&mut selection, gates, &passes);
     marked_invariants(&selection, &case.run);
@@ -741,6 +748,7 @@ fn a_whole_gate_with_a_pass_has_no_command() {
     let gates = Gates {
         run: &case.run,
         run_all: &case.run_all,
+        sources: &SOURCES,
     };
     mark(&mut selection, gates, &passes);
     marked_invariants(&selection, &case.run);

@@ -2,16 +2,19 @@
 //! change, from git alone, printed as the gates.json document.
 //!
 //! It opens the working directory's repository as [`super::pr_labels`] does. The base is a full
-//! commit id; the head is `HEAD`, the default, or a full commit id; the tree, the commit
-//! `.mintswarm/config.yaml` is read at, is a full commit id and defaults to the head. Nothing
+//! commit id; the head is `HEAD`, the default, or a full commit id; the tree, the commit the
+//! project config is read at, is a full commit id and defaults to the head. Nothing
 //! else, such as a branch name or a short id, is resolved, and the tree need not relate to the
 //! base or the head. The changed paths are those [`super::changed`] gives, from the merge base of
 //! base and head to head: both paths of a rename and every deleted path count. They are taken
 //! with `--all` too, so the `selection` block always counts them.
 //!
-//! The gate list, the commands and `paths` come from `.mintswarm/config.yaml` at the tree; each
-//! gate's `crates` and `pipeline.gates.crate_inputs` from the same file at the merge base, read
-//! as no declarations when the merge base has none. `--checkout DIR` names a checkout of the
+//! The project record comes from the setup file in the checkout, and the project config is
+//! loaded through the git location reader ([`project_setup`]). The gate list, the commands and
+//! `paths` come from the checkout repository's view at the tree, and the paths of the view's
+//! source documents are the paths whose change runs every gate; each gate's `crates` and
+//! `pipeline.gates.crate_inputs` come from the view at the merge base, read as no declarations
+//! when a document the merge base needs is missing there. `--checkout DIR` names a checkout of the
 //! merge base: it must be the top of a worktree, at the merge base, with no modified tracked
 //! file and no untracked file that is not ignored ([`checkout`]). When the merge base declares
 //! crates in diff mode, the tool runs `cargo metadata` there for the member graph; without
@@ -47,17 +50,19 @@ use std::path::{Path, PathBuf};
 use mintswarm_config::{Error as ConfigError, ProjectConfigError, RepoConfig};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::project::ProjectRecord;
-use mintswarm_domain::vcs::{RepoPath, TreeEntry, Vcs};
+use mintswarm_domain::vcs::{TreeEntry, Vcs};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::gate_select::{
-    self, Base, CONFIG, Declarations, Document, Gates, Graph, Header, Input, Keying, Mode,
-    PROTOCOL, Pass, Selection,
+    self, Base, Declarations, Document, Gates, Graph, Header, Input, Keying, Mode, PROTOCOL, Pass,
+    Selection,
 };
 
 use super::changed::{self, failure, setup_error};
 use super::msw_vcs::{JobScope, checked_base};
 use super::plan_args::{self, Spec};
-use super::project_setup::{LoadError, document_path};
+use super::project_setup::{
+    self, LoadError, checkout_repository, document_path, load_blocking, source_paths,
+};
 use crate::exec::git::{Checkout, GitError, GitStore};
 
 pub(super) mod checkout;
@@ -160,7 +165,7 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         Some(tree) => checked_base(store, tree).map_err(|setup| setup_error(&setup, "--tree"))?,
     };
     let scope = JobScope::new(store, base, head).map_err(|setup| setup_error(&setup, ""))?;
-    let (config, declarations, paths) = read_inputs(store, &scope, &tree)?;
+    let (config, sources, declarations, paths) = read_inputs(&repo.top, store, &scope, &tree)?;
 
     let checkout = args
         .get("--checkout")
@@ -182,6 +187,7 @@ fn decide(argv: &[OsString], cwd: &Path) -> Result<String, Unusable> {
         repo: &repo,
         head: &scope.head,
         config: &config,
+        sources: &sources,
         declarations: &declarations,
         graph: graph.as_ref(),
         paths: &paths,
@@ -235,7 +241,7 @@ pub(super) fn local(cwd: &Path, base: &str, cache: Option<&Path>) -> Result<Loca
         .ok_or_else(|| Unusable::new("HEAD is not a commit"))?;
     let scope =
         JobScope::new(store, base, head.clone()).map_err(|setup| setup_error(&setup, ""))?;
-    let (config, declarations, paths) = read_inputs(store, &scope, &head)?;
+    let (config, sources, declarations, paths) = read_inputs(&repo.top, store, &scope, &head)?;
     let graph = if gate_select::needs_graph(&declarations, Mode::Diff) {
         Some(Graph::from_metadata(&checkout::metadata(
             &repo.top,
@@ -248,6 +254,7 @@ pub(super) fn local(cwd: &Path, base: &str, cache: Option<&Path>) -> Result<Loca
         repo: &repo,
         head: &head,
         config: &config,
+        sources: &sources,
         declarations: &declarations,
         graph: graph.as_ref(),
         paths: &paths,
@@ -262,13 +269,14 @@ pub(super) fn local(cwd: &Path, base: &str, cache: Option<&Path>) -> Result<Loca
     })
 }
 
-/// What a selection is made from: the repository, the head, the config at the tree, the merge
-/// base's declarations and member graph, the changed paths and the mode, with `cwd` the directory
-/// the toolchain probes run in.
+/// What a selection is made from: the repository, the head, the config at the tree and the
+/// paths of its source documents, the merge base's declarations and member graph, the changed
+/// paths and the mode, with `cwd` the directory the toolchain probes run in.
 struct Sources<'a> {
     repo: &'a Checkout,
     head: &'a RevId,
     config: &'a RepoConfig,
+    sources: &'a [String],
     declarations: &'a Declarations,
     graph: Option<&'a Graph>,
     paths: &'a [String],
@@ -282,7 +290,7 @@ impl Sources<'_> {
     /// conditions that holds turns it off too, and otherwise every key is looked up there and the
     /// units a recorded pass covers are marked.
     fn select(&self, cache: Result<&Path, &str>) -> Result<(Selection, String), Unusable> {
-        let gates = Gates::from(self.config);
+        let gates = Gates::new(self.config, self.sources);
         let base = Base {
             declarations: self.declarations,
             graph: self.graph,
@@ -341,24 +349,65 @@ fn open(cwd: &Path) -> Result<Checkout, Unusable> {
     }
 }
 
-/// The config at `tree`, the declarations at the merge base of `scope`, and the paths its change
-/// touches.
+/// The config at `tree` and the paths of its source documents, the declarations at the merge
+/// base of `scope`, and the paths its change touches, for the checkout whose top is `top`.
 fn read_inputs(
+    top: &Path,
     store: &GitStore,
     scope: &JobScope,
     tree: &RevId,
-) -> Result<(RepoConfig, Declarations, Vec<String>), Unusable> {
-    let config = store
-        .read_blob(tree, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(|error| failure(&error))?
-        .ok_or_else(|| Unusable::new(format!("no {CONFIG} at the tree")))?;
-    let config = gate_select::load(&config)?;
-    let at_merge_base = store
-        .read_blob(&scope.merge_base, &RepoPath(CONFIG.as_bytes().to_vec()))
-        .map_err(|error| failure(&error))?;
-    let declarations = gate_select::load_at_merge_base(at_merge_base.as_deref())?;
+) -> Result<(RepoConfig, Vec<String>, Declarations, Vec<String>), Unusable> {
+    let (config, sources) = view_at(top, store, tree, "the tree")?;
+    let declarations = declarations_at(top, store, &scope.merge_base)?;
     let paths = changed::paths(store, scope)?;
-    Ok((config, declarations, paths))
+    Ok((config, sources, declarations, paths))
+}
+
+/// The checkout repository's config at `commit` and the distinct paths of its source documents,
+/// in order, for the checkout whose top is `top`; a project config that does not load is worded
+/// with `at`, such as `the tree`, as [`unloadable`] words it.
+pub(super) fn view_at(
+    top: &Path,
+    store: &GitStore,
+    commit: &RevId,
+    at: &str,
+) -> Result<(RepoConfig, Vec<String>), Unusable> {
+    let record = project_setup::record(top).map_err(|error| Unusable::new(error.to_string()))?;
+    let config =
+        load_blocking(store, &record, commit).map_err(|error| unloadable(at, &record, error))?;
+    let repository = checkout_repository(&record).map_err(Unusable::new)?;
+    let view = config.view(&repository.repo_key).ok_or_else(|| {
+        Unusable::new(format!(
+            "the project config has no view of {}",
+            repository.repo_key
+        ))
+    })?;
+    Ok((view.config().clone(), source_paths(view.sources())))
+}
+
+/// The declarations of the checkout repository's config at `merge_base`, for the checkout whose
+/// top is `top`: none when a document the load needs is missing there, and otherwise as
+/// [`view_at`] reads them, worded at `the merge base`.
+fn declarations_at(
+    top: &Path,
+    store: &GitStore,
+    merge_base: &RevId,
+) -> Result<Declarations, Unusable> {
+    let record = project_setup::record(top).map_err(|error| Unusable::new(error.to_string()))?;
+    match load_blocking(store, &record, merge_base) {
+        Err(LoadError::Config(ProjectConfigError::Missing { .. })) => Ok(Declarations::default()),
+        Err(error) => Err(unloadable("the merge base", &record, error)),
+        Ok(config) => {
+            let repository = checkout_repository(&record).map_err(Unusable::new)?;
+            let view = config.view(&repository.repo_key).ok_or_else(|| {
+                Unusable::new(format!(
+                    "the project config has no view of {} at the merge base",
+                    repository.repo_key
+                ))
+            })?;
+            Ok(Declarations::from(view.config()))
+        }
+    }
 }
 
 /// Our loader's message for a document that is not UTF-8 text.

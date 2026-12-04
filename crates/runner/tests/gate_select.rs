@@ -38,7 +38,25 @@ fn config(extra: &str) -> String {
     )
 }
 
-/// A repository whose first commit holds the config, `a/x` and `b/y`.
+/// The setup file the tool reads the project record from, untracked and excluded.
+const SETUP: &str = ".mintswarm/dogfood/project-setup.yaml";
+
+/// A setup file with one repository on `work` and both locations at `path`.
+fn setup(path: &str) -> String {
+    format!(
+        "project: widgets\n\
+         repositories:\n  - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: work }}\n\
+         trackers:\n  - {{ tracker_key: acme--widgets, repo: acme/widgets }}\n\
+         locations:\n\
+         \x20 definitions: {{ repo: acme/widgets, ref: work, path: \"{path}\" }}\n\
+         \x20 settings: {{ repo: acme/widgets, ref: work, path: \"{path}\" }}\n\
+         memories: {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}\n\
+         decision_tracker: acme--widgets\n"
+    )
+}
+
+/// A repository whose first commit holds the config, `a/x` and `b/y`, with the setup file
+/// untracked and excluded.
 struct Fixture {
     repo: TempDir,
     /// The first commit.
@@ -54,8 +72,15 @@ impl Fixture {
         ])
     }
 
-    /// A repository whose first commit holds `files`, each a path and its text.
+    /// A repository whose first commit holds `files`, each a path and its text, with a setup file
+    /// whose locations are at `.mintswarm`.
     fn with(files: &[(&str, &str)]) -> Fixture {
+        Fixture::with_setup(files, &setup(".mintswarm"))
+    }
+
+    /// A repository whose first commit holds `files`, with the setup file `text` untracked and
+    /// excluded.
+    fn with_setup(files: &[(&str, &str)], text: &str) -> Fixture {
         let repo = TempDir::new().expect("a temporary repository");
         let status = Command::new("git")
             .args(["-c", "init.defaultBranch=work", "init", "-q"])
@@ -68,6 +93,8 @@ impl Fixture {
             repo,
             root: String::new(),
         };
+        fixture.write(".git/info/exclude", &format!("/{SETUP}\n"));
+        fixture.write(SETUP, text);
         for (path, text) in files {
             fixture.write(path, text);
         }
@@ -327,6 +354,53 @@ fn tree_reads_config_at_tree() {
     assert_eq!(at_tree["selection"]["tree"], tree.as_str());
     assert_eq!(at_tree["selection"]["head"], head.as_str());
     assert_eq!(at_tree["selection"]["changed"], 1);
+}
+
+#[test]
+fn the_config_runs_every_gate_at_its_source_path_only() {
+    let unrelated = "not: the config\n";
+    let fixture = Fixture::with_setup(
+        &[
+            ("factory/config.yaml", &config("")),
+            (".mintswarm/config.yaml", unrelated),
+            ("a/x", "a\n"),
+            ("b/y", "b\n"),
+        ],
+        &setup("factory"),
+    );
+    let base = fixture.lines();
+    fixture.write("factory/config.yaml", &format!("{}# moved\n", config("")));
+    fixture.git(&["add", "factory/config.yaml"]);
+    let moved = fixture.commit("change the config");
+    let document_moved = document(&fixture.run(&["--base", &base, "--head", &moved]));
+    for (name, run, reason) in decisions(&document_moved) {
+        assert!(run, "{name} runs");
+        assert_eq!(reason, "shared input changed: factory/config.yaml");
+    }
+
+    let fixture = Fixture::with_setup(
+        &[
+            ("factory/config.yaml", &config("")),
+            (".mintswarm/config.yaml", unrelated),
+            ("a/x", "a\n"),
+            ("b/y", "b\n"),
+        ],
+        &setup("factory"),
+    );
+    let base = fixture.lines();
+    fixture.write(".mintswarm/config.yaml", "not: the config either\n");
+    fixture.git(&["add", ".mintswarm/config.yaml"]);
+    let old = fixture.commit("change the unrelated file");
+    let document_old = document(&fixture.run(&["--base", &base, "--head", &old]));
+    let not_affected = "not affected: no changed path or crate selects it";
+    assert_eq!(
+        decisions(&document_old),
+        [
+            decision("whitespace", true, "no paths declared"),
+            decision("alpha", false, not_affected),
+            decision("beta", false, not_affected),
+        ]
+    );
 }
 
 #[test]

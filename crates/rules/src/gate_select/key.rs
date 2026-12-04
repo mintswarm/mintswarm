@@ -10,8 +10,9 @@
 //!    `crate_inputs` of every member in the merge-base forward closure of its crates;
 //! 3. the merge base's `pipeline.gates.run_all`.
 //!
-//! [`CONFIG`] is kept only when source 1 matches it, so the config enters a key only through an
-//! explicit `paths` declaration (N8). Blob ids are git's content hashes; no modification time is
+//! A source document of the config, one of the tree's [`Gates::sources`], is kept only when
+//! source 1 matches it, so the config enters a key only through an explicit `paths` declaration
+//! (N8). Blob ids are git's content hashes; no modification time is
 //! read.
 //!
 //! A unit has no key when:
@@ -38,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mintswarm_config::{Crates, LIB_PACKAGES, PACKAGES, RunGate};
 use mintswarm_domain::digest::sha256_hex;
 
-use super::{Base, CONFIG, Declarations, Gates, Graph, Mode, ROOT_MANIFEST, Selection, Unit};
+use super::{Base, Declarations, Gates, Graph, Mode, ROOT_MANIFEST, Selection, Unit};
 use crate::glob::Glob;
 
 /// The version of the key rule, the canonical JSON's `key_rule`.
@@ -213,7 +214,7 @@ pub(super) fn assign(
             .iter()
             .map(|glob| Glob::new(glob))
             .collect(),
-        config: Glob::new(CONFIG),
+        config: config.sources.iter().map(|path| Glob::new(path)).collect(),
         keying,
     };
     for (gate, entry) in selection.gates.iter_mut().zip(config.run) {
@@ -233,7 +234,7 @@ struct Rules<'a> {
     changed: &'a [String],
     root_changed: bool,
     run_all: Vec<Glob>,
-    config: Glob,
+    config: Vec<Glob>,
     keying: &'a Keying<'a>,
 }
 
@@ -316,7 +317,7 @@ impl Rules<'_> {
                 }
                 continue;
             }
-            if by_paths || (by_others && !self.config.matches_ci(path)) {
+            if by_paths || (by_others && !matches(&self.config, path)) {
                 inputs.push(input);
             }
         }
