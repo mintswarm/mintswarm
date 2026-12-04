@@ -154,12 +154,12 @@ impl<H: PinHost + 'static, B: BlobStore + 'static> PinHandler<H, B> {
             return;
         };
         let event = NewEvent {
-            job_id,
+            job_id: Some(job_id),
             project_id: Some(project),
             issue: Some(issue),
             attempt: job.lease.as_ref().map(|lease| lease.attempt.clone()),
             lease_epoch: Some(job.lease_epoch.clone()),
-            source: Source::Plane,
+            source: Source::Plane { runner: None },
             at: None,
             kind: PIN_FAILED.to_owned(),
             body: failure_body(error).to_string().into_bytes(),
