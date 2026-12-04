@@ -1,12 +1,13 @@
 # The project's trackers
 
-A project's work lives on its trackers. Each tracker has a role, tracking or source, and names the tracker mapping it uses: a factory setting that maps mintswarm's kinds, components, lifecycle states, verdicts, short title and fields onto what the tracker offers. This document describes the roles and targets, the mapping documents, the lifecycle states fixed in code, and where and how the settings documents are read. The design is in [#900](https://github.com/mintswarm/mintswarm/issues/900), §5 and §6, on top of [#892](https://github.com/mintswarm/mintswarm/issues/892), §5; the project record that lists the trackers is described in [The project record](projects.md).
+A project's work lives on its trackers. Each tracker has a role, tracking or source, and names the tracker mapping it uses: a factory setting that maps mintswarm's kinds, components, lifecycle states, verdicts, short title and fields onto what the tracker offers. This document describes the roles and targets, the mapping documents, the lifecycle states fixed in code, intake trust in `trust.yaml`, the two actions documents, and where and how the settings documents are read. The design is in [#900](https://github.com/mintswarm/mintswarm/issues/900), §5 to §8, on top of [#892](https://github.com/mintswarm/mintswarm/issues/892), §5; the project record that lists the trackers is described in [The project record](projects.md).
 
 ## Where it lives
 
-- [`crates/config/src/documents.rs`](../../crates/config/src/documents.rs): `MappingDocument`, the typed mapping document.
-- [`crates/config/src/homes.rs`](../../crates/config/src/homes.rs): the home table, with the mapping document kind (`DocumentKind::Mapping`, `Scope::Mapping`), its key prefix, and `RECORD_HOMES`, the keys homed in the project record.
-- [`crates/config/src/project_config.rs`](../../crates/config/src/project_config.rs): `load_project_config` and `load_tracker_mapping`, which read the mappings at the settings location.
+- [`crates/config/src/documents.rs`](../../crates/config/src/documents.rs): `MappingDocument`, the typed mapping document, and `TrustDocument` and `RepositorySettingsDocument`, the typed `trust.yaml` and repository settings documents.
+- [`crates/config/src/homes.rs`](../../crates/config/src/homes.rs): the home table, with the mapping, trust and repository settings document kinds (`DocumentKind::Mapping`, `DocumentKind::Trust`, `DocumentKind::RepositorySettings`), their key prefix, `RECORD_HOMES`, the keys homed in the project record, and `split`, which takes the slug-to-role pairs.
+- [`crates/config/src/trust.rs`](../../crates/config/src/trust.rs): `IntakeTrust` and `TrustPermission`, the permission rule, `Action::home`, and `RoleActionTable`, the actions naming App roles, beside the legacy `Trust` and `ActionTable`.
+- [`crates/config/src/project_config.rs`](../../crates/config/src/project_config.rs): `load_project_config` and `load_tracker_mapping`, which read the mappings, `trust.yaml` and the repository settings documents at the settings location.
 - [`crates/config/src/state.rs`](../../crates/config/src/state.rs): the state section of a mapping, `StateSection`.
 - [`crates/domain/src/ids.rs`](../../crates/domain/src/ids.rs): `MappingName` and `TrackerKey`; [`crates/domain/src/project.rs`](../../crates/domain/src/project.rs): `Tracker` and `TrackerRole`; [`crates/domain/src/projection.rs`](../../crates/domain/src/projection.rs): `LifecycleState`; [`crates/domain/src/role.rs`](../../crates/domain/src/role.rs): `ReadPoint`.
 
@@ -34,7 +35,7 @@ Its sections sit at its root, and all of them are optional, so a mapping with no
 
 Fields and options are named, never given by id; resolving names to the ids of an account is planned.
 
-A mapping holds nothing else: `kind`, `ingest` and `actions` are refused naming their homes, as below, and any other key as an unknown key. The tracker's kind is part of the project record: `kind` in a mapping is refused as a key whose home is the project record. Intake trust and the action table stay in `settings.yaml`, as `tracker.ingest` and `tracker.actions`: `ingest` or `actions` in a mapping is refused, naming `settings.yaml` and the key as it is written there. A mapping section set in `settings.yaml`, at its root or under `tracker`, is refused, naming `mappings/<mapping-name>.yaml` and the section's key.
+A mapping holds nothing else: `kind`, `ingest` and `actions` are refused naming their homes, as below, and any other key as an unknown key. The tracker's kind is part of the project record: `kind` in a mapping is refused as a key whose home is the project record. Intake trust is in `trust.yaml` and the actions in `settings.yaml` and the repository settings documents (see [Intake trust](#intake-trust) and [Actions](#actions)): `ingest` or `actions` in a mapping is refused, naming that document and the key as it is written there. A mapping section set in `settings.yaml`, at its root or under `tracker`, is refused, naming `mappings/<mapping-name>.yaml` and the section's key.
 
 `state` takes either of two forms, never both in one block:
 
@@ -49,6 +50,26 @@ A tracker that names a mapping the settings location holds no document for is re
 
 The lifecycle states are mintswarm's, fixed in code as `LifecycleState`, never listed by settings. There are ten, in lifecycle order: `none`, `queued`, `blocked`, `planning`, `awaiting approval`, `implementing`, `in review`, `awaiting merge`, `escalated` and `done`. A mapping only maps each to an option name and an issue status. `plan approved`, which the approval write still sets, is not a lifecycle state: a mapping lists it as an `extra` option.
 
+## Intake trust
+
+Intake trust says which issues are trusted to enter work. It is kept at the settings location in `trust.yaml`, a document only the maintainers own, as `ingest`:
+
+- `trusted.labels`: the hand-over labels, `mintswarm` in this project, whose presence trusts an issue;
+- `trusted.permission`: the least permission on the tracker the issue's owner needs: `write`, `maintain` or `admin`, `write` when absent, and `none` to turn the permission rule off; any other value is refused;
+- `trusted.authors`: an explicit list of logins which, when not empty, replaces the permission rule;
+- `match`: `any`, a trusted label or a trusted owner, the default, or `all`, both.
+
+The owner is a trusted author when a non-empty `authors` lists them, whatever their permission. With `authors` empty, an owner whose permission is at or above `permission` is trusted, one below it is not, and an owner whose permission is unknown is not; `none` trusts no owner. Labels and logins are compared ASCII case-insensitively. `trust.yaml` is optional: without it, or without its `ingest`, nothing is trusted.
+
+## Actions
+
+Each decision action is trusted to people and, for `merge` alone, to an App. The actions split between two documents at the settings location, each action in one:
+
+- `settings.yaml` `actions` holds the project's approvals: `approve_plan`, `approve_design` and `approve_decomposition`;
+- `repository-settings/<repo-key>.yaml`, one per code repository and keyed by its repo key, holds `actions` with `approve_pr` and `merge`, which act on that repository. It is apart from the repository file `repositories/<repo-key>.yaml`, a factory definition, and actions are never read from the repository file: `actions` there is refused, naming the repository settings document or `settings.yaml`.
+
+A row names `people` and `apps`, both required. `people` is `issue_owner`, `codeowners` or `none`, as each row allows. `apps` lists App roles, never deployment slugs: `merge` may name only `keeper`, and every other row names none. An action in the wrong document is refused, naming the document it belongs in; in a block that holds actions of both, the first misplaced row in the block's order is named. A row that is absent trusts no one, and so does an absent repository settings document.
+
 ## The settings location
 
 The settings documents, the mappings among them, are read at the project's settings location (see [The record](projects.md#the-record)). By default it is the settings branch. A project may instead choose its main branch for its factory definitions and keep its settings there, also when that branch is its work branch. Settings on a work branch are discouraged, never refused: a fork's work branch would carry them upstream with every pull request. Advising against it in setup and `check` is planned. This project keeps its definitions and settings on its work branch, `master`.
@@ -62,6 +83,8 @@ A load reads the settings location at one commit:
 
 The caller resolves a `ReadPoint` to the settings commit: the location's head, or the commit the read point pins.
 
-Until mintswarm's own files move, a settings commit that holds no `settings.yaml` but holds `config.yaml` is read from `config.yaml` instead. Its `tracker:` block's mapping keys, `kinds`, `components`, `state`, `plan_verdict`, `decomp_verdict`, `short_title` and `fields`, become the mapping `default`, and its `tracker.kind` goes to no document. Both entry points follow this one rule, whatever `mappings/` holds at that commit, so they give one mapping at one commit. It applies only to a project with one repository and one tracker, and a tracker that names a mapping other than `default` is refused as a missing mapping.
+Until mintswarm's own files move, a settings commit that holds no `settings.yaml` but holds `config.yaml` is read from `config.yaml` instead. Its `tracker:` block's mapping keys, `kinds`, `components`, `state`, `plan_verdict`, `decomp_verdict`, `short_title` and `fields`, become the mapping `default`, its `tracker.ingest` becomes `trust.yaml`'s `ingest`, and its `tracker.kind` goes to no document. Both entry points follow this one rule, whatever `mappings/` holds at that commit, so they give one mapping at one commit. It applies only to a project with one repository and one tracker, and a tracker that names a mapping other than `default` is refused as a missing mapping.
 
-Moving this project's `tracker:` block out of `config.yaml`, the `trust.yaml` and actions documents, and readers in the runner and the plane are planned.
+`tracker.actions` in `config.yaml` keeps its own check, with App slugs, and is checked so before it is split. Its rows then go to their actions' documents, each App slug mapped to its role through slug-to-role pairs the caller passes. With pairs, a slug no pair maps is refused, naming it. Without pairs, actions that name a slug are left unmapped: the load succeeds, and reading the project's or a repository's actions fails naming the slug.
+
+Moving this project's `tracker:` block out of `config.yaml`, the permission lookup and the readers of trust and actions in the plane and the runner, and requiring a repository settings document per repository are planned.
