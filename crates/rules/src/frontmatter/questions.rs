@@ -60,7 +60,8 @@
 //! ```
 //!
 //! **References** are written `<kind> <target>`, or on a `file` or `artefact` reference with
-//! lines `<kind> <target>:<lines>`, separated by ` · `:
+//! lines `<kind> <target>:<lines>`, separated by ` · `. `<kind>`, the first word, is one of
+//! `file`, `artefact`, `ticket`, `design`, `answer` or `url`:
 //!
 //! ```text
 //!   - References: file crates/rules/src/frontmatter.rs:40-72 · ticket #884 · answer analysis/q2
@@ -212,7 +213,9 @@ impl fmt::Display for QuestionRule {
             Self::ChosenNotFirst => {
                 f.write_str("the assumption's chosen options are not its first options")
             }
-            Self::YesNoOptions => f.write_str("a yes_no question lists no options"),
+            Self::YesNoOptions => {
+                f.write_str("a yes_no question lists options, which the bullets cannot carry")
+            }
         }
     }
 }
