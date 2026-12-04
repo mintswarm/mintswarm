@@ -1,0 +1,406 @@
+//! The field maps' pure evaluator, without Postgres: fallback scopes, the report identity, both
+//! shapes of an unmapped option, clearing under the ordering rule, the check rule, transport
+//! errors, and the plane listing no field options.
+
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use mintswarm_core::field_maps::{
+    FieldMapRow, FieldReading, MapState, Observation, Outcome, ValueSource, covering, evaluate,
+    pass_check,
+};
+use mintswarm_domain::field::{
+    FieldError, FieldFinding, FieldMap, FieldMapSpec, FieldRead, FieldValue, SourceSpec,
+};
+use mintswarm_domain::ids::{IssueNumber, RevId};
+use mintswarm_domain::role::{Role, SizeRole};
+use mintswarm_domain::scale::Size;
+use mintswarm_rules::field::FallbackScope;
+
+const SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+/// The canonical size map on the field `Effort`, default `M`.
+fn map() -> FieldMap<Size> {
+    let preset = SizeRole::PRESETS[0];
+    FieldMap::new(FieldMapSpec {
+        source: SourceSpec::Field {
+            name: "Effort".into(),
+        },
+        default: preset.default.into(),
+        options: preset.option_specs(),
+    })
+    .expect("the canonical preset is a valid map")
+}
+
+fn row() -> FieldMapRow {
+    FieldMapRow::fresh(SHA.into(), RevId("a".repeat(40)), UNIX_EPOCH)
+}
+
+fn at(seconds: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+fn value(name: &str, option_id: Option<u64>) -> FieldRead {
+    FieldRead::Value(FieldValue {
+        field_id: Some(1),
+        option_id,
+        name: name.into(),
+    })
+}
+
+fn read(issue: u64, result: Result<FieldRead, FieldError>) -> Observation {
+    Observation::Read {
+        issue: IssueNumber(issue),
+        result,
+    }
+}
+
+fn write(issue: u64, option: &str, result: Result<(), FieldError>) -> Observation {
+    Observation::Write {
+        issue: IssueNumber(issue),
+        option: Some(option.into()),
+        result,
+    }
+}
+
+/// Evaluates `observation` against `row` with the row's own revision read, at `now`.
+fn step(row: &FieldMapRow, observation: &Observation, now: u64) -> Outcome<Size> {
+    evaluate(row, &map(), observation, row.revision, at(now), None)
+}
+
+fn fallback(source: ValueSource, finding: FieldFinding) -> FieldReading<Size> {
+    FieldReading::Fallback {
+        value: Size::M,
+        source,
+        finding: Some(finding),
+    }
+}
+
+fn mapped(name: &str) -> FieldReading<Size> {
+    FieldReading::Mapped(map().option(name).expect("the option is mapped").clone())
+}
+
+fn active(row: &FieldMapRow) -> Vec<(FieldFinding, Option<String>)> {
+    row.drift
+        .iter()
+        .filter(|entry| entry.is_active())
+        .map(|entry| (entry.finding, entry.option.clone()))
+        .collect()
+}
+
+#[test]
+fn a_missing_field_puts_the_whole_role_in_fallback_and_is_reported_once() {
+    let missing = read(7, Err(FieldError::Field(FieldFinding::FieldMissing)));
+    let first = step(&row(), &missing, 1);
+    assert_eq!(first.row.state, MapState::Drifted);
+    assert_eq!(first.reported.len(), 1);
+    assert_eq!(
+        first.reading,
+        fallback(ValueSource::Default, FieldFinding::FieldMissing)
+    );
+    let again = step(&first.row, &missing, 2);
+    assert!(again.is_clean());
+    assert!(again.reported.is_empty());
+    assert_eq!(
+        again.reading,
+        fallback(ValueSource::Default, FieldFinding::FieldMissing)
+    );
+    assert_eq!(
+        covering(&first.row.drift, &IssueNumber(9), Some("L"), false),
+        Some((FieldFinding::FieldMissing, FallbackScope::Role))
+    );
+    // A successful read of another issue ends the role's fallback.
+    let ok = step(&first.row, &read(8, Ok(value("L", None))), 3);
+    assert_eq!(ok.reading, mapped("L"));
+    assert_eq!(ok.row.state, MapState::Unverified);
+    assert!(active(&ok.row).is_empty());
+}
+
+#[test]
+fn an_unmapped_option_falls_back_alone_in_both_shapes() {
+    // As the adapters return it: an error that names no option.
+    let nameless = step(
+        &row(),
+        &read(7, Err(FieldError::Field(FieldFinding::OptionUnmapped))),
+        1,
+    );
+    assert_eq!(
+        nameless.reading,
+        fallback(ValueSource::Unreadable, FieldFinding::OptionUnmapped)
+    );
+    assert_eq!(nameless.reported.len(), 1);
+    assert_eq!(nameless.reported[0].option, None);
+    let other = step(&nameless.row, &read(8, Ok(value("L", None))), 2);
+    assert_eq!(other.reading, mapped("L"));
+    // As a value whose name the map does not list.
+    let named = step(&row(), &read(7, Ok(value("Huge", None))), 1);
+    assert_eq!(
+        named.reading,
+        fallback(ValueSource::Unreadable, FieldFinding::OptionUnmapped)
+    );
+    assert_eq!(named.reported[0].option.as_deref(), Some("Huge"));
+    assert_eq!(named.row.state, MapState::Drifted);
+    let other = step(&named.row, &read(8, Ok(value("L", None))), 2);
+    assert_eq!(other.reading, mapped("L"));
+}
+
+#[test]
+fn the_nameless_entry_is_reported_once_and_clears_with_its_last_issue() {
+    let unmapped = |issue| read(issue, Err(FieldError::Field(FieldFinding::OptionUnmapped)));
+    let first = step(&row(), &unmapped(7), 1);
+    let second = step(&first.row, &unmapped(8), 2);
+    assert!(
+        second.reported.is_empty(),
+        "one report per finding and option"
+    );
+    assert!(second.changed, "issue 8 joins the entry");
+    assert_eq!(second.row.drift.len(), 1);
+    assert_eq!(second.row.drift[0].issues.len(), 2);
+    let seven = step(&second.row, &read(7, Ok(value("M", None))), 3);
+    assert_eq!(seven.row.state, MapState::Drifted);
+    assert_eq!(seven.row.drift[0].issues.len(), 1);
+    let eight = step(&seven.row, &read(8, Ok(FieldRead::Unset)), 4);
+    assert_eq!(eight.row.state, MapState::Unverified);
+    assert!(active(&eight.row).is_empty());
+    // It comes back silently under the same sha256.
+    let back = step(&eight.row, &unmapped(9), 5);
+    assert!(back.reported.is_empty());
+    assert_eq!(back.row.state, MapState::Drifted);
+}
+
+#[test]
+fn a_labels_conflict_falls_back_for_that_issue_only() {
+    let conflict = FieldRead::Conflict(vec![
+        FieldValue {
+            field_id: None,
+            option_id: None,
+            name: "S".into(),
+        },
+        FieldValue {
+            field_id: None,
+            option_id: None,
+            name: "L".into(),
+        },
+    ]);
+    let first = step(&row(), &read(7, Ok(conflict)), 1);
+    assert_eq!(
+        first.reading,
+        fallback(ValueSource::Unreadable, FieldFinding::LabelsConflict)
+    );
+    assert_eq!(first.row.state, MapState::Unverified);
+    assert_eq!(first.reported.len(), 1);
+    assert_eq!(first.reported[0].issue, IssueNumber(7));
+    let other = step(&first.row, &read(8, Ok(value("L", None))), 2);
+    assert_eq!(other.reading, mapped("L"));
+    let resolved = step(&first.row, &read(7, Ok(value("L", None))), 3);
+    assert!(active(&resolved.row).is_empty());
+}
+
+#[test]
+fn a_transport_error_is_no_drift() {
+    for error in [
+        FieldError::Transport("GET /x: 502".into()),
+        FieldError::Exhausted(mintswarm_domain::retry::Exhausted {
+            endpoint: "GET /x".into(),
+            attempts: 4,
+            last: mintswarm_domain::retry::Failure::Status(502),
+        }),
+    ] {
+        let observation = read(7, Err(error));
+        let outcome = step(&row(), &observation, 1);
+        assert!(!outcome.records);
+        assert_eq!(outcome.row, row());
+        assert!(outcome.reported.is_empty());
+        assert_eq!(
+            outcome.reading,
+            FieldReading::Fallback {
+                value: Size::M,
+                source: ValueSource::Default,
+                finding: None
+            }
+        );
+        let kept = evaluate(&row(), &map(), &observation, 0, at(1), Some(Size::Xl));
+        assert_eq!(kept.reading, FieldReading::LastGood { value: Size::Xl });
+    }
+}
+
+#[test]
+fn a_later_successful_read_clears_the_option() {
+    let refused = step(
+        &row(),
+        &write(7, "XL", Err(FieldError::Field(FieldFinding::OptionMissing))),
+        1,
+    );
+    assert_eq!(refused.row.state, MapState::Drifted);
+    assert_eq!(
+        active(&refused.row),
+        [(FieldFinding::OptionMissing, Some("XL".to_owned()))]
+    );
+    // Another option still reads through.
+    assert_eq!(
+        step(&refused.row, &read(8, Ok(value("L", None))), 2).reading,
+        mapped("L")
+    );
+    let cleared = step(&refused.row, &read(9, Ok(value("XL", None))), 3);
+    assert_eq!(cleared.reading, mapped("XL"));
+    assert_eq!(cleared.row.state, MapState::Unverified);
+    assert_eq!(cleared.row.drift[0].cleared_at, Some(at(3)));
+    assert!(cleared.changed);
+}
+
+#[test]
+fn a_known_option_id_under_another_name_is_renamed() {
+    let seen = step(&row(), &read(7, Ok(value("L", Some(42)))), 1);
+    assert!(seen.changed, "the option id is recorded");
+    assert_eq!(seen.row.options.get("L"), Some(&42));
+    let renamed = step(&seen.row, &read(8, Ok(value("Large", Some(42)))), 2);
+    assert_eq!(
+        active(&renamed.row),
+        [(FieldFinding::OptionRenamed, Some("L".to_owned()))]
+    );
+    assert_eq!(
+        renamed.reading,
+        fallback(ValueSource::Unreadable, FieldFinding::OptionRenamed)
+    );
+    // A read of the option as mapped now falls back too.
+    assert_eq!(
+        evaluate(
+            &renamed.row,
+            &map(),
+            &read(9, Ok(value("L", Some(42)))),
+            0,
+            at(3),
+            None
+        )
+        .reading,
+        fallback(ValueSource::Unreadable, FieldFinding::OptionRenamed)
+    );
+}
+
+#[test]
+fn a_success_clears_only_what_it_saw() {
+    let missing = read(7, Err(FieldError::Field(FieldFinding::FieldMissing)));
+    let drifted = step(&row(), &missing, 1);
+    let since = drifted.row.drift[0].since_revision;
+    // A read made before the finding was committed keeps it.
+    let before = evaluate(
+        &drifted.row,
+        &map(),
+        &read(8, Ok(FieldRead::Unset)),
+        since - 1,
+        at(2),
+        None,
+    );
+    assert_eq!(before.row.state, MapState::Drifted);
+    assert_eq!(
+        before.reading,
+        fallback(ValueSource::Default, FieldFinding::FieldMissing)
+    );
+    // One made at or after it clears it.
+    let after = evaluate(
+        &drifted.row,
+        &map(),
+        &read(8, Ok(FieldRead::Unset)),
+        since,
+        at(2),
+        None,
+    );
+    assert_eq!(after.row.state, MapState::Unverified);
+    assert_eq!(after.reading, FieldReading::Unset);
+}
+
+#[test]
+fn an_observation_older_than_the_last_check_records_nothing() {
+    let checked = pass_check(&row(), Default::default(), at(1));
+    assert_eq!(checked.state, MapState::Ok);
+    let late = evaluate(
+        &checked,
+        &map(),
+        &read(7, Err(FieldError::Field(FieldFinding::FieldMissing))),
+        checked.revision - 1,
+        at(2),
+        None,
+    );
+    assert!(!late.records);
+    assert_eq!(late.row, checked);
+    assert!(late.reported.is_empty());
+    let current = step(
+        &checked,
+        &read(7, Err(FieldError::Field(FieldFinding::FieldMissing))),
+        3,
+    );
+    assert!(current.records);
+    assert_eq!(current.row.state, MapState::Drifted);
+}
+
+#[test]
+fn a_passing_check_clears_mapping_findings() {
+    let missing = step(
+        &row(),
+        &write(7, "XL", Err(FieldError::Field(FieldFinding::WriteRejected))),
+        1,
+    );
+    let checked = pass_check(&missing.row, [("XL".to_owned(), 5)].into(), at(2));
+    assert_eq!(checked.state, MapState::Ok);
+    assert!(active(&checked).is_empty());
+    assert_eq!(checked.checked_revision, Some(checked.revision));
+    assert_eq!(checked.full_checked_at, Some(at(2)));
+}
+
+/// Whether `line` names `word` as a whole identifier.
+fn names(line: &str, word: &str) -> bool {
+    line.match_indices(word).any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        let after = line[at + word.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// The non-comment lines under `dir` that name a field option lister, as `path:line`.
+fn option_listers(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("the source directory reads") {
+            let path = entry.expect("the directory entry reads").path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("the source file reads");
+            for (number, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                if ["FieldCatalogue", "field_options", "label_options"]
+                    .iter()
+                    .any(|word| names(line, word))
+                {
+                    found.push(format!("{}:{}", path.display(), number + 1));
+                }
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn no_plane_code_lists_field_options() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let found = option_listers(&src);
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn the_lister_scan_finds_a_lister() {
+    assert!(names(
+        "use mintswarm_domain::field::FieldCatalogue;",
+        "FieldCatalogue"
+    ));
+    assert!(!names("GitHubFieldCatalogue::new(", "FieldCatalogue"));
+    assert!(names("client.field_options(&field)", "field_options"));
+}
