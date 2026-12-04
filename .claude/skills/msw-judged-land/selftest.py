@@ -691,20 +691,26 @@ STUBS = r"""
 msw_setup() { MSW_WORK_BRANCH=feat/1-x MSW_REPO=example/repo; export MSW_WORK_BRANCH MSW_REPO; }
 msw_fetch() { msw_setup; }
 msw_stub_log() { printf '%s\n' "$*" >>"$MSW_STUB/log"; }
-msw_publish() { msw_stub_log "publish $1 $2"; }
+msw_publish() { msw_stub_log "publish $1 $2"; echo "https://example.invalid/artefact/$1"; }
 msw_short_title() { msw_stub_log "short-title $1 [$2]"; }
 msw_pipeline_state() { msw_stub_log "pipeline-state $1 $2"; }
 msw_state() { msw_stub_log "state $1 $2"; }
 msw_keeper_comment() { msw_stub_log "record"; cat "$2" >>"$MSW_STUB/log"; echo https://example.invalid/record; }
 msw_keeper_comment_at() { msw_stub_log "record"; cat "$2" >>"$MSW_STUB/log"; echo https://example.invalid/record 2026-12-03T11:00:00Z; }
 msw_comment_at() { msw_stub_log "comment $1"; echo https://example.invalid/comment 2026-12-03T10:00:00Z; }
-msw_keeper() { msw_stub_log "keeper $*"; }
+msw_keeper() {
+    msw_stub_log "keeper $*"
+    case "$*" in
+    *pulls/*/reviews*) echo "APPROVED https://example.invalid/keeper-review 2026-12-03T13:00:00Z keeper[bot]" ;;
+    esac
+}
 msw_mint() { msw_token=stub-token; }
 # msw_tool --head REF fact ARGS...: one JSON line in $MSW_STUB/facts.jsonl; the call numbered
 # $MSW_STUB_FACT_FAIL exits 2; with $MSW_STUB_REAL, request and decision run on that binary too.
 msw_tool() {
     local n
     if [ "${1:-}" = --head ]; then shift 2; fi
+    if [ "${1:-}" = decomposition-floor ]; then return "${MSW_STUB_FLOOR:-0}"; fi
     [ "${1:-}" = fact ] || msw_fail "unstubbed msw_tool $*"
     shift
     python3 -I -c 'import json, os, sys; print(json.dumps({"argv": sys.argv[1:], "token": os.environ.get("MSW_TOKEN", "")}))' \
@@ -718,12 +724,14 @@ msw_tool() {
 msw_gh() {
     case "$*" in
     *pulls/*/reviews*) echo "https://example.invalid/review 2026-12-03T12:00:00Z owner" ;;
-    *headRefOid*) printf '%040d\n' 5 ;;
+    *headRefOid*) if [ -f "$MSW_STUB/head" ]; then cat "$MSW_STUB/head"; else printf '%040d\n' 5; fi ;;
     *headRefName*) echo mintswarm/1-x ;;
     *reviewDecision*) echo "APPROVED CLEAN draft=false" ;;
     *"--json reviews"*) echo 2026-12-03T12:00:00Z ;;
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
+    "pr checks"*) echo '[{"bucket": "pass", "name": "gates"}]' ;;
+    *artifacts* | *graphql*) ;;
     *--slurp*) cat "$MSW_STUB/comments.json" ;;
     *collaborators*) echo admin ;;
     *issues/comments/*) cat "$MSW_STUB/comment.json" ;;
@@ -737,6 +745,9 @@ FAKE_GITHUB = {
     "watch-plan-approvals.py": "import sys\n\n\ndef keeper_login():\n    return 'keeper'\n\n\n"
     "if __name__ == '__main__':\n"
     "    import os\n\n"
+    "    if '--commands' in sys.argv:\n"
+    "        print('## Commands')\n"
+    "        sys.exit(0)\n"
     "    if os.environ.get('MSW_STUB_WATCH'):\n"
     "        print(os.environ['MSW_STUB_WATCH_LINE'])\n"
     "        sys.exit(int(os.environ['MSW_STUB_WATCH']))\n"
@@ -747,6 +758,7 @@ FAKE_GITHUB = {
     # `msw-state.py short-title read ANALYSIS` in its documented form: the section's one line
     # `short title: NAME` and exit 0, or exit 1 when the analysis has none.
     "msw-state.py": "import sys\n\n"
+    "if sys.argv[1] == 'verdict':\n    print('verdict', *sys.argv[2:])\n    sys.exit(0)\n"
     "text = open(sys.argv[3]).read()\n"
     "lines = [line for line in text.partition('## Short title\\n')[2].splitlines() if line.strip()]\n"
     "if not lines:\n    sys.exit('msw-state.py: no short title')\n"
@@ -984,6 +996,7 @@ state="$(dirname "$0")/bot-gh.count"
 case "$*" in
 *"repos/{owner}/{repo}/issues -f"*)
     n=$(( $(cat "$state" 2>/dev/null || echo 10) + 1 )); echo "$n" > "$state"
+    [ "${MSW_STUB_CREATE_FAIL:-}" != "$n" ] || { echo "create fails" >&2; exit 1; }
     printf '{"number": %s, "id": %s0, "created_at": "2026-12-03T10:0%s:00Z"}
 ' "$n" "$n" "$(( n - 10 ))" ;;
 *sub_issues*) ;;
@@ -1044,6 +1057,19 @@ def test_file_children(tmp: Path):
         ok = got == want and all(c["token"] == "stub-token" and c["argv"][6] == base for c in calls)
         ok = ok and done.returncode == (3 if fail == "1" else 0)
         check(f"file-children {name}", ok, f"exit {done.returncode}, calls {got}, {done.stderr.strip()[-600:]}")
+    # A call failing partway: the sub-issue already filed is still recorded, and it exits 1.
+    (github / "bot-gh.count").unlink(missing_ok=True)
+    (tmp / "map.json").unlink(missing_ok=True)
+    (stub / "facts.jsonl").write_text("")
+    env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
+               MSW_TOKEN="stub-token", MSW_STUB_CREATE_FAIL="12")  # fmt: skip
+    done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(tmp / "map.json"), "L", "A", base],
+                          capture_output=True, text=True, env=env)  # fmt: skip
+    calls = [json.loads(line) for line in (stub / "facts.jsonl").read_text().splitlines()]
+    got = [json.loads(c["argv"][8])["attributes"]["mintswarm.link.target"] for c in calls]
+    check("file-children a call failing partway still records the links made, then exits 1",
+          done.returncode == 1 and got == ["github.com/example/repo#11"],
+          f"exit {done.returncode}, calls {got}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def real_append(journal: Path, fact: dict):
@@ -1128,6 +1154,144 @@ def test_real_facts(tmp: Path):
     check("rust: without a started run or a request the decision carries both gaps",
           done.returncode == 0 and sorted(gaps) == ["request_unrecorded", "run_unrecorded"],
           f"exit {done.returncode}, gaps {gaps}, {done.stderr[-300:]}")  # fmt: skip
+
+
+# A stand-in for plan-record.sh: the decision record and the URLs plan_decide and plan_publish
+# would set, so the package and judged-plan scripts run their own steps and fact calls only.
+PLAN_RECORD = r"""
+plan_decide() { cp "$MSW_STUB/decision.json" "$(msw_job_dir "$1" "$2")/outputs/decision.json"; }
+plan_publish() {
+    PLAN_URL=https://example.invalid/plan ASSESSMENT_URL=https://example.invalid/assessment
+    DECISION_URL=https://example.invalid/decision SHADOW_URL=https://example.invalid/shadow
+    TLDR_URL=https://example.invalid/tldr
+    export PLAN_URL ASSESSMENT_URL DECISION_URL SHADOW_URL TLDR_URL
+    msw_stub_log "plan-publish $1"
+}
+"""
+ASSESSMENT = (
+    '# Assessment\n\n```json\n{"confidence": 92, "band": "likely-safe", "reason": "r", "hard_triggers": []}\n```\n'
+)
+
+
+def plan_job(tmp: Path) -> tuple:
+    """A stubbed copy with the plan-record stand-in, a plan, an analysis and an assessment for #1 x."""
+    repo, job, stub = stubbed(tmp)
+    (repo / ".claude" / "skills" / "msw-plan-package" / "plan-record.sh").write_text(PLAN_RECORD)
+    (job / "inputs" / "artefacts").mkdir()
+    text = plan_text()
+    (job / "inputs" / "artefacts" / "plan.md").write_text(text)
+    (job / "inputs" / "artefacts" / "analysis.md").write_text("# Analysis\n")
+    (job / "outputs" / "assessment.md").write_text(ASSESSMENT)
+    rec = {
+        "tool": P.PLAN_TOOL,
+        "version": 4,
+        "mode": "judged",
+        "decision": "human",
+        "subject": {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": BASE}},
+        "layers": {"floor": floor("require-human-paths"), "judgement": judgement(92)},
+    }
+    write(stub, "decision.json", rec)
+    write(job / "outputs", "floor-run1.json", floor())
+    write(stub, "comments.json", [[]])
+    assessment = write(tmp, "assessment.md", ASSESSMENT)
+    return repo, job, stub, assessment
+
+
+def test_plan_package_facts(tmp: Path):
+    repo, _, stub, assessment = plan_job(tmp)
+    note = write(tmp, "note.md", "- **Size:** S.\n")
+    script = repo / ".claude" / "skills" / "msw-plan-package" / "plan-package.sh"
+    done, log = stub_run(f'bash "{script}" 1 x "{assessment}" "{note}"', stub, tmp)
+    want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "plan_approval", "--stage", "plan"]
+    want += ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"]
+    ok = done.returncode == 0 and facts(stub) == [want] and log.endswith("state 1 awaiting approval\n")
+    check("plan-package records the plan request at the package's created_at, after its last write", ok,
+          f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+def test_judged_plan_facts(tmp: Path):
+    repo, _, stub, assessment = plan_job(tmp)
+    script = repo / ".claude" / "skills" / "msw-judged-plan" / "judged-plan.sh"
+    for fail, name in (("0", "records the delegated decision at the record's created_at"), ("1", "a failed call")):
+        done, log = stub_run(f'bash "{script}" 1 x "{assessment}"', stub, tmp, MSW_STUB_FACT_FAIL=fail)
+        want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "plan_approval", "--stage", "plan"]
+        want += ["--url", "https://example.invalid/record", "--time", "2026-12-03T11:00:00Z"]
+        want += ["--actor-kind", "delegated", "--actor", "keeper", "--verdict", "approved"]
+        ok = facts(stub) == [want] and log.endswith("state 1 plan approved\nstate 1 implementing\n")
+        if fail == "0":
+            ok = ok and done.returncode == 0
+        else:
+            ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
+        check(f"judged-plan {name}", ok,
+              f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+def test_judged_decomposition_facts(tmp: Path):
+    for filed, name in (("0", "filed"), ("3", "filed, a link not recorded")):
+        sub = tmp / f"filed-{filed}"
+        sub.mkdir()
+        repo, job, stub = stubbed(sub)
+        (job / "inputs" / "artefacts").mkdir()
+        (job / "inputs" / "artefacts" / "decomposition.md").write_text("# Decomposition: x\n")
+        (job / "inputs" / "issue.md").write_text("# x\n")
+        children = repo / ".claude" / "skills" / "msw-judged-decomposition" / "file-children.py"
+        children.write_text("import os\nimport sys\n\nprint('filed', os.environ.get('MSW_TOKEN'))\n"
+                            "sys.exit(int(os.environ.get('MSW_STUB_FILE', '0')))\n")  # fmt: skip
+        assessment = write(sub, "assessment.md", ASSESSMENT)
+        script = repo / ".claude" / "skills" / "msw-judged-decomposition" / "judged-decomposition.sh"
+        done, log = stub_run(f'bash "{script}" 1 x "{assessment}"', stub, sub, MSW_STUB_FILE=filed)
+        calls = facts(stub)
+        item = ["--repo", "example/repo", "--issue", "1", "--kind", "decomposition_approval", "--stage", "decompose"]
+        want = [
+            ["request"] + item + ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"],
+            ["decision"] + item + ["--url", "https://example.invalid/record", "--request-url",
+                                   "https://example.invalid/comment", "--time", "2026-12-03T11:00:00Z",
+                                   "--actor-kind", "delegated", "--actor", "keeper", "--verdict", "approved"],
+            ["root", "--repo", "example/repo", "--base", git(repo, "rev-parse", "HEAD").strip(), "--issue", "1",
+             "--outcome", "decomposed", "--end", "2026-12-03T11:00:00Z"],
+        ]  # fmt: skip
+        ok = calls == want and "filed stub-token" in done.stdout and log.endswith("state 1 implementing\n")
+        if filed == "0":
+            ok = ok and done.returncode == 0
+        else:
+            ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
+        check(f"judged-decomposition {name}: request, delegated decision and decomposed root", ok,
+              f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+def test_judged_land_facts(tmp: Path):
+    for land, name in (("0", "merged"), ("3", "merged, a fact not recorded"), ("1", "not merged")):
+        sub = tmp / f"land-{land}"
+        sub.mkdir()
+        repo, job, stub = stubbed(sub)
+        git(repo, "remote", "add", "origin", str(repo))
+        git(repo, "checkout", "-q", "-b", "mintswarm/1-x")
+        (repo / "crates").mkdir()
+        (repo / "crates" / "x.rs").write_text("x\n")
+        git(repo, "add", "crates/x.rs")
+        git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "change")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "checkout", "-q", "feat/1-x")
+        (stub / "head").write_text(head + "\n")
+        write(job / "outputs", "landing.json", landing_record(hits=("require-human-paths",), head=head))
+        script = repo / ".claude" / "skills" / "msw-judged-land" / "judged-land.sh"
+        done, log = stub_run(f'bash "{script}" 1 x', stub, sub, MSW_STUB_LAND=land)
+        calls = facts(stub)
+        if land == "1":
+            ok = done.returncode == 2 and calls == [] and "state 1 done" not in log and job.exists()
+        else:
+            want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval"]
+            want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
+            want += ["--url", "https://example.invalid/keeper-review", "--time", "2026-12-03T13:00:00Z"]
+            want += ["--actor-kind", "delegated", "--actor", "keeper[bot]", "--verdict", "approved"]
+            ok = calls == [want] and log.endswith("state 1 done\n") and not job.exists()
+            ok = ok and "--issue 1" in done.stdout
+            if land == "3":
+                ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
+            else:
+                ok = ok and done.returncode == 0
+        check(f"judged-land.sh with land.py {name}", ok,
+              f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-400:]}")  # fmt: skip
 
 
 def test_coverage():
@@ -1222,6 +1386,10 @@ def main() -> int:
             test_pr_ready,
             test_land_facts,
             test_file_children,
+            test_plan_package_facts,
+            test_judged_plan_facts,
+            test_judged_decomposition_facts,
+            test_judged_land_facts,
         ):
             sub = tmp / test.__name__
             sub.mkdir()

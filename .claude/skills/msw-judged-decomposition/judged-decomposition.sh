@@ -37,7 +37,9 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 link="$(msw_publish "$issue" "Decomposition" "$decomposition")"
 assessed="$(msw_publish "$issue" "Decomposition assessment" "$job/outputs/assessment.md")"
-IFS='|' read -r confidence band _ < <(python3 -I "$(msw_helper package.py)" band "$job/outputs/assessment.md")
+# The helper path is read first: an older bash passes IFS='|' into the process substitution.
+package_py="$(msw_helper package.py)"
+IFS='|' read -r confidence band _ < <(python3 -I "$package_py" band "$job/outputs/assessment.md")
 python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$issue" decomp "$band" --base "$work" | tail -1
 sha="$(shasum -a 256 "$decomposition" | cut -c1-64)"
 {

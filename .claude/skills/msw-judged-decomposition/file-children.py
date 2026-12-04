@@ -11,21 +11,22 @@ added as a sub-issue of its parent, and recorded in MAP_JSON (key to number), so
 only the children still missing. Then the blocked-by dependencies are added. Every GitHub call
 goes through bot-gh.sh, and every script runs from the checkout this file sits in.
 
-After its last tracker write it records the links it made, one `link_changed` each, with
+After its last tracker write, or when filing stops early (check-parent refusing or a call
+failing), it records the links made so far, one `link_changed` each, with
 `tool fact append --repo $MSW_REPO --issue N --base BASE` through the seam ($MSW_RUST_BIN tool
 fact when set, else runner-at-base.sh fact) and the token its caller puts in MSW_TOKEN: on the
 parent, `sub_issue` to each child filed in this run, at the child's created_at; on a blocked
 issue, `blocked_by` to each blocker added in this run (an `already` answer records nothing), at
 the time it was added. Every call runs; a failure is one stderr line.
 
-Exits 1 when check-parent refuses or a call fails, 2 on usage, 3 when everything was filed but a
-fact was not recorded.
+Exits 1 when check-parent refuses or a call fails, after recording the links made before it, 2
+on usage, 3 when everything was filed but a fact was not recorded.
 """
 
 import json
+import os
 import re
 import subprocess
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -122,22 +123,8 @@ def body(child: dict, parent: str, link: str, approval: str) -> str:
     return text
 
 
-def main(argv: list) -> int:
-    if len(argv) != 6:
-        sys.stderr.write(__doc__.split("\n\n")[1] + "\n")
-        return 2
-    parent, decomposition, mapfile, link, approval, base = argv
-    block = re.search(r"```yaml\n(children:.*?)\n```", Path(decomposition).read_text(), re.S)
-    if not block:
-        sys.stderr.write("file-children.py: the decomposition has no children block\n")
-        return 1
-    children = yaml.safe_load(block.group(1))["children"]
-    types = issue_types(base)
-    try:
-        numbers = json.loads(Path(mapfile).read_text())
-    except (OSError, ValueError):
-        numbers = {}
-    facts = []
+def file_all(children, numbers, types, parent, mapfile, link, approval, base, facts) -> int:
+    """Files the missing children and their dependencies, adding a link fact to FACTS as each link is made."""
     for child in children:
         key = child["key"]
         if key in numbers:
@@ -183,7 +170,33 @@ def main(argv: list) -> int:
                 now = int(datetime.now(timezone.utc).timestamp()) * 1_000_000_000
                 facts.append(link_fact(blocked, "blocked_by", blocker, now))
     print("filed", parent, flush=True)
-    return 0 if record(facts, base) else NOT_RECORDED
+    return 0
+
+
+def main(argv: list) -> int:
+    if len(argv) != 6:
+        sys.stderr.write(__doc__.split("\n\n")[1] + "\n")
+        return 2
+    parent, decomposition, mapfile, link, approval, base = argv
+    block = re.search(r"```yaml\n(children:.*?)\n```", Path(decomposition).read_text(), re.S)
+    if not block:
+        sys.stderr.write("file-children.py: the decomposition has no children block\n")
+        return 1
+    children = yaml.safe_load(block.group(1))["children"]
+    types = issue_types(base)
+    try:
+        numbers = json.loads(Path(mapfile).read_text())
+    except (OSError, ValueError):
+        numbers = {}
+    facts = []
+    try:
+        code = file_all(children, numbers, types, parent, mapfile, link, approval, base, facts)
+    finally:
+        # The links made so far are recorded on every path, a failed call's included.
+        recorded = record(facts, base)
+    if code:
+        return code
+    return 0 if recorded else NOT_RECORDED
 
 
 if __name__ == "__main__":
