@@ -54,8 +54,8 @@ pub use probes::{
     merge_probe_definitions,
 };
 pub use project_config::{
-    Document, DocumentSource, FileEntry, LocationReader, Pins, ProjectConfig, ProjectConfigError,
-    SingleFile, load_project_config, load_tracker_mapping,
+    Document, DocumentSource, FileEntry, LocationReader, OptionalDocument, Pins, ProjectConfig,
+    ProjectConfigError, SingleFile, load_project_config, load_tracker_mapping,
 };
 pub use record::DEFAULT_MEMORY_BRANCH;
 pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};

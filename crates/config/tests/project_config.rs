@@ -1645,3 +1645,44 @@ fn malformed_legacy_actions_are_refused() {
         }
     }
 }
+
+#[test]
+fn the_optional_settings_documents_keep_the_path_read_present_or_absent() {
+    let project = project(&["a", "b"], ("o/a", ".mintswarm"), ("o/s", "cfg"));
+    let web = "components:\n  web:\n    paths: [\"web/**\"]\n";
+    let mut reader = documents(&project, &[("a", REPOSITORY), ("b", web)], SETTINGS);
+    let settings_text = "actions:\n  merge: { people: none, apps: [] }\n";
+    reader.put(
+        project.settings(),
+        SETTINGS_PIN,
+        "repository-settings/b.yaml",
+        settings_text,
+    );
+    let config = load(&reader, &project).expect("the documents load");
+    let trust = config.trust_document();
+    assert_eq!(trust.name, "trust.yaml");
+    assert_eq!(trust.path, RepoPath(b"cfg/trust.yaml".to_vec()));
+    assert!(trust.document.is_none());
+    let listed: Vec<(&str, &str, Option<&str>)> = config
+        .repository_settings_documents()
+        .iter()
+        .map(|(key, optional)| {
+            (
+                key.as_str(),
+                std::str::from_utf8(&optional.path.0).expect("a UTF-8 path"),
+                optional
+                    .document
+                    .as_ref()
+                    .map(|document| document.source().sha256.as_str()),
+            )
+        })
+        .collect();
+    let sha256 = sha256_hex(settings_text.as_bytes());
+    assert_eq!(
+        listed,
+        [
+            ("a", "cfg/repository-settings/a.yaml", None),
+            ("b", "cfg/repository-settings/b.yaml", Some(sha256.as_str())),
+        ]
+    );
+}

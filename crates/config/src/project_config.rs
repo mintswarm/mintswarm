@@ -135,6 +135,20 @@ pub struct SingleFile {
     pub entry: Option<FileEntry>,
 }
 
+/// One of the optional documents at the settings location, `trust.yaml` or a repository settings
+/// document: present with its document, or absent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptionalDocument<T> {
+    /// The document's name under the settings location, such as `trust.yaml` or
+    /// `repository-settings/mintswarm.yaml`.
+    pub name: String,
+    /// The document's own path, from the repository's root, whether or not it is present; one
+    /// split from `config.yaml` records that file's path in its source instead.
+    pub path: RepoPath,
+    /// The document, or `None` when the settings commit holds none.
+    pub document: Option<Document<T>>,
+}
+
 /// A project's config, read and checked by [`load_project_config`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectConfig {
@@ -143,10 +157,10 @@ pub struct ProjectConfig {
     settings: Document<SettingsDocument>,
     mappings: Vec<(MappingName, Document<MappingDocument>)>,
     tracker_mappings: Vec<(TrackerKey, MappingName)>,
-    trust: Option<Document<TrustDocument>>,
+    trust: OptionalDocument<TrustDocument>,
     intake_trust: IntakeTrust,
     actions: Result<RoleActionTable, ProjectConfigError>,
-    repository_settings: Vec<(RepoKey, Option<Document<RepositorySettingsDocument>>)>,
+    repository_settings: Vec<(RepoKey, OptionalDocument<RepositorySettingsDocument>)>,
     repository_actions: Result<Vec<(RepoKey, RoleActionTable)>, ProjectConfigError>,
     files: Vec<SingleFile>,
 }
@@ -199,7 +213,12 @@ impl ProjectConfig {
 
     /// `trust.yaml`, when the settings location holds it or it was split from `config.yaml`.
     pub fn trust(&self) -> Option<&Document<TrustDocument>> {
-        self.trust.as_ref()
+        self.trust.document.as_ref()
+    }
+
+    /// `trust.yaml` with its name and path, present or absent.
+    pub fn trust_document(&self) -> &OptionalDocument<TrustDocument> {
+        &self.trust
     }
 
     /// The intake trust of `trust.yaml`, trusting nothing when the document or its `ingest` is
@@ -238,7 +257,15 @@ impl ProjectConfig {
         self.repository_settings
             .iter()
             .find(|(repo_key, _)| repo_key == key)
-            .and_then(|(_, document)| document.as_ref())
+            .and_then(|(_, optional)| optional.document.as_ref())
+    }
+
+    /// The repository settings documents, one per code repository in the record's order, each
+    /// with its name and path, present or absent.
+    pub fn repository_settings_documents(
+        &self,
+    ) -> &[(RepoKey, OptionalDocument<RepositorySettingsDocument>)] {
+        &self.repository_settings
     }
 
     /// The single files, then the stage files, each present or absent.
@@ -951,6 +978,7 @@ pub async fn load_project_config<R: LocationReader>(
     let (definitions, repositories) = read_definitions(&definitions_at, project).await?;
     let shape = settings_shape(&settings_at, project, apps).await?;
     let settings = shape.settings(&settings_at)?;
+    let trust_name = DocumentKind::Trust.template();
     let trust = shape.trust(&settings_at).await?;
     let mut repository_settings = Vec::with_capacity(project.repositories().len());
     let mut repository_unmapped = None;
@@ -1151,12 +1179,28 @@ pub async fn load_project_config<R: LocationReader>(
             .map(|(name, raw)| Ok((name, finish(raw)?)))
             .collect::<Result<_, ProjectConfigError>>()?,
         tracker_mappings,
-        trust: trust.map(finish).transpose()?,
+        trust: OptionalDocument {
+            name: trust_name.to_owned(),
+            path: RepoPath(under(project.settings(), trust_name).into_bytes()),
+            document: trust.map(finish).transpose()?,
+        },
         intake_trust,
         actions,
         repository_settings: repository_settings
             .into_iter()
-            .map(|(key, raw)| Ok((key, raw.map(finish).transpose()?)))
+            .map(|(key, raw)| {
+                let name = repository_settings_name(&key);
+                let path = RepoPath(under(project.settings(), &name).into_bytes());
+                let document = raw.map(finish).transpose()?;
+                Ok((
+                    key,
+                    OptionalDocument {
+                        name,
+                        path,
+                        document,
+                    },
+                ))
+            })
             .collect::<Result<_, ProjectConfigError>>()?,
         repository_actions,
         files,
