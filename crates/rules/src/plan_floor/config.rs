@@ -129,10 +129,10 @@ pub fn layout(value: &Value) -> (BTreeMap<String, Vec<String>>, Vec<String>) {
     (paths, strings(value.get("shared")))
 }
 
-/// The floor's view of the config `bytes` at the base, read from the source document at `path`,
-/// for the issue's `components`; unusable when the bytes are not UTF-8, the config does not load, a gate command does not split, there
-/// are no `components`, or a name in them is empty, given twice or not a defined component,
-/// checked in that order.
+/// The floor's view of the config `bytes` at the base, read from the source document at `path`, for
+/// the issue's `components`; unusable when the bytes are not UTF-8, the config does not load, a
+/// gate command does not split, there are no `components`, or a name in them is empty, given twice
+/// or not a defined component, checked in that order.
 pub fn view(path: &str, bytes: &[u8], components: &[String]) -> Result<View, Unusable> {
     view_of(&load(path, bytes)?, components)
 }

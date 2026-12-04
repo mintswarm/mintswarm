@@ -1,9 +1,10 @@
-//! `tool landing-floor` run as the built binary in a sandbox repository whose
-//! `.mintswarm/dogfood/` holds only an untracked project setup file. The tag `base` holds a config with `require_human.paths`, no
-//! `.github/workflows` and landing mode `shadow`; `clean` edits the library with a comment line
-//! and adds a file; `loose` adds a secret and loosens the config at the head; `sub` adds a gitlink
-//! with a `.gitmodules` `ignore = all`; `humanbase` is a base under landing mode `human` with
-//! `humanhead` on it; `noconfig` is a root commit without a config with `noconfighead` on it.
+//! `tool landing-floor` run as the built binary in a sandbox repository whose `.mintswarm/dogfood/`
+//! holds only an untracked project setup file. The tag `base` holds a config with
+//! `require_human.paths`, no `.github/workflows` and landing mode `shadow`; `clean` edits the
+//! library with a comment line and adds a file; `loose` adds a secret and loosens the config at the
+//! head; `sub` adds a gitlink with a `.gitmodules` `ignore = all`; `humanbase` is a base under
+//! landing mode `human` with `humanhead` on it; `noconfig` is a root commit without a config with
+//! `noconfighead` on it.
 //!
 //! - the clean and the hit run: exit codes, stdout lines and a record that deserialises;
 //! - every unusable class: exit 2, no verdict even where a stale one was, one stderr line;

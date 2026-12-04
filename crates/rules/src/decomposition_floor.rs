@@ -131,9 +131,8 @@ impl Floor {
 /// The verdict `floor.py` reaches on the inputs `bundle` holds, or why they cannot be used.
 ///
 /// Each document's binding, the config's last, is checked first. Then the config at the base must
-/// be UTF-8, must
-/// parse as YAML, must be a mapping, and its `components` must be a mapping; the documents must
-/// be UTF-8. The rules run in [`RULES`] order.
+/// be UTF-8, must parse as YAML, must be a mapping, and its `components` must be a mapping; the
+/// documents must be UTF-8. The rules run in [`RULES`] order.
 pub fn floor(bundle: &Bundle) -> Result<Floor, Unusable> {
     for (what, item) in [
         ("decomposition", &bundle.decomposition),

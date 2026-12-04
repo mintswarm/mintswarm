@@ -237,9 +237,9 @@ fn config_at(store: &GitStore, config: &str, commit: &RevId) -> Result<Vec<u8>, 
 }
 
 /// The landing floor's bundle for the change from `base` to `head`, both commits in `store`, a
-/// fresh store holding both: the config at the path `config` at the base, the merge base, the diff from it to the head
-/// with its modes, blob ids, hunks, probes and contents, the base's root and `.github` listings,
-/// and the plan and the facts read under `root`.
+/// fresh store holding both: the config at the path `config` at the base, the merge base, the diff
+/// from it to the head with its modes, blob ids, hunks, probes and contents, the base's root and
+/// `.github` listings, and the plan and the facts read under `root`.
 ///
 /// In order: both commits are resolved; the config is read at the base; the merge base is
 /// git's single answer; the diff runs from it to the head with numstat, raw and added; when the
