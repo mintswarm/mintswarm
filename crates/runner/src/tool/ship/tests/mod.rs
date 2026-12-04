@@ -6,6 +6,7 @@
 
 use std::ffi::OsString;
 
+use mintswarm_config::SETUP_FILE;
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::writes::{ARTIFACT_CREATED, ARTIFACT_UPDATED, REFUSED};
@@ -200,6 +201,15 @@ async fn a_full_run_with_local_gates_takes_the_fourteen_steps_in_order() {
         job.read(".mintswarm/job/inputs/base-config.yaml"),
         config("true")
     );
+    let run = mintswarm_config::load_repo_config(&config("true"))
+        .expect("the fixture config")
+        .value()
+        .pointer("/pipeline/gates/run")
+        .cloned()
+        .expect("the fixture gates");
+    let mut expected = serde_json::to_string_pretty(&json!({ "gates": run })).expect("gates");
+    expected.push('\n');
+    assert_eq!(job.read(".mintswarm/job/inputs/gates.json"), expected);
     let gates: Value =
         serde_json::from_str(&job.read(".mintswarm/job/inputs/gates.json")).expect("gates.json");
     assert_eq!(gates["gates"][0]["name"], "check");
@@ -289,6 +299,14 @@ async fn an_untracked_file_outside_the_job_refuses_before_committing() {
     assert!(ran.stderr.contains("notes.txt"), "{}", ran.stderr);
     assert_eq!(job.head(), before);
     assert_eq!(job.git(&["diff", "--cached", "--name-only"]), "src.txt");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkout_without_the_setup_file_stops_at_base_config() {
+    let job = Job::new("true");
+    job.git(&["rm", "--quiet", SETUP_FILE]);
+    let ran = job.ship("http://127.0.0.1:9", &[]).await;
+    assert_stopped(&ran, "base-config", 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
