@@ -1,0 +1,226 @@
+//! The one reader of a stage artefact's frontmatter, and the renderers that turn its data into
+//! markdown for people.
+//!
+//! [`read`] splits a canonical document at its `---` lines with [`split`], parses the block with
+//! [`mintswarm_config::parse_yaml`], resolves its `artefact` to an [`ArtefactKind`] and reads it
+//! through [`mintswarm_domain::read_kind`], which validates it by the kind's schema rules:
+//!
+//! - line 1 is exactly `---` followed by LF; otherwise, a BOM or a `---\r` line included, the
+//!   document has no frontmatter, [`ReadError::NoBlock`];
+//! - the block ends at the next line that is exactly `---`, followed by LF or by the end of the
+//!   document, which leaves an empty body; without one it is [`ReadError::Unclosed`];
+//! - a block that is empty or holds only blank lines reads as null, and so is not a mapping;
+//! - a mapping without a string `artefact` is [`ReadError::NoArtefact`], and a name no kind has
+//!   is [`ReadError::UnknownArtefact`];
+//! - whatever else the domain reader refuses is [`ReadError::Schema`], `decision` included,
+//!   which has no frontmatter.
+//!
+//! The [`Document`] keeps the parsed value as written, so a caller can print the frontmatter
+//! exactly as the document holds it, beside the typed frontmatter and the body.
+//!
+//! [`Renderers`] maps a data key to the function that renders it; [`render`] uses the built-in
+//! table, and [`render_with`] any table, so a renderer added here needs no change in a caller
+//! that passes the key through. The built-in keys are `questions`, rendered by [`questions`].
+
+pub mod questions;
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use mintswarm_domain::{ArtefactKind, FrontmatterError, KindFrontmatter, read_kind};
+use serde_json::Value;
+
+/// The line that opens and closes a frontmatter block.
+const FENCE: &str = "---";
+
+/// A document read through [`read`]: its frontmatter as written, the same frontmatter read as
+/// its kind's type, and the body after the closing line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Document {
+    /// The frontmatter as the YAML gives it, every key kept as written.
+    pub value: Value,
+    /// The frontmatter read as its kind's type.
+    pub frontmatter: KindFrontmatter,
+    /// Everything after the closing `---` line.
+    pub body: String,
+}
+
+/// Why a document's frontmatter was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// Line 1 is not exactly `---` followed by LF.
+    NoBlock,
+    /// No line after the first is exactly `---`.
+    Unclosed,
+    /// The block is not YAML the config parser accepts; the parser's message.
+    Yaml(String),
+    /// The frontmatter has no `artefact`, or it is not a string.
+    NoArtefact,
+    /// The `artefact` names no kind.
+    UnknownArtefact { name: String },
+    /// The frontmatter does not read as its kind's.
+    Schema(FrontmatterError),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoBlock => f.write_str("the document does not open with a --- line"),
+            Self::Unclosed => f.write_str("the frontmatter has no closing --- line"),
+            Self::Yaml(detail) => write!(f, "the frontmatter is not valid YAML: {detail}"),
+            Self::NoArtefact => f.write_str("the frontmatter names no artefact"),
+            Self::UnknownArtefact { name } => write!(f, "no artefact kind is named {name:?}"),
+            Self::Schema(error) => write!(f, "the frontmatter does not read: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+/// Splits `text` into its frontmatter block and its body, at the `---` lines the module doc
+/// describes. The block holds every line between the two `---` lines, each with its LF.
+///
+/// # Errors
+///
+/// [`ReadError::NoBlock`] and [`ReadError::Unclosed`].
+pub fn split(text: &str) -> Result<(&str, &str), ReadError> {
+    let rest = text
+        .strip_prefix(FENCE)
+        .and_then(|rest| rest.strip_prefix('\n'))
+        .ok_or(ReadError::NoBlock)?;
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.strip_suffix('\n').unwrap_or(line) == FENCE {
+            let block = rest.get(..offset).unwrap_or_default();
+            let body = rest.get(offset + line.len()..).unwrap_or_default();
+            return Ok((block, body));
+        }
+        offset += line.len();
+    }
+    Err(ReadError::Unclosed)
+}
+
+/// Reads the frontmatter and body of `text`, as the module doc describes.
+///
+/// # Errors
+///
+/// In this order: [`ReadError::NoBlock`], [`ReadError::Unclosed`], [`ReadError::Yaml`],
+/// [`ReadError::Schema`] with [`FrontmatterError::NotMapping`] for a block that is not a
+/// mapping, [`ReadError::NoArtefact`], [`ReadError::UnknownArtefact`], and [`ReadError::Schema`]
+/// for anything else the domain reader refuses.
+pub fn read(text: &str) -> Result<Document, ReadError> {
+    let (block, body) = split(text)?;
+    let value = if block.trim().is_empty() {
+        Value::Null
+    } else {
+        mintswarm_config::parse_yaml(block).map_err(|error| ReadError::Yaml(error.to_string()))?
+    };
+    let Value::Object(object) = &value else {
+        return Err(ReadError::Schema(FrontmatterError::NotMapping));
+    };
+    let name = object
+        .get("artefact")
+        .and_then(Value::as_str)
+        .ok_or(ReadError::NoArtefact)?;
+    let kind = ArtefactKind::ALL
+        .into_iter()
+        .find(|kind| kind.as_str() == name)
+        .ok_or_else(|| ReadError::UnknownArtefact {
+            name: name.to_owned(),
+        })?;
+    let frontmatter = read_kind(kind, value.clone()).map_err(ReadError::Schema)?;
+    Ok(Document {
+        value,
+        frontmatter,
+        body: body.to_owned(),
+    })
+}
+
+/// Why a document's data could not be rendered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderError {
+    /// No renderer has this key; `known` lists the keys that have one, in order.
+    UnknownKey { key: String, known: Vec<String> },
+    /// The question `id` breaks a rule of the bullet format, so no bullet could carry it back.
+    Question {
+        id: String,
+        rule: questions::QuestionRule,
+    },
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownKey { key, known } => write!(
+                f,
+                "no renderer for the key {key:?}; the keys are {}",
+                known.join(", ")
+            ),
+            Self::Question { id, rule } => write!(f, "question {id:?} cannot be rendered: {rule}"),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+/// A function that renders one data key of a document as markdown.
+pub type Renderer = fn(&Document) -> Result<String, RenderError>;
+
+/// The renderers by data key.
+#[derive(Clone, Debug)]
+pub struct Renderers {
+    by_key: BTreeMap<String, Renderer>,
+}
+
+impl Default for Renderers {
+    /// The built-in renderers: `questions`.
+    fn default() -> Self {
+        Self {
+            by_key: BTreeMap::new(),
+        }
+        .with("questions", questions::render)
+    }
+}
+
+impl Renderers {
+    /// This table with `renderer` under `key`, replacing any renderer the key had.
+    #[must_use]
+    pub fn with(mut self, key: impl Into<String>, renderer: Renderer) -> Self {
+        self.by_key.insert(key.into(), renderer);
+        self
+    }
+
+    /// The keys that have a renderer, in order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.by_key.keys().map(String::as_str)
+    }
+}
+
+/// Renders the data key `key` of `document` with the built-in renderers.
+///
+/// # Errors
+///
+/// As [`render_with`].
+pub fn render(document: &Document, key: &str) -> Result<String, RenderError> {
+    render_with(&Renderers::default(), document, key)
+}
+
+/// Renders the data key `key` of `document` with the renderer `renderers` holds for it.
+///
+/// # Errors
+///
+/// [`RenderError::UnknownKey`] when no renderer has the key, and whatever its renderer refuses.
+pub fn render_with(
+    renderers: &Renderers,
+    document: &Document,
+    key: &str,
+) -> Result<String, RenderError> {
+    let renderer = renderers
+        .by_key
+        .get(key)
+        .ok_or_else(|| RenderError::UnknownKey {
+            key: key.to_owned(),
+            known: renderers.keys().map(str::to_owned).collect(),
+        })?;
+    renderer(document)
+}

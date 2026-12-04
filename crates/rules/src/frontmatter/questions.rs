@@ -1,0 +1,487 @@
+//! The `questions` renderer: a document's questions as the bullets of a `## Questions` section.
+//!
+//! # Contract
+//!
+//! The output is the Question bullets format of `.mintswarm/stages.md`, restated here as this
+//! renderer's contract. Each question is one bullet, in order, and every line ends with LF; no
+//! questions give empty output, never a placeholder.
+//!
+//! **Markers.** A bullet opens with its kind's marker and the question text:
+//!
+//! ```text
+//! - **Must decide:** <question>
+//! - **Recommended:** <question> → <answer>
+//! - **Assumption:** <question> → <answer>
+//! ```
+//!
+//! **Sub-bullets.** Under the bullet, indented two spaces, in this order, each only when its
+//! condition holds:
+//!
+//! 1. `Why:` and the question's `why`, always;
+//! 2. on a `Must decide` or `Recommended` with options, `Options:` and every option; on an
+//!    `Assumption`, `Alternatives:` and the options its answer does not choose;
+//! 3. on a `Must decide` with a recommendation, `Recommendation:` and its answer;
+//! 4. `Reason:` and the recommendation's `reason`, whenever there is a recommendation;
+//! 5. `Shape:` and the shape, only where the reading rules would not infer it: always for
+//!    `several` and `yes_no`, never for `one`, whose options are always listed, nor for `open`,
+//!    which lists none;
+//! 6. `References:` and every reference, when there are any.
+//!
+//! **Options** are written `(<id>) <label>: <consequence>`, or with a trade-off
+//! `(<id>) <label>: <consequence>; <trade-off>`, separated by ` · `, ids as stored:
+//!
+//! ```text
+//!   - Options: (a) Domain reader: one place; family children add arms · (b) Runner: no domain change; data types far from the reader
+//! ```
+//!
+//! **Answers on a `Must decide` or `Recommended`**, after ` → ` or `Recommendation:`:
+//!
+//! - `one`: the chosen letter, a space and the chosen option's label, `(a) Domain reader`;
+//! - `several`: the chosen letters, a space and the chosen labels separated by ` · `,
+//!   `(a) (c) Domain reader · Runner`; the text after the letters only restates them, as the
+//!   format allows;
+//! - `yes_no`: `yes` or `no`, with no option listed;
+//! - `open`: the recommendation's free-text `answer`, without a letter.
+//!
+//! **Answers on an `Assumption`**: the chosen options written in full, separated by ` · `, and
+//! the other options under `Alternatives:` in the same form; a `yes_no` assumption answers `yes`
+//! or `no` and gives the other under `Alternatives:`. An assumption is never `open`.
+//!
+//! ```text
+//! - **Assumption:** Which reader? → (a) Domain reader: one place
+//!   - Why: It decides where the arms go.
+//!   - Alternatives: (b) Runner: no domain change
+//!   - Reason: The data types live in domain.
+//! - **Assumption:** Refuse it? → yes
+//!   - Why: It decides what the reader accepts.
+//!   - Alternatives: no
+//!   - Reason: One byte form.
+//!   - Shape: yes_no
+//! ```
+//!
+//! **References** are written `<kind> <target>`, or on a `file` or `artefact` reference with
+//! lines `<kind> <target>:<lines>`, separated by ` · `:
+//!
+//! ```text
+//!   - References: file crates/rules/src/frontmatter.rs:40-72 · ticket #884 · answer analysis/q2
+//! ```
+//!
+//! # Refusals
+//!
+//! A question no bullet could carry back unchanged is refused as
+//! [`RenderError::Question`](super::RenderError::Question) with its id and the
+//! [`QuestionRule`] it breaks, and nothing is rendered:
+//!
+//! - any of [`Question::violations`];
+//! - its id is not `q<n>` for the n-th question;
+//! - its text holds ` → `;
+//! - an option id that is not one or more lower-case ASCII letters;
+//! - an empty label, consequence or given trade-off;
+//! - a label holding `: `, or beginning with `(`, lower-case ASCII letters and `)`;
+//! - a consequence holding `; `;
+//! - an option field holding ` · `;
+//! - a recommendation with an empty `reason`;
+//! - an `open` recommendation with a missing or empty `answer`;
+//! - a reference target that is empty or holds ` · `;
+//! - `lines` on a reference other than `file` or `artefact`;
+//! - `lines` that are not digits, or digits, `-` and digits;
+//! - a `file` or `artefact` target without `lines` that ends in `:` and such lines;
+//! - an assumption whose chosen options are not its first options, in order;
+//! - a `yes_no` question that lists options.
+//!
+//! # Example
+//!
+//! ```
+//! use mintswarm_rules::frontmatter::{read, render};
+//!
+//! let text = "---
+//! status: needs_input
+//! artefact: plan
+//! reason: ''
+//! questions:
+//!   - id: q1
+//!     kind: recommended
+//!     question: Where does the kind dispatch live?
+//!     why: Family children add their arms there.
+//!     shape: one
+//!     options:
+//!       - { id: a, label: Domain reader, consequence: one place, trade_off: domain grows }
+//!       - { id: b, label: Rules, consequence: no domain change }
+//!     recommendation: { choice: [a], reason: The data types live in domain. }
+//!     references:
+//!       - { kind: file, target: crates/domain/src/frontmatter.rs, lines: 40-72 }
+//! ---
+//! # Plan
+//! ";
+//! let document = read(text).expect("the document reads");
+//! assert_eq!(
+//!     render(&document, "questions").expect("the questions render"),
+//!     "- **Recommended:** Where does the kind dispatch live? → (a) Domain reader
+//!   - Why: Family children add their arms there.
+//!   - Options: (a) Domain reader: one place; domain grows · (b) Rules: no domain change
+//!   - Reason: The data types live in domain.
+//!   - References: file crates/domain/src/frontmatter.rs:40-72
+//! "
+//! );
+//! ```
+
+use std::fmt;
+
+use mintswarm_domain::{
+    Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
+    Reference, ReferenceKind,
+};
+
+use super::{Document, RenderError};
+
+/// The separator between options and between references.
+const SEPARATOR: &str = " · ";
+
+/// The separator between a question and its answer.
+const ARROW: &str = " → ";
+
+/// The rule of the bullet format a question breaks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuestionRule {
+    /// The question breaks a rule of the domain type.
+    Violation(QuestionViolation),
+    /// The id is not the one its place gives.
+    IdOrder { expected: String },
+    /// The question text holds ` → `.
+    ArrowInQuestion,
+    /// The option id is not one or more lower-case ASCII letters.
+    OptionId { option: String },
+    /// The option's label, consequence or given trade-off is empty.
+    EmptyOptionField { option: String },
+    /// The option's label holds `: `.
+    LabelColon { option: String },
+    /// The option's label begins with `(`, lower-case ASCII letters and `)`.
+    LabelLetters { option: String },
+    /// The option's consequence holds `; `.
+    ConsequenceSemicolon { option: String },
+    /// A field of the option holds ` · `.
+    OptionSeparator { option: String },
+    /// The recommendation's reason is empty.
+    EmptyReason,
+    /// The `open` recommendation's answer is missing or empty.
+    EmptyAnswer,
+    /// A reference target is empty.
+    EmptyTarget,
+    /// A reference target holds ` · `.
+    TargetSeparator,
+    /// `lines` is set on a reference other than `file` or `artefact`.
+    LinesKind,
+    /// `lines` is not digits, or digits, `-` and digits.
+    LinesForm,
+    /// A `file` or `artefact` target without `lines` ends in `:` and lines.
+    TargetEndsInLines,
+    /// The assumption's chosen options are not its first options, in order.
+    ChosenNotFirst,
+    /// The `yes_no` question lists options.
+    YesNoOptions,
+}
+
+impl fmt::Display for QuestionRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Violation(violation) => write!(f, "{violation}"),
+            Self::IdOrder { expected } => write!(f, "its id must be {expected}"),
+            Self::ArrowInQuestion => f.write_str("its text holds \" → \""),
+            Self::OptionId { option } => {
+                write!(f, "option id {option:?} is not lower-case letters")
+            }
+            Self::EmptyOptionField { option } => write!(f, "option {option:?} has an empty field"),
+            Self::LabelColon { option } => write!(f, "the label of option {option:?} holds \": \""),
+            Self::LabelLetters { option } => write!(
+                f,
+                "the label of option {option:?} begins with letters in parentheses"
+            ),
+            Self::ConsequenceSemicolon { option } => {
+                write!(f, "the consequence of option {option:?} holds \"; \"")
+            }
+            Self::OptionSeparator { option } => write!(f, "option {option:?} holds \" · \""),
+            Self::EmptyReason => f.write_str("the recommendation's reason is empty"),
+            Self::EmptyAnswer => f.write_str("the open recommendation has no answer"),
+            Self::EmptyTarget => f.write_str("a reference target is empty"),
+            Self::TargetSeparator => f.write_str("a reference target holds \" · \""),
+            Self::LinesKind => f.write_str("only file and artefact references have lines"),
+            Self::LinesForm => f.write_str("reference lines are not a line number or range"),
+            Self::TargetEndsInLines => {
+                f.write_str("a reference target without lines ends in a line number")
+            }
+            Self::ChosenNotFirst => {
+                f.write_str("the assumption's chosen options are not its first options")
+            }
+            Self::YesNoOptions => f.write_str("a yes_no question lists no options"),
+        }
+    }
+}
+
+/// Renders the document's questions as the bullets the module doc describes.
+///
+/// # Errors
+///
+/// [`RenderError::Question`] for the first question that breaks a rule, as the module doc lists
+/// them.
+pub fn render(document: &Document) -> Result<String, RenderError> {
+    let mut out = String::new();
+    for (index, question) in document.frontmatter.header().questions.iter().enumerate() {
+        let lines = bullet(index, question).map_err(|rule| RenderError::Question {
+            id: question.id.clone(),
+            rule,
+        })?;
+        for line in lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// The lines of the bullet of `question`, the `index`-th, or the first rule it breaks.
+fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule> {
+    check(index, question)?;
+    let recommendation = question.recommendation.as_ref();
+    let (marker, assumption) = match question.kind {
+        QuestionKind::MustDecide => ("Must decide", false),
+        QuestionKind::Recommended => ("Recommended", false),
+        QuestionKind::Assumption => ("Assumption", true),
+    };
+    let chosen = recommendation.map_or(0, |r| r.choice.len());
+
+    let mut head = format!("- **{marker}:** {}", question.question);
+    let mut lines = Vec::new();
+    lines.push(format!("  - Why: {}", question.why));
+    if assumption {
+        let recommendation = recommendation.ok_or(QuestionRule::Violation(
+            QuestionViolation::MissingRecommendation {
+                id: question.id.clone(),
+            },
+        ))?;
+        let (answer, alternatives) = if question.shape == QuestionShape::YesNo {
+            let answer = recommendation.choice.join("");
+            let other = if answer == "yes" { "no" } else { "yes" };
+            (answer, other.to_owned())
+        } else {
+            let (picked, rest) = question
+                .options
+                .split_at(chosen.min(question.options.len()));
+            (options(picked), options(rest))
+        };
+        head.push_str(ARROW);
+        head.push_str(&answer);
+        lines.push(format!("  - Alternatives: {alternatives}"));
+    } else {
+        if !question.options.is_empty() {
+            lines.push(format!("  - Options: {}", options(&question.options)));
+        }
+        if let Some(recommendation) = recommendation {
+            let answer = restated(question, recommendation);
+            if question.kind == QuestionKind::Recommended {
+                head.push_str(ARROW);
+                head.push_str(&answer);
+            } else {
+                lines.push(format!("  - Recommendation: {answer}"));
+            }
+        }
+    }
+    if let Some(recommendation) = recommendation {
+        lines.push(format!("  - Reason: {}", recommendation.reason));
+    }
+    if matches!(
+        question.shape,
+        QuestionShape::Several | QuestionShape::YesNo
+    ) {
+        lines.push(format!("  - Shape: {}", question.shape));
+    }
+    if !question.references.is_empty() {
+        let references: Vec<String> = question.references.iter().map(reference).collect();
+        lines.push(format!("  - References: {}", references.join(SEPARATOR)));
+    }
+    lines.insert(0, head);
+    Ok(lines)
+}
+
+/// The answer of a `Must decide` or `Recommended`: the letters and the chosen labels, `yes` or
+/// `no`, or the free text.
+fn restated(question: &Question, recommendation: &Recommendation) -> String {
+    match question.shape {
+        QuestionShape::One | QuestionShape::Several => {
+            let letters: Vec<String> = recommendation
+                .choice
+                .iter()
+                .map(|id| format!("({id})"))
+                .collect();
+            let labels: Vec<&str> = recommendation
+                .choice
+                .iter()
+                .filter_map(|id| question.options.iter().find(|option| &option.id == id))
+                .map(|option| option.label.as_str())
+                .collect();
+            format!("{} {}", letters.join(" "), labels.join(SEPARATOR))
+        }
+        QuestionShape::YesNo => recommendation.choice.join(""),
+        QuestionShape::Open => recommendation.answer.clone().unwrap_or_default(),
+    }
+}
+
+/// `options` written in full and separated by ` · `.
+fn options(options: &[QuestionOption]) -> String {
+    let written: Vec<String> = options
+        .iter()
+        .map(|option| match &option.trade_off {
+            Some(trade_off) => format!(
+                "({}) {}: {}; {trade_off}",
+                option.id, option.label, option.consequence
+            ),
+            None => format!("({}) {}: {}", option.id, option.label, option.consequence),
+        })
+        .collect();
+    written.join(SEPARATOR)
+}
+
+/// `reference` as `<kind> <target>` or `<kind> <target>:<lines>`.
+fn reference(reference: &Reference) -> String {
+    let kind = reference_kind(reference.kind);
+    match &reference.lines {
+        Some(lines) => format!("{kind} {}:{lines}", reference.target),
+        None => format!("{kind} {}", reference.target),
+    }
+}
+
+/// The word a reference of `kind` begins with.
+fn reference_kind(kind: ReferenceKind) -> &'static str {
+    match kind {
+        ReferenceKind::File => "file",
+        ReferenceKind::Artefact => "artefact",
+        ReferenceKind::Ticket => "ticket",
+        ReferenceKind::Design => "design",
+        ReferenceKind::Answer => "answer",
+        ReferenceKind::Url => "url",
+    }
+}
+
+/// Whether `text` is a line number or range: digits, or digits, `-` and digits.
+fn is_lines(text: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    match text.split_once('-') {
+        Some((first, last)) => digits(first) && digits(last),
+        None => digits(text),
+    }
+}
+
+/// Whether `label` begins with `(`, one or more lower-case ASCII letters and `)`.
+fn begins_with_letters(label: &str) -> bool {
+    label
+        .strip_prefix('(')
+        .and_then(|rest| rest.split_once(')'))
+        .is_some_and(|(letters, _)| {
+            !letters.is_empty() && letters.bytes().all(|b| b.is_ascii_lowercase())
+        })
+}
+
+/// The first rule of the module doc's list that the `index`-th question, `question`, breaks.
+fn check(index: usize, question: &Question) -> Result<(), QuestionRule> {
+    if let Some(violation) = question.violations().into_iter().next() {
+        return Err(QuestionRule::Violation(violation));
+    }
+    let expected = format!("q{}", index + 1);
+    if question.id != expected {
+        return Err(QuestionRule::IdOrder { expected });
+    }
+    if question.question.contains(ARROW) {
+        return Err(QuestionRule::ArrowInQuestion);
+    }
+    for option in &question.options {
+        check_option(option)?;
+    }
+    if let Some(recommendation) = &question.recommendation {
+        if recommendation.reason.trim().is_empty() {
+            return Err(QuestionRule::EmptyReason);
+        }
+        if question.shape == QuestionShape::Open
+            && recommendation
+                .answer
+                .as_deref()
+                .is_none_or(|answer| answer.trim().is_empty())
+        {
+            return Err(QuestionRule::EmptyAnswer);
+        }
+    }
+    for target in &question.references {
+        check_reference(target)?;
+    }
+    if question.kind == QuestionKind::Assumption
+        && let Some(recommendation) = &question.recommendation
+    {
+        let first = question
+            .options
+            .iter()
+            .take(recommendation.choice.len())
+            .map(|option| &option.id);
+        if question.shape != QuestionShape::YesNo && !first.eq(recommendation.choice.iter()) {
+            return Err(QuestionRule::ChosenNotFirst);
+        }
+    }
+    if question.shape == QuestionShape::YesNo && !question.options.is_empty() {
+        return Err(QuestionRule::YesNoOptions);
+    }
+    Ok(())
+}
+
+/// The first option rule `option` breaks.
+fn check_option(option: &QuestionOption) -> Result<(), QuestionRule> {
+    let id = || option.id.clone();
+    if option.id.is_empty() || !option.id.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Err(QuestionRule::OptionId { option: id() });
+    }
+    let trade_off = option.trade_off.as_deref();
+    if option.label.trim().is_empty()
+        || option.consequence.trim().is_empty()
+        || trade_off.is_some_and(|text| text.trim().is_empty())
+    {
+        return Err(QuestionRule::EmptyOptionField { option: id() });
+    }
+    if option.label.contains(": ") {
+        return Err(QuestionRule::LabelColon { option: id() });
+    }
+    if begins_with_letters(&option.label) {
+        return Err(QuestionRule::LabelLetters { option: id() });
+    }
+    if option.consequence.contains("; ") {
+        return Err(QuestionRule::ConsequenceSemicolon { option: id() });
+    }
+    let fields = [option.label.as_str(), option.consequence.as_str()];
+    if fields
+        .into_iter()
+        .chain(trade_off)
+        .any(|field| field.contains(SEPARATOR))
+    {
+        return Err(QuestionRule::OptionSeparator { option: id() });
+    }
+    Ok(())
+}
+
+/// The first reference rule `target` breaks.
+fn check_reference(target: &Reference) -> Result<(), QuestionRule> {
+    if target.target.trim().is_empty() {
+        return Err(QuestionRule::EmptyTarget);
+    }
+    if target.target.contains(SEPARATOR) {
+        return Err(QuestionRule::TargetSeparator);
+    }
+    let with_lines = matches!(target.kind, ReferenceKind::File | ReferenceKind::Artefact);
+    match &target.lines {
+        Some(_) if !with_lines => Err(QuestionRule::LinesKind),
+        Some(lines) if !is_lines(lines) => Err(QuestionRule::LinesForm),
+        None if with_lines
+            && target
+                .target
+                .rsplit_once(':')
+                .is_some_and(|(_, tail)| is_lines(tail)) =>
+        {
+            Err(QuestionRule::TargetEndsInLines)
+        }
+        _ => Ok(()),
+    }
+}

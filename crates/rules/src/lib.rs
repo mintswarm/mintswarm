@@ -13,6 +13,9 @@
 //! - [`output`]: a stage's output document and `msw-result` block, captured from its final reply
 //!   or a Claude Code transcript as `save-output.py` captures them, and the stage-aware checks
 //!   on the outcome.
+//! - [`frontmatter`]: the one reader of a stage artefact's frontmatter, which splits a document
+//!   at its `---` lines and reads the block as its kind's, and the renderers of its data keys
+//!   for people, such as the questions as `## Questions` bullets.
 //! - [`plan_floor`]: the plan floor, `plan-approval/floor.py`'s rules over a sha256-bound input
 //!   bundle.
 //! - [`decomposition_floor`]: the decomposition floor, `decomposition-approval/floor.py`'s
@@ -62,6 +65,7 @@ pub mod command;
 pub mod decomposition_floor;
 pub mod exit;
 pub mod field;
+pub mod frontmatter;
 pub mod gate_paths;
 pub mod gate_select;
 pub mod glob;
