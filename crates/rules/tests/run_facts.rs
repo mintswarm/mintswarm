@@ -292,19 +292,21 @@ fn phases_parent_their_spans() {
         [
             local("build", "1"),
             local("review", "1"),
-            local("build", "2")
+            local("build", "2"),
+            local("verify", "1"),
         ]
     );
     for phase in &found {
         assert_eq!(phase.concerns.parent, Some(run_ref()));
     }
     let names: Vec<&str> = found.iter().map(|p| p.attributes.name.as_str()).collect();
-    assert_eq!(names, ["build", "review", "build"]);
+    assert_eq!(names, ["build", "review", "build", "verify"]);
     assert_eq!(
         (found[0].start, found[0].end),
         (T0 + SECOND, T0 + 4 * SECOND)
     );
-    assert_eq!(found[2].end, T0 + 10 * SECOND);
+    assert_eq!(found[2].end, T0 + 12 * SECOND);
+    assert_eq!(found[3].end, T0 + 14 * SECOND);
     let phase_ref = |n: usize| SpanRef {
         span: SpanKind::Phase,
         local: locals[n].clone(),
@@ -315,13 +317,48 @@ fn phases_parent_their_spans() {
         .collect();
     assert_eq!(
         turn_parents,
-        [phase_ref(0), phase_ref(1), phase_ref(2), phase_ref(2)]
+        [
+            phase_ref(0),
+            phase_ref(1),
+            phase_ref(2),
+            phase_ref(2),
+            phase_ref(3)
+        ]
     );
     let call_parents: Vec<_> = tool_calls(&facts)
         .iter()
         .map(|c| c.concerns.parent.clone().unwrap())
         .collect();
-    assert_eq!(call_parents, [phase_ref(0), phase_ref(1), phase_ref(2)]);
+    assert_eq!(
+        call_parents,
+        [phase_ref(0), phase_ref(1), phase_ref(2), phase_ref(3)]
+    );
+}
+
+#[test]
+fn phase_declared_after_thinking_parents_its_turn() {
+    let rules = rules();
+    let facts = build(PHASES, &inputs(&rules));
+    let verify = phases(&facts)
+        .into_iter()
+        .find(|p| p.attributes.name == "verify")
+        .expect("the verify phase");
+    let verify_ref = SpanRef {
+        span: SpanKind::Phase,
+        local: verify.concerns.local.clone(),
+    };
+    // msg_p5 opens with a thinking record; its marker is in the second record.
+    assert_eq!(verify.start, T0 + 12 * SECOND);
+    let turn = turns(&facts)
+        .into_iter()
+        .find(|t| t.attributes.response_id == "msg_p5")
+        .expect("the msg_p5 turn");
+    assert_eq!(turn.concerns.parent, Some(verify_ref.clone()));
+    let call = tool_calls(&facts)
+        .into_iter()
+        .find(|c| c.attributes.call_id == "toolu_u4")
+        .expect("the toolu_u4 call");
+    assert_eq!(call.concerns.parent, Some(verify_ref));
 }
 
 #[test]

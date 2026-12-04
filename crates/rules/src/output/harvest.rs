@@ -20,8 +20,11 @@
 //! - the **phases**: each `<!-- mintswarm: fact phase <name> -->` marker ([`fact_markers`]) in
 //!   the `text` blocks of the assistant records, in order, with its record's timestamp and its
 //!   ordinal, the 1-based count of the run's phases of that name up to it. A phase is in effect
-//!   from the record that declares it, that record included, to the next declaration; each
-//!   message and tool use names the phase in effect at its first record.
+//!   from the record that declares it, that record included, to the next declaration. A tool
+//!   use names the phase in effect at its record. A message names the last phase declared in any
+//!   of its records, so the turn that declares a phase belongs to it, even when the marker comes
+//!   after a thinking record; a message that declares none names the phase in effect at its first
+//!   record.
 //!
 //! Only `text` blocks are read for markers, never thinking blocks or tool input, and a marker
 //! inside a fenced block of the text is not read.
@@ -182,6 +185,7 @@ pub fn harvest(transcript: &str) -> Harvest {
         if !is(message.get("role"), "assistant") {
             continue;
         }
+        let declared_before = out.phases.len();
         for block in blocks(message) {
             let Value::Object(block) = block else {
                 continue;
@@ -232,6 +236,9 @@ pub fn harvest(transcript: &str) -> Harvest {
                 }
             };
             let entry = &mut out.messages[index];
+            if out.phases.len() > declared_before {
+                entry.phase = current;
+            }
             if let Some(time) = time {
                 entry.start.get_or_insert(time);
                 entry.end = Some(time);
