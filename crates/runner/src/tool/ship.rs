@@ -38,10 +38,9 @@
 //!    `origin/<work branch>`.
 //! 5. `handoff`: copies a `--handoff` file whose first byte is `#` to
 //!    `.mintswarm/job/outputs/handoff.md`, or saves it there with `save-output --round N`.
-//! 6. `base-config`: writes `.mintswarm/config.yaml` at `origin/<work branch>` to
-//!    `.mintswarm/job/inputs/base-config.yaml`, checked with
-//!    [`load_repo_config`](mintswarm_config::load_repo_config), and its
-//!    `pipeline.gates.run` to `.mintswarm/job/inputs/gates.json`.
+//! 6. `base-config`: writes the project config's source document at `origin/<work branch>` to
+//!    `.mintswarm/job/inputs/base-config.yaml`, and the config's `pipeline.gates.run` to
+//!    `.mintswarm/job/inputs/gates.json`.
 //! 7. `gates`: with `--local-gates`, `report-gates --clean`, `run-gates`, the verdict, which stops
 //!    the run on failure, and `report-gates --config` with the base config; without it, nothing:
 //!    the gates are left to CI.

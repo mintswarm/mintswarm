@@ -12,8 +12,8 @@
 //!
 //! **Trust.** The config named by `--config` decides which converter commands run, so it is
 //! required for a plain run and `--check`. The caller names the config whose converters may run:
-//! the session passes its work-branch checkout's `.mintswarm/config.yaml`, never the job
-//! worktree's own, which the job branch could change.
+//! the composites pass the base config, the work branch's copy of the project config's source
+//! document, never the job worktree's own config, which the job branch could change.
 //!
 //! **Formats.** The config is loaded and validated whole with [`load_repo_config`]; a config that
 //! does not read or validate exits 2. `pipeline.gates.report.formats` lists the formats, `[ctrf]`
