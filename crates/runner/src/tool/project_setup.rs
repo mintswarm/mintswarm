@@ -4,21 +4,32 @@
 //! take the path of the config's source document from it ([`config_source`]).
 //!
 //! The record comes from the setup file ([`SETUP_FILE`]) in the checkout, through
-//! [`load_project_setup`] and [`ProjectDraft::into_record`](mintswarm_domain::project::ProjectDraft::into_record).
+//! [`load_project_setup`] and [`ProjectDraft::into_record`](mintswarm_domain::project::ProjectDraft::into_record),
+//! or from a setup file at any path ([`record_from`]).
 //! The checkout's repository is the code repository whose work branch holds the definitions
 //! location in tree; a record whose definitions are out of tree is refused, since the git
 //! location reader serves in-tree locations only. Both locations are read at the one commit the
-//! tool reads at ([`pins`]).
+//! tool reads at ([`pins`]), through the git location reader ([`load_blocking`]) or any other
+//! ([`load_blocking_with`]), such as the working-tree reader `tool gate-paths` reads through
+//! ([`WorkingTreeReader`]).
+//!
+//! The gate tools take every distinct source path of a view ([`source_paths`]), and word a
+//! document a load names with the path it is kept at ([`document_path`]).
+
+mod working_tree;
+
+pub(crate) use working_tree::WorkingTreeReader;
 
 use std::fmt;
 use std::path::Path;
 
 use mintswarm_config::{
-    CONFIG_FILE, DocumentSource, Pins, ProjectConfig, ProjectConfigError, RepoView, SETUP_FILE,
-    load_project_config, load_project_setup,
+    CONFIG_FILE, DocumentKind, DocumentSource, LocationKind, LocationReader, Pins, ProjectConfig,
+    ProjectConfigError, RepoView, SETUP_FILE, Scope, load_project_config, load_project_setup,
 };
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::project::{CodeRepository, ProjectRecord};
+use mintswarm_rules::io_phrase::read_phrase;
 
 use super::tracker::runtime;
 use crate::exec::git::{GitLocationReader, GitStore};
@@ -43,23 +54,30 @@ impl fmt::Display for SetupError {
 
 /// The project record of the setup file in the checkout whose work tree's top is `top`.
 pub(crate) fn record(top: &Path) -> Result<ProjectRecord, SetupError> {
-    let path = top.join(SETUP_FILE);
-    let text = match std::fs::read(&path) {
+    record_from(&top.join(SETUP_FILE), SETUP_FILE)
+}
+
+/// The project record of the setup file at `path`, which messages name as `shown`; a file that
+/// is not there is [`SetupError::Missing`], and a file that cannot be read otherwise is worded
+/// with [`read_phrase`].
+pub(crate) fn record_from(path: &Path, shown: &str) -> Result<ProjectRecord, SetupError> {
+    let text = match std::fs::read(path) {
         Ok(bytes) => String::from_utf8(bytes)
-            .map_err(|_| SetupError::Unusable(format!("{SETUP_FILE} is not UTF-8")))?,
+            .map_err(|_| SetupError::Unusable(format!("{shown} is not UTF-8")))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(SetupError::Missing);
         }
         Err(error) => {
             return Err(SetupError::Unusable(format!(
-                "cannot read {SETUP_FILE}: {error}"
+                "cannot read {shown}: {}",
+                read_phrase(error.kind())
             )));
         }
     };
     load_project_setup(&text)
-        .map_err(|error| SetupError::Unusable(format!("{SETUP_FILE}: {error}")))?
+        .map_err(|error| SetupError::Unusable(format!("{shown}: {error}")))?
         .into_record()
-        .map_err(|error| SetupError::Unusable(format!("{SETUP_FILE}: {error}")))
+        .map_err(|error| SetupError::Unusable(format!("{shown}: {error}")))
 }
 
 /// The code repository of `record` whose work branch holds the definitions location in tree:
@@ -122,11 +140,73 @@ pub(crate) fn load_blocking(
     commit: &RevId,
 ) -> Result<ProjectConfig, LoadError> {
     let repository = checkout_repository(record).map_err(LoadError::Setup)?;
-    let reader = GitLocationReader::new(store, repository);
+    load_blocking_with(&GitLocationReader::new(store, repository), record, commit)
+}
+
+/// `record`'s project config at `commit`, read through `reader` on a runtime of its own, as
+/// [`load_blocking`] loads it; never call it where a runtime is running.
+pub(crate) fn load_blocking_with(
+    reader: &impl LocationReader,
+    record: &ProjectRecord,
+    commit: &RevId,
+) -> Result<ProjectConfig, LoadError> {
     let runtime = runtime().map_err(LoadError::Setup)?;
     runtime
-        .block_on(load_project_config(&reader, record, &pins(commit), None))
+        .block_on(load_project_config(reader, record, &pins(commit), None))
         .map_err(LoadError::Config)
+}
+
+/// The distinct paths of `sources`, in the order they first appear.
+pub(crate) fn source_paths(sources: &[DocumentSource]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for source in sources {
+        let path = String::from_utf8_lossy(&source.path.0).into_owned();
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// The path a document that a [`ProjectConfigError`] names as `document` is shown with: under
+/// the settings location's path for a document the homes keep at the settings location, and
+/// under the definitions location's path for any other but [`CONFIG_FILE`]. [`CONFIG_FILE`] is
+/// under the path both locations share, and bare when their paths differ, since either may hold
+/// the failing file.
+pub(crate) fn document_path(record: &ProjectRecord, document: &str) -> String {
+    let definitions = &record.definitions().path;
+    let settings = &record.settings().path;
+    if document == CONFIG_FILE {
+        if definitions == settings {
+            return config_file_under(definitions);
+        }
+        return CONFIG_FILE.to_owned();
+    }
+    let at_settings = DocumentKind::ALL
+        .iter()
+        .any(|kind| kind.location_kind() == LocationKind::Settings && names(*kind, document));
+    joined(if at_settings { settings } else { definitions }, document)
+}
+
+/// Whether `document` is a name of a document of `kind`: its template, or for a document of
+/// one repository or mapping, a name in its directory.
+fn names(kind: DocumentKind, document: &str) -> bool {
+    let template = kind.template();
+    match kind.scope() {
+        Scope::Project => document == template,
+        Scope::Repository | Scope::Mapping => template
+            .split_once('/')
+            .is_some_and(|(dir, _)| document.starts_with(&format!("{dir}/"))),
+    }
+}
+
+/// `name` under the location path `path`: the name alone at the root.
+fn joined(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{path}/{name}")
+    }
 }
 
 /// The path of the repository config's source document at `commit` of the checkout whose work
@@ -147,7 +227,7 @@ pub(crate) fn config_source(
     let config = match load_blocking(store, &record, commit) {
         Ok(config) => config,
         Err(LoadError::Setup(message)) => return Err(message),
-        Err(LoadError::Config(_)) => return Ok(fallback(&record.definitions().path)),
+        Err(LoadError::Config(_)) => return Ok(config_file_under(&record.definitions().path)),
     };
     let repository = checkout_repository(&record)?;
     view_source(config.view(&repository.repo_key), &repository.repo_key)
@@ -160,13 +240,10 @@ fn view_source(view: Option<&RepoView>, key: &RepoKey) -> Result<String, String>
     single_source(view.sources())
 }
 
-/// The definitions location's [`CONFIG_FILE`], under its `path`: the file alone at the root.
-fn fallback(path: &str) -> String {
-    if path.is_empty() {
-        CONFIG_FILE.to_owned()
-    } else {
-        format!("{path}/{CONFIG_FILE}")
-    }
+/// [`CONFIG_FILE`] under the location path `path`, such as the definitions location's: the file
+/// alone at the root.
+pub(crate) fn config_file_under(path: &str) -> String {
+    joined(path, CONFIG_FILE)
 }
 
 /// The path of the one distinct source among `sources`, the same path with the same sha256 in
@@ -277,9 +354,75 @@ mod tests {
         assert!(view_source(None, &key).is_err());
     }
 
+    fn setup(definitions: &str, settings: &str) -> ProjectRecord {
+        let text = format!(
+            "project: widgets\n\
+             repositories:\n  - {{ repo_key: acme--widgets, repo: acme/widgets, work_branch: main }}\n\
+             trackers:\n  - {{ tracker_key: acme--widgets, repo: acme/widgets }}\n\
+             locations:\n\
+             \x20 definitions: {{ repo: acme/widgets, ref: main, path: \"{definitions}\" }}\n\
+             \x20 settings: {{ repo: acme/widgets, ref: main, path: \"{settings}\" }}\n\
+             memories: {{ backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }}\n\
+             decision_tracker: acme--widgets\n"
+        );
+        load_project_setup(&text)
+            .expect("the setup file loads")
+            .into_record()
+            .expect("the setup file is a record")
+    }
+
     #[test]
-    fn the_fallback_is_the_definitions_config_file() {
-        assert_eq!(fallback(".mintswarm"), ".mintswarm/config.yaml");
-        assert_eq!(fallback(""), "config.yaml");
+    fn the_config_file_at_one_shared_path_is_under_it() {
+        let record = setup(".mintswarm", ".mintswarm");
+        assert_eq!(
+            document_path(&record, "config.yaml"),
+            ".mintswarm/config.yaml"
+        );
+    }
+
+    #[test]
+    fn the_config_file_at_different_paths_is_bare() {
+        let record = setup("factory", "settings");
+        assert_eq!(document_path(&record, "config.yaml"), "config.yaml");
+    }
+
+    #[test]
+    fn a_settings_document_is_under_the_settings_path() {
+        let record = setup("factory", "settings");
+        assert_eq!(
+            document_path(&record, "settings.yaml"),
+            "settings/settings.yaml"
+        );
+        assert_eq!(
+            document_path(&record, "mappings/github.yaml"),
+            "settings/mappings/github.yaml"
+        );
+        assert_eq!(
+            document_path(&record, "repositories/acme--widgets.yaml"),
+            "factory/repositories/acme--widgets.yaml"
+        );
+        assert_eq!(
+            document_path(&record, "definitions.yaml"),
+            "factory/definitions.yaml"
+        );
+    }
+
+    #[test]
+    fn source_paths_are_distinct_in_order() {
+        let sources = [
+            source("factory/definitions.yaml", "a"),
+            source("factory/settings.yaml", "b"),
+            source("factory/definitions.yaml", "c"),
+        ];
+        assert_eq!(
+            source_paths(&sources),
+            ["factory/definitions.yaml", "factory/settings.yaml"]
+        );
+    }
+
+    #[test]
+    fn the_config_file_under_a_path_is_joined_to_it() {
+        assert_eq!(config_file_under(".mintswarm"), ".mintswarm/config.yaml");
+        assert_eq!(config_file_under(""), "config.yaml");
     }
 }
