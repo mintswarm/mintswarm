@@ -831,3 +831,30 @@ terms:
     kind: "project"
     see: ["assessment envelope", "band"]
     refs: [".mintswarm/stages/assess.md"]
+
+  - term: "short title"
+    definition: >-
+      A work item's short name of two or three words, for displays with little room, which the
+      analyse stage proposes under short_title in its frontmatter and the save step writes to
+      the item's msw-short-title field or label only when it holds none.
+    kind: "project"
+    see: ["work item", "msw-state"]
+    refs: [".mintswarm/dogfood/github/README.md#short-titles", "crates/domain/src/short_title.rs"]
+
+  - term: "size"
+    definition: >-
+      The ordinal judgement of a piece of work's expected cost, one of XS, S, M, L, XL, 2XL, 3XL
+      and 4XL with one to three reasons, stating no wall-clock time; the analysis states it
+      under size in its frontmatter, and the plan refines it.
+    kind: "project"
+    see: ["footprint"]
+    refs: ["crates/domain/src/scale.rs"]
+
+  - term: "frontmatter"
+    definition: >-
+      The YAML block that opens a stage artefact: the header, which is the stage result, and the
+      data keys of the artefact's kind, checked against the kind's generated schema and the
+      domain reader.
+    kind: "project"
+    see: ["artefact kind", "result record"]
+    refs: ["docs/architecture/runner-protocol.md#frontmatter"]
