@@ -35,15 +35,15 @@ use mintswarm_domain::item_dag::{
     self, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemState, Observed, ObservedIssue,
     ReplanCause, RowWrite, Surface, diff,
 };
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::tracker::{
     Collaborators, Dependency, Direction, Issue, Issues, Links, Login, ParentIssue,
 };
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Job, JobScope, NewJob, NewJobScope, ServiceScope,
 };
-use mintswarm_proto::job::v1::Executor;
+use mintswarm_proto::job::v1::{Executor, JobKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use mintswarm_proto::watch::v1::ActorClass;
 use mintswarm_rules::approver::item_owner;

@@ -13,17 +13,17 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::ItemKey;
-use mintswarm_domain::job::{InteractionKind, Kind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{self, Candidate, StatsTable, capacity_key};
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AssignSettings, Assigned, AttemptFailure, AttemptRecord, Coalesced, Edge, EdgeEnd, Expired,
     Expiry, Fenced, Holder, JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope,
     RetrySettings, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
-use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus};
+use mintswarm_proto::job::v1::{BlockReason, Executor, InteractionKind, JobStatus};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
@@ -134,13 +134,14 @@ pub(super) fn seconds(duration: Duration) -> f64 {
 }
 
 /// The per-kind overrides of `retries` as the two arrays a statement unnests, and the default.
-fn overrides(retries: &RetrySettings) -> (Vec<String>, Vec<i64>, i64) {
-    let (kinds, maxima) = retries
-        .by_kind
-        .iter()
-        .map(|(kind, retries)| (kind.as_str().to_owned(), i64::from(retries.max_attempts)))
-        .unzip();
-    (kinds, maxima, i64::from(retries.default.max_attempts))
+fn overrides(retries: &RetrySettings) -> Result<(Vec<String>, Vec<i64>, i64), PgJobQueueError> {
+    let mut kinds = Vec::with_capacity(retries.by_kind.len());
+    let mut maxima = Vec::with_capacity(retries.by_kind.len());
+    for (kind, kind_retries) in &retries.by_kind {
+        kinds.push(rows::kind_name(Kind::Job(*kind))?.to_owned());
+        maxima.push(i64::from(kind_retries.max_attempts));
+    }
+    Ok((kinds, maxima, i64::from(retries.default.max_attempts)))
 }
 
 /// A [`JobQueue`] in Postgres, taking a connection from its pool for each call. Any number of
@@ -208,14 +209,15 @@ impl PgJobQueue {
     /// Succeeds once the database holds the queue's schema as the `20261203193607_plane`,
     /// `20261203193837_refused_jobs`, `20261203221632_runner_registry`, `20261203231555_pins`,
     /// `20261204014144_runner_service`, `20261204153634_field_maps`,
-    /// `20261205014607_job_v1_names` and `20261205103737_attempt_outcome_names` migrations create
-    /// it: the plane-wide jobs' `jobs_scope` constraint, the GitHub status and job log tables, the
-    /// `evaluate` and `sweep_commit` service kinds, the runners' `mode` column, `jobs.refused_at`,
-    /// the registration tokens table, the pins' `job_config` table, `runners.revoked_at`, the
-    /// records table, the `field_maps` table, the jobs' statuses stored by their generated
-    /// `job/v1` names, and the migrations ledger's row of
-    /// `20261205103737_attempt_outcome_names`, which changes data only. Fails with
-    /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.
+    /// `20261205014607_job_v1_names`, `20261205103737_attempt_outcome_names` and
+    /// `20261205104047_job_kind_names` migrations create it: the plane-wide jobs' `jobs_scope`
+    /// constraint, the GitHub status and job log tables, the `evaluate` and `sweep_commit` service
+    /// kinds, stored by their generated `job/v1` names (`JOB_KIND_EVALUATE` and
+    /// `JOB_KIND_SWEEP_COMMIT`), the runners' `mode` column, `jobs.refused_at`, the registration
+    /// tokens table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
+    /// `field_maps` table, the jobs' statuses stored by their generated `job/v1` names, and the
+    /// migrations ledger's row of `20261205103737_attempt_outcome_names`, which changes data
+    /// only. Fails with [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.
     pub async fn schema_ready(&self) -> Result<(), PgJobQueueError> {
         let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
         let row = object.query_one(sql::SCHEMA_READY, &[]).await.map_err(pg)?;
@@ -283,7 +285,7 @@ impl PgJobQueue {
         self.locked(async |tx| {
             tx.query(
                 sql::REPEAT_EXHAUSTED_KIND,
-                &[&kind.as_str(), &max_attempts, &seconds(after)],
+                &[&rows::kind_name(kind)?, &max_attempts, &seconds(after)],
             )
             .await?
             .iter()
@@ -392,11 +394,17 @@ impl PgJobQueue {
         let executor = rows::executor_name(filter.executor)?;
         let holder = rows::holder_text(&holder)?;
         let runner = filter.runner.as_ref().map(|runner| runner.0.clone());
-        let (kinds, maxima, default) = overrides(&filter.retries);
+        let (kinds, maxima, default) = overrides(&filter.retries)?;
         let selected: Option<Vec<String>> = filter
             .kinds
             .as_ref()
-            .map(|kinds| kinds.iter().map(|kind| kind.as_str().to_owned()).collect());
+            .map(|kinds| {
+                kinds
+                    .iter()
+                    .map(|kind| rows::kind_name(*kind).map(str::to_owned))
+                    .collect()
+            })
+            .transpose()?;
         let limit = i64::from(filter.limit);
         let lease = seconds(lease);
         let rows = self
@@ -602,7 +610,7 @@ async fn insert_in(
                     &work_item,
                     &project,
                     &issue,
-                    &job.kind.as_str(),
+                    &rows::kind_name(job.kind)?,
                     &rows::executor_name(job.executor)?,
                     &requirements,
                     &payload,
@@ -750,7 +758,7 @@ async fn log_ended_in(
             &job.key,
             &job.project,
             &job.issue,
-            &job.kind.as_str(),
+            &rows::kind_name(job.kind)?,
             &fence.attempt.0,
             &epoch,
             &job.holder.to_string(),
@@ -774,15 +782,15 @@ struct AssignParams {
 }
 
 impl AssignParams {
-    fn new(settings: &AssignSettings) -> Self {
-        let (kinds, maxima, default) = overrides(&settings.retries);
-        Self {
+    fn new(settings: &AssignSettings) -> Result<Self, PgJobQueueError> {
+        let (kinds, maxima, default) = overrides(&settings.retries)?;
+        Ok(Self {
             default,
             kinds,
             maxima,
             liveness: seconds(settings.liveness),
             timeout: seconds(settings.assignment_timeout),
-        }
+        })
     }
 }
 
@@ -913,7 +921,7 @@ async fn assign_in(tx: &LockedTx, params: &AssignParams) -> Result<Assigned, PgJ
                             &Some(item),
                             &None::<String>,
                             &None::<i64>,
-                            &kind.as_str(),
+                            &rows::kind_name(kind)?,
                             &rows::executor_name(Executor::Interactive)?,
                             &json_text(&serde_json::json!({})),
                             &json_text(&need.payload),
@@ -941,7 +949,7 @@ impl PgJobQueue {
     /// What the assigner's lock-free probe answers under `settings`, for the parity tests.
     #[doc(hidden)]
     pub async fn assign_probe(&self, settings: &AssignSettings) -> Result<bool, PgJobQueueError> {
-        let params = AssignParams::new(settings);
+        let params = AssignParams::new(settings)?;
         let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
         let row = object
             .query_one(
@@ -966,7 +974,7 @@ impl PgJobQueue {
         &self,
         settings: &AssignSettings,
     ) -> Result<Vec<(JobId, bool)>, PgJobQueueError> {
-        let params = AssignParams::new(settings);
+        let params = AssignParams::new(settings)?;
         let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
         let candidates = candidates_in(&tx, &params).await;
         tx.rollback().await?;
@@ -1128,7 +1136,7 @@ impl JobQueue for PgJobQueue {
                 return Ok(Vec::new());
             }
         }
-        let (kinds, maxima, default) = overrides(&retries);
+        let (kinds, maxima, default) = overrides(&retries)?;
         let rows = self
             .locked(async |tx| {
                 tx.query(sql::EXPIRE, &[&kinds, &maxima, &default])
@@ -1173,7 +1181,7 @@ impl JobQueue for PgJobQueue {
                     &job,
                     &record.project.as_ref().map(|project| project.0.clone()),
                     &issue,
-                    &record.kind.as_str(),
+                    &rows::kind_name(record.kind)?,
                     &record.attempt.0,
                     &epoch,
                     &executor,
@@ -1190,7 +1198,7 @@ impl JobQueue for PgJobQueue {
     }
 
     async fn assign(&self, settings: AssignSettings) -> Result<Assigned, PgJobQueueError> {
-        let params = AssignParams::new(&settings);
+        let params = AssignParams::new(&settings)?;
         {
             let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
             let statement = object

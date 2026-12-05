@@ -1,18 +1,20 @@
 //! Checked conversions between the job queue's rows and the domain's values: decimal ids to and
 //! from `bigint`, `u64` epochs and numbers, kind, status and executor names, and holder text.
-//! Executors, statuses, block reasons and work item kinds are stored by their generated `job/v1`
-//! value names; `*_UNSPECIFIED` is never stored. A value out of range is an error, never a panic.
+//! Executors, statuses, block reasons, work item kinds and job and interaction kinds are stored by
+//! their generated `job/v1` value names; `*_UNSPECIFIED` is never stored. A value out of range is an error, never a panic.
 
 use std::time::SystemTime;
 
 use mintswarm_domain::ids::WorkItemId;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use mintswarm_domain::job::Kind;
 use mintswarm_domain::plane::{HarnessInfo, ProbeSummary, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::work::StepKind;
 use mintswarm_proto::job::assignment::{RunnerPresence, RunnerStats};
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{Holder, Job, JobScope, Lease, ServiceScope};
-use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{
+    BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+};
 use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
@@ -72,9 +74,21 @@ pub(super) fn holder(text: String) -> Holder {
     }
 }
 
-/// A kind from its stored name.
+/// A kind from its stored name; a `*_UNSPECIFIED` name is out of range.
 pub(super) fn kind(name: &str) -> Result<Kind, PgJobQueueError> {
-    Kind::from_name(name).ok_or_else(|| out_of_range(format!("kind {name:?}")))
+    Kind::from_str_name(name).ok_or_else(|| out_of_range(format!("kind {name:?}")))
+}
+
+/// A kind's stored name; `Unspecified`, of either a job or an interaction kind, is out of range
+/// and never stored.
+pub(super) fn kind_name(kind: Kind) -> Result<&'static str, PgJobQueueError> {
+    match kind {
+        Kind::Job(JobKind::Unspecified) => Err(out_of_range("kind JOB_KIND_UNSPECIFIED")),
+        Kind::Interaction(InteractionKind::Unspecified) => {
+            Err(out_of_range("kind INTERACTION_KIND_UNSPECIFIED"))
+        }
+        Kind::Job(_) | Kind::Interaction(_) => Ok(kind.as_str_name()),
+    }
 }
 
 /// An executor from its stored name; `EXECUTOR_UNSPECIFIED` is out of range.
@@ -292,13 +306,16 @@ pub(super) fn stats(row: &Row) -> Result<((RunnerId, Kind), RunnerStats), PgJobQ
 #[cfg(test)]
 mod tests {
     use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId, WorkItemId};
+    use mintswarm_proto::job::kind::Kind;
     use mintswarm_proto::job::queue::{Holder, JobScope, ServiceScope};
     use mintswarm_proto::job::specified;
-    use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+    use mintswarm_proto::job::v1::{
+        BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+    };
 
     use super::{
         PgJobQueueError, block_reason_name, executor, executor_name, from_bigint, holder,
-        holder_text, job_key, kind, scope, status, to_bigint, work_item_kind_name,
+        holder_text, job_key, kind, kind_name, scope, status, to_bigint, work_item_kind_name,
     };
 
     #[test]
@@ -357,6 +374,23 @@ mod tests {
         assert!(work_item_kind_name(WorkItemKind::Unspecified).is_err());
         assert!(block_reason_name(BlockReason::Unspecified).is_err());
         assert!(kind("no_such_kind").is_err());
+    }
+
+    #[test]
+    fn kind_names_are_checked() {
+        let kinds = specified::<JobKind>()
+            .map(Kind::Job)
+            .chain(specified::<InteractionKind>().map(Kind::Interaction));
+        for value in kinds {
+            let name = kind_name(value).unwrap();
+            assert_eq!(name, value.as_str_name());
+            assert_eq!(kind(name).unwrap(), value);
+        }
+        assert!(kind_name(Kind::Job(JobKind::Unspecified)).is_err());
+        assert!(kind_name(Kind::Interaction(InteractionKind::Unspecified)).is_err());
+        assert!(kind("JOB_KIND_UNSPECIFIED").is_err());
+        assert!(kind("INTERACTION_KIND_UNSPECIFIED").is_err());
+        assert!(kind("evaluate").is_err());
     }
 
     #[test]
