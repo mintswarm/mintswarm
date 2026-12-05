@@ -51,9 +51,16 @@ pub enum ModelDirError {
         #[source]
         source: EmbedError,
     },
-    /// `runner.yaml` is not a valid runner config, or could not be read.
-    #[error(transparent)]
-    RunnerDir(RunnerDirError),
+    /// `runner.yaml` is not a valid runner config, or could not be read. The text names the key
+    /// and the `runner.yaml` path; the cause is only the `source()`.
+    #[error("cannot read {KEY} from {}", .config.display())]
+    RunnerDir {
+        /// The `runner.yaml` path read.
+        config: PathBuf,
+        /// Why `runner.yaml` could not be read.
+        #[source]
+        source: RunnerDirError,
+    },
 }
 
 /// The embedder the runner directory `runner_dir` configures: [`LocalEmbedder::open_dir`] on
@@ -67,7 +74,12 @@ pub fn open(runner_dir: &Path) -> Result<LocalEmbedder, ModelDirError> {
                 config: config_path,
             });
         }
-        Err(error) => return Err(ModelDirError::RunnerDir(error)),
+        Err(source) => {
+            return Err(ModelDirError::RunnerDir {
+                config: config_path,
+                source,
+            });
+        }
     };
     let Some(model_dir) = config.embedding_model_dir() else {
         return Err(ModelDirError::NotSet {

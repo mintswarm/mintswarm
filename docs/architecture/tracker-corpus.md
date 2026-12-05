@@ -28,9 +28,9 @@ The corpus lives at the top of the runner directory under fixed names, which `ru
 
 ## The embedding model
 
-`embedding_model_dir` in `runner.yaml` names the directory that directly holds the embedding model's files: `model.onnx` (the fp32 export of bge-small-en-v1.5), `tokenizer.json`, `config.json`, `special_tokens_map.json` and `tokenizer_config.json`. The key is optional and has no default. A relative path resolves against the runner directory, for example `models/bge-small-en-v1.5`; an absolute one stands as it is. `join`, `run` and `add-service` never read the key, so a key naming a directory that does not exist fails none of them.
+`embedding_model_dir` in `runner.yaml` names the directory that directly holds the embedding model's files: `model.onnx` (the fp32 export of bge-small-en-v1.5), `tokenizer.json`, `config.json`, `special_tokens_map.json` and `tokenizer_config.json`. The key is optional and has no default. A relative path resolves against the runner directory, for example `models/bge-small-en-v1.5`; an absolute one stands as it is. `run` and `add-service` check only that the key, when set, is a non-empty path, and never look at the file system for it, so a key naming a directory that does not exist fails none of `join`, `run` and `add-service`.
 
-`corpus::embed::model_dir::open(dir)` reads the key and loads the files. The model id it records is the model's name and the SHA-256 of `model.onnx` as found. The files load through fastembed with its download feature off, and nothing is ever downloaded. A missing `runner.yaml`, an unset key, a missing file or an unreadable one gives a `ModelDirError` naming the key, the `runner.yaml` path and, once the key is read, the resolved path, and writes nothing.
+`corpus::embed::model_dir::open(dir)` reads the key and loads the files. The model id it records is the model's name and the SHA-256 of `model.onnx` as found. The files load through fastembed with its download feature off, and nothing is ever downloaded. A missing or invalid `runner.yaml`, an unset key, a missing file or an unreadable one gives a `ModelDirError` naming the key, the `runner.yaml` path and, once the key is read, the resolved path, and writes nothing.
 
 ## Source kind and rebuild
 

@@ -109,6 +109,23 @@ fn a_runner_yaml_without_the_key_names_the_key_and_the_file() {
 }
 
 #[test]
+fn an_invalid_runner_yaml_names_the_key_and_the_file() {
+    let dir = runner_dir_with("workers: 0\nembedding_model_dir: models/bge-small-en-v1.5\n");
+    let config = dir.path().join("runner.yaml");
+    let error = open_error(dir.path());
+    let text = error.to_string();
+    assert!(text.contains(KEY), "{text}");
+    assert!(text.contains(&config.display().to_string()), "{text}");
+    match error {
+        ModelDirError::RunnerDir {
+            config: named,
+            source: runner_dir::RunnerDirError::Config(_),
+        } => assert_eq!(named, config),
+        other => panic!("not an invalid runner.yaml: {other}"),
+    }
+}
+
+#[test]
 fn a_missing_model_directory_names_the_key_and_the_resolved_path() {
     let dir = runner_dir_with("embedding_model_dir: models/elsewhere\n");
     let config = dir.path().join("runner.yaml");
