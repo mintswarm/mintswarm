@@ -775,6 +775,7 @@ mod tests {
             value["children"][0]["components"] = json!(["domain"]);
             value["children"][0]["depends_on"] = Value::Null;
             value["children"][0]["external_waits"] = json!([859, 0]);
+            value["children"][0]["existing"] = json!(1299);
         })
         .expect("the decomposition reads");
         let KindFrontmatter::Decomposition(read) = read else {
@@ -788,6 +789,17 @@ mod tests {
         assert_eq!(child.components, ["domain"]);
         assert!(child.depends_on.is_empty());
         assert_eq!(child.external_waits, [859, 0]);
+        assert_eq!(child.existing, std::num::NonZeroU32::new(1299));
+    }
+
+    #[test]
+    fn a_child_with_a_null_existing_reads_as_none() {
+        let read = decomposition(|value| value["children"][0]["existing"] = Value::Null)
+            .expect("the decomposition reads");
+        let KindFrontmatter::Decomposition(read) = read else {
+            panic!("not a decomposition: {read:?}");
+        };
+        assert_eq!(read.data.children[0].existing, None);
     }
 
     #[test]
@@ -817,7 +829,7 @@ mod tests {
 
     #[test]
     fn a_child_with_a_body_field_or_a_bad_wait_is_refused() {
-        let cases: [(&str, Mutation); 5] = [
+        let cases: [(&str, Mutation); 9] = [
             ("problem", |value| {
                 value["children"][0]["problem"] = json!("A body");
             }),
@@ -832,6 +844,18 @@ mod tests {
             }),
             ("kind design", |value| {
                 value["children"][0]["kind"] = json!("design");
+            }),
+            ("a zero existing", |value| {
+                value["children"][0]["existing"] = json!(0);
+            }),
+            ("a negative existing", |value| {
+                value["children"][0]["existing"] = json!(-1);
+            }),
+            ("a string existing", |value| {
+                value["children"][0]["existing"] = json!("x");
+            }),
+            ("a fractional existing", |value| {
+                value["children"][0]["existing"] = json!(1.5);
             }),
         ];
         for (name, mutate) in cases {
