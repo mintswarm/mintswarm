@@ -39,8 +39,8 @@ After the plan stage returns a plan, in this order:
    - no line holds a URL (`://` or `www.`), inside a code span or not.
 
    Otherwise the comment says instead that the plan has no usable TL;DR and links only the plan artifact; the plan's text is then not posted.
-2. **Lay out the assess job.** Put the plan at the assess job's `.mintswarm/job/inputs/artefacts/plan.md`, beside `.mintswarm/job/inputs/issue.md`, `.mintswarm/job/inputs/artefacts/analysis.md` and `.mintswarm/job/inputs/ancestors.md`, which `tool ancestor-decisions assemble` writes. Beside them go `analysis.result.json` and `plan.result.json`, the result records `save-output.py` wrote with each document, each copied from the job that saved its document and only when that job wrote one. Nothing else goes under `inputs/`: no parent artefacts, no floor verdict, no planner transcript.
-3. **Run the floor** in that job's worktree, on that file, the job's issue document and analysis, and the plan's screen record, with `--base` at the job's base commit:
+2. **Lay out the assess job.** Hand it the plan and its analysis with the **Job inputs** step (`.mintswarm/dogfood/github/README.md`, Session procedure), on the result records of the plan and the analysis, which lays out each document with its record beside it. Beside them go `.mintswarm/job/inputs/issue.md` and `.mintswarm/job/inputs/ancestors.md`, which `tool ancestor-decisions assemble` writes. Nothing else goes under `inputs/`: no parent artefacts, no floor verdict, no planner transcript.
+3. **Run the floor** in that job's worktree, on the plan laid out there, the job's issue document and analysis, and the plan's screen record, with `--base` at the job's base commit:
 
    ```
    python3 -I .mintswarm/dogfood/plan-approval/floor.py --plan .mintswarm/job/inputs/artefacts/plan.md \
