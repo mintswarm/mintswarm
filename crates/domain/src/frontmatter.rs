@@ -659,7 +659,10 @@ mod tests {
                         "{kind:?}"
                     );
                 } else if kind == ArtefactKind::Landing {
-                    assert!(matches!(frontmatter, KindFrontmatter::Landing(_)), "{kind:?}");
+                    assert!(
+                        matches!(frontmatter, KindFrontmatter::Landing(_)),
+                        "{kind:?}"
+                    );
                 } else {
                     assert!(matches!(frontmatter, KindFrontmatter::Plain(_)), "{kind:?}");
                 }
