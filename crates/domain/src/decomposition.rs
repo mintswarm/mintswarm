@@ -1,7 +1,7 @@
 //! The data keys of a decomposition's frontmatter: its children, each with its key, kind, title,
-//! components, sibling edges and external waits, and its related list. The proto `DecompositionData` is the source of
-//! the generated schema; these types read the same keys, and `crates/proto/tests/frontmatter.rs`
-//! keeps the two in agreement.
+//! components, sibling edges and external waits, and its related list. The proto
+//! `DecompositionData` is the source of the generated schema; these types read the same keys, and
+//! `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
 //! A child's body is not here: it is the prose section `### <key>` under the document's
 //! `## Children`.

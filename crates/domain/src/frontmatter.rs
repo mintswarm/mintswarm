@@ -6,11 +6,12 @@
 //! option names, [`ArtefactKind::data_message`]; a kind without that option has the header keys
 //! only, read here with [`NoData`]. An analysis, a design and a plan share one data type,
 //! [`RelatedData`], read into [`KindFrontmatter::Related`]; [`KindFrontmatter::related`] gives
-//! the related list of those and of a decomposition. A kind whose [`ArtefactKind::has_frontmatter`] is false has
-//! no frontmatter. `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema
-//! per kind under `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a
-//! kind's frontmatter by the same rules: snake_case keys, lower-case enum values, no other key at
-//! any depth, no line break in any string, and the kind's own `artefact`.
+//! the related list of those and of a decomposition. A kind whose
+//! [`ArtefactKind::has_frontmatter`] is false has no frontmatter.
+//! `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema per kind under
+//! `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a kind's
+//! frontmatter by the same rules: snake_case keys, lower-case enum values, no other key at any
+//! depth, no line break in any string, and the kind's own `artefact`.
 //!
 //! The keys are split between the header and the data by the field names serde derive gives the
 //! two types themselves, and the keys of each question, option, recommendation and reference are

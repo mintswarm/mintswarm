@@ -27,6 +27,7 @@ pub struct RelatedData {
 pub struct RelatedItem {
     /// The item: `#N` in the same repository, or `owner/repo#N`.
     pub item: String,
+    /// How the work relates to the item.
     pub relation: Relation,
     /// Why the relation holds, on one line.
     pub evidence: String,
