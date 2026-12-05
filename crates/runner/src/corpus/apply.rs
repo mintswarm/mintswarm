@@ -135,8 +135,8 @@ fn sha256_hex(text: &str) -> String {
 /// Apply `change` inside the open transaction `tx`.
 ///
 /// A change whose sequence number is not above `meta.seq` is refused with
-/// [`CorpusError::Stale`], and an upsert of an item with no row with
-/// [`CorpusError::UnknownItem`], both before anything is written. Otherwise `meta.seq` is set
+/// [`CorpusError::Stale`], and an upsert of an item with no live row, missing or marked deleted,
+/// with [`CorpusError::UnknownItem`], both before anything is written. Otherwise `meta.seq` is set
 /// first, then the rows change. On an error the caller drops `tx`, which rolls all of it back.
 pub(crate) fn apply_in(tx: &Transaction<'_>, change: &Change) -> Result<Applied, CorpusError> {
     let seq = change.seq();
@@ -148,7 +148,7 @@ pub(crate) fn apply_in(tx: &Transaction<'_>, change: &Change) -> Result<Applied,
     }
     if let Change::Upsert { document, .. } = change {
         let key = &document.key;
-        if !item_exists(tx, &key.tracker_key, &key.number)? {
+        if !item_live(tx, &key.tracker_key, &key.number)? {
             return Err(CorpusError::UnknownItem {
                 tracker_key: key.tracker_key.clone(),
                 number: key.number.clone(),
@@ -164,14 +164,14 @@ pub(crate) fn apply_in(tx: &Transaction<'_>, change: &Change) -> Result<Applied,
     }
 }
 
-/// Whether the item has a row in `items`.
-fn item_exists(
+/// Whether the item has a row in `items` that is not marked deleted.
+fn item_live(
     tx: &Transaction<'_>,
     tracker_key: &TrackerKey,
     number: &IssueNumber,
 ) -> Result<bool, CorpusError> {
     tx.query_row(
-        "SELECT 1 FROM items WHERE tracker_key = ?1 AND number = ?2",
+        "SELECT 1 FROM items WHERE tracker_key = ?1 AND number = ?2 AND deleted = 0",
         (tracker_key.as_str(), int(number)?),
         |_| Ok(()),
     )

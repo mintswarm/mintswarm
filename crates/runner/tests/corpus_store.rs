@@ -334,6 +334,53 @@ fn upsert_of_unknown_item_is_refused() {
     assert_eq!(count(tmp.path(), "SELECT count(*) FROM documents"), 0);
 }
 
+#[test]
+fn upsert_of_deleted_item_is_refused() {
+    let (tmp, mut writer) = writer();
+    let dir = tmp.path();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    writer.apply(&tombstone(3, TRACKER, 7, Part::Item)).unwrap();
+    let err = writer
+        .apply(&upsert(
+            4,
+            TRACKER,
+            7,
+            Part::Comment(42),
+            open_fields("Seven"),
+            "bananas",
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(&err, CorpusError::UnknownItem { number, .. } if number.0 == 7),
+        "{err:?}"
+    );
+    assert_eq!(writer.seq().unwrap(), 3);
+    assert_eq!(count(dir, "SELECT count(*) FROM chunks"), 0);
+    assert_eq!(fts_matches(dir, "bananas"), 0);
+    assert_eq!(count(dir, "SELECT deleted FROM items WHERE number = 7"), 1);
+    // An item change brings the item back, and its documents are taken again.
+    writer
+        .apply(&item(4, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    writer
+        .apply(&upsert(
+            5,
+            TRACKER,
+            7,
+            Part::Comment(42),
+            open_fields("Seven"),
+            "bananas",
+        ))
+        .unwrap();
+    assert_eq!(fts_matches(dir, "bananas"), 1);
+    integrity_check(dir);
+}
+
 /// A corpus directory whose GitHub writer applied an item with one document, then closed.
 fn filled() -> TempDir {
     let (tmp, mut writer) = writer();

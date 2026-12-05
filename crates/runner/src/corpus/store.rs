@@ -199,7 +199,8 @@ pub enum CorpusError {
         /// `meta.seq`.
         applied: i64,
     },
-    /// A document of an item that has no row yet: a source sends the item's fields first.
+    /// A document of an item that has no row yet, or whose row is marked deleted: a source sends
+    /// the item's fields first.
     #[error("item {tracker_key}#{} is not in the corpus", .number.0)]
     UnknownItem {
         /// The item's tracker.
