@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId};
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::plane::{Fence, HarnessInfo, ProbeSummary, RunnerMode, RunnerState, Work};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_domain::work::StepKind;
@@ -15,8 +14,9 @@ use mintswarm_proto::job::assignment::{
     Candidate, Misfit, Requirements, RunnerPresence, RunnerStats, WorkPayloadError, capacity_key,
     decide, fits, misfit, score, seen_within, work_from_payload,
 };
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignedJob, Holder, Job, JobScope, MoveReason};
-use mintswarm_proto::job::v1::{Executor, JobStatus};
+use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
 use serde_json::{Value, json};
 
 fn t0() -> SystemTime {

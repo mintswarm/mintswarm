@@ -2,8 +2,8 @@
 //! same-named domain enum has the generated value named with the type prefix
 //! followed by the variant's name in upper snake case, and the proto enum has
 //! no other value besides `<PREFIX>_UNSPECIFIED = 0`. `Executor`, `JobStatus`,
-//! `BlockReason` and `WorkItemKind` have no domain enum; `tests/job_names.rs`
-//! checks them.
+//! `BlockReason`, `WorkItemKind`, `JobKind`, `InteractionKind` and
+//! `EscalationCause` have no domain enum; `tests/job_names.rs` checks them.
 //!
 //! The proto is read from the embedded descriptor set, through
 //! `mintswarm_proto::descriptor_pool`.
@@ -104,10 +104,7 @@ macro_rules! parity {
 
 parity!(job_state_matches_the_domain, JobState);
 parity!(event_matches_the_domain, Event);
-parity!(escalation_cause_matches_the_domain, EscalationCause);
 parity!(assign_reason_matches_the_domain, AssignReason);
-parity!(job_kind_matches_the_domain, JobKind);
-parity!(interaction_kind_matches_the_domain, InteractionKind);
 
 #[test]
 fn package_holds_only_the_vocabulary() {
