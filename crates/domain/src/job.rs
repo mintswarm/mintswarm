@@ -1,6 +1,7 @@
-//! The vocabulary of the job loop of the runner design, §6: the kinds of work items, jobs and
-//! interactions, the events that end a job's attempt or complete it, the causes and caps that
-//! guard the rows, and the job DAG's statuses and edge reasons.
+//! The vocabulary of the job loop of the runner design, §6: the kinds of jobs and interactions,
+//! the events that end a job's attempt or complete it, and the causes and caps that guard the
+//! rows. The kinds of work items, the executors and the job DAG's statuses and edge reasons are
+//! the generated enums of `mintswarm_proto::job::v1`.
 //!
 //! A **work item** is one issue's life in the factory, broken down into jobs. The pipeline table,
 //! its planner, the counters its guards read and the facts they are evaluated on are in
@@ -8,30 +9,15 @@
 //!
 //! [`JobState`] is the `job/v1` vocabulary the table's base rows were written in, where one value
 //! says where a whole work item stands. The job DAG's vocabulary is [`JobKind`],
-//! [`InteractionKind`], [`Executor`], [`JobStatus`] and [`BlockReason`]; the model of a queued job
-//! and its rules are in `mintswarm_proto::job::queue`.
+//! [`InteractionKind`] and the generated `Executor`, `JobStatus` and `BlockReason` of
+//! `mintswarm_proto::job::v1`, which also holds the work item kind, `WorkItemKind`; the model of a
+//! queued job and its rules are in `mintswarm_proto::job::queue`.
 
 use crate::names::named_enum;
 use serde::{Deserialize, Serialize};
 
 /// The number of failed attempts after which a stage escalates instead of running again (#3).
 pub const ATTEMPT_CAP: u32 = 3;
-
-named_enum! {
-    /// The kind of a work item, from the issue type per `tracker.kinds` (§6, "States"), or
-    /// `external` for a blocker outside the factory.
-    pub enum WorkItemKind {
-        /// A design issue: analyse, design, approval, then decompose.
-        Design => "design",
-        /// A plan issue: analyse, then decompose into children.
-        Plan => "plan",
-        /// An implementation issue: analyse, plan, implement, review and land.
-        Implementation => "implementation",
-        /// A blocker outside the factory, such as an untrusted, hand-worked or foreign issue. It
-        /// holds one `await_closed` job and is never projected.
-        External => "external",
-    }
-}
 
 named_enum! {
     /// The kind of a job of the job DAG: one unit of the pipeline model that the plane, a runner
@@ -281,60 +267,6 @@ impl Kind {
 impl std::fmt::Display for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-named_enum! {
-    /// Who takes a job. Each job has exactly one; together with the job's requirements it says
-    /// who may pick the job up.
-    pub enum Executor {
-        /// Any plane instance takes it under a lease.
-        Plane => "plane",
-        /// The plane assigns it to one runner, which takes it under a lease.
-        Runner => "runner",
-        /// The UI, an MCP session or a tracker command completes it; it has no lease.
-        Interactive => "interactive",
-        /// An observed fact completes it, such as an issue closed or a PR merged; it has no
-        /// lease.
-        External => "external",
-    }
-}
-
-named_enum! {
-    /// A job's stored status. `ready`, `suspended` and `stale` are derived, never stored; a
-    /// finished job has no status, because it is deleted.
-    ///
-    /// Unlike [`JobState`], which is where a whole work item stands, this is one job's status;
-    /// [`JobStatus::Cancelled`] is not terminal, the job stays and blocks until a person decides.
-    pub enum JobStatus {
-        /// Waiting to be taken: ready once nothing blocks it and its `not_before` has passed.
-        Open => "open",
-        /// Held by one executor under a lease.
-        Leased => "leased",
-        /// The last attempt failed; it stays and blocks, and is retried after its backoff.
-        Failed => "failed",
-        /// Cancelled by a person; it stays and blocks until a person decides.
-        Cancelled => "cancelled",
-    }
-}
-
-named_enum! {
-    /// Why one job blocks another: the reason of a blocking edge.
-    pub enum BlockReason {
-        /// Order inside one work item, including a work item's `release` waiting on every other
-        /// job of its own, an `evaluate` waiting on the `interpret` jobs of its number, and a
-        /// `sweep_commit` waiting on the `evaluate` jobs its sweep planned.
-        Pipeline => "pipeline",
-        /// A tracker dependency: this item's entry job waits on the blocker item's `release`.
-        BlockedBy => "blocked_by",
-        /// A decomposed parent's `release` waits on each child's `release`.
-        Children => "children",
-        /// A PR's `land` waits on the `land` ranked before it on the same work branch.
-        LandingOrder => "landing_order",
-        /// A suspended or waiting job waits on an interaction job.
-        Interaction => "interaction",
-        /// A runner job waits on the empty-pool interaction job raised for it.
-        Capacity => "capacity",
     }
 }
 
@@ -729,8 +661,8 @@ impl Step {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssignReason, AttemptOutcome, BlockReason, EscalationCause, Event, Executor,
-        InteractionKind, JobKind, JobState, JobStatus, Kind, Step, WorkItemKind,
+        AssignReason, AttemptOutcome, EscalationCause, Event, InteractionKind, JobKind, JobState,
+        Kind, Step,
     };
     use std::collections::HashSet;
 
@@ -750,12 +682,6 @@ mod tests {
 
     #[test]
     fn names_are_unique_and_snake_case() {
-        assert_names(
-            &WorkItemKind::ALL
-                .iter()
-                .map(|v| v.as_str())
-                .collect::<Vec<_>>(),
-        );
         assert_names(&JobState::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
         assert_names(&Event::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
         assert_names(
@@ -779,19 +705,6 @@ mod tests {
         assert_names(&JobKind::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
         assert_names(
             &InteractionKind::ALL
-                .iter()
-                .map(|v| v.as_str())
-                .collect::<Vec<_>>(),
-        );
-        assert_names(&Executor::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
-        assert_names(
-            &JobStatus::ALL
-                .iter()
-                .map(|v| v.as_str())
-                .collect::<Vec<_>>(),
-        );
-        assert_names(
-            &BlockReason::ALL
                 .iter()
                 .map(|v| v.as_str())
                 .collect::<Vec<_>>(),
