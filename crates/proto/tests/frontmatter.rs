@@ -379,18 +379,29 @@ fn both_readers_refuse_the_decomposition_mutations() {
 }
 
 /// The one divergence between the two readers: the generated schema cannot require a repeated
-/// field, so it accepts a decomposition without `children`, and only the domain refuses it.
+/// field, so it accepts a decomposition whose `children` is missing or `null`, and only the domain
+/// refuses both.
 #[test]
 fn only_the_domain_refuses_a_decomposition_without_children() {
     let (_, schema) = kinds()
         .into_iter()
         .find(|(kind, _)| *kind == ArtefactKind::Decomposition)
         .expect("the decomposition has a schema");
-    let mut value = yaml(&minimal(ArtefactKind::Decomposition));
-    value.as_object_mut().expect("a mapping").remove("children");
-    assert_eq!(problems(&value, &schema), Vec::<String>::new());
-    assert!(matches!(
-        domain(ArtefactKind::Decomposition, &value),
-        Err(FrontmatterError::Data(_))
-    ));
+    let mut missing = yaml(&minimal(ArtefactKind::Decomposition));
+    missing
+        .as_object_mut()
+        .expect("a mapping")
+        .remove("children");
+    let mut null = yaml(&minimal(ArtefactKind::Decomposition));
+    null["children"] = Value::Null;
+    for (name, value) in [("missing", missing), ("null", null)] {
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        assert!(
+            matches!(
+                domain(ArtefactKind::Decomposition, &value),
+                Err(FrontmatterError::Data(_))
+            ),
+            "{name}"
+        );
+    }
 }
