@@ -13,9 +13,7 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::ItemKey;
-use mintswarm_domain::job::{
-    AttemptOutcome, BlockReason, Executor, InteractionKind, JobStatus, Kind,
-};
+use mintswarm_domain::job::{AttemptOutcome, InteractionKind, Kind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{self, Candidate, StatsTable, capacity_key};
@@ -24,6 +22,7 @@ use mintswarm_proto::job::queue::{
     Expiry, Fenced, Holder, JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope,
     RetrySettings, Successors, TakeFilter, Taken,
 };
+use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus};
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 
@@ -378,8 +377,14 @@ impl PgJobQueue {
                     "runner jobs without a runner".to_owned(),
                 ));
             }
-            _ => {}
+            (Executor::Unspecified, _) => {
+                return Err(PgJobQueueError::Filter(
+                    "jobs of an unspecified executor".to_owned(),
+                ));
+            }
+            (Executor::Plane, _) | (Executor::Runner, Some(_)) => {}
         }
+        let executor = rows::executor_name(filter.executor)?;
         let holder = rows::holder_text(&holder)?;
         let runner = filter.runner.as_ref().map(|runner| runner.0.clone());
         let (kinds, maxima, default) = overrides(&filter.retries);
@@ -400,14 +405,7 @@ impl PgJobQueue {
                 tx.query(
                     sql::TAKE,
                     &[
-                        &filter.executor.as_str(),
-                        &runner,
-                        &default,
-                        &kinds,
-                        &maxima,
-                        &limit,
-                        &holder,
-                        &lease,
+                        &executor, &runner, &default, &kinds, &maxima, &limit, &holder, &lease,
                         &selected,
                     ],
                 )
@@ -548,7 +546,12 @@ async fn scope_columns(
             let row = tx
                 .query_one(
                     sql::UPSERT_WORK_ITEM,
-                    &[&item.project.0, &issue, &item.kind.as_str(), &parent],
+                    &[
+                        &item.project.0,
+                        &issue,
+                        &rows::work_item_kind_name(item.kind)?,
+                        &parent,
+                    ],
                 )
                 .await?;
             Ok((Some(get(&row, 0)?), None, None))
@@ -595,7 +598,7 @@ async fn insert_in(
                     &project,
                     &issue,
                     &job.kind.as_str(),
-                    &job.executor.as_str(),
+                    &rows::executor_name(job.executor)?,
                     &requirements,
                     &payload,
                     &job.priority,
@@ -658,7 +661,8 @@ async fn link_in(
             blocker: job_id(blocker),
         });
     }
-    tx.execute(sql::INSERT_EDGE, &[&blocked, &blocker, &reason.as_str()])
+    let reason = rows::block_reason_name(reason)?;
+    tx.execute(sql::INSERT_EDGE, &[&blocked, &blocker, &reason])
         .await
         .map_err(|error| match error.refusal() {
             Some((&SqlState::FOREIGN_KEY_VIOLATION, constraint)) => {
@@ -903,7 +907,7 @@ async fn assign_in(tx: &LockedTx, params: &AssignParams) -> Result<Assigned, PgJ
                             &None::<String>,
                             &None::<i64>,
                             &kind.as_str(),
-                            &Executor::Interactive.as_str(),
+                            &rows::executor_name(Executor::Interactive)?,
                             &json_text(&serde_json::json!({})),
                             &json_text(&need.payload),
                             &blocked.job.priority,
