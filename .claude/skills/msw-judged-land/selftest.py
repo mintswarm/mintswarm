@@ -258,7 +258,12 @@ def test_plan(tmp: Path):
     import hashlib
 
     question = "Which store keeps the keys?"
+    long_ = "Which store keeps the keys " + "and which of the rotation schedules applies to each of them " * 4 + "?"
     keeper, bee, cutover = "keeper-app[bot]", "bee-app[bot]", "2026-12-01T00:00:00Z"
+    written = {
+        "plan": [{"kind": "must_decide", "question": question}, {"kind": "must_decide", "question": long_}],
+        "analysis": [{"kind": "recommended", "question": question}],
+    }
 
     def case(
         name,
@@ -270,10 +275,15 @@ def test_plan(tmp: Path):
         sha=None,
         base=BASE,
         reasons=None,
+        records=written,
     ):
         text = plan_text() if text is None else text
         plan = write(tmp, "plan.md", text)
         analysis = write(tmp, "analysis.md", "# Analysis\n")
+        for what in ("plan", "analysis"):
+            (tmp / f"{what}.result.json").unlink(missing_ok=True)
+            if records is not None and what in records:
+                write(tmp, f"{what}.result.json", {"questions": records[what]})
         digest = sha or hashlib.sha256(text.encode()).hexdigest()
         rec = {
             "tool": P.PLAN_TOOL,
@@ -335,6 +345,46 @@ def test_plan(tmp: Path):
     )
     case("an unanswered analysis question refuses", "unanswered-question", hits=blocking, reasons=in_analysis)
     case("no question in the reasons refuses", "unanswered-question", hits=blocking, reasons={"blocking-questions": []})
+    cut = " ".join(long_.split())[:200]
+    long_asked = {"blocking-questions": [f"plan: blocking question (must_decide): {cut}"]}
+    long_record = f"<!-- mintswarm: steer -->\n**Q&A record**\n\n| {long_} | a | **a** |\n"
+    case(
+        "a question over 200 characters answered in full passes",
+        hits=blocking,
+        reasons=long_asked,
+        comments=[qa(keeper, long_record)],
+    )
+    case(
+        "a question over 200 characters answered only as the floor cut it refuses",
+        "unanswered-question",
+        hits=blocking,
+        reasons=long_asked,
+        comments=[qa(keeper, long_record.replace(long_, cut))],
+    )
+    case(
+        "a reason no question of its document gives refuses",
+        "unanswered-question",
+        hits=blocking,
+        reasons={"blocking-questions": ["plan: blocking question (recommended): Which store keeps the keys?"]},
+        comments=[qa(keeper, record)],
+    )
+    if os.environ.get("MSW_RUST_BIN"):
+        fronted = (
+            plan_text()
+            .replace(
+                "questions: []\n",
+                "questions:\n  - {id: q1, kind: must_decide, question: " + question + ", why: x, shape: open}\n",
+            )
+            .replace("status: complete", "status: needs_input")
+        )
+        case(
+            "without a record the question comes from the frontmatter",
+            hits=blocking,
+            text=fronted,
+            reasons=asked,
+            comments=[qa(keeper, record)],
+            records=None,
+        )
     unusable = {"blocking-questions": ["plan: the frontmatter is not usable"]}
     case(
         "an unusable frontmatter reason refuses",
