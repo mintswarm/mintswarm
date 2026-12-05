@@ -168,7 +168,7 @@ The envelope is what the runner reads. It is the `envelope` key of the frontmatt
 - In the body after the frontmatter, the first non-blank line is the `# ` title.
 - Lines are split at LF (`\n`) only, as the savers split a reply, and trailing CR, space and tab characters are removed from each line before the next rule is matched: no line starts with `Risk:`; there is no risk level.
 - When the diff, a kept round or another input holds a line starting with `Risk:`, as a stage template does, paraphrase it; never quote it at column 0.
-- A document whose frontmatter does not read as an `landing` frontmatter (`artefact: landing`, by the savers' rules), or that breaks any rule above, is unusable, and the landing decision treats it as `human`, which is safe.
+- A document whose frontmatter does not read as a `landing` frontmatter (`artefact: landing`, by the savers' rules), or that breaks any rule above, is unusable, and the landing decision treats it as `human`, which is safe.
 
 Write the document this way too; no reader checks these, and breaking them does not make the document unusable:
 
