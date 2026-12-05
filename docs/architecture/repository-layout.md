@@ -121,7 +121,8 @@ mintswarm/
 │   │   ├── repository-layout.md  # where each thing goes
 │   │   ├── runner-protocol.md    # runner ⇄ plane protocol
 │   │   ├── runner-registry.md    # registered runners and tokens
-│   │   └── tenets.md             # selecting and rendering tenets
+│   │   ├── tenets.md             # selecting and rendering tenets
+│   │   └── tracker-corpus.md     # the runner's tracker corpus
 │   ├── conventions/        # Rust, TypeScript and React conventions
 │   └── guides/             # user-facing setup and usage guides
 │

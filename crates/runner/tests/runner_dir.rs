@@ -226,6 +226,50 @@ fn join_refuses_foreign_files() {
     assert_eq!(mode_of(&dir), 0o755);
 }
 
+/// Make the corpus's files and its `models` directory in `dir`.
+fn make_corpus_entries(dir: &Path) {
+    for name in [
+        "corpus.sqlite",
+        "corpus.sqlite-wal",
+        "corpus.sqlite-shm",
+        "corpus.lock",
+    ] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+    std::fs::create_dir(dir.join("models")).unwrap();
+}
+
+#[test]
+fn join_accepts_a_directory_of_corpus_entries() {
+    let (_tmp, dir) = runner_dir_with_mode(0o700);
+    make_corpus_entries(&dir);
+    claim(&dir).unwrap();
+    assert!(dir.join(runner_dir::RUNNER_YAML).is_file());
+}
+
+#[test]
+fn join_refuses_foreign_files_beside_corpus_entries() {
+    let (_tmp, dir) = runner_dir_with_mode(0o700);
+    make_corpus_entries(&dir);
+    std::fs::write(dir.join("corpus.sqlite-journal"), b"").unwrap();
+    std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
+    let before = snapshot(&dir);
+    let err = claim(&dir).unwrap_err();
+    match &err {
+        RunnerDirError::ForeignFiles(names) => {
+            assert_eq!(
+                names,
+                &[
+                    PathBuf::from("corpus.sqlite-journal"),
+                    PathBuf::from("notes.txt")
+                ]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(snapshot(&dir), before);
+}
+
 #[test]
 fn join_accepts_a_directory_of_store_files() {
     let (_tmp, dir) = runner_dir_with_mode(0o700);

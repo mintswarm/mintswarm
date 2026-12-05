@@ -1,0 +1,447 @@
+//! The corpus files, the writer's lock and the schema, design #848 §6.1 and §6.2.
+//!
+//! A [`CorpusWriter`] holds an exclusive `flock` on `corpus.lock` for as long as it lives and
+//! owns the one read-write connection to `corpus.sqlite`, which runs in write-ahead logging
+//! mode. A [`CorpusReader`] opens the file read-only, never takes the lock, and sees the last
+//! committed change. The file records its source kind and schema version in `meta`; a writer
+//! asked for another kind or finding another version rebuilds the file empty, never merges.
+//!
+//! The vector table, the embeddings cache and `meta.model` are not part of this schema yet.
+
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use mintswarm_domain::ids::{IssueNumber, TrackerKey};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use rustix::fs::FlockOperation;
+use rustix::io::Errno;
+
+use super::apply::{Applied, Change, apply_in};
+use super::lexical::{Filters, LexicalHit, lexical};
+use super::{CORPUS_FILE, LOCK_FILE};
+
+/// The version of the schema below. A file of another version is rebuilt by a writer and
+/// refused by a reader.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// The mode `corpus.lock` is created with.
+const LOCK_MODE: u32 = 0o600;
+
+/// How long a connection waits for another connection's lock on the database.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The schema, every table `STRICT`. `chunks_fts` indexes `chunks.text` as external content,
+/// kept in step by the three triggers; `chunk_id` is never reused.
+const SCHEMA: &str = "
+CREATE TABLE meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    source TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    trackers TEXT,
+    full_pass_at TEXT,
+    schema_version INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE items (
+    tracker_key TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    type TEXT,
+    state TEXT NOT NULL,
+    title TEXT NOT NULL,
+    milestone TEXT,
+    labels TEXT NOT NULL,
+    author_trusted INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    first_seq INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    deleted INTEGER NOT NULL,
+    PRIMARY KEY (tracker_key, number)
+) STRICT;
+
+CREATE TABLE edges (
+    tracker_key TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    target_tracker TEXT NOT NULL,
+    target_number INTEGER NOT NULL,
+    PRIMARY KEY (tracker_key, number, kind, target_tracker, target_number)
+) STRICT;
+
+CREATE TABLE documents (
+    tracker_key TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    part TEXT NOT NULL,
+    text_sha256 TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    deleted INTEGER NOT NULL,
+    PRIMARY KEY (tracker_key, number, part)
+) STRICT;
+
+CREATE TABLE chunks (
+    chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tracker_key TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    part TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    text_sha256 TEXT NOT NULL,
+    type TEXT,
+    state TEXT NOT NULL,
+    role TEXT NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX chunks_document ON chunks (tracker_key, number, part, ordinal);
+
+CREATE VIRTUAL TABLE chunks_fts USING fts5(text, content = 'chunks', content_rowid = 'chunk_id');
+
+CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts (rowid, text) VALUES (new.chunk_id, new.text);
+END;
+
+CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts (chunks_fts, rowid, text) VALUES ('delete', old.chunk_id, old.text);
+END;
+
+CREATE TRIGGER chunks_au AFTER UPDATE OF text ON chunks BEGIN
+    INSERT INTO chunks_fts (chunks_fts, rowid, text) VALUES ('delete', old.chunk_id, old.text);
+    INSERT INTO chunks_fts (rowid, text) VALUES (new.chunk_id, new.text);
+END;
+
+CREATE TABLE authors (
+    tracker_key TEXT NOT NULL,
+    login TEXT NOT NULL,
+    trusted INTEGER NOT NULL,
+    read_at TEXT NOT NULL,
+    PRIMARY KEY (tracker_key, login)
+) STRICT;
+";
+
+/// The kind of corpus source a file was filled from. The two sequence spaces differ, so a file
+/// is only ever filled from one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SourceKind {
+    /// The GitHub source, with local sequence numbers.
+    GitHub,
+    /// The plane feed, with the plane's own sequence numbers.
+    Plane,
+}
+
+impl SourceKind {
+    /// The kind's name, as `meta.source` records it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SourceKind::GitHub => "github",
+            SourceKind::Plane => "plane",
+        }
+    }
+}
+
+impl std::fmt::Display for SourceKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What went wrong with the corpus.
+#[derive(Debug, thiserror::Error)]
+pub enum CorpusError {
+    /// A file operation failed. The text is `context` alone; the underlying error is only the
+    /// `source()`.
+    #[error("{context}")]
+    Io {
+        /// What was being done.
+        context: String,
+        /// The underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A database operation failed. The text is `context` alone; the underlying error is only
+    /// the `source()`.
+    #[error("{context}")]
+    Sqlite {
+        /// What was being done.
+        context: String,
+        /// The underlying error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// Another writer, in this process or another, holds `corpus.lock`.
+    #[error("the corpus lock {path} is held by another writer")]
+    Locked {
+        /// The lock file.
+        path: PathBuf,
+    },
+    /// The database stays in another journal mode when write-ahead logging is asked for.
+    #[error("the corpus uses journal mode `{0}`, not write-ahead logging")]
+    JournalMode(String),
+    /// A reader found no corpus file: nothing has been written yet.
+    #[error("there is no corpus at {path}")]
+    Missing {
+        /// The corpus file.
+        path: PathBuf,
+    },
+    /// A reader found a file of another schema version, 0 when it has no `meta`.
+    #[error("the corpus has schema version {found}, not {expected}")]
+    SchemaMismatch {
+        /// The file's version.
+        found: i64,
+        /// This runner's version, [`SCHEMA_VERSION`].
+        expected: i64,
+    },
+    /// A change whose sequence number is not above the last one applied.
+    #[error("change {seq} is not after the last applied change {applied}")]
+    Stale {
+        /// The change's sequence number.
+        seq: i64,
+        /// `meta.seq`.
+        applied: i64,
+    },
+    /// A document of an item that has no row yet, or whose row is marked deleted: a source sends
+    /// the item's fields first.
+    #[error("item {tracker_key}#{} is not in the corpus", .number.0)]
+    UnknownItem {
+        /// The item's tracker.
+        tracker_key: TrackerKey,
+        /// The item's number.
+        number: IssueNumber,
+    },
+    /// A value the corpus cannot store or read: a number above `i64::MAX`, or a stored tracker
+    /// key that is not one.
+    #[error("unknown value `{value}` in {column}")]
+    Value {
+        /// The table and column, as `table.column`.
+        column: &'static str,
+        /// The value found.
+        value: String,
+    },
+}
+
+/// Map an IO error to [`CorpusError::Io`] with `what` and `path` as the context.
+fn io(path: &Path, what: &str) -> impl FnOnce(std::io::Error) -> CorpusError {
+    let context = format!("{what} {}", path.display());
+    move |source| CorpusError::Io { context, source }
+}
+
+/// Map a database error to [`CorpusError::Sqlite`] with `context`.
+pub(crate) fn sql(context: &str) -> impl FnOnce(rusqlite::Error) -> CorpusError {
+    let context = context.to_owned();
+    move |source| CorpusError::Sqlite { context, source }
+}
+
+/// The corpus's one writer: it holds `corpus.lock` and the read-write connection while it
+/// lives.
+#[derive(Debug)]
+pub struct CorpusWriter {
+    /// The connection, dropped before the lock.
+    conn: Connection,
+    /// The locked `corpus.lock`; closing it releases the lock.
+    _lock: File,
+}
+
+impl CorpusWriter {
+    /// Open the corpus in `dir` to write it from a source of `source` kind.
+    ///
+    /// It takes `corpus.lock` without waiting, and fails with [`CorpusError::Locked`] when
+    /// another writer holds it; it never touches the runner store's lock. It creates
+    /// `corpus.sqlite` when absent, in write-ahead logging mode, and in one transaction creates
+    /// the schema, or rebuilds the file empty when `meta.source` is not `source` or
+    /// `meta.schema_version` is not [`SCHEMA_VERSION`].
+    pub fn open(dir: &Path, source: SourceKind) -> Result<CorpusWriter, CorpusError> {
+        let lock = take_lock(dir)?;
+        let path = dir.join(CORPUS_FILE);
+        let mut conn = Connection::open(&path).map_err(sql("cannot open the corpus"))?;
+        let journal_mode = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(sql("cannot set the corpus journal mode"))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(CorpusError::JournalMode(journal_mode));
+        }
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .map_err(sql("cannot set the corpus busy timeout"))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql("cannot begin the corpus schema check"))?;
+        ensure_schema(&tx, source)?;
+        tx.commit()
+            .map_err(sql("cannot commit the corpus schema"))?;
+        Ok(CorpusWriter { conn, _lock: lock })
+    }
+
+    /// The last applied change, `meta.seq`; 0 for an empty corpus.
+    pub fn seq(&self) -> Result<i64, CorpusError> {
+        read_seq(&self.conn)
+    }
+
+    /// Apply `change` in one transaction with the advance of `meta.seq`: either all of it is
+    /// committed or nothing is. It returns the chunks it removed and added.
+    pub fn apply(&mut self, change: &Change) -> Result<Applied, CorpusError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql("cannot begin a corpus change"))?;
+        let applied = apply_in(&tx, change)?;
+        tx.commit().map_err(sql("cannot commit a corpus change"))?;
+        Ok(applied)
+    }
+
+    /// The lexical query of §6.5 over the corpus as committed.
+    pub fn lexical(&self, query: &str, filters: &Filters) -> Result<Vec<LexicalHit>, CorpusError> {
+        lexical(&self.conn, query, filters)
+    }
+}
+
+/// A read-only view of the corpus, opened without the lock: each query sees the last committed
+/// change.
+#[derive(Debug)]
+pub struct CorpusReader {
+    conn: Connection,
+}
+
+impl CorpusReader {
+    /// Open the corpus in `dir` read-only, without `corpus.lock`.
+    ///
+    /// It fails with [`CorpusError::Missing`] when there is no `corpus.sqlite`, and with
+    /// [`CorpusError::SchemaMismatch`] when its schema version is not [`SCHEMA_VERSION`].
+    pub fn open(dir: &Path) -> Result<CorpusReader, CorpusError> {
+        let path = dir.join(CORPUS_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CorpusError::Missing { path });
+            }
+            Err(err) => return Err(io(&path, "cannot read")(err)),
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(sql("cannot open the corpus"))?;
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .map_err(sql("cannot set the corpus busy timeout"))?;
+        let found = read_meta(&conn)?.map_or(0, |(_, version)| version);
+        if found != SCHEMA_VERSION {
+            return Err(CorpusError::SchemaMismatch {
+                found,
+                expected: SCHEMA_VERSION,
+            });
+        }
+        Ok(CorpusReader { conn })
+    }
+
+    /// The last committed change, `meta.seq`.
+    pub fn seq(&self) -> Result<i64, CorpusError> {
+        read_seq(&self.conn)
+    }
+
+    /// The lexical query of §6.5.
+    pub fn lexical(&self, query: &str, filters: &Filters) -> Result<Vec<LexicalHit>, CorpusError> {
+        lexical(&self.conn, query, filters)
+    }
+}
+
+/// Take `dir`'s `corpus.lock` without waiting, creating it with mode 0600.
+fn take_lock(dir: &Path) -> Result<File, CorpusError> {
+    let path = dir.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(LOCK_MODE)
+        .open(&path)
+        .map_err(io(&path, "cannot open the corpus lock"))?;
+    match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(errno) if errno == Errno::WOULDBLOCK => Err(CorpusError::Locked { path }),
+        Err(errno) => Err(io(&path, "cannot lock")(errno.into())),
+    }
+}
+
+/// `meta`'s source and schema version, or `None` when the file has no `meta` table or row.
+fn read_meta(conn: &Connection) -> Result<Option<(String, i64)>, CorpusError> {
+    let has_meta = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'meta'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(sql("cannot read the corpus schema"))?;
+    if has_meta == 0 {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT source, schema_version FROM meta WHERE id = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(sql("cannot read the corpus meta"))
+}
+
+/// `meta.seq`.
+fn read_seq(conn: &Connection) -> Result<i64, CorpusError> {
+    conn.query_row("SELECT seq FROM meta WHERE id = 1", [], |row| row.get(0))
+        .map_err(sql("cannot read the corpus sequence number"))
+}
+
+/// Leave the schema as it is when `meta` records `source` and [`SCHEMA_VERSION`]; otherwise
+/// drop every table and create the schema with `meta.seq` 0.
+fn ensure_schema(tx: &Transaction<'_>, source: SourceKind) -> Result<(), CorpusError> {
+    if let Some((found, version)) = read_meta(tx)?
+        && found == source.as_str()
+        && version == SCHEMA_VERSION
+    {
+        return Ok(());
+    }
+    drop_all(tx)?;
+    tx.execute_batch(SCHEMA)
+        .map_err(sql("cannot create the corpus schema"))?;
+    tx.execute(
+        "INSERT INTO meta (id, source, seq, schema_version) VALUES (1, ?1, 0, ?2)",
+        (source.as_str(), SCHEMA_VERSION),
+    )
+    .map_err(sql("cannot write the corpus meta"))?;
+    Ok(())
+}
+
+/// Drop every table: the virtual tables first, which take their shadow tables with them, then
+/// the rest but SQLite's own. Indexes and triggers go with their tables.
+fn drop_all(tx: &Transaction<'_>) -> Result<(), CorpusError> {
+    let names = |query: &str| -> Result<Vec<String>, CorpusError> {
+        let mut statement = tx
+            .prepare(query)
+            .map_err(sql("cannot list the corpus tables"))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql("cannot list the corpus tables"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(sql("cannot list the corpus tables"))
+    };
+    let virtual_tables = names(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' \
+         AND sql LIKE 'CREATE VIRTUAL TABLE%'",
+    )?;
+    for name in virtual_tables {
+        drop_table(tx, &name)?;
+    }
+    let tables = names(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' \
+         AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
+    )?;
+    for name in tables {
+        drop_table(tx, &name)?;
+    }
+    Ok(())
+}
+
+/// Drop the table `name`, quoted as an identifier.
+fn drop_table(tx: &Transaction<'_>, name: &str) -> Result<(), CorpusError> {
+    let quoted = name.replace('"', "\"\"");
+    tx.execute_batch(&format!("DROP TABLE IF EXISTS \"{quoted}\""))
+        .map_err(sql("cannot drop a corpus table"))
+}

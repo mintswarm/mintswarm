@@ -1,4 +1,36 @@
-//! The tracker corpus on the runner: for now, [`embed`], the embedding facade that turns corpus
-//! chunks and search queries into vectors.
+//! The runner's tracker corpus, design #848 §6: the one corpus of the runner's one project,
+//! kept at the top of the runner directory.
+//!
+//! - [`embed`]: the embedding facade that turns corpus chunks and search queries into vectors,
+//!   and its local bge-small backend;
+//! - [`store`]: the files, the writer's lock, the schema, the locked [`store::CorpusWriter`]
+//!   and the lock-free read-only [`store::CorpusReader`] (§6.1, §6.2);
+//! - [`apply`]: the changes a corpus source gives, each applied in one transaction with the
+//!   advance of `meta.seq` (§6.2, §7);
+//! - [`lexical`]: the FTS5 half of search (§6.5);
+//! - [`OWNED_ENTRIES`]: the top-level names the corpus may hold in a runner directory, which
+//!   [`crate::runner_dir::is_owned`] accepts. The runner store neither creates nor opens them.
 
+pub mod apply;
 pub mod embed;
+pub mod lexical;
+pub mod store;
+
+/// The corpus database, at the top of the runner directory.
+pub const CORPUS_FILE: &str = "corpus.sqlite";
+
+/// The lock a corpus writer holds, never the runner store's own `lock`.
+pub const LOCK_FILE: &str = "corpus.lock";
+
+/// The directory of the embedding model files.
+pub const MODELS_DIR: &str = "models";
+
+/// Every top-level entry the corpus may hold in a runner directory: the database with SQLite's
+/// write-ahead log and shared memory files, the writer's lock and the model files.
+pub const OWNED_ENTRIES: [&str; 5] = [
+    CORPUS_FILE,
+    "corpus.sqlite-wal",
+    "corpus.sqlite-shm",
+    LOCK_FILE,
+    MODELS_DIR,
+];
