@@ -20,11 +20,12 @@
 //!
 //! [`Renderers`] maps a data key to the function that renders it; [`render`] uses the built-in
 //! table, and [`render_with`] any table, so a renderer added here needs no change in a caller
-//! that passes the key through. The built-in keys are `envelope`, rendered by [`envelope`], and
-//! `questions`, rendered by [`questions`].
+//! that passes the key through. The built-in keys are `envelope`, rendered by [`envelope`],
+//! `questions`, rendered by [`questions`], and `related`, rendered by [`related`].
 
 pub mod envelope;
 pub mod questions;
+pub mod related;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -151,6 +152,9 @@ pub enum RenderError {
     /// The document carries no envelope: it is neither an assessment nor a landing document, or
     /// a reply that left it out.
     NoEnvelope,
+    /// The document's kind carries no related list: it is not an analysis, a design, a plan or
+    /// a decomposition.
+    NoRelated,
 }
 
 impl fmt::Display for RenderError {
@@ -163,6 +167,7 @@ impl fmt::Display for RenderError {
             ),
             Self::Question { id, rule } => write!(f, "question {id:?} cannot be rendered: {rule}"),
             Self::NoEnvelope => f.write_str("the document carries no envelope"),
+            Self::NoRelated => f.write_str("the document's kind carries no related list"),
         }
     }
 }
@@ -179,13 +184,14 @@ pub struct Renderers {
 }
 
 impl Default for Renderers {
-    /// The built-in renderers: `envelope` and `questions`.
+    /// The built-in renderers: `envelope`, `questions` and `related`.
     fn default() -> Self {
         Self {
             by_key: BTreeMap::new(),
         }
         .with("envelope", envelope::render)
         .with("questions", questions::render)
+        .with("related", related::render)
     }
 }
 

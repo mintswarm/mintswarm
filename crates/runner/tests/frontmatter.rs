@@ -1,7 +1,8 @@
 //! `mintswarm-runner tool frontmatter`, run as the built binary on documents written to a
 //! temporary directory, with that directory as its working directory: `show` against the YAML
 //! parsed independently, the refusals that exit 2 with one stderr line and an empty stdout,
-//! `render --key questions`, an unknown key and the usage; and, in process, a renderer added to
+//! `render --key questions`, `render --key related` with rows and with an empty list, `related` on
+//! a kind that carries none, an unknown key and the usage; and, in process, a renderer added to
 //! the table reached through the tool's arguments.
 
 use std::ffi::OsString;
@@ -151,7 +152,63 @@ fn an_unknown_key_is_refused() {
     dir.write("plan.md", PLAN.as_bytes());
     let output = dir.run(&["render", "plan.md", "--key", "nothing"]);
     assert_refused(&output, "unknown key");
-    assert!(stderr(&output).contains("questions"));
+    let stderr = stderr(&output);
+    for key in ["envelope", "questions", "related"] {
+        assert!(stderr.contains(key), "{key}: {stderr}");
+    }
+}
+
+/// A plan with `related` set to `list`, a YAML flow or block value.
+fn related_plan(list: &str) -> String {
+    format!("---\nstatus: complete\nartefact: plan\nreason: ''\nrelated: {list}\n---\n# Plan\n")
+}
+
+#[test]
+fn render_related_prints_the_table() {
+    let dir = Dir::new();
+    dir.write(
+        "plan.md",
+        related_plan(
+            "\n  - { item: '#12', relation: depends_on, evidence: It needs the store. }\n  \
+             - { item: 'acme/tools#3', relation: supersedes, evidence: It replaces the reader. }",
+        )
+        .as_bytes(),
+    );
+    let output = dir.run(&["render", "plan.md", "--key", "related"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "## Related\n\
+         \n\
+         | Item | Relation | Evidence |\n\
+         | --- | --- | --- |\n\
+         | #12 | depends_on | It needs the store. |\n\
+         | acme/tools#3 | supersedes | It replaces the reader. |\n"
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn render_related_prints_none_for_an_empty_list() {
+    let dir = Dir::new();
+    dir.write("plan.md", related_plan("[]").as_bytes());
+    let output = dir.run(&["render", "plan.md", "--key", "related"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "## Related\n\nNone.\n");
+}
+
+#[test]
+fn related_on_a_review_is_refused() {
+    let dir = Dir::new();
+    dir.write(
+        "review.md",
+        b"---\nstatus: complete\nartefact: review\nreason: ''\nrelated: []\n---\n",
+    );
+    assert_refused(&dir.run(&["show", "review.md"]), "show");
+    assert_refused(
+        &dir.run(&["render", "review.md", "--key", "related"]),
+        "render",
+    );
 }
 
 #[test]
