@@ -19,8 +19,15 @@
 # unusable. A PR from a mintswarm-glossary/*
 # branch runs none of the gates: its matrix is one entry, no gates: glossary PR, whose job skips
 # every step and succeeds, since an empty matrix would fail the workflow. glossary.yml checks such
-# a PR instead. The gates job succeeds only when the matrix job and every gate job succeeded: it is
-# the one check that stands for the whole run.
+# a PR instead. Every build of mintswarm-runner links onnxruntime statically from build/ort, and
+# its tests read the pinned bge-small files in build/models: the embed-assets job restores both
+# from one Actions cache entry through the embed-assets action, keyed on the pins, and on a miss
+# fetches them with the pinned, hash-checked xtask tasks and saves the entry. Each gate job needs
+# it, and one whose command runs cargo restores the entry before its gate (fetching only if its own
+# restore misses); on the cached-runner chain, a merge base that links onnxruntime gets its own
+# build/ort the same way before its runner build, without saving. The gates job succeeds only when
+# the matrix job, the embed-assets job and every gate job succeeded: it is the one check that
+# stands for the whole run.
 name: gates
 
 on:
@@ -38,6 +45,22 @@ env:
   YQ_VERSION: v4.45.1
 
 jobs:
+  embed-assets:
+    name: embed-assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Checks the entry exists and, on a miss, fetches and saves it for the gate jobs.
+      - name: Embedding assets
+        uses: ./.github/actions/embed-assets
+        with:
+          models: "true"
+          save: "true"
+          lookup-only: "true"
+
   matrix:
     name: gates-matrix
     runs-on: ubuntu-latest
@@ -135,9 +158,18 @@ jobs:
           rustup toolchain install
           rustc --version
           cargo --version
+      - name: Onnxruntime of the merge base on a cache miss
+        id: ort
+        if: ${{ steps.route.outputs.selector == 'runner' && steps.key.outcome == 'success' && steps.restore.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: ./.github/actions/embed-assets
+        with:
+          tree: ${{ steps.route.outputs.worktree }}
+          target-dir: ${{ github.workspace }}/build/runner-at-base/target
       - name: Build the runner at the merge base on a cache miss
         id: build
-        if: ${{ steps.route.outputs.selector == 'runner' && steps.key.outcome == 'success' && steps.restore.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.restore.outputs.cache-hit != 'true' }}
+        if: ${{ steps.route.outputs.selector == 'runner' && steps.key.outcome == 'success' && steps.restore.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.restore.outputs.cache-hit != 'true' && steps.ort.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 15
         working-directory: ${{ steps.route.outputs.worktree }}
@@ -162,6 +194,7 @@ jobs:
           KEY: ${{ steps.key.outcome }}
           RESTORE: ${{ steps.restore.outcome }}
           TOOLCHAIN: ${{ steps.toolchain.outcome }}
+          ORT: ${{ steps.ort.outcome }}
           BUILD: ${{ steps.build.outcome }}
           HIT: ${{ steps.restore.outputs.cache-hit }}
           RUNNER_PATH: ${{ steps.key.outputs.path }}
@@ -204,6 +237,8 @@ jobs:
                 cause="the cache restore failed"
               elif [ "$TOOLCHAIN" != success ]; then
                 cause="the merge base's toolchain could not be installed in 5 minutes"
+              elif [ "$HIT" != true ] && [ "$ORT" != success ]; then
+                cause="the merge base's onnxruntime could not be prepared"
               elif [ "$HIT" != true ] && [ "$BUILD" != success ]; then
                 cause="the runner build failed or exceeded 15 minutes"
               else
@@ -300,7 +335,7 @@ jobs:
 
   gate:
     name: ${{ matrix.name }}
-    needs: matrix
+    needs: [matrix, embed-assets]
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.minutes }}
     strategy:
@@ -363,6 +398,11 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           package_json_file: web/package.json
+      - name: Embedding assets
+        if: ${{ !matrix.skip && contains(matrix.command, 'cargo') }}
+        uses: ./.github/actions/embed-assets
+        with:
+          models: "true"
       - name: Run the gate
         if: ${{ !matrix.skip }}
         env:
@@ -380,16 +420,17 @@ jobs:
 
   gates:
     name: gates
-    needs: [matrix, gate]
+    needs: [embed-assets, matrix, gate]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Every selected gate passed
         env:
+          EMBED: ${{ needs.embed-assets.result }}
           MATRIX: ${{ needs.matrix.result }}
           GATE: ${{ needs.gate.result }}
         run: |
           set -euo pipefail
-          printf 'gates-matrix: %s, gates: %s\n' "$MATRIX" "$GATE"
-          [ "$MATRIX" = success ] && [ "$GATE" = success ]
+          printf 'embed-assets: %s, gates-matrix: %s, gates: %s\n' "$EMBED" "$MATRIX" "$GATE"
+          [ "$EMBED" = success ] && [ "$MATRIX" = success ] && [ "$GATE" = success ]

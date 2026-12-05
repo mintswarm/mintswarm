@@ -5,10 +5,12 @@
 # base's sources. The key and the binary's path come from the runner-key action, which the gates
 # workflow uses too, so both compute the same key for a commit. On a push to master and on the
 # daily schedule the job looks the key up for the pushed commit and, on a miss, builds the runner
-# there and saves it. Caches saved on master are readable from every PR; no PR run saves one. A
-# failure here shows as a failed runner-cache run and never touches the gates workflow, whose PRs
-# then build the runner themselves on a miss. GitHub pauses scheduled workflows in a public
-# repository after 60 days without activity; re-enable this one from the Actions tab.
+# there and saves it. The build links onnxruntime statically from build/ort, which the embed-assets
+# action restores, or fetches with the pinned xtask task and saves, before it. Caches saved on
+# master are readable from every PR; no PR run saves one. A failure here shows as a failed
+# runner-cache run and never touches the gates workflow, whose PRs then build the runner
+# themselves on a miss. GitHub pauses scheduled workflows in a public repository after 60 days
+# without activity; re-enable this one from the Actions tab.
 name: runner-cache
 
 on:
@@ -54,6 +56,11 @@ jobs:
           rustup toolchain install
           rustc --version
           cargo --version
+      - name: Onnxruntime for the build
+        if: ${{ steps.lookup.outputs.cache-hit != 'true' }}
+        uses: ./.github/actions/embed-assets
+        with:
+          save: "true"
       - name: Build mintswarm-runner
         if: ${{ steps.lookup.outputs.cache-hit != 'true' }}
         env:
