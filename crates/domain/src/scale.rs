@@ -1,11 +1,14 @@
 //! Canonical ordinal scales and the size scale, design §4.1 and §5.
 //!
 //! A scale is a fixed, ordered list of values. A tracker field maps onto one through a
-//! [`FieldMap`](crate::field::FieldMap); nothing here is specific to sizes.
+//! [`FieldMap`](crate::field::FieldMap). [`SizeJudgement`] is a stage's judged size with its
+//! reasons, as an analysis's frontmatter holds it under `size`.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+use crate::question::null_as_default;
 
 /// A canonical ordinal scale: a fixed list of values in ascending order.
 pub trait Scale: Copy + Ord + 'static {
@@ -85,6 +88,43 @@ impl Scale for Size {
 impl fmt::Display for Size {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+/// The fewest reasons a [`SizeJudgement`] gives.
+pub const MIN_SIZE_REASONS: usize = 1;
+
+/// The most reasons a [`SizeJudgement`] gives.
+pub const MAX_SIZE_REASONS: usize = 3;
+
+/// A judged size with its reasons: the proto `SizeJudgement`.
+///
+/// `value` reads only as a [`Size`] name, as written; `reasons` may be absent or `null`, which
+/// reads as an empty list, and [`SizeJudgement::problem`] then refuses it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeJudgement {
+    /// The size.
+    pub value: Size,
+    /// The reasons, each on one line.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub reasons: Vec<String>,
+}
+
+impl SizeJudgement {
+    /// Why the judgement is unusable: fewer than [`MIN_SIZE_REASONS`] or more than
+    /// [`MAX_SIZE_REASONS`] reasons, or a blank one; `None` when it is usable.
+    pub fn problem(&self) -> Option<String> {
+        let count = self.reasons.len();
+        if !(MIN_SIZE_REASONS..=MAX_SIZE_REASONS).contains(&count) {
+            return Some(format!(
+                "a size needs {MIN_SIZE_REASONS} to {MAX_SIZE_REASONS} reasons, not {count}"
+            ));
+        }
+        self.reasons
+            .iter()
+            .position(|reason| reason.trim().is_empty())
+            .map(|index| format!("size reason {} is blank", index + 1))
     }
 }
 
@@ -184,7 +224,52 @@ impl<S: Scale> fmt::Display for ScaleRange<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Scale, ScaleRange, ScaleRangeError, Size};
+    use serde_json::json;
+
+    use super::{Scale, ScaleRange, ScaleRangeError, Size, SizeJudgement};
+
+    fn judgement(value: serde_json::Value) -> Result<SizeJudgement, serde_json::Error> {
+        serde_json::from_value(value)
+    }
+
+    #[test]
+    fn a_size_judgement_reads_each_size_as_written() {
+        for size in Size::ALL {
+            let read = judgement(json!({ "value": size.name(), "reasons": ["One."] }))
+                .expect("the judgement reads");
+            assert_eq!(read.value, *size);
+            assert_eq!(read.problem(), None);
+        }
+        for name in ["xl", "Xl", "XXL", "5XL", ""] {
+            assert!(
+                judgement(json!({ "value": name, "reasons": ["One."] })).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_size_judgement_needs_one_to_three_reasons() {
+        for reasons in [json!(null), json!([]), json!(["a", "b", "c", "d"])] {
+            let read = judgement(json!({ "value": "M", "reasons": reasons }))
+                .expect("the judgement reads");
+            assert!(read.problem().is_some(), "{reasons}");
+        }
+        let absent = judgement(json!({ "value": "M" })).expect("absent reasons read");
+        assert!(absent.reasons.is_empty() && absent.problem().is_some());
+        let blank = judgement(json!({ "value": "M", "reasons": ["One.", " "] }))
+            .expect("the judgement reads");
+        assert_eq!(blank.problem().as_deref(), Some("size reason 2 is blank"));
+        let three = judgement(json!({ "value": "M", "reasons": ["a", "b", "c"] }))
+            .expect("the judgement reads");
+        assert_eq!(three.problem(), None);
+    }
+
+    #[test]
+    fn a_size_judgement_without_a_value_or_with_another_key_is_refused() {
+        assert!(judgement(json!({ "reasons": ["One."] })).is_err());
+        assert!(judgement(json!({ "value": "M", "reasons": ["One."], "note": "x" })).is_err());
+    }
 
     #[test]
     fn range_parses_spans_and_single_values() {

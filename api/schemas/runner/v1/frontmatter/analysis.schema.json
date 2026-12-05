@@ -216,6 +216,78 @@
         "null"
       ]
     },
+    "short_title": {
+      "pattern": "^[^\r\n]*$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "size": {
+      "additionalProperties": false,
+      "properties": {
+        "reasons": {
+          "items": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "value": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "split": {
+      "additionalProperties": false,
+      "properties": {
+        "components": {
+          "items": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "finding": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        },
+        "proposed": {
+          "type": "boolean"
+        },
+        "reason": {
+          "enum": [
+            "components",
+            "other",
+            "none"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "finding",
+        "proposed",
+        "reason"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "status": {
       "enum": [
         "complete",

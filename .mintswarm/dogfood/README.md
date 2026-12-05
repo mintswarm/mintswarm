@@ -92,7 +92,7 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 | `mint-token.sh token` | `mintswarm-server token` (#1092), with the key source moving to #246 | yes |
 | `mint-token.sh jwt` | retired under #246, with `key-store.sh` and the shell key-store checks that call it (`selftest.sh`, `linux/check.sh`) | no |
 | `msw-state.py set`, `short-title set` | `mintswarm-runner tool field` (#942, landed in #1059) | yes |
-| `msw-state.py get`, `short-title read\|get\|name` | #885's frontmatter reader and the runner tools of #839 | no |
+| `msw-state.py get`, `short-title read\|get\|name` | the runner tools of #839; `short-title read` already reads the analysis's `short_title` through #885's frontmatter reader, `mintswarm-runner tool frontmatter show` | no |
 | `msw-state.py verdict set\|get`, `fields resolve` | #1097 (verdicts, after #900's mapping) | no |
 | `push.sh` | `mintswarm-runner tool push` (#940, landed in #1057) | yes |
 | `README.md` | not a plane stand-in: documentation | — |

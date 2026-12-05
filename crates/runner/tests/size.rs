@@ -1,7 +1,7 @@
 //! `mintswarm-runner tool size`, run as the built binary on documents written inline to a
-//! temporary directory, with that directory as its working directory: the stated size of an
-//! analysis, the unusable sections, a plan's size against its lines floor, and the refusals that
-//! exit 2 with one stderr line and an empty stdout.
+//! temporary directory, with that directory as its working directory: the size an analysis's
+//! frontmatter holds, the frontmatters that hold no usable size, a plan's size against its lines
+//! floor, and the refusals that exit 2 with one stderr line and an empty stdout.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -12,11 +12,21 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 
-/// An analysis whose `## Size` section is `size`, after `## Split`.
-fn analysis(size: &str) -> String {
+/// An analysis whose frontmatter holds `size`, the YAML of its `size` key or nothing, and whose
+/// prose holds no data section.
+fn analysis_with(status: &str, size: &str) -> String {
     format!(
-        "# Analysis: a change\n\n## Split\n\n```json\n{{\"split\": {{\"proposed\": false}}}}\n```\n\n\
-         ## Size\n{size}\n## Short title\nshort title: Change\n"
+        "---\nstatus: {status}\nartefact: analysis\nreason: \"\"\n\
+         split: {{ proposed: false, reason: none, components: [], finding: \"\" }}\n\
+         {size}short_title: Command line\n---\n# Analysis: a change\n\n## Approaches\nOne.\n"
+    )
+}
+
+/// A complete analysis whose frontmatter size is `value` with one reason.
+fn analysis(value: &str) -> String {
+    analysis_with(
+        "complete",
+        &format!("size:\n  value: \"{value}\"\n  reasons: [One reason.]\n"),
     )
 }
 
@@ -102,82 +112,84 @@ fn assert_unusable(output: &Output) -> String {
 }
 
 #[test]
-fn analysis_prints_the_stated_size() {
+fn analysis_prints_the_frontmatter_size() {
     let dir = Dir::new();
+    assert_prints(&dir.size("analysis", &analysis("L")), 0, "size: L\n");
+    let three = analysis_with(
+        "needs_input",
+        "size:\n  value: 2XL\n  reasons:\n    - One.\n    - Two.\n    - Three.\n",
+    );
+    assert_prints(&dir.size("analysis", &three), 0, "size: 2XL\n");
+    let prose = format!("{}\n## Size\nsize: 4XL\n- In the prose.\n", analysis("M"));
+    assert_prints(&dir.size("analysis", &prose), 0, "size: M\n");
+}
+
+#[test]
+fn analysis_without_a_usable_frontmatter_size_exits_1() {
+    let dir = Dir::new();
+    let no_block = "the document does not open with a --- line".to_owned();
     let cases = [
-        (analysis("size: L\n- One reason."), "size: L\n"),
+        (analysis("L").replace('\n', "\r\n"), Some(no_block.clone())),
         (
-            analysis("\nsize: 2XL \t\n\n- One.\n\n- Two.  \n- Three.\n\n"),
-            "size: 2XL\n",
+            "# Analysis: a change\n\n## Split\n\n## Size\nsize: L\n- One.\n## Short title\n\
+             short title: Command line\n"
+                .to_owned(),
+            Some(no_block),
         ),
         (
-            analysis("size: XS\n- One.").replace('\n', "\r\n"),
-            "size: XS\n",
+            analysis("L").replace("artefact: analysis", "artefact: plan"),
+            None,
         ),
         (
-            analysis("size: M\n- One.").replace(
-                "## Split\n",
-                "## Split\n\n```text\n## Size\nsize: 4XL\n- Fenced.\n```\n",
-            ),
-            "size: M\n",
+            analysis_with("failed", "").replace("reason: \"\"", "reason: An input is missing."),
+            Some("the frontmatter holds no size".to_owned()),
+        ),
+        (analysis("l"), None),
+        (analysis("XXL"), None),
+        (analysis_with("complete", ""), None),
+        (
+            analysis_with("complete", "size:\n  value: L\n  reasons: []\n"),
+            None,
+        ),
+        (analysis_with("complete", "size:\n  value: L\n"), None),
+        (
+            analysis_with("complete", "size:\n  value: L\n  reasons: [a, b, c, d]\n"),
+            None,
+        ),
+        (
+            analysis_with("complete", "size:\n  value: L\n  reasons: [a, \" \"]\n"),
+            None,
         ),
     ];
-    for (text, out) in cases {
-        assert_prints(&dir.size("analysis", &text), 0, out);
+    for (text, reason) in cases {
+        let output = dir.size("analysis", &text);
+        assert_eq!(output.status.code(), Some(1), "{text}: {}", stderr(&output));
+        assert_eq!(stderr(&output), "", "{text}");
+        let out = stdout(&output);
+        assert_eq!(out.lines().count(), 1, "{text}: {out}");
+        assert!(out.starts_with("unusable size: "), "{text}: {out}");
+        if let Some(reason) = reason {
+            assert_eq!(out, format!("unusable size: {reason}\n"), "{text}");
+        }
     }
 }
 
 #[test]
-fn analysis_unusable_sections_exit_1() {
+fn a_plan_given_as_an_analysis_is_named() {
     let dir = Dir::new();
-    let first = "the first line must be exactly 'size: <XS|S|M|L|XL|2XL|3XL|4XL>'";
-    let only = "'## Size' holds only the size line and '- ' reasons";
-    let cases = [
-        (
-            analysis("size: L\n- One.").replace("## Size\n", "## Sizes\n"),
-            "no '## Size' section".to_owned(),
-        ),
-        (
-            format!("{}## Size\nsize: S\n- One.\n", analysis("size: L\n- One.")),
-            "2 '## Size' sections".to_owned(),
-        ),
-        (
-            analysis("size: L\n- One.").replace("## Split", "## Approaches"),
-            "'## Size' must follow '## Split', it follows '## Approaches'".to_owned(),
-        ),
-        (
-            "## Size\nsize: L\n- One.\n".to_owned(),
-            "'## Size' must follow '## Split', it follows nothing".to_owned(),
-        ),
-        (analysis("\n\n"), "'## Size' is empty".to_owned()),
-        (analysis("size L\n- One."), format!("line 10: {first}")),
-        (analysis("size: l\n- One."), format!("line 10: {first}")),
-        (analysis("size: XXL\n- One."), format!("line 10: {first}")),
-        (
-            analysis("size: L\n- One.\nMore prose."),
-            format!("line 12: {only}"),
-        ),
-        (
-            analysis("size: L\n- One.\n  - Nested."),
-            format!("line 12: {only}"),
-        ),
-        (analysis("size: L\n- "), format!("line 11: {only}")),
-        (
-            analysis("size: L"),
-            "'## Size' has 0 reasons, expected one to three".to_owned(),
-        ),
-        (
-            analysis("size: L\n- One.\n- Two.\n- Three.\n- Four."),
-            "'## Size' has 4 reasons, expected one to three".to_owned(),
-        ),
-    ];
-    for (text, reason) in cases {
-        assert_prints(
-            &dir.size("analysis", &text),
-            1,
-            &format!("unusable size: {reason}\n"),
-        );
-    }
+    let text = analysis("L").replace("artefact: analysis", "artefact: plan");
+    let text = text.replace(
+        "split: { proposed: false, reason: none, components: [], finding: \"\" }\n",
+        "",
+    );
+    let text = text
+        .replace("size:\n  value: \"L\"\n  reasons: [One reason.]\n", "")
+        .replace("short_title: Command line\n", "");
+    assert_prints(
+        &dir.size("analysis", &text),
+        1,
+        "unusable size: the document is a plan, not an analysis\n",
+    );
 }
 
 #[test]
@@ -259,7 +271,7 @@ fn plan_unusable_footprint_exits_2() {
 #[test]
 fn usage_and_read_errors_exit_2_with_empty_stdout() {
     let dir = Dir::new();
-    dir.write("doc.md", analysis("size: L\n- One.").as_bytes());
+    dir.write("doc.md", analysis("L").as_bytes());
     dir.write("bad.md", b"## Size\n\xff\n");
     let usage = "size: usage: mintswarm-runner tool size analysis PATH | mintswarm-runner tool size plan PATH\n";
     assert_eq!(assert_unusable(&dir.run(&[])), usage);
@@ -291,7 +303,7 @@ fn sizes_are_the_eight_in_order() {
     let dir = Dir::new();
     for name in names {
         assert_prints(
-            &dir.size("analysis", &analysis(&format!("size: {name}\n- One."))),
+            &dir.size("analysis", &analysis(name)),
             0,
             &format!("size: {name}\n"),
         );
@@ -314,7 +326,7 @@ fn runs_no_script() {
     .expect("executable");
     let bin = dir.dir.path().join("bin");
     fs::create_dir(&bin).expect("an empty PATH directory");
-    dir.write("analysis.md", analysis("size: L\n- One.").as_bytes());
+    dir.write("analysis.md", analysis("L").as_bytes());
     dir.write("plan.md", plan(300, "size: S\n- One.").as_bytes());
     for (args, out) in [
         (["analysis", "analysis.md"], "size: L\n"),

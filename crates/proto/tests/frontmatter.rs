@@ -6,7 +6,9 @@
 //! a plan and a decomposition reads the same way in both, every relation included, and both
 //! refuse it on any other kind. The divergences the domain alone refuses
 //! are pinned here: a decomposition without `children`, a complete assessment or landing document
-//! without `envelope`, and an envelope band that is none of the five band identifiers.
+//! without `envelope`, an envelope band that is none of the five band identifiers, and an
+//! analysis that is not failed without `split`, `size` or `short_title`, or whose size value, size
+//! reasons, proposed split or short title break the rules the schema cannot express.
 
 #![cfg(test)]
 
@@ -100,8 +102,16 @@ fn judged(kind: ArtefactKind) -> bool {
     matches!(kind, ArtefactKind::Assessment | ArtefactKind::Landing)
 }
 
+/// The split, size and short title of the minimal analysis sample.
+const ANALYSIS: &str = "split: { proposed: false, reason: none, components: [domain], finding: \"\" }\n\
+    size:\n\
+    \x20 value: M\n\
+    \x20 reasons: [One reader moves.]\n\
+    short_title: Command line\n";
+
 /// The minimal sample for `kind`: no `questions` key, `commit` null, one child for a
-/// decomposition, and an envelope for an assessment or a landing document.
+/// decomposition, an envelope for an assessment or a landing document, and a split, a size and a
+/// short title for an analysis.
 fn minimal(kind: ArtefactKind) -> String {
     let sample = format!(
         "status: complete\nartefact: {}\nreason: \"\"\npr_title: \"feat(api): a title\"\ncommit: null\n",
@@ -114,12 +124,15 @@ fn minimal(kind: ArtefactKind) -> String {
                depends_on: [], external_waits: [859] }\n"
     } else if judged(kind) {
         sample + ENVELOPE
+    } else if kind == ArtefactKind::Analysis {
+        sample + ANALYSIS
     } else {
         sample
     }
 }
 
-/// The minimal sample for `kind`, failed and without an envelope.
+/// The minimal sample for `kind`, failed and without an envelope, or for an analysis without a
+/// split, a size or a short title.
 fn failed_without_envelope(kind: ArtefactKind) -> String {
     format!(
         "status: failed\nartefact: {}\nreason: An input is missing.\n",
@@ -278,7 +291,7 @@ fn both_readers_accept_the_samples() {
             assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
             domain(kind, &value).unwrap_or_else(|error| panic!("{sample}: {error}"));
         }
-        if judged(kind) {
+        if judged(kind) || kind == ArtefactKind::Analysis {
             let sample = failed_without_envelope(kind);
             let value = yaml(&sample);
             assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
@@ -666,6 +679,154 @@ fn both_readers_refuse_related_on_other_kinds() {
                 key: "related".to_owned()
             }),
             "{kind:?}"
+        );
+    }
+}
+
+/// The minimal analysis sample, with its parsed schema.
+fn analysis() -> (Value, Value) {
+    let (_, schema) = kinds()
+        .into_iter()
+        .find(|(kind, _)| *kind == ArtefactKind::Analysis)
+        .expect("the analysis has a schema");
+    (yaml(&minimal(ArtefactKind::Analysis)), schema)
+}
+
+/// A named change to the minimal analysis sample.
+type AnalysisMutation = (&'static str, fn(&mut Value));
+
+#[test]
+fn both_readers_accept_a_split_without_components() {
+    let (sample, schema) = analysis();
+    let mutations: [AnalysisMutation; 2] = [
+        ("absent components", |value| {
+            value["split"]
+                .as_object_mut()
+                .expect("a split")
+                .remove("components");
+        }),
+        ("null components", |value| {
+            value["split"]["components"] = Value::Null;
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let mut value = sample.clone();
+        mutate(&mut value);
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        let read = domain(ArtefactKind::Analysis, &value)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let split = read
+            .analysis()
+            .and_then(|data| data.split.as_ref())
+            .expect("a split");
+        assert!(split.components.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn both_readers_refuse_the_analysis_mutations() {
+    let (sample, schema) = analysis();
+    let mutations: [AnalysisMutation; 5] = [
+        ("an unknown split key", |value| {
+            value["split"]["extra"] = Value::Bool(true);
+        }),
+        ("an unknown reason", |value| {
+            value["split"]["reason"] = Value::from("size");
+        }),
+        ("a split without proposed", |value| {
+            value["split"]
+                .as_object_mut()
+                .expect("a split")
+                .remove("proposed");
+        }),
+        ("a size without value", |value| {
+            value["size"]
+                .as_object_mut()
+                .expect("a size")
+                .remove("value");
+        }),
+        ("a line break in the finding", |value| {
+            value["split"]["finding"] = Value::from("one\ntwo");
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let mut value = sample.clone();
+        mutate(&mut value);
+        assert!(
+            !problems(&value, &schema).is_empty(),
+            "the schema accepts {name}"
+        );
+        let error = domain(ArtefactKind::Analysis, &value).expect_err(name);
+        let expected = match name {
+            "a line break in the finding" => matches!(error, FrontmatterError::LineBreak { .. }),
+            _ => matches!(error, FrontmatterError::Data(_)),
+        };
+        assert!(expected, "{name} gave {error:?}");
+    }
+}
+
+/// The divergences of the analysis: the generated schema cannot require a singular message or
+/// proto3 `optional` field, reads the size value as a string, and cannot count or check the size
+/// reasons, tie the split's reason and finding to `proposed`, or check a short title's words; the
+/// domain alone refuses each of these.
+#[test]
+fn only_the_domain_refuses_the_analysis_divergences() {
+    let (sample, schema) = analysis();
+    let mutations: [AnalysisMutation; 12] = [
+        ("a complete analysis without split", |value| {
+            value.as_object_mut().expect("a mapping").remove("split");
+        }),
+        ("a complete analysis without size", |value| {
+            value.as_object_mut().expect("a mapping").remove("size");
+        }),
+        ("a complete analysis without short_title", |value| {
+            value
+                .as_object_mut()
+                .expect("a mapping")
+                .remove("short_title");
+        }),
+        ("a lower-case size value", |value| {
+            value["size"]["value"] = Value::from("m");
+        }),
+        ("an unknown size value", |value| {
+            value["size"]["value"] = Value::from("5XL");
+        }),
+        ("a proposed split with reason none", |value| {
+            value["split"]["proposed"] = Value::Bool(true);
+            value["split"]["finding"] = Value::from("Two changes.");
+        }),
+        ("a size with absent reasons", |value| {
+            value["size"]
+                .as_object_mut()
+                .expect("a size")
+                .remove("reasons");
+        }),
+        ("a size with no reasons", |value| {
+            value["size"]["reasons"] = serde_json::json!([]);
+        }),
+        ("a size with null reasons", |value| {
+            value["size"]["reasons"] = Value::Null;
+        }),
+        ("four size reasons", |value| {
+            value["size"]["reasons"] = serde_json::json!(["a", "b", "c", "d"]);
+        }),
+        ("a blank size reason", |value| {
+            value["size"]["reasons"] = serde_json::json!(["a", " "]);
+        }),
+        ("a one-word short title", |value| {
+            value["short_title"] = Value::from("Command");
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let mut value = sample.clone();
+        mutate(&mut value);
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        assert!(
+            matches!(
+                domain(ArtefactKind::Analysis, &value),
+                Err(FrontmatterError::Data(_))
+            ),
+            "{name}"
         );
     }
 }

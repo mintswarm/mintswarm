@@ -1,6 +1,7 @@
 //! Domain types for mintswarm: the vocabulary shared by the control plane, the runners and the
 //! tools.
 
+pub mod analysis;
 pub mod approval;
 pub mod artefact;
 pub mod assessment;
@@ -43,6 +44,7 @@ pub mod tracker;
 pub mod vcs;
 pub mod work;
 
+pub use analysis::{AnalysisData, AnalysisSplit, SplitReason};
 pub use artefact::ArtefactKind;
 pub use assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
@@ -52,6 +54,7 @@ pub use question::{
     Reference, ReferenceKind,
 };
 pub use related::{RelatedData, RelatedItem, Relation};
+pub use scale::SizeJudgement;
 
 /// Test fixtures exported to other crates' tests, behind the `test-fixtures` feature.
 #[cfg(feature = "test-fixtures")]

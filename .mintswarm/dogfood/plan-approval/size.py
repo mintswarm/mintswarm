@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""Read the `## Size` of an analysis or a plan, and print a plan's size for the approval package.
+"""Read the size of an analysis or a plan, and print a plan's size for the approval package.
 
     size.py analysis PATH
     size.py plan PATH
 
 Dogfooding stand-in for the control plane's size estimate. PATH is read as
-UTF-8, relative to the working directory. The `## Size` section is the one
-the analyse and plan stages write (`.mintswarm/stages/analyse.md` and
-`.mintswarm/stages/plan.md`, rule 12):
+UTF-8, relative to the working directory.
+
+An analysis's size is `size.value` in its frontmatter
+(`.mintswarm/stages/analyse.md`), read through `mintswarm-runner tool
+frontmatter show`, the command floor.py's frontmatter_command gives
+($MSW_RUST_BIN when it is set, runner-at-base.sh otherwise), so the domain
+reader has checked it; the prose is never read.
+
+A plan's `## Size` section is the one the plan stage writes
+(`.mintswarm/stages/plan.md`, rule 12):
 
 - lines are split at LF, and a trailing CR is dropped;
 - there is exactly one `## Size` heading outside fenced blocks, found as
   floor.py finds headings, and the section runs to the next `# ` or `## `
   heading outside a fence;
-- the heading just before it is `## Split` in an analysis and
-  `## Footprint` in a plan;
+- the heading just before it is `## Footprint`;
 - ignoring blank lines, its first line is exactly `size: V`, V one of
   XS, S, M, L, XL, 2XL, 3XL, 4XL, case-sensitive;
 - then come one to three lines, each `- ` followed by non-blank text, with
@@ -23,9 +29,10 @@ the analyse and plan stages write (`.mintswarm/stages/analyse.md` and
 
 Modes:
 
-- `analysis`: exit 0 and print `size: V` when the section is usable;
-  exit 1 and print one line with the reason when it is missing or
-  malformed.
+- `analysis`: exit 0 and print `size: V` when the frontmatter reads as an
+  analysis's and holds a size; exit 1 and print one `unusable size: `
+  line with the reason when the runner refuses the frontmatter, it is
+  another kind's, or it holds no size, as a failed analysis may.
 - `plan`: read the plan's `## Size` and its footprint, as floor.py reads it,
   whose `production_lines` (or `estimated_lines` in a seven-key footprint)
   gives the lines floor below. Exit 0 and print the approval package's
@@ -37,11 +44,14 @@ Modes:
     is the lines floor` when the section is missing or malformed.
 
 Exit 2, with one line on stderr and nothing on stdout, on bad arguments,
-an unknown mode, a file that cannot be read or is not UTF-8, an unusable
-footprint in `plan` mode, or any unexpected error. Standard library only.
+an unknown mode, a file that cannot be read or is not UTF-8, a runner that
+cannot be run in `analysis` mode, an unusable footprint in `plan` mode, or
+any unexpected error. Standard library only.
 """
 
 import importlib.util
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -50,7 +60,7 @@ SIZES = ("XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL")
 # The lines floor of design §5 (mintswarm/mintswarm#299, artifact 5): the
 # smallest size whose upper bound holds the production lines; 4XL above 7000.
 BANDS = ((25, "XS"), (75, "S"), (200, "M"), (500, "L"), (1200, "XL"), (3000, "2XL"), (7000, "3XL"))
-AFTER = {"analysis": "## Split", "plan": "## Footprint"}
+MODES = ("analysis", "plan")
 NO_SIZE = "the plan states no usable size; the size shown is the lines floor"
 
 
@@ -108,6 +118,35 @@ def read_size(lines: list, after: str, floor) -> str:
     return first[len("size: ") :]
 
 
+def analysis_size(path: str, floor) -> str:
+    """The size the analysis's frontmatter holds; raises SizeError when the runner refuses the frontmatter, it is
+    another kind's or it holds no size, and UsageError when the runner cannot be run."""
+    try:
+        command = floor.frontmatter_command(path)
+    except floor.InputError as exc:
+        raise UsageError(exc.message) from exc
+    try:
+        shown = subprocess.run(command, capture_output=True)
+    except OSError as exc:
+        raise UsageError(f"cannot run {command[0]}") from exc
+    if shown.returncode != 0:
+        detail = " ".join(shown.stderr.decode("utf-8", "replace").split())
+        raise SizeError(f"the frontmatter is not usable: {detail}" if detail else "the frontmatter is not usable")
+    try:
+        frontmatter = json.loads(shown.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise SizeError("the frontmatter is not usable: the runner printed no JSON") from exc
+    if not isinstance(frontmatter, dict):
+        raise SizeError("the frontmatter is not usable: the runner printed no JSON object")
+    if frontmatter.get("artefact") != "analysis":
+        raise SizeError(f"the document is a {frontmatter.get('artefact')}, not an analysis")
+    size = frontmatter.get("size")
+    value = size.get("value") if isinstance(size, dict) else None
+    if value not in SIZES:
+        raise SizeError("the frontmatter holds no size")
+    return value
+
+
 def planned_lines(text: str, floor) -> int:
     """The footprint's production_lines, which floor.py sets to estimated_lines in a seven-key footprint."""
     try:
@@ -121,22 +160,22 @@ def run(argv: list) -> tuple:
     if len(argv) != 2:
         raise UsageError(USAGE)
     mode, path = argv
-    if mode not in AFTER:
+    if mode not in MODES:
         raise UsageError(f"unknown mode {mode!r}; {USAGE}")
     try:
         text = Path(path).read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise UsageError(f"cannot read {path}: {exc}") from exc
     floor = load_floor()
-    lines = floor.document_lines(text)
     if mode == "analysis":
         try:
-            return 0, [f"size: {read_size(lines, AFTER[mode], floor)}"]
+            return 0, [f"size: {analysis_size(path, floor)}"]
         except SizeError as exc:
             return 1, [f"unusable size: {exc}"]
+    lines = floor.document_lines(text)
     lowest = floor_size(planned_lines(text, floor))
     try:
-        judged = read_size(lines, AFTER[mode], floor)
+        judged = read_size(lines, "## Footprint", floor)
     except SizeError:
         return 0, [f"size: {lowest}", NO_SIZE]
     if SIZES.index(judged) >= SIZES.index(lowest):

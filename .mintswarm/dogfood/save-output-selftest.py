@@ -48,6 +48,12 @@ Checks:
   unknown envelope key and one with a doubt missing `resolution`, each
   refused by rule 5 with nothing written; a failed landing reply without an
   envelope, saved;
+- analyse replies, built from the analyse worked example: one without
+  `split`, one without `size`, one without `short_title`, one with an
+  unknown split key, a proposed split with reason `none`, size `xl`, an
+  empty and a four-item reasons list, a one-word short title and a
+  `needs_input` reply without `size`, each refused by rule 5 with nothing
+  written; a failed analysis without the three keys, saved;
 - every stage definition in .mintswarm/stages/ (README.md excepted) lists
   the `outputs` fragment in its includes and ends with a worked example,
   its last `markdown` fence, which the saver accepts; no stage definition
@@ -665,6 +671,59 @@ class Envelopes(Harness):
             "No landing judgement: an input is missing.\n"
         )
         path = self.reply_file("````markdown\n" + document + "````\n", "landing.txt")
+        proc = self.run_script("--text", str(path), str(self.out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.saved(), document)
+
+
+ANALYSIS_SPLIT = 'split: {proposed: false, reason: none, components: [cli], finding: ""}\n'
+ANALYSIS_SIZE = "size:\n  value: M\n  reasons: [Every caller of the command line keeps its form.]\n"
+ANALYSIS_SHORT_TITLE = "short_title: Command line\n"
+
+
+class Analyses(Harness):
+    def test_bad_analyses_are_refused(self):
+        example = stage_example("analyse")
+        reasons = "reasons: [Every caller of the command line keeps its form.]"
+        cases = [
+            ("no split", broken(example, ANALYSIS_SPLIT, "")),
+            ("no size", broken(example, ANALYSIS_SIZE, "")),
+            ("no short_title", broken(example, ANALYSIS_SHORT_TITLE, "")),
+            ("an unknown split key", broken(example, 'finding: ""}', 'finding: "", extra: 1}')),
+            (
+                "a proposed split with reason none",
+                broken(
+                    example,
+                    'proposed: false, reason: none, components: [cli], finding: ""',
+                    'proposed: true, reason: none, components: [cli], finding: "Two changes."',
+                ),
+            ),
+            ("size xl", broken(example, "  value: M\n", "  value: xl\n")),
+            ("no reasons", broken(example, reasons, "reasons: []")),
+            ("four reasons", broken(example, reasons, "reasons: [a, b, c, d]")),
+            ("a one-word short title", broken(example, ANALYSIS_SHORT_TITLE, "short_title: Command\n")),
+            (
+                "needs_input without size",
+                broken(
+                    broken(broken(example, ANALYSIS_SIZE, ""), "status: complete\n", "status: needs_input\n"),
+                    "kind: assumption\n",
+                    "kind: recommended\n",
+                ),
+            ),
+        ]
+        for name, reply in cases:
+            with self.subTest(case=name):
+                self.assertNotEqual(reply, example)
+                path = self.reply_file(reply, "analyse.txt")
+                self.assert_rejected(self.run_script("--text", str(path), str(self.out)), "rule 5")
+
+    def test_a_failed_analysis_without_the_keys_is_saved(self):
+        document = (
+            "---\nstatus: failed\nartefact: analysis\nquestions: []\n"
+            'reason: "issue.md is missing"\n---\n# Analysis: Export reports\n\n'
+            "No analysis: an input is missing.\n"
+        )
+        path = self.reply_file("````markdown\n" + document + "````\n", "analyse.txt")
         proc = self.run_script("--text", str(path), str(self.out))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.saved(), document)

@@ -74,11 +74,11 @@ A document opens like this, its title on the line right after the frontmatter:
 ```markdown
 ---
 status: complete
-artefact: analysis
+artefact: design
 questions: []
 reason: ""
 ---
-# Analysis: <issue title>
+# Design: <issue title>
 
 <one line: the outcome>
 ```

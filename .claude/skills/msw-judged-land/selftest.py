@@ -961,14 +961,15 @@ FAKE_GITHUB = {
     "land.py": "import os\nimport sys\n\nprint('land.py', *sys.argv[1:])\nsys.exit(int(os.environ.get('MSW_STUB_LAND', '0')))\n",
     "request-review.py": "import sys\n\nprint('review requested', *sys.argv[1:])\n",
     "ancestor-decisions.py": "BEE_CUTOVER = '2026-01-01T00:00:00Z'\n",
-    # `msw-state.py short-title read ANALYSIS` in its documented form: the section's one line
-    # `short title: NAME` and exit 0, or exit 1 when the analysis has none.
+    # `msw-state.py short-title read ANALYSIS` in its documented form: `short title: NAME` from the
+    # frontmatter's `short_title: NAME` line and exit 0, or exit 1 when the frontmatter has none.
     "msw-state.py": "import sys\n\n"
     "if sys.argv[1] == 'verdict':\n    print('verdict', *sys.argv[2:])\n    sys.exit(0)\n"
     "text = open(sys.argv[3]).read()\n"
-    "lines = [line for line in text.partition('## Short title\\n')[2].splitlines() if line.strip()]\n"
-    "if not lines:\n    sys.exit('msw-state.py: no short title')\n"
-    "print(lines[0])\n",
+    "block = text.split('---\\n')[1] if text.startswith('---\\n') else ''\n"
+    "names = [line[len('short_title: '):] for line in block.splitlines() if line.startswith('short_title: ')]\n"
+    "if not names:\n    sys.exit('msw-state.py: no short title')\n"
+    "print('short title: ' + names[0])\n",
 }
 
 
@@ -1013,20 +1014,21 @@ def flag(argv: list, name: str) -> str:
 
 
 def analysis(short: str) -> str:
-    text = "# Analysis: x\n\n## Size\n\nsize: S\n"
-    return text + (f"\n## Short title\n\n{short}\n" if short else "")
+    """An analysis whose frontmatter holds the short title `short`, or none, with no data section in the prose."""
+    data = 'split: {proposed: false, reason: none, components: [], finding: ""}\nsize: {value: S, reasons: [One.]}\n'
+    data += f"short_title: {short}\n" if short else ""
+    return '---\nstatus: complete\nartefact: analysis\nquestions: []\nreason: ""\n' + data + "---\n# Analysis: x\n"
 
 
 def test_save_output(tmp: Path):
     repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-save-output" / "save-output.sh"
-    fronted = '---\nstatus: complete\nartefact: analysis\nquestions: []\nreason: ""\n---\n'
     tail = "publish 1 Analysis\n{}pipeline-state 1 Planning\nstate 1 planning\n"
     for name, short, wanted in (
-        ("sets the bare short title", "short title: Skill fixes", "short-title 1 [Skill fixes]\n"),
+        ("sets the bare short title", "Skill fixes", "short-title 1 [Skill fixes]\n"),
         ("writes no short title without one", "", ""),
     ):
-        text = fronted + analysis(short)
+        text = analysis(short)
         document = write(tmp, "analysis.md", text)
         done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp)
         expected = "job-inputs analysis.result.json\n" + tail.format(wanted)
@@ -1038,14 +1040,14 @@ def test_save_output(tmp: Path):
     expected = "job-inputs analysis.result.json\n" + tail.format("")
     check("save-output analysis lays out a transcript's document with its record",
           done.returncode == 0 and log == expected, f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
-    crlf = (fronted + analysis("")).replace("\n", "\r\n")
+    crlf = analysis("").replace("\n", "\r\n")
     document = tmp / "crlf.md"
     document.write_bytes(crlf.encode())
     done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp)
     check("save-output saves a document with CRLF line endings through --text",
           done.returncode == 0 and log == "job-inputs analysis.result.json\n" + tail.format(""),
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
-    document = write(tmp, "analysis.md", fronted + analysis(""))
+    document = write(tmp, "analysis.md", analysis(""))
     done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp, MSW_STUB_SAVE_FAIL="2")
     check("save-output fails with exit 2, not document-invalid, when the tool fails otherwise",
           done.returncode == 2 and refused(done) is None and log == "",
@@ -1056,7 +1058,7 @@ def test_save_output(tmp: Path):
               done.returncode == 2 and refused(done) is None and "job-inputs" in done.stderr
               and log == "job-inputs analysis.result.json\n",
               f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
-    document = write(tmp, "bare.md", analysis("short title: Skill fixes"))
+    document = write(tmp, "bare.md", "# Analysis: x\n\n## Short title\n\nshort title: Skill fixes\n")
     done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp)
     check("save-output refuses a document without its frontmatter",
           done.returncode == 1 and refused(done) == "document-invalid" and "job-inputs" not in log,
