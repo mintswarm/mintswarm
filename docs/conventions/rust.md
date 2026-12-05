@@ -29,8 +29,9 @@ How Rust code in this repository is built, formatted, linted, tested and organis
 
 ## Unsafe code
 
-- Unsafe code is linted at `forbid` for the whole workspace.
-- Where it is allowed, every `unsafe` block has a `// SAFETY:` comment saying why the block is sound.
+- Unsafe code is linted at `deny` for the whole workspace.
+- Each use carries `#[expect(unsafe_code, reason = "…")]` on the smallest item that holds it.
+- Every `unsafe` block has a `// SAFETY:` comment saying why the block is sound.
 
 ## Naming and documentation
 
