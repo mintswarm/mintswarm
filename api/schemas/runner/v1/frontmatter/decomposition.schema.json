@@ -7,6 +7,69 @@
       ],
       "type": "string"
     },
+    "children": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "components": {
+            "items": {
+              "pattern": "^[^\r\n]*$",
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "depends_on": {
+            "items": {
+              "pattern": "^[^\r\n]*$",
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "external_waits": {
+            "items": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "key": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "implementation",
+              "plan"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "kind",
+          "title"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "commit": {
       "pattern": "^[^\r\n]*$",
       "type": [

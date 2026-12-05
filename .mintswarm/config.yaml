@@ -254,7 +254,8 @@ pipeline:
         crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/plan-approval/**", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml"]
       - name: decomposition-approval-selftest
-        command: "python3 .mintswarm/dogfood/decomposition-approval/selftest.py"
+        command: "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/decomposition-approval/selftest.py"
+        crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/decomposition-approval/**", ".mintswarm/dogfood/plan-approval/**", ".mintswarm/dogfood/errors.py"]
       - name: landing-floor-selftest
         command: "python3 .mintswarm/dogfood/landing/floor-selftest.py"
@@ -387,14 +388,12 @@ pipeline:
           'data fence .mintswarm/stages/analyse.md json'
           'data fence .mintswarm/stages/assess-decomposition.md json'
           'data fence .mintswarm/stages/assess.md json'
-          'data fence .mintswarm/stages/decompose.md yaml'
           'data fence .mintswarm/stages/landing.md json'
           'data fence .mintswarm/stages/plan.md json'
           'data fence .mintswarm/stages/review.md yaml'
           'data fence .claude/agents/msw-analyse.md json'
           'data fence .claude/agents/msw-assess-decomposition.md json'
           'data fence .claude/agents/msw-assess.md json'
-          'data fence .claude/agents/msw-decompose.md yaml'
           'data fence .claude/agents/msw-landing.md json'
           'data fence .claude/agents/msw-plan.md json'
           'data fence .claude/agents/msw-review.md yaml'

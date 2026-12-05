@@ -45,12 +45,23 @@ fn config_yaml(components: &[&str], comment: &str) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
+/// The body section of the child `key`.
+fn body(key: &str) -> String {
+    format!(
+        "### {key}\n\n#### Problem\n\nIt is needed.\n\n#### Suggested approach\n\n- Do it.\n\n\
+         #### Non-goals\n\n- Nothing else.\n\n#### Acceptance criteria\n\n1. It is done.\n\n"
+    )
+}
+
 fn decomposition(components: &str) -> String {
     format!(
-        "# Decomposition: An example\n\n## Children\n\n```yaml\nchildren:\n  - key: a\n    \
-         kind: implementation\n    components: [{components}]\n    depends_on: []\n  - key: b\n    \
-         kind: plan\n    depends_on: [a]\n```\n\n## Coverage\n\n| Criterion | Covered by |\n\
-         | --- | --- |\n| 1. It works | `a` |\n| 2. It ships | `b` |\n"
+        "---\nstatus: complete\nartefact: decomposition\nreason: \"\"\nchildren:\n  - key: a\n    \
+         kind: implementation\n    title: \"A\"\n    components: [{components}]\n    depends_on: []\n  \
+         - key: b\n    kind: plan\n    title: \"B\"\n    depends_on: [a]\n    external_waits: [859]\n\
+         ---\n# Decomposition: An example\n\n## Children\n\n{}{}## Coverage\n\n\
+         | Criterion | Covered by |\n| --- | --- |\n| 1. It works | `a` |\n| 2. It ships | `b` |\n",
+        body("a"),
+        body("b")
     )
 }
 
@@ -209,8 +220,9 @@ fn a_clean_run_reads_the_config_at_the_base() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(
         stdout(&output),
-        "clean   children-block\nclean   child-kind\nclean   child-component\n\
+        "clean   children-block\nclean   unique-keys\nclean   child-component\n\
          clean   known-components\nclean   depends-on-siblings\nclean   no-cycles\n\
+         clean   external-waits\nclean   child-sections\nclean   section-layout\n\
          clean   coverage\nfloor: clean\n"
     );
     assert!(output.stderr.is_empty());

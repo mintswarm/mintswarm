@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::artefact::ArtefactKind;
+use crate::decomposition::DecompositionData;
 use crate::question::{Question, QuestionOption, Recommendation, Reference, null_as_default};
 use crate::work::OutcomeStatus;
 
@@ -191,6 +192,8 @@ impl<D: DeserializeOwned> Frontmatter<D> {
 pub enum KindFrontmatter {
     /// A kind with the header keys only.
     Plain(Frontmatter<NoData>),
+    /// A decomposition, with its children.
+    Decomposition(Frontmatter<DecompositionData>),
 }
 
 impl KindFrontmatter {
@@ -198,6 +201,7 @@ impl KindFrontmatter {
     pub fn header(&self) -> &Header {
         match self {
             Self::Plain(frontmatter) => &frontmatter.header,
+            Self::Decomposition(frontmatter) => &frontmatter.header,
         }
     }
 }
@@ -213,6 +217,9 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
     match kind {
         // Each family child adds an arm here for the kind whose data type it adds, beside a
         // `KindFrontmatter` variant holding `Frontmatter<ThatData>`.
+        ArtefactKind::Decomposition => {
+            Frontmatter::from_value(kind, value).map(KindFrontmatter::Decomposition)
+        }
         _ if kind.data_message().is_some() => Err(FrontmatterError::NoDataType { kind }),
         _ => Frontmatter::from_value(kind, value).map(KindFrontmatter::Plain),
     }
@@ -336,6 +343,7 @@ mod tests {
         Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_kind, struct_fields,
     };
     use crate::artefact::ArtefactKind;
+    use crate::decomposition::ChildKind;
     use crate::work::OutcomeStatus;
 
     fn minimal() -> Value {
@@ -567,16 +575,32 @@ mod tests {
         assert_eq!(struct_fields::<String>(), None);
     }
 
+    /// The minimal sample for `kind`, with one child for a decomposition.
+    fn minimal_of(kind: ArtefactKind) -> Value {
+        let mut value = minimal();
+        value["artefact"] = json!(kind.as_str());
+        if kind == ArtefactKind::Decomposition {
+            value["children"] = json!([{ "key": "a", "kind": "implementation", "title": "A" }]);
+        }
+        value
+    }
+
     #[test]
     fn every_kind_with_frontmatter_reads_through_its_arm() {
         for kind in ArtefactKind::ALL {
-            let mut value = minimal();
-            value["artefact"] = json!(kind.as_str());
-            let read = read_kind(kind, value);
+            let read = read_kind(kind, minimal_of(kind));
             if kind.has_frontmatter() {
                 let frontmatter = read.expect("a minimal sample reads");
                 assert_eq!(frontmatter.header().artefact, kind);
-                assert!(matches!(frontmatter, KindFrontmatter::Plain(_)), "{kind:?}");
+                if kind == ArtefactKind::Decomposition {
+                    assert!(
+                        matches!(&frontmatter, KindFrontmatter::Decomposition(read)
+                            if read.data.children.len() == 1),
+                        "{kind:?}"
+                    );
+                } else {
+                    assert!(matches!(frontmatter, KindFrontmatter::Plain(_)), "{kind:?}");
+                }
             } else {
                 assert_eq!(read, Err(FrontmatterError::NoFrontmatter { kind }));
             }
@@ -586,14 +610,92 @@ mod tests {
     #[test]
     fn no_kind_lacks_a_data_type() {
         for kind in ArtefactKind::ALL {
-            let mut value = minimal();
-            value["artefact"] = json!(kind.as_str());
             assert!(
                 !matches!(
-                    read_kind(kind, value),
+                    read_kind(kind, minimal_of(kind)),
                     Err(FrontmatterError::NoDataType { .. })
                 ),
                 "{kind:?}"
+            );
+        }
+    }
+
+    fn decomposition(change: impl FnOnce(&mut Value)) -> Result<KindFrontmatter, FrontmatterError> {
+        let mut value = minimal_of(ArtefactKind::Decomposition);
+        change(&mut value);
+        read_kind(ArtefactKind::Decomposition, value)
+    }
+
+    #[test]
+    fn a_decomposition_reads_its_children() {
+        let read = decomposition(|value| {
+            value["children"][0]["components"] = json!(["domain"]);
+            value["children"][0]["depends_on"] = Value::Null;
+            value["children"][0]["external_waits"] = json!([859, 0]);
+        })
+        .expect("the decomposition reads");
+        let KindFrontmatter::Decomposition(read) = read else {
+            panic!("not a decomposition: {read:?}");
+        };
+        let [child] = read.data.children.as_slice() else {
+            panic!("one child: {:?}", read.data.children);
+        };
+        assert_eq!(child.key, "a");
+        assert_eq!(child.kind, ChildKind::Implementation);
+        assert_eq!(child.components, ["domain"]);
+        assert!(child.depends_on.is_empty());
+        assert_eq!(child.external_waits, [859, 0]);
+    }
+
+    #[test]
+    fn a_decomposition_without_children_is_refused() {
+        let missing = decomposition(|value| {
+            value.as_object_mut().expect("an object").remove("children");
+        });
+        assert!(
+            matches!(missing, Err(FrontmatterError::Data(_))),
+            "{missing:?}"
+        );
+        let null = decomposition(|value| value["children"] = Value::Null);
+        assert!(matches!(null, Err(FrontmatterError::Data(_))), "{null:?}");
+    }
+
+    #[test]
+    fn a_needs_input_decomposition_with_no_children_reads() {
+        let read = decomposition(|value| {
+            value["status"] = json!("needs_input");
+            value["children"] = json!([]);
+        })
+        .expect("an empty list reads");
+        assert!(
+            matches!(&read, KindFrontmatter::Decomposition(read) if read.data.children.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_child_with_a_body_field_or_a_bad_wait_is_refused() {
+        let cases: [(&str, Mutation); 5] = [
+            ("problem", |value| {
+                value["children"][0]["problem"] = json!("A body");
+            }),
+            ("a string wait", |value| {
+                value["children"][0]["external_waits"] = json!(["x"]);
+            }),
+            ("a fractional wait", |value| {
+                value["children"][0]["external_waits"] = json!([1.5]);
+            }),
+            ("a negative wait", |value| {
+                value["children"][0]["external_waits"] = json!([-1]);
+            }),
+            ("kind design", |value| {
+                value["children"][0]["kind"] = json!("design");
+            }),
+        ];
+        for (name, mutate) in cases {
+            let read = decomposition(mutate);
+            assert!(
+                matches!(read, Err(FrontmatterError::Data(_))),
+                "{name}: {read:?}"
             );
         }
     }

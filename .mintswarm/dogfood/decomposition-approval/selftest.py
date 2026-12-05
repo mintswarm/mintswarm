@@ -1,44 +1,52 @@
 #!/usr/bin/env python3
 """Offline self-test of floor.py, the structure floor of decomposition approval.
 
-    selftest.py
+    MSW_RUST_BIN=<mintswarm-runner> selftest.py
 
-Needs `git` and `yq` on PATH; nothing else, and no network. It works in a
-temporary directory with its own HOME, no system or global git config and a
-fixed identity, and runs `git init` on a throwaway repository with no
-remote. Its commits: `noconfig`, an empty commit; `base`, a config whose
-components are agents, docs and web; and HEAD, a config that adds `extra`
-and drops `web`, with an uncommitted worktree config that does the same.
-`badcomponents` is a branch whose config has `components` as a list. All
-fixtures are inline: decompositions and parent issues are built here and
-written under `cases/`. floor.py runs as `sys.executable floor.py ...` with
-the repository as its working directory and a TMPDIR inside the sandbox.
+Needs `git` on PATH and MSW_RUST_BIN, the mintswarm-runner binary whose
+`tool frontmatter show` floor.py reads the children with; nothing else, and
+no network. A missing or non-executable MSW_RUST_BIN exits 2 before any check
+runs. It works in a temporary directory with its own HOME, no system or
+global git config and a fixed identity, and runs `git init` on a throwaway
+repository with no remote. Its commits: `noconfig`, an empty commit; `base`,
+a config whose components are agents, docs and web; and HEAD, a config that
+adds `extra` and drops `web`, with an uncommitted worktree config that does
+the same. `badcomponents` is a branch whose config has `components` as a
+list. All fixtures are inline: decompositions, with their children in the
+frontmatter and a `### <key>` body section per child, and parent issues are
+built here and written under `cases/`. floor.py runs as
+`sys.executable floor.py ...` with the repository as its working directory
+and a TMPDIR inside the sandbox.
 
 Checks:
 
 - verdict shape, on every run that exits 0 or 1: the keys in order,
-  version 1, the seven rules in order across `rules` and `not_evaluated`,
-  which is empty or the five child rules after a `children-block` hit, the
+  version 2, the ten rules in order across `rules` and `not_evaluated`,
+  which is empty or the eight child rules after a `children-block` hit, the
   sha256 of both documents, `base.commit`, the base config's components,
   `verdict` against the rules and the exit code, and the printed lines;
-- a clean base modelled on the decompose output format, and a clean case
-  with trailing whitespace on both fence lines of the Children block;
-- per rule, clean and hit cases: children-block (missing section or fence,
-  `~~~` and bare `yaml` openers, unclosed fence, yaml that does not parse,
-  multi-document yaml, `children` empty or not a list, a duplicate or
-  missing `key`, a missing `depends_on`), child-kind (`design`, missing),
-  child-component (`components` missing, empty, a string, holding an
-  empty name or a name twice, and a `component` key, with their exact
-  reasons; a list of two is clean), known-components (`web` known at
-  `base`, `extra` a hit, also as one unknown name in a list of two), depends-on-siblings, no-cycles (two children,
-  a self-dependency) and coverage (a missing row, an empty `Covered by`
-  cell, bullet-only criteria, no criteria section, no Coverage table; a
-  reworded row, `N)` criteria and a decoy section under `## Comments` are
-  clean);
+- a clean base modelled on the decompose output format, a clean case in
+  flow form, and clean cases with a `#####` heading and fenced `###` and
+  `####` lines inside a section, and with text before the first section;
+- per rule, clean and hit cases: children-block (no frontmatter, another
+  kind, `children` missing or empty, a body field, a non-integer wait, kind
+  `design`, a missing key, a `component` key), unique-keys (a duplicate and
+  an empty key), child-component (`components` missing, empty, holding an
+  empty name or a name twice, with their exact reasons; a list of two is
+  clean), known-components (`web` known at `base`, `extra` a hit, also as
+  one unknown name in a list of two), depends-on-siblings, no-cycles (two
+  children, a self-dependency), external-waits (a wait of 0; positive waits
+  are clean), child-sections (a child without a section, a section for an
+  unknown key, a child with two sections, a fenced section heading, no
+  `## Children`), section-layout (a missing subsection, subsections out of
+  order, an empty criteria list, text before `#### Problem`) and coverage
+  (a missing row, an empty `Covered by` cell, bullet-only criteria, no
+  criteria section, no Coverage table; a reworded row, `N)` criteria and a
+  decoy section under `## Comments` are clean);
 - unusable input exits 2 and leaves no verdict, even a stale one: bad
   arguments, a missing, unreadable or non-UTF-8 document, a base ref that
   does not resolve, no config at the base, `components` not a mapping and
-  no `yq` on PATH;
+  an MSW_RUST_BIN that is not an executable file;
 - no `__pycache__` is left next to either floor.
 """
 
@@ -58,14 +66,20 @@ CONFIG_PATH = ".mintswarm/config.yaml"
 VERDICT = Path(".mintswarm/job/outputs/floor.json")
 RULES = [
     "children-block",
-    "child-kind",
+    "unique-keys",
     "child-component",
     "known-components",
     "depends-on-siblings",
     "no-cycles",
+    "external-waits",
+    "child-sections",
+    "section-layout",
     "coverage",
 ]
-CHILD_RULES = RULES[1:6]
+CHILD_RULES = RULES[1:9]
+NOT_A_DECOMPOSITION = "the decomposition: its frontmatter does not read as a decomposition"
+NO_CHILDREN = "the decomposition: 'children' is empty"
+LAYOUT = "['Problem', 'Suggested approach', 'Non-goals', 'Acceptance criteria']"
 VERDICT_KEYS = [
     "tool",
     "version",
@@ -96,17 +110,12 @@ CHILDREN = """children:
     title: "Decomposition floor"
     components: [agents]
     depends_on: []
-    problem: |
-      A floor is needed.
-    acceptance_criteria:
-      - "the floor writes floor.json"
+    external_waits: [859]
   - key: decision
     kind: implementation
     title: "Decision"
     components: [web, docs]
     depends_on: [floor]
-    problem: |
-      A decision is needed.
   - key: rollout
     kind: plan
     title: "Rollout"
@@ -114,6 +123,7 @@ CHILDREN = """children:
       - floor
       - decision
 """
+KEYS = ["floor", "decision", "rollout"]
 COVERAGE = [
     "| 1. The floor writes a verdict | `floor` |",
     "| 2. The decision reads it | `decision` |",
@@ -122,7 +132,7 @@ COVERAGE = [
 
 
 def child_yaml(children: list) -> str:
-    """A children block from dicts; values in flow form, which is yaml."""
+    """A `children` key from dicts; values in flow form, which is yaml."""
     out = ["children:"]
     for child in children:
         first = True
@@ -133,7 +143,7 @@ def child_yaml(children: list) -> str:
 
 
 def child(key: str, kind="implementation", components=("agents",), depends_on=None, **extra) -> dict:
-    c = {"key": key, "kind": kind, "components": components, "depends_on": depends_on or []}
+    c = {"key": key, "kind": kind, "title": f"Child {key}", "components": components, "depends_on": depends_on or []}
     if isinstance(components, tuple):
         c["components"] = list(components)
     for name, value in list(c.items()):
@@ -146,18 +156,36 @@ def child(key: str, kind="implementation", components=("agents",), depends_on=No
 DROP = object()
 
 
-def decomposition(children: str = CHILDREN, coverage: list = None, block: str = None, tail: str = "") -> str:
-    rows = COVERAGE if coverage is None else coverage
-    if block is None:
-        block = f"## Children\n\n```yaml\n{children}```\n"
+def body(key: str) -> str:
+    """The body section of the child key, with every subsection."""
     return (
-        "# Decomposition: An example\n\nThree children.\n\n## Approach\n\nSplit it.\n\n"
-        + block
-        + "\n## Coverage\n\n| Acceptance criterion of the issue | Covered by |\n| --- | --- |\n"
-        + "".join(row + "\n" for row in rows)
-        + "\n## Order\n\nfloor, then decision, then rollout.\n\n## Questions\n"
-        + tail
+        f"### {key}\n\n#### Problem\n\nIt is needed.\n\n#### Suggested approach\n\n- Do it.\n\n"
+        "#### Non-goals\n\n- Nothing else.\n\n#### Acceptance criteria\n\n1. It is done.\n2. It is checked.\n\n"
     )
+
+
+def bodies(keys: list) -> str:
+    return "".join(body(key) for key in keys)
+
+
+def document(children: str = CHILDREN, sections: str = None, coverage: list = None) -> str:
+    """A decomposition with the frontmatter data children, the `## Children` body sections and the coverage rows."""
+    rows = COVERAGE if coverage is None else coverage
+    sections = bodies(KEYS) if sections is None else sections
+    return (
+        '---\nstatus: complete\nartefact: decomposition\nquestions: []\nreason: ""\n'
+        + children
+        + "---\n# Decomposition: An example\n\nThree children.\n\n## Approach\n\nSplit it.\n\n## Children\n\n"
+        + sections
+        + "## Coverage\n\n| Acceptance criterion of the issue | Covered by |\n| --- | --- |\n"
+        + "".join(row + "\n" for row in rows)
+        + "\n## Order\n\nfloor, then decision, then rollout.\n"
+    )
+
+
+def decomposition(children: list) -> str:
+    """A decomposition of the child dicts, each with its body section."""
+    return document(child_yaml(children), bodies([c["key"] for c in children if "key" in c]))
 
 
 CRITERIA = (
@@ -283,7 +311,7 @@ def check_shape(sb: Sandbox, name: str, proc, verdict, dec: str, issue: str, ref
         return T.check(f"{name}: verdict shape", False, f"no verdict (exit {proc.returncode}): {proc.stderr.strip()}")
     if list(verdict) != VERDICT_KEYS:
         problems.append(f"keys {list(verdict)}")
-    if verdict.get("tool") != "mintswarm-decomposition-floor" or verdict.get("version") != 1:
+    if verdict.get("tool") != "mintswarm-decomposition-floor" or verdict.get("version") != 2:
         problems.append("tool or version")
     if verdict.get("decomposition") != {"path": dec, "sha256": sha256(sb, dec)}:
         problems.append("decomposition binding")
@@ -345,150 +373,217 @@ def case(
 
 
 def check_clean(sb: Sandbox) -> None:
-    case(sb, "clean base", decomposition())
-    case(sb, "clean flow-form children", decomposition(child_yaml([child("a"), child("b", depends_on=["a"])])))
+    case(sb, "clean base", document())
+    case(sb, "clean flow-form children", decomposition([child("a"), child("b", depends_on=["a"])]))
+    deeper = body("floor").replace("- Do it.\n", "- Do it.\n\n##### Detail\n\n```text\n### decoy\n#### Problem\n```\n")
+    case(sb, "deeper and fenced headings", document(sections=deeper + bodies(KEYS[1:])))
+    case(sb, "text before the first section", document(sections="Three children follow.\n\n" + bodies(KEYS)))
 
 
 def check_children_block(sb: Sandbox) -> None:
-    hit = {"hits": ["children-block"], "skipped": True}
-    case(sb, "no children section", decomposition(block="## Kids\n\n```yaml\n" + CHILDREN + "```\n"), **hit)
-    case(sb, "no fence", decomposition(block="## Children\n\n" + CHILDREN), **hit)
-    case(sb, "tilde fence", decomposition(block="## Children\n\n~~~yaml\n" + CHILDREN + "~~~\n"), **hit)
-    case(sb, "bare yaml opener", decomposition(block="## Children\n\nyaml\n" + CHILDREN), **hit)
-    # the open fence runs to the end of the document, so it swallows '## Coverage' too
-    unclosed = decomposition(block="## Children\n\n```yaml\n" + CHILDREN)
-    case(sb, "unclosed fence", unclosed, hits=["children-block", "coverage"], skipped=True, contains="not closed")
-    spaced = decomposition(block="## Children\n\n```yaml  \n" + CHILDREN + "```\t\n")
-    case(sb, "fence lines with trailing whitespace", spaced)
-    case(sb, "unparsable yaml", decomposition("children: [\n  - key: a\n"), **hit)
-    case(sb, "multi-document yaml", decomposition(CHILDREN + "---\n" + CHILDREN), **hit)
-    case(sb, "children empty", decomposition("children: []\n"), **hit)
-    case(sb, "children not a list", decomposition("children:\n  key: a\n"), **hit)
-    case(sb, "no children key", decomposition("kids: []\n"), **hit)
-    case(sb, "child not a mapping", decomposition("children:\n  - floor\n"), **hit)
-    dup = child_yaml([child("a"), child("a")])
-    case(sb, "duplicate key", decomposition(dup), contains="'a'", **hit)
-    case(sb, "missing key", decomposition(child_yaml([child("a"), child(DROP)])), **hit)
-    case(sb, "missing depends_on", decomposition(child_yaml([child("a", depends_on=DROP)])), **hit)
-    case(sb, "depends_on not strings", decomposition(child_yaml([child("a"), child("b", depends_on=[1])])), **hit)
+    def hit(name, text, reason=NOT_A_DECOMPOSITION):
+        case(sb, name, text, ["children-block"], skipped=True, exact={"children-block": [reason]})
+
+    hit("no frontmatter", document().split("---\n", 2)[2])
+    hit("another kind", document().replace("artefact: decomposition", "artefact: plan"))
+    hit("children missing", document(children=""))
+    hit("children empty", document(children="children: []\n"), NO_CHILDREN)
+    hit("a body field", decomposition([child("a", problem="A body")]))
+    hit("a non-integer wait", decomposition([child("a", external_waits=["x"])]))
+    hit("kind design", decomposition([child("a", kind="design")]))
+    hit("missing key", decomposition([child("a"), child(DROP)]))
+    hit("a component key", decomposition([child("a", components=DROP, component="agents")]))
 
 
 def check_child_rules(sb: Sandbox) -> None:
     needs = "child 'a': an implementation child needs a non-empty 'components' list of names"
-    case(sb, "plan child", decomposition(child_yaml([child("a"), child("b", kind="plan", components=DROP)])))
-    case(sb, "kind design", decomposition(child_yaml([child("a", kind="design")])), ["child-kind"], contains="design")
-    case(sb, "kind missing", decomposition(child_yaml([child("a", kind=DROP)])), ["child-kind"])
+    case(
+        sb,
+        "duplicate key",
+        decomposition([child("a"), child("a")]),
+        ["unique-keys", "child-sections"],
+        exact={"unique-keys": ["the key 'a' is used by more than one child"]},
+    )
+    case(
+        sb,
+        "empty key",
+        document(child_yaml([child("a"), child("")]), bodies(["a"])),
+        ["unique-keys", "child-sections"],
+        exact={"unique-keys": ["child 2: the key is empty"]},
+    )
+    case(sb, "plan child", decomposition([child("a"), child("b", kind="plan", components=DROP)]))
     case(
         sb,
         "components missing",
-        decomposition(child_yaml([child("a", components=DROP)])),
+        decomposition([child("a", components=DROP)]),
         ["child-component"],
         exact={"child-component": [needs]},
     )
     case(
         sb,
         "components empty",
-        decomposition(child_yaml([child("a", components=[])])),
-        ["child-component"],
-        exact={"child-component": [needs]},
-    )
-    case(
-        sb,
-        "components a string",
-        decomposition(child_yaml([child("a", components="agents")])),
+        decomposition([child("a", components=[])]),
         ["child-component"],
         exact={"child-component": [needs]},
     )
     case(
         sb,
         "components holding an empty name",
-        decomposition(child_yaml([child("a", components=["agents", ""])])),
+        decomposition([child("a", components=["agents", ""])]),
         ["child-component", "known-components"],
         exact={"child-component": [needs], "known-components": ["child 'a': component '' is not in the base config"]},
     )
     case(
         sb,
-        "a component key",
-        decomposition(child_yaml([child("a", components=DROP, component="agents")])),
-        ["child-component"],
-        exact={
-            "child-component": [
-                "child 'a': has a 'component' key; an implementation child names its components in a 'components' list"
-            ]
-        },
-    )
-    case(
-        sb,
         "a name twice",
-        decomposition(child_yaml([child("a", components=["agents", "docs", "agents"])])),
+        decomposition([child("a", components=["agents", "docs", "agents"])]),
         ["child-component"],
         exact={"child-component": ["child 'a': components names 'agents' twice"]},
     )
-    case(sb, "components list of two", decomposition(child_yaml([child("a", components=["agents", "docs"])])))
-    case(sb, "component web known at base", decomposition(child_yaml([child("a", components=["web"])])))
+    case(sb, "components list of two", decomposition([child("a", components=["agents", "docs"])]))
+    case(sb, "component web known at base", decomposition([child("a", components=["web"])]))
     case(
         sb,
         "component extra unknown at base",
-        decomposition(child_yaml([child("a", components=["extra"])])),
+        decomposition([child("a", components=["extra"])]),
         ["known-components"],
         contains="extra",
     )
     case(
         sb,
         "one unknown name in a list of two",
-        decomposition(child_yaml([child("a", components=["agents", "extra"])])),
+        decomposition([child("a", components=["agents", "extra"])]),
         ["known-components"],
         exact={"known-components": ["child 'a': component 'extra' is not in the base config"]},
     )
     case(
         sb,
         "plan child with unknown component",
-        decomposition(child_yaml([child("a", kind="plan", components=["nope"])])),
+        decomposition([child("a", kind="plan", components=["nope"])]),
         ["known-components"],
     )
 
 
 def check_dependencies(sb: Sandbox) -> None:
     deps = [child("a"), child("b", depends_on=["a"]), child("c", depends_on=["a", "b"])]
-    case(sb, "diamond dependencies", decomposition(child_yaml(deps)))
+    case(sb, "diamond dependencies", decomposition(deps))
     case(
         sb,
         "non-sibling depends_on",
-        decomposition(child_yaml([child("a"), child("b", depends_on=["zzz"])])),
+        decomposition([child("a"), child("b", depends_on=["zzz"])]),
         ["depends-on-siblings"],
-        contains="zzz",
+        exact={"depends-on-siblings": ["child 'b': depends_on names 'zzz', which is not a sibling"]},
     )
     case(
         sb,
         "two-child cycle",
-        decomposition(child_yaml([child("a", depends_on=["b"]), child("b", depends_on=["a"])])),
+        decomposition([child("a", depends_on=["b"]), child("b", depends_on=["a"])]),
         ["no-cycles"],
-        contains="a, b, a",
+        exact={"no-cycles": ["the dependencies form a cycle: a, b, a"]},
     )
     case(
         sb,
         "self-dependency",
-        decomposition(child_yaml([child("a"), child("b", depends_on=["b"])])),
+        decomposition([child("a"), child("b", depends_on=["b"])]),
         ["no-cycles"],
-        contains="b, b",
+        exact={"no-cycles": ["the dependencies form a cycle: b, b"]},
+    )
+
+
+def check_external_waits(sb: Sandbox) -> None:
+    case(sb, "positive waits", decomposition([child("a", external_waits=[1, 859])]))
+    case(
+        sb,
+        "a zero wait",
+        decomposition([child("a", external_waits=[859, 0])]),
+        ["external-waits"],
+        exact={"external-waits": ["child 'a': external wait 0 is not a positive issue number"]},
+    )
+
+
+def check_sections(sb: Sandbox) -> None:
+    def hit(name, sections, reason, text=None):
+        text = document(sections=sections) if text is None else text
+        case(sb, name, text, ["child-sections"], exact={"child-sections": [reason]})
+
+    hit(
+        "a child without a section",
+        bodies(["floor", "rollout"]),
+        "child 'decision': no '### decision' section under '## Children'",
+    )
+    hit(
+        "a section for an unknown key",
+        bodies(KEYS + ["extra"]),
+        "the decomposition: '### extra' under '## Children' names no child",
+    )
+    hit(
+        "a child with two sections",
+        bodies(["floor", "decision", "floor", "rollout"]),
+        "child 'floor': 2 '### floor' sections under '## Children'",
+    )
+    hit(
+        "a fenced section heading",
+        bodies(["floor", "decision"]) + "```markdown\n" + body("rollout") + "```\n\n",
+        "child 'rollout': no '### rollout' section under '## Children'",
+    )
+    hit(
+        "no children section",
+        None,
+        "the decomposition: no '## Children' section",
+        text=document().replace("## Children\n", "## Kids\n"),
+    )
+
+
+def check_layout(sb: Sandbox) -> None:
+    def hit(name, floor, reason):
+        case(
+            sb,
+            name,
+            document(sections=floor + bodies(KEYS[1:])),
+            ["section-layout"],
+            exact={"section-layout": [reason]},
+        )
+
+    hit(
+        "a missing subsection",
+        body("floor").replace("#### Non-goals\n\n- Nothing else.\n\n", ""),
+        f"child 'floor': its '####' subsections are ['Problem', 'Suggested approach', 'Acceptance criteria'], "
+        f"not {LAYOUT}",
+    )
+    hit(
+        "subsections out of order",
+        "### floor\n\n#### Suggested approach\n\n- Do it.\n\n#### Problem\n\nIt is needed.\n\n"
+        "#### Non-goals\n\n- None.\n\n#### Acceptance criteria\n\n1. It is done.\n\n",
+        f"child 'floor': its '####' subsections are ['Suggested approach', 'Problem', 'Non-goals', "
+        f"'Acceptance criteria'], not {LAYOUT}",
+    )
+    hit(
+        "an empty criteria list",
+        body("floor").replace("1. It is done.\n2. It is checked.\n", "- It is done.\n"),
+        "child 'floor': '#### Acceptance criteria' holds no numbered item",
+    )
+    hit(
+        "text before problem",
+        body("floor").replace("### floor\n\n", "### floor\n\nA stray line.\n\n"),
+        "child 'floor': text before '#### Problem'",
     )
 
 
 def check_coverage(sb: Sandbox) -> None:
     hit = ["coverage"]
-    case(sb, "missing coverage row", decomposition(coverage=COVERAGE[:2]), hit, contains="criterion 3")
+    case(sb, "missing coverage row", document(coverage=COVERAGE[:2]), hit, contains="criterion 3")
     rows = COVERAGE[:2] + ["| 3. It rolls out |  |"]
-    case(sb, "empty covered-by cell", decomposition(coverage=rows), hit, contains="criterion 3")
+    case(sb, "empty covered-by cell", document(coverage=rows), hit, contains="criterion 3")
     reworded = ["| 1. A verdict is written | `floor` |", "| 2) Read by the decision | `decision` |", COVERAGE[2]]
-    case(sb, "reworded rows", decomposition(coverage=reworded))
+    case(sb, "reworded rows", document(coverage=reworded))
     paren = CRITERIA.replace("1.", "1)").replace("2.", "2)").replace("3.", "3)")
-    case(sb, "criteria in N) form", decomposition(), issue_text=issue_document(paren))
-    case(sb, "bullet criteria", decomposition(), hit, issue_text=issue_document("- one\n- two\n"))
-    case(sb, "no criteria section", decomposition(), hit, issue_text=issue_document(heading=""))
-    case(sb, "row 10 does not cover 1", decomposition(coverage=["| 10. x | a |"] + COVERAGE[1:]), hit)
-    no_table = decomposition().replace("| Acceptance criterion of the issue | Covered by |\n| --- | --- |\n", "")
+    case(sb, "criteria in N) form", document(), issue_text=issue_document(paren))
+    case(sb, "bullet criteria", document(), hit, issue_text=issue_document("- one\n- two\n"))
+    case(sb, "no criteria section", document(), hit, issue_text=issue_document(heading=""))
+    case(sb, "row 10 does not cover 1", document(coverage=["| 10. x | a |"] + COVERAGE[1:]), hit)
+    no_table = document().replace("| Acceptance criterion of the issue | Covered by |\n| --- | --- |\n", "")
     case(sb, "no coverage table header", no_table, hit)
-    no_section = decomposition().replace("## Coverage\n", "## Mapping\n")
+    no_section = document().replace("## Coverage\n", "## Mapping\n")
     case(sb, "no coverage section", no_section, hit)
 
 
@@ -499,7 +594,7 @@ def check_base_ref(sb: Sandbox) -> None:
 
 
 def check_unusable(sb: Sandbox) -> None:
-    dec = sb.write("unusable decomposition", decomposition())
+    dec = sb.write("unusable decomposition", document())
     issue = sb.write("unusable issue", issue_document())
     not_utf8 = sb.write("not utf-8", b"# Decomposition\n\n\xff\xfe\n")
     good = ["--decomposition", dec, "--issue-document", issue]
@@ -527,15 +622,13 @@ def check_unusable(sb: Sandbox) -> None:
             proc.returncode == 2 and verdict is None and len(proc.stderr.strip().splitlines()) == 1,
             f"exit {proc.returncode}, verdict {'left' if verdict is not None else 'gone'}: {proc.stderr.strip()}",
         )
-    bindir = sb.tmp / "git-only"
-    bindir.mkdir()
-    (bindir / "git").symlink_to(shutil.which("git"))
-    proc, verdict = sb.floor(good + ["--base", "base"], env=dict(sb.env, PATH=str(bindir)))
-    T.check(
-        "unusable yq missing: exit 2, no verdict",
-        proc.returncode == 2 and verdict is None,
-        f"exit {proc.returncode}: {proc.stderr.strip()}",
-    )
+    for value in (str(sb.tmp / "missing"), str(sb.tmp)):
+        proc, verdict = sb.floor(good + ["--base", "base"], env=dict(sb.env, MSW_RUST_BIN=value))
+        T.check(
+            f"unusable MSW_RUST_BIN {Path(value).name}: exit 2, no verdict",
+            proc.returncode == 2 and verdict is None and "MSW_RUST_BIN" in proc.stderr,
+            f"exit {proc.returncode}: {proc.stderr.strip()}",
+        )
 
 
 def check_no_bytecode() -> None:
@@ -543,11 +636,24 @@ def check_no_bytecode() -> None:
         T.check(f"no __pycache__ in {directory.name}", not (directory / "__pycache__").exists())
 
 
+def resolve_binary() -> None:
+    """Makes MSW_RUST_BIN absolute for floor.py; exits 2 when it is missing or not an executable file."""
+    binary = os.environ.get("MSW_RUST_BIN", "")
+    if binary == "":
+        print("selftest.py: MSW_RUST_BIN must name the mintswarm-runner binary", file=sys.stderr)
+        sys.exit(2)
+    path = Path(binary).resolve()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        print(f"selftest.py: MSW_RUST_BIN is not an executable file: {path}", file=sys.stderr)
+        sys.exit(2)
+    os.environ["MSW_RUST_BIN"] = str(path)
+
+
 def main() -> int:
-    for tool in ("git", "yq"):
-        if shutil.which(tool) is None:
-            print(f"selftest.py: {tool} is not on PATH", file=sys.stderr)
-            return 2
+    resolve_binary()
+    if shutil.which("git") is None:
+        print("selftest.py: git is not on PATH", file=sys.stderr)
+        return 2
     sys.dont_write_bytecode = True
     with tempfile.TemporaryDirectory(prefix="msw-decomposition-floor-") as tmp:
         sb = Sandbox(Path(tmp))
@@ -556,6 +662,9 @@ def main() -> int:
         check_children_block(sb)
         check_child_rules(sb)
         check_dependencies(sb)
+        check_external_waits(sb)
+        check_sections(sb)
+        check_layout(sb)
         check_coverage(sb)
         check_base_ref(sb)
         check_unusable(sb)

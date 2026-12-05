@@ -3,12 +3,19 @@
 
     file-children.py PARENT DECOMPOSITION_MD MAP_JSON DECOMPOSITION_URL APPROVAL_URL BASE
 
-Reads the `children:` yaml block of DECOMPOSITION_MD. Before each child it runs
+Reads the children from DECOMPOSITION_MD's frontmatter through the seam ($MSW_RUST_BIN tool
+frontmatter show when set, else runner-at-base.sh frontmatter show), and stops with exit 1 when
+the tool refuses it or a child has no single `### <key>` section under `## Children`. Each
+child's issue body is the `Child of #PARENT, key …, after: …` line followed by its `### <key>`
+section, verbatim but for its heading, with every heading of level 4 or deeper outside fenced
+blocks shifted up two levels (`####` to `##`). Before each child it runs
 `reclassify.py check-parent PARENT --base BASE` and stops on a non-zero exit. Each child is
 created with the `mintswarm` label and one `component:<name>` label per component, its issue
 type set by name from `tracker.kinds.<kind>.issue_type` in `.mintswarm/config.yaml` at BASE,
 added as a sub-issue of its parent, and recorded in MAP_JSON (key to number), so a rerun files
-only the children still missing. Then the blocked-by dependencies are added. Every GitHub call
+only the children still missing. Then the blocked-by dependencies are added: each child is
+blocked by the siblings its `depends_on` names and by the issues its `external_waits` number.
+Every GitHub call
 goes through bot-gh.sh, and every script runs from the checkout this file sits in.
 
 After its last tracker write, or when filing stops early (check-parent refusing or a call
@@ -33,6 +40,8 @@ from pathlib import Path
 
 import yaml
 
+FENCE_RUN = re.compile(r"`{3,}|~{3,}")
+HEADING = re.compile(r"(#+) ")
 ROOT = Path(__file__).resolve().parents[3]
 GITHUB = ROOT / ".mintswarm" / "dogfood" / "github"
 RUNNER_AT_BASE = ROOT / ".mintswarm" / "dogfood" / "runner-at-base.sh"
@@ -84,6 +93,74 @@ def fact_command(args: list) -> list:
     return ["bash", str(RUNNER_AT_BASE), "fact"] + args
 
 
+def frontmatter_command(path: str) -> list:
+    """The seam: $MSW_RUST_BIN tool frontmatter show PATH when MSW_RUST_BIN is set, else runner-at-base.sh."""
+    rust = os.environ.get("MSW_RUST_BIN")
+    if rust:
+        return [rust, "tool", "frontmatter", "show", path]
+    return ["bash", str(RUNNER_AT_BASE), "frontmatter", "show", path]
+
+
+def read_children(path: str) -> list:
+    """The children of the decomposition's frontmatter; raises SystemExit(1) when the tool refuses it."""
+    shown = subprocess.run(frontmatter_command(str(Path(path).resolve())), cwd=ROOT, capture_output=True, text=True)
+    if shown.returncode != 0:
+        detail = shown.stderr.strip()[:200]
+        sys.stderr.write(f"file-children.py: the decomposition's frontmatter does not read: {detail}\n")
+        raise SystemExit(1)
+    frontmatter = json.loads(shown.stdout)
+    if frontmatter.get("artefact") != "decomposition" or not frontmatter.get("children"):
+        sys.stderr.write("file-children.py: the decomposition has no children in its frontmatter\n")
+        raise SystemExit(1)
+    return frontmatter["children"]
+
+
+def headings(lines: list) -> list:
+    """(index, level) of each heading outside fenced blocks."""
+    found = []
+    fence = None  # (character, length) of the open fence
+    for i, line in enumerate(lines):
+        stripped = line.lstrip(" \t")
+        run = FENCE_RUN.match(stripped)
+        if fence is not None:
+            if (
+                run
+                and run.group()[0] == fence[0]
+                and len(run.group()) >= fence[1]
+                and not stripped[len(run.group()) :].strip()
+            ):
+                fence = None
+            continue
+        if run:
+            fence = (run.group()[0], len(run.group()))
+            continue
+        heading = HEADING.match(line)
+        if heading:
+            found.append((i, len(heading.group(1))))
+    return found
+
+
+def sections(text: str) -> dict:
+    """Each `### <key>` section under `## Children`, by key: its lines after the heading, with every heading of
+    level 4 or deeper outside fences shifted up two levels. A key with several sections maps to None."""
+    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    marks = headings(lines)
+    starts = [i for i, level in marks if level == 2 and lines[i].rstrip() == "## Children"]
+    if len(starts) != 1:
+        return {}
+    end = next((i for i, level in marks if i > starts[0] and level <= 2), len(lines))
+    inside = [(i, level) for i, level in marks if starts[0] < i < end]
+    keyed = [i for i, level in inside if level == 3]
+    found = {}
+    for n, start in enumerate(keyed):
+        stop = keyed[n + 1] if n + 1 < len(keyed) else end
+        shifted = {i for i, level in inside if level >= 4 and start < i < stop}
+        body = [lines[i][2:] if i in shifted else lines[i] for i in range(start + 1, stop)]
+        key = lines[start][4:].strip()
+        found[key] = None if key in found else "\n".join(body).strip() + "\n"
+    return found
+
+
 def record(facts: list, base: str) -> bool:
     """Appends each (issue, fact) through the seam; whether every call succeeded."""
     repo = os.environ.get("MSW_REPO")
@@ -107,23 +184,15 @@ def record(facts: list, base: str) -> bool:
     return recorded
 
 
-def body(child: dict, parent: str, link: str, approval: str) -> str:
+def body(child: dict, section: str, parent: str, link: str, approval: str) -> str:
     deps = ", ".join(f"`{d}`" for d in child.get("depends_on") or []) or "none"
-    par = str(child.get("parent", parent)).lstrip("#")
-    text = (
-        f"Child of #{par}, key `{child['key']}`, after: {deps}. The decomposition was approved under the "
-        f"maintainer's judged-80 policy ({approval}). Decomposition: {link}\n\n"
-        f"## Problem\n\n{child['problem'].strip()}\n\n"
-        f"## Suggested approach\n\n{(child.get('approaches') or '').strip()}\n\n"
-        f"## Non-goals\n\n{(child.get('non_goals') or '').strip()}\n"
+    return (
+        f"Child of #{parent}, key `{child['key']}`, after: {deps}. The decomposition was approved under the "
+        f"maintainer's judged-80 policy ({approval}). Decomposition: {link}\n\n" + section
     )
-    criteria = child.get("acceptance_criteria") or []
-    if criteria:
-        text += "\n## Acceptance criteria\n\n" + "\n".join(f"{i + 1}. {c}" for i, c in enumerate(criteria)) + "\n"
-    return text
 
 
-def file_all(children, numbers, types, parent, mapfile, link, approval, base, facts) -> int:
+def file_all(children, bodies, numbers, types, parent, mapfile, link, approval, base, facts) -> int:
     """Files the missing children and their dependencies, adding a link fact to FACTS as each link is made."""
     for child in children:
         key = child["key"]
@@ -133,9 +202,8 @@ def file_all(children, numbers, types, parent, mapfile, link, approval, base, fa
         if subprocess.run(check, cwd=ROOT).returncode != 0:
             sys.stderr.write(f"file-children.py: check-parent refused #{parent}; nothing more filed\n")
             return 1
-        par = str(child.get("parent", parent)).lstrip("#")
         args = ["api", "-X", "POST", "repos/{owner}/{repo}/issues", "-f", f"title={child['title']}"]
-        args += ["-f", f"body={body(child, parent, link, approval)}", "-f", f"type={types[child['kind']]}"]
+        args += ["-f", f"body={body(child, bodies[key], parent, link, approval)}", "-f", f"type={types[child['kind']]}"]
         for label in ["mintswarm"] + [f"component:{c}" for c in child.get("components") or []]:
             args += ["-f", f"labels[]={label}"]
         created = json.loads(gh(*args, "--jq", "{number, id, created_at}").stdout)
@@ -143,24 +211,19 @@ def file_all(children, numbers, types, parent, mapfile, link, approval, base, fa
             "api",
             "-X",
             "POST",
-            f"repos/{{owner}}/{{repo}}/issues/{par}/sub_issues",
+            f"repos/{{owner}}/{{repo}}/issues/{parent}/sub_issues",
             "-F",
             f"sub_issue_id={created['id']}",
         )
-        facts.append(link_fact(par, "sub_issue", str(created["number"]), nanos(created["created_at"])))
+        facts.append(link_fact(parent, "sub_issue", str(created["number"]), nanos(created["created_at"])))
         numbers[key] = str(created["number"])
         Path(mapfile).write_text(json.dumps(numbers))
         print(key, created["number"], flush=True)
     for child in children:
-        blocker_of = [numbers[child["key"]]]
+        blocked = numbers[child["key"]]
         blockers = [numbers[d] for d in child.get("depends_on") or []]
-        external = re.search(r"External dependencies:([^\n]*)", child["problem"])
-        if external:
-            blockers += re.findall(r"#(\d+)", external.group(1))
-        pairs = [(blocker_of[0], b) for b in blockers] + [
-            (str(b).lstrip("#"), blocker_of[0]) for b in child.get("blocks") or []
-        ]
-        for blocked, blocker in pairs:
+        blockers += [str(wait) for wait in child.get("external_waits") or []]
+        for blocker in blockers:
             ident = gh("api", f"repos/{{owner}}/{{repo}}/issues/{blocker}", "--jq", ".id").stdout.strip()
             done = gh("api", "-X", "POST", f"repos/{{owner}}/{{repo}}/issues/{blocked}/dependencies/blocked_by",
                       "-F", f"issue_id={ident}", check=False)  # fmt: skip
@@ -178,11 +241,15 @@ def main(argv: list) -> int:
         sys.stderr.write(__doc__.split("\n\n")[1] + "\n")
         return 2
     parent, decomposition, mapfile, link, approval, base = argv
-    block = re.search(r"```yaml\n(children:.*?)\n```", Path(decomposition).read_text(), re.S)
-    if not block:
-        sys.stderr.write("file-children.py: the decomposition has no children block\n")
+    try:
+        children = read_children(decomposition)
+    except SystemExit as stop:
+        return stop.code
+    bodies = sections(Path(decomposition).read_text(encoding="utf-8"))
+    missing = [child["key"] for child in children if not bodies.get(child["key"])]
+    if missing:
+        sys.stderr.write(f"file-children.py: no single '### <key>' section for {', '.join(missing)}\n")
         return 1
-    children = yaml.safe_load(block.group(1))["children"]
     types = issue_types(base)
     try:
         numbers = json.loads(Path(mapfile).read_text())
@@ -190,7 +257,7 @@ def main(argv: list) -> int:
         numbers = {}
     facts = []
     try:
-        code = file_all(children, numbers, types, parent, mapfile, link, approval, base, facts)
+        code = file_all(children, bodies, numbers, types, parent, mapfile, link, approval, base, facts)
     finally:
         # The links made so far are recorded on every path, a failed call's included.
         recorded = record(facts, base)

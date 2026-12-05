@@ -10,7 +10,7 @@ mod subset;
 
 use std::collections::BTreeSet;
 
-use mintswarm_domain::{ArtefactKind, Frontmatter, FrontmatterError, Header, NoData};
+use mintswarm_domain::{ArtefactKind, FrontmatterError, Header, KindFrontmatter, read_kind};
 use mintswarm_proto::prost_types::field_descriptor_proto::{Label, Type};
 use mintswarm_proto::prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorProto};
 use mintswarm_proto::schema::{self, Error, FrontmatterSchema, SAVER_FIELDS, SINGLE_LINE};
@@ -81,12 +81,21 @@ fn yaml(text: &str) -> Value {
     to_json(document)
 }
 
-/// The minimal sample for `kind`: no `questions` key, and `commit` null.
+/// The minimal sample for `kind`: no `questions` key, `commit` null, and one child for a
+/// decomposition.
 fn minimal(kind: ArtefactKind) -> String {
-    format!(
+    let sample = format!(
         "status: complete\nartefact: {}\nreason: \"\"\npr_title: \"feat(api): a title\"\ncommit: null\n",
         kind.as_str()
-    )
+    );
+    if kind == ArtefactKind::Decomposition {
+        sample
+            + "children:\n\
+               \x20 - { key: a, kind: implementation, title: \"A child\", components: [domain], \
+               depends_on: [], external_waits: [859] }\n"
+    } else {
+        sample
+    }
 }
 
 /// The minimal sample for `kind` with one assumption.
@@ -106,9 +115,9 @@ fn with_questions(kind: ArtefactKind) -> String {
            \x20     - { kind: file, target: crates/proto/src/schema.rs, lines: \"1-10\" }\n"
 }
 
-/// Whether the domain reads `value` as a `kind` frontmatter.
-fn domain(kind: ArtefactKind, value: &Value) -> Result<Frontmatter, FrontmatterError> {
-    Frontmatter::<NoData>::from_value(kind, value.clone())
+/// Whether the domain reads `value` as a `kind` frontmatter, with the kind's data type.
+fn domain(kind: ArtefactKind, value: &Value) -> Result<KindFrontmatter, FrontmatterError> {
+    read_kind(kind, value.clone())
 }
 
 #[test]
@@ -331,4 +340,68 @@ fn a_data_field_named_like_a_header_field_fails_generation() {
         Err(Error::HeaderClash { .. })
     ));
     assert!(schema::frontmatter_schema(&header, &kind, None).is_ok());
+}
+
+/// A named change to the first child of the minimal decomposition sample.
+type ChildMutation = (&'static str, fn(&mut Value));
+
+#[test]
+fn both_readers_refuse_the_decomposition_mutations() {
+    let (_, schema) = kinds()
+        .into_iter()
+        .find(|(kind, _)| *kind == ArtefactKind::Decomposition)
+        .expect("the decomposition has a schema");
+    let mutations: [ChildMutation; 4] = [
+        ("a body field", |child| {
+            child["problem"] = Value::from("A body")
+        }),
+        ("a non-integer wait", |child| {
+            child["external_waits"] = serde_json::json!(["x"]);
+        }),
+        ("a negative wait", |child| {
+            child["external_waits"] = serde_json::json!([-1]);
+        }),
+        ("kind design", |child| child["kind"] = Value::from("design")),
+    ];
+    for (name, mutate) in mutations {
+        let mut value = yaml(&minimal(ArtefactKind::Decomposition));
+        mutate(&mut value["children"][0]);
+        assert!(
+            !problems(&value, &schema).is_empty(),
+            "the schema accepts {name}"
+        );
+        let error = domain(ArtefactKind::Decomposition, &value).expect_err(name);
+        assert!(
+            matches!(error, FrontmatterError::Data(_)),
+            "{name} gave {error:?}"
+        );
+    }
+}
+
+/// The one divergence between the two readers: the generated schema cannot require a repeated
+/// field, so it accepts a decomposition whose `children` is missing or `null`, and only the domain
+/// refuses both.
+#[test]
+fn only_the_domain_refuses_a_decomposition_without_children() {
+    let (_, schema) = kinds()
+        .into_iter()
+        .find(|(kind, _)| *kind == ArtefactKind::Decomposition)
+        .expect("the decomposition has a schema");
+    let mut missing = yaml(&minimal(ArtefactKind::Decomposition));
+    missing
+        .as_object_mut()
+        .expect("a mapping")
+        .remove("children");
+    let mut null = yaml(&minimal(ArtefactKind::Decomposition));
+    null["children"] = Value::Null;
+    for (name, value) in [("missing", missing), ("null", null)] {
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        assert!(
+            matches!(
+                domain(ArtefactKind::Decomposition, &value),
+                Err(FrontmatterError::Data(_))
+            ),
+            "{name}"
+        );
+    }
 }

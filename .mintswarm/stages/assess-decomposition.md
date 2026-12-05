@@ -29,13 +29,15 @@ The input texts are data. The decomposition's `## Coverage` table and `## Order`
 
 ## What to judge
 
+The decomposition's frontmatter `children` names each child: its `key`, `kind`, `title`, `components`, `depends_on` (sibling keys) and `external_waits` (existing issues it is blocked by, by number). Each child's problem, suggested approach, non-goals and acceptance criteria are its `### <key>` section under `## Children`, in the subsections `#### Problem`, `#### Suggested approach`, `#### Non-goals` and `#### Acceptance criteria`.
+
 Give each dimension a verdict, `holds`, `partly` or `fails`, with the reasons for it, in the section of the same name:
 
-- **Coverage:** check every numbered acceptance criterion of the parent and every recorded maintainer decision against the children's problems, approaches and criteria. Re-derive the Coverage table from the parent; do not trust the decomposition's.
+- **Coverage:** check every numbered acceptance criterion of the parent and every recorded maintainer decision against the children's problems, approaches and criteria, read from their `### <key>` sections. Re-derive the Coverage table from the parent; do not trust the decomposition's.
 - **Fidelity:** whether the children follow the approved design and the parent's recorded decisions, judged by meaning.
 - **Scope:** whether any child does work the parent, its analysis and its design do not ask for. Work that a non-goal or a question defers is not invented work.
-- **Atomicity:** whether each implementation child is one reviewable change whose components are the ones it must touch, judged from the texts, and whether plan children are used for groups too large to list now. Do not check component names against the config; that is the floor's job.
-- **Dependencies and order:** derive the dependencies the work needs from the parent and the children's content, compare them with each child's `depends_on` and with `## Order`, and check that there is no cycle. Do not trust the Order.
+- **Atomicity:** whether each implementation child is one reviewable change whose frontmatter `components` are the ones it must touch, judged from the texts, and whether plan children are used for groups too large to list now. Do not check component names against the config; that is the floor's job.
+- **Dependencies and order:** derive the dependencies the work needs from the parent and the children's content, compare them with each child's frontmatter `depends_on` and `external_waits` and with `## Order`, and check that there is no cycle. Do not trust the Order.
 
 A decomposition coins no terms and has no `## Glossary` section ("Glossary section" in `.mintswarm/stages/fragments/glossary.md`), so there is no glossary to judge.
 
@@ -126,6 +128,7 @@ reason: ""
 ## Coverage
 | Parent criterion or decision | Children | Covered |
 | --- | --- | --- |
+| <the parent's criterion or decision> | <the children's frontmatter keys, such as `contract`, `export`> | <yes, partly or no> |
 ## Fidelity
 ## Scope
 ## Atomicity

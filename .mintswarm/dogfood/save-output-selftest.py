@@ -40,6 +40,10 @@ Checks:
   (Questions); every rule text it prints appears verbatim in
   .mintswarm/stages.md; a five-backtick document, nested fences and text
   around the document are saved;
+- decompose replies: one without `children`, one whose child carries a body
+  field (`problem`) and one with a non-integer external wait, each refused
+  by rule 5 with nothing written; a `needs_input` reply with a blocking
+  question and `children: []`, saved;
 - every stage definition in .mintswarm/stages/ (README.md excepted) lists
   the `outputs` fragment in its includes and ends with a worked example,
   its last `markdown` fence, which the saver accepts; no stage definition
@@ -585,6 +589,48 @@ class WorkedExamples(Harness):
         for path in files:
             with self.subTest(file=path.name):
                 self.assertEqual(wrapped_openers(path.read_text(encoding="utf-8").split("\n")), [])
+
+
+def decompose_example():
+    """The worked example of the decompose stage, as reply text."""
+    path = STAGE_DIR / "decompose.md"
+    return worked_example(path.read_text(encoding="utf-8").split("\n"))
+
+
+class Decompositions(Harness):
+    def test_bad_children_are_refused(self):
+        example = decompose_example()
+        first = "  - key: contract\n    kind: implementation\n"
+        cases = [
+            ("no children", re.sub(r"children:\n(?:  .*\n)+", "", example, count=1)),
+            ("a body field", broken(example, first, first + '    problem: "A body"\n')),
+            ("a non-integer wait", broken(example, "external_waits: [42]", "external_waits: [x]")),
+        ]
+        for name, reply in cases:
+            with self.subTest(case=name):
+                self.assertNotEqual(reply, example)
+                path = self.reply_file(reply, "decompose.txt")
+                self.assert_rejected(self.run_script("--text", str(path), str(self.out)), "rule 5")
+
+    def test_a_needs_input_reply_with_no_children_is_saved(self):
+        question = (
+            "questions:\n"
+            "  - id: q1\n"
+            "    kind: must_decide\n"
+            '    question: "Which component owns the export?"\n'
+            '    why: "The split depends on it."\n'
+            "    shape: open\n"
+        )
+        document = (
+            "---\nstatus: needs_input\nartefact: decomposition\n"
+            + question
+            + 'reason: ""\nchildren: []\n---\n# Decomposition: Export reports\n\n'
+            "No sound split until q1 is answered.\n"
+        )
+        path = self.reply_file("````markdown\n" + document + "````\n", "decompose.txt")
+        proc = self.run_script("--text", str(path), str(self.out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.saved(), document)
 
 
 @unittest.skipIf(RUST, "runs save-output.py itself")

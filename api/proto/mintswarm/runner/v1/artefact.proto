@@ -51,7 +51,10 @@ enum ArtefactKind {
   // An implementation plan.
   ARTEFACT_KIND_PLAN = 3 [(artefact_class) = ARTEFACT_CLASS_APPROVABLE];
   // The decomposition of a plan into child issues.
-  ARTEFACT_KIND_DECOMPOSITION = 4 [(artefact_class) = ARTEFACT_CLASS_APPROVABLE];
+  ARTEFACT_KIND_DECOMPOSITION = 4 [
+    (artefact_class) = ARTEFACT_CLASS_APPROVABLE,
+    (artefact_data) = "mintswarm.runner.v1.DecompositionData"
+  ];
   // The assessment of a plan, a decomposition or a landing.
   ARTEFACT_KIND_ASSESSMENT = 5 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
   // The implement stage's handoff.
@@ -69,4 +72,38 @@ enum ArtefactKind {
     (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
     (artefact_without_frontmatter) = true
   ];
+}
+
+// What a decomposition child becomes when it is filed.
+enum ChildKind {
+  // Not set; never written.
+  CHILD_KIND_UNSPECIFIED = 0;
+  // A child that is implemented directly.
+  CHILD_KIND_IMPLEMENTATION = 1;
+  // A child that is planned and decomposed again.
+  CHILD_KIND_PLAN = 2;
+}
+
+// One child issue of a decomposition, as its frontmatter names it. Its body
+// is the prose section `### <key>` under the document's `## Children`.
+message DecompositionChild {
+  // The child's key, unique among its siblings.
+  string key = 1;
+  // What the child becomes when it is filed.
+  ChildKind kind = 2;
+  // The child issue's title, on one line.
+  string title = 3;
+  // The components the child touches.
+  repeated string components = 4;
+  // The keys of the siblings the child is blocked by.
+  repeated string depends_on = 5;
+  // The numbers of the existing issues in the same repository the child is
+  // blocked by: its external waits.
+  repeated uint32 external_waits = 6;
+}
+
+// The data keys of a decomposition's frontmatter.
+message DecompositionData {
+  // The children, in the order the decomposition lists them.
+  repeated DecompositionChild children = 1;
 }

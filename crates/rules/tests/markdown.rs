@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use mintswarm_domain::records::Json;
 use mintswarm_rules::json::read;
 use mintswarm_rules::markdown::{
-    SectionError, document_lines, headings, is_py_space, issue_body, py_rstrip, py_strip,
-    scan_fences, section,
+    SectionError, document_lines, headings, headings_to, is_py_space, issue_body, py_rstrip,
+    py_strip, scan_fences, section,
 };
 
 fn field<'j>(value: &'j Json, key: &str) -> &'j Json {
@@ -197,4 +197,31 @@ fn section_errors_rebuild_floor_py_messages() {
 #[test]
 fn document_lines_strip_one_carriage_return() {
     assert_eq!(document_lines("a\r\r\nb\n"), vec!["a\r", "b", ""]);
+}
+
+#[test]
+fn headings_to_finds_deeper_levels_outside_fences() {
+    let lines = [
+        "# Title",
+        "## Children",
+        "### a",
+        "#### Problem",
+        "##### Detail",
+        "```",
+        "### not a heading",
+        "#### nor this",
+        "```",
+        "####no space",
+        "    ~~~",
+        "### still fenced",
+        "~~~~",
+        "#### Acceptance criteria",
+    ];
+    assert_eq!(
+        headings_to(&lines, 4),
+        [(0, 1), (1, 2), (2, 3), (3, 4), (13, 4)]
+    );
+    assert_eq!(headings_to(&lines, 3), [(0, 1), (1, 2), (2, 3)]);
+    assert_eq!(headings(&lines), [(0, 1), (1, 2)]);
+    assert_eq!(headings(&lines), headings_to(&lines, 2));
 }

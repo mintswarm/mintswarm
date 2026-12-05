@@ -3,67 +3,91 @@
 //!
 //! [`floor`] takes a [`Bundle`], the decomposition and the parent issue's document, each held to
 //! its sha256, the base and the raw config at the base, and gives the `floor.json` record with
-//! the verdict and each rule's outcome, or [`Unusable`] where `floor.py` exits 2. It checks
-//! structure only:
+//! the verdict and each rule's outcome, or [`Unusable`] where `floor.py` exits 2. The children
+//! are read from the decomposition's frontmatter through [`frontmatter::read`], and each child's
+//! body is its `### <key>` section under `## Children`. It checks structure only:
 //!
-//! - `children-block`: the `## Children` section opens with a `` ```yaml `` fence whose block
-//!   parses and has the decompose stage's shape;
-//! - `child-kind`: each child's kind is `implementation` or `plan`;
-//! - `child-component`: an implementation child names one or more components, each once, in a
-//!   `components` list;
+//! - `children-block`: the frontmatter reads as a decomposition's, and its `children` list is
+//!   not empty;
+//! - `unique-keys`: no key is empty, and no two children share a key;
+//! - `child-component`: an implementation child names one or more components, each once;
 //! - `known-components`: every name in a child's `components` is a component of the base config;
 //! - `depends-on-siblings`: `depends_on` names only siblings;
 //! - `no-cycles`: the dependencies have no cycle;
+//! - `external-waits`: each external wait is a positive issue number;
+//! - `child-sections`: each child has exactly one `### <key>` section under `## Children`, and
+//!   no such section names an unknown key;
+//! - `section-layout`: each child's section holds nothing before `#### Problem`, its `####`
+//!   subsections are exactly [`LAYOUT`] in that order, and `#### Acceptance criteria` holds a
+//!   numbered item;
 //! - `coverage`: each numbered criterion of the issue has a row in `## Coverage`.
 //!
-//! After a `children-block` hit the child rules ([`CHILD_RULES`]) are not evaluated. A reason
-//! for a children block that does not parse is the floor's own fixed wording, never the
-//! parser's. It reads nothing itself: extracting the bundle from git and writing the verdict
+//! Headings are found outside fenced blocks only. After a `children-block` hit the child rules
+//! ([`CHILD_RULES`]) are not evaluated. Its reasons are the floor's own fixed wording, never the
+//! reader's. It reads nothing itself: extracting the bundle from git and writing the verdict
 //! belong to the caller.
 
 use mintswarm_config::parse_yaml;
 use mintswarm_domain::records::{BaseRef, Json, RuleResult, Verdict as RuleVerdict};
+use mintswarm_domain::{ChildKind, DecompositionChild, KindFrontmatter};
 use serde_json::Value;
 
 use crate::binding::digest;
 use crate::exit::{Outcome, Unusable, Verdict};
+use crate::frontmatter;
 use crate::json::{self, Style};
-use crate::markdown::{document_lines, issue_body, py_rstrip, py_strip, section};
+use crate::markdown::{document_lines, headings_to, issue_body, py_strip, section};
 use crate::plan_floor::documents::{is_separator, table_cells};
 use crate::plan_floor::{Item, rule, verdict_name};
-use crate::py::{repr, repr_str};
+use crate::py::repr_str;
 
 /// The tool's name, as the verdict records it.
 pub const TOOL: &str = "mintswarm-decomposition-floor";
 
 /// The verdict's version.
-pub const VERSION: i64 = 1;
+pub const VERSION: i64 = 2;
 
 /// The rules, in the order they are evaluated and reported.
-pub const RULES: [&str; 7] = [
+pub const RULES: [&str; 10] = [
     "children-block",
-    "child-kind",
+    "unique-keys",
     "child-component",
     "known-components",
     "depends-on-siblings",
     "no-cycles",
+    "external-waits",
+    "child-sections",
+    "section-layout",
     "coverage",
 ];
 
 /// The rules that read the children, not evaluated after a `children-block` hit.
-pub const CHILD_RULES: [&str; 5] = [
-    "child-kind",
+pub const CHILD_RULES: [&str; 8] = [
+    "unique-keys",
     "child-component",
     "known-components",
     "depends-on-siblings",
     "no-cycles",
+    "external-waits",
+    "child-sections",
+    "section-layout",
 ];
 
-/// The kinds a child may have.
-const KINDS: [&str; 2] = ["implementation", "plan"];
+/// The `children-block` reason for a decomposition whose frontmatter does not read as a
+/// decomposition's.
+pub const NOT_A_DECOMPOSITION: &str =
+    "the decomposition: its frontmatter does not read as a decomposition";
 
-/// The fixed reason for a children block that does not parse as one YAML document.
-pub const UNPARSABLE: &str = "the children block does not parse";
+/// The `children-block` reason for an empty `children` list.
+pub const NO_CHILDREN: &str = "the decomposition: 'children' is empty";
+
+/// The `####` subsections of a child's section, in their order.
+pub const LAYOUT: [&str; 4] = [
+    "Problem",
+    "Suggested approach",
+    "Non-goals",
+    "Acceptance criteria",
+];
 
 /// What the decomposition floor reads, each document bound by its sha256.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,14 +280,15 @@ fn conclude(
 ) -> (Vec<RuleResult>, Vec<String>) {
     let mut results = Vec::new();
     let mut skipped = Vec::new();
-    match parse_children(decomposition) {
+    match read_children(decomposition) {
         Err(reason) => {
-            results.push(rule("children-block", vec![reason]));
+            results.push(rule("children-block", vec![reason.to_owned()]));
             skipped = CHILD_RULES.iter().map(|r| (*r).to_owned()).collect();
         }
         Ok(children) => {
+            let lines = document_lines(decomposition);
             results.push(rule("children-block", Vec::new()));
-            results.push(rule("child-kind", kind_reasons(&children)));
+            results.push(rule("unique-keys", key_reasons(&children)));
             results.push(rule("child-component", component_reasons(&children)));
             results.push(rule(
                 "known-components",
@@ -271,172 +296,82 @@ fn conclude(
             ));
             results.push(rule("depends-on-siblings", sibling_reasons(&children)));
             results.push(rule("no-cycles", cycle_reasons(&children)));
+            results.push(rule("external-waits", wait_reasons(&children)));
+            let (sections, layout) = match child_sections(&lines) {
+                Ok(found) => (
+                    section_reasons(&children, &found),
+                    layout_reasons(&children, &found),
+                ),
+                Err(reason) => (vec![reason], Vec::new()),
+            };
+            results.push(rule("child-sections", sections));
+            results.push(rule("section-layout", layout));
         }
     }
     results.push(rule("coverage", coverage_reasons(issue, decomposition)));
     (results, skipped)
 }
 
-// --- the children block -----------------------------------------------------
+// --- the children -----------------------------------------------------------
 
-/// A child whose shape [`parse_children`] checked: a mapping with a non-empty string `key` and a
-/// `depends_on` list of strings.
-#[derive(Clone, Debug)]
-struct Child {
-    key: String,
-    depends_on: Vec<String>,
-    fields: serde_json::Map<String, Value>,
-}
-
-impl Child {
-    fn get(&self, name: &str) -> Option<&Value> {
-        self.fields.get(name)
+/// The children of the decomposition's frontmatter, or the `children-block` reason.
+fn read_children(text: &str) -> Result<Vec<DecompositionChild>, &'static str> {
+    let children = match frontmatter::read(text) {
+        Ok(document) => match document.frontmatter {
+            KindFrontmatter::Decomposition(read) => read.data.children,
+            KindFrontmatter::Plain(_) => return Err(NOT_A_DECOMPOSITION),
+        },
+        Err(_) => return Err(NOT_A_DECOMPOSITION),
+    };
+    if children.is_empty() {
+        return Err(NO_CHILDREN);
     }
+    Ok(children)
 }
 
-/// The body of the yaml fence that opens `## Children`, or the `children-block` reason.
-fn children_fence(text: &str) -> Result<String, String> {
-    let lines = document_lines(text);
-    let found = section(&lines, "Children", &[1, 2])
-        .map_err(|error| error.message("the decomposition", "Children"))?;
-    let body = found.body;
-    let start = body.iter().position(|line| !py_strip(line).is_empty());
-    let start = match start {
-        Some(start) if py_rstrip(body[start]) == "```yaml" => start,
-        _ => {
-            return Err(
-                "the decomposition: '## Children' does not start with a '```yaml' fence".into(),
-            );
+/// The keys of `children` in order, each once.
+fn unique_keys(children: &[DecompositionChild]) -> Vec<&str> {
+    let mut keys: Vec<&str> = Vec::new();
+    for child in children {
+        if !keys.contains(&child.key.as_str()) {
+            keys.push(&child.key);
         }
-    };
-    let end = body[start + 1..]
-        .iter()
-        .position(|line| py_rstrip(line) == "```")
-        .ok_or_else(|| {
-            "the decomposition: the '## Children' yaml fence is not closed by a '```' line"
-                .to_owned()
-        })?;
-    Ok(body[start + 1..start + 1 + end]
-        .iter()
-        .map(|line| format!("{line}\n"))
-        .collect())
+    }
+    keys
 }
 
-/// The children of the decomposition, their shape checked, or the `children-block` reason.
-fn parse_children(text: &str) -> Result<Vec<Child>, String> {
-    let block = children_fence(text)?;
-    let value = parse_yaml(&block).map_err(|_| UNPARSABLE.to_owned())?;
-    let Value::Object(mut value) = value else {
-        return Err("the children block is not a mapping with a 'children' key".into());
-    };
-    let Some(children) = value.remove("children") else {
-        return Err("the children block is not a mapping with a 'children' key".into());
-    };
-    let children = match children {
-        Value::Array(children) if !children.is_empty() => children,
-        _ => return Err("'children' is not a non-empty list".into()),
-    };
-    let mut parsed: Vec<Child> = Vec::new();
-    for (n, child) in children.into_iter().enumerate() {
-        let n = n + 1;
-        let Value::Object(fields) = child else {
-            return Err(format!("child {n} is not a mapping"));
-        };
-        let key = match fields.get("key") {
-            Some(Value::String(key)) if !key.is_empty() => key.clone(),
-            _ => return Err(format!("child {n} has no 'key' that is a non-empty string")),
-        };
-        if parsed.iter().any(|c| c.key == key) {
-            return Err(format!(
+fn key_reasons(children: &[DecompositionChild]) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let mut repeated: Vec<&str> = Vec::new();
+    for (index, child) in children.iter().enumerate() {
+        let key = child.key.as_str();
+        if key.is_empty() {
+            reasons.push(format!("child {}: the key is empty", index + 1));
+        } else if children[..index].iter().any(|c| c.key == key) && !repeated.contains(&key) {
+            repeated.push(key);
+            reasons.push(format!(
                 "the key {} is used by more than one child",
-                repr_str(&key)
+                repr_str(key)
             ));
         }
-        let depends_on = match fields.get("depends_on") {
-            Some(Value::Array(deps)) => deps
-                .iter()
-                .map(|dep| dep.as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>(),
-            _ => None,
-        };
-        let Some(depends_on) = depends_on else {
-            return Err(format!(
-                "child {}: 'depends_on' is not a list of strings",
-                repr_str(&key)
-            ));
-        };
-        parsed.push(Child {
-            key,
-            depends_on,
-            fields,
-        });
     }
-    Ok(parsed)
+    reasons
 }
 
-/// `value` as the [`Json`] tree [`repr`] writes.
-fn to_json(value: &Value) -> Json {
-    match value {
-        Value::Null => Json::Null,
-        Value::Bool(b) => Json::Bool(*b),
-        Value::Number(n) => n
-            .as_i64()
-            .map(Json::Int)
-            .or_else(|| n.as_u64().map(Json::UInt))
-            .unwrap_or_else(|| Json::Float(n.as_f64().unwrap_or(f64::NAN))),
-        Value::String(s) => string(s),
-        Value::Array(items) => Json::Array(items.iter().map(to_json).collect()),
-        Value::Object(entries) => Json::Object(
-            entries
-                .iter()
-                .map(|(key, item)| (key.clone(), to_json(item)))
-                .collect(),
-        ),
-    }
-}
-
-fn kind_reasons(children: &[Child]) -> Vec<String> {
-    children
-        .iter()
-        .filter(|c| !matches!(c.get("kind"), Some(Value::String(kind)) if KINDS.contains(&kind.as_str())))
-        .map(|c| {
-            let kind = c.get("kind").map_or(Json::Null, to_json);
-            format!(
-                "child {}: kind {} is not 'implementation' or 'plan'",
-                repr_str(&c.key),
-                repr(&kind)
-            )
-        })
-        .collect()
-}
-
-fn component_reasons(children: &[Child]) -> Vec<String> {
+fn component_reasons(children: &[DecompositionChild]) -> Vec<String> {
     let mut reasons = Vec::new();
     for c in children {
-        if c.get("kind").and_then(Value::as_str) != Some("implementation") {
+        if c.kind != ChildKind::Implementation {
             continue;
         }
         let key = repr_str(&c.key);
-        if c.get("component").is_some() {
-            reasons.push(format!(
-                "child {key}: has a 'component' key; an implementation child names its \
-                 components in a 'components' list"
-            ));
-            continue;
-        }
-        let names = match c.get("components") {
-            Some(Value::Array(names)) if !names.is_empty() => names
-                .iter()
-                .map(|n| n.as_str().filter(|n| !n.is_empty()))
-                .collect::<Option<Vec<_>>>(),
-            _ => None,
-        };
-        let Some(names) = names else {
+        let names = &c.components;
+        if names.is_empty() || names.iter().any(String::is_empty) {
             reasons.push(format!(
                 "child {key}: an implementation child needs a non-empty 'components' list of names"
             ));
             continue;
-        };
+        }
         for (index, name) in names.iter().enumerate() {
             if names[index + 1..].contains(name) && !names[..index].contains(name) {
                 reasons.push(format!(
@@ -449,15 +384,12 @@ fn component_reasons(children: &[Child]) -> Vec<String> {
     reasons
 }
 
-fn known_reasons(children: &[Child], components: &[String]) -> Vec<String> {
+fn known_reasons(children: &[DecompositionChild], components: &[String]) -> Vec<String> {
     let mut reasons = Vec::new();
     for c in children {
-        let Some(Value::Array(names)) = c.get("components") else {
-            continue;
-        };
         let mut seen: Vec<&str> = Vec::new();
-        for name in names.iter().filter_map(Value::as_str) {
-            if seen.contains(&name) {
+        for name in &c.components {
+            if seen.contains(&name.as_str()) {
                 continue;
             }
             seen.push(name);
@@ -473,7 +405,7 @@ fn known_reasons(children: &[Child], components: &[String]) -> Vec<String> {
     reasons
 }
 
-fn sibling_reasons(children: &[Child]) -> Vec<String> {
+fn sibling_reasons(children: &[DecompositionChild]) -> Vec<String> {
     let mut reasons = Vec::new();
     for c in children {
         for dep in &c.depends_on {
@@ -497,8 +429,9 @@ enum Colour {
 }
 
 /// One reason per back edge found by a three-colour depth-first search over the sibling edges,
-/// keys and edges in document order, duplicate edges kept.
-fn cycle_reasons(children: &[Child]) -> Vec<String> {
+/// children and edges in document order, duplicate edges kept. An edge goes to the first child
+/// with the key it names.
+fn cycle_reasons(children: &[DecompositionChild]) -> Vec<String> {
     let index = |key: &str| children.iter().position(|c| c.key == key);
     let edges: Vec<Vec<usize>> = children
         .iter()
@@ -510,7 +443,7 @@ fn cycle_reasons(children: &[Child]) -> Vec<String> {
 
     fn visit(
         node: usize,
-        children: &[Child],
+        children: &[DecompositionChild],
         edges: &[Vec<usize>],
         colour: &mut [Colour],
         path: &mut Vec<usize>,
@@ -546,6 +479,138 @@ fn cycle_reasons(children: &[Child]) -> Vec<String> {
         }
     }
     reasons
+}
+
+fn wait_reasons(children: &[DecompositionChild]) -> Vec<String> {
+    children
+        .iter()
+        .flat_map(|c| {
+            c.external_waits
+                .iter()
+                .filter(|wait| **wait == 0)
+                .map(move |wait| {
+                    format!(
+                        "child {}: external wait {wait} is not a positive issue number",
+                        repr_str(&c.key)
+                    )
+                })
+        })
+        .collect()
+}
+
+// --- the child sections -------------------------------------------------------
+
+/// A `### <name>` section under `## Children`: the lines after its heading up to the next `###`
+/// heading or the end of `## Children`, and its `####` subsections.
+struct ChildSection<'a> {
+    name: &'a str,
+    body: &'a [&'a str],
+    /// The index in `body` and the title of each `####` heading, in order.
+    subsections: Vec<(usize, &'a str)>,
+}
+
+/// The `### ` sections under `## Children`, in document order, or the `child-sections` reason
+/// when the document has no single `## Children` section.
+fn child_sections<'a>(lines: &'a [&'a str]) -> Result<Vec<ChildSection<'a>>, String> {
+    let body = section(lines, "Children", &[1, 2])
+        .map_err(|error| error.message("the decomposition", "Children"))?
+        .body;
+    let marks = headings_to(body, 4);
+    let starts: Vec<usize> = marks
+        .iter()
+        .filter(|(_, level)| *level == 3)
+        .map(|(index, _)| *index)
+        .collect();
+    let mut found = Vec::new();
+    for (n, &start) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).copied().unwrap_or(body.len());
+        let subsections = marks
+            .iter()
+            .filter(|(index, level)| *level == 4 && *index > start && *index < end)
+            .map(|(index, _)| (index - start - 1, py_strip(&body[*index][5..])))
+            .collect();
+        found.push(ChildSection {
+            name: py_strip(&body[start][4..]),
+            body: &body[start + 1..end],
+            subsections,
+        });
+    }
+    Ok(found)
+}
+
+fn section_reasons(children: &[DecompositionChild], sections: &[ChildSection<'_>]) -> Vec<String> {
+    let keys = unique_keys(children);
+    let mut reasons = Vec::new();
+    for key in &keys {
+        match sections.iter().filter(|s| s.name == *key).count() {
+            0 => reasons.push(format!(
+                "child {}: no '### {key}' section under '## Children'",
+                repr_str(key)
+            )),
+            1 => {}
+            count => reasons.push(format!(
+                "child {}: {count} '### {key}' sections under '## Children'",
+                repr_str(key)
+            )),
+        }
+    }
+    for found in sections {
+        if !keys.contains(&found.name) {
+            reasons.push(format!(
+                "the decomposition: '### {}' under '## Children' names no child",
+                found.name
+            ));
+        }
+    }
+    reasons
+}
+
+fn layout_reasons(children: &[DecompositionChild], sections: &[ChildSection<'_>]) -> Vec<String> {
+    let keys = unique_keys(children);
+    let mut reasons = Vec::new();
+    for found in sections.iter().filter(|s| keys.contains(&s.name)) {
+        let key = repr_str(found.name);
+        let first = found
+            .subsections
+            .first()
+            .map_or(found.body.len(), |(index, _)| *index);
+        if found.body[..first]
+            .iter()
+            .any(|line| !py_strip(line).is_empty())
+        {
+            reasons.push(format!("child {key}: text before '#### Problem'"));
+        }
+        let titles: Vec<&str> = found.subsections.iter().map(|(_, title)| *title).collect();
+        if titles != LAYOUT {
+            reasons.push(format!(
+                "child {key}: its '####' subsections are {}, not {}",
+                list(&titles),
+                list(&LAYOUT)
+            ));
+        }
+        if let Some(n) = titles.iter().position(|t| *t == "Acceptance criteria") {
+            let start = found.subsections[n].0 + 1;
+            let end = found
+                .subsections
+                .get(n + 1)
+                .map_or(found.body.len(), |(index, _)| *index);
+            if !found.body[start..end]
+                .iter()
+                .any(|line| criterion(line).is_some())
+            {
+                reasons.push(format!(
+                    "child {key}: '#### Acceptance criteria' holds no numbered item"
+                ));
+            }
+        }
+    }
+    reasons
+}
+
+/// `items` as Python writes a list of strings.
+fn list(items: &[&str]) -> String {
+    let items: Vec<String> = items.iter().map(|item| repr_str(item)).collect();
+    format!("[{}]", items.join(", "))
 }
 
 // --- coverage ---------------------------------------------------------------
