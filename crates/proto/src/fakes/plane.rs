@@ -68,8 +68,9 @@
 //! writes the attempt's lease row: with no row, or one below the epoch, the
 //! row becomes `Assigned` at the epoch (a re-grant, for an existing row); a
 //! row at the epoch keeps its state; a row above it, or one at the epoch for
-//! another runner or job, is a bug in the test, which panics. A row's epoch never decreases. The attempt number is one
-//! more than the job's other attempts assigned so far.
+//! another runner or job, is a bug in the test, which panics. A row's epoch
+//! never decreases. The attempt number is one more than the job's other
+//! attempts assigned so far.
 //!
 //! A claim takes up to its `slots` of the runner's queue, in order, at once;
 //! with nothing to take it stays open, and queuing work, or setting
