@@ -26,7 +26,9 @@ MSW_IMPL picks the implementation under test. Unset or empty, the checks run
 floor.py and decision.py; `rust`, they run `$MSW_RUST_BIN tool plan-floor` and
 `$MSW_RUST_BIN tool plan-decision`, the mintswarm-runner binary, whose path is
 resolved against the starting directory. Any other value, or `rust` without an
-executable MSW_RUST_BIN, exits 2 before any check runs. size.py stays on
+executable MSW_RUST_BIN, exits 2 before any check runs. MSW_RUST_BIN is
+required without MSW_IMPL too, because floor.py reads frontmatter through
+its `tool frontmatter show`. size.py stays on
 Python either way. Under Rust the `--components` reasons are expected after
 `plan-floor: ` instead of `floor.py: `, and the checks of Python internals or
 wording are skipped, each printing the Rust test that covers it and failing
@@ -362,19 +364,21 @@ def usage_error(message):
 
 
 def resolve_command():
-    """The mintswarm-runner binary under MSW_IMPL=rust, or None for the Python scripts."""
+    """The mintswarm-runner binary under MSW_IMPL=rust, or None for the Python scripts.
+
+    MSW_RUST_BIN is required under both: floor.py reads frontmatter through its `tool frontmatter show`.
+    It is made absolute in the environment the scripts inherit."""
     impl = os.environ.get("MSW_IMPL", "")
-    if impl == "":
-        return None
-    if impl != "rust":
+    if impl not in ("", "rust"):
         usage_error(f"MSW_IMPL must be unset, empty or rust, not {impl!r}")
     binary = os.environ.get("MSW_RUST_BIN", "")
     if binary == "":
-        usage_error("MSW_IMPL=rust needs MSW_RUST_BIN, the path of the mintswarm-runner binary")
+        usage_error("MSW_RUST_BIN must name the mintswarm-runner binary")
     path = Path(binary).resolve()
     if not path.is_file() or not os.access(path, os.X_OK):
         usage_error(f"MSW_RUST_BIN is not an executable file: {path}")
-    return str(path)
+    os.environ["MSW_RUST_BIN"] = str(path)
+    return str(path) if impl == "rust" else None
 
 
 RUST = os.environ.get("MSW_IMPL", "") == "rust"
@@ -1968,6 +1972,11 @@ def check_blocking_questions(r: Runner) -> None:
             "analysis: the frontmatter is not usable",
         ),
         ("an empty frontmatter", "---\n---\n" + analysis_document(), "analysis: the frontmatter is not usable"),
+        (
+            "a frontmatter with a key its schema does not know",
+            frontmatter("analysis", []).replace('reason: ""', 'reason: ""\nbogus: 1') + analysis_document(),
+            "analysis: the frontmatter is not usable",
+        ),
         (
             "a question of an unknown kind",
             frontmatter("analysis", [("assumption", "Is it?")]).replace("kind: assumption", "kind: blocking")

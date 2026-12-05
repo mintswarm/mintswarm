@@ -3,6 +3,9 @@
 
 Usage: plan_decision_capture.py OUT
 
+MSW_RUST_BIN must name a built mintswarm-runner: floor.py reads frontmatter through its
+`tool frontmatter show`.
+
 Loads `.mintswarm/dogfood/plan-approval/selftest.py`, `floor.py` and `decision.py` from their paths,
 without running their `main`, builds the self-test's sandbox and commits in a temporary directory
 outside the repository, and runs `check_decision`. Every run of `decision.py` that `Decider.run`

@@ -3,6 +3,9 @@
 
 Usage: plan_floor_bundle_capture.py OUT
 
+MSW_RUST_BIN must name a built mintswarm-runner: floor.py reads frontmatter through its
+`tool frontmatter show`.
+
 Builds the repository RECIPE declares in a temporary directory outside the repository, with git plumbing
 only (`hash-object`, `update-index --cacheinfo` into a temporary index, `write-tree` and `commit-tree`) under
 fixed identities and dates, so its commit ids do not depend on the machine. Then, for each case of CASES, it

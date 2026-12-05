@@ -3,6 +3,9 @@
 
 Usage: plan_floor_capture.py OUT
 
+MSW_RUST_BIN must name a built mintswarm-runner: floor.py reads frontmatter through its
+`tool frontmatter show`.
+
 Loads `.mintswarm/dogfood/plan-approval/selftest.py` and `floor.py` from their paths, without running
 their `main`, builds the self-test's sandbox and commits in a temporary directory outside the
 repository, and runs the check groups that exercise the pure floor: GROUPS below. Every run of

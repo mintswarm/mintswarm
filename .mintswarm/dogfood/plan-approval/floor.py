@@ -206,10 +206,12 @@ new dependency's `manifest`.
 
 A usable result record is strict JSON, an object whose `questions` is a list
 of objects, each with a string `question` and a `kind` of `must_decide`,
-`recommended` or `assumption`; no other field is read. A document's
-frontmatter is the lines between a first line that is exactly `---` and the
-next line that is exactly `---`; it is usable when yq reads it as a mapping
-whose `questions`, when present and not null, is such a list.
+`recommended` or `assumption`; no other field is read. A document has
+frontmatter when its first line is exactly `---`; it is usable when
+`mintswarm-runner tool frontmatter show` reads it as its kind's, by the one
+strict schema the savers use, and whose questions are then read as a
+record's. The tool is $MSW_RUST_BIN when that is set, an executable path,
+and otherwise `runner-at-base.sh frontmatter` beside this directory.
 
 The limits of the limit-* rules are NAMES': per key, the largest
 limits_by_component override among NAMES, and the flat limit where none
@@ -260,7 +262,8 @@ Exits 0 when clean, 1 on any hit, 2 on unusable input: bad arguments, an
 unresolvable base ref, a partial clone, a failed fetch into the object store
 (a forged or missing object, a shallow history), no config at the base, an
 invalid config, plan mode `human`, an unreadable or non-UTF-8 plan, issue document, analysis,
-screen record or result record that exists, git or yq missing or failing
+screen record or result record that exists, git or yq missing or failing,
+MSW_RUST_BIN set to no executable file, mintswarm-runner failing to start
 (reading the history too), a stale verdict that cannot be deleted, or any
 unexpected error, reported as a fixed line naming only its class. Unusable
 input leaves no verdict file, unless a stale one could not be deleted. The
@@ -274,7 +277,7 @@ the runner's plan-floor bundle: a failure of the JSON decoder, yq, shlex,
 the operating system or git is caught where it occurs and re-raised as a
 fixed cause `from` it, never shown. The domain errors and the file-error
 phrases come from .mintswarm/dogfood/errors.py, loaded by path. Standard
-library only, apart from running git and yq."""
+library only, apart from running git, yq and mintswarm-runner."""
 
 import contextlib
 import hashlib
@@ -1455,36 +1458,37 @@ def record_questions(text: str) -> list:
     return pairs
 
 
-def frontmatter_block(text: str):
-    """The frontmatter block of a document, the lines between its `---` lines, or None when line 1 is not
-    exactly `---`; raises RecordError when the block is never closed."""
-    if not text.startswith("---\n"):
-        return None
-    offset = 4
-    while True:
-        end = text.find("\n", offset)
-        line = text[offset:] if end < 0 else text[offset:end]
-        if line == "---":
-            return text[4:offset]
-        if end < 0:
-            raise RecordError("the frontmatter is never closed")
-        offset = end + 1
+def frontmatter_command(path: str) -> list:
+    """The command that shows the frontmatter of the document at path: $MSW_RUST_BIN tool frontmatter show, or
+    runner-at-base.sh beside the dogfood directory when MSW_RUST_BIN is unset."""
+    binary = os.environ.get("MSW_RUST_BIN", "")
+    if binary:
+        if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+            raise InputError(f"MSW_RUST_BIN is not an executable file: {binary}")
+        return [binary, "tool", "frontmatter", "show", path]
+    here = Path(__file__).resolve().parent.parent
+    return ["bash", str(here / "runner-at-base.sh"), "frontmatter", "show", path]
 
 
-def frontmatter_questions(block: str) -> list:
-    """The (kind, question) pairs of a frontmatter block, read with yq; raises RecordError when it is not usable."""
+def frontmatter_questions(text: str) -> list:
+    """The (kind, question) pairs of a document's frontmatter, read with `tool frontmatter show`; raises
+    RecordError when the tool refuses it."""
+    with tempfile.TemporaryDirectory(prefix="msw-floor-frontmatter-") as tmp:
+        path = os.path.join(tmp, "document.md")
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        try:
+            shown = subprocess.run(frontmatter_command(path), capture_output=True)
+        except OSError as exc:
+            raise cannot_run("mintswarm-runner", exc) from exc
+    if shown.returncode != 0:
+        raise RecordError("the frontmatter is not usable")
     try:
-        converted = subprocess.run(["yq", "-p=yaml", "-o=json", "."], input=block.encode("utf-8"), capture_output=True)
-    except OSError as exc:
-        raise cannot_run("yq", exc) from exc
-    if converted.returncode != 0:
-        raise RecordError("it is not YAML")
-    try:
-        frontmatter = strict_json(converted.stdout.decode("utf-8"))
+        frontmatter = strict_json(shown.stdout.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-        raise RecordError("it is not YAML") from exc
+        raise RecordError("the frontmatter is not usable") from exc
     if not isinstance(frontmatter, dict):
-        raise RecordError("it is not a mapping")
+        raise RecordError("the frontmatter is not usable")
     questions = frontmatter.get("questions")
     return record_questions(json.dumps({"questions": [] if questions is None else questions}))
 
@@ -1501,10 +1505,9 @@ def question_reasons(text: str, what: str, record=None) -> list:
             return [f"{what}: the result record is not usable: {error}"]
     else:
         try:
-            block = frontmatter_block(text)
-            if block is None:
+            if text.split("\n", 1)[0] != "---":
                 return [f"{what}: no result record and no frontmatter"]
-            questions = frontmatter_questions(block)
+            questions = frontmatter_questions(text)
         except RecordError:
             return [f"{what}: the frontmatter is not usable"]
     return [
