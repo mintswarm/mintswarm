@@ -1,0 +1,705 @@
+# Pipeline definitions
+
+A project defines its pipelines in a definition language: agents, actions and the call sites that use them, written as YAML documents under the `pipelines/` directory of the project's definitions location (see [Pins](projects.md#pins)). This document fixes the language's spelling and states its semantics as rules, for the types, the loader, the engine's store and the pipeline pack to build to. The design is in [#952](https://github.com/mintswarm/mintswarm/issues/952).
+
+**Status.** The whole language is planned until `loader` builds it, and so are its checker and the engine that runs it. The work-item flow that is built is the pipeline table and the planner that [the job queue](job-queue.md#the-pipeline-table-and-the-planner) describes, which the engine replaces.
+
+The document has these parts:
+
+- [Documents and names](#documents-and-names)
+- [References](#references)
+- [Reserved words](#reserved-words)
+- [Discriminated positions](#discriminated-positions)
+- [Action kinds](#action-kinds)
+- [Load-time parameters](#load-time-parameters)
+- [Interpolation](#interpolation)
+- [Durations](#durations)
+- [Exit codes](#exit-codes)
+- [Lifecycle state](#lifecycle-state)
+- [Semantics](#semantics): [6.1](#61-actions-and-results) to [6.10](#610-room-for-forks-and-joins)
+- [The `check` tool](#the-check-tool)
+
+## Documents and names
+
+- **Documents.** A document's top-level keys are `version`, `agents`, `artefacts`, `actions`, `pipelines` and `imports`. The document set is the union of every file under `pipelines/`. Names are unique across it, and a duplicate is a load error; a project entry that replaces a pipeline pack's entry is not a duplicate (see One namespace below). File order never matters, because names resolve late. Built-in kinds, providers and actions are only named in a document, never defined.
+
+  ```yaml
+  version: 1
+  agents:
+    analyst: { model: opus, fragments: ["@mintswarm/pipeline/agents/analyse.md"] }
+  actions:
+    analyse:
+      impl: { kind: agent, agent: analyst }
+      inputs: { issue: issue }
+      outputs: { analysis: analysis }
+  ```
+
+- **One namespace.** Named entries (agents, actions, kinds and pipelines) share one namespace with the imported pipeline packs. A project entry with the same name as a pipeline pack's entry replaces it whole, and every pipeline pack call site that calls that name then calls the project's entry. A replaced entry is still type-checked at every call site that uses it: an override that changes a signature fails at load, and the error names the call sites.
+
+- **Names.** A name matches `[a-z][a-z0-9_]*` and is none of `true`, `false` and `null`, which the YAML reader turns into a boolean or a null as a value. The rule covers agents, actions, kinds, pipelines, call sites, `as:` names, outcomes, parameters, inputs and outputs. A name therefore never holds `:`, `/`, `.`, `@`, `$`, `{` or `}`.
+
+  ```yaml
+  - call: review
+    as: review_plan
+    outcome: { change_request: [{ restart: write_plan }] }
+  ```
+
+## References
+
+Each reference form is spelled once:
+
+- **Artefact reference:** `<call>:<output>`, where `<call>` is a call-site name in the same sequence (its `as:`, else its action name).
+
+  ```yaml
+  with: { subject: write_plan:plan }
+  ```
+
+- **Sequence input:** `$in.<name>`, a sequence's own input. Inside an action's own fields (its hooks, a human action's `prompt`), `$in.<name>` names that action's own input.
+
+  ```yaml
+  with: { analysis: $in.analysis }
+  ```
+
+- **Provider:** `{ provided: <name> }`, from the closed list of [6.5](#65-binding-and-definite-assignment).
+
+  ```yaml
+  with: { issue: { provided: issue } }
+  ```
+
+- **Provider with ref:** `{ provided: origin_run, ref: <call path>:<output> }`, and the same for `previous_run`.
+
+  ```yaml
+  with: { plan: { provided: origin_run, ref: plan:plan } }
+  ```
+
+- **Call path:** call-site names joined by `/`. In a cross-run ref it is relative, read from the origin pipeline's root: `plan:plan` names the output `plan` of the root call site `plan`, and `implement/write_code:handoff` names the output `handoff` of `write_code` inside the root call site `implement`. The absolute form starts with the pipeline name, as in `implementation/implement/write_code`. `/` separates segments, and only the last `:` comes before the output name.
+
+- **Pack reference:** `"@<owner>/<pack>/<path>"`, always quoted, because YAML reserves a leading `@`. A pipeline pack name is always exactly two segments, so the third segment starts the path inside the pipeline pack.
+
+  ```yaml
+  fragments: ["@mintswarm/pipeline/agents/analyse.md"]
+  ```
+
+- **Local reference:** a path relative to the definitions location, which never starts with `@`.
+
+  ```yaml
+  template: pipelines/templates/plan.md
+  ```
+
+No string reads as two forms:
+
+- a pack reference starts with `@`, which no other form can hold, because names never hold `@` and a local reference never starts with it;
+- an artefact reference holds exactly one `:` and no `@` or `/`, because names hold neither;
+- a call path with an output appears only under `ref`, where `/` separates segments and the one `:` precedes the output;
+- `$in.` and `$param.` are prefixes no name can take, because a name never holds `$` or `.`;
+- a local reference never starts with `@` and appears only in file positions (`fragments`, `template`, `instructions`).
+
+## Reserved words
+
+`do_step`, `skip`, `skip_to`, `restart`, `exit`, `stop`, `rematch`, `reset` and `default` are reserved. They are refused as action names and as `as:` names. `default` is a routing key and never an outcome.
+
+The control expressions and the state action are spelled once:
+
+| Form | Spelling |
+| --- | --- |
+| `do_step`, `skip`, `stop`, `rematch` | the bare string |
+| `restart` | `{ restart: <call> }` |
+| `skip_to` | `{ skip_to: <call> }` |
+| `exit` | `{ exit: <outcome> }` |
+| `reset` (state action) | `{ reset: { call: <guarded call>, rounds: <from> } }`, where `rounds` names the `from` call site of the counter |
+
+A bare `restart`, `skip_to`, `exit`, `reset` or `default` string in a chain is refused, and so is a mapping keyed by `do_step`, `skip`, `stop` or `rematch`.
+
+## Discriminated positions
+
+Every position that takes more than one form names what tells its forms apart, so the types need no untagged choice:
+
+| Position | Forms and discriminant |
+| --- | --- |
+| Call-list entry | A mapping with the key `call` is a call site. A mapping with the key `parallel` is the reserved fork entry of [6.10](#610-room-for-forks-and-joins), which the first loader refuses. Anything else is refused. |
+| Chain entry | A bare string that is `do_step`, `skip`, `stop` or `rematch` is that control expression; any other bare string is a call of that action with no arguments. A mapping with `call` is a call site. A one-key mapping whose key is `restart`, `skip_to`, `exit` or `reset` is that control expression or state action. No other mapping is a chain entry. |
+| Input binding | A string starting `$in.` is a sequence input, one starting `$param.` is a load-time parameter, and any other string is an artefact reference. A mapping holds exactly one of `provided` (a provider, with optional `ref`) and `template` (a composed text, see [Interpolation](#interpolation)). |
+| Input declaration | A string is a kind, and a list is a kind list. A mapping has `kind` (a kind or a kind list) and optional `optional`. |
+| Output declaration | A string is a kind. A mapping has `kind` and at most one of `optional` and `required_when`, plus `from` (an artefact reference) on a sequence's outputs. |
+| Call arguments, built-ins included | `params` holds only load-time values (strings and action names), and `with` holds only input bindings. The one-key shorthand `{ <action>: { … } }` is refused. |
+| Trigger | Exactly one of `issue`, `comment` and `pr`, beside optional `limit` and `concurrency`. |
+
+```yaml
+before:
+  - call: post_comment
+    with: { body: $in.package }
+  - call: assign
+    params: { reason: escalation }
+after: [commit]
+```
+
+**Every outcome-map entry is a list.** `reject: [stop]` and `change: [{ restart: write_plan }]` are entries, and `[]` falls through explicitly. These are spelled like outcome-map entries, as lists of chain entries:
+
+- `before` and `after` hooks;
+- `on_status` handlers;
+- `rounds` `exceeded` chains;
+- timeout `then` chains;
+- the trigger `limit` `exceeded` chain.
+
+**Call-site keys.** A call site holds `call` and optionally:
+
+- `as`, its name in the sequence when it is not the action's name;
+- `with`, its input bindings, and `params`, its load-time values;
+- `outcome`, its outcome map, and `on_status`, its status handlers;
+- `rounds`, a list of `{ from, max, exceeded }` guard entries;
+- `timeouts` on a human call, or `timeout` on an agent or `command` call;
+- `before` and `after` hooks.
+
+## Action kinds
+
+Every action has an `impl` block, internally tagged on `kind`. A document may define four action kinds:
+
+| `kind` | Fields |
+| --- | --- |
+| `agent` | `agent`, the agent it runs, and optional `fragments`, agent fragments that append after the agent's own |
+| `command` | `argv` and `exit_codes` (see [Exit codes](#exit-codes)) |
+| `human` | `who: { action: <tracker action> }`, the `tracker.actions` entry whose holders may answer, and `prompt` |
+| `sequence` | `calls`, the call list |
+
+`builtin` is the action kind of the code-defined catalogue: documents call built-ins by name and never define them, and an `impl` block with `kind: builtin` is refused. The block key is `impl`, never `executor`, because an executor is who takes a job.
+
+An action's other keys are `inputs`, `outputs`, `outcomes`, `params`, `outcome`, `on_status`, `before`, `after`, `rewind` and `state`.
+
+```yaml
+run_gates:
+  impl:
+    kind: command
+    argv: ["mintswarm-runner", "tool", "run-gates", "--cache", "build/gate-cache"]
+    exit_codes: { 0: pass, 1: fail }
+  outputs: { report: gate_report }
+```
+
+A pipeline is a top-level sequence with a trigger: an entry under `pipelines` has `trigger` and `calls`, and may declare `state` as a sequence does.
+
+## Load-time parameters
+
+- **Declaration.** An action declares its load-time parameters under `params`, each as `{ type: string }` or `{ type: action, outputs: { <name>: <kind>, … } }`.
+- **Values.** A call site gives values under `params`: a string, or an action name. Inside the action, `$param.<name>` stands for the value, and the loader substitutes every `$param.<name>` before any check.
+- **The type check.**
+  - A parameter of `type: string` takes only a scalar string.
+  - A parameter of `type: action` takes a name that resolves to an action whose outputs include every declared output with its kind.
+  - A `$param.<name>` of `type: action` may appear only as a built-in's action-valued argument.
+
+A string parameter: `approve` declares `action`, and each call site names the tracker action it waits on.
+
+```yaml
+approve:
+  params: { action: { type: string } }
+  impl:
+    kind: human
+    who: { action: $param.action }
+    prompt: "This waits for your approval: {$in.subject}"
+  before:
+    - call: assign
+      params: { reason: $param.action }
+```
+
+A call site gives the value:
+
+```yaml
+- call: approve
+  as: approve_plan
+  params: { action: approve_plan }
+```
+
+An action-valued parameter, passed on to a built-in:
+
+```yaml
+gated_plan:
+  params: { assessment: { type: action, outputs: { verdict: verdict } } }
+  inputs: { plan: plan }
+  impl:
+    kind: sequence
+    calls:
+      - call: check_verdict
+        params: { assessment: $param.assessment }
+        with: { issue: { provided: issue }, plan: $in.plan }
+```
+
+`check_verdict` is called with its assessment under `params` and the assessment's own input bindings under a flat `with`, which is checked against that action's inputs. No nested `inputs` key is used:
+
+```yaml
+- call: check_verdict
+  params: { assessment: assess_plan }
+  with:
+    issue: { provided: issue }
+    analysis: $in.analysis
+    plan: write_plan:plan
+    floor: plan_floor:record
+```
+
+## Interpolation
+
+- **Placeholder.** A placeholder is `{<reference>}`, where the reference is an artefact reference, `$in.<name>` or `$param.<name>`. A `$param.<name>` placeholder is substituted at load time. `{{` and `}}` write literal braces.
+- **Where.** Placeholders are read in three places only, and a placeholder anywhere else is refused:
+  - agent instructions and artefact templates;
+  - a human action's `prompt`, where `$in.<name>` names the action's own inputs;
+  - a **template binding**, `{ template: "<text>" }`, in an input-binding position under `with`.
+- **Template bindings.** A template binding gives the input a composed text. Only an input of kind `any` accepts one, such as the `body` of `post_comment` and of `open_draft_pr`. Each placeholder in it counts as a binding for definite assignment. A plain artefact binding such as `with: { body: write_code:handoff }` stays the way to pass one artefact whole.
+- **Quoting.** A template value is quoted or written as a block scalar, because YAML reads a plain `{` as a flow mapping.
+- **Rendering** substitutes an artefact's rendered prose body, never its frontmatter: interpolation renders the prose, and frontmatter stays data. A data-only built-in kind renders as its canonical human form, which code fixes per kind.
+
+```yaml
+- call: post_comment
+  with: { body: { template: "Ready for approval: {$in.package}" } }
+```
+
+## Durations
+
+A duration is a positive decimal integer without a leading zero, followed by `m` (minutes), `h` (hours) or `d` (days) and nothing else: `30m`, `4h`, `2d`.
+
+## Exit codes
+
+A `command` action maps exit codes to outcomes under `exit_codes`:
+
+```yaml
+exit_codes: { 0: pass, 1: fail }
+```
+
+The YAML reader yields each key as a string. A key is valid only as a decimal integer from 0 to 255, without a sign or a leading zero. An exit code that is not listed gives the status `failed`.
+
+## Lifecycle state
+
+- **Where.** `state: <value>` sits on an action, and on a sequence for its call sites.
+- **Values.** It takes only the six work states: `planning`, `awaiting approval`, `implementing`, `in review`, `awaiting merge` and `escalated`.
+- **Derived states.** `none`, `queued`, `blocked` and `done` come from the queue's derived predicates and the run's end, and a definition that declares one is refused.
+- **Resolution.** Every non-sequence action resolves to one state:
+  - the action's own `state` wins; a built-in's fixed state, such as `merge` as `awaiting merge` and `await_children` as `implementing`, and a human action's default of `awaiting approval` count as its own;
+  - otherwise the nearest enclosing sequence's `state` applies;
+  - an action that resolves to none is refused.
+- **Storage.** The compiled program stores the state per call path.
+
+```yaml
+implement_stage:
+  state: implementing            # its agent and `command` call sites show implementing
+  impl:
+    kind: sequence
+    calls:
+      - call: write_code
+      # …
+review_cap:
+  state: escalated
+  impl: { kind: human, who: { action: approve_pr }, prompt: "Open findings: {$in.findings}" }
+```
+
+## Semantics
+
+The rules below are normative for the types, the loader and the engine.
+
+### 6.1 Actions and results
+
+- An action has:
+  - a name;
+  - an action kind, with its kind-specific fields in `impl`;
+  - `inputs`: each a name mapped to a kind, a kind list, or `{ kind, optional }`;
+  - `outputs`: each a name mapped to a kind, or `{ kind, optional }` or `{ kind, required_when: <input> }`;
+  - `outcomes`: names beyond its own routing keys;
+  - `before` and `after` hooks, an outcome map, `on_status` and `rewind`.
+- **Load-time parameters** (`params`) are strings, or actions for built-ins only: an action-valued parameter ends only in a built-in's argument. They are distinct from inputs, which are artefacts.
+- **Known outcomes** are the action's own outcome-map keys plus its declared `outcomes`.
+  - An action that declares none has only `done`.
+  - `default` is a reserved routing key, never an outcome.
+  - A sequence's outcomes are derived from its reachable `exit`s, plus `done`.
+- **Every invocation returns a result:**
+  - a `status`: `complete`, `failed`, `suspended` or `cannot_proceed`;
+  - an `outcome`, meaningful only when the status is `complete`;
+  - its artefacts.
+- A runtime outcome outside the known set is a protocol error and becomes `failed`.
+- `suspended` is a pause while the invocation waits for a person's answer or for children. It is never caught, and the same invocation resumes afterwards.
+- `failed` reaches `on_status` only after the engine's retries are spent (`ATTEMPT_CAP`).
+
+### 6.2 Routing
+
+- **An outcome map is a switch.** For an outcome `o`, the engine takes the first of these that exists:
+  1. the call site's entry for `o`;
+  2. the action's entry for `o`;
+  3. the call site's `default`;
+  4. the action's `default`.
+
+  If none exists, the run falls through to the next call site. A call-site entry replaces the action's entry whole, and `[]` falls through explicitly.
+- **An entry is a chain** of:
+  - calls, each a call site with its own routing;
+  - state actions (`reset`), which are conditional on the chain's transfer ([6.4](#64-loops-and-termination));
+  - at most one control expression, last.
+- **An action's own map** may call actions, and may use `skip` and `stop`. `restart`, `skip_to` and `exit` appear only on call sites. The loader refuses unknown outcome keys.
+- **Exhaustive sequence outcomes.** Every call site of a sequence routes each of the sequence's outcomes other than `done`. `[]` acknowledges an outcome explicitly.
+- **Hook order:**
+  1. the call site's `before`;
+  2. the action's `before`;
+  3. the action kind's execution;
+  4. the action's `after`;
+  5. the call site's `after`;
+  6. outcome dispatch.
+
+  A hook's failure is a status of the call site.
+- **`on_status`** catches `failed` and `cannot_proceed`, and is merged like an outcome map.
+  - It is fail-closed: a handler that does not end in a control expression passes the status up.
+  - An uncaught status propagates to the enclosing call site, and at the root to the engine's escalation.
+
+```yaml
+- call: write_plan
+  on_status: { cannot_proceed: [{ exit: cannot_plan }] }
+  after:
+    - call: publish
+      with: { artefact: write_plan:plan }
+```
+
+### 6.3 Control expressions
+
+| Expression | Effect at the root of its chain | Where legal |
+| --- | --- | --- |
+| `do_step` | run the guarded call once more, applying the held resets of the issuing chain ([6.4](#64-loops-and-termination)) | only as an outcome of a human action reached from an `exceeded` chain |
+| `skip` | in an ordinary chain, skip the root call, whose outputs are absent; in an `exceeded` chain, accept the loop ([6.4](#64-loops-and-termination)) | anywhere |
+| `{ skip_to: <call> }` | jump forwards within the same sequence | call sites |
+| `{ restart: <call> }` | jump backwards within the same sequence | call sites; needs a `rounds` entry |
+| `{ exit: <outcome> }` | leave the sequence with the outcome, which the parent call site routes | call sites |
+| `stop` | end the pipeline run and the work item's work ([6.7](#67-effects-scopes-and-rewind)) | anywhere |
+| `rematch` | evaluate the triggers again ([6.8](#68-triggers)) | anywhere |
+
+- A control expression unwinds to the root of its chain and acts at that position.
+  - In an ordinary chain, the root is the call site whose routing started the chain.
+  - In an `exceeded` chain, including the chains of human calls made from it, the root is the call site that issued the guarded transfer, not the guarded call ([6.4](#64-loops-and-termination)).
+- `{ reset: { call, rounds } }` is a state action, not a control expression. It zeroes one counter, and takes effect only as [6.4](#64-loops-and-termination) states.
+- A `restart` that would cross an irreversible effect ([6.7](#67-effects-scopes-and-rewind)) is refused.
+  - The refusal becomes the status `failed` on the call site whose routing issued the restart.
+  - That call site's `on_status`, or the escalation, handles it.
+- **Rematch.** A `rematch` abandons every frame of the run, ends the run with the outcome `rematched`, pins again and matches the triggers again. A match on any pipeline in the run's lineage escalates. The ended run's artefacts are available as `{ provided: previous_run }`.
+
+### 6.4 Loops and termination
+
+- **`rounds`** sits on the restarted call site. It has one entry per restarting call site, each with `from`, `max` and `exceeded`.
+- **Counters** are keyed by (guarded call, `from`) within a frame, and start at zero.
+- **Resets are conditional on their chain's transfer.** The resets of a routing chain that ends in a backward transfer are held until the guard decides that transfer.
+  - When the transfer goes ahead, they apply before the consumed counter is raised.
+  - When the transfer is cancelled, they stay held with the `exceeded` chain's invocation, stored with the frame. They do not apply.
+  - When that `exceeded` chain ends in a person's `do_step`, the held resets apply, because a person issued the step.
+  - When the chain ends in any other way (`skip`, `exit`, `stop`, a `restart` of another call, or a status that leaves the chain), the held resets are dropped.
+  - The hold can outlast a human wait of days, so it lives in Postgres with the frame, not in the engine's memory, and survives an engine restart.
+- **The guard** runs when a guarded backward transfer from `from` arrives at the guarded call:
+  1. If the counter equals `max`, the transfer is cancelled. The issuing chain's resets are held, as above, and the `exceeded` chain runs instead of the call. The chain ends in a control expression.
+  2. Otherwise, the issuing chain's resets apply, the counter is raised by one, and the call runs.
+
+  `max` is therefore the number of restarts allowed from that `from`. The guarded call runs at most `max + 1` times per frame for that loop. The first entry into the call is not a transfer and is not counted.
+- **The `exceeded` chain** has the issuing call site (`from`) as its root. It never re-enters the loop without a counter change, except by a person's `do_step`. Its endings:
+  - **`skip` accepts the loop.** Control resumes at the call site after `from`. The pass is not raised, no counter changes, the held resets are dropped, and the loop's latest revisions stay current.
+  - **`do_step`** is legal only as a person's choice. It applies the held resets and runs the guarded call once more. It raises the pass, with the guarded call as the target, and raises no counter.
+  - **`{ restart: <call> }`** must target another call, under its own `rounds` entry, whose counter it consumes; a `restart` of the guarded call itself is refused. The held resets are dropped. Resets written inside the `exceeded` chain are conditional on its own transfer, like any chain's.
+  - **`exit` and `stop`** leave the frame, and the held resets are dropped.
+- **Every backward transfer needs a matching `rounds` entry**, whether it comes from an outcome map, `on_status`, a hook, a timeout chain or an `exceeded` chain. An unguarded backward transfer is a load error.
+- **Counters are frame-local.**
+  - Each entry into a sequence starts its counters at zero.
+  - Inside a frame, only a guarded transfer that goes ahead raises a counter, and only a reset that applies zeroes one.
+  - Counters are written, never read: no arithmetic and no variables.
+- **Rank.** Within a frame, counters are totally ordered:
+  1. A counter whose guarded call comes earlier in the sequence ranks higher, because its loop encloses more of the sequence.
+  2. Between two counters on the same guarded call, the one whose `from` comes later in the sequence ranks higher, because its loop encloses the other.
+- **Resets** are legal only in a chain that ends in a backward transfer whose consumed counter ranks strictly above every counter the chain resets. The loader builds the reset graph over this rank and refuses a cycle.
+- **The invocation graph** is acyclic. It is built after load-time parameters are substituted, and covers sequence calls, hooks, outcome chains, status chains, timeout chains, rewind chains, `exceeded` chains and built-in action parameters.
+- **`do_step`** is legal only as an outcome of a human action reached from an `exceeded` chain; the loader refuses it anywhere else. A person's `do_step` is the only way past a bound.
+
+**The pipeline pack's loops pass these rules.** `implement_stage` calls `write_code` (position 1), `run_gates` (2), `push` (3), `check_review` (4) and `review_code` (5):
+
+```yaml
+- call: write_code
+  rounds:
+    - from: run_gates
+      max: 2
+      exceeded: [{ exit: gates_exhausted }]
+    - from: review_code
+      max: 4
+      exceeded:
+        - call: review_cap
+          with: { findings: review_code:findings }
+- call: run_gates
+  outcome: { fail: [{ restart: write_code }] }
+# …
+- call: review
+  as: review_code
+  outcome:
+    change_request:
+      - reset: { call: write_code, rounds: run_gates }
+      - restart: write_code
+```
+
+- Both counters guard `write_code`, and `from: review_code` (position 5) ranks above `from: run_gates` (position 2).
+- `review_code`'s `change_request` resets `(write_code, run_gates)` and restarts `write_code`, consuming `(write_code, review_code)`. This is legal.
+- At the cap, that reset is held with `review_cap`'s wait. It applies only if the person chooses `continue`, which `review_cap` routes to `[do_step]`, and gives the extra pass a fresh gate budget. Otherwise it is dropped.
+- In `plan_stage`, `from: approve_plan` (position 6) ranks above `from: review_plan` (position 2). `approve_plan`'s `change` resets `(write_plan, review_plan)` and consumes `(write_plan, approve_plan)`. This is legal.
+
+**The pipeline pack's `exceeded` chains pass definite assignment.**
+
+- In `plan_stage`, at the cap, `review_plan`'s `change_request` runs `exceeded: [skip]` with root `review_plan`. Control resumes at `plan_floor`, in the same pass. `write_plan:plan` was produced in the current pass, so the bindings of `review_plan`, `plan_floor`, `check_verdict`, `plan_package`, `approve_plan` and `plan_glossary` are present, and so is the stage's output `plan`.
+- In `implement_stage`, at the cap, `review_code`'s `change_request` calls `review_cap`, with root `review_code`.
+  - `accept: [skip]` resumes after `review_code`, which ends the sequence with `done`. `write_code:handoff` and the draft PR are current from this pass.
+  - `continue: [do_step]` applies the held gate reset and runs `write_code` once more, in a new pass.
+  - `stop: [stop]` stops.
+
+**A reset the loader refuses.** A `run_gates` outcome `fail: [{ reset: { call: write_code, rounds: review_code } }, { restart: write_code }]` consumes the lower-ranked `(write_code, run_gates)` while resetting the higher-ranked `(write_code, review_code)`. A gate failure would then undo the review bound for ever, so the loader refuses it.
+
+**A construction that conditional resets bound.** A sequence calls A (position 1), B (2), C (3) and D (4):
+
+```yaml
+- call: a
+  rounds: [{ from: c, max: 3, exceeded: [skip] }]
+- call: b
+  rounds: [{ from: d, max: 2, exceeded: [{ exit: x }] }]
+- call: c
+  outcome: { done: [{ reset: { call: b, rounds: d } }, { restart: a }] }
+- call: d
+  outcome: { done: [{ restart: b }] }
+```
+
+- Every load rule passes: C's chain consumes `(a, c)`, which ranks above `(b, d)`.
+- If a cancelled transfer applied its reset, then once `(a, c)` reached its `max`, each pass through C would zero `(b, d)`, skip to D, restart B, and cycle B, C, D for ever.
+- With conditional resets, C's reset is held and then dropped when the `exceeded` chain ends in `skip`. `(b, d)` therefore runs out after its `max` restarts of B, and its `exceeded` chain exits.
+
+#### Termination
+
+If every job's executor returns, every automatic execution reaches completion, failure, escalation or suspension after finitely many invocations. The loader relies on this property, for these reasons:
+
+- **The measure** of a frame is the vector of remaining budgets (`max − counter`) of its counters, ordered by rank from highest to lowest and compared lexicographically.
+- **It strictly decreases on every guarded backward transfer that goes ahead.** That transfer lowers its consumed counter's budget by one, and it raises only the budgets of strictly lower-ranked counters, through the resets it applies. The vector is bounded below by zero.
+- **A cancelled transfer** only holds its chain's resets, so it changes no budget. The held resets apply only if a person's `do_step` ends the `exceeded` chain, and every other ending drops them.
+- **The `exceeded` chain ends in one of four ways**, so it never re-enters the loop automatically:
+  - a forward move (`skip` resumes after `from`);
+  - leaving the frame (`exit`, `stop`);
+  - another guarded transfer, which lowers a budget;
+  - `do_step`, which only a person issues.
+- **Forward moves** are bounded by the sequence's length.
+- **Frame depth** is bounded, because the invocation graph is acyclic.
+- **Timeout chains** contain no backward transfer without a guard, by the same rule.
+- **The failover restart** ([6.6](#66-passes-revisions-and-evidence)) counts as an attempt of the job that was running, so `ATTEMPT_CAP` bounds it. It raises no counter.
+
+### 6.5 Binding and definite assignment
+
+- **Every input is bound by name at every call site**, under `with`, by one of the binding forms of [Discriminated positions](#discriminated-positions): an artefact reference `<call>:<output>` naming a call site in the same sequence, `$in.<name>` naming a sequence input, `{ provided: <name> }` naming a provider, or a template binding. Omitting an optional input is fine.
+- **Providers** are a closed list in code: `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `refusal`, `previous_run` and `origin_run`.
+- **Cross-run references.** `previous_run` and `origin_run` take `ref: <call path>:<output>`. The call path is relative and is read from the origin pipeline's root: `plan:plan` names the output `plan` of the call site `plan` at the root of the pipeline whose run is the origin.
+  - **The origin, at run time.**
+    - For `origin_run`, the origin is the **opening run**: the run whose `open_draft_pr` created the PR, recorded with the PR's `pr_ref`.
+    - A recovery run only re-finds the PR ([6.7](#67-effects-scopes-and-rewind)), so it is never an opening run. A recovery of a recovery follows the lineage back to the opening run.
+    - For `previous_run`, the origin is the run that the rematch ended.
+  - **Candidate origins, at load time.**
+    - For `origin_run`, the candidates are the pipelines without a `pr` trigger whose program reaches an `open_draft_pr` call. Only such a pipeline can open a PR rather than re-find one. In the pipeline pack this is `implementation`.
+    - For `previous_run`, the candidates are the pipelines that reach a `rematch`.
+  - **The load-time check.** In each candidate, the ref's relative call path must exist and produce the referenced kind, and it must be definitely assigned on every path that reaches the `open_draft_pr` or the `rematch`. A candidate that fails is a load error naming both pipelines. In the pipeline pack, `implementation` has the root call site `plan` (`plan_stage`, output `plan`). It precedes `implement`, which reaches `open_draft_pr`, so `fix_checks`, `resolve_conflict` and `address_changes` pass.
+  - **The run-time check.** The origin run was pinned to its own definitions digest, which may differ. A ref whose revision is absent in the origin run makes the call site `failed`, with the cause `provided_absent`, naming the run and the ref.
+  - Under these rules, such a ref may bind a required input, as `plan` does in the three recovery pipelines.
+- **The whole-program check.** The loader checks that:
+  - a required input is produced on every path to its call site;
+  - an optional input is produced on at least one path;
+  - a reference that may be absent on some path binds only an optional input.
+- **The paths counted** are:
+  - skips and `skip_to` jumps;
+  - accepting `skip`s in `exceeded` chains ([6.4](#64-loops-and-termination));
+  - exits and status handlers;
+  - timeout chains that end in a control expression, which leave the human call's outputs absent ([6.9](#69-timeouts-and-interpolation));
+  - optional outputs and `required_when`.
+
+  The failover restart ([6.6](#66-passes-revisions-and-evidence)) adds no path, because it runs again call sites that the normal path already contains.
+- **References never cross a frame boundary.** A re-entered frame starts without feedback, which is why feedback inputs are optional.
+- **`required_when: <input>`** makes an output required whenever that input is bound at run time, for example `write_code`'s `address` when `findings` is present.
+- **A sequence is self-contained.**
+  - It reads only its inputs and its own call sites, and maps its declared outputs from them with `from`.
+  - It leaves through `exit`, or by falling off its end (`done`).
+  - Its declared outputs are required on `done`. Another exit produces only the outputs it declares.
+- **Load-time parameters** (`$param.<name>`) are substituted before every check, like template arguments. The include graph is acyclic.
+- **Only built-ins take action-valued parameters.** `check_verdict`'s `assessment` must output a `verdict`, and its `with` bindings are checked against that action's inputs ([Load-time parameters](#load-time-parameters)).
+
+### 6.6 Passes, revisions and evidence
+
+- **Pass.** Each frame has a pass number.
+  - It starts at 1 when the frame is entered.
+  - Each backward transfer in that frame raises it by one and records the transfer's **target position** for the new pass. Backward transfers are a guarded `restart` that goes ahead, a `do_step`, and the failover restart.
+  - A cancelled transfer whose `exceeded` chain accepts with `skip` raises nothing.
+  - `skip_to` and other forward moves do not change the pass.
+- **The failover restart.** When a run's worktree has to be prepared again on another runner from the branch's last pushed head, the engine restarts the current frame at the first call site of the current pass that ran after the last push, as [the job log](job-log.md) records it. It is a backward transfer for these rules, with that call site as the target:
+  - the redone call sites' new revisions are the only current ones at or below the target;
+  - forward references to their earlier revisions become stale, and resolve again from the redone revisions;
+  - revisions above the target stay current.
+- **Revision.** Each output of an invocation is a revision.
+  - Its content is immutable, kept in the blob store and addressed by sha256.
+  - It is identified by run, frame, call path, output name and pass.
+  - Its validity is a stored status: `valid`, `superseded` or `invalidated`.
+  - A new revision of the same call path and output in the frame supersedes the previous one.
+  - `mark_invalidated` runs when the frame is abandoned with no successor.
+- **Current revisions.** A revision produced at position `p` in pass `k` is current unless some later pass of the frame, up to the current one, was started by a transfer whose target position is at or before `p`.
+  - A restart therefore makes stale every output at or below its target, and leaves the outputs above it current.
+  - Staleness is derived from the pass history and never stored.
+- **Which revision a reference reads:**
+  - A **forward reference** (the producer comes before the consumer) reads only a valid, current revision. `plan_stage` restarted at `write_plan` keeps `$in.analysis` and the root's `analyse:analysis` current. The `implementation` pipeline's `{ restart: plan }` makes `plan:plan` stale until `plan` runs again, and keeps `analyse:analysis` current.
+  - A **backward reference** (the consumer comes before the producer) is loop-carried feedback. It reads the latest valid revision, whatever its pass, so feedback stays visible until it is replaced, whether it was addressed or not.
+  - Call sites that a `skip_to` jumps over, or that an ordinary `skip` skips, produce no revision in the current pass. Forward references to them count as absent, for definite assignment and at run time.
+- **Evidence binds the revision it judged**, by subject kind:
+  - an artefact by its content digest, which a moving head never touches;
+  - code (`pr_diff`) by a range-diff equivalent patch at the head, which a moving head makes stale.
+- **`check_review`** takes its subject explicitly and returns `current` only when the last review of that revision ended `no_findings`, or its findings were accepted at the review cap.
+  - Equivalence alone never skips a review.
+  - Gates and landing always run again on a new head.
+- **The candidate** is `landing_floor`'s output: the PR, its head and base, the diff and its digest, and the plan revision.
+  - The assessment, the approval and `merge` bind it explicitly.
+  - A changed head makes it stale; a moved base does not.
+
+### 6.7 Effects, scopes and rewind
+
+- **Lifetimes.** Each built-in declares its effect's lifetime and the scope that owns what it creates:
+
+  | Lifetime | Examples | Undone |
+  | --- | --- | --- |
+  | resource | draft PR (`open_draft_pr`), child tickets (`file_tickets`), assignments (`assign`) | by its rewind, only when its owner is abandoned (below) |
+  | revision | published artefact (`publish`) | never rewound; it is superseded, or invalidated when abandoned without a successor |
+  | persistent | landed glossary change (`land_glossary`) | kept across replanning |
+  | irreversible | a committed merge | never; a restart that would cross it is refused ([6.3](#63-control-expressions)). A refused merge commits nothing and sets no barrier |
+
+- **Owners at creation:**
+  - `open_draft_pr` and `file_tickets` belong to the enclosing frame;
+  - `assign` belongs to its interaction, the human call, and is released when that call ends or is cancelled.
+- **Re-found resources.** When an idempotent built-in finds a resource that already exists, the finding frame does not become its owner. The resource keeps its existing owner, for example a draft PR that a recovery run's `open_draft_pr` finds again.
+- **How ownership moves and ends:**
+  1. **Normal leave.** A frame left with `done`, or with a routed `exit`, hands its resources to its parent frame, like a move. Nothing is rewound. `implement_stage`'s draft PR therefore passes to the pipeline's root frame.
+  2. **Abandonment.** Only abandonment runs rewinds, in reverse completion order, for the resources the abandoned frames own. A frame is abandoned by:
+     - a `stop` whose chain issued no `escalate`;
+     - an **exit through failure**: an uncaught `failed` or `cannot_proceed` that leaves the frame;
+     - a `restart` or `skip_to` issued in an enclosing frame that leaves this frame;
+     - a `rematch`, which abandons every frame of the run.
+
+     A `restart` inside the frame keeps its resources, and the idempotent action finds them again.
+  3. **Root exit.** A pipeline's root frame left with an outcome, for example `checks_failed`, ends the run without rewinding. The root's resources pass to the work item, and the PR stays open for the recovery triggers.
+- **`stop` after an escalation.** A `stop` whose chain issued an `escalate` rewinds nothing. It hands every resource of the run to that escalation's interaction, whether a frame owns the resource or the work item does.
+  - The run's frames end, and their revisions without a successor are invalidated as usual. Then the run ends.
+  - The same chain therefore gives the person the same state wherever it runs: `gates_exhausted: [escalate, stop]` leaves the draft PR open with the person both in the `implementation` run and in `fix_checks`.
+  - The person answers with the escalation's existing choices. Choosing cancel takes the lifecycle cancel path.
+- **Resources owned by the work item** are never rewound by a later run's frames. They end in one of three ways:
+  - by the merge and the close;
+  - by a `stop` after an escalation, as above;
+  - by a `stop` whose chain issued no `escalate`, such as a person's `reject` at an approval or `stop` at the review cap. That `stop` takes the lifecycle cancel path itself.
+
+  The lifecycle cancel path rewinds the work item's resources with their default rewinds: it closes the PR, keeping its branch, and closes child tickets as not planned.
+- **Rewind chains** run in reverse completion order, like destructors.
+  - They are read from the effect journal, the records of [the job log](job-log.md), at hook granularity.
+  - Compensation is retried and reconciled. A failed compensation escalates.
+- **Irreversibility** belongs to the committed effect. The journal records a merge as irreversible only when the keeper's merge succeeded.
+
+### 6.8 Triggers
+
+```yaml
+implementation:
+  trigger: { issue: { type: Task, labels: [mintswarm], trust: trusted } }
+fix_checks:
+  trigger:
+    pr: { head: "mintswarm/*", events: [checks_failed] }
+    limit: { per: pr, group: land_recovery, max: 5, exceeded: [escalate] }
+    concurrency: { per: work_item }
+external_review:
+  trigger:
+    comment: { issue: { type: Design, labels: [mintswarm] }, kind: review, author: { action: approve_design } }
+    concurrency: { per: work_item }
+```
+
+- **`issue`** matches on:
+  - the issue type, as the tracker's type source gives it;
+  - labels, all of which must be present;
+  - trust, as intake trust in `trust.yaml` decides it.
+- **Precedence** among matching issue triggers:
+  - the trigger whose label set strictly contains the other's wins;
+  - two triggers on the same type whose label sets are neither equal nor nested are a load error;
+  - two equal triggers are a load error.
+
+  There are no priorities, and file order does not count.
+- **`comment`** matches on:
+  - the issue type and labels;
+  - a comment kind, such as `review` (a comment the maintainer marks as a review);
+  - an author allowed the named `tracker.actions` entry.
+
+  `{ provided: comment }` is the comment's body.
+- **`pr`** matches a refusal event (`checks_failed`, `conflict` or `changes_requested`) on a PR whose head is a mintswarm branch. Each refusal kind has its own pipeline.
+  - `{ provided: refusal }` is the event's artefact.
+  - `{ provided: origin_run, ref: … }` reads an artefact of the opening run ([6.5](#65-binding-and-definite-assignment)).
+- **`limit: { per: pr, group: <name>, max: <n>, exceeded: [<chain>] }`** applies per subject.
+  - The engine counts it across the pipelines that share a `group`.
+  - It counts admitted runs, never webhook deliveries or retries.
+  - An event that finds the limit reached admits no run. The `exceeded` chain then runs as a plane job outside any run and any frame.
+  - That chain may only call actions, such as `escalate` or `post_comment`. The loader refuses a control expression in it.
+- **`concurrency: { per: work_item }`** scopes ownership to the work item, which is the issue that opened the PR. The engine is planned to apply these rules:
+  - The work item's implementation run, its recovery runs and its comment-triggered runs share ownership. A run takes it when admitted and releases it when it ends, and the lease epoch fences every write of the run.
+  - A run suspended at a human call or at `await_children` yields ownership to comment-triggered runs only. PR-triggered runs still wait, so a recovery run never moves a head under a pending PR approval.
+  - While it has yielded, the run plans no jobs. Its suspended job stays blocked, and any write under its old epoch is refused. An answer or a completion of the children that arrives meanwhile is recorded against the suspended invocation.
+  - When the comment-triggered run ends, the yielding run takes ownership back under a new lease epoch, and only then resumes from the recorded answer or completion.
+  - An event that arrives while another run owns the work item is recorded as pending, oldest first. On release each is checked again against the subject's current state, and duplicates are coalesced: a PR event is dropped and logged when the PR has merged or closed or its head has moved past the event's head, and a comment event when the comment was deleted, the issue was closed, the issue no longer matches the trigger's type and labels, or the author no longer holds the named action.
+
+### 6.9 Timeouts and interpolation
+
+- **Timeouts on a human call site** are an ordered list of steps, each `{ after: <duration>, then: [<chain>] }`.
+  - Durations ([Durations](#durations)) count in plane time from the start of the human call's interaction job.
+  - Each step fires once, when its duration has passed and the call is still waiting.
+  - A step runs its chain, for example `escalate`, or `post_comment` to another person.
+  - The wait goes on unless the chain ends in a control expression. If it does, the expression acts at the human call site as any routing chain would, and the human call's outputs are then absent ([6.5](#65-binding-and-definite-assignment)).
+  - Later steps chain the escalation, each firing after its own duration.
+  - Steps follow the same guard and reset rules as other chains ([6.4](#64-loops-and-termination)).
+
+  ```yaml
+  - call: approve
+    as: approve_plan
+    params: { action: approve_plan }
+    timeouts:
+      - { after: 2d, then: [escalate] }
+      - { after: 5d, then: [{ call: post_comment, with: { body: { template: "Still waiting: {write_plan:plan}" } } }] }
+  ```
+
+- **Timeouts on an agent or `command` call site** are a single `timeout: <duration>`, which bounds each attempt's wall time. An attempt that runs out fails, and is retried like any failed attempt.
+
+  ```yaml
+  - call: run_gates
+    timeout: 30m
+  ```
+
+- **Interpolation** substitutes an artefact's rendered prose body, never its frontmatter, as [Interpolation](#interpolation) spells it. It applies to:
+  - agent instructions (artefact templates and instructions);
+  - human prompts, such as `{$in.subject}`;
+  - the `body` of `post_comment`, `open_draft_pr` and approval packages, through template bindings.
+
+  Interpolating a data-only built-in kind renders its canonical human form, which code fixes per kind.
+
+### 6.10 Room for forks and joins
+
+- **The extension point** is a new entry kind in a call list: a parallel block of branches, each of them a call list, under the reserved key `parallel`.
+  - A join closes the block, waiting for all branches or for the first to finish.
+  - The join returns an outcome to the block, as a sequence does.
+- **The first loader refuses a parallel block.** These invariants keep it possible:
+  1. each branch runs in its own child frame, with its own counters and pass;
+  2. a revision's identity includes its frame, so outputs of parallel branches never collide;
+  3. references never cross a frame boundary, so branches cannot read each other's outputs before the join;
+  4. work-item ownership stays with the run, and branches run inside it;
+  5. effects are journalled per invocation, so rewind order stays defined per branch.
+
+## The `check` tool
+
+The checker is planned, with the language:
+
+- **Placement.** The language's types and its loader live in `domain::pipeline`, in `crates/domain`. The serde types are the schema source, and `cargo xtask schemas` generates the schemas into `api/schemas/pipeline/v1/`, which the `schemas-drift` gate keeps equal to the types.
+- **The command line.** The checker is a `mintswarm-runner tool` subcommand, beside `tool check otlp-boundary`:
+
+  ```text
+  mintswarm-runner tool check pipelines --definitions <dir> --packs <dir>…
+  ```
+
+  It runs on a definitions directory and the imported pipeline pack directories, with `--packs` repeatable.
+- **The gate.** It backs the `pipelines-check` gate, which builds `mintswarm-runner` and runs the tool on this repository's `.mintswarm/` definitions.
+- **The phases.** Each phase stops with every error it found, and each error names the file, the entry and the call path:
+  1. parse every document against the schema, refusing unknown keys;
+  2. resolve imports and names, and refuse a missing file or name;
+  3. substitute load-time parameters and expand includes, refusing a cycle in the include graph;
+  4. type check bindings against declared kinds, including the frontmatter-typed inputs of built-ins; providers against the closed list; cross-run refs against their candidate origins; calls against the built-in signatures; outcome keys against known outcomes; and a human action's `who` against the pinned `tracker.actions` names;
+  5. check routing: exhaustive sequence outcomes, positions only on call sites, the legality of `do_step` and `reset`, and no control expression in a trigger's `exceeded` chain;
+  6. check termination: guards on backward transfers, counter rank and the reset graph, the shape of `exceeded` chains, and the acyclic invocation graph;
+  7. check definite assignment and revision position, including cross-run refs in each candidate origin;
+  8. check well-formedness: every node is reachable; every human action has a way out, at least one known outcome whose routing leaves the wait other than by a backward transfer to the same call (falling through, `skip`, `skip_to`, `exit` or `stop`), and timeouts are optional; every required sequence output is produced; and triggers are unambiguous;
+  9. check security: capabilities within the ceiling and the permission grants, no credential-bearing provider bound to a `command` action, and merges only through the `merge` built-in;
+  10. report the safeguards each pipeline leaves out and the lifecycle state of every action.
+
+  The output is the compiled program: a flat table of call sites keyed by call path, with their resolved routing, guards, ranks, bindings, timeouts and states, serialised canonically and stored as a blob under its sha256.
