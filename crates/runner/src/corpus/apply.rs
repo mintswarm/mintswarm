@@ -1,7 +1,7 @@
 //! The changes a corpus source gives, design #848 §6.2 and §7, and how the store applies them.
 //!
 //! Each [`Change`] carries its own sequence number, the plane's or the GitHub source's local
-//! one, which must be above `meta.seq`. [`apply_in`] applies one change inside a transaction the
+//! one, which must be above `meta.seq`. `apply_in` applies one change inside a transaction the
 //! caller opened, with the advance of `meta.seq`, and returns the chunks it removed and added so
 //! that further tables can follow them in the same transaction.
 
