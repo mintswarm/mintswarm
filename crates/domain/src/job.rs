@@ -1,274 +1,22 @@
-//! The vocabulary of the job loop of the runner design, §6: the kinds of jobs and interactions,
-//! the events that end a job's attempt or complete it, and the causes and caps that guard the
-//! rows. The kinds of work items, the executors and the job DAG's statuses and edge reasons are
-//! the generated enums of `mintswarm_proto::job::v1`.
+//! The vocabulary of the job loop of the runner design, §6: the states, the events that end a
+//! job's attempt or complete it, the assign reasons and the attempt cap that guard the rows. The
+//! kinds of work items, jobs and interactions, the escalation causes, the executors and the job
+//! DAG's statuses and edge reasons are the generated enums of `mintswarm_proto::job::v1`; their
+//! rules, a job's stored `Kind` and the `Step` that produced a change are in
+//! `mintswarm_proto::job::kind`. How an attempt ended is `runner/v1`'s `AttemptOutcomeKind`.
 //!
 //! A **work item** is one issue's life in the factory, broken down into jobs. The pipeline table,
 //! its planner, the counters its guards read and the facts they are evaluated on are in
 //! `mintswarm_proto::job`: `job::table`, `job::planner` and `job::counters`.
 //!
 //! [`JobState`] is the `job/v1` vocabulary the table's base rows were written in, where one value
-//! says where a whole work item stands. The job DAG's vocabulary is [`JobKind`],
-//! [`InteractionKind`] and the generated `Executor`, `JobStatus` and `BlockReason` of
-//! `mintswarm_proto::job::v1`, which also holds the work item kind, `WorkItemKind`; the model of a
-//! queued job and its rules are in `mintswarm_proto::job::queue`.
+//! says where a whole work item stands; the model of a queued job and its rules are in
+//! `mintswarm_proto::job::queue`.
 
 use crate::names::named_enum;
-use serde::{Deserialize, Serialize};
 
 /// The number of failed attempts after which a stage escalates instead of running again (#3).
 pub const ATTEMPT_CAP: u32 = 3;
-
-named_enum! {
-    /// The kind of a job of the job DAG: one unit of the pipeline model that the plane, a runner
-    /// or an observed fact carries out. A person's waits are [`InteractionKind`]s instead.
-    ///
-    /// It replaces the stage and step values of [`JobState`], which name where a whole work item
-    /// stands in the old loop; a job kind names one unit of work, and a work item has many jobs
-    /// at once. The model of a queued job is in `mintswarm_proto::job::queue`.
-    pub enum JobKind {
-        /// The plane step that pins a work item's commits and reads its definitions and
-        /// settings at them; a work item's entry job, ahead of `prepare`.
-        Pin => "pin",
-        /// Step `prepare`: writes the inputs at the pinned commits.
-        Prepare => "prepare",
-        /// Stage `analyse`.
-        Analyse => "analyse",
-        /// Re-classification of an implementation issue whose analysis proposes a split (#146).
-        Reclassify => "reclassify",
-        /// Stage `design`, for design issues only.
-        Design => "design",
-        /// Stage `decompose`.
-        Decompose => "decompose",
-        /// Step `file_children`: files the children and their dependency links.
-        FileChildren => "file_children",
-        /// Stage `plan`.
-        Plan => "plan",
-        /// Step `bundle` of the plan floor, once per plan revision.
-        PlanFloor => "plan_floor",
-        /// Stage `assess`.
-        Assess => "assess",
-        /// The plan-approval decision under `pipeline.plan.approval`.
-        DecidePlan => "decide_plan",
-        /// Stage `implement`, also in conflict mode.
-        Implement => "implement",
-        /// Step `commit`: the footprint check and the runner's commit.
-        Commit => "commit",
-        /// Step `gates`: one gate round.
-        Gates => "gates",
-        /// Stage `gates`, opt-in under `pipeline.gates.summary: agent`, after a failed round.
-        SummariseGates => "summarise_gates",
-        /// Step `push`; opens the draft PR on the first push.
-        Push => "push",
-        /// Stage `review`, one round.
-        Review => "review",
-        /// Stage `implement` in address mode: answers the findings.
-        Address => "address",
-        /// Steps `landing_facts` and `bundle` of the landing floor.
-        LandingFloor => "landing_floor",
-        /// Stage `landing`.
-        LandingJudge => "landing_judge",
-        /// The landing decision.
-        DecideLanding => "decide_landing",
-        /// Lands an approved PR on the work branch, after the PRs ranked before it.
-        Land => "land",
-        /// A work item's sink: releases assignments and closes the issue once every other job
-        /// of the item is done. Cross-item edges point at it.
-        Release => "release",
-        /// A landing step delegated to a runner: takes in the work branch (#747).
-        Rebase => "rebase",
-        /// A landing step delegated to a runner: resolves the conflicts of a rebase (#747).
-        Resolve => "resolve",
-        /// An external job, completed when its issue is observed closed.
-        AwaitClosed => "await_closed",
-        /// An external job, completed when its PR is observed merged.
-        AwaitMerged => "await_merged",
-        /// A per-number service job, which has no work item: one evaluation of a tracker number,
-        /// at most one per number under `evaluate:<project>:<number>`.
-        Evaluate => "evaluate",
-        /// A service job: one idempotent action with I/O, such as a tracker write.
-        Effect => "effect",
-        /// A service job: a runner agent reads a trusted comment the parser cannot fully read.
-        Interpret => "interpret",
-        /// A per-project service job, which has no work item: plans one evaluation per listed
-        /// issue of a project.
-        Sweep => "sweep",
-        /// A per-project service job, which has no work item: stores a sweep's checkpoint once
-        /// every evaluation it planned has completed.
-        SweepCommit => "sweep_commit",
-        /// A per-number service job, which has no work item: re-reads a tracker number into the
-        /// work-item DAG and enqueues the `replan` jobs the change calls for (#831).
-        Reconcile => "reconcile",
-        /// A per-number service job, which has no work item: plans a tracker number's jobs again
-        /// (#831).
-        Replan => "replan",
-        /// A plane-wide service job, which has neither a work item nor a project: deletes the
-        /// attempt log's old rows, then plans itself again.
-        PruneAttempts => "prune_attempts",
-        /// A plane-wide service job, which has neither a work item nor a project: reads
-        /// GitHub's status page into the store, then plans itself again.
-        GithubStatusPoll => "github_status_poll",
-        /// A plane-wide service job, which has neither a work item nor a project: folds each
-        /// attempt's old job-log events into one summary row, then plans itself again.
-        PruneJobLog => "prune_job_log",
-        /// A plane-wide service job, which has neither a work item nor a project: deletes the
-        /// runners offline for more than 14 days, then plans itself again.
-        PruneRunners => "prune_runners",
-    }
-}
-
-impl JobKind {
-    /// The kinds that run a stage agent; each takes the attempt-outcome events. They are the
-    /// stage values of [`JobState::STAGES`], in the same order.
-    pub const STAGES: &'static [Self] = &[
-        Self::Analyse,
-        Self::Design,
-        Self::Decompose,
-        Self::Plan,
-        Self::Assess,
-        Self::Implement,
-        Self::SummariseGates,
-        Self::Review,
-        Self::Address,
-        Self::LandingJudge,
-    ];
-
-    /// The deterministic step kinds of the pipeline; each takes `input_unusable`, which is never
-    /// retried (§6). They are the step values of [`JobState::STEPS`], in the same order.
-    pub const STEPS: &'static [Self] = &[
-        Self::Prepare,
-        Self::Reclassify,
-        Self::FileChildren,
-        Self::PlanFloor,
-        Self::DecidePlan,
-        Self::Commit,
-        Self::Gates,
-        Self::Push,
-        Self::LandingFloor,
-        Self::DecideLanding,
-        Self::Release,
-    ];
-
-    /// Whether this kind runs a stage agent.
-    pub fn is_stage(self) -> bool {
-        Self::STAGES.contains(&self)
-    }
-
-    /// Whether this kind is a deterministic step of the pipeline.
-    pub fn is_step(self) -> bool {
-        Self::STEPS.contains(&self)
-    }
-
-    /// The kind with this snake_case name, if there is one.
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|kind| kind.as_str() == name)
-    }
-}
-
-named_enum! {
-    /// The kind of an interaction job: a job that waits for a person, completed by an answer
-    /// from the UI, an MCP session or a tracker command, the first answer winning.
-    ///
-    /// It replaces the human-wait values of [`JobState`]: there a work item stands still in one
-    /// state, here an interaction job blocks the job it suspends. The open interaction jobs are
-    /// the attention list.
-    pub enum InteractionKind {
-        /// A stage returned `needs_input`: its questions wait for an answer.
-        Answer => "answer",
-        /// A design artefact waits for approval.
-        ApproveDesign => "approve_design",
-        /// A decomposition waits for approval.
-        ApproveDecomposition => "approve_decomposition",
-        /// A plan's approval package waits for approval.
-        ApprovePlan => "approve_plan",
-        /// A ready PR waits for a person's review.
-        ReviewPr => "review_pr",
-        /// A PR's external steps wait for a person to carry them out.
-        ExternalSteps => "external_steps",
-        /// A job's retries ran out, or another cause escalated it; only a person clears it.
-        Escalation => "escalation",
-        /// A cancelled job waits for a person's decision.
-        Cancelled => "cancelled",
-        /// No runner fits a runner job; cleared when one does, or by a person.
-        Capacity => "capacity",
-    }
-}
-
-/// A job's kind as its one stored `kind` column holds it: a [`JobKind`] or, for an interaction
-/// job, an [`InteractionKind`]. The two name sets are disjoint, so the name alone says which.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Kind {
-    /// A job the plane, a runner or an observed fact carries out.
-    Job(JobKind),
-    /// A job that waits for a person.
-    Interaction(InteractionKind),
-}
-
-impl Kind {
-    /// The kind's stable snake_case name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Job(kind) => kind.as_str(),
-            Self::Interaction(kind) => kind.as_str(),
-        }
-    }
-
-    /// Whether a job of this kind may have no work item: true for the service jobs only, the
-    /// `evaluate`, `sweep`, `sweep_commit`, `reconcile` and `replan` jobs, whose `JobScope` is
-    /// a `ServiceScope` instead, and the plane-wide ones ([`Kind::plane_wide`]), whose scope is
-    /// `JobScope::Plane`.
-    pub const fn may_lack_work_item(self) -> bool {
-        matches!(
-            self,
-            Self::Job(
-                JobKind::Evaluate
-                    | JobKind::Sweep
-                    | JobKind::SweepCommit
-                    | JobKind::Reconcile
-                    | JobKind::Replan
-                    | JobKind::PruneAttempts
-                    | JobKind::GithubStatusPoll
-                    | JobKind::PruneJobLog
-                    | JobKind::PruneRunners
-            )
-        )
-    }
-
-    /// Whether a job of this kind is a plane-wide service job, with neither a work item nor a
-    /// project: true for `prune_attempts`, `github_status_poll`, `prune_job_log` and
-    /// `prune_runners` alone. Its scope is always `JobScope::Plane`.
-    pub const fn plane_wide(self) -> bool {
-        matches!(
-            self,
-            Self::Job(
-                JobKind::PruneAttempts
-                    | JobKind::GithubStatusPoll
-                    | JobKind::PruneJobLog
-                    | JobKind::PruneRunners
-            )
-        )
-    }
-
-    /// The kind named `name`, or `None` when no job or interaction kind has that name.
-    pub fn from_name(name: &str) -> Option<Self> {
-        JobKind::ALL
-            .iter()
-            .find(|kind| kind.as_str() == name)
-            .map(|kind| Self::Job(*kind))
-            .or_else(|| {
-                InteractionKind::ALL
-                    .iter()
-                    .find(|kind| kind.as_str() == name)
-                    .map(|kind| Self::Interaction(*kind))
-            })
-    }
-}
-
-impl std::fmt::Display for Kind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 named_enum! {
     /// A state of the job loop (§6, "States"). `paused` is a flag on `WorkItem`, never a state.
@@ -495,62 +243,6 @@ named_enum! {
 }
 
 named_enum! {
-    /// Why a work item is in `escalated` (§6, "States", `escalated`).
-    pub enum EscalationCause {
-        /// The review cap was reached with a `blocker` or `major` finding open.
-        ReviewCap => "review_cap",
-        /// A stage failed [`ATTEMPT_CAP`] attempts.
-        AttemptsExhausted => "attempts_exhausted",
-        /// A stage's model is not available.
-        ModelUnavailable => "model_unavailable",
-        /// A step failed `GATE_ROUND_CAP` gate rounds.
-        GateCap => "gate_cap",
-        /// The commit changed a path outside the footprint.
-        OutOfFootprint => "out_of_footprint",
-        /// A deterministic step's input is unusable.
-        InputUnusable => "input_unusable",
-        /// The keeper refused the merge.
-        MergeRefused => "merge_refused",
-        /// `file_children` refused the parent's issue type.
-        ParentTypeRefused => "parent_type_refused",
-        /// The PR was merged at a head other than the recorded one.
-        MergedHeadMismatch => "merged_head_mismatch",
-    }
-}
-
-impl EscalationCause {
-    /// The kinds that `steer` or `continue` may resume for an escalation with this cause.
-    pub fn resume_candidates(self) -> Vec<Kind> {
-        let jobs = |kinds: &[JobKind]| kinds.iter().copied().map(Kind::Job).collect();
-        match self {
-            Self::ReviewCap => vec![Kind::Job(JobKind::Address)],
-            Self::AttemptsExhausted | Self::ModelUnavailable => jobs(JobKind::STAGES),
-            Self::GateCap | Self::OutOfFootprint => jobs(&[JobKind::Implement, JobKind::Address]),
-            Self::InputUnusable => jobs(JobKind::STEPS),
-            Self::MergeRefused => vec![Kind::Interaction(InteractionKind::ReviewPr)],
-            Self::ParentTypeRefused => vec![Kind::Job(JobKind::FileChildren)],
-            Self::MergedHeadMismatch => vec![Kind::Job(JobKind::Release)],
-        }
-    }
-
-    /// The kind to resume, for an escalation raised by a job of kind `from` during `step`: the
-    /// failed stage or step, the step that produced the change, the `review_pr` interaction after
-    /// a refused merge, or `release` after a merge at another head.
-    pub const fn resume_state(self, from: Kind, step: Step) -> Kind {
-        match self {
-            Self::ReviewCap => Kind::Job(JobKind::Address),
-            Self::AttemptsExhausted
-            | Self::ModelUnavailable
-            | Self::InputUnusable
-            | Self::ParentTypeRefused => from,
-            Self::GateCap | Self::OutOfFootprint => Kind::Job(step.kind()),
-            Self::MergeRefused => Kind::Interaction(InteractionKind::ReviewPr),
-            Self::MergedHeadMismatch => Kind::Job(JobKind::Release),
-        }
-    }
-}
-
-named_enum! {
     /// Who a row assigns the issue or PR to, and why.
     pub enum AssignReason {
         /// A stage returned `needs_input`.
@@ -570,40 +262,9 @@ named_enum! {
     }
 }
 
-/// The kind of step that produced the change under gates and review.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Step {
-    /// An implement step, also in conflict mode.
-    #[default]
-    Implement,
-    /// An address step.
-    Address,
-}
-
-impl Step {
-    /// The stage state that runs this step.
-    pub const fn state(self) -> JobState {
-        match self {
-            Self::Implement => JobState::Implementing,
-            Self::Address => JobState::Addressing,
-        }
-    }
-
-    /// The stage kind that runs this step.
-    pub const fn kind(self) -> JobKind {
-        match self {
-            Self::Implement => JobKind::Implement,
-            Self::Address => JobKind::Address,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        AssignReason, EscalationCause, Event, InteractionKind, JobKind, JobState, Kind, Step,
-    };
+    use super::{AssignReason, Event, JobState};
     use std::collections::HashSet;
 
     fn assert_names(names: &[&str]) {
@@ -625,20 +286,7 @@ mod tests {
         assert_names(&JobState::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
         assert_names(&Event::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
         assert_names(
-            &EscalationCause::ALL
-                .iter()
-                .map(|v| v.as_str())
-                .collect::<Vec<_>>(),
-        );
-        assert_names(
             &AssignReason::ALL
-                .iter()
-                .map(|v| v.as_str())
-                .collect::<Vec<_>>(),
-        );
-        assert_names(&JobKind::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
-        assert_names(
-            &InteractionKind::ALL
                 .iter()
                 .map(|v| v.as_str())
                 .collect::<Vec<_>>(),
@@ -700,70 +348,5 @@ mod tests {
             ];
             assert!(classes.iter().filter(|c| **c).count() <= 1, "{state}");
         }
-    }
-
-    #[test]
-    fn resume_state_is_a_candidate() {
-        for cause in EscalationCause::ALL {
-            let raised_by: &[JobKind] = match cause {
-                EscalationCause::ReviewCap => &[JobKind::Review],
-                EscalationCause::AttemptsExhausted | EscalationCause::ModelUnavailable => {
-                    JobKind::STAGES
-                }
-                EscalationCause::GateCap => &[JobKind::Gates],
-                EscalationCause::OutOfFootprint => &[JobKind::Commit],
-                EscalationCause::InputUnusable => JobKind::STEPS,
-                EscalationCause::MergeRefused | EscalationCause::MergedHeadMismatch => {
-                    &[JobKind::AwaitMerged]
-                }
-                EscalationCause::ParentTypeRefused => &[JobKind::FileChildren],
-            };
-            for &from in raised_by {
-                for step in [Step::Implement, Step::Address] {
-                    let resume = cause.resume_state(Kind::Job(from), step);
-                    assert!(
-                        cause.resume_candidates().contains(&resume),
-                        "{cause} {from}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn kind_classes_mirror_the_state_classes() {
-        let kind_of = |state: JobState| match state {
-            JobState::Analysing => JobKind::Analyse,
-            JobState::Designing => JobKind::Design,
-            JobState::Decomposing => JobKind::Decompose,
-            JobState::Planning => JobKind::Plan,
-            JobState::Assessing => JobKind::Assess,
-            JobState::Implementing => JobKind::Implement,
-            JobState::SummarisingGates => JobKind::SummariseGates,
-            JobState::Reviewing => JobKind::Review,
-            JobState::Addressing => JobKind::Address,
-            JobState::LandingJudging => JobKind::LandingJudge,
-            JobState::Preparing => JobKind::Prepare,
-            JobState::Reclassifying => JobKind::Reclassify,
-            JobState::FilingChildren => JobKind::FileChildren,
-            JobState::PlanFloor => JobKind::PlanFloor,
-            JobState::Deciding => JobKind::DecidePlan,
-            JobState::Committing => JobKind::Commit,
-            JobState::Gating => JobKind::Gates,
-            JobState::Pushing => JobKind::Push,
-            JobState::LandingFloor => JobKind::LandingFloor,
-            JobState::LandingDeciding => JobKind::DecideLanding,
-            JobState::Releasing => JobKind::Release,
-            other => panic!("{other} is neither a stage nor a step"),
-        };
-        let stages: Vec<_> = JobState::STAGES.iter().map(|s| kind_of(*s)).collect();
-        assert_eq!(stages, JobKind::STAGES);
-        let steps: Vec<_> = JobState::STEPS.iter().map(|s| kind_of(*s)).collect();
-        assert_eq!(steps, JobKind::STEPS);
-        for kind in JobKind::ALL {
-            assert!(!(kind.is_stage() && kind.is_step()), "{kind}");
-            assert_eq!(JobKind::from_name(kind.as_str()), Some(*kind));
-        }
-        assert_eq!(JobKind::from_name("queued"), None);
     }
 }

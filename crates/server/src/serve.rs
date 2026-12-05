@@ -64,14 +64,15 @@ use mintswarm_core::watch::{
 };
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::ProjectId;
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
     ClientError, Clock, GITHUB_API, KeyStoreEnv, KeyStoreError, TokenClient, Tools,
 };
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
+use mintswarm_proto::job::v1::JobKind;
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};

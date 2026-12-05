@@ -55,14 +55,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mintswarm_domain::ids::JobId;
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryDecision};
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Expiry, Fenced, Holder, Job, JobQueue, LoggedOutcome, NewJob, NewJobScope,
     RetrySettings, Successors, TakeFilter,
 };
-use mintswarm_proto::job::v1::Executor;
+use mintswarm_proto::job::v1::{Executor, JobKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 use tokio::sync::Notify;

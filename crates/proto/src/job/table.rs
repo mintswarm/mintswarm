@@ -5,10 +5,10 @@
 //! written in [`JobState`] and are re-keyed here, keeping their guards and actions.
 
 use super::counters::{Facts, GATE_ROUND_CAP, JobCounters, WorkItem};
-use crate::job::v1::WorkItemKind;
-use mintswarm_domain::job::{
-    AssignReason, EscalationCause, Event, InteractionKind, JobKind, Kind, Step,
-};
+use crate::job::kind::{Kind, Step};
+use crate::job::specified;
+use crate::job::v1::{EscalationCause, InteractionKind, JobKind, WorkItemKind};
+use mintswarm_domain::job::{AssignReason, Event};
 use mintswarm_domain::names::named_enum;
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::records::Mode;
@@ -544,7 +544,7 @@ impl Row {
             }
             Target::Resume => {
                 let mut all: Vec<Kind> = stages().collect();
-                for cause in EscalationCause::ALL {
+                for cause in specified::<EscalationCause>() {
                     for kind in cause.resume_candidates() {
                         if !all.contains(&kind) {
                             all.push(kind);
@@ -1585,9 +1585,10 @@ fn build() -> Vec<Row> {
 mod tests {
     use super::{Action, ActionClass, Guard, GuardInput, Row, Target, rows_for, table};
     use crate::job::counters::{Facts, ItemCounters, JobCounters, WorkItem};
+    use crate::job::kind::{Kind, Step};
     use crate::job::specified;
-    use crate::job::v1::WorkItemKind;
-    use mintswarm_domain::job::{EscalationCause, Event, InteractionKind, JobKind, Kind, Step};
+    use crate::job::v1::{EscalationCause, InteractionKind, JobKind, WorkItemKind};
+    use mintswarm_domain::job::Event;
     use mintswarm_domain::queue::Retries;
     use mintswarm_domain::records::Mode;
 
@@ -1636,7 +1637,7 @@ mod tests {
     }
 
     fn sample(rng: &mut XorShift) -> Sample {
-        let causes = EscalationCause::ALL;
+        let causes: Vec<EscalationCause> = specified().collect();
         let escalation = rng.below(causes.len() as u64 + 1) as usize;
         let item = WorkItem {
             kind: specified::<WorkItemKind>()
@@ -1869,7 +1870,7 @@ mod tests {
     }
 
     #[test]
-    fn action_names_are_snake_case() {
+    fn action_names_are_snake_case_over_generated_kinds() {
         let mut names: Vec<_> = table()
             .iter()
             .flat_map(|row| row.actions.iter().map(|a| a.to_string()))
@@ -1877,12 +1878,30 @@ mod tests {
             .collect();
         names.sort();
         names.dedup();
+        let snake = |text: &str| {
+            !text.is_empty() && text.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+        };
         for name in &names {
-            assert!(
-                name.chars()
-                    .all(|c| c.is_ascii_lowercase() || "_()".contains(c)),
-                "{name}"
-            );
+            let (head, argument) = match name.split_once('(') {
+                Some((head, rest)) => (head, Some(rest.strip_suffix(')').expect("closed"))),
+                None => (name.as_str(), None),
+            };
+            assert!(snake(head), "{name}");
+            let Some(argument) = argument else {
+                continue;
+            };
+            // Only a kind or a cause is named by its generated `job/v1` name; every other
+            // argument is snake_case.
+            let well_named = match head {
+                "job" => JobKind::from_str_name(argument)
+                    .is_some_and(|kind| kind != JobKind::Unspecified),
+                "interaction" => InteractionKind::from_str_name(argument)
+                    .is_some_and(|kind| kind != InteractionKind::Unspecified),
+                "escalate" => EscalationCause::from_str_name(argument)
+                    .is_some_and(|cause| cause != EscalationCause::Unspecified),
+                _ => snake(argument),
+            };
+            assert!(well_named, "{name}");
         }
     }
 

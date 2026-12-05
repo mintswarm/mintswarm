@@ -25,13 +25,13 @@ use mintswarm_core::plane;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::queue::{Retries, RetryClass};
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Holder, Job, JobQueue, JobScope, NewJob, NewJobScope, NewWorkItem,
     RetrySettings, ServiceScope, TakeFilter,
 };
-use mintswarm_proto::job::v1::{Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus, WorkItemKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -168,7 +168,7 @@ async fn until<F: AsyncFnMut() -> bool>(what: &str, mut check: F) {
 async fn jobs_left(admin: &Client) -> i64 {
     scalar(
         admin,
-        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'effect'",
+        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'JOB_KIND_EFFECT'",
         &[],
     )
     .await
@@ -559,7 +559,7 @@ async fn prune_attempts_deletes_old_rows_and_requeues_itself() {
                 "INSERT INTO mintswarm.job_attempts \
                  (job_id, project_id, kind, attempt, lease_epoch, executor, started_at, \
                   ended_at, outcome) \
-                 VALUES (0, $1, 'effect', $2, 1, 'plane:x', \
+                 VALUES (0, $1, 'JOB_KIND_EFFECT', $2, 1, 'plane:x', \
                   now() - make_interval(secs => $3::bigint), \
                   now() - make_interval(secs => $3::bigint), 'ATTEMPT_OUTCOME_KIND_SUCCEEDED')",
                 &[&PROJECT, &attempt, &(age as i64)],
@@ -580,7 +580,7 @@ async fn prune_attempts_deletes_old_rows_and_requeues_itself() {
         scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'prune_attempts' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
+             WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
             &[],
         )
         .await
@@ -602,7 +602,7 @@ async fn prune_attempts_deletes_old_rows_and_requeues_itself() {
     let jobs = admin
         .query(
             "SELECT id, status, not_before, coalesce_key FROM mintswarm.jobs \
-             WHERE kind = 'prune_attempts'",
+             WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS'",
             &[],
         )
         .await
@@ -611,7 +611,7 @@ async fn prune_attempts_deletes_old_rows_and_requeues_itself() {
     let job = &jobs[0];
     let ran: i64 = scalar(
         &admin,
-        "SELECT job_id FROM mintswarm.job_attempts WHERE kind = 'prune_attempts'",
+        "SELECT job_id FROM mintswarm.job_attempts WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS'",
         &[],
     )
     .await;
@@ -707,7 +707,7 @@ async fn prune_job(admin: &Client) -> (String, i32, SystemTime) {
     let row = admin
         .query_one(
             "SELECT status, attempts, not_before FROM mintswarm.jobs \
-             WHERE kind = 'prune_attempts'",
+             WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS'",
             &[],
         )
         .await
@@ -734,7 +734,7 @@ async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
         scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'prune_attempts' AND outcome = 'ATTEMPT_OUTCOME_KIND_FAILED'",
+             WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS' AND outcome = 'ATTEMPT_OUTCOME_KIND_FAILED'",
             &[],
         )
         .await
@@ -761,7 +761,7 @@ async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
     admin
         .execute(
             "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED', attempts = 1 \
-             WHERE kind = 'prune_attempts'",
+             WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS'",
             &[],
         )
         .await
@@ -780,7 +780,7 @@ async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
     admin
         .execute(
             "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_OPEN', attempts = 1, \
-             not_before = now() + interval '1 day' WHERE kind = 'prune_attempts'",
+             not_before = now() + interval '1 day' WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS'",
             &[],
         )
         .await
@@ -831,7 +831,7 @@ async fn a_prune_job_exhausted_by_a_lost_lease_is_reopened_for_its_next_run() {
         let lost = scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'prune_attempts' AND outcome = 'ATTEMPT_OUTCOME_KIND_LOST'",
+             WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS' AND outcome = 'ATTEMPT_OUTCOME_KIND_LOST'",
             &[],
         )
         .await;
@@ -852,7 +852,7 @@ async fn a_prune_job_exhausted_by_a_lost_lease_is_reopened_for_its_next_run() {
 async fn prune_jobs(admin: &Client) -> i64 {
     scalar(
         admin,
-        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'prune_attempts'",
+        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS'",
         &[],
     )
     .await

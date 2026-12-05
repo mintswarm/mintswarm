@@ -1,10 +1,17 @@
-//! The stored names of `Executor`, `JobStatus`, `BlockReason` and `WorkItemKind`: every value
-//! of each, read from the embedded descriptor set through `mintswarm_proto::descriptor_pool`,
-//! round-trips through `as_str_name()` and `from_str_name()`, `Display` writes the same name,
-//! and `job::specified` walks exactly the values other than `*_UNSPECIFIED`, in number order.
+//! The stored names of `Executor`, `JobStatus`, `BlockReason`, `WorkItemKind`, `JobKind`,
+//! `InteractionKind` and `EscalationCause`: every value of each, read from the embedded
+//! descriptor set through `mintswarm_proto::descriptor_pool`, round-trips through `as_str_name()`
+//! and `from_str_name()`, `Display` writes the same name, and `job::specified` walks exactly the
+//! values other than `*_UNSPECIFIED`, in number order. A job's stored `Kind` reads back every
+//! job and interaction kind name, and no other.
 
+use std::collections::HashSet;
+
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::specified;
-use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{
+    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+};
 
 /// A test that every value of `mintswarm_proto::job::v1::$name` in the descriptor pool
 /// round-trips through its names and is walked by `specified`.
@@ -49,3 +56,31 @@ round_trip!(executor_round_trips, Executor);
 round_trip!(job_status_round_trips, JobStatus);
 round_trip!(block_reason_round_trips, BlockReason);
 round_trip!(work_item_kind_round_trips, WorkItemKind);
+round_trip!(job_kind_round_trips, JobKind);
+round_trip!(interaction_kind_round_trips, InteractionKind);
+round_trip!(escalation_cause_round_trips, EscalationCause);
+
+#[test]
+fn kind_reads_back_every_stored_name() {
+    let kinds: Vec<Kind> = specified::<JobKind>()
+        .map(Kind::Job)
+        .chain(specified::<InteractionKind>().map(Kind::Interaction))
+        .collect();
+    let mut names = HashSet::new();
+    for kind in &kinds {
+        let name = kind.as_str_name();
+        assert_eq!(Kind::from_str_name(name), Some(*kind), "{name}");
+        assert_eq!(kind.to_string(), name);
+        assert!(names.insert(name), "{name} names two kinds");
+    }
+    assert_eq!(names.len(), kinds.len());
+    for refused in [
+        JobKind::Unspecified.as_str_name(),
+        InteractionKind::Unspecified.as_str_name(),
+        "plan",
+        "review_pr",
+        "JOB_KIND_QUEUED",
+    ] {
+        assert_eq!(Kind::from_str_name(refused), None, "{refused}");
+    }
+}

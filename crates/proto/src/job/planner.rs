@@ -21,9 +21,12 @@ use super::counters::{CounterWrite, Facts, JobCounterWrite, JobCounters, Release
 use super::table::{
     Action, ActionClass, GuardInput, Lifecycle, PlanError, Row, Target, escalate, matched,
 };
-use crate::job::v1::{BlockReason, Executor, WorkItemKind};
+use crate::job::kind::Kind;
+use crate::job::v1::{
+    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, WorkItemKind,
+};
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::job::{EscalationCause, Event, InteractionKind, JobKind, Kind};
+use mintswarm_domain::job::Event;
 use mintswarm_domain::queue::Retries;
 use serde_json::{Map, Value, json};
 
@@ -40,17 +43,15 @@ pub struct EscalationPayload {
 impl EscalationPayload {
     /// The payload as the escalation job stores it: `{"cause": …, "resume": …}`.
     pub fn to_value(self) -> Value {
-        json!({ "cause": self.cause.as_str(), "resume": self.resume.as_str() })
+        json!({ "cause": self.cause.as_str_name(), "resume": self.resume.as_str_name() })
     }
 
-    /// The payload read back from an escalation job, or `None` when it is not one.
+    /// The payload read back from an escalation job, or `None` when it is not one: a cause or
+    /// a resume kind that is not a generated name, or is `*_UNSPECIFIED`, is not one.
     pub fn from_value(value: &Value) -> Option<Self> {
-        let cause = value.get("cause")?.as_str()?;
-        let cause = EscalationCause::ALL
-            .iter()
-            .copied()
-            .find(|c| c.as_str() == cause)?;
-        let resume = Kind::from_name(value.get("resume")?.as_str()?)?;
+        let cause = EscalationCause::from_str_name(value.get("cause")?.as_str()?)
+            .filter(|cause| *cause != EscalationCause::Unspecified)?;
+        let resume = Kind::from_str_name(value.get("resume")?.as_str()?)?;
         Some(Self { cause, resume })
     }
 }
@@ -254,11 +255,12 @@ impl Planned {
 /// Who takes a job of `kind`: a person for an interaction; a runner for a stage, the steps that
 /// work in the job's worktree (`prepare`, `commit`, `gates`, `push`), the delegated landing steps
 /// and `interpret`; an observed fact for the `await_*` jobs; and the plane for every other job,
-/// `pin` among them.
+/// `pin` among them. `JobKind::Unspecified` has no executor: `Executor::Unspecified`.
 pub const fn executor_of(kind: Kind) -> Executor {
     match kind {
         Kind::Interaction(_) => Executor::Interactive,
         Kind::Job(job) => match job {
+            JobKind::Unspecified => Executor::Unspecified,
             JobKind::Analyse
             | JobKind::Design
             | JobKind::Decompose
@@ -752,9 +754,10 @@ fn plan_children(planned: &mut Planned, children: &[FiledChild]) -> Result<(), P
 mod tests {
     use super::{PlanEnd, PlanInput, Planned, exhausted, plan};
     use crate::job::counters::{Facts, JobCounters, WorkItem};
+    use crate::job::kind::Kind;
     use crate::job::table::{Guard, Target, table};
-    use crate::job::v1::{BlockReason, WorkItemKind};
-    use mintswarm_domain::job::{Event, InteractionKind, JobKind, Kind};
+    use crate::job::v1::{BlockReason, InteractionKind, JobKind, WorkItemKind};
+    use mintswarm_domain::job::Event;
     use mintswarm_domain::queue::Retries;
     use mintswarm_domain::records::Mode;
 

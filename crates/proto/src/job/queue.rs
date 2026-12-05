@@ -7,21 +7,24 @@
 //!
 //! Every rule here is a pure function of the job and plain inputs, with `now` passed in, so a
 //! store can mirror it in its own query language and keep its own clock. The vocabulary (job
-//! kinds, interaction kinds, executors, statuses and edge reasons) is in [`mintswarm_domain::job`],
-//! and the retry rule, [`Retries`], is in [`mintswarm_domain::queue`].
+//! kinds, interaction kinds, executors, statuses and edge reasons) is the generated [`v1`] enums,
+//! with their rules and a job's stored [`Kind`] in [`crate::job::kind`], and the retry rule,
+//! [`Retries`], is in [`mintswarm_domain::queue`].
 //! `docs/architecture/job-queue.md` describes the model as a whole.
+//!
+//! [`v1`]: crate::job::v1
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::time::{Duration, SystemTime};
 
-use crate::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use crate::job::kind::Kind;
+use crate::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
 use crate::runner::v1::AttemptOutcomeKind;
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use serde_json::Value;

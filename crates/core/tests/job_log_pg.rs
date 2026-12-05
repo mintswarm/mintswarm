@@ -22,8 +22,9 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, LeaseEpoch, ProjectId, RunnerId};
-use mintswarm_domain::job::{JobKind, Kind};
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{JobQueue, RetrySettings};
+use mintswarm_proto::job::v1::JobKind;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -724,7 +725,7 @@ fn executor_on(db: &TestDatabase) -> PlaneExecutor {
 async fn prune_jobs(admin: &Client) -> i64 {
     scalar(
         admin,
-        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'prune_job_log'",
+        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'JOB_KIND_PRUNE_JOB_LOG'",
     )
     .await
 }
@@ -733,7 +734,7 @@ async fn succeeded_folds(admin: &Client) -> i64 {
     scalar(
         admin,
         "SELECT count(*) FROM mintswarm.job_attempts \
-         WHERE kind = 'prune_job_log' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
+         WHERE kind = 'JOB_KIND_PRUNE_JOB_LOG' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
     )
     .await
 }
@@ -753,13 +754,13 @@ async fn several_instances_leave_one_prune_job_log_job() {
     }
     let key: String = scalar(
         &admin,
-        "SELECT coalesce_key FROM mintswarm.jobs WHERE kind = 'prune_job_log'",
+        "SELECT coalesce_key FROM mintswarm.jobs WHERE kind = 'JOB_KIND_PRUNE_JOB_LOG'",
     )
     .await;
     assert_eq!(key, PRUNE_JOB_LOG_KEY);
     let usage: String = scalar(
         &admin,
-        "SELECT usage::text FROM mintswarm.job_attempts WHERE kind = 'prune_job_log' LIMIT 1",
+        "SELECT usage::text FROM mintswarm.job_attempts WHERE kind = 'JOB_KIND_PRUNE_JOB_LOG' LIMIT 1",
     )
     .await;
     let usage: Value = serde_json::from_str(&usage).expect("usage is JSON");

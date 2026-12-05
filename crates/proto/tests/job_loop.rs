@@ -3,22 +3,23 @@
 //! frozen base table, and what the planner plans for them.
 
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::job::{
-    ATTEMPT_CAP, EscalationCause, Event, InteractionKind, JobKind, JobState, Kind,
-};
+use mintswarm_domain::job::{ATTEMPT_CAP, Event, JobState};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::records::Mode;
 use mintswarm_proto::job::counters::{
     CounterWrite, Facts, GATE_ROUND_CAP, JobCounterWrite, JobCounters, ReleaseWrite, WorkItem,
 };
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::{
     BlockedFate, ChildDependency, EscalationPayload, FiledChild, PlanEnd, PlanInput, Planned,
-    PlannedEdge, ResumeTarget, enter, exhausted, plan,
+    PlannedEdge, ResumeTarget, enter, executor_of, exhausted, plan,
 };
 use mintswarm_proto::job::table::{
     ActionClass, Guard, Lifecycle, PlanError, Row, Target, rows_for, table,
 };
-use mintswarm_proto::job::v1::{BlockReason, Executor, WorkItemKind};
+use mintswarm_proto::job::v1::{
+    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, WorkItemKind,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -29,41 +30,53 @@ const BASE_ROWS: &str = include_str!("fixtures/job-table/base-rows.tsv");
 
 /// The key mapping: each base state's job or interaction kind and `running` flag.
 const KEY_OF: &[(&str, &str, bool)] = &[
-    ("preparing", "prepare", true),
-    ("analysing", "analyse", true),
-    ("reclassifying", "reclassify", true),
-    ("designing", "design", true),
-    ("decomposing", "decompose", true),
-    ("filing_children", "file_children", true),
-    ("planning", "plan", true),
-    ("plan_floor", "plan_floor", true),
-    ("assessing", "assess", true),
-    ("deciding", "decide_plan", true),
-    ("implementing", "implement", true),
-    ("committing", "commit", true),
-    ("gating", "gates", true),
-    ("summarising_gates", "summarise_gates", true),
-    ("pushing", "push", true),
-    ("reviewing", "review", true),
-    ("addressing", "address", true),
-    ("landing_floor", "landing_floor", true),
-    ("landing_judging", "landing_judge", true),
-    ("landing_deciding", "decide_landing", true),
-    ("releasing", "release", true),
-    ("queued", "prepare", false),
-    ("awaiting_children", "release", false),
-    ("merging", "await_merged", false),
-    ("awaiting_input", "answer", false),
-    ("awaiting_design_approval", "approve_design", false),
+    ("preparing", "JOB_KIND_PREPARE", true),
+    ("analysing", "JOB_KIND_ANALYSE", true),
+    ("reclassifying", "JOB_KIND_RECLASSIFY", true),
+    ("designing", "JOB_KIND_DESIGN", true),
+    ("decomposing", "JOB_KIND_DECOMPOSE", true),
+    ("filing_children", "JOB_KIND_FILE_CHILDREN", true),
+    ("planning", "JOB_KIND_PLAN", true),
+    ("plan_floor", "JOB_KIND_PLAN_FLOOR", true),
+    ("assessing", "JOB_KIND_ASSESS", true),
+    ("deciding", "JOB_KIND_DECIDE_PLAN", true),
+    ("implementing", "JOB_KIND_IMPLEMENT", true),
+    ("committing", "JOB_KIND_COMMIT", true),
+    ("gating", "JOB_KIND_GATES", true),
+    ("summarising_gates", "JOB_KIND_SUMMARISE_GATES", true),
+    ("pushing", "JOB_KIND_PUSH", true),
+    ("reviewing", "JOB_KIND_REVIEW", true),
+    ("addressing", "JOB_KIND_ADDRESS", true),
+    ("landing_floor", "JOB_KIND_LANDING_FLOOR", true),
+    ("landing_judging", "JOB_KIND_LANDING_JUDGE", true),
+    ("landing_deciding", "JOB_KIND_DECIDE_LANDING", true),
+    ("releasing", "JOB_KIND_RELEASE", true),
+    ("queued", "JOB_KIND_PREPARE", false),
+    ("awaiting_children", "JOB_KIND_RELEASE", false),
+    ("merging", "JOB_KIND_AWAIT_MERGED", false),
+    ("awaiting_input", "INTERACTION_KIND_ANSWER", false),
     (
-        "awaiting_decomposition_approval",
-        "approve_decomposition",
+        "awaiting_design_approval",
+        "INTERACTION_KIND_APPROVE_DESIGN",
         false,
     ),
-    ("awaiting_plan_approval", "approve_plan", false),
-    ("ready", "review_pr", false),
-    ("awaiting_external_steps", "external_steps", false),
-    ("escalated", "escalation", false),
+    (
+        "awaiting_decomposition_approval",
+        "INTERACTION_KIND_APPROVE_DECOMPOSITION",
+        false,
+    ),
+    (
+        "awaiting_plan_approval",
+        "INTERACTION_KIND_APPROVE_PLAN",
+        false,
+    ),
+    ("ready", "INTERACTION_KIND_REVIEW_PR", false),
+    (
+        "awaiting_external_steps",
+        "INTERACTION_KIND_EXTERNAL_STEPS",
+        false,
+    ),
+    ("escalated", "INTERACTION_KIND_ESCALATION", false),
 ];
 
 fn key_of(state: &str) -> Option<(&'static str, bool)> {
@@ -286,7 +299,7 @@ fn every_base_row_has_a_counterpart() {
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                r.from.as_str() == kind
+                r.from.as_str_name() == kind
                     && r.running == running
                     && r.event.as_str() == event
                     && r.guard.as_str() == guard
@@ -332,6 +345,14 @@ fn every_row_is_planned() {
     for row in table() {
         plan_row(row);
     }
+}
+
+#[test]
+fn an_unspecified_kind_has_no_executor() {
+    assert_eq!(
+        executor_of(Kind::Job(JobKind::Unspecified)),
+        Executor::Unspecified
+    );
 }
 
 #[test]

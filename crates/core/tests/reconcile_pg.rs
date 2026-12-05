@@ -29,15 +29,15 @@ use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
 use mintswarm_domain::item_dag::{
     Depth, ItemKey, ItemState, ReplanCause, Surface, reconcile_key, reconcile_payload,
 };
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::tracker::{
     Dependency, Direction, Issue, IssueType, Kinds, Link, LinkKind, Login,
 };
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Coalesced, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope, NewWorkItem,
     RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
-use mintswarm_proto::job::v1::{Executor, WorkItemKind};
+use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -304,7 +304,7 @@ impl Fixture {
         self.admin
             .query(
                 "SELECT coalesce_key, payload::text FROM mintswarm.jobs \
-                 WHERE kind = 'replan' ORDER BY coalesce_key",
+                 WHERE kind = 'JOB_KIND_REPLAN' ORDER BY coalesce_key",
                 &[],
             )
             .await
@@ -325,7 +325,10 @@ impl Fixture {
 
     async fn clear_replans(&self) {
         self.admin
-            .execute("DELETE FROM mintswarm.jobs WHERE kind = 'replan'", &[])
+            .execute(
+                "DELETE FROM mintswarm.jobs WHERE kind = 'JOB_KIND_REPLAN'",
+                &[],
+            )
             .await
             .expect("the test store answers");
     }
@@ -798,7 +801,7 @@ async fn two_upserts_while_leased_give_one_rerun_and_last_read_wins() {
     let handler = fx.handler();
     let done = handler.run(taken.job).await.unwrap();
     fx.complete(taken.fence, done).await;
-    assert_eq!(fx.count("jobs WHERE kind = 'reconcile'").await, 1);
+    assert_eq!(fx.count("jobs WHERE kind = 'JOB_KIND_RECONCILE'").await, 1);
 
     fx.tracker.add_issue(issue(
         1,
@@ -809,7 +812,7 @@ async fn two_upserts_while_leased_give_one_rerun_and_last_read_wins() {
     let taken = fx.take(JobKind::Reconcile).await;
     let done = handler.run(taken.job).await.unwrap();
     fx.complete(taken.fence, done).await;
-    assert_eq!(fx.count("jobs WHERE kind = 'reconcile'").await, 0);
+    assert_eq!(fx.count("jobs WHERE kind = 'JOB_KIND_RECONCILE'").await, 0);
     assert_eq!(fx.row(&key(1)).await.unwrap().item.row.labels, ["last"]);
 }
 

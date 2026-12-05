@@ -19,7 +19,6 @@ use mintswarm_core::runner_link::{
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::plane::{
     AttemptPhase, Fence, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
     RunnerState, Work,
@@ -28,10 +27,11 @@ use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_domain::work::{Limit, StepKind};
 use mintswarm_proto::job::assignment::capacity_key;
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AssignSettings, JobQueue, MoveReason, NewJob, NewJobScope, NewWorkItem, RetrySettings,
 };
-use mintswarm_proto::job::v1::{Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus, WorkItemKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
@@ -283,7 +283,7 @@ async fn capacity_of(admin: &Client, job: &JobId) -> Vec<(i64, Option<String>)> 
         .query(
             "SELECT c.id, c.coalesce_key FROM mintswarm.job_blocks b \
              JOIN mintswarm.jobs c ON c.id = b.blocker_id \
-             WHERE b.blocked_id = $1 AND b.reason = 'BLOCK_REASON_CAPACITY' AND c.kind = 'capacity'",
+             WHERE b.blocked_id = $1 AND b.reason = 'BLOCK_REASON_CAPACITY' AND c.kind = 'INTERACTION_KIND_CAPACITY'",
             &[&key(job)],
         )
         .await
@@ -296,7 +296,7 @@ async fn capacity_of(admin: &Client, job: &JobId) -> Vec<(i64, Option<String>)> 
 async fn capacity_jobs(admin: &Client) -> i64 {
     admin
         .query_one(
-            "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'capacity'",
+            "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'INTERACTION_KIND_CAPACITY'",
             &[],
         )
         .await

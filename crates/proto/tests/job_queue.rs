@@ -9,16 +9,19 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
-use mintswarm_domain::job::{Event, InteractionKind, JobKind, Kind};
+use mintswarm_domain::job::{Event, JobState};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
+use mintswarm_proto::job::kind::{Kind, Step};
 use mintswarm_proto::job::queue::{
     AssignSettings, Assigned, AttemptFailure, AttemptRecord, Carry, Coalesced, Edge, EdgeEnd,
     Expired, Expiry, Fenced, Holder, Job, JobQueue, JobScope, LoggedOutcome, MoveReason, NewEdge,
     NewJob, NewJobScope, RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
-use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus};
+use mintswarm_proto::job::v1::{
+    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobStatus,
+};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
@@ -626,13 +629,11 @@ fn a_store_of_the_primitives_implements_job_queue() {
     assert_eq!(filter.retries.for_kind(Kind::Job(JobKind::Gates)), RETRIES);
 }
 
-/// Every job and interaction kind.
+/// Every job and interaction kind, in number order.
 fn every_kind() -> impl Iterator<Item = Kind> {
-    JobKind::ALL.iter().map(|kind| Kind::Job(*kind)).chain(
-        InteractionKind::ALL
-            .iter()
-            .map(|kind| Kind::Interaction(*kind)),
-    )
+    specified::<JobKind>()
+        .map(Kind::Job)
+        .chain(specified::<InteractionKind>().map(Kind::Interaction))
 }
 
 #[test]
@@ -777,4 +778,110 @@ fn carry_reads_a_non_object_as_no_keys() {
         carry(Value::Null, Value::Null).payload(&json!({"b": 2})),
         json!({"b": 2})
     );
+}
+
+#[test]
+fn only_the_service_jobs_may_lack_a_work_item() {
+    let lacking: Vec<_> = every_kind()
+        .filter(|kind| kind.may_lack_work_item())
+        .collect();
+    assert_eq!(
+        lacking,
+        [
+            Kind::Job(JobKind::Evaluate),
+            Kind::Job(JobKind::Sweep),
+            Kind::Job(JobKind::SweepCommit),
+            Kind::Job(JobKind::Reconcile),
+            Kind::Job(JobKind::Replan),
+            Kind::Job(JobKind::PruneAttempts),
+            Kind::Job(JobKind::GithubStatusPoll),
+            Kind::Job(JobKind::PruneJobLog),
+            Kind::Job(JobKind::PruneRunners),
+        ]
+    );
+}
+
+#[test]
+fn only_the_prunes_and_the_status_poll_are_plane_wide() {
+    let plane_wide: Vec<_> = every_kind().filter(|kind| kind.plane_wide()).collect();
+    assert_eq!(
+        plane_wide,
+        [
+            Kind::Job(JobKind::PruneAttempts),
+            Kind::Job(JobKind::GithubStatusPoll),
+            Kind::Job(JobKind::PruneJobLog),
+            Kind::Job(JobKind::PruneRunners),
+        ]
+    );
+    assert!(plane_wide.iter().all(|kind| kind.may_lack_work_item()));
+}
+
+#[test]
+fn resume_state_is_a_candidate() {
+    for cause in specified::<EscalationCause>() {
+        let raised_by: &[JobKind] = match cause {
+            EscalationCause::Unspecified => unreachable!("specified walks no Unspecified"),
+            EscalationCause::ReviewCap => &[JobKind::Review],
+            EscalationCause::AttemptsExhausted | EscalationCause::ModelUnavailable => {
+                JobKind::STAGES
+            }
+            EscalationCause::GateCap => &[JobKind::Gates],
+            EscalationCause::OutOfFootprint => &[JobKind::Commit],
+            EscalationCause::InputUnusable => JobKind::STEPS,
+            EscalationCause::MergeRefused | EscalationCause::MergedHeadMismatch => {
+                &[JobKind::AwaitMerged]
+            }
+            EscalationCause::ParentTypeRefused => &[JobKind::FileChildren],
+        };
+        for &from in raised_by {
+            for step in [Step::Implement, Step::Address] {
+                let resume = cause.resume_state(Kind::Job(from), step);
+                assert!(
+                    cause.resume_candidates().contains(&resume),
+                    "{cause} {from}"
+                );
+            }
+        }
+    }
+    let unspecified = EscalationCause::Unspecified;
+    assert!(unspecified.resume_candidates().is_empty());
+    let from = Kind::Job(JobKind::Review);
+    assert_eq!(unspecified.resume_state(from, Step::Address), from);
+}
+
+#[test]
+fn kind_classes_mirror_the_state_classes() {
+    let kind_of = |state: JobState| match state {
+        JobState::Analysing => JobKind::Analyse,
+        JobState::Designing => JobKind::Design,
+        JobState::Decomposing => JobKind::Decompose,
+        JobState::Planning => JobKind::Plan,
+        JobState::Assessing => JobKind::Assess,
+        JobState::Implementing => JobKind::Implement,
+        JobState::SummarisingGates => JobKind::SummariseGates,
+        JobState::Reviewing => JobKind::Review,
+        JobState::Addressing => JobKind::Address,
+        JobState::LandingJudging => JobKind::LandingJudge,
+        JobState::Preparing => JobKind::Prepare,
+        JobState::Reclassifying => JobKind::Reclassify,
+        JobState::FilingChildren => JobKind::FileChildren,
+        JobState::PlanFloor => JobKind::PlanFloor,
+        JobState::Deciding => JobKind::DecidePlan,
+        JobState::Committing => JobKind::Commit,
+        JobState::Gating => JobKind::Gates,
+        JobState::Pushing => JobKind::Push,
+        JobState::LandingFloor => JobKind::LandingFloor,
+        JobState::LandingDeciding => JobKind::DecideLanding,
+        JobState::Releasing => JobKind::Release,
+        other => panic!("{other} is neither a stage nor a step"),
+    };
+    let stages: Vec<_> = JobState::STAGES.iter().map(|s| kind_of(*s)).collect();
+    assert_eq!(stages, JobKind::STAGES);
+    let steps: Vec<_> = JobState::STEPS.iter().map(|s| kind_of(*s)).collect();
+    assert_eq!(steps, JobKind::STEPS);
+    for kind in specified::<JobKind>() {
+        assert!(!(kind.is_stage() && kind.is_step()), "{kind}");
+    }
+    assert!(!JobKind::Unspecified.is_stage());
+    assert!(!JobKind::Unspecified.is_step());
 }

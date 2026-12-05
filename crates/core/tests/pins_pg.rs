@@ -25,11 +25,11 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId, WorkItemId};
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::projection::QUEUED;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::counters::WorkItem;
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::{PlanEnd, enter};
 use mintswarm_proto::job::projection::{ItemJobs, ItemView, JobView, project};
 use mintswarm_proto::job::queue::{
@@ -37,7 +37,7 @@ use mintswarm_proto::job::queue::{
     NewJobScope, NewWorkItem, RetrySettings, TakeFilter,
 };
 use mintswarm_proto::job::specified;
-use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -294,7 +294,7 @@ impl Setup {
             .iter()
             .map(|row| JobView {
                 id: JobId(row.get::<_, i64>(0).to_string()),
-                kind: Kind::from_name(row.get(1)).expect("a known kind"),
+                kind: Kind::from_str_name(row.get(1)).expect("a known kind"),
                 attempts: u32::try_from(row.get::<_, i32>(2)).expect("attempts"),
                 ever_leased: row.get(3),
             })

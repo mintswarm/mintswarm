@@ -5,17 +5,17 @@
 use std::collections::BTreeSet;
 
 use mintswarm_domain::ids::JobId;
-use mintswarm_domain::job::{InteractionKind, JobKind, Kind};
 use mintswarm_domain::projection::{
     AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,
     PLANNING, QUEUED, VALUES,
 };
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::projection::{
     ItemJobs, ItemView, JobView, KindProjection, kind_projection, project,
 };
 use mintswarm_proto::job::queue::Edge;
 use mintswarm_proto::job::specified;
-use mintswarm_proto::job::v1::BlockReason;
+use mintswarm_proto::job::v1::{BlockReason, InteractionKind, JobKind};
 
 use KindProjection::{ByReviewRound, NotProjected, Release, Value};
 
@@ -139,7 +139,10 @@ const fn i(kind: InteractionKind) -> Kind {
 #[test]
 fn the_kind_table_pins_every_kind_to_its_row() {
     for (kind, row) in TABLE {
-        assert_eq!(kind_projection(*kind), *row, "{}", kind.as_str());
+        assert_eq!(kind_projection(*kind), *row, "{}", kind.as_str_name());
+    }
+    for unspecified in [j(JobKind::Unspecified), i(InteractionKind::Unspecified)] {
+        assert_eq!(kind_projection(unspecified), NotProjected);
     }
 }
 
@@ -147,20 +150,15 @@ fn the_kind_table_pins_every_kind_to_its_row() {
 fn the_kind_table_covers_every_job_and_interaction_kind_exactly() {
     let listed: BTreeSet<Kind> = TABLE.iter().map(|(kind, _)| *kind).collect();
     assert_eq!(listed.len(), TABLE.len(), "a kind is listed twice");
-    let all: BTreeSet<Kind> = JobKind::ALL
-        .iter()
-        .map(|kind| Kind::Job(*kind))
-        .chain(
-            InteractionKind::ALL
-                .iter()
-                .map(|kind| Kind::Interaction(*kind)),
-        )
+    let all: BTreeSet<Kind> = specified::<JobKind>()
+        .map(Kind::Job)
+        .chain(specified::<InteractionKind>().map(Kind::Interaction))
         .collect();
     assert_eq!(listed, all);
     assert_eq!(TABLE.len(), 47);
     for (kind, row) in TABLE {
         if let Value(value) = row {
-            assert!(VALUES.contains(value), "{}", kind.as_str());
+            assert!(VALUES.contains(value), "{}", kind.as_str_name());
         }
     }
 }

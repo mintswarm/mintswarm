@@ -1,11 +1,12 @@
 //! The job loop's and the job queue's rules over the job vocabulary, beside the generated
 //! `job/v1` package: the pipeline table, its planner and the counters and facts its guards read,
-//! the queue model in [`queue`], the assigner pass's rules in [`assignment`] and the kind
-//! projection in [`projection`].
+//! the queue model in [`queue`], the assigner pass's rules in [`assignment`], the kind
+//! projection in [`projection`] and the rules of the kind vocabulary in [`kind`].
 //!
-//! The generated `Executor`, `JobStatus`, `BlockReason` and `WorkItemKind` are the job DAG's
-//! stored vocabulary, and `runner/v1`'s `AttemptOutcomeKind` is the attempt log's: each writes
-//! its `as_str_name()` through `Display`, and [`specified`] walks the values of any of them.
+//! The generated `Executor`, `JobStatus`, `BlockReason`, `WorkItemKind`, `JobKind`,
+//! `InteractionKind` and `EscalationCause` are the job DAG's stored vocabulary, and `runner/v1`'s
+//! `AttemptOutcomeKind` is the attempt log's: each writes its `as_str_name()` through `Display`,
+//! and [`specified`] walks the values of any of them.
 //! `AttemptOutcomeKind` also carries the stage table's retry rules: `event`, `counts_as_attempt`
 //! and `retries`.
 
@@ -18,6 +19,7 @@ pub use crate::mintswarm::job::v1;
 
 pub mod assignment;
 pub mod counters;
+pub mod kind;
 pub mod planner;
 pub mod projection;
 pub mod queue;
@@ -42,6 +44,9 @@ display_as_str_name!(
     v1::JobStatus,
     v1::BlockReason,
     v1::WorkItemKind,
+    v1::JobKind,
+    v1::InteractionKind,
+    v1::EscalationCause,
     AttemptOutcomeKind,
 );
 
