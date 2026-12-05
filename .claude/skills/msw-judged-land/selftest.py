@@ -869,12 +869,42 @@ msw_keeper() {
     esac
 }
 msw_mint() { msw_token=stub-token; }
-# msw_tool --head REF fact ARGS...: one JSON line in $MSW_STUB/facts.jsonl; the call numbered
-# $MSW_STUB_FACT_FAIL exits 2; with $MSW_STUB_REAL, request and decision run on that binary too.
+# msw_stub_save [--text] --round N INPUT OUTPUT: tool save-output. With --text, INPUT without its
+# fence lines; a transcript (first byte `{`) as a fixed document; anything else refused, as the
+# tool refuses it. A record goes beside OUTPUT.
+msw_stub_save() {
+    local text=0
+    if [ "$1" = --text ]; then
+        text=1
+        shift
+    fi
+    shift 2
+    if [ "$text" = 1 ]; then
+        sed '1d;$d' "$1" >"$2"
+    elif [ "$(head -c1 "$1")" = "{" ]; then
+        printf -- '---\nstatus: complete\n---\n# From the transcript\n' >"$2"
+    else
+        echo "save-output: no assistant text in the transcript" >&2
+        return 1
+    fi
+    printf '{"outputs": [{"path": "%s"}]}\n' "$2" >"${2%.md}.result.json"
+}
+# msw_tool --head REF save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name;
+# fact ARGS...: one JSON line in $MSW_STUB/facts.jsonl; the call numbered $MSW_STUB_FACT_FAIL exits
+# 2; with $MSW_STUB_REAL, request and decision run on that binary too.
 msw_tool() {
     local n
     if [ "${1:-}" = --head ]; then shift 2; fi
     if [ "${1:-}" = decomposition-floor ]; then return "${MSW_STUB_FLOOR:-0}"; fi
+    if [ "${1:-}" = save-output ]; then
+        shift
+        msw_stub_save "$@"
+        return
+    fi
+    if [ "${1:-}" = job-inputs ]; then
+        msw_stub_log "job-inputs $(basename "$2")"
+        return
+    fi
     [ "${1:-}" = fact ] || msw_fail "unstubbed msw_tool $*"
     shift
     python3 -I -c 'import json, os, sys; print(json.dumps({"argv": sys.argv[1:], "token": os.environ.get("MSW_TOKEN", "")}))' \
@@ -986,24 +1016,31 @@ def analysis(short: str) -> str:
 
 
 def test_save_output(tmp: Path):
-    repo, _, stub = stubbed(tmp)
+    repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-save-output" / "save-output.sh"
     fronted = '---\nstatus: complete\nartefact: analysis\nquestions: []\nreason: ""\n---\n'
-    for name, short, wanted, head in (
-        ("sets the bare short title", "short title: Skill fixes", "short-title 1 [Skill fixes]\n", ""),
-        ("writes no short title without one", "", "", ""),
-        (
-            "copies a document that opens with its frontmatter",
-            "short title: Skill fixes",
-            "short-title 1 [Skill fixes]\n",
-            fronted,
-        ),
+    tail = "publish 1 Analysis\n{}pipeline-state 1 Planning\nstate 1 planning\n"
+    for name, short, wanted in (
+        ("sets the bare short title", "short title: Skill fixes", "short-title 1 [Skill fixes]\n"),
+        ("writes no short title without one", "", ""),
     ):
-        document = write(tmp, "analysis.md", head + analysis(short))
+        text = fronted + analysis(short)
+        document = write(tmp, "analysis.md", text)
         done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp)
-        expected = "publish 1 Analysis\n" + wanted + "pipeline-state 1 Planning\nstate 1 planning\n"
-        check(f"save-output analysis {name}", done.returncode == 0 and log == expected,
-              f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+        expected = "job-inputs analysis.result.json\n" + tail.format(wanted)
+        saved = (job / "outputs" / "analysis.md").read_text() == text
+        check(f"save-output analysis {name}", done.returncode == 0 and log == expected and saved,
+              f"exit {done.returncode}, log {log!r}, saved {saved}, {done.stderr.strip()[:200]}")  # fmt: skip
+    transcript = write(tmp, "transcript.jsonl", '{"type": "assistant"}\n')
+    done, log = stub_run(f'bash "{script}" analysis 1 x "{transcript}"', stub, tmp)
+    expected = "job-inputs analysis.result.json\n" + tail.format("")
+    check("save-output analysis lays out a transcript's document with its record",
+          done.returncode == 0 and log == expected, f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    document = write(tmp, "bare.md", analysis("short title: Skill fixes"))
+    done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp)
+    check("save-output refuses a document without its frontmatter",
+          done.returncode == 1 and refused(done) == "document-invalid" and "job-inputs" not in log,
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
 
 
 def test_post_review(tmp: Path):

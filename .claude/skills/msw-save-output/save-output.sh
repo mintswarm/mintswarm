@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # save-output.sh analysis|plan|design|decomposition ISSUE SLUG DOCUMENT [--round N] : saves a stage's
-#   document into the job and lays it out for the next stage. DOCUMENT is a saved stage document
-#   (first bytes `#`, or `---` and LF) or a harness transcript, saved with tool save-output --round N.
+#   document and its result record into the job and lays both out for the next stage with tool
+#   job-inputs. DOCUMENT is a saved stage document (first bytes `---` and LF) or a harness
+#   transcript, saved with tool save-output --round N.
 #   analysis: publishes `Analysis`, writes the short title, sets the Pipeline state to Planning.
 #   plan: runs the dependency screen and the plan floor once (kept as floor-run1.json), sets planning.
 # Refuses document-invalid, no-job-dir.
@@ -22,8 +23,7 @@ esac
 job="$(msw_job_dir "$issue" "$slug")"
 worktree="$(msw_worktree "$issue" "$slug")"
 msw_save_document "$document" "$job/outputs/$kind.md" "$round"
-mkdir -p "$job/inputs/artefacts"
-cp "$job/outputs/$kind.md" "$job/inputs/artefacts/$kind.md"
+(cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" job-inputs "$job/outputs/$kind.result.json")
 msw_fetch
 
 case "$kind" in

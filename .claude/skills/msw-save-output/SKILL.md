@@ -12,12 +12,12 @@ Run:
 bash .claude/skills/msw-save-output/save-output.sh analysis|plan|design|decomposition ISSUE SLUG DOCUMENT [--round N]
 ```
 
-DOCUMENT is the stage's saved markdown document (its first bytes are `#`, or `---` and a line feed, the opening line of its frontmatter) or the harness transcript, which `tool save-output --round N` saves. The document goes to `outputs/<kind>.md` and `inputs/artefacts/<kind>.md`.
+DOCUMENT is the stage's saved markdown document, whose first bytes are `---` and a line feed, the opening line of its frontmatter, or the harness transcript; `tool save-output --round N` saves either, the saved document with `--text`. The document goes to `outputs/<kind>.md` with its result record `outputs/<kind>.result.json` beside it, and `tool job-inputs` lays both out in `inputs/artefacts/`.
 
 - **analysis:** publishes the `Analysis` artefact, writes the short title with `tool field short-title set` when the analysis has one, sets the Pipeline state to Planning and the state to `planning` (`.mintswarm/dogfood/plan-approval/README.md`, "Sizes").
 - **plan:** runs the dependency screen (`screen.py plan`) and `tool plan-floor` once, keeps the floor as `outputs/floor-run1.json`, and sets `planning`.
 - **design**, **decomposition:** saved and laid out only.
 
-**Refusals:** `document-invalid` (neither a saved document nor a transcript), `no-job-dir`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+**Refusals:** `document-invalid` (neither a saved document that opens with its frontmatter nor a transcript, or one `tool save-output` refuses), `no-job-dir`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
 Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.
