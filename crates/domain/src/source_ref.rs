@@ -16,6 +16,10 @@
 //! reference, in code or not, by [`DROP_MARKER`]. [`NeutraliserMode::Span`] puts each one GitHub
 //! would render as text into a code span, and removes it where the classifier cannot say how
 //! GitHub pairs the backticks around it.
+//!
+//! The same scanner also serves [`references`], the reference finder the tracker seed reads
+//! mentions with (design #848 §10): it reports the forms above to every GitHub repository, with
+//! bare numbers on the text's home repository, and skips code and HTML comments.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -237,7 +241,9 @@ pub fn mode_for(surface: Surface) -> NeutraliserMode {
 /// An item a reference names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Item {
-    /// The repository: the source as configured, or the landing repository for a bare number.
+    /// The repository: from [`find`], the source as configured, or the landing repository for a
+    /// bare number; from [`references`], the repository as written, or the home repository for a
+    /// bare number.
     pub repository: RepoLocator,
     /// The issue or pull request number.
     pub number: u64,
@@ -265,6 +271,51 @@ pub struct Finding {
     pub class: Class,
     /// Whether the surface's mode forbids the reference as it stands.
     pub forbidden: bool,
+}
+
+/// One reference [`references`] reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reference {
+    /// The byte range of the reference in the text: for a link, the whole link.
+    pub range: Range<usize>,
+    /// The item it names.
+    pub item: Item,
+    /// The class of the text at the reference's start: [`Class::Text`] or [`Class::Unsettled`].
+    pub class: Class,
+}
+
+/// Every reference in `text`, read as Markdown, in text order: `#N` and `GH-N` as items of
+/// `home`, `owner/repo#N`, and GitHub issue and pull URLs, bare, autolinked or as link
+/// destinations, to any repository. A link gives its destination's item, then the references in
+/// its link text. References in code and in HTML comments are left out.
+pub fn references(text: &str, home: &RepoLocator) -> Vec<Reference> {
+    // The finder has no finding kinds: a bare number is given the neutraliser's
+    // `SourceReference` only so that the scanner matches it.
+    let scanner = Scanner::new(
+        text,
+        true,
+        home,
+        Some(FindingKind::SourceReference),
+        Resolver::Any,
+    );
+    let mut out = Vec::new();
+    collect(&scanner.matches(), &mut out);
+    out
+}
+
+fn collect(matches: &[Match], out: &mut Vec<Reference>) {
+    for m in matches {
+        if matches!(m.class, Class::Text | Class::Unsettled) {
+            out.push(Reference {
+                range: m.range.clone(),
+                item: m.item.clone(),
+                class: m.class,
+            });
+        }
+        if let Form::Link { inner, .. } = &m.form {
+            collect(inner, out);
+        }
+    }
 }
 
 /// A text the neutraliser has rewritten for its surface. Only [`neutralise`] builds one.
@@ -332,7 +383,7 @@ fn find_in(
     landing: &RepoLocator,
     refs: &SourceRefs,
 ) -> Vec<Finding> {
-    let scanner = Scanner::new(text, surface, landing, refs);
+    let scanner = Scanner::for_surface(text, surface, landing, refs);
     let mut findings = Vec::new();
     flatten(&scanner.matches(), mode, &mut findings);
     findings
@@ -364,7 +415,7 @@ fn neutralise_in(
     landing: &RepoLocator,
     refs: &SourceRefs,
 ) -> Neutralised {
-    let scanner = Scanner::new(text, surface, landing, refs);
+    let scanner = Scanner::for_surface(text, surface, landing, refs);
     let matches = scanner.matches();
     let mut writer = Writer {
         text,
@@ -434,7 +485,8 @@ struct Scanner<'a> {
     /// Markdown surfaces.
     html: Vec<bool>,
     landing: &'a RepoLocator,
-    refs: &'a SourceRefs,
+    /// Which repository a qualified reference or an issue or pull URL names, if any counts.
+    resolver: Resolver<'a>,
     /// What a bare `#N` or `GH-N` is on this surface and landing repository, if anything.
     bare: Option<FindingKind>,
 }
@@ -443,8 +495,29 @@ fn word(c: Option<char>) -> bool {
     c.is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
+/// Which repositories the scanner reports references to.
+enum Resolver<'a> {
+    /// Only the project's sources, as the neutraliser reads them: a reference names the source
+    /// as configured.
+    Sources(&'a SourceRefs),
+    /// Every GitHub repository, as written, for the reference finder.
+    Any,
+}
+
+impl Resolver<'_> {
+    /// The repository a reference to `locator` names, or `None` when it does not count.
+    fn repository(&self, locator: &RepoLocator) -> Option<RepoLocator> {
+        match self {
+            Resolver::Sources(refs) => refs.is_source(locator).cloned(),
+            Resolver::Any => Some(locator.clone()),
+        }
+    }
+}
+
 impl<'a> Scanner<'a> {
-    fn new(
+    /// The neutraliser's scanner for `surface` of the `landing` repository: source references
+    /// only, and bare numbers by whether `landing` is a source or a fork of one.
+    fn for_surface(
         text: &'a str,
         surface: Surface,
         landing: &'a RepoLocator,
@@ -459,6 +532,18 @@ impl<'a> Scanner<'a> {
         };
         // Commit and squash texts are not rendered as Markdown, so they are read as written.
         let markdown = !surface.travels_upstream();
+        Scanner::new(text, markdown, landing, bare, Resolver::Sources(refs))
+    }
+
+    /// A scanner of `text`, read as Markdown when `markdown`, whose bare numbers are `bare`
+    /// items of `landing` and whose other references count by `resolver`.
+    fn new(
+        text: &'a str,
+        markdown: bool,
+        landing: &'a RepoLocator,
+        bare: Option<FindingKind>,
+        resolver: Resolver<'a>,
+    ) -> Self {
         let (decoded, spans) = if markdown {
             decode(text)
         } else {
@@ -475,7 +560,7 @@ impl<'a> Scanner<'a> {
             classes: classify(text),
             html: if markdown { html(text) } else { Vec::new() },
             landing,
-            refs,
+            resolver,
             bare,
         }
     }
@@ -653,10 +738,10 @@ impl<'a> Scanner<'a> {
         // it, where the boundary rules keep `owner/other#1` itself untouched.
         if boundary(&['/', '-'])
             && let Some((stop, locator, number)) = self.qualified(at, end)
-            && let Some(source) = self.refs.is_source(&locator)
+            && let Some(repository) = self.resolver.repository(&locator)
         {
             let item = Item {
-                repository: source.clone(),
+                repository,
                 number,
             };
             return Some(found(
@@ -986,7 +1071,8 @@ impl<'a> Scanner<'a> {
             .any(|label| label.contains('_'))
     }
 
-    /// The source item a URL names: `http` or `https` (or no scheme), the host `github.com` or
+    /// The item a URL names, when the resolver counts its repository (with the neutraliser's
+    /// resolver, a source): `http` or `https` (or no scheme), the host `github.com` or
     /// `www.github.com`, then `/owner/repo/issues/N` or `/pull/N`, and anything after the number,
     /// which is part of the reference.
     fn source_url(&self, url: &str) -> Option<Item> {
@@ -1008,7 +1094,7 @@ impl<'a> Scanner<'a> {
         }
         let number = tail[..digits].parse().ok()?;
         let locator = RepoLocator::parse(&format!("{owner}/{name}")).ok()?;
-        let repository = self.refs.is_source(&locator)?.clone();
+        let repository = self.resolver.repository(&locator)?;
         Some(Item { repository, number })
     }
 }
