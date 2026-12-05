@@ -740,10 +740,7 @@ impl<'a> Scanner<'a> {
             && let Some((stop, locator, number)) = self.qualified(at, end)
             && let Some(repository) = self.resolver.repository(&locator)
         {
-            let item = Item {
-                repository,
-                number,
-            };
+            let item = Item { repository, number };
             return Some(found(
                 at..stop,
                 Form::Plain,
