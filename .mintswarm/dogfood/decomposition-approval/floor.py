@@ -3,29 +3,49 @@
 
     floor.py --decomposition PATH --issue-document PATH --base REF
 
-Dogfooding stand-in for the control plane's decomposition floor. It checks
-structure only: the `## Children` yaml block parses and has the decompose
-stage's shape, each child has a known kind and, for an implementation child,
-a `components` list of one or more components, each named once, that the
-base config knows (a child's `components` names are checked against the base
-config whatever its kind), `depends_on` names only
-siblings, the dependencies have no cycle, and each numbered item under the
-parent issue's `## Acceptance criteria` has a row in `## Coverage`. Paths are
-relative to the working directory, the worktree root. All three arguments
-are required, each given once as `--name value`; REF must not start with `-`.
+Dogfooding stand-in for the control plane's decomposition floor, with the
+same rules, reasons and order as `mintswarm-runner tool decomposition-floor`.
+The children are read from the decomposition's frontmatter with
+`tool frontmatter show`, and each child's body is its `### <key>` section
+under `## Children`. It checks structure only:
+
+- children-block: the frontmatter reads as a decomposition's, and its
+  `children` list is not empty;
+- unique-keys: no key is empty, and no two children share a key;
+- child-component: an implementation child names one or more components,
+  each once;
+- known-components: every name in a child's `components` is a component of
+  the base config, whatever the child's kind;
+- depends-on-siblings: `depends_on` names only siblings;
+- no-cycles: the dependencies have no cycle;
+- external-waits: each external wait is a positive issue number;
+- child-sections: each child has exactly one `### <key>` section under
+  `## Children`, and no such section names an unknown key;
+- section-layout: each child's section holds nothing before `#### Problem`,
+  its `####` subsections are exactly Problem, Suggested approach, Non-goals
+  and Acceptance criteria in that order, and `#### Acceptance criteria`
+  holds a numbered item;
+- coverage: each numbered item under the parent issue's
+  `## Acceptance criteria` has a row in `## Coverage`.
+
+Headings are found outside fenced blocks only. Paths are relative to the
+working directory, the worktree root. All three arguments are required,
+each given once as `--name value`; REF must not start with `-`.
 
 The plan floor, .mintswarm/dogfood/plan-approval/floor.py, is loaded by path
-and its object store, base-config loading, section, table and verdict
-helpers are reused: the config is .mintswarm/config.yaml at the commit REF
-resolves to, read from an object store made for this run, never the
-worktree's. The children block is converted with `yq -p=yaml -o=json .`.
+and its object store, base-config loading, section, table, frontmatter
+command and verdict helpers are reused: the config is .mintswarm/config.yaml
+at the commit REF resolves to, read from an object store made for this run,
+never the worktree's. The frontmatter is shown by $MSW_RUST_BIN, or by
+runner-at-base.sh when it is unset.
 
 The verdict is written to .mintswarm/job/outputs/floor.json: tool, version,
 the sha256 of both documents, the base ref and commit, the component names
 of the base config, the verdict (`clean` or `hit`), each rule's result and
 reasons, and the rules not evaluated (the child rules after a
 `children-block` hit). Exit 0 when clean, 1 on a hit, 2 on unusable input or
-an unexpected error, with no verdict left behind.
+an unexpected error, a frontmatter tool that does not start included, with
+no verdict left behind.
 """
 
 import hashlib
@@ -34,24 +54,32 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PLAN_FLOOR = HERE / ".." / "plan-approval" / "floor.py"
 VERDICT = Path(".mintswarm/job/outputs/floor.json")
 TOOL = "mintswarm-decomposition-floor"
-VERSION = 1
+VERSION = 2
 RULES = (
     "children-block",
-    "child-kind",
+    "unique-keys",
     "child-component",
     "known-components",
     "depends-on-siblings",
     "no-cycles",
+    "external-waits",
+    "child-sections",
+    "section-layout",
     "coverage",
 )
-CHILD_RULES = RULES[1:6]
-KINDS = ("implementation", "plan")
+CHILD_RULES = RULES[1:9]
+NOT_A_DECOMPOSITION = "the decomposition: its frontmatter does not read as a decomposition"
+NO_CHILDREN = "the decomposition: 'children' is empty"
+LAYOUT = ["Problem", "Suggested approach", "Non-goals", "Acceptance criteria"]
+FENCE_RUN = re.compile(r"`{3,}|~{3,}")
+HEADING = re.compile(r"(#+) ")
 ARGS = ("--decomposition", "--issue-document", "--base")
 USAGE = "usage: floor.py --decomposition PATH --issue-document PATH --base REF"
 CRITERION = re.compile(r"([0-9]+)[.)](?:[ \t]|$)")
@@ -116,82 +144,71 @@ def parse_args(argv: list) -> dict:
     }
 
 
-# --- the children block ----------------------------------------------------
+# --- the children ----------------------------------------------------------
 
 
-def children_fence(text: str) -> str:
-    """The body of the yaml fence that opens `## Children`; raises BlockError."""
+def read_children(text: str) -> list:
+    """The children of the decomposition's frontmatter, read with `tool frontmatter show`; raises BlockError."""
+    with tempfile.TemporaryDirectory(prefix="msw-decomposition-frontmatter-") as tmp:
+        path = os.path.join(tmp, "decomposition.md")
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        command = P.frontmatter_command(path)
+        try:
+            shown = subprocess.run(command, capture_output=True)
+        except OSError as exc:
+            raise P.cannot_run("mintswarm-runner", exc) from exc
+    if shown.returncode != 0:
+        raise BlockError(NOT_A_DECOMPOSITION)
     try:
-        _, body = P.section(P.document_lines(text), "Children", "the decomposition")
-    except P.DocumentError as exc:
-        raise BlockError(str(exc)) from exc
-    start = next((i for i, line in enumerate(body) if line.strip()), None)
-    if start is None or body[start].rstrip() != "```yaml":
-        raise BlockError("the decomposition: '## Children' does not start with a '```yaml' fence")
-    end = next((i for i in range(start + 1, len(body)) if body[i].rstrip() == "```"), None)
-    if end is None:
-        raise BlockError("the decomposition: the '## Children' yaml fence is not closed by a '```' line")
-    return "".join(line + "\n" for line in body[start + 1 : end])
-
-
-def parse_children(text: str) -> list:
-    """The children of the decomposition, their shape checked; raises BlockError."""
-    try:
-        proc = subprocess.run(
-            ["yq", "-p=yaml", "-o=json", "."], input=children_fence(text).encode(), capture_output=True
-        )
-    except OSError as exc:
-        raise P.InputError(f"cannot run yq: {exc}") from exc
-    if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
-        raise BlockError(f"the children block does not parse: {P.flat(detail[-1]) if detail else proc.returncode}")
-    try:
-        value = P.strict_json(proc.stdout.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise BlockError(f"the children block is not a single yaml document: {P.flat(str(exc))}") from exc
-    if not isinstance(value, dict) or "children" not in value:
-        raise BlockError("the children block is not a mapping with a 'children' key")
-    children = value["children"]
-    if not isinstance(children, list) or not children:
-        raise BlockError("'children' is not a non-empty list")
-    keys = set()
-    for n, child in enumerate(children, 1):
-        if not isinstance(child, dict):
-            raise BlockError(f"child {n} is not a mapping")
-        key = child.get("key")
-        if not isinstance(key, str) or not key:
-            raise BlockError(f"child {n} has no 'key' that is a non-empty string")
-        if key in keys:
-            raise BlockError(f"the key {key!r} is used by more than one child")
-        keys.add(key)
-        deps = child.get("depends_on")
-        if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
-            raise BlockError(f"child {key!r}: 'depends_on' is not a list of strings")
-    return children
-
-
-def kind_reasons(children: list) -> list:
+        frontmatter = P.strict_json(shown.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise BlockError(NOT_A_DECOMPOSITION) from exc
+    if not isinstance(frontmatter, dict) or frontmatter.get("artefact") != "decomposition":
+        raise BlockError(NOT_A_DECOMPOSITION)
+    children = frontmatter.get("children")
+    if not isinstance(children, list):
+        raise BlockError(NOT_A_DECOMPOSITION)
+    if not children:
+        raise BlockError(NO_CHILDREN)
     return [
-        f"child {c['key']!r}: kind {c.get('kind')!r} is not 'implementation' or 'plan'"
+        {
+            "key": c["key"],
+            "kind": c["kind"],
+            "components": c.get("components") or [],
+            "depends_on": c.get("depends_on") or [],
+            "external_waits": c.get("external_waits") or [],
+        }
         for c in children
-        if not (isinstance(c.get("kind"), str) and c["kind"] in KINDS)
     ]
+
+
+def unique_keys(children: list) -> list:
+    """The keys of the children in order, each once."""
+    return list(dict.fromkeys(c["key"] for c in children))
+
+
+def key_reasons(children: list) -> list:
+    reasons = []
+    repeated = []
+    for index, c in enumerate(children):
+        key = c["key"]
+        if not key:
+            reasons.append(f"child {index + 1}: the key is empty")
+        elif any(other["key"] == key for other in children[:index]) and key not in repeated:
+            repeated.append(key)
+            reasons.append(f"the key {key!r} is used by more than one child")
+    return reasons
 
 
 def component_reasons(children: list) -> list:
     reasons = []
     for c in children:
-        if c.get("kind") != "implementation":
+        if c["kind"] != "implementation":
             continue
         key = c["key"]
-        if "component" in c:
-            reasons.append(
-                f"child {key!r}: has a 'component' key; an implementation child names its components "
-                "in a 'components' list"
-            )
-            continue
-        names = c.get("components")
-        if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
+        names = c["components"]
+        if not names or not all(names):
             reasons.append(f"child {key!r}: an implementation child needs a non-empty 'components' list of names")
             continue
         for index, name in enumerate(names):
@@ -203,10 +220,7 @@ def component_reasons(children: list) -> list:
 def known_reasons(children: list, components: list) -> list:
     reasons = []
     for c in children:
-        names = c.get("components")
-        if not isinstance(names, list):
-            continue
-        for name in dict.fromkeys(n for n in names if isinstance(n, str)):
+        for name in dict.fromkeys(c["components"]):
             if name not in components:
                 reasons.append(f"child {c['key']!r}: component {name!r} is not in the base config")
     return reasons
@@ -223,27 +237,116 @@ def sibling_reasons(children: list) -> list:
 
 
 def cycle_reasons(children: list) -> list:
-    """One reason per back edge found by a three-colour DFS over sibling edges."""
-    edges = {c["key"]: [d for d in c["depends_on"] if d in {x["key"] for x in children}] for c in children}
-    colour = {key: "white" for key in edges}
+    """One reason per back edge found by a three-colour DFS over sibling edges, children and edges in document
+    order, duplicate edges kept; an edge goes to the first child with the key it names."""
+    keys = [c["key"] for c in children]
+    edges = [[keys.index(d) for d in c["depends_on"] if d in keys] for c in children]
+    colour = ["white"] * len(children)
     path = []
     reasons = []
 
-    def visit(key: str) -> None:
-        colour[key] = "grey"
-        path.append(key)
-        for dep in edges[key]:
+    def visit(node: int) -> None:
+        colour[node] = "grey"
+        path.append(node)
+        for dep in edges[node]:
             if colour[dep] == "grey":
                 cycle = path[path.index(dep) :] + [dep]
-                reasons.append(f"the dependencies form a cycle: {', '.join(cycle)}")
+                reasons.append(f"the dependencies form a cycle: {', '.join(keys[n] for n in cycle)}")
             elif colour[dep] == "white":
                 visit(dep)
         path.pop()
-        colour[key] = "black"
+        colour[node] = "black"
 
-    for key in edges:
-        if colour[key] == "white":
-            visit(key)
+    for node in range(len(children)):
+        if colour[node] == "white":
+            visit(node)
+    return reasons
+
+
+def wait_reasons(children: list) -> list:
+    return [
+        f"child {c['key']!r}: external wait {wait} is not a positive issue number"
+        for c in children
+        for wait in c["external_waits"]
+        if wait <= 0
+    ]
+
+
+# --- the child sections ------------------------------------------------------
+
+
+def deep_headings(lines: list) -> list:
+    """(index, level) of each heading of levels 1 to 4 outside fenced blocks, by the plan floor's fence rules."""
+    found = []
+    fence = None  # (character, length) of the open fence
+    for i, line in enumerate(lines):
+        stripped = line.lstrip(" \t")
+        run = FENCE_RUN.match(stripped)
+        if fence is not None:
+            if (
+                run
+                and run.group()[0] == fence[0]
+                and len(run.group()) >= fence[1]
+                and not stripped[len(run.group()) :].strip()
+            ):
+                fence = None
+            continue
+        if run:
+            fence = (run.group()[0], len(run.group()))
+            continue
+        heading = HEADING.match(line)
+        if heading and len(heading.group(1)) <= 4:
+            found.append((i, len(heading.group(1))))
+    return found
+
+
+def child_sections(text: str) -> list:
+    """Each `### ` section under `## Children`, in document order, as (name, body lines, [(index in body,
+    title) of each `####` heading]); raises P.DocumentError when there is no single `## Children` section."""
+    _, body = P.section(P.document_lines(text), "Children", "the decomposition")
+    marks = deep_headings(body)
+    starts = [i for i, level in marks if level == 3]
+    found = []
+    for n, start in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else len(body)
+        subsections = [(i - start - 1, body[i][5:].strip()) for i, level in marks if level == 4 and start < i < end]
+        found.append((body[start][4:].strip(), body[start + 1 : end], subsections))
+    return found
+
+
+def section_reasons(children: list, sections: list) -> list:
+    keys = unique_keys(children)
+    reasons = []
+    for key in keys:
+        count = sum(1 for name, _, _ in sections if name == key)
+        if count == 0:
+            reasons.append(f"child {key!r}: no '### {key}' section under '## Children'")
+        elif count > 1:
+            reasons.append(f"child {key!r}: {count} '### {key}' sections under '## Children'")
+    for name, _, _ in sections:
+        if name not in keys:
+            reasons.append(f"the decomposition: '### {name}' under '## Children' names no child")
+    return reasons
+
+
+def layout_reasons(children: list, sections: list) -> list:
+    keys = unique_keys(children)
+    reasons = []
+    for name, body, subsections in sections:
+        if name not in keys:
+            continue
+        first = subsections[0][0] if subsections else len(body)
+        if any(line.strip() for line in body[:first]):
+            reasons.append(f"child {name!r}: text before '#### Problem'")
+        titles = [title for _, title in subsections]
+        if titles != LAYOUT:
+            reasons.append(f"child {name!r}: its '####' subsections are {titles!r}, not {LAYOUT!r}")
+        if "Acceptance criteria" in titles:
+            n = titles.index("Acceptance criteria")
+            start = subsections[n][0] + 1
+            end = subsections[n + 1][0] if n + 1 < len(subsections) else len(body)
+            if not any(CRITERION.match(line) for line in body[start:end]):
+                reasons.append(f"child {name!r}: '#### Acceptance criteria' holds no numbered item")
     return reasons
 
 
@@ -288,17 +391,26 @@ def conclude(text: str, issue: str, components: list) -> tuple:
         results.append({"rule": rule, "result": "hit" if reasons else "clean", "reasons": reasons})
 
     try:
-        children = parse_children(text)
+        children = read_children(text)
     except BlockError as exc:
         record("children-block", [str(exc)])
         skipped = list(CHILD_RULES)
     else:
         record("children-block", [])
-        record("child-kind", kind_reasons(children))
+        record("unique-keys", key_reasons(children))
         record("child-component", component_reasons(children))
         record("known-components", known_reasons(children, components))
         record("depends-on-siblings", sibling_reasons(children))
         record("no-cycles", cycle_reasons(children))
+        record("external-waits", wait_reasons(children))
+        try:
+            sections = child_sections(text)
+        except P.DocumentError as exc:
+            record("child-sections", [str(exc)])
+            record("section-layout", [])
+        else:
+            record("child-sections", section_reasons(children, sections))
+            record("section-layout", layout_reasons(children, sections))
     record("coverage", coverage_reasons(issue, text))
     return results, skipped
 
