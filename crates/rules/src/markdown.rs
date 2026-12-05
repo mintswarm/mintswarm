@@ -2,7 +2,7 @@
 //!
 //! Two fence dialects live here, because the tools differ and their boundaries differ on indented
 //! and info-string fences:
-//! - [`headings`], [`section`] and [`issue_body`] follow `.mintswarm/dogfood/plan-approval/floor.py`:
+//! - [`headings`], [`headings_to`], [`section`] and [`issue_body`] follow `.mintswarm/dogfood/plan-approval/floor.py`:
 //!   a fence opens on a run of three or more backticks or tildes after any spaces and tabs;
 //! - [`scan_fences`] follows `.mintswarm/dogfood/landing/collect-facts.py`: a fence opens after at
 //!   most three spaces, and a backtick fence's info string holds no backtick, as CommonMark has it.
@@ -47,12 +47,18 @@ fn fence_run(s: &str) -> Option<(char, usize)> {
 }
 
 /// The index and level of each `# ` (1) and `## ` (2) heading outside fenced blocks, as
-/// `floor.py`'s `headings` finds them.
+/// `floor.py`'s `headings` finds them: [`headings_to`] with `deepest` 2.
+pub fn headings(lines: &[&str]) -> Vec<(usize, u8)> {
+    headings_to(lines, 2)
+}
+
+/// The index and level of each heading of levels 1 to `deepest` outside fenced blocks: a line
+/// that starts with that many `#` and a space.
 ///
 /// A line opens a fence when, after any leading spaces and tabs, it starts with three or more
 /// backticks or tildes. The fence closes on a line that, after the same stripping, starts with an
 /// equal or longer run of the same character followed only by whitespace.
-pub fn headings(lines: &[&str]) -> Vec<(usize, u8)> {
+pub fn headings_to(lines: &[&str], deepest: u8) -> Vec<(usize, u8)> {
     let mut found = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     for (index, line) in lines.iter().enumerate() {
@@ -70,13 +76,20 @@ pub fn headings(lines: &[&str]) -> Vec<(usize, u8)> {
         }
         if run.is_some() {
             fence = run;
-        } else if line.starts_with("## ") {
-            found.push((index, 2));
-        } else if line.starts_with("# ") {
-            found.push((index, 1));
+        } else if let Some(level) = heading_level(line).filter(|level| *level <= deepest) {
+            found.push((index, level));
         }
     }
     found
+}
+
+/// The level of the heading `line` opens: its leading run of `#`, when a space follows it.
+fn heading_level(line: &str) -> Option<u8> {
+    let rest = line.trim_start_matches('#');
+    let level = line.len() - rest.len();
+    (level > 0 && rest.starts_with(' '))
+        .then(|| u8::try_from(level).ok())
+        .flatten()
 }
 
 /// The one `## <title>` section of a document.
