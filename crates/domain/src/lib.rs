@@ -30,6 +30,7 @@ pub mod projection;
 pub mod question;
 pub mod queue;
 pub mod records;
+pub mod related;
 pub mod retry;
 pub mod role;
 pub mod scale;
@@ -50,6 +51,7 @@ pub use question::{
     Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
     Reference, ReferenceKind,
 };
+pub use related::{RelatedData, RelatedItem, Relation};
 
 /// Test fixtures exported to other crates' tests, behind the `test-fixtures` feature.
 #[cfg(feature = "test-fixtures")]

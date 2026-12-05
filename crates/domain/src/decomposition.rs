@@ -1,7 +1,7 @@
 //! The data keys of a decomposition's frontmatter: its children, each with its key, kind, title,
-//! components, sibling edges and external waits. The proto `DecompositionData` is the source of
-//! the generated schema; these types read the same keys, and `crates/proto/tests/frontmatter.rs`
-//! keeps the two in agreement.
+//! components, sibling edges and external waits, and its related list. The proto
+//! `DecompositionData` is the source of the generated schema; these types read the same keys, and
+//! `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
 //! A child's body is not here: it is the prose section `### <key>` under the document's
 //! `## Children`.
@@ -9,17 +9,23 @@
 use serde::{Deserialize, Serialize};
 
 use crate::question::null_as_default;
+use crate::related::RelatedItem;
 
 /// A decomposition's data keys.
 ///
 /// `children` is required: a missing or `null` value is refused, and an empty list reads, so
 /// that a `needs_input` decomposition without a sound split still saves. The generated schema
 /// cannot require a repeated field, so this is the one refusal only the domain makes.
+/// `related`, the related list as [`crate::related::RelatedData`] holds it, may be absent or
+/// `null`, which reads as an empty list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecompositionData {
     /// The children, in the order the decomposition lists them.
     pub children: Vec<DecompositionChild>,
+    /// The tracker items the decomposition relates to, in the order it lists them.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub related: Vec<RelatedItem>,
 }
 
 /// One child of a decomposition.
