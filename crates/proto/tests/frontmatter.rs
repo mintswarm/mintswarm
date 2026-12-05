@@ -2,7 +2,9 @@
 //! agree: for every kind with frontmatter, both accept the same YAML samples and refuse the same
 //! mutations, unknown keys inside a question and its options included, the schema holds the
 //! header keys with their serde names and the kind's data keys, and the domain `Header` has the
-//! fields of `StageResult` but the saver-filled ones.
+//! fields of `StageResult` but the saver-filled ones. The divergences the domain alone refuses
+//! are pinned here: a decomposition without `children`, a complete assessment or landing document
+//! without `envelope`, and an envelope band that is none of the five band identifiers.
 
 #![cfg(test)]
 
@@ -81,8 +83,23 @@ fn yaml(text: &str) -> Value {
     to_json(document)
 }
 
-/// The minimal sample for `kind`: no `questions` key, `commit` null, and one child for a
-/// decomposition.
+/// The envelope of the minimal assessment and landing samples.
+const ENVELOPE: &str = "envelope:\n\
+    \x20 confidence: 72\n\
+    \x20 band: needs-review\n\
+    \x20 hard_triggers: [config]\n\
+    \x20 reason: It changes the config.\n\
+    \x20 doubts:\n\
+    \x20   - { statement: The gate may miss it., consequence: A broken gate lands., \
+    resolution: Run the gate. }\n";
+
+/// Whether `kind` carries an envelope.
+fn judged(kind: ArtefactKind) -> bool {
+    matches!(kind, ArtefactKind::Assessment | ArtefactKind::Landing)
+}
+
+/// The minimal sample for `kind`: no `questions` key, `commit` null, one child for a
+/// decomposition, and an envelope for an assessment or a landing document.
 fn minimal(kind: ArtefactKind) -> String {
     let sample = format!(
         "status: complete\nartefact: {}\nreason: \"\"\npr_title: \"feat(api): a title\"\ncommit: null\n",
@@ -93,9 +110,19 @@ fn minimal(kind: ArtefactKind) -> String {
             + "children:\n\
                \x20 - { key: a, kind: implementation, title: \"A child\", components: [domain], \
                depends_on: [], external_waits: [859] }\n"
+    } else if judged(kind) {
+        sample + ENVELOPE
     } else {
         sample
     }
+}
+
+/// The minimal sample for `kind`, failed and without an envelope.
+fn failed_without_envelope(kind: ArtefactKind) -> String {
+    format!(
+        "status: failed\nartefact: {}\nreason: An input is missing.\n",
+        kind.as_str()
+    )
 }
 
 /// The minimal sample for `kind` with one assumption.
@@ -211,6 +238,13 @@ fn both_readers_accept_the_samples() {
             let value = yaml(&sample);
             assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
             domain(kind, &value).unwrap_or_else(|error| panic!("{sample}: {error}"));
+        }
+        if judged(kind) {
+            let sample = failed_without_envelope(kind);
+            let value = yaml(&sample);
+            assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
+            let read = domain(kind, &value).unwrap_or_else(|error| panic!("{sample}: {error}"));
+            assert_eq!(read.envelope(), None, "{sample}");
         }
     }
 }
@@ -378,7 +412,7 @@ fn both_readers_refuse_the_decomposition_mutations() {
     }
 }
 
-/// The one divergence between the two readers: the generated schema cannot require a repeated
+/// A divergence between the two readers: the generated schema cannot require a repeated
 /// field, so it accepts a decomposition whose `children` is missing or `null`, and only the domain
 /// refuses both.
 #[test]
@@ -403,5 +437,110 @@ fn only_the_domain_refuses_a_decomposition_without_children() {
             ),
             "{name}"
         );
+    }
+}
+
+/// The kinds that carry an envelope, each with its parsed schema.
+fn judged_kinds() -> Vec<(ArtefactKind, Value)> {
+    let judged: Vec<(ArtefactKind, Value)> = kinds()
+        .into_iter()
+        .filter(|(kind, _)| judged(*kind))
+        .collect();
+    assert_eq!(judged.len(), 2, "the assessment and landing schemas");
+    judged
+}
+
+/// A named change to the envelope of the minimal assessment or landing sample.
+type EnvelopeMutation = (&'static str, fn(&mut Value));
+
+#[test]
+fn both_readers_refuse_the_envelope_mutations() {
+    let mutations: [EnvelopeMutation; 6] = [
+        ("an unknown envelope key", |envelope| {
+            envelope["extra"] = Value::Bool(true);
+        }),
+        ("an unknown doubt key", |envelope| {
+            envelope["doubts"][0]["extra"] = Value::Bool(true);
+        }),
+        ("a string confidence", |envelope| {
+            envelope["confidence"] = Value::from("72");
+        }),
+        ("a negative confidence", |envelope| {
+            envelope["confidence"] = Value::from(-1);
+        }),
+        ("a doubt without a resolution", |envelope| {
+            envelope["doubts"][0]
+                .as_object_mut()
+                .expect("a doubt")
+                .remove("resolution");
+        }),
+        ("a line break in the reason", |envelope| {
+            envelope["reason"] = Value::from("one\ntwo");
+        }),
+    ];
+    for (kind, schema) in judged_kinds() {
+        for (name, mutate) in mutations {
+            let mut value = yaml(&minimal(kind));
+            mutate(&mut value["envelope"]);
+            assert!(
+                !problems(&value, &schema).is_empty(),
+                "{kind:?}: the schema accepts {name}"
+            );
+            let error = domain(kind, &value).expect_err(name);
+            let expected = match name {
+                "a line break in the reason" => matches!(error, FrontmatterError::LineBreak { .. }),
+                _ => matches!(error, FrontmatterError::Data(_)),
+            };
+            assert!(expected, "{kind:?}: {name} gave {error:?}");
+        }
+    }
+}
+
+/// A divergence between the two readers: the generated schema cannot require a singular message
+/// field, so it accepts a complete assessment or landing document whose `envelope` is missing or
+/// `null`, and only the domain refuses both.
+#[test]
+fn only_the_domain_refuses_a_complete_reply_without_an_envelope() {
+    for (kind, schema) in judged_kinds() {
+        let mut missing = yaml(&minimal(kind));
+        missing
+            .as_object_mut()
+            .expect("a mapping")
+            .remove("envelope");
+        let mut null = yaml(&minimal(kind));
+        null["envelope"] = Value::Null;
+        for (name, value) in [("missing", missing), ("null", null)] {
+            assert_eq!(
+                problems(&value, &schema),
+                Vec::<String>::new(),
+                "{kind:?}: {name}"
+            );
+            assert!(
+                matches!(domain(kind, &value), Err(FrontmatterError::Data(_))),
+                "{kind:?}: {name}"
+            );
+        }
+    }
+}
+
+/// A divergence between the two readers: the envelope's band is a string to the schema, so it
+/// accepts any single-line band, and only the domain refuses one that is none of the five band
+/// identifiers.
+#[test]
+fn only_the_domain_refuses_an_unknown_band() {
+    for (kind, schema) in judged_kinds() {
+        for band in ["likely_safe", "Needs review", "60-79"] {
+            let mut value = yaml(&minimal(kind));
+            value["envelope"]["band"] = Value::from(band);
+            assert_eq!(
+                problems(&value, &schema),
+                Vec::<String>::new(),
+                "{kind:?}: {band}"
+            );
+            assert!(
+                matches!(domain(kind, &value), Err(FrontmatterError::Data(_))),
+                "{kind:?}: {band}"
+            );
+        }
     }
 }
