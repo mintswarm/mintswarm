@@ -1,7 +1,8 @@
 //! The runner directory, design §12: the directory a runner is started in, which holds its
 //! `runner.yaml`, its store, the service file that starts it and its project's tracker corpus
 //! ([`crate::corpus::OWNED_ENTRIES`]: `corpus.sqlite` with its `-wal` and `-shm` files,
-//! `corpus.lock` and `models`), and nothing else.
+//! `corpus.lock` and `models`), and nothing else. `runner.yaml`'s `embedding_model_dir` names
+//! the directory holding the embedding model files ([`crate::corpus::embed::model_dir`]).
 //!
 //! A runner serves exactly one project, the one its registration ties it to, so its directory
 //! holds one corpus and names no project in its files. To serve several projects from one
@@ -194,7 +195,10 @@ pub fn claim(dir: &Path) -> Result<(), RunnerDirError> {
 }
 
 /// The config in `dir`'s `runner.yaml`, or [`RunnerDirError::NotJoined`] when it has none.
-fn read_config(dir: &Path) -> Result<RunnerConfig, RunnerDirError> {
+///
+/// It only reads `runner.yaml`: it takes no lock and needs no store, so it works while a daemon
+/// or a corpus sync holds the directory.
+pub fn read_config(dir: &Path) -> Result<RunnerConfig, RunnerDirError> {
     let path = dir.join(RUNNER_YAML);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,

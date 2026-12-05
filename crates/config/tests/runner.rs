@@ -171,3 +171,31 @@ fn gate_settings_accepted_and_rejected() {
     let error = load_runner_config(&format!("gate_wait: {}\n", week + 1)).expect_err("too long");
     assert_eq!(error.path(), "gate_wait", "{error}");
 }
+
+#[test]
+fn embedding_model_dir_is_optional_and_kept_as_written() {
+    let config = load_runner_config("{}").expect("loads");
+    assert_eq!(config.embedding_model_dir(), None);
+    for path in [
+        "models/bge-small-en-v1.5",
+        "./models/../models/bge",
+        "/opt/models/bge-small-en-v1.5",
+        "/no/such/directory/anywhere",
+    ] {
+        let text = format!("{}: '{path}'\n", RunnerConfig::EMBEDDING_MODEL_DIR);
+        let config = load_runner_config(&text).expect(path);
+        assert_eq!(
+            config.embedding_model_dir(),
+            Some(std::path::Path::new(path))
+        );
+    }
+}
+
+#[test]
+fn embedding_model_dir_must_be_a_non_empty_path() {
+    for value in ["''", "7", "[models]", "null"] {
+        let text = format!("embedding_model_dir: {value}\n");
+        let error = load_runner_config(&text).expect_err(value);
+        assert_eq!(error.path(), "embedding_model_dir", "{value}: {error}");
+    }
+}
