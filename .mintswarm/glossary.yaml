@@ -582,12 +582,12 @@ terms:
 
   - term: "result record"
     definition: >-
-      The `<name>.result.json` file a saver writes beside a stage's output document: the result
-      block as a StageOutcome in serde JSON form, with the job's stage round and its output
-      given as artefact kind, path and the sha256 of the document's canonical form; bookkeeping,
-      not an artefact.
+      The `<name>.result.json` file a saver writes beside a stage's output document: the header
+      of the document's frontmatter as a StageOutcome in serde JSON form, with the job's stage
+      round and its one output given as artefact kind, path and the sha256 of the document's
+      canonical form; bookkeeping, not an artefact, and what later jobs receive the document by.
     kind: "project"
-    see: ["result block", "canonical form", "artefact kind", "stage round"]
+    see: ["canonical form", "artefact kind", "stage round"]
     refs: [".mintswarm/stages.md"]
     symbols: ["StageOutcome"]
 
