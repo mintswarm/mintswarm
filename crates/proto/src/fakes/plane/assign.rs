@@ -84,8 +84,9 @@ impl Plane {
     ///
     /// # Panics
     ///
-    /// When the attempt's row is at a higher epoch than `epoch`, or the
-    /// assignment fails its receive check: both are bugs in the calling test.
+    /// When the attempt's row is at a higher epoch than `epoch`, or at
+    /// `epoch` for another runner or job, or the assignment fails its receive
+    /// check: each is a bug in the calling test.
     pub(super) fn queue_assignment(
         &self,
         state: &mut State,
@@ -102,6 +103,16 @@ impl Plane {
                 "attempt {attempt_id} is at lease epoch {}, above the assigned epoch {epoch}",
                 row.lease_epoch
             ),
+            Some(row)
+                if row.lease_epoch == epoch
+                    && (row.runner_id != runner_id || row.job_id != job_id) =>
+            {
+                panic!(
+                    "attempt {attempt_id} at lease epoch {epoch} is held by runner {} for job {}, \
+                     not by runner {runner_id} for job {job_id}",
+                    row.runner_id, row.job_id
+                )
+            }
             Some(row) if row.lease_epoch == epoch => {}
             _ => {
                 ledger.attempts.insert(

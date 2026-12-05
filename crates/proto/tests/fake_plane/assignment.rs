@@ -312,6 +312,45 @@ async fn step_kinds_bypass_dispatches_it() {
 }
 
 #[tokio::test]
+async fn work_behind_a_skipped_step_still_goes_out() {
+    let (fake, mut stream) = declaring(&[]).await;
+    fake.running
+        .assign_work(&fake.runner_id, "job-2", "attempt-2", 1, gates_step());
+    fake.running.assign(&fake.runner_id, JOB, ATTEMPT, 1);
+
+    stream.send(claim_slots("claim-1", 1));
+    let taken = assignments(&mut stream, "claim-1").await;
+    assert_eq!(taken.iter().map(attempt_of).collect::<Vec<_>>(), [ATTEMPT]);
+
+    stream.send(claim_slots("claim-2", 1));
+    stream.sync().await;
+    fake.running.ignore_step_kinds(&fake.runner_id, true);
+    let taken = assignments(&mut stream, "claim-2").await;
+    assert_eq!(
+        taken.iter().map(attempt_of).collect::<Vec<_>>(),
+        ["attempt-2"],
+        "the skipped gates step stayed queued"
+    );
+}
+
+#[tokio::test]
+async fn cleared_bypass_holds_an_undeclared_step_again() {
+    let (fake, mut stream) = declaring(&[]).await;
+    fake.running.ignore_step_kinds(&fake.runner_id, true);
+    fake.running
+        .assign_work(&fake.runner_id, JOB, ATTEMPT, 1, gates_step());
+    stream.send(claim_slots("claim-1", 1));
+    assert_eq!(assignments(&mut stream, "claim-1").await.len(), 1);
+
+    fake.running.ignore_step_kinds(&fake.runner_id, false);
+    fake.running
+        .assign_work(&fake.runner_id, "job-2", "attempt-2", 1, gates_step());
+    stream.send(claim_slots("claim-2", 1));
+
+    no_work_after_the_wait(&fake, &mut stream, "claim-2").await;
+}
+
+#[tokio::test]
 async fn unstarted_attempt_is_redelivered_on_a_replacing_stream() {
     let (mut fake, mut first) = declaring(&[]).await;
     fake.running.assign(&fake.runner_id, JOB, ATTEMPT, 1);
@@ -519,6 +558,29 @@ async fn armed_grant_does_not_survive_a_regrant() {
 }
 
 #[tokio::test]
+async fn revoke_discards_the_armed_grant_at_once() {
+    let (fake, mut stream) = declaring(&[]).await;
+    fake.running.assign(&fake.runner_id, JOB, ATTEMPT, 1);
+    fake.running
+        .grant_push_credential(ATTEMPT, Duration::from_secs(300));
+    assert!(fake.running.revoke_lease(ATTEMPT));
+    fake.seed(ATTEMPT, 1, None);
+
+    stream.send(push("push-1", 1));
+    stream.sync().await;
+    fake.running
+        .grant_push_credential(ATTEMPT, Duration::from_secs(300));
+
+    granted(
+        &mut stream,
+        "push-1",
+        in_300s(&fake.running),
+        "contents: write",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn seeded_lease_is_not_redelivered() {
     let mut fake = fixture(plane().frozen_clock()).await;
     fake.running.seed_lease(SeededLease {
@@ -583,4 +645,22 @@ async fn assign_below_the_current_epoch_panics() {
     fake.running.assign(&fake.runner_id, JOB, ATTEMPT, 2);
 
     fake.running.assign(&fake.runner_id, JOB, ATTEMPT, 1);
+}
+
+#[tokio::test]
+#[should_panic(expected = "is held by runner")]
+async fn assign_at_the_current_epoch_for_another_job_panics() {
+    let (fake, _stream) = declaring(&[]).await;
+    fake.running.assign(&fake.runner_id, JOB, ATTEMPT, 1);
+
+    fake.running.assign(&fake.runner_id, "job-2", ATTEMPT, 1);
+}
+
+#[tokio::test]
+#[should_panic(expected = "is held by runner")]
+async fn assign_at_the_current_epoch_for_another_runner_panics() {
+    let (fake, _stream) = declaring(&[]).await;
+    fake.running.assign(&fake.runner_id, JOB, ATTEMPT, 1);
+
+    fake.running.assign("runner-other", JOB, ATTEMPT, 1);
 }

@@ -8,7 +8,9 @@
 //! All state lives in memory: the registry (registration tokens, runner keys
 //! and the `jti`s seen), the access tokens, a content-addressed blob store
 //! bounded by `max_blob_bytes`, and the `Connect` side's lease table, outbox
-//! cursors, event log and directive store.
+//! cursors, event log, directive store, assignment queues with the stored
+//! assignments and step-kinds bypasses, and held push requests with armed
+//! push grants.
 //!
 //! All plane time comes from one clock: a base, wall time or, with
 //! [`FakePlane::frozen_clock`], the time of `start`, plus an offset that
@@ -65,8 +67,8 @@
 //! typed `StepJob`, each checked as the runner will receive it. Queuing first
 //! writes the attempt's lease row: with no row, or one below the epoch, the
 //! row becomes `Assigned` at the epoch (a re-grant, for an existing row); a
-//! row at the epoch keeps its state; a row above it is a bug in the test,
-//! which panics. A row's epoch never decreases. The attempt number is one
+//! row at the epoch keeps its state; a row above it, or one at the epoch for
+//! another runner or job, is a bug in the test, which panics. A row's epoch never decreases. The attempt number is one
 //! more than the job's other attempts assigned so far.
 //!
 //! A claim takes up to its `slots` of the runner's queue, in order, at once;
@@ -417,8 +419,9 @@ pub enum Restart {
     /// [`RESTART_GRACE`] from now, and the outboxes, events, directives and
     /// blobs.
     WithState,
-    /// Clears the leases, outboxes, events, directives and blobs; keeps the
-    /// registered runners, the `jti`s seen and the access tokens.
+    /// Clears the leases, outboxes, events, directives, blobs, assignment
+    /// queues, held push requests and armed grants; keeps the registered
+    /// runners, the `jti`s seen and the access tokens.
     WithoutState,
 }
 
@@ -524,7 +527,8 @@ impl RunningFakePlane {
     ///
     /// # Panics
     ///
-    /// When the attempt's lease is already at a higher epoch.
+    /// When the attempt's lease is already at a higher epoch, or at `epoch`
+    /// for another runner or job.
     pub fn assign(&self, runner_id: &str, job_id: &str, attempt_id: &str, epoch: u64) {
         let work = assignment::Work::Stage(assign::default_stage_job(job_id, attempt_id));
         let mut state = self.plane.lock();
@@ -538,8 +542,9 @@ impl RunningFakePlane {
     ///
     /// # Panics
     ///
-    /// When the attempt's lease is already at a higher epoch, or `work` fails
-    /// the `Assignment` receive check.
+    /// When the attempt's lease is already at a higher epoch, or at `epoch`
+    /// for another runner or job, or `work` fails the `Assignment` receive
+    /// check.
     pub fn assign_work(
         &self,
         runner_id: &str,
