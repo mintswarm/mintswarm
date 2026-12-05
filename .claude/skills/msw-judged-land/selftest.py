@@ -16,6 +16,8 @@ It checks, with no network and no credential:
 - the own-helpers runs: a copy of the skills in a temporary repository A, run by absolute path
   from a decoy directory B whose helpers print a marker, refuses with A's code and never runs B's;
 - the coverage of the session procedures and the scripts the skills replace;
+- `post-review.sh`'s round check and `fmt-review.py`'s summary, each on a review with and
+  without a leading frontmatter;
 - the facts the skills record, through the real `msw_fact` and a stubbed `msw_tool` that logs
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
   `pr-ready.sh`, `record-approval.sh` (with the watcher's exit 3 and 1 through the real
@@ -181,9 +183,9 @@ HEAD = "a" * 40
 BASE = "b" * 40
 
 
-def floor(*hits: str) -> dict:
+def floor(*hits: str, reasons: dict = None) -> dict:
     rules = [{"rule": "footprint", "result": "clean", "reasons": []}]
-    rules += [{"rule": h, "result": "hit", "reasons": ["x"]} for h in hits]
+    rules += [{"rule": h, "result": "hit", "reasons": (reasons or {}).get(h, ["x"])} for h in hits]
     return {"status": "usable", "problems": [], "rules": rules, "not_evaluated": []}
 
 
@@ -246,17 +248,22 @@ def test_landing(tmp: Path):
     expect("landing usage", ["landing", "--record"], "usage")
 
 
-def plan_text(question: str = "") -> str:
+def plan_text() -> str:
     footprint = {"footprint": {"files": ["crates/runner/src/lib.rs"], "new_files": []}}
-    questions = f"- **Must decide:** {question}\n  - Why: x\n" if question else ""
-    return f"# Plan: x\n\n## Footprint\n\n```json\n{json.dumps(footprint)}\n```\n\n## Questions\n{questions}"
+    head = '---\nstatus: complete\nartefact: plan\nquestions: []\nreason: ""\n---\n'
+    return f"{head}# Plan: x\n\n## Footprint\n\n```json\n{json.dumps(footprint)}\n```\n"
 
 
 def test_plan(tmp: Path):
     import hashlib
 
     question = "Which store keeps the keys?"
+    long_ = "Which store keeps the keys " + "and which of the rotation schedules applies to each of them " * 4 + "?"
     keeper, bee, cutover = "keeper-app[bot]", "bee-app[bot]", "2026-12-01T00:00:00Z"
+    written = {
+        "plan": [{"kind": "must_decide", "question": question}, {"kind": "must_decide", "question": long_}],
+        "analysis": [{"kind": "recommended", "question": question}],
+    }
 
     def case(
         name,
@@ -267,17 +274,22 @@ def test_plan(tmp: Path):
         comments=(),
         sha=None,
         base=BASE,
-        analysis_text="# Analysis\n",
+        reasons=None,
+        records=written,
     ):
-        text = plan_text(question) if text is None else text
+        text = plan_text() if text is None else text
         plan = write(tmp, "plan.md", text)
-        analysis = write(tmp, "analysis.md", analysis_text)
+        analysis = write(tmp, "analysis.md", "# Analysis\n")
+        for what in ("plan", "analysis"):
+            (tmp / f"{what}.result.json").unlink(missing_ok=True)
+            if records is not None and what in records:
+                write(tmp, f"{what}.result.json", {"questions": records[what]})
         digest = sha or hashlib.sha256(text.encode()).hexdigest()
         rec = {
             "tool": P.PLAN_TOOL,
             "version": 4,
             "subject": {"plan": {"sha256": digest}, "base": {"commit": BASE}},
-            "layers": {"floor": floor(*hits), "judgement": judgement(confidence)},
+            "layers": {"floor": floor(*hits, reasons=reasons), "judgement": judgement(confidence)},
         }
         argv = ["plan", "--record", write(tmp, "decision.json", rec), "--plan", plan, "--analysis", analysis]
         argv += ["--base", base, "--qa", write(tmp, "qa.json", [list(comments)]), "--keeper", keeper]
@@ -288,40 +300,99 @@ def test_plan(tmp: Path):
 
     record = f"<!-- mintswarm: steer -->\n**Q&A record**\n\n| {question} | a | **a** |\n"
     case("waived require-human hit passes")
-    case("keeper Q&A record answers", hits=("blocking-questions",), comments=[qa(keeper, record)])
+    asked = {"blocking-questions": [f"plan: blocking question (must_decide): {question}"]}
+    case("keeper Q&A record answers", hits=("blocking-questions",), reasons=asked, comments=[qa(keeper, record)])
     case(
         "bee record before the cut-over answers",
         hits=("blocking-questions",),
+        reasons=asked,
         comments=[qa(bee, record, "2026-11-30T10:00:00Z")],
     )
+    blocking = ("blocking-questions",)
     for hit in ("component-scope", "limit-files", "external-steps", "gate-changes"):
         case(f"{hit} hit refuses", "floor-hit", hits=(hit,))
-    blocking = ("blocking-questions",)
-    case("bee record after the cut-over refuses", "unanswered-question", hits=blocking, comments=[qa(bee, record)])
-    case("another author refuses", "unanswered-question", hits=blocking, comments=[qa("someone", record)])
     case(
-        "a record without the marker refuses", "unanswered-question", hits=blocking, comments=[qa(keeper, record[26:])]
+        "bee record after the cut-over refuses",
+        "unanswered-question",
+        hits=blocking,
+        reasons=asked,
+        comments=[qa(bee, record)],
+    )
+    case(
+        "another author refuses", "unanswered-question", hits=blocking, reasons=asked, comments=[qa("someone", record)]
+    )
+    case(
+        "a record without the marker refuses",
+        "unanswered-question",
+        hits=blocking,
+        reasons=asked,
+        comments=[qa(keeper, record[26:])],
     )
     paraphrase = record.replace(question, "Where are the keys kept?")
-    case("a paraphrased question refuses", "unanswered-question", hits=blocking, comments=[qa(keeper, paraphrase)])
-    asked = plan_text(question).split("## Questions")[1]
-    quiet = plan_text(question).replace(asked, "\n")
-    in_analysis = "# Analysis\n\n## Questions" + asked
+    case(
+        "a paraphrased question refuses",
+        "unanswered-question",
+        hits=blocking,
+        reasons=asked,
+        comments=[qa(keeper, paraphrase)],
+    )
+    in_analysis = {"blocking-questions": [f"analysis: blocking question (recommended): {question}"]}
     case(
         "an analysis question a keeper record answers passes",
         hits=blocking,
-        text=quiet,
-        analysis_text=in_analysis,
+        reasons=in_analysis,
         comments=[qa(keeper, record)],
     )
+    case("an unanswered analysis question refuses", "unanswered-question", hits=blocking, reasons=in_analysis)
+    case("no question in the reasons refuses", "unanswered-question", hits=blocking, reasons={"blocking-questions": []})
+    cut = " ".join(long_.split())[:200]
+    long_asked = {"blocking-questions": [f"plan: blocking question (must_decide): {cut}"]}
+    long_record = f"<!-- mintswarm: steer -->\n**Q&A record**\n\n| {long_} | a | **a** |\n"
     case(
-        "an unanswered analysis question refuses",
+        "a question over 200 characters answered in full passes",
+        hits=blocking,
+        reasons=long_asked,
+        comments=[qa(keeper, long_record)],
+    )
+    case(
+        "a question over 200 characters answered only as the floor cut it refuses",
         "unanswered-question",
         hits=blocking,
-        text=quiet,
-        analysis_text=in_analysis,
+        reasons=long_asked,
+        comments=[qa(keeper, long_record.replace(long_, cut))],
     )
-    case("no question in either document refuses", "unanswered-question", hits=blocking, text=quiet)
+    case(
+        "a reason no question of its document gives refuses",
+        "unanswered-question",
+        hits=blocking,
+        reasons={"blocking-questions": ["plan: blocking question (recommended): Which store keeps the keys?"]},
+        comments=[qa(keeper, record)],
+    )
+    if os.environ.get("MSW_RUST_BIN"):
+        fronted = (
+            plan_text()
+            .replace(
+                "questions: []\n",
+                "questions:\n  - {id: q1, kind: must_decide, question: " + question + ", why: x, shape: open}\n",
+            )
+            .replace("status: complete", "status: needs_input")
+        )
+        case(
+            "without a record the question comes from the frontmatter",
+            hits=blocking,
+            text=fronted,
+            reasons=asked,
+            comments=[qa(keeper, record)],
+            records=None,
+        )
+    unusable = {"blocking-questions": ["plan: the frontmatter is not usable"]}
+    case(
+        "an unusable frontmatter reason refuses",
+        "unanswered-question",
+        hits=blocking,
+        reasons=unusable,
+        comments=[qa(keeper, record)],
+    )
     case("another plan's digest refuses", "digest-mismatch", sha="0" * 64)
     case("another base refuses", "base-mismatch", base="c" * 40)
     case("confidence 79 refuses", "low-confidence", confidence=79)
@@ -811,15 +882,47 @@ def analysis(short: str) -> str:
 def test_save_output(tmp: Path):
     repo, _, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-save-output" / "save-output.sh"
-    for name, short, wanted in (
-        ("sets the bare short title", "short title: Skill fixes", "short-title 1 [Skill fixes]\n"),
-        ("writes no short title without one", "", ""),
+    fronted = '---\nstatus: complete\nartefact: analysis\nquestions: []\nreason: ""\n---\n'
+    for name, short, wanted, head in (
+        ("sets the bare short title", "short title: Skill fixes", "short-title 1 [Skill fixes]\n", ""),
+        ("writes no short title without one", "", "", ""),
+        (
+            "copies a document that opens with its frontmatter",
+            "short title: Skill fixes",
+            "short-title 1 [Skill fixes]\n",
+            fronted,
+        ),
     ):
-        document = write(tmp, "analysis.md", analysis(short))
+        document = write(tmp, "analysis.md", head + analysis(short))
         done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp)
         expected = "publish 1 Analysis\n" + wanted + "pipeline-state 1 Planning\nstate 1 planning\n"
         check(f"save-output analysis {name}", done.returncode == 0 and log == expected,
               f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
+def test_post_review(tmp: Path):
+    """post-review.sh's round check and fmt-review.py's summary, with and without a frontmatter."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-post-review" / "post-review.sh"
+    fronted = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\n---\n'
+    review = "# Review round 2: x\n\nPass, no findings.\n\n## Verdict\n\npass\n"
+    for name, text, round_, mismatch in (
+        ("a plain review of another round refuses", review, "1", True),
+        ("a fronted review of another round refuses", fronted + review, "1", True),
+        ("a plain review of the round passes the check", review, "2", False),
+        ("a fronted review of the round passes the check", fronted + review, "2", False),
+        ("an unclosed frontmatter refuses", "---\n" + review, "2", True),
+    ):
+        (job / "outputs" / "review.md").write_text(text)
+        done, _ = stub_run(f'bash "{script}" 1 x {round_}', stub, tmp)
+        refused = "refused: round-mismatch" in done.stderr
+        check(f"post-review {name}", refused == mismatch, f"exit {done.returncode}, {done.stderr.strip()[:200]}")
+    if "yaml" not in sys.modules and importlib.util.find_spec("yaml") is None:
+        sys.modules["yaml"] = type(sys)("yaml")
+    fmt = load("msw_fmt_review", SKILLS / "msw-post-review" / "fmt-review.py")
+    for name, text in (("plain", review), ("fronted", fronted + review)):
+        body = fmt.payload(text, "1", "2", "https://example.invalid/review")["body"]
+        check(f"fmt-review summary of a {name} review", "Pass, no findings." in body, body[:300])
 
 
 def test_record_approval(tmp: Path):
@@ -1380,6 +1483,7 @@ def main() -> int:
         for test in (
             test_split_read,
             test_save_output,
+            test_post_review,
             test_record_approval,
             test_record_approval_facts,
             test_package_request,

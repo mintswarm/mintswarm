@@ -14,7 +14,7 @@
 //! two types themselves, and the keys of each question, option, recommendation and reference are
 //! checked against the field names of [`Question`], [`QuestionOption`], [`Recommendation`] and
 //! [`Reference`] the same way, so no list of keys is written here. Those types do not refuse
-//! unknown keys themselves, so result blocks still read as before.
+//! unknown keys themselves; this reader does.
 
 use std::fmt;
 

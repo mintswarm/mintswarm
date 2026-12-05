@@ -50,8 +50,24 @@ def criteria(md: str) -> list:
     return rows
 
 
+def after_frontmatter(text: str) -> str:
+    """The text after a leading frontmatter block, or all of it: line 1 is exactly `---` and the
+    block ends at the next line that is exactly `---`."""
+    if not text.startswith("---\n"):
+        return text
+    offset = 4
+    while True:
+        end = text.find("\n", offset)
+        line = text[offset:] if end < 0 else text[offset:end]
+        if line == "---":
+            return "" if end < 0 else text[end + 1 :]
+        if end < 0:
+            return text
+        offset = end + 1
+
+
 def payload(md: str, issue: str, rnd: str, url: str) -> dict:
-    summary = re.search(r"^# .*\n\n(.+?)\n", md)
+    summary = re.search(r"^# .*\n\n(.+?)\n", after_frontmatter(md))
     verdict = re.search(r"^## Verdict\s*\n+(\S+)", md, re.M)
     verdict = verdict.group(1) if verdict else "?"
     rows = criteria(md)

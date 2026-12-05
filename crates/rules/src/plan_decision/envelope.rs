@@ -212,9 +212,11 @@ fn summary(line: &str) -> Option<(u32, &str)> {
 }
 
 /// The envelope of a document's `text`, checked against `rules`, or the problem that makes it
-/// unusable, as `envelope_problems` gives it.
+/// unusable, as `envelope_problems` gives it. The rules apply to the text after a leading
+/// frontmatter block, or to the whole text when it has none.
 pub(crate) fn envelope_problems(text: &str, rules: &EnvelopeRules) -> Result<Envelope, String> {
     let noun = rules.noun;
+    let text = crate::frontmatter::split(text).map_or(text, |(_, body)| body);
     let lines: Vec<&str> = text
         .split('\n')
         .map(|line| line.trim_end_matches(['\r', ' ', '\t']))

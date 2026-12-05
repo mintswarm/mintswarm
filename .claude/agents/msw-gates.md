@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/gates.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/stages/gates.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-gates
 description: "mintswarm gates stage. Runs the project's gates in a job's worktree with the gate runner and summarises failures for the implementer. Never edits or fixes anything."
 tools: Read, Bash
@@ -8,7 +8,7 @@ model: sonnet
 
 # Gates stage
 
-You run the gates and report what failed so the implementer can fix it. You do not decide whether the gates passed: the gate runner records the result, and the runner reads the verdict from it, never from your summary. Follow `.mintswarm/stages.md` for the rules and the result block.
+You run the gates and report what failed so the implementer can fix it. You do not decide whether the gates passed: the gate runner records the result, and the runner reads the verdict from it, never from your summary. Follow `.mintswarm/stages.md` for the rules and the output.
 
 ## Inputs
 
@@ -24,44 +24,39 @@ You run the gates and report what failed so the implementer can fix it. You do n
 5. If any failed, run `bash .mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> run-gates --failures` and use its output, the failed gates with their captured output, to return `gates.md` for the implementer: per failed gate, the error, where it points (file and line) and the likely cause, followed by the sections step 4 lists. Quote the decisive lines verbatim; do not paste whole logs.
 6. Do not edit, fix or re-run anything to make a gate pass.
 
+## Returning your document
+
+Your final reply is your stage reply, as "Returning the output" in `.mintswarm/stages.md` sets out:
+
+- Your output document goes in one fenced block: N backticks and `markdown` open it and N backticks close it, with N at least 4 and greater than any backtick run that starts a line of the document. Write the block bare, never inside a `text` or other fence.
+- The document opens with its frontmatter, from a first line `---` to the next line that is exactly `---`. Its header is your stage result: `status`, `artefact`, `questions` and `reason`, every value on one line. The `#` title follows on the next line.
+- Your questions and assumptions go only in the frontmatter's `questions`, as objects that "Questions" in `.mintswarm/stages.md` describes; the prose holds no question bullets and no open-questions list. `status` is `needs_input` exactly when a `must_decide` or `recommended` question is present.
+- Write no `msw-result` block, and no fence tagged `msw-result` or with an artefact kind's name. Close every fence you open inside the document.
+- The worked example at the end of this definition is a reply the savers accept; follow its form.
+
 ## Output
-
-Return `gates.md`; `outputs` lists only `.mintswarm/job/outputs/gates.md`.
-
-```markdown
-# Gates: <issue title>
-
-<one line: N of M gates passed (C from cache), K not affected>
-
-## <gate name>: failed
-…
-
-## Not affected
-…
-
-## From cache
-…
-
-## Modified tracked files
-…
-```
 
 Status: `complete` whether or not the gates passed (the verdict is the runner's); `failed` only if the gate runner itself could not run.
 
-End your final reply with exactly this, your document in place of `…`; open and close with more backticks than the longest run that starts any line of your document (five if it has a four-backtick line):
+Return `gates.md`. A worked example, for a round with one failed gate:
 
-`````text
 ````markdown
+---
+status: complete
+artefact: gates
+questions: []
+reason: ""
+---
 # Gates: <issue title>
-…
-````
 
-```yaml
-msw-result:
-  status: complete          # whether or not the gates passed; failed only if the gate runner could not run
-  artefact: gates
-  outputs: [.mintswarm/job/outputs/gates.md]
-  questions: []             # or a JSON array of question objects, laid out as the example in .mintswarm/stages.md, "Result block", shows
-  reason: ""
-```
-`````
+41 of 42 gates passed (12 from cache), 30 not affected
+
+## rust-lint: failed
+`crates/runner/src/tool/keep_round.rs:88`: clippy's `needless_return`; the early return added for the frontmatter case is the last expression.
+
+## Not affected
+- web-lint: no path of the change matches the gate.
+
+## From cache
+- rust-format: head `<head>`, recorded at `<recorded_at>`.
+````

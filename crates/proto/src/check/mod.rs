@@ -1,5 +1,6 @@
 //! The receive checks: one checked edge for every `runner/v1` message that a
-//! runner or the plane receives, and for the stage result block (design D15).
+//! runner or the plane receives, and for the stage result (design D15): the
+//! frontmatter header plus the outputs and round the saver fills.
 //!
 //! Proto3 admits states the protocol rules out: an absent message, an
 //! `*_UNSPECIFIED` enum, an empty id. [`Receive::receive`] turns a received

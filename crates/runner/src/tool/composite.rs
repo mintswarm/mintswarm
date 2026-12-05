@@ -552,8 +552,14 @@ pub(crate) fn vcs_json(core: &mut Composite<'_>) -> StepResult {
     Ok(format!("base {}", base.0))
 }
 
-/// The document step: copies `source` to `destination` (relative to the top) when its first
-/// byte is `#`, or saves it there with `save-output --round <round>`.
+/// Whether `bytes` are a saved stage document: they start with `#`, or with `---` followed by LF,
+/// a document's frontmatter.
+pub(crate) fn is_saved_document(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&b'#') || bytes.starts_with(b"---\n")
+}
+
+/// The document step: copies `source` to `destination` (relative to the top) when it is a saved
+/// document ([`is_saved_document`]), or saves it there with `save-output --round <round>`.
 pub(crate) fn save_document(
     core: &mut Composite<'_>,
     source: &Path,
@@ -563,7 +569,7 @@ pub(crate) fn save_document(
     let shown = source.display().to_string();
     let bytes =
         fs::read(source).map_err(|error| Stop::Failed(format!("cannot read {shown}: {error}")))?;
-    if bytes.first() == Some(&b'#') {
+    if is_saved_document(&bytes) {
         core.write(destination, &bytes)?;
         return Ok(format!("copied {shown}"));
     }

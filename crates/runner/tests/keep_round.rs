@@ -549,6 +549,41 @@ fn review_round_no_address_ignores_address() {
 }
 
 #[test]
+fn review_round_titles_may_follow_a_frontmatter() {
+    let review = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n---\n\
+                  # Review round 1: clean\n";
+    let address = "---\nstatus: complete\nartefact: address\nquestions: []\nreason: \"\"\n---\n\
+                   # Address round 1: answered\n";
+    let fixture = Fixture::new();
+    fixture.write(OUT_REVIEW, review);
+    fixture.write(OUT_ADDRESS, address);
+    let ran = fixture.keep("review", "1", &[]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let review_sha = mintswarm_rules::binding::digest(review.as_bytes());
+    let address_sha = mintswarm_rules::binding::digest(address.as_bytes());
+    assert_kept(
+        &fixture,
+        "review",
+        1,
+        &[
+            ("address.md", address, &address_sha),
+            ("review.md", review, &review_sha),
+        ],
+    );
+
+    // the title is the first line after the frontmatter, never a later one
+    let fixture = Fixture::new();
+    fixture.write(
+        OUT_REVIEW,
+        "---\nartefact: review\n---\n# Review round 2: clean\n# Review round 1: clean\n",
+    );
+    assert_eq!(fixture.keep("review", "1", &[]).code, 2);
+    // an unclosed frontmatter is no frontmatter, so line 1 is the title
+    fixture.write(OUT_REVIEW, "---\n# Review round 1: clean\n");
+    assert_eq!(fixture.keep("review", "1", &[]).code, 2);
+}
+
+#[test]
 fn no_address_ignores_a_symlinked_address() {
     let fixture = Fixture::new();
     fixture.review_job(false);

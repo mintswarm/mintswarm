@@ -333,7 +333,8 @@ fn failed_tests(report: &[u8]) -> Vec<Option<String>> {
 }
 
 /// The facts' review round `number` of a checked round, `place` naming its review document and
-/// `head` being the facts' head.
+/// `head` being the facts' head. The title is the first line after a leading frontmatter block,
+/// or line 1 when there is none.
 pub(crate) fn review_round(
     number: u32,
     kept: &Kept<'_>,
@@ -346,7 +347,8 @@ pub(crate) fn review_round(
         .replace("\r\n", "\n");
     let lines: Vec<&str> = text.split('\n').collect();
     let title = format!("# Review round {number}:");
-    if !lines[0].starts_with(&title) {
+    let body = crate::frontmatter::split(&text).map_or(text.as_str(), |(_, body)| body);
+    if !body.starts_with(&title) {
         return Err(Unusable::new(format!("{place} is not titled '{title}'")));
     }
     let fences = scan_fences(&lines);

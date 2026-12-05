@@ -12,7 +12,7 @@ Run:
 bash .claude/skills/msw-save-output/save-output.sh analysis|plan|design|decomposition ISSUE SLUG DOCUMENT [--round N]
 ```
 
-DOCUMENT is the stage's saved markdown document (its first byte is `#`) or the harness transcript, which `tool save-output --round N` saves. The document goes to `outputs/<kind>.md` and `inputs/artefacts/<kind>.md`.
+DOCUMENT is the stage's saved markdown document (its first bytes are `#`, or `---` and a line feed, the opening line of its frontmatter) or the harness transcript, which `tool save-output --round N` saves. The document goes to `outputs/<kind>.md` and `inputs/artefacts/<kind>.md`.
 
 - **analysis:** publishes the `Analysis` artefact, writes the short title with `tool field short-title set` when the analysis has one, sets the Pipeline state to Planning and the state to `planning` (`.mintswarm/dogfood/plan-approval/README.md`, "Sizes").
 - **plan:** runs the dependency screen (`screen.py plan`) and `tool plan-floor` once, keeps the floor as `outputs/floor-run1.json`, and sets `planning`.

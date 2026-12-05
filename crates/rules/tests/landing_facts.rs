@@ -1231,6 +1231,23 @@ fn a_review_round_with_the_wrong_title_is_refused() {
     case.refused("review-2/review.md is not titled '# Review round 2:'");
 }
 
+#[test]
+fn a_review_round_title_may_follow_a_frontmatter() {
+    let frontmatter = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n---\n";
+    let fronted = format!(
+        "{frontmatter}{}",
+        review_with("```yaml\nfindings:\n  - severity: nit\n```\n")
+    );
+    let mut case = Case::new();
+    case.rounds = only(vec![review(1, HEAD, &fronted)]);
+    assert_eq!(counts(&case), [0, 0, 0, 1]);
+
+    let mut case = Case::new();
+    let (_, entry) = review(2, HEAD, &format!("{frontmatter}{REVIEW_1}"));
+    case.rounds = rounds_with("review-2", entry);
+    case.refused("review-2/review.md is not titled '# Review round 2:'");
+}
+
 // --- the findings block --------------------------------------------------------------------------
 
 /// A review round 1 whose findings section is `findings`, with verdict `pass`.

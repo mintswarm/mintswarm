@@ -1,18 +1,20 @@
-//! `mintswarm-runner tool save-output [--text] --round N INPUT OUTPUT.md`, the Rust port of
-//! `.mintswarm/dogfood/save-output.py`.
+//! `mintswarm-runner tool save-output [--text] --round N INPUT OUTPUT.md`: saves a stage's reply.
 //!
-//! It reads INPUT, a Claude Code transcript or, with `--text`, the reply itself, captures the
-//! document and the `msw-result` block through [`mintswarm_rules::output`], and writes OUTPUT.md
-//! in the canonical form (UTF-8, LF line endings, exactly one final newline) and its result
-//! record all or none. The record carries N, the job's stage round, and the document's kind,
-//! path and the sha256 of its saved bytes. `--round` is required, after `--text` when both are
-//! given; N is a decimal from 1 without a sign or leading zero that fits in a `u32`. The
-//! operands, stdout, the exit codes and the saved bytes follow `save-output.py`; the fault text
-//! is `mintswarm-rules`' own, and an unreadable INPUT or an unwritable OUTPUT is reported in this
-//! module's words, never the operating system's.
+//! It reads INPUT, a Claude Code transcript or, with `--text`, the reply itself, and captures the
+//! reply's one document through [`mintswarm_rules::output`]: the document opens with the
+//! frontmatter whose header is the stage result, and no `msw-result` block follows it. It writes
+//! OUTPUT.md in the canonical form (UTF-8, LF line endings, exactly one final newline),
+//! frontmatter included, and its result record all or none. The record is the header as a
+//! `StageOutcome`, with N, the job's stage round, and one output: the document's kind, OUTPUT as
+//! given (normalised) and the sha256 of its saved bytes. `--round` is required, after `--text`
+//! when both are given; N is a decimal from 1 without a sign or leading zero that fits in a
+//! `u32`. A refused reply is reported by the rule it breaks; an unreadable INPUT or an unwritable
+//! OUTPUT is reported in this module's words, never the operating system's.
+//! `.mintswarm/dogfood/save-output.py` runs this tool.
 //!
-//! Exit 1 and exit 2 write and delete nothing, so an OUTPUT.md from an earlier run stays as it
-//! was, as with `save-output.py`.
+//! On success stdout names the transcript message the document came from, when INPUT is a
+//! transcript, then the characters saved. Exit 1 and exit 2 write and delete nothing, so an
+//! OUTPUT.md from an earlier run stays as it was.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -21,7 +23,6 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::io_phrase;
-use mintswarm_rules::markdown::py_rstrip;
 use mintswarm_rules::output::{capture, capture_transcript};
 
 use super::atomic_write;
@@ -38,7 +39,7 @@ pub fn record_path(output: &Path) -> Option<PathBuf> {
         return Some(output.with_extension("result.json"));
     }
     if name == ".md" {
-        // a dot file has no extension, but save-output.py still drops the suffix
+        // a dot file has no extension, but its `.md` suffix is still replaced
         return Some(output.with_file_name(".result.json"));
     }
     let mut record = name.to_os_string();
@@ -76,7 +77,7 @@ pub fn write_both(writes: &[(PathBuf, &str)]) -> io::Result<()> {
 }
 
 /// The operands of `[--text] --round N INPUT OUTPUT.md`: the text mode, the stage round, INPUT
-/// and OUTPUT, or `None` for anything else, as `save-output.py`'s `parse_args` decides.
+/// and OUTPUT, or `None` for anything else.
 fn parse_operands(operands: &[OsString]) -> Option<(bool, u32, &OsString, &OsString)> {
     let text_mode = operands.first().is_some_and(|first| first == "--text");
     let args = if text_mode { &operands[1..] } else { operands };
@@ -121,10 +122,12 @@ pub fn run(operands: &[OsString], stdout: &mut impl Write, stderr: &mut impl Wri
             );
         }
     };
+    let path = normalised(Path::new(output));
+    let shown_path = path.to_string_lossy().into_owned();
     let (message, result) = if text_mode {
-        (None, capture(&text, round))
+        (None, capture(&text, round, &shown_path))
     } else {
-        let found = capture_transcript(&text, round);
+        let found = capture_transcript(&text, round, &shown_path);
         (found.message.map(|m| m.describe()), found.result)
     };
     let captured = match result {
@@ -139,7 +142,6 @@ pub fn run(operands: &[OsString], stdout: &mut impl Write, stderr: &mut impl Wri
         }
     };
 
-    let path = normalised(Path::new(output));
     let Some(record) = record_path(&path) else {
         return unusable(
             stderr,
@@ -155,7 +157,6 @@ pub fn run(operands: &[OsString], stdout: &mut impl Write, stderr: &mut impl Wri
             ),
         );
     }
-    let _ = writeln!(stdout, "{}", py_rstrip(&captured.result));
     if let Some(message) = &message {
         let _ = writeln!(stdout, "document from {message}");
     }

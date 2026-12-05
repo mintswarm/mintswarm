@@ -19,7 +19,8 @@ message.
 The policy is the maintainer's standing judged-80 policy: threshold 80, the `credentials` hard
 trigger waived, and the floor rules `require-human-paths` and `require-human-components` waived;
 for plans, a `blocking-questions` hit counts as answered when a Q&A record holds the exact text
-of every `Must decide` and `Recommended` question. No waiver covers a change to a PROTECTED path:
+of every `must_decide` and `recommended` question the hit's reasons name, the full text taken from
+the analysis or the plan (its result record, else its frontmatter), never the floor's cut reason. No waiver covers a change to a PROTECTED path:
 those are the files the judged paths run or trust, and every change to them goes to the
 maintainer.
 
@@ -41,7 +42,9 @@ checkout this file sits in.
 import hashlib
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -128,7 +131,9 @@ PLAN_TOOL = "mintswarm-approval-decision"
 PLAN_VERSIONS = (4,)
 STEER = "<!-- mintswarm: steer -->"
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-QUESTION = re.compile(r"^- \*\*(Must decide|Recommended):\*\* (.+?)(?: → .*)?$")
+QUESTION = re.compile(r"(analysis|plan): blocking question \((must_decide|recommended)\): (.+)")
+# The floor cuts the question text in its reasons to this many characters (plan-approval/floor.py).
+REASON_LIMIT = 200
 
 
 class Refusal(Exception):
@@ -233,14 +238,72 @@ def landing(args: dict) -> str:
     return ""
 
 
-def plan_questions(document: str) -> list:
-    """The text of every `Must decide` and `Recommended` question in a document's Questions section."""
-    section = re.search(r"^## Questions\s*\n(.*?)(?=^## |\Z)", document, re.M | re.S)
+def flat(text: str) -> str:
+    """Text on one line, its runs of whitespace one space, as the floor writes it in its reasons."""
+    return " ".join(text.split())
+
+
+def frontmatter_command(path: str) -> list:
+    """`tool frontmatter show PATH`: $MSW_RUST_BIN when set, else runner-at-base.sh of this checkout."""
+    binary = os.environ.get("MSW_RUST_BIN", "")
+    if binary:
+        return [binary, "tool", "frontmatter", "show", path]
+    return ["bash", str(ROOT / ".mintswarm/dogfood/runner-at-base.sh"), "frontmatter", "show", path]
+
+
+def document_questions(path: str) -> list:
+    """The (kind, question) pairs of a document, as the floor reads them: from its result record beside it
+    (`.md` replaced by `.result.json`) when there is one, else from its frontmatter through
+    `tool frontmatter show`. A document whose questions cannot be read refuses `unanswered-question`."""
+    name = Path(path).name
+    record = Path(path).with_name((name[:-3] if name.endswith(".md") else name) + ".result.json")
+    if record.exists():
+        data = strict_json(str(record))
+    else:
+        try:
+            shown = subprocess.run(frontmatter_command(path), capture_output=True)
+        except OSError:
+            refuse("unanswered-question", f"cannot read the questions of {path}")
+        if shown.returncode != 0:
+            refuse("unanswered-question", f"the frontmatter of {path} is not usable")
+        data = json.loads(shown.stdout.decode("utf-8"))
+    questions = data.get("questions") if isinstance(data, dict) else None
+    pairs = []
+    for question in questions or []:
+        if not isinstance(question, dict) or not isinstance(question.get("question"), str):
+            refuse("unanswered-question", f"a question of {path} is not usable")
+        pairs.append((question.get("kind"), question["question"]))
+    return pairs
+
+
+def plan_questions(layer, documents: dict) -> list:
+    """The full text of every blocking question in the `blocking-questions` rule of a usable floor layer.
+
+    The rule's reasons, `<what>: blocking question (<kind>): <text>`, decide which questions block; the
+    text is the floor's, cut to REASON_LIMIT characters, so each question's full text comes from the
+    document it names (`documents[what]`), read as the floor reads it. A reason of any other form, or one
+    that no question of its document gives, refuses `unanswered-question`, so a document the floor could
+    not read is never taken as answered.
+    """
+    read = {}
     found = []
-    for line in section.group(1).splitlines() if section else []:
-        match = QUESTION.match(line.rstrip())
-        if match:
-            found.append(match.group(2).strip())
+    for rule in layer["rules"]:
+        if rule.get("rule") != "blocking-questions":
+            continue
+        reasons = rule.get("reasons")
+        if not isinstance(reasons, list):
+            refuse("unanswered-question", "the blocking-questions rule has no reasons")
+        for reason in reasons:
+            match = QUESTION.fullmatch(reason) if isinstance(reason, str) else None
+            if not match:
+                refuse("unanswered-question", f"a blocking-questions reason is not a question: {reason!r}")
+            what, kind, cut = match.groups()
+            if what not in read:
+                read[what] = document_questions(documents[what])
+            full = [q for k, q in read[what] if k == kind and flat(q)[:REASON_LIMIT] == cut]
+            if not full:
+                refuse("unanswered-question", f"no question of the {what} gives the reason {reason!r}")
+            found.extend(q for q in full if q not in found)
     return found
 
 
@@ -280,7 +343,6 @@ def footprint_files(plan: str) -> list:
 def plan(args: dict) -> str:
     rec = record(args["--record"], PLAN_TOOL, PLAN_VERSIONS)
     data = Path(args["--plan"]).read_bytes()
-    analysis = Path(args["--analysis"]).read_bytes().decode("utf-8")
     if rec["subject"]["plan"]["sha256"] != hashlib.sha256(data).hexdigest():
         refuse("digest-mismatch", "the decision record was made for another plan")
     if rec["subject"]["base"]["commit"] != args["--base"]:
@@ -293,9 +355,9 @@ def plan(args: dict) -> str:
             continue
         if hit != "blocking-questions":
             refuse("floor-hit", f"plan floor hit outside the waived rules: {hit}")
-        questions = plan_questions(analysis) + plan_questions(text)
+        questions = plan_questions(rec["layers"]["floor"], {"analysis": args["--analysis"], "plan": args["--plan"]})
         records = qa_records(comments(args["--qa"]), args["--keeper"], args["--bee"], args["--cutover"])
-        open_ = [q for q in questions if not any(q in body for body in records)]
+        open_ = [q for q in questions if not any(flat(q) in flat(body) for body in records)]
         if not questions or open_:
             refuse("unanswered-question", f"no Q&A record answers: {open_ or 'the blocking questions'}")
     check_judgement(rec["layers"]["judgement"])

@@ -265,6 +265,33 @@ fn a_usable_tldr_is_posted_unchanged() {
     assert!(tldr(&plan_with(spans)).is_ok());
 }
 
+/// The frontmatter that opens a saved plan.
+const FRONTMATTER: &str =
+    "---\nstatus: complete\nartefact: plan\nquestions: []\nreason: \"\"\n---\n";
+
+#[test]
+fn the_tldr_follows_a_leading_frontmatter() {
+    let plain = plan_with(GOOD);
+    let fronted = format!("{FRONTMATTER}{plain}");
+    assert_eq!(tldr(&fronted), tldr(&plain));
+    assert!(tldr(&fronted).is_ok());
+    // a frontmatter that is never closed is not skipped
+    let unclosed = format!("---\nstatus: complete\n{plain}");
+    assert_eq!(tldr(&unclosed), Err(TldrError::NotAfterSummary));
+}
+
+#[test]
+fn the_envelope_follows_a_leading_frontmatter() {
+    let landing = "# Landing: x\n\n60 confidence: the decisive reason\n\n```json\n{\"confidence\": 60, \
+                   \"band\": \"needs-review\", \"hard_triggers\": [], \"reason\": \"the decisive reason\", \
+                   \"doubts\": []}\n```\n";
+    let plain = mintswarm_rules::landing_judgement::judgement(landing.as_bytes());
+    let fronted = format!("{}{landing}", FRONTMATTER.replace("plan", "landing"));
+    let read = mintswarm_rules::landing_judgement::judgement(fronted.as_bytes());
+    assert!(read.problems.is_empty(), "{:?}", read.problems);
+    assert_eq!(read, plain);
+}
+
 #[test]
 fn every_tldr_condition_rejects() {
     let sha = "0123456789abcdef0123456789abcdef01234567";

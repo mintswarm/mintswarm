@@ -20,10 +20,11 @@
 //! neither output, the round holds only the input and a warning goes to stderr.
 //!
 //! A review round copies `.mintswarm/job/outputs/review.md`, which is required and must be UTF-8
-//! with a first line starting `# Review round N:`, and `.mintswarm/job/outputs/address.md` when it
-//! exists, which must start `# Address round N:`. With `--no-address` the address document is
-//! ignored entirely. Each job file is read without following a symbolic link: a link or a file
-//! that is not regular is refused.
+//! with a title starting `# Review round N:`, and `.mintswarm/job/outputs/address.md` when it
+//! exists, whose title must start `# Address round N:`. A document's title is its first line
+//! after a leading frontmatter block, or line 1 when it has none. With `--no-address` the address
+//! document is ignored entirely. Each job file is read without following a symbolic link: a link
+//! or a file that is not regular is refused.
 //!
 //! Where rounds are kept. DIR must be absolute and not a symbolic link (a trailing `/` does not
 //! hide one). DIR is resolved as `os.path.realpath` resolves it, and neither the result nor any
@@ -802,11 +803,13 @@ fn gates_files(
     Ok(files)
 }
 
-/// The first line of a document, which must be UTF-8.
+/// The title of a document, which must be UTF-8: the first line after a leading frontmatter
+/// block, or line 1 when there is none.
 fn title<'a>(data: &'a [u8], rel: &str) -> Result<&'a str, Unusable> {
     let text = std::str::from_utf8(data)
         .map_err(|error| Unusable::new(format!("{rel} is not UTF-8: {error}")))?;
-    Ok(text.split('\n').next().unwrap_or_default())
+    let body = mintswarm_rules::frontmatter::split(text).map_or(text, |(_, body)| body);
+    Ok(body.split('\n').next().unwrap_or_default())
 }
 
 /// The files of review round `round`, by kept name.

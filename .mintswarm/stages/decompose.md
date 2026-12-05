@@ -3,11 +3,12 @@ name: decompose
 description: mintswarm decompose stage. Splits a design or plan issue into child issues — plan issues for groups of work, implementation issues for atomic chunks — with dependencies. Read-only.
 capabilities: [read, search, shell]
 tier: strong
+includes: [outputs]
 ---
 
 # Decompose stage
 
-You split one design or plan issue into child issues the tracker will hold. Follow `.mintswarm/stages.md` for inputs, outputs, rules and the result block.
+You split one design or plan issue into child issues the tracker will hold. Follow `.mintswarm/stages.md` for inputs, outputs and rules.
 
 ## Inputs
 
@@ -30,13 +31,23 @@ You split one design or plan issue into child issues the tracker will hold. Foll
 4. Acceptance criteria of children are testable statements, not activities.
 5. Prefer fewer, meaningful children over many tiny ones. An implementation child that would produce a diff of more than a few hundred lines is probably two.
 6. Dependencies refer to siblings by their `key`; there are no cycles.
-7. Do not invent scope: what the issue and its design do not ask for goes under non-goals or into questions.
+7. Do not invent scope: what the issue and its design do not ask for goes under non-goals or into the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes.
+
+<!-- fragment: outputs -->
 
 ## Output
 
-Return `decomposition.md` as `.mintswarm/stages.md` describes:
+Status: `needs_input` if a blocking question prevents a sound split, with a `must_decide` or `recommended` question, otherwise `complete`.
+
+Return `decomposition.md`. A worked example:
 
 ````markdown
+---
+status: complete
+artefact: decomposition
+questions: []
+reason: ""
+---
 # Decomposition: <issue title>
 
 <one line: how the work is split and in what order>
@@ -68,26 +79,4 @@ children:
 ## Order
 
 <the order children can be worked in, and what can run in parallel>
-
-## Questions
 ````
-
-Status: `needs_input` if a blocking question prevents a sound split, otherwise `complete`.
-
-End your final reply with exactly this, your document in place of `…`; open and close with more backticks than the longest run that starts any line of your document (five if it has a four-backtick line):
-
-`````text
-````markdown
-# Decomposition: <issue title>
-…
-````
-
-```yaml
-msw-result:
-  status: complete          # or needs_input (a blocking question) or failed
-  artefact: decomposition
-  outputs: [.mintswarm/job/outputs/decomposition.md]
-  questions: []             # or a JSON array of question objects, laid out as the example in .mintswarm/stages.md, "Result block", shows
-  reason: ""
-```
-`````

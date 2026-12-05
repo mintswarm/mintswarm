@@ -110,8 +110,9 @@ fn has_sha(text: &str) -> bool {
 /// Ignoring blank lines it holds three to six lines, each a `- ` bullet with an even number of
 /// backticks and no URL (`://` or `www.`); outside its code spans no line holds `@`, `<`, `>`,
 /// `](`, a bare GitHub reference (`#N`, `owner/repo#N`, `GH-N`) or a run of 40 hexadecimal
-/// characters. Nothing is dropped or repaired.
+/// characters. Nothing is dropped or repaired. A leading frontmatter block is skipped first.
 pub fn tldr(plan: &str) -> Result<Vec<&str>, TldrError> {
+    let plan = crate::frontmatter::split(plan).map_or(plan, |(_, body)| body);
     let lines: Vec<&str> = plan.split('\n').collect();
     let heading = lines
         .iter()

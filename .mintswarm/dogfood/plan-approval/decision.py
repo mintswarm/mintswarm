@@ -569,13 +569,30 @@ def envelope_fields(envelope, triggers=HARD_TRIGGERS, noun="assessment", authori
     return []
 
 
+def after_frontmatter(text: str) -> str:
+    """The text after a leading frontmatter block, or all of it: line 1 is exactly `---` and the
+    block ends at the next line that is exactly `---`."""
+    if not text.startswith("---\n"):
+        return text
+    offset = 4
+    while True:
+        end = text.find("\n", offset)
+        line = text[offset:] if end < 0 else text[offset:end]
+        if line == "---":
+            return "" if end < 0 else text[end + 1 :]
+        if end < 0:
+            return text
+        offset = end + 1
+
+
 def envelope_problems(text: str, triggers=HARD_TRIGGERS, noun="assessment", authority=AUTHORITY_TRIGGERS) -> tuple:
     """(problems, fields) for a document's text; fields is the envelope's object, or None when unusable.
 
     `triggers` are the hard trigger identifiers the envelope may name, `authority` those of them that
     never force `blocked`, and `noun` names the document in the problems; the defaults are the assess
-    stage's.
+    stage's. The rules apply to the text after a leading frontmatter block, or to the whole text.
     """
+    text = after_frontmatter(text)
     lines = [line.rstrip("\r \t") for line in text.split("\n")]
     if any(line.startswith("Risk:") for line in lines):
         return [f"the {noun} has a line starting with 'Risk:'"], None

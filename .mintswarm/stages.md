@@ -26,137 +26,95 @@ Rules every mintswarm stage agent follows, whatever its harness. Each stage's ow
 ## Writing
 
 - British spelling. Plain, specific words: paths, names, numbers. No filler, no restating the inputs.
-- Every output document starts with a `#` title and then a single line that summarises it; trackers use that line as the document's description.
+- Every output document opens with its frontmatter ("Returning the output"); the line right after the frontmatter is its `#` title, and then a single line that summarises it; trackers use that line as the document's description.
 - Stages that write a `## Glossary` section (analyse, design and plan) include the `glossary` fragment, `.mintswarm/stages/fragments/glossary.md`; no other stage coins or refines terms.
 
 ## Fact markers
 
 - When you begin a distinct part of your work, declare it as a phase: write `<!-- mintswarm: fact phase <name> -->` as a line of its own in your turn's text. The run's metrics record each phase, from its marker until the next one.
 - The name is yours to choose, for example `explore`, `edit` or `verify`: lower-case letters, digits and `-`, starting with a letter or digit. A marker that breaks this is ignored.
-- Never put a marker inside the document block, the result block or any other fenced block; markers there are not read.
+- Never put a marker inside the document block or any other fenced block; markers there are not read.
 - This is the general fact marker, `<!-- mintswarm: fact <kind> <value> -->`, of which `phase` is the first kind; `docs/architecture/metrics.md`, "Fact markers", describes it.
 
 ## Returning the output
 
-Your final reply carries your output document in one fenced block:
+Your final reply is your stage reply: your output document in one fenced block. The document opens with its frontmatter, a YAML block whose header is your stage result; nothing follows the block.
 
 1. The opening line is N backticks immediately followed by `markdown`, at the start of the line with no indentation; N is at least 4. Trailing whitespace is allowed, nothing else.
 2. The closing line is exactly N backticks at the start of the line, optionally followed by whitespace.
 3. N is greater than the longest run of backticks that starts any line of the document, ignoring leading spaces. That is 4 for most documents, and 5 when the document contains a four-backtick block, for example one quoting the decompose or review template.
-4. The runner saves the lines strictly between the opening and closing lines in the canonical form: UTF-8, LF line endings and exactly one final newline. The first of them is the document's `# ` title.
-5. The reply contains exactly one such block before the result block. Lines inside it are part of the document, never the start of another block.
-6. After the closing line come only blank lines, then exactly one result block (below). Text after the result block is ignored. A few lines of text may come before the document block.
+4. The document opens with its frontmatter: its first line is exactly `---`, and the frontmatter ends at the next line that is exactly `---`. The runner saves the lines strictly between the opening and closing lines in the canonical form: UTF-8, LF line endings and exactly one final newline.
+5. The frontmatter is YAML that reads as its kind's: the keys of "Frontmatter header" below, with `artefact` naming the kind, and no other key. No value holds a line break.
+6. The reply contains exactly one such block, and no `msw-result` block. Lines inside it are part of the document, never the start of another block. A few lines of text may come before the document block; text after its closing line is ignored.
+7. No code fence is open when the document block opens: the document is never wrapped in another fence, such as a `text` fence copied from a template.
+8. Every code fence that opens inside the document closes inside it.
+9. No code fence inside the document is tagged `msw-result` or with the name of an artefact kind: the stage result and its questions go in the frontmatter, never in a fenced block.
+
+A code fence is a line of three or more backticks after any leading spaces, with an info string that holds no backtick; it closes at the next line of at least as many backticks and nothing else. Its tag is the info string's first word.
 
 - Never write the document with a file tool or the shell. Stages write no files under `.mintswarm/job/outputs/`; tools a stage runs, such as the gate runner, may record their own results there.
-- The runner saves the block's content in that canonical form at the path in `outputs`. While mintswarm is dogfooded, the dispatching session saves it with `.mintswarm/dogfood/save-output.py`, which applies exactly these rules. A reply the script rejects gets one corrective message quoting the rule it broke, and is never repaired by hand.
+- Keep the rest of the final reply to a few lines: the runner keeps only the document.
+- The runner saves the document in that canonical form, frontmatter included. While mintswarm is dogfooded, the dispatching session saves it with `.mintswarm/dogfood/save-output.py`, which runs `mintswarm-runner tool save-output` and applies exactly these rules. A reply the saver refuses gets one corrective message quoting the rule it broke, and is never repaired by hand.
 
-## Result block
+### Frontmatter header
 
-End your final reply with exactly one block of this form; anything after it is ignored:
+The frontmatter header is the stage result. Its keys are:
 
 ```yaml
-msw-result:
-  status: complete          # complete | needs_input | failed
-  artefact: analysis        # the kind of the document you return, one value of the closed ArtefactKind set: analysis | design | plan | decomposition | assessment | handoff | address | gates | review | landing | decision
-  outputs: [.mintswarm/job/outputs/analysis.md]   # where the runner saves it
-  questions: []             # the open questions and assumptions as a JSON array of question objects (see Questions); `[]` when none
-  reason: ""                # failed: why, in one sentence
+status: complete          # complete | needs_input | failed
+artefact: analysis        # the kind of the document you return, one value of the closed ArtefactKind set: analysis | design | plan | decomposition | assessment | handoff | address | gates | review | landing | decision
+questions: []             # the open questions and assumptions (see Questions); [] when none
+reason: ""                # failed: why, in one sentence
 ```
 
-Keep the rest of the final reply to a few lines: the runner keeps only the document block and the result block.
+`status`, `artefact` and `reason` are required; `questions` may be left out when it is empty, and `commit` and `pr_title` are optional, an absent or `null` one meaning none. `artefact` is one value of the closed set of artefact kinds (`api/proto/mintswarm/runner/v1/artefact.proto`); `decision` carries no frontmatter, so no stage returns it. `status` is `complete`, `needs_input` or `failed`. Unknown keys, at any level and in any question object, are refused, so nothing is dropped from the record. Every string is on one line: quote a value that YAML would read otherwise, such as one holding `: ` or starting with a backtick, and write an empty `reason` as `""`. The kinds that carry data keys add them beside the header.
 
-The keys `status`, `artefact`, `outputs`, `questions` and `reason` are required; `commit` and `pr_title` are optional, and an absent or `null` one means none. Each value other than `outputs` and `questions` is one line, in a subset of YAML that every reader takes the same way:
+A document opens like this, its title on the line right after the frontmatter:
 
-- a plain value, such as `complete`, or a double-quoted one, such as `""`, with only JSON escapes inside the quotes;
-- an optional trailing `# comment`, after at least one space;
-- no single quotes, no block scalars (`|`, `>`) and no value spread over several lines;
-- a plain value does not hold `: `, does not start with a YAML indicator such as `[`, `{`, `&`, `*`, `!`, `|`, `>`, `'`, `"`, `%`, `@` or a backtick, and does not read as null, a boolean or a number: quote such a value, and write an empty `reason` as `""`.
+```markdown
+---
+status: complete
+artefact: analysis
+questions: []
+reason: ""
+---
+# Analysis: <issue title>
 
-`outputs` is a flow list of plain values on one line. `status` is `complete`, `needs_input` or `failed`. Unknown keys, at any level of the block and in any question object, are rejected, so nothing is dropped from the record.
+<one line: the outcome>
+```
 
-`artefact` is one value of the closed set of artefact kinds (`api/proto/mintswarm/runner/v1/artefact.proto`), and `outputs` lists exactly one path; both savers refuse anything else.
-
-When the reply is saved, save-output.py also writes `<name>.result.json` beside the document (`analysis.md` → `analysis.result.json`): the block as a `StageOutcome` in serde JSON form, with every key present, `null` for an absent value and `[]` for an absent list. It adds `round`, the job's stage round from 1, which the block does not carry and the saver takes from its required `--round` option. Its `outputs` entry is the document's `kind`, its `path` and the `sha256` of exactly the saved bytes. The path stays the same in every stage round, so kind, stage round and sha256 identify an output.
+When the reply is saved, the saver also writes `<name>.result.json` beside the document (`analysis.md` → `analysis.result.json`): the header as a `StageOutcome` in serde JSON form, with every key present, `null` for an absent value and `[]` for an absent list. It adds `round`, the job's stage round from 1, which the header does not carry and the saver takes from its required `--round` option, and one entry in `outputs`: the document's `kind`, its `path`, the path the saver was given, and the `sha256` of exactly the saved bytes. The path stays the same in every stage round, so kind, stage round and sha256 identify an output.
 
 ### Questions
 
-`questions` lists every question you leave open and every assumption you made, as a JSON array of objects of this form. Optional fields may be absent or `null`; the two mean the same.
+`questions` lists every question you leave open and every assumption you made, as a YAML list of objects of this form. Optional fields may be absent or `null`; the two mean the same.
 
-```json
-{
-  "id": "q1",
-  "kind": "must_decide | recommended | assumption",
-  "question": "Which store keeps drafts?",
-  "why": "Blocks the drafts migration; with a per-user store a late sender keeps their draft.",
-  "shape": "one | several | yes_no | open",
-  "options": [
-    { "id": "a", "label": "Per user and item", "consequence": "…", "trade_off": "…" },
-    { "id": "b", "label": "Shared per item", "consequence": "…" }
-  ],
-  "recommendation": { "choice": ["a"], "answer": null, "reason": "…" },
-  "references": [
-    { "kind": "file | artefact | ticket | design | answer | url", "target": "crates/core/src/attention.rs", "lines": "40-72" }
-  ]
-}
+```yaml
+questions:
+  - id: q1
+    kind: recommended            # must_decide | recommended | assumption
+    question: Which store keeps drafts?
+    why: Blocks the drafts migration; with a per-user store a late sender keeps their draft.
+    shape: one                   # one | several | yes_no | open
+    options:
+      - {id: a, label: Per user and item, consequence: A late sender keeps their draft., trade_off: More rows.}
+      - {id: b, label: Shared per item, consequence: The last writer wins.}
+    recommendation: {choice: [a], reason: Drafts belong to their author.}
+    references:
+      - {kind: file, target: crates/core/src/attention.rs, lines: 40-72}   # file | artefact | ticket | design | answer | url
 ```
 
 - `kind`: `must_decide`, a person must answer; `recommended`, a person should confirm your recommendation; `assumption`, you went ahead with your recommendation.
 - `shape`: `one` option, `several` options, `yes_no`, or `open` free text.
 - `options` (each with `id`, `label`, `consequence` and an optional `trade_off`), `recommendation` (`choice`, `answer`, and a required `reason`) and `references` (`kind`, `target` and an optional `lines`) are optional. A reference of kind `answer` names an earlier `<set>/<id>`.
+- Every value is one line. Write the question's background in the document's prose when it needs more, never its options or recommendation; surfaces render the questions from the frontmatter.
 
 The checks:
 
 1. `recommended` and `assumption` need a `recommendation`. A question without one is `must_decide`, which may carry a weak recommendation.
 2. An `assumption` has shape `one`, `several` or `yes_no`, and at least one valid choice besides those it chooses.
-3. `question` and `why` are not empty. `one` and `several` have at least two options; `yes_no` has none, or exactly the ids `yes` and `no`; `open` has none. Question ids are unique in the block, and option ids in their question. `choice` holds exactly one id for `one` and `yes_no`, at least one for `several` and none for `open`; each is an option id, or `yes` or `no` for `yes_no` without options, and none is repeated. `answer` is set only for `open`.
+3. `question` and `why` are not empty. `one` and `several` have at least two options; `yes_no` has none, or exactly the ids `yes` and `no`; `open` has none. Question ids are unique in the frontmatter, and option ids in their question. `choice` holds exactly one id for `one` and `yes_no`, at least one for `several` and none for `open`; each is an option id, or `yes` or `no` for `yes_no` without options, and none is repeated. `answer` is set only for `open`.
 
 The status rule: `needs_input` holds at least one `must_decide` or `recommended` question; `complete` and `failed` hold assumptions only, or none.
 
-The four-space rule: the value of `questions` is `[]`, or a `[` that opens on the `questions:` line. Every further line of the array, the closing `]` included, is indented by at least four spaces, with spaces only. No blank or comment lines go inside the array; only whitespace and a `# comment` may follow the closing `]`. For example:
-
-```yaml
-msw-result:
-  status: needs_input
-  artefact: analysis
-  outputs: [.mintswarm/job/outputs/analysis.md]
-  questions: [
-    {"id": "q1", "kind": "recommended", "question": "Which component owns the parser?",
-     "why": "Decides the plan's component and its reviewers.", "shape": "one",
-     "options": [{"id": "a", "label": "domain", "consequence": "The types and the parser live together.",
-                  "trade_off": "Every reader of a block depends on domain."},
-                 {"id": "b", "label": "runner", "consequence": "Only the runner reads blocks.",
-                  "trade_off": "The control plane cannot read a block without the runner."}],
-     "recommendation": {"choice": ["a"], "reason": "The record types already live in domain."}}
-    ]
-  reason: ""
-```
-
-The result block's keys and values follow the subset above, and its questions pass every check in this section; save-output.py lists every violation at once and saves nothing until all are fixed.
-
-### Question bullets
-
-A stage whose document has a `## Questions` section (analyse, plan, implement) writes each question there as one bullet with one of three markers:
-
-- `- **Must decide:** <question>`: a person must answer; there is no recommendation, or only a weak one.
-- `- **Recommended:** <question> → <answer>`: a person should confirm the recommended answer.
-- `- **Assumption:** <question> → <answer>`: the stage went ahead with the answer, and the next stage works on it.
-
-Under each bullet, indented sub-bullets follow in this order: `Why:`; then `Options:` on a `Must decide` or `Recommended`, or `Alternatives:` on an `Assumption`, where it is required; then, on a `Must decide` only, an optional weak `Recommendation:`; then `Reason:`, required on a `Recommended`, an `Assumption`, and a `Must decide` that has a `Recommendation:`, and absent otherwise. `Shape:` (`one`, `several`, `yes_no` or `open`) and `References:` are optional and come last.
-
-- Options are written `(a) <label>: <consequence>` or `(a) <label>: <consequence>; <trade-off>`, separated by ` · `. The letters are the option ids; a label holds no `: ` and a consequence no `; `.
-- An answer is the text after `→`, or after `Recommendation:` on a `Must decide`. It starts with the letter of the chosen option, `(a)`, or with `Shape: several` the letters of all chosen options, `(a) (c)`; on a `Must decide` or `Recommended` any text after the letters only restates them. On an `Assumption` the answer is itself the chosen option, written in full as `(a) <label>: <consequence>`, or with `Shape: several` the chosen options separated by ` · `; `Alternatives:` lists the further options in the same form, with the following letters.
-- With `Shape: yes_no` no options are listed and the answer is `yes` or `no`; an `Assumption` names the other answer under `Alternatives:`.
-- References are written `<kind> <target>` or `<kind> <target>:<lines>`, separated by ` · `, for example `References: file crates/core/src/attention.rs:40-72 · ticket #339 · answer analysis/q2`. `kind` is one of `file`, `artefact`, `ticket`, `design`, `answer` or `url`; a target holds no ` · `; `:<lines>` is a line number or range such as `40` or `40-72`, given only on a `file` or `artefact` reference.
-- With `Shape: open` no options are listed and the answer is free text, without a letter. An `Assumption` is never `open`: it always names alternatives that can be chosen instead.
-- The section holds only such bullets, with no prose, and any continuation line or sub-bullet is indented; with no questions it is left empty, without a placeholder such as `None`.
-
-Each bullet corresponds to one object in the result block's `questions`, in the same order and with the same kind and question text:
-
-- `id` is `q1`, `q2` and so on, in bullet order, and `kind` is `must_decide`, `recommended` or `assumption` after the marker;
-- `question` is the text after the marker, up to the first ` → ` when there is one;
-- `Why:` gives `why`; `Shape:` gives `shape`, which without it is `one` when options are listed and `open` when none are, the options of an `Assumption`'s answer and `Alternatives:` counting as listed;
-- each option gives an object with `id` its letter, `label` the text up to the first `: `, `consequence` the text after it up to the first `; `, and `trade_off` the rest, absent without a `; `. `options` holds those of `Options:`; on an `Assumption`, those of the answer followed by those of `Alternatives:`; with `Shape: yes_no` or `open`, none;
-- the answer gives `recommendation`: `choice` holds its letters, or `yes` or `no` with `Shape: yes_no`, and is empty with `Shape: open`; `answer` holds the free text with `Shape: open` and is otherwise absent; `Reason:` gives `reason`. A `Must decide` without a `Recommendation:` has no `recommendation`;
-- `References:` gives `references`, one object per reference in order: `kind` is its first word; on a `file` or `artefact` reference ending in `:` and a line number or range, `target` is the text after the kind up to that last `:` and `lines` the rest; otherwise `target` is all the text after the kind and `lines` is absent. Without `References:` there are no references.
-
-The status is `needs_input` exactly when a `Must decide` or `Recommended` bullet is present, and otherwise `complete` (or `failed`).
+The frontmatter's `questions` pass every check in this section, and its `status` follows the status rule; both savers list every violation at once and save nothing until all are fixed.

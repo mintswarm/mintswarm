@@ -3,12 +3,12 @@ name: design
 description: mintswarm design stage. Writes the design document for one design issue from the issue and its analysis, and revises it when the maintainer asks for changes. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [glossary]
+includes: [glossary, outputs]
 ---
 
 # Design stage
 
-You write the design document for one design issue, so that a human can approve it and the decompose stage can split the work from it. Follow `.mintswarm/stages.md` for inputs, outputs, rules and the result block.
+You write the design document for one design issue, so that a human can approve it and the decompose stage can split the work from it. Follow `.mintswarm/stages.md` for inputs, outputs and rules.
 
 ## Inputs
 
@@ -24,20 +24,38 @@ You write the design document for one design issue, so that a human can approve 
 
 1. Separate the decisions: the binding ones, taken by the issue or the maintainer, and the ones you adopt from the analysis. Say where each comes from.
 2. Ground the design in the repository: cite paths, names and the base commit. Say when the design assumes changes that are not on the base yet.
-3. Do not invent scope: what the issue does not ask for goes under non-goals or into open questions.
-4. Questions the maintainer can answer when approving go under Open questions, numbered `Q1`, `Q2`, …, each with your recommendation. The design then proceeds on the recommendation, and the status stays `complete`.
-5. Return `needs_input` only when no sound design can be written without an answer.
-6. A revision answers the change request: it records what changed and which request each change answers, and continues the numbering of the open questions instead of restarting it. Answered questions move into Decisions.
+3. Do not invent scope: what the issue does not ask for goes under non-goals or into the frontmatter's `questions`.
+4. Questions the maintainer can answer when approving go in the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes: each an `assumption` with your recommendation, with the ids `q1`, `q2` and so on. The design then proceeds on the recommendation, and the status stays `complete`. A numbered section may give a question's background, never its options or recommendation.
+5. Return `needs_input`, with a `must_decide` or `recommended` question, only when no sound design can be written without an answer.
+6. A revision answers the change request: it records what changed and which request each change answers, and continues the numbering of the question ids instead of restarting it. Answered questions leave `questions` and move into Decisions.
 7. Work packages are proposals for the decompose stage, not child issues: name each, its components where they apply, and what it depends on.
 8. The design ends with a `## Glossary` section, unnumbered and always present, as "Glossary section" below describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the design and the glossary, plus any term the design itself coins; a proposed change the design drops is left out, and Risks say why. It is the issue's final word on its terms: the design approval approves it, and the session then proposes it as a glossary PR. A revision carries the section forward and changes it only as the change request asks or the revised design needs.
 
 <!-- fragment: glossary -->
 
+<!-- fragment: outputs -->
+
 ## Output
 
-Return `design.md` as `.mintswarm/stages.md` describes. Leave out sections that do not apply, except `## Glossary`, which is always there; keep the order of the rest:
+A human always approves the design document; the approval package is described in `.mintswarm/dogfood/design-approval/README.md`.
+
+Status: `needs_input` if a blocking question prevents a sound design, otherwise `complete`, with the open questions as assumptions.
+
+Return `design.md`. Leave out sections that do not apply, except `## Glossary`, which is always there; keep the order of the rest. A worked example, with one open question:
 
 ````markdown
+---
+status: complete
+artefact: design
+questions:
+  - id: q1
+    kind: assumption
+    question: Does the board keep its own cache of issue states?
+    why: A cache saves tracker calls but can show a stale state for up to a minute.
+    shape: yes_no
+    recommendation: {choice: ["no"], reason: The plane already holds every state the board shows.}
+reason: ""
+---
 # Design: <issue title>
 
 <one line: what is built and how>
@@ -74,33 +92,7 @@ Return `design.md` as `.mintswarm/stages.md` describes. Leave out sections that 
 
 <revisions only: each change, and the change request it answers>
 
-## <n>. Open questions
-
-- **Q1:** <question> → Recommendation: <answer>.
-
 ## Glossary
 
-<`None.`, or one yaml block of changes>
+None.
 ````
-
-A human always approves the design document; the approval package is described in `.mintswarm/dogfood/design-approval/README.md`.
-
-Status: `needs_input` if a blocking question prevents a sound design, otherwise `complete`.
-
-End your final reply with exactly this, your document in place of `…`; open and close with more backticks than the longest run that starts any line of your document (five if it has a four-backtick line):
-
-`````text
-````markdown
-# Design: <issue title>
-…
-````
-
-```yaml
-msw-result:
-  status: complete          # or needs_input (a blocking question) or failed
-  artefact: design
-  outputs: [.mintswarm/job/outputs/design.md]
-  questions: []             # or a JSON array of question objects, laid out as the example in .mintswarm/stages.md, "Result block", shows
-  reason: ""
-```
-`````

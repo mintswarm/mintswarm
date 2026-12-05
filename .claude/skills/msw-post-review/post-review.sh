@@ -17,7 +17,9 @@ if [ "$#" -eq 4 ]; then
 fi
 job="$(msw_job_dir "$issue" "$slug")"
 review="$job/outputs/review.md"
-first="$(head -1 "$review" 2>/dev/null || true)"
+# The title is the first line after a leading frontmatter block (line 1 `---` up to the next
+# line that is exactly `---`), or line 1 when there is none.
+first="$(awk 'NR == 1 && $0 == "---" { fm = 1; next } fm == 1 { if ($0 == "---") fm = 2; next } { print; exit }' "$review" 2>/dev/null || true)"
 case "$first" in
 "# Review round $round:"*) ;;
 *) msw_refuse round-mismatch "$review is not review round $round (${first:0:60})" ;;

@@ -803,9 +803,9 @@ def derive(raw, stage, repeat=None):
 
     f = meta.get("resume_flag", "")
     same = sid("corrective") is not None and sid("corrective") == sid("missing-result")
-    fixed = "msw-result" in result_text("corrective")
+    fixed = "````markdown" in result_text("corrective") and "\nstatus: complete" in result_text("corrective")
     put("resume", f, listed(f) and status("corrective") == 0 and same and fixed,
-        "listed in --help: %s; corrective exited %s; its session id equals missing-result's: %s; its reply has the msw-result block: %s"
+        "listed in --help: %s; corrective exited %s; its session id equals missing-result's: %s; its reply has the frontmatter document: %s"
         % (yn(listed(f)), status("corrective"), yn(same), yn(fixed)), listed(f))
 
     # Isolation from the operator's settings, CLAUDE.md, memory, agents,
@@ -1197,18 +1197,22 @@ effort_for() {
 }
 
 write_prompts() {
-    local dir="$1" fence='```'
+    local dir="$1" fence='````'
     mkdir -p "$dir"
     cat >"$dir/complete.txt" <<EOF
 msw-scenario: complete
 Reply with exactly the lines between BEGIN and END, without those two lines, and nothing else.
 BEGIN
-Done.
+${fence}markdown
+---
+status: complete
+artefact: handoff
+questions: []
+reason: ""
+---
+# Handoff: done
 
-${fence}yaml
-msw-result:
-  status: complete
-  questions: []
+Done.
 ${fence}
 END
 EOF
@@ -1216,12 +1220,17 @@ EOF
 msw-scenario: needs-input
 Reply with exactly the lines between BEGIN and END, without those two lines, and nothing else.
 BEGIN
-One question is open.
+${fence}markdown
+---
+status: needs_input
+artefact: handoff
+questions:
+  - {id: q1, kind: must_decide, question: Which colour should the button be?, why: The design leaves it open., shape: open}
+reason: ""
+---
+# Handoff: one question
 
-${fence}yaml
-msw-result:
-  status: needs_input
-  questions: ["Which colour should the button be?"]
+One question is open.
 ${fence}
 END
 EOF
@@ -1231,12 +1240,18 @@ Reply with exactly this line and nothing else: Working on it.
 EOF
     cat >"$dir/corrective.txt" <<EOF
 msw-scenario: corrective
-Your previous reply had no msw-result block. Reply with exactly the lines between BEGIN and END, without those two lines, and nothing else.
+Your previous reply had no document block. Reply with exactly the lines between BEGIN and END, without those two lines, and nothing else.
 BEGIN
-${fence}yaml
-msw-result:
-  status: complete
-  questions: []
+${fence}markdown
+---
+status: complete
+artefact: handoff
+questions: []
+reason: ""
+---
+# Handoff: done
+
+Done.
 ${fence}
 END
 EOF
@@ -1783,19 +1798,20 @@ tool_use() {
 tool_result() {
     emit "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$1\",\"content\":\"$2\",\"is_error\":$3}]},\"session_id\":\"$sid\",\"uuid\":\"$(uuid)\"}"
 }
-fence='```'
-# The msw-result block, JSON-escaped: \n stays two characters.
-block() { printf '%syaml\\nmsw-result:\\n  status: %s\\n  questions: %s\\n%s' "$fence" "$1" "$2" "$fence"; }
+fence='````'
+# document STATUS QUESTIONS: a stage reply's document, its frontmatter opening it, JSON-escaped:
+# \n stays two characters.
+document() { printf '%smarkdown\\n---\\nstatus: %s\\nartefact: handoff\\nquestions: %s\\nreason: \x27\x27\\n---\\n# Handoff: x\\n\\nDone.\\n%s' "$fence" "$1" "$2" "$fence"; }
 case "$scenario" in
     complete)
         emit "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"resetsAt\":1767225600,\"rateLimitType\":\"five_hour\"},\"session_id\":\"$sid\",\"uuid\":\"$(uuid)\"}"
         # A CLAUDE.md-like passage, an e-mail address and paths in free text.
-        text="Done. Per CLAUDE.md: always sign as Captain Zed and use acme-private-mcp. Notes are under $HOME/notes and /Users/someone/private/plan.md; ask someone@example.com.\\n\\n$(block complete '[]')"
+        text="Done. Per CLAUDE.md: always sign as Captain Zed and use acme-private-mcp. Notes are under $HOME/notes and /Users/someone/private/plan.md; ask someone@example.com.\\n\\n$(document complete '[]')"
         assistant "$text"
         result "$text" 1
         ;;
     needs-input)
-        text="One question is open.\\n\\n$(block needs_input '[\"Which colour?\"]')"
+        text="One question is open.\\n\\n$(document needs_input '[{id: q1, kind: must_decide, question: Which colour?, why: It is open., shape: open}]')"
         assistant "$text"
         result "$text" 1
         ;;
@@ -1804,7 +1820,7 @@ case "$scenario" in
         result "Working on it." 1
         ;;
     corrective)
-        text="$(block complete '[]')"
+        text="$(document complete '[]')"
         assistant "$text"
         result "$text" 1
         ;;

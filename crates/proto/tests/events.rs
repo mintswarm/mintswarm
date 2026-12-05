@@ -667,8 +667,8 @@ fn timestamp_is_rfc3339() {
 }
 
 #[test]
-fn result_block_fixtures_round_trip() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/result-blocks");
+fn stage_result_fixtures_round_trip() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stage-results");
     let mut read = 0;
     for entry in std::fs::read_dir(&dir).expect("fixtures directory") {
         let path = entry.expect("directory entry").path();

@@ -28,7 +28,8 @@ and must be titled `# Review round N:`, and .mintswarm/job/outputs/address.md
 when it exists and is titled `# Address round N:` (address round N answers
 review round N's findings). An address document with any other title is
 refused, unless --no-address is given, which ignores the file; the final
-review round has no address and is kept with --no-address.
+review round has no address and is kept with --no-address. A document's
+title is its first line after a leading frontmatter block, or line 1.
 
 Where rounds are kept. DIR is the job's runner state, outside every
 repository; the session passes
@@ -525,12 +526,29 @@ def is_file(path: Path) -> bool:
     return path.is_file()
 
 
+def after_frontmatter(text: str) -> str:
+    """The text after a leading frontmatter block, or all of it: line 1 is exactly `---` and the
+    block ends at the next line that is exactly `---`."""
+    if not text.startswith("---\n"):
+        return text
+    offset = 4
+    while True:
+        end = text.find("\n", offset)
+        line = text[offset:] if end < 0 else text[offset:end]
+        if line == "---":
+            return "" if end < 0 else text[end + 1 :]
+        if end < 0:
+            return text
+        offset = end + 1
+
+
 def title(data: bytes, path: Path) -> str:
+    """The document's title: the first line after a leading frontmatter block, or line 1."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise InputError(f"{path} is not UTF-8: {exc}") from exc
-    return text.split("\n", 1)[0]
+    return after_frontmatter(text).split("\n", 1)[0]
 
 
 def gates_files() -> list:

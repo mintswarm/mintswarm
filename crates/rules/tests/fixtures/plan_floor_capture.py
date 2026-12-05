@@ -3,6 +3,9 @@
 
 Usage: plan_floor_capture.py OUT
 
+MSW_RUST_BIN must name a built mintswarm-runner: floor.py reads frontmatter through its
+`tool frontmatter show`.
+
 Loads `.mintswarm/dogfood/plan-approval/selftest.py` and `floor.py` from their paths, without running
 their `main`, builds the self-test's sandbox and commits in a temporary directory outside the
 repository, and runs the check groups that exercise the pure floor: GROUPS below. Every run of
@@ -48,7 +51,7 @@ ROOT = Path(__file__).resolve().parents[4]
 PLAN_APPROVAL = ROOT / ".mintswarm" / "dogfood" / "plan-approval"
 CONFIG = ".mintswarm/config.yaml"
 DOCUMENTS = (("issue_document", "issue_document"), ("analysis", "analysis"), ("screen", "screen"))
-# The pure-floor check groups, in the self-test's order; the last two run inside check_blocking_questions.
+# The pure-floor check groups, in the self-test's order.
 GROUPS = (
     "check_clean_base",
     "check_single_rules",
@@ -58,8 +61,6 @@ GROUPS = (
     "check_unusable_footprints",
     "check_historic",
     "check_blocking_questions",
-    "check_question_markers",
-    "check_question_records",
     "check_acceptance_criteria",
     "check_first_of_kind",
     "check_unusable_input",

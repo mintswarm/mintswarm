@@ -3,11 +3,12 @@ name: review
 description: mintswarm review stage. Independently reviews one implementation issue's change from the issue, its acceptance criteria and the diff — never the implementer's reasoning — and returns structured findings. Read-only.
 capabilities: [read, search, shell]
 tier: strong
+includes: [outputs]
 ---
 
 # Review stage
 
-You review a change you did not write. You see what was asked and what was changed, not how the implementer reasoned. Follow `.mintswarm/stages.md` for the rules and the result block.
+You review a change you did not write. You see what was asked and what was changed, not how the implementer reasoned. Follow `.mintswarm/stages.md` for the rules and the output.
 
 ## Inputs
 
@@ -68,11 +69,23 @@ Severities rank blocker, major, minor, nit.
 - Each round's `findings` list exactly the findings still open: findings re-raised because their fix is missing or does not hold, disputes whose reasoning does not hold, and new ones. Fixed findings and accepted disputes are dropped.
 - The verdict is `changes_required` while the list holds a finding at or above the setting, and `pass` otherwise.
 
+<!-- fragment: outputs -->
+
 ## Output
 
-Return `review.md` as `.mintswarm/stages.md` describes:
+Include `## Dependencies` only when `packages.json` is present, with one row per judged package and a Verdict of `accept` or `reject`.
+
+Status: `complete` in either verdict; `failed` only if you could not review (for example, the diff is missing).
+
+Return `review.md`. Its title is the first line after the frontmatter. A worked example:
 
 ````markdown
+---
+status: complete
+artefact: review
+questions: []
+reason: ""
+---
 # Review round <n>: <issue title>
 
 <one line: verdict and counts by severity>
@@ -100,25 +113,3 @@ findings:
 ## Verdict
 pass | changes_required
 ````
-
-Include `## Dependencies` only when `packages.json` is present, with one row per judged package and a Verdict of `accept` or `reject`.
-
-Status: `complete` in either verdict; `failed` only if you could not review (for example, the diff is missing).
-
-End your final reply with exactly this, your document in place of `…`; open and close with more backticks than the longest run that starts any line of your document (five if it has a four-backtick line):
-
-`````text
-````markdown
-# Review round <n>: <issue title>
-…
-````
-
-```yaml
-msw-result:
-  status: complete          # in either verdict; failed only if you could not review
-  artefact: review
-  outputs: [.mintswarm/job/outputs/review.md]
-  questions: []             # or a JSON array of question objects, laid out as the example in .mintswarm/stages.md, "Result block", shows
-  reason: ""
-```
-`````

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # save-output.sh analysis|plan|design|decomposition ISSUE SLUG DOCUMENT [--round N] : saves a stage's
 #   document into the job and lays it out for the next stage. DOCUMENT is a saved stage document
-#   (first byte `#`) or a harness transcript, saved with tool save-output --round N.
+#   (first bytes `#`, or `---` and LF) or a harness transcript, saved with tool save-output --round N.
 #   analysis: publishes `Analysis`, writes the short title, sets the Pipeline state to Planning.
 #   plan: runs the dependency screen and the plan floor once (kept as floor-run1.json), sets planning.
 # Refuses document-invalid, no-job-dir.

@@ -248,12 +248,7 @@ fn limit_lines_reads_production_lines_without_a_non_production_path() {
     let runs = runs();
     let clean = runs
         .iter()
-        .find(|run| {
-            run.exit == 0
-                && run.bundle.components == ["docs"]
-                && run.bundle.plan_record.is_none()
-                && run.bundle.analysis_record.is_none()
-        })
+        .find(|run| run.exit == 0 && run.bundle.components == ["docs"])
         .expect("a captured clean docs run");
     assert_eq!(
         reasons(&with_lines(&clean.bundle, 2000, 500), "limit-lines"),
