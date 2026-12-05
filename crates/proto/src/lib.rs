@@ -1,7 +1,8 @@
 //! Rust code generated from the protos under `api/proto/`: the shared
 //! `Secret`, the runner protocol, the job vocabulary, the watch protocol and
 //! the authentication contract; and the hand-written job rules in [`job`]: the
-//! pipeline table, its planner and its counters.
+//! pipeline table, its planner and its counters, the queue model, the assigner
+//! pass's rules and the kind projection.
 //!
 //! It also generates the eight vendored OTLP packages under `api/proto/opentelemetry/`:
 //! `opentelemetry.proto.{common,resource,trace,logs,metrics}.v1` and
@@ -13,10 +14,6 @@
 //! is committed. The messages carry prost's binary encoding; their proto3 JSON
 //! mapping goes through [`json`]. The well-known types, such as
 //! `google.protobuf.Timestamp`, are at [`prost_types`].
-//!
-//! Beside the generated code, the hand-written [`job`] module holds the job
-//! queue's model, the assigner pass's rules and the kind projection, next to
-//! the generated `job::v1` vocabulary.
 
 /// The well-known types, such as `Timestamp` and `Duration`, that the
 /// generated messages use: `prost-reflect`'s re-export of `prost-types`, so
