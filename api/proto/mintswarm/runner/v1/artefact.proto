@@ -47,7 +47,7 @@ enum ArtefactKind {
   // The analysis of an issue.
   ARTEFACT_KIND_ANALYSIS = 1 [
     (artefact_class) = ARTEFACT_CLASS_APPROVABLE,
-    (artefact_data) = "mintswarm.runner.v1.RelatedData"
+    (artefact_data) = "mintswarm.runner.v1.AnalysisData"
   ];
   // A design.
   ARTEFACT_KIND_DESIGN = 2 [
@@ -154,11 +154,65 @@ message RelatedItem {
   string evidence = 3;
 }
 
-// The data keys of an analysis, a design or a plan's frontmatter: the
-// related list.
+// The data keys of a design or a plan's frontmatter: the related list.
 message RelatedData {
   // The tracker items the work relates to, in the order it lists them.
   repeated RelatedItem related = 1;
+}
+
+// Why an analysis proposes to split its issue into children.
+enum SplitReason {
+  // Not set; never written.
+  SPLIT_REASON_UNSPECIFIED = 0;
+  // Independent changes in different components.
+  SPLIT_REASON_COMPONENTS = 1;
+  // Another reason, which the finding states.
+  SPLIT_REASON_OTHER = 2;
+  // No split is proposed.
+  SPLIT_REASON_NONE = 3;
+}
+
+// Whether an analysis proposes to split its issue into children. The domain
+// reader alone refuses a proposed split whose reason is `none` or whose
+// finding is blank.
+message AnalysisSplit {
+  // Whether a split is proposed; it counts only for an implementation issue.
+  bool proposed = 1;
+  // Why the split is proposed, or `none` when it is not.
+  SplitReason reason = 2;
+  // The components the split spans.
+  repeated string components = 3;
+  // The finding that calls for the split, on one line; empty when no split is
+  // proposed.
+  string finding = 4;
+}
+
+// The judged size of a piece of work, with its reasons.
+message SizeJudgement {
+  // The size: one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` and `4XL`, as
+  // written. The schema reads it as a string; the domain reader refuses any
+  // other value.
+  string value = 1;
+  // The reasons, each on one line. The domain reader alone refuses fewer than
+  // one, more than three or a blank one.
+  repeated string reasons = 2;
+}
+
+// The data keys of an analysis's frontmatter. The schema cannot require
+// `split`, `size` or `short_title`; the domain reader refuses a reply that is
+// not `failed` without any of them, and a `failed` reply may leave them out.
+message AnalysisData {
+  // The tracker items the work relates to: `RelatedData`'s field, embedded
+  // beside the analysis's own keys.
+  repeated RelatedItem related = 1;
+  // Whether the issue should be split into children.
+  AnalysisSplit split = 2;
+  // The judged size of the work the issue covers.
+  SizeJudgement size = 3;
+  // The item's short name: two or three words of ASCII letters and digits,
+  // separated by single spaces, at most 24 characters. The domain reader alone
+  // checks this shape.
+  optional string short_title = 4;
 }
 
 // One doubt an assessment envelope raises: something the judge could not

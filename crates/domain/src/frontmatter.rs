@@ -4,9 +4,11 @@
 //! The header is the proto `StageResult` without the two fields the saver fills, `outputs` and
 //! `round`: [`Header`]. A kind's data keys are the fields of the message its `artefact_data`
 //! option names, [`ArtefactKind::data_message`]; a kind without that option has the header keys
-//! only, read here with [`NoData`]. An analysis, a design and a plan share one data type,
-//! [`RelatedData`], read into [`KindFrontmatter::Related`]; [`KindFrontmatter::related`] gives
-//! the related list of those and of a decomposition. A kind whose
+//! only, read here with [`NoData`]. A design and a plan share one data type, [`RelatedData`], read
+//! into [`KindFrontmatter::Related`]; an analysis reads [`AnalysisData`], its related list beside
+//! its split, size and short title, into [`KindFrontmatter::Analysis`];
+//! [`KindFrontmatter::related`] gives the related list of those and of a decomposition. A kind
+//! whose
 //! [`ArtefactKind::has_frontmatter`] is false has no frontmatter.
 //! `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema per kind under
 //! `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a kind's
@@ -25,6 +27,7 @@ use serde::de::{self, DeserializeOwned, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::analysis::AnalysisData;
 use crate::artefact::ArtefactKind;
 use crate::assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 use crate::decomposition::DecompositionData;
@@ -197,7 +200,9 @@ impl<D: DeserializeOwned> Frontmatter<D> {
 pub enum KindFrontmatter {
     /// A kind with the header keys only.
     Plain(Frontmatter<NoData>),
-    /// An analysis, a design or a plan, with its related list.
+    /// An analysis, with its related list, split, size and short title.
+    Analysis(Frontmatter<AnalysisData>),
+    /// A design or a plan, with its related list.
     Related(Frontmatter<RelatedData>),
     /// A decomposition, with its children and its related list.
     Decomposition(Frontmatter<DecompositionData>),
@@ -212,6 +217,7 @@ impl KindFrontmatter {
     pub fn header(&self) -> &Header {
         match self {
             Self::Plain(frontmatter) => &frontmatter.header,
+            Self::Analysis(frontmatter) => &frontmatter.header,
             Self::Related(frontmatter) => &frontmatter.header,
             Self::Decomposition(frontmatter) => &frontmatter.header,
             Self::Assessment(frontmatter) => &frontmatter.header,
@@ -224,7 +230,7 @@ impl KindFrontmatter {
         match self {
             Self::Assessment(frontmatter) => frontmatter.data.envelope.as_ref(),
             Self::Landing(frontmatter) => frontmatter.data.envelope.as_ref(),
-            Self::Plain(_) | Self::Related(_) | Self::Decomposition(_) => None,
+            Self::Plain(_) | Self::Analysis(_) | Self::Related(_) | Self::Decomposition(_) => None,
         }
     }
 
@@ -232,9 +238,18 @@ impl KindFrontmatter {
     /// is absent or `null`; `None` for a kind that carries no related list.
     pub fn related(&self) -> Option<&[RelatedItem]> {
         match self {
+            Self::Analysis(frontmatter) => Some(&frontmatter.data.related),
             Self::Related(frontmatter) => Some(&frontmatter.data.related),
             Self::Decomposition(frontmatter) => Some(&frontmatter.data.related),
             Self::Plain(_) | Self::Assessment(_) | Self::Landing(_) => None,
+        }
+    }
+
+    /// The data of an analysis; `None` for any other kind.
+    pub fn analysis(&self) -> Option<&AnalysisData> {
+        match self {
+            Self::Analysis(frontmatter) => Some(&frontmatter.data),
+            _ => None,
         }
     }
 }
@@ -245,13 +260,19 @@ impl KindFrontmatter {
 ///
 /// [`FrontmatterError::NoDataType`] for a kind whose [`ArtefactKind::data_message`] is set but
 /// that no arm here reads, [`FrontmatterError::Data`] for a `complete` assessment or landing
-/// document without an envelope, and otherwise what [`Frontmatter::from_value`] refuses, such as
+/// document without an envelope and for analysis data that [`AnalysisData::problem`] refuses, and
+/// otherwise what [`Frontmatter::from_value`] refuses, such as
 /// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter.
 pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, FrontmatterError> {
     match kind {
         // Each family child adds an arm here for the kind whose data type it adds, beside a
         // `KindFrontmatter` variant holding `Frontmatter<ThatData>`.
-        ArtefactKind::Analysis | ArtefactKind::Design | ArtefactKind::Plan => {
+        ArtefactKind::Analysis => {
+            let read: Frontmatter<AnalysisData> = Frontmatter::from_value(kind, value)?;
+            analysis_checks(&read)?;
+            Ok(KindFrontmatter::Analysis(read))
+        }
+        ArtefactKind::Design | ArtefactKind::Plan => {
             Frontmatter::from_value(kind, value).map(KindFrontmatter::Related)
         }
         ArtefactKind::Decomposition => {
@@ -269,6 +290,17 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
         }
         _ if kind.data_message().is_some() => Err(FrontmatterError::NoDataType { kind }),
         _ => Frontmatter::from_value(kind, value).map(KindFrontmatter::Plain),
+    }
+}
+
+/// Refuses what the analysis schema cannot: [`AnalysisData::problem`] for the reply's status.
+fn analysis_checks(read: &Frontmatter<AnalysisData>) -> Result<(), FrontmatterError> {
+    match read
+        .data
+        .problem(read.header.status == OutcomeStatus::Failed)
+    {
+        Some(problem) => Err(FrontmatterError::Data(problem)),
+        None => Ok(()),
     }
 }
 
@@ -402,10 +434,12 @@ mod tests {
     use super::{
         Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_kind, struct_fields,
     };
+    use crate::analysis::SplitReason;
     use crate::artefact::ArtefactKind;
     use crate::decomposition::ChildKind;
     use crate::records::{Band, Doubt};
     use crate::related::{RelatedItem, Relation};
+    use crate::scale::Size;
     use crate::work::OutcomeStatus;
 
     fn minimal() -> Value {
@@ -637,11 +671,21 @@ mod tests {
         assert_eq!(struct_fields::<String>(), None);
     }
 
-    /// The minimal sample for `kind`, with one child for a decomposition and an envelope for an
-    /// assessment or a landing document.
+    /// The minimal sample for `kind`, with one child for a decomposition, an envelope for an
+    /// assessment or a landing document, and a split, a size and a short title for an analysis.
     fn minimal_of(kind: ArtefactKind) -> Value {
         let mut value = minimal();
         value["artefact"] = json!(kind.as_str());
+        if kind == ArtefactKind::Analysis {
+            value["split"] = json!({
+                "proposed": false,
+                "reason": "none",
+                "components": ["domain"],
+                "finding": ""
+            });
+            value["size"] = json!({ "value": "M", "reasons": ["One reader moves."] });
+            value["short_title"] = json!("Command line");
+        }
         if kind == ArtefactKind::Decomposition {
             value["children"] = json!([{ "key": "a", "kind": "implementation", "title": "A" }]);
         }
@@ -684,7 +728,14 @@ mod tests {
                         matches!(frontmatter, KindFrontmatter::Landing(_)),
                         "{kind:?}"
                     );
-                } else if RELATED[..3].contains(&kind) {
+                } else if kind == ArtefactKind::Analysis {
+                    assert!(
+                        matches!(&frontmatter, KindFrontmatter::Analysis(read)
+                            if read.data.related.is_empty()
+                                && read.data.short_title.as_deref() == Some("Command line")),
+                        "{kind:?}"
+                    );
+                } else if RELATED[1..3].contains(&kind) {
                     assert!(
                         matches!(&frontmatter, KindFrontmatter::Related(read)
                             if read.data.related.is_empty()),
@@ -1012,6 +1063,165 @@ mod tests {
                 }),
                 "{kind:?}"
             );
+        }
+    }
+
+    /// Reads the minimal analysis after `change`.
+    fn analysis(change: impl FnOnce(&mut Value)) -> Result<KindFrontmatter, FrontmatterError> {
+        let mut value = minimal_of(ArtefactKind::Analysis);
+        change(&mut value);
+        read_kind(ArtefactKind::Analysis, value)
+    }
+
+    #[test]
+    fn an_analysis_reads_its_split_size_and_short_title() {
+        let read = analysis(|value| {
+            value["split"] = json!({
+                "proposed": true,
+                "reason": "components",
+                "components": ["domain", "web"],
+                "finding": "Two independent changes."
+            });
+            value["size"]["value"] = json!("2XL");
+        })
+        .expect("the analysis reads");
+        let data = read.analysis().expect("analysis data");
+        let split = data.split.as_ref().expect("a split");
+        assert!(split.proposed);
+        assert_eq!(split.reason, SplitReason::Components);
+        assert_eq!(split.components, ["domain", "web"]);
+        assert_eq!(split.finding, "Two independent changes.");
+        let size = data.size.as_ref().expect("a size");
+        assert_eq!(size.value, Size::Xxl);
+        assert_eq!(size.reasons, ["One reader moves."]);
+        assert_eq!(data.short_title.as_deref(), Some("Command line"));
+        assert_eq!(read.related(), Some(&[][..]));
+    }
+
+    #[test]
+    fn a_complete_or_needs_input_analysis_without_a_key_is_refused() {
+        for status in ["complete", "needs_input"] {
+            for key in ["split", "size", "short_title"] {
+                let missing = analysis(|value| {
+                    value["status"] = json!(status);
+                    value.as_object_mut().expect("an object").remove(key);
+                });
+                assert!(
+                    matches!(missing, Err(FrontmatterError::Data(_))),
+                    "{status} {key}: {missing:?}"
+                );
+                let null = analysis(|value| {
+                    value["status"] = json!(status);
+                    value[key] = Value::Null;
+                });
+                assert!(
+                    matches!(null, Err(FrontmatterError::Data(_))),
+                    "{status} {key}: {null:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_analysis_without_the_keys_reads() {
+        let read = analysis(|value| {
+            value["status"] = json!("failed");
+            value["reason"] = json!("An input is missing.");
+            let object = value.as_object_mut().expect("an object");
+            for key in ["split", "size", "short_title"] {
+                object.remove(key);
+            }
+        })
+        .expect("a failed analysis reads without the keys");
+        let data = read.analysis().expect("analysis data");
+        assert!(data.split.is_none() && data.size.is_none() && data.short_title.is_none());
+    }
+
+    #[test]
+    fn absent_or_null_split_components_read_as_empty() {
+        let absent = analysis(|value| {
+            value["split"]
+                .as_object_mut()
+                .expect("an object")
+                .remove("components");
+        })
+        .expect("absent components read");
+        let null = analysis(|value| value["split"]["components"] = Value::Null)
+            .expect("null components read");
+        for read in [absent, null] {
+            let split = read
+                .analysis()
+                .and_then(|data| data.split.as_ref())
+                .expect("a split");
+            assert!(split.components.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_malformed_analysis_is_refused() {
+        let cases: [(&str, Mutation); 12] = [
+            ("a proposed split with reason none", |value| {
+                value["split"]["proposed"] = json!(true);
+                value["split"]["finding"] = json!("Two changes.");
+            }),
+            ("a proposed split with a blank finding", |value| {
+                value["split"]["proposed"] = json!(true);
+                value["split"]["reason"] = json!("other");
+            }),
+            ("an unknown split key", |value| {
+                value["split"]["extra"] = json!(1);
+            }),
+            ("an unknown reason", |value| {
+                value["split"]["reason"] = json!("size");
+            }),
+            ("a split without proposed", |value| {
+                value["split"]
+                    .as_object_mut()
+                    .expect("an object")
+                    .remove("proposed");
+            }),
+            ("a lower-case size", |value| {
+                value["size"]["value"] = json!("m");
+            }),
+            ("an unknown size", |value| {
+                value["size"]["value"] = json!("5XL");
+            }),
+            ("no size reasons", |value| {
+                value["size"]["reasons"] = json!([]);
+            }),
+            ("absent size reasons", |value| {
+                value["size"]
+                    .as_object_mut()
+                    .expect("an object")
+                    .remove("reasons");
+            }),
+            ("four size reasons", |value| {
+                value["size"]["reasons"] = json!(["a", "b", "c", "d"]);
+            }),
+            ("a blank size reason", |value| {
+                value["size"]["reasons"] = json!(["a", ""]);
+            }),
+            ("a one-word short title", |value| {
+                value["short_title"] = json!("Command");
+            }),
+        ];
+        for (name, mutate) in cases {
+            let read = analysis(mutate);
+            assert!(
+                matches!(read, Err(FrontmatterError::Data(_))),
+                "{name}: {read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_analysis_has_analysis_data() {
+        for kind in ArtefactKind::ALL {
+            if kind == ArtefactKind::Analysis || !kind.has_frontmatter() {
+                continue;
+            }
+            let read = read_kind(kind, minimal_of(kind)).expect("a minimal sample reads");
+            assert_eq!(read.analysis(), None, "{kind:?}");
         }
     }
 
