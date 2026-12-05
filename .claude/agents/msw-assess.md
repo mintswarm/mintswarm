@@ -159,7 +159,7 @@ Your final reply is your stage reply, as "Returning the output" in `.mintswarm/s
 
 The summary line and the envelope are what the runner reads:
 
-- Lines are split at LF (`\n`) only, as `.mintswarm/dogfood/save-output.py` splits a reply; no other character ends a line. Before any match below, trailing CR, space and tab characters are removed from each line.
+- Lines are split at LF (`\n`) only, as the savers split a reply; no other character ends a line. Before any match below, trailing CR, space and tab characters are removed from each line.
 - The first non-blank line after the frontmatter is the `# ` title. The next non-blank line is the summary: the confidence as a plain integer, then ` confidence: ` and the decisive reason, as in `88 confidence: …`. Its confidence equals the envelope's.
 - The document has exactly one line that is exactly three backticks followed by `json`, at column 0. It opens the envelope, which the next line of exactly three backticks closes.
 - The envelope is strict JSON: one object with exactly the keys `confidence`, `band`, `hard_triggers`, `reason` and `doubts`, in that order, with no duplicate keys, NaN or Infinity.
