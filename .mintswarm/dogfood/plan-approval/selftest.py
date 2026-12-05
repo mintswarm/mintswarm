@@ -1957,8 +1957,16 @@ def check_blocking_questions(r: Runner) -> None:
     )
     for label, document, reason in (
         ("no frontmatter", analysis_document(prose), "analysis: no result record and no frontmatter"),
-        ("an unclosed frontmatter", "---\nstatus: complete\n" + analysis_document(), "analysis: the frontmatter is not usable"),
-        ("a frontmatter that is a list", "---\n- a\n---\n" + analysis_document(), "analysis: the frontmatter is not usable"),
+        (
+            "an unclosed frontmatter",
+            "---\nstatus: complete\n" + analysis_document(),
+            "analysis: the frontmatter is not usable",
+        ),
+        (
+            "a frontmatter that is a list",
+            "---\n- a\n---\n" + analysis_document(),
+            "analysis: the frontmatter is not usable",
+        ),
         ("an empty frontmatter", "---\n---\n" + analysis_document(), "analysis: the frontmatter is not usable"),
         (
             "a question of an unknown kind",

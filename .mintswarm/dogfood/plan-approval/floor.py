@@ -1507,7 +1507,9 @@ def question_reasons(text: str, what: str, record=None) -> list:
             questions = frontmatter_questions(block)
         except RecordError:
             return [f"{what}: the frontmatter is not usable"]
-    return [f"{what}: blocking question ({kind}): {flat(question)}" for kind, question in questions if kind != "assumption"]
+    return [
+        f"{what}: blocking question ({kind}): {flat(question)}" for kind, question in questions if kind != "assumption"
+    ]
 
 
 def issue_criteria(text: str) -> list:

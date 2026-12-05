@@ -550,7 +550,9 @@ def keep_tests(sb: Sandbox) -> None:
     fronted = sb.runner_state / "jobs" / "fronted" / "rounds"
     files = {
         "review.md": write(sb.outputs / "review.md", FRONTMATTER_REVIEW + REVIEW_1.replace("round 1", "round 3", 1)),
-        "address.md": write(sb.outputs / "address.md", FRONTMATTER_ADDRESS + ADDRESS_1.replace("round 1", "round 3", 1)),
+        "address.md": write(
+            sb.outputs / "address.md", FRONTMATTER_ADDRESS + ADDRESS_1.replace("round 1", "round 3", 1)
+        ),
     }
     proc = keep(sb, "review", "3", rounds=fronted)
     T.check("keep: review and address titles after a frontmatter are kept", proc.returncode == 0, detail(proc))
