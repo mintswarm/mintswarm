@@ -3,7 +3,8 @@
 #   not a draft, posts the keeper's approval steer quoting the review time, runs land.py, then
 #   finish.sh for the job its head branch mintswarm/<issue>-<slug> names (Session procedure, step 13).
 #   land.py gets --issue and records pr_merged and the item root; its exit 3 (merged, a fact not
-#   recorded) counts as merged. Last, the maintainer's review as the landing's decision_taken.
+#   recorded) counts as merged. Last, the latest APPROVED review across every page of the PR's
+#   reviews as the landing's decision_taken.
 # land.sh --glossary PR : lands a green glossary PR with land.py --glossary and no steer (step 18).
 # Refuses factory-branch first; pr-not-approved; checks-not-green; fact-not-recorded after
 #   finish.sh when a fact was not recorded.
@@ -66,8 +67,22 @@ case "$land_exit" in
 *) msw_fail "land.py did not merge PR #$pr" ;;
 esac
 bash "$(msw_helper finish.sh)" "$issue" "$slug"
-review="$(msw_gh api --paginate --slurp "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" \
-    --jq '[.[][] | select(.state == "APPROVED")] | last | "\(.html_url) \(.submitted_at) \(.user.login)"')" || review=""
+# Every page of the reviews, slurped (gh refuses --slurp with --jq): the latest APPROVED one by submitted_at.
+if msw_gh api --paginate --slurp "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" >"$tmp/reviews.json"; then
+    review="$(python3 -I -c '
+import json, sys
+pages = json.load(open(sys.argv[1]))
+reviews = [r for page in pages for r in (page if isinstance(page, list) else [page])]
+approved = [r for r in reviews if isinstance(r, dict) and r.get("state") == "APPROVED"]
+if approved:
+    r = max(approved, key=lambda r: r.get("submitted_at") or "")
+    login = (r.get("user") or {}).get("login", "")
+    if login:
+        print(r.get("html_url", ""), r.get("submitted_at", ""), login)
+' "$tmp/reviews.json" 2>/dev/null)" || review=""
+else
+    review=""
+fi
 read -r review_url review_at reviewer <<<"$review" || true
 if [ -n "${reviewer:-}" ] && [ "$reviewer" != null ]; then
     msw_fact decision --issue "$issue" --kind landing_approval --stage landing --stage review --stage address \

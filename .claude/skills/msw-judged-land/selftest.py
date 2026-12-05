@@ -723,7 +723,17 @@ msw_tool() {
 }
 msw_gh() {
     case "$*" in
-    *pulls/*/reviews*) echo "https://example.invalid/review 2026-12-03T12:00:00Z owner" ;;
+    *pulls/*/reviews*)
+        # as gh: --slurp with --jq is a usage error; --slurp alone prints the pages as one array
+        case " $* " in
+        *" --slurp "*" --jq "* | *" --jq "*" --slurp "*)
+            echo "the \`--slurp\` option is not supported with \`--jq\` or \`--template\`" >&2
+            return 1
+            ;;
+        *" --slurp "*) cat "$MSW_STUB/reviews.json" ;;
+        *) msw_fail "unstubbed msw_gh $*" ;;
+        esac
+        ;;
     *headRefOid*) if [ -f "$MSW_STUB/head" ]; then cat "$MSW_STUB/head"; else printf '%040d\n' 5; fi ;;
     *headRefName*) echo mintswarm/1-x ;;
     *reviewDecision*) echo "APPROVED CLEAN draft=false" ;;
@@ -782,6 +792,9 @@ def stubbed(tmp: Path) -> tuple:
     git(repo, "update-ref", "refs/remotes/origin/feat/1-x", "HEAD")
     stub = tmp / "stub"
     stub.mkdir()
+    review = {"state": "APPROVED", "html_url": "https://example.invalid/review"}
+    review |= {"submitted_at": "2026-12-03T12:00:00Z", "user": {"login": "owner"}}
+    write(stub, "reviews.json", [[review]])
     return repo, job, stub
 
 
@@ -987,6 +1000,42 @@ def test_land_facts(tmp: Path):
             else:
                 ok = ok and done.returncode == 0
         check(f"land.sh with land.py {name}", ok,
+              f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+def review(state: str, number: int, at: str, login: str = "owner") -> dict:
+    return {"state": state, "html_url": f"https://example.invalid/review-{number}", "submitted_at": at,
+            "user": {"login": login}}  # fmt: skip
+
+
+def test_land_review_pages(tmp: Path):
+    """land.sh reads every page of the reviews and takes the latest APPROVED one, or records nothing."""
+    pages = [
+        [review("APPROVED", 1, "2026-12-02T09:00:00Z", "someone"), review("COMMENTED", 2, "2026-12-02T10:00:00Z")],
+        [review("CHANGES_REQUESTED", 4, "2026-12-03T09:00:00Z")],
+        [review("COMMENTED", 5, "2026-12-03T10:00:00Z"), review("APPROVED", 3, "2026-12-04T09:00:00Z")],
+    ]
+    none = [[review("COMMENTED", 1, "2026-12-02T09:00:00Z"), review("CHANGES_REQUESTED", 2, "2026-12-03T09:00:00Z")]]
+    for name, answer in (("multi-page", pages), ("no approval", none)):
+        sub = tmp / name.replace(" ", "-")
+        sub.mkdir()
+        repo, _, stub = stubbed(sub)
+        write(stub, "reviews.json", answer)
+        script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
+        done, log = stub_run(f'bash "{script}" 5', stub, sub)
+        calls = facts(stub)
+        if answer is pages:
+            want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval"]
+            want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
+            want += ["--url", "https://example.invalid/review-3", "--time", "2026-12-04T09:00:00Z"]
+            want += ["--actor-kind", "human", "--actor", "owner", "--verdict", "approved"]
+            ok = done.returncode == 0 and calls == [want]
+        else:
+            line = "fact not recorded: decision landing_approval: no APPROVED review of PR #5 read"
+            ok = done.returncode == 1 and refused(done) == "fact-not-recorded" and calls == []
+            ok = ok and line in done.stderr
+        ok = ok and log.endswith("state 1 done\n")
+        check(f"land.sh reviews {name}", ok,
               f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
@@ -1385,6 +1434,7 @@ def main() -> int:
             test_package_request,
             test_pr_ready,
             test_land_facts,
+            test_land_review_pages,
             test_file_children,
             test_plan_package_facts,
             test_judged_plan_facts,
