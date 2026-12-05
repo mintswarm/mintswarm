@@ -1,5 +1,6 @@
-//! The stored names of `Executor`, `JobStatus`, `BlockReason`, `WorkItemKind`, `JobKind`,
-//! `InteractionKind` and `EscalationCause`: every value of each, read from the embedded
+//! The stored names of all ten `job/v1` enums, `Executor`, `JobStatus`, `BlockReason`,
+//! `WorkItemKind`, `JobKind`, `InteractionKind`, `EscalationCause`, `JobState`, `Event` and
+//! `AssignReason`: every value of each, read from the embedded
 //! descriptor set through `mintswarm_proto::descriptor_pool`, round-trips through `as_str_name()`
 //! and `from_str_name()`, `Display` writes the same name, and `job::specified` walks exactly the
 //! values other than `*_UNSPECIFIED`, in number order. A job's stored `Kind` reads back every
@@ -9,9 +10,8 @@ use std::collections::HashSet;
 
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::specified;
-use mintswarm_proto::job::v1::{
-    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
-};
+use mintswarm_proto::job::v1;
+use mintswarm_proto::job::v1::{InteractionKind, JobKind};
 
 /// A test that every value of `mintswarm_proto::job::v1::$name` in the descriptor pool
 /// round-trips through its names and is walked by `specified`.
@@ -34,10 +34,10 @@ macro_rules! round_trip {
 
             let mut expected = Vec::new();
             for (number, name) in &values {
-                let value = $name::try_from(*number)
+                let value = v1::$name::try_from(*number)
                     .unwrap_or_else(|_| panic!("{name} = {number} converts"));
                 assert_eq!(value.as_str_name(), name);
-                assert_eq!($name::from_str_name(name), Some(value), "{name}");
+                assert_eq!(v1::$name::from_str_name(name), Some(value), "{name}");
                 assert_eq!(value.to_string(), *name);
                 if *number == 0 {
                     assert!(name.ends_with("_UNSPECIFIED"), "{name} is numbered 0");
@@ -46,7 +46,7 @@ macro_rules! round_trip {
                 }
             }
 
-            let walked: Vec<$name> = specified::<$name>().collect();
+            let walked: Vec<v1::$name> = specified::<v1::$name>().collect();
             assert_eq!(walked, expected);
         }
     };
@@ -59,6 +59,9 @@ round_trip!(work_item_kind_round_trips, WorkItemKind);
 round_trip!(job_kind_round_trips, JobKind);
 round_trip!(interaction_kind_round_trips, InteractionKind);
 round_trip!(escalation_cause_round_trips, EscalationCause);
+round_trip!(job_state_round_trips, JobState);
+round_trip!(event_round_trips, Event);
+round_trip!(assign_reason_round_trips, AssignReason);
 
 #[test]
 fn kind_reads_back_every_stored_name() {
