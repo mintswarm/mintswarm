@@ -49,20 +49,21 @@ pub struct DocumentKey {
 }
 
 named_enum! {
-    /// An item's type, as the corpus filters by it; an item with none has no type.
+    /// An item's type, as the corpus filters by it: the kind of an issue, or a pull request. The
+    /// source maps a tracker's issue type or label to a kind through that tracker's kinds
+    /// mapping, so the domain holds no project's type names; an issue whose type maps to no kind
+    /// has no type.
     pub enum ItemType {
-        /// A Design issue.
-        Design => "Design",
-        /// A Plan issue.
-        Plan => "Plan",
-        /// A Task issue.
-        Task => "Task",
-        /// An Idea: ungroomed work.
-        Idea => "Idea",
-        /// A Decision issue.
-        Decision => "Decision",
-        /// A Triage issue.
-        Triage => "Triage",
+        /// A design issue.
+        Design => "design",
+        /// A plan issue.
+        Plan => "plan",
+        /// An implementation issue.
+        Implementation => "implementation",
+        /// An idea: ungroomed work.
+        Idea => "idea",
+        /// A decision.
+        Decision => "decision",
         /// A pull request.
         PullRequest => "pr",
     }

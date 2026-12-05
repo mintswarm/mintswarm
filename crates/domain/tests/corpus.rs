@@ -187,7 +187,7 @@ fn tracking_trusts_listed_authors_or_writers() {
 fn an_untrusted_item_author_gives_title_and_fields_only() {
     let facts = item(
         TrackerRole::Tracking,
-        Some(ItemType::Task),
+        Some(ItemType::Implementation),
         false,
         "Secret body",
     );
@@ -198,7 +198,7 @@ fn an_untrusted_item_author_gives_title_and_fields_only() {
     assert_eq!(doc.key.number, IssueNumber(42));
     assert_eq!(doc.text, "Corpus model");
     assert_eq!(doc.fields.title, "Corpus model");
-    assert_eq!(doc.fields.item_type, Some(ItemType::Task));
+    assert_eq!(doc.fields.item_type, Some(ItemType::Implementation));
     assert_eq!(doc.fields.state, ItemState::Open);
     assert_eq!(doc.fields.labels, vec!["mintswarm".to_owned()]);
     assert_eq!(doc.fields.milestone.as_deref(), Some("[POC] Corpus"));
@@ -210,7 +210,7 @@ fn an_untrusted_item_author_gives_title_and_fields_only() {
 fn a_trusted_item_author_gives_the_body() {
     let facts = item(
         TrackerRole::Tracking,
-        Some(ItemType::Task),
+        Some(ItemType::Implementation),
         true,
         "The body",
     );
@@ -304,7 +304,7 @@ fn on_a_source_tracker_factory_markers_are_plain_text() {
         AFTER,
     );
     let untrusted = comment(4, "visitor", false, false, STEER, AFTER);
-    let facts = item(role, Some(ItemType::Task), true, "");
+    let facts = item(role, Some(ItemType::Implementation), true, "");
     let docs = documents(&facts, &[keeper, bee, human, untrusted], &factory());
     let parts: Vec<Part> = docs.iter().map(|doc| doc.key.part).collect();
     assert_eq!(parts, vec![Part::Item, Part::Comment(3)]);
@@ -339,7 +339,7 @@ fn marks_follow_type_and_role() {
     let source_decision = marks(TrackerRole::Source, Some(ItemType::Decision), None);
     assert!(source_decision.source && source_decision.decision.is_some());
     assert_eq!(
-        marks(TrackerRole::Tracking, Some(ItemType::Task), None),
+        marks(TrackerRole::Tracking, Some(ItemType::Implementation), None),
         Marks::default()
     );
 }
@@ -378,14 +378,23 @@ fn only_a_pull_request_is_merged() {
         assert!(Status::new(Some(item_type), ItemState::Merged).is_err());
     }
     assert!(Status::new(None, ItemState::Merged).is_err());
-    assert_eq!(ItemType::PullRequest.as_str(), "pr");
+    let names: Vec<&str> = ItemType::ALL.iter().map(|t| t.as_str()).collect();
+    assert_eq!(
+        names,
+        ["design", "plan", "implementation", "idea", "decision", "pr"]
+    );
 }
 
 // --- chunks ---------------------------------------------------------------------------------
 
 /// The chunks of an item by a trusted author with `body`.
 fn chunks(body: &str) -> Vec<String> {
-    let facts = item(TrackerRole::Tracking, Some(ItemType::Task), true, body);
+    let facts = item(
+        TrackerRole::Tracking,
+        Some(ItemType::Implementation),
+        true,
+        body,
+    );
     documents(&facts, &[], &factory())[0].chunks()
 }
 
