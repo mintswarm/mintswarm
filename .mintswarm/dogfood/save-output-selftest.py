@@ -44,6 +44,10 @@ Checks:
   field (`problem`) and one with a non-integer external wait, each refused
   by rule 5 with nothing written; a `needs_input` reply with a blocking
   question and `children: []`, saved;
+- assess and landing replies: a complete one without `envelope`, one with an
+  unknown envelope key and one with a doubt missing `resolution`, each
+  refused by rule 5 with nothing written; a failed landing reply without an
+  envelope, saved;
 - every stage definition in .mintswarm/stages/ (README.md excepted) lists
   the `outputs` fragment in its includes and ends with a worked example,
   its last `markdown` fence, which the saver accepts; no stage definition
@@ -628,6 +632,39 @@ class Decompositions(Harness):
             "No sound split until q1 is answered.\n"
         )
         path = self.reply_file("````markdown\n" + document + "````\n", "decompose.txt")
+        proc = self.run_script("--text", str(path), str(self.out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.saved(), document)
+
+
+def stage_example(stage):
+    """The worked example of the stage `stage`, as reply text."""
+    path = STAGE_DIR / f"{stage}.md"
+    return worked_example(path.read_text(encoding="utf-8").split("\n"))
+
+
+class Envelopes(Harness):
+    def test_bad_envelopes_are_refused(self):
+        for stage in ("assess", "landing"):
+            example = stage_example(stage)
+            cases = [
+                ("no envelope", re.sub(r"envelope:\n(?:  .*\n)+", "", example, count=1)),
+                ("an unknown envelope key", broken(example, "  band: ", "  extra: 1\n  band: ")),
+                ("a doubt without resolution", re.sub(r"\n      resolution: .*", "", example, count=1)),
+            ]
+            for name, reply in cases:
+                with self.subTest(stage=stage, case=name):
+                    self.assertNotEqual(reply, example)
+                    path = self.reply_file(reply, f"{stage}.txt")
+                    self.assert_rejected(self.run_script("--text", str(path), str(self.out)), "rule 5")
+
+    def test_a_failed_landing_reply_without_an_envelope_is_saved(self):
+        document = (
+            "---\nstatus: failed\nartefact: landing\nquestions: []\n"
+            'reason: "diff.patch is missing"\n---\n# Landing: Export reports\n\n'
+            "No landing judgement: an input is missing.\n"
+        )
+        path = self.reply_file("````markdown\n" + document + "````\n", "landing.txt")
         proc = self.run_script("--text", str(path), str(self.out))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.saved(), document)
