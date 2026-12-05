@@ -83,6 +83,8 @@ In `.mintswarm/config.yaml`, `pipeline.<stage>.agent` over `pipeline.agent`, key
 
 The `agents-drift` gate runs `render-agents.py --check`, which fails when the generated files differ from the sources, are missing or have no source, and on any source error. `mintswarm-runner tool render-agents --check` reports the same drift, and the `sync-check` gate keeps the committed agents equal to the Rust rendering. `.mintswarm/dogfood/render-agents-selftest.py` tests the Python renderer on fixture trees; `github/selftest.sh` runs it. The Rust tests of `tool render-agents` run under the `rust-test` gate.
 
+The `sync-check` gate also expects one `data fence <path> <info string>` line for each `json` or `yaml` fence in a stage, fragment or agent, those inside `markdown` fences included. A change that removes or adds such a fence edits those lines in the gate's expected list in `.mintswarm/config.yaml`, for both the stage or fragment and each agent it renders into, and re-captures the plan_floor and plan_decision fixtures under `crates/rules/tests/fixtures/`, which the config edit changes.
+
 ## Target system
 
 Repositories need no harness files. The runner's harness adapter builds each session from the stage template: the appended system prompt for Claude, the opening section of the prompt for Codex. `.claude/agents/` exists only while Claude Code is our runner.
