@@ -262,7 +262,7 @@ fn run(decomposition: &str, issue: &str) -> Run {
     wanted_keys.sort_unstable();
     assert_eq!(sorted_keys, wanted_keys);
     assert_eq!(record["tool"], "mintswarm-decomposition-floor");
-    assert_eq!(record["version"], 2);
+    assert_eq!(record["version"], 3);
     assert_eq!(
         record["decomposition"],
         json!({"path": "cases/decomposition.md", "sha256": digest(decomposition.as_bytes())})
@@ -1066,4 +1066,127 @@ fn a_broken_binding_is_unusable() {
         message.contains("does not match its sha256 binding"),
         "{message}"
     );
+}
+
+// --- related-questions ----------------------------------------------------------------
+
+/// The base decomposition with the header's `questions` replaced by `questions`, each a
+/// `(kind, question)` pair, and the `related` lines put after its children.
+fn with_related(questions: &[(&str, &str)], related: &str) -> String {
+    related_in(&base(), questions, related)
+}
+
+/// `decomposition`, as [`document`] writes it, with its questions and related lines replaced as
+/// [`with_related`] does.
+fn related_in(decomposition: &str, questions: &[(&str, &str)], related: &str) -> String {
+    let mut header = String::from(if questions.is_empty() {
+        "questions: []\n"
+    } else {
+        "questions:\n"
+    });
+    for (i, (kind, question)) in questions.iter().enumerate() {
+        header.push_str(&format!(
+            "  - id: q{}\n    kind: {kind}\n    question: {question:?}\n    why: A case.\n    \
+             shape: yes_no\n",
+            i + 1
+        ));
+        if *kind != "must_decide" {
+            header.push_str("    recommendation: {choice: [yes], reason: A case.}\n");
+        }
+    }
+    let status = if questions.iter().all(|(kind, _)| *kind == "assumption") {
+        "status: complete\n"
+    } else {
+        "status: needs_input\n"
+    };
+    decomposition
+        .replacen("status: complete\n", status, 1)
+        .replacen("questions: []\n", &header, 1)
+        .replacen(
+            "---\n# Decomposition",
+            &format!("{related}\n---\n# Decomposition"),
+            1,
+        )
+}
+
+const DUPLICATE: &str =
+    "related:\n  - {item: \"#12\", relation: duplicate, evidence: Both ask for it.}";
+
+#[test]
+fn a_duplicate_row_without_its_question_is_a_related_questions_hit() {
+    for questions in [
+        &[][..],
+        &[("assumption", "Is #12 the same change?")][..],
+        &[("recommended", "Is #12 the same change?")][..],
+        &[("must_decide", "Is #123 the same change?")][..],
+    ] {
+        let run = hits(&with_related(questions, DUPLICATE), &["related-questions"]);
+        assert_eq!(
+            run.reasons("related-questions"),
+            ["the decomposition: duplicate #12: no must_decide question names it"],
+            "{questions:?}"
+        );
+    }
+}
+
+#[test]
+fn a_contradicts_row_with_its_question_is_clean() {
+    clean(&with_related(
+        &[("must_decide", "Does this undo (#12)?")],
+        "related:\n  - {item: \"#12\", relation: contradicts, evidence: It undoes it.}",
+    ));
+}
+
+#[test]
+fn each_unquestioned_stop_row_is_named_in_order() {
+    let run = hits(
+        &with_related(
+            &[("must_decide", "Is #13 still wanted?")],
+            "related:\n  - {item: \"owner/repo#4\", relation: contradicts, evidence: E.}\n  - \
+             {item: \"#5\", relation: overlaps, evidence: E.}\n  - {item: \"#13\", relation: \
+             duplicate, evidence: E.}\n  - {item: \"#12\", relation: duplicate, evidence: E.}",
+        ),
+        &["related-questions"],
+    );
+    assert_eq!(
+        run.reasons("related-questions"),
+        [
+            "the decomposition: contradicts owner/repo#4: no must_decide question names it",
+            "the decomposition: duplicate #12: no must_decide question names it",
+        ]
+    );
+}
+
+#[test]
+fn an_empty_or_non_stop_related_list_is_clean() {
+    clean(&with_related(&[], "related: []"));
+    clean(&with_related(
+        &[],
+        "related:\n  - {item: \"#3\", relation: overlaps, evidence: E.}\n  - {item: \"#4\", \
+         relation: depends_on, evidence: E.}\n  - {item: \"#5\", relation: blocks, evidence: \
+         E.}\n  - {item: \"#6\", relation: supersedes, evidence: E.}",
+    ));
+}
+
+#[test]
+fn related_questions_is_the_last_rule_and_reads_no_children() {
+    assert_eq!(RULES.last(), Some(&"related-questions"));
+    assert!(!CHILD_RULES.contains(&"related-questions"));
+    // An empty children list is a children-block hit; the related list is still read.
+    let empty = document("children: []\n", &bodies(&KEYS), &COVERAGE);
+    let run = case(
+        &related_in(&empty, &[], DUPLICATE),
+        &issue(),
+        &["children-block", "related-questions"],
+        true,
+    );
+    assert_eq!(run.reasons("children-block"), [NO_CHILDREN]);
+    // A frontmatter that does not read as a decomposition's leaves the rule clean.
+    let run = case(
+        &with_related(&[], DUPLICATE).replacen("reason: \"\"\n", "reason: \"\"\nunknown: 1\n", 1),
+        &issue(),
+        &["children-block"],
+        true,
+    );
+    assert_eq!(run.reasons("children-block"), [NOT_A_DECOMPOSITION]);
 }

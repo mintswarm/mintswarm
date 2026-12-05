@@ -185,7 +185,15 @@ new dependency's `manifest`.
                              frontmatter header (below), or `no result
                              record and no frontmatter`, or `the
                              frontmatter is not usable`; prose is never
-                             read; no --analysis
+                             read; no --analysis; then, for the plan,
+                             each `duplicate` or `contradicts` row of its
+                             frontmatter's `related` list that no
+                             `must_decide` question (from the same
+                             source) names (below), as `plan: <relation>
+                             <item>: no must_decide question names it`,
+                             or, with a result record, `plan: the
+                             frontmatter is not usable` when it opens a
+                             frontmatter that does not read
   acceptance-criteria        the criteria the first cells of the plan's
                              `## Verification` table quote are not the
                              issue's `## Acceptance criteria`, compared as
@@ -211,7 +219,10 @@ frontmatter when its first line is exactly `---`; it is usable when
 `mintswarm-runner tool frontmatter show` reads it as its kind's, by the one
 strict schema the savers use, and whose questions are then read as a
 record's. The tool is $MSW_RUST_BIN when that is set, an executable path,
-and otherwise `runner-at-base.sh frontmatter` beside this directory.
+and otherwise `runner-at-base.sh frontmatter` beside this directory. A
+question names a related item when the item occurs in its text with no
+ASCII letter, digit, `_`, `-`, `.` or `/` just before it and no ASCII
+letter, digit or `_` just after it; an empty item is never named.
 
 The limits of the limit-* rules are NAMES': per key, the largest
 limits_by_component override among NAMES, and the flat limit where none
@@ -1470,9 +1481,8 @@ def frontmatter_command(path: str) -> list:
     return ["bash", str(here / "runner-at-base.sh"), "frontmatter", "show", path]
 
 
-def frontmatter_questions(text: str) -> list:
-    """The (kind, question) pairs of a document's frontmatter, read with `tool frontmatter show`; raises
-    RecordError when the tool refuses it."""
+def frontmatter_shown(text: str) -> dict:
+    """A document's frontmatter as `tool frontmatter show` prints it; raises RecordError when the tool refuses it."""
     with tempfile.TemporaryDirectory(prefix="msw-floor-frontmatter-") as tmp:
         path = os.path.join(tmp, "document.md")
         with open(path, "w", encoding="utf-8", newline="") as handle:
@@ -1489,12 +1499,39 @@ def frontmatter_questions(text: str) -> list:
         raise RecordError("the frontmatter is not usable") from exc
     if not isinstance(frontmatter, dict):
         raise RecordError("the frontmatter is not usable")
+    return frontmatter
+
+
+def frontmatter_questions(frontmatter: dict) -> list:
+    """The (kind, question) pairs of a frontmatter `tool frontmatter show` printed; raises RecordError with a
+    fixed cause when they are not usable."""
     questions = frontmatter.get("questions")
     return record_questions(json.dumps({"questions": [] if questions is None else questions}))
 
 
-def question_reasons(text: str, what: str, record=None) -> list:
-    """The blocking-questions reasons of one document; record is the text of its result record, or None.
+def has_frontmatter(text: str) -> bool:
+    """Whether the document opens a frontmatter block: its first line is exactly `---`."""
+    return text.split("\n", 1)[0] == "---"
+
+
+# The frontmatter argument of question_reasons when the caller has not read it.
+UNREAD = object()
+
+
+def read_frontmatter(text: str):
+    """What frontmatter_shown gives for a document that opens a frontmatter block, or None when it has none or
+    the tool refuses it."""
+    if not has_frontmatter(text):
+        return None
+    try:
+        return frontmatter_shown(text)
+    except RecordError:
+        return None
+
+
+def question_reasons(text: str, what: str, record=None, frontmatter=UNREAD) -> list:
+    """The blocking-questions reasons of one document; record is the text of its result record, or None, and
+    frontmatter what read_frontmatter gave for it, when the caller read it already.
 
     The questions come from the record when there is one, and otherwise from the document's frontmatter
     header; prose is never read. Each must_decide or recommended question is one reason."""
@@ -1505,14 +1542,60 @@ def question_reasons(text: str, what: str, record=None) -> list:
             return [f"{what}: the result record is not usable: {error}"]
     else:
         try:
-            if text.split("\n", 1)[0] != "---":
+            if not has_frontmatter(text):
                 return [f"{what}: no result record and no frontmatter"]
-            questions = frontmatter_questions(text)
+            if frontmatter is UNREAD:
+                frontmatter = frontmatter_shown(text)
+            if frontmatter is None:
+                raise RecordError("the frontmatter is not usable")
+            questions = frontmatter_questions(frontmatter)
         except RecordError:
             return [f"{what}: the frontmatter is not usable"]
     return [
         f"{what}: blocking question ({kind}): {flat(question)}" for kind, question in questions if kind != "assumption"
     ]
+
+
+# A question names a related item where the item stands on its own: no ASCII letter, digit, `_`, `-`, `.` or
+# `/` just before it and no ASCII letter, digit or `_` just after it, as crates/rules/src/related.rs matches.
+STOP_RELATIONS = ("duplicate", "contradicts")
+
+
+def names_item(question: str, item: str) -> bool:
+    """Whether question names item: #12 is named by `(#12)`, never by `#123`, `#12x` or `owner/repo#12`."""
+    if not item:
+        return False
+    return re.search(r"(?<![A-Za-z0-9_./-])" + re.escape(item) + r"(?![A-Za-z0-9_])", question) is not None
+
+
+def related_reasons(rows: list, must_decide: list) -> list:
+    """The findings of a related list against the texts of the must_decide questions: one per duplicate or
+    contradicts row that no question names, `<relation> <item>: no must_decide question names it`."""
+    return [
+        f"{row['relation']} {flat(row['item'])}: no must_decide question names it"
+        for row in rows
+        if row["relation"] in STOP_RELATIONS and not any(names_item(question, row["item"]) for question in must_decide)
+    ]
+
+
+def plan_related_reasons(text: str, record=None, frontmatter=None) -> list:
+    """The plan's related reasons under blocking-questions; frontmatter is what read_frontmatter gave for it.
+
+    The related list comes only from the plan's own frontmatter; a plan without one has none. The
+    must_decide questions come from the record when there is one, and otherwise from the frontmatter. With
+    a record, a frontmatter that does not read is `plan: the frontmatter is not usable`; without one,
+    question_reasons already says so."""
+    if not has_frontmatter(text):
+        return []
+    if frontmatter is None:
+        return [] if record is None else ["plan: the frontmatter is not usable"]
+    rows = frontmatter.get("related")
+    try:
+        questions = record_questions(record) if record is not None else frontmatter_questions(frontmatter)
+    except RecordError:
+        questions = []
+    must_decide = [question for kind, question in questions if kind == "must_decide"]
+    return [f"plan: {reason}" for reason in related_reasons(rows or [], must_decide)]
 
 
 def issue_criteria(text: str) -> list:
@@ -1652,7 +1735,9 @@ def evaluate_documents(
         reasons = ["no analysis given (--analysis)"]
     else:
         reasons = question_reasons(analysis, "analysis", analysis_record)
-    rule("blocking-questions", reasons + question_reasons(plan_text, "plan", plan_record))
+    shown = read_frontmatter(plan_text)
+    reasons += question_reasons(plan_text, "plan", plan_record, shown)
+    rule("blocking-questions", reasons + plan_related_reasons(plan_text, plan_record, shown))
 
     no_issue = ["no issue document given (--issue-document)"]
     rule("acceptance-criteria", no_issue if issue is None else criteria_reasons(issue, plan_text))

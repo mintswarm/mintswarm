@@ -106,6 +106,11 @@
 //! both over [`mintswarm_rules::frontmatter`], whose renderer table it passes the key to. It is
 //! checked by `rust-test` rather than a self-test.
 //!
+//! [`related`] has no Python counterpart: `check --artefact` applies the relation stop rule of
+//! [`mintswarm_rules::related`], the one the plan and decomposition floors apply, to a design
+//! before its approval package is posted, exiting 1 on each `duplicate` or `contradicts` row that
+//! no `must_decide` question names. It is checked by `rust-test` rather than a self-test.
+//!
 //! [`job_inputs`] has no Python counterpart: it hands upstream stages' saved documents to a new
 //! job, copying the one document each given result record lists, sha256-checked, into the job's
 //! `inputs/artefacts/` with the record beside it, all or none. It is checked by `rust-test` rather
@@ -147,6 +152,7 @@ pub mod pr_labels;
 pub(crate) mod project_setup;
 pub mod push;
 pub mod readiness;
+pub mod related;
 pub mod render_agents;
 pub mod report_gates;
 pub mod run_gates;

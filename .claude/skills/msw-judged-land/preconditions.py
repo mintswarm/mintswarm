@@ -5,7 +5,7 @@
     preconditions.py plan --record F --plan F --analysis F --base SHA --qa F --keeper LOGIN --bee LOGIN --cutover TIME
     preconditions.py approval --issue N --hand-set --sha SHA --watch F --watch-exit N
     preconditions.py approval --kind plan|design|decomposition --comment-json F --package-json F --owner LOGIN --permission P
-    preconditions.py decomposition --assessment F --floor-exit N
+    preconditions.py decomposition --decomposition F --assessment F --floor-exit N
     preconditions.py identities
 
 The msw-judged-land skill owns this file; msw-judged-plan, msw-judged-land, msw-judged-decomposition
@@ -22,21 +22,24 @@ for plans, a `blocking-questions` hit counts as answered when a Q&A record holds
 of every `must_decide` and `recommended` question the hit's reasons name, the full text taken from
 the analysis or the plan (its result record, else its frontmatter), never the floor's cut reason. No waiver covers a change to a PROTECTED path:
 those are the files the judged paths run or trust, and every change to them goes to the
-maintainer.
+maintainer. No waiver covers a `duplicate` or `contradicts` row in a plan's or a decomposition's
+`related` list either, whether or not a question names it: such a row goes to a person in every
+mode, and refuses `related-stop`.
 
 `landing` checks the landing decision record (`landing/decision.py`); `--record-only` checks it
 alone, offline. The full form also binds the record to the PR head and requires green checks
 (`bot-gh.sh pr checks --json bucket,name` and its exit status) and a non-empty changed-path list
 (`git diff --no-renames --name-only`) with no protected path. `plan` checks the plan approval
-decision record against the plan, the job base and the issue's comments. `approval` checks a
+decision record against the plan, the job base, the plan's related list and the issue's comments. `approval` checks a
 tracker approval: for a plan set by hand, the `hand-set` line `watch-plan-approvals.py` printed,
 with its exit 0 or 3 (lines printed, a fact not recorded) and any other exit refused;
 for a plan, a design or a decomposition approved by comment, the cited comment against the issue
 owner and the latest package, with `approve` (or, for a plan, `/approve-plan`) as its first line;
 it prints the approver's login, the package URL and, for `--kind`, the package digest. `decomposition` checks
-the decomposition assessment's envelope, the `envelope` of its frontmatter read through
+the decomposition's related list, the decomposition assessment's envelope, the `envelope` of its frontmatter read through
 `tool frontmatter show` (an absent or null `hard_triggers` read as empty), and the decomposition
-floor's exit. `identities` prints
+floor's exit. A related list is read from the document's frontmatter through `tool frontmatter
+show`; a frontmatter the tool refuses, or a list it cannot read, refuses `unreadable-input`. `identities` prints
 the bee's login, the keeper's login and the bee cut-over, loaded from the github scripts of the
 checkout this file sits in.
 """
@@ -72,6 +75,8 @@ CODES = (
     "protected-path",
     # plan Q&A
     "unanswered-question",
+    # related list
+    "related-stop",
     # approvals
     "watcher-failed",
     "no-approval-line",
@@ -133,6 +138,8 @@ PLAN_TOOL = "mintswarm-approval-decision"
 PLAN_VERSIONS = (4,)
 STEER = "<!-- mintswarm: steer -->"
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# The relations that stop an item at its first approval: a person decides them in every mode.
+STOP_RELATIONS = ("duplicate", "contradicts")
 QUESTION = re.compile(r"(analysis|plan): blocking question \((must_decide|recommended)\): (.+)")
 # The floor cuts the question text in its reasons to this many characters (plan-approval/floor.py).
 REASON_LIMIT = 200
@@ -278,6 +285,31 @@ def document_questions(path: str) -> list:
     return pairs
 
 
+def related_stops(path: str) -> list:
+    """The `duplicate` and `contradicts` rows of the document's related list, each as `<relation> <item>`, read
+    through `tool frontmatter show`; an absent or null list reads as empty. A frontmatter the tool refuses or a
+    list that is not one of objects raises ValueError, which refuses `unreadable-input`."""
+    try:
+        shown = subprocess.run(frontmatter_command(path), capture_output=True)
+    except OSError as exc:
+        raise ValueError(f"cannot read the frontmatter of {path}") from exc
+    if shown.returncode != 0:
+        raise ValueError(f"the frontmatter of {path} is not usable")
+    frontmatter = json.loads(shown.stdout.decode("utf-8"))
+    if not isinstance(frontmatter, dict):
+        raise ValueError(f"the frontmatter of {path} is not a mapping")
+    rows = frontmatter.get("related") or []
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError(f"the related list of {path} is not a list of rows")
+    return [f"{row.get('relation')} {row.get('item')}" for row in rows if row.get("relation") in STOP_RELATIONS]
+
+
+def check_related(path: str, what: str):
+    stops = related_stops(path)
+    if stops:
+        refuse("related-stop", f"the {what}'s related list holds {', '.join(stops)}: a person decides it")
+
+
 def plan_questions(layer, documents: dict) -> list:
     """The full text of every blocking question in the `blocking-questions` rule of a usable floor layer.
 
@@ -351,6 +383,7 @@ def plan(args: dict) -> str:
         refuse(
             "base-mismatch", f"the decision record read the base {rec['subject']['base']['commit']}, not the job base"
         )
+    check_related(args["--plan"], "plan")
     text = data.decode("utf-8")
     for hit in floor_hits(rec["layers"]["floor"]):
         if hit in WAIVED_FLOOR_RULES:
@@ -426,6 +459,7 @@ def decomposition(args: dict) -> str:
     if not isinstance(envelope, dict):
         raise ValueError("the assessment has no envelope")
     check_judgement(dict(envelope, hard_triggers=envelope.get("hard_triggers") or []), need_status=False)
+    check_related(args["--decomposition"], "decomposition")
     if args["--floor-exit"] != "0":
         refuse("floor-failed", f"the decomposition floor exited {args['--floor-exit']}")
     return ""
@@ -462,7 +496,7 @@ FORMS = {
         (("--issue", "--sha", "--watch", "--watch-exit"), (), ("--hand-set",)),
         (("--kind", "--comment-json", "--package-json", "--owner", "--permission"), (), ()),
     ],
-    "decomposition": [(("--assessment", "--floor-exit"), (), ())],
+    "decomposition": [(("--decomposition", "--assessment", "--floor-exit"), (), ())],
     "identities": [((), (), ())],
 }
 RUN = {"landing": landing, "plan": plan, "approval": approval, "decomposition": decomposition, "identities": identities}

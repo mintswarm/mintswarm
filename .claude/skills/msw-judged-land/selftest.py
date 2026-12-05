@@ -6,8 +6,10 @@
 It checks, with no network and no credential:
 
 - `preconditions.py` (loaded by path from this directory): every case of the landing, plan,
-  approval and decomposition checks, each refusal by its `refused:` code alone, never its wording;
-  and `maintainer.py`'s output form;
+  approval and decomposition checks, each refusal by its `refused:` code alone, never its wording,
+  with the `related-stop` refusal of a plan or a decomposition whose related list holds a
+  `duplicate` or `contradicts` row, with or without its question; and `maintainer.py`'s output
+  form;
 - `package.py band` and `preconditions.py decomposition` on assessments whose envelope is in their
   frontmatter, read through `tool frontmatter show`: an envelope without `hard_triggers`, a
   frontmatter the tool refuses and a document with no frontmatter;
@@ -27,7 +29,11 @@ It checks, with no network and no credential:
   `preconditions.py`), `land.sh` (with `land.py`'s exit 3 and 1 through the real `finish.sh`) and
   `file-children.py` through the seam, on a decomposition whose children are in its frontmatter,
   with a sibling dependency and an external wait, its issue bodies holding the keyed sections
-  with their headings shifted up two levels;
+  with their headings shifted up two levels; the package bodies of `plan-package.sh` and
+  `judged-decomposition.sh` hold the related list `tool frontmatter render --key related` prints,
+  which the stubbed `msw_tool` answers with the real binary when it has one, else with a fixed
+  table; and `judged-decomposition.sh` on a decomposition with a duplicate row refuses
+  `related-stop`, posting nothing and recording no fact;
 - `.claude/settings.json`'s allow list;
 - a scan of every tracked file under `.claude/` but this one for home and scratch paths, personal
   tokens, digit runs, GitHub node ids and CODEOWNERS logins.
@@ -39,8 +45,9 @@ temporary MINTSWARM_JOURNAL seeded with real `stage_run_started` and `confidence
 then reads each line's eventName and attribute keys; `root` and `append --issue`, which read the
 tracker, stay logged only. `file-children.py` reads the frontmatter through that binary's
 `tool frontmatter show`; without MSW_IMPL=rust, the fake runner answers it from a JSON file, and a
-fake `frontmatter show` answers the band and decomposition-precondition cases from the document's
-JSON frontmatter, refusing one without an envelope on a complete reply or with an unknown band.
+fake `frontmatter show` answers the band, plan-precondition and decomposition-precondition cases
+from the document's JSON frontmatter, refusing one without an envelope on a complete assessment
+or with an unknown band.
 
 Prints one `ok` or `FAIL` line per check, and exits 1 when any check fails.
 """
@@ -258,15 +265,41 @@ def test_landing(tmp: Path):
     expect("landing usage", ["landing", "--record"], "usage")
 
 
-def plan_text() -> str:
+def related_rows(*rows) -> list:
+    """Related rows, each (item, relation)."""
+    return [{"item": item, "relation": relation, "evidence": "A case."} for item, relation in rows]
+
+
+def plan_text(questions=(), related=None) -> str:
+    """A plan whose frontmatter, one JSON object, holds questions and, when given, the related rows."""
     footprint = {"footprint": {"files": ["crates/runner/src/lib.rs"], "new_files": []}}
-    head = '---\nstatus: complete\nartefact: plan\nquestions: []\nreason: ""\n---\n'
-    return f"{head}# Plan: x\n\n## Footprint\n\n```json\n{json.dumps(footprint)}\n```\n"
+    head = {"status": "needs_input" if questions else "complete", "artefact": "plan", "questions": list(questions)}
+    head["reason"] = ""
+    if related is not None:
+        head["related"] = related
+    return f"---\n{json.dumps(head)}\n---\n# Plan: x\n\n## Footprint\n\n```json\n{json.dumps(footprint)}\n```\n"
+
+
+@contextlib.contextmanager
+def show_with(binary: str):
+    """MSW_RUST_BIN set to binary for the in-process preconditions.py runs inside."""
+    saved = os.environ.get("MSW_RUST_BIN")
+    os.environ["MSW_RUST_BIN"] = binary
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("MSW_RUST_BIN")
+        else:
+            os.environ["MSW_RUST_BIN"] = saved
 
 
 def test_plan(tmp: Path):
-    import hashlib
+    with show_with(show_binary(tmp)):
+        plan_cases(tmp)
 
+
+def plan_cases(tmp: Path):
     question = "Which store keeps the keys?"
     long_ = "Which store keeps the keys " + "and which of the rotation schedules applies to each of them " * 4 + "?"
     keeper, bee, cutover = "keeper-app[bot]", "bee-app[bot]", "2026-12-01T00:00:00Z"
@@ -378,23 +411,15 @@ def test_plan(tmp: Path):
         reasons={"blocking-questions": ["plan: blocking question (recommended): Which store keeps the keys?"]},
         comments=[qa(keeper, record)],
     )
-    if os.environ.get("MSW_RUST_BIN"):
-        fronted = (
-            plan_text()
-            .replace(
-                "questions: []\n",
-                "questions:\n  - {id: q1, kind: must_decide, question: " + question + ", why: x, shape: open}\n",
-            )
-            .replace("status: complete", "status: needs_input")
-        )
-        case(
-            "without a record the question comes from the frontmatter",
-            hits=blocking,
-            text=fronted,
-            reasons=asked,
-            comments=[qa(keeper, record)],
-            records=None,
-        )
+    fronted = plan_text([{"id": "q1", "kind": "must_decide", "question": question, "why": "x", "shape": "open"}])
+    case(
+        "without a record the question comes from the frontmatter",
+        hits=blocking,
+        text=fronted,
+        reasons=asked,
+        comments=[qa(keeper, record)],
+        records=None,
+    )
     unusable = {"blocking-questions": ["plan: the frontmatter is not usable"]}
     case(
         "an unusable frontmatter reason refuses",
@@ -408,6 +433,32 @@ def test_plan(tmp: Path):
     case("confidence 79 refuses", "low-confidence", confidence=79)
     protected_plan = plan_text().replace("crates/runner/src/lib.rs", ".claude/skills/msw-land/land.sh")
     case("a protected footprint file refuses", "protected-path", text=protected_plan)
+    # A duplicate or contradicts row goes to a person, whether or not its question is answered.
+    named = {"id": "q1", "kind": "must_decide", "question": "Is #12 the same change?", "why": "x", "shape": "open"}
+    named_asked = {"blocking-questions": ["plan: blocking question (must_decide): Is #12 the same change?"]}
+    named_record = "<!-- mintswarm: steer -->\n**Q&A record**\n\n| Is #12 the same change? | a | **a** |\n"
+    for relation in ("duplicate", "contradicts"):
+        rows = related_rows(("#12", relation))
+        case(
+            f"a {relation} row without its question refuses",
+            "related-stop",
+            hits=blocking,
+            text=plan_text(related=rows),
+            reasons={"blocking-questions": [f"plan: {relation} #12: no must_decide question names it"]},
+            records=None,
+        )
+        case(
+            f"a {relation} row with its answered question refuses",
+            "related-stop",
+            hits=blocking,
+            text=plan_text([named], rows),
+            reasons=named_asked,
+            comments=[qa(keeper, named_record)],
+            records=None,
+        )
+    case("an empty related list passes", text=plan_text(related=[]))
+    case("an overlaps row passes", text=plan_text(related=related_rows(("#12", "overlaps"))))
+    case("a plan whose frontmatter does not read refuses", "unreadable-input", text="# Plan: x\n")
 
 
 def test_approval(tmp: Path):
@@ -484,7 +535,7 @@ def test_approval(tmp: Path):
 
 FAKE_SHOW = r"""#!/usr/bin/env bash
 # tool frontmatter show PATH: the document's frontmatter, written as one JSON object, refused (exit 2)
-# when it is not one, when a complete reply has no envelope, or when the envelope's band is unknown.
+# when it is not one, when a complete assessment has no envelope, or when the envelope's band is unknown.
 exec python3 -I -c '
 import json, sys
 lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
@@ -495,7 +546,9 @@ try:
 except ValueError:
     sys.exit(2)
 envelope = shown.get("envelope") if isinstance(shown, dict) else None
-if not isinstance(shown, dict) or (shown.get("status") == "complete" and envelope is None):
+if not isinstance(shown, dict) or (
+    shown.get("artefact") == "assessment" and shown.get("status") == "complete" and envelope is None
+):
     sys.exit(2)
 bands = ("blocked", "uncertain", "needs-review", "likely-safe", "safe")
 if envelope is not None and envelope.get("band") not in bands:
@@ -530,20 +583,25 @@ def decomposition_envelope(confidence: int, band: str, triggers=None) -> dict:
     return envelope
 
 
+def decomposition_text(questions=(), related=None) -> str:
+    """A decomposition of one child whose frontmatter, one JSON object, holds questions and, when given, the
+    related rows."""
+    child = {"key": "a", "kind": "implementation", "title": "A", "components": ["agents"], "depends_on": []}
+    head = {"status": "needs_input" if questions else "complete", "artefact": "decomposition"}
+    head |= {"questions": list(questions), "reason": "", "children": [child]}
+    if related is not None:
+        head["related"] = related
+    return f"---\n{json.dumps(head)}\n---\n# Decomposition: x\n"
+
+
 def test_decomposition(tmp: Path):
     binary = show_binary(tmp)
 
-    def case(name, text, refusal=None, exit_="0"):
-        argv = ["decomposition", "--assessment", write(tmp, "a.md", text), "--floor-exit", exit_]
-        saved = os.environ.get("MSW_RUST_BIN")
-        os.environ["MSW_RUST_BIN"] = binary
-        try:
+    def case(name, text, refusal=None, exit_="0", decomposition=None):
+        argv = ["decomposition", "--decomposition", write(tmp, "d.md", decomposition or decomposition_text())]
+        argv += ["--assessment", write(tmp, "a.md", text), "--floor-exit", exit_]
+        with show_with(binary):
             expect(f"decomposition {name}", argv, refusal)
-        finally:
-            if saved is None:
-                os.environ.pop("MSW_RUST_BIN")
-            else:
-                os.environ["MSW_RUST_BIN"] = saved
 
     def judged(confidence, band, triggers=None):
         return assessment_document(decomposition_envelope(confidence, band, triggers))
@@ -556,6 +614,27 @@ def test_decomposition(tmp: Path):
     case("an envelope without hard_triggers passes at 85", judged(85, "likely-safe"))
     case("a frontmatter the tool refuses", judged(85, "risky", []), "unreadable-input")
     case("no frontmatter", "# Assessment\n\nThe judgement.\n", "unreadable-input")
+    passing = judged(90, "likely-safe", [])
+    named = {"id": "q1", "kind": "must_decide", "question": "Is #12 the same change?", "why": "x", "shape": "open"}
+    for relation in ("duplicate", "contradicts"):
+        rows = related_rows(("#12", relation))
+        for label, questions in (("without its question", ()), ("with its question", (named,))):
+            case(
+                f"a {relation} row {label} refuses",
+                passing,
+                "related-stop",
+                decomposition=decomposition_text(questions, rows),
+            )
+    case("an empty related list passes", passing, decomposition=decomposition_text(related=[]))
+    case("an overlaps row passes", passing, decomposition=decomposition_text(related=related_rows(("#12", "overlaps"))))
+    case(
+        "a related row refuses before a failed floor",
+        passing,
+        "related-stop",
+        exit_="1",
+        decomposition=decomposition_text(related=related_rows(("#12", "duplicate"))),
+    )
+    case("a decomposition without frontmatter refuses", passing, "unreadable-input", decomposition="# Decomposition\n")
 
 
 def test_band(tmp: Path):
@@ -861,7 +940,11 @@ msw_pipeline_state() { msw_stub_log "pipeline-state $1 $2"; }
 msw_state() { msw_stub_log "state $1 $2"; }
 msw_keeper_comment() { msw_stub_log "record"; cat "$2" >>"$MSW_STUB/log"; echo https://example.invalid/record; }
 msw_keeper_comment_at() { msw_stub_log "record"; cat "$2" >>"$MSW_STUB/log"; echo https://example.invalid/record 2026-12-03T11:00:00Z; }
-msw_comment_at() { msw_stub_log "comment $1"; echo https://example.invalid/comment 2026-12-03T10:00:00Z; }
+msw_comment_at() {
+    msw_stub_log "comment $1"
+    cat "$2" >>"$MSW_STUB/comments.md"
+    echo https://example.invalid/comment 2026-12-03T10:00:00Z
+}
 msw_keeper() {
     msw_stub_log "keeper $*"
     case "$*" in
@@ -892,12 +975,21 @@ msw_stub_save() {
 }
 # msw_tool --head REF save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name,
 # then exits $MSW_STUB_JOB_INPUTS (0 when unset);
+# frontmatter render ARGS...: that binary's output with $MSW_STUB_REAL, else a fixed related table;
 # fact ARGS...: one JSON line in $MSW_STUB/facts.jsonl; the call numbered $MSW_STUB_FACT_FAIL exits
 # 2; with $MSW_STUB_REAL, request and decision run on that binary too.
 msw_tool() {
     local n
     if [ "${1:-}" = --head ]; then shift 2; fi
     if [ "${1:-}" = decomposition-floor ]; then return "${MSW_STUB_FLOOR:-0}"; fi
+    if [ "${1:-}" = frontmatter ] && [ "${2:-}" = render ]; then
+        if [ -n "${MSW_STUB_REAL:-}" ]; then
+            "$MSW_STUB_REAL" tool "$@"
+            return
+        fi
+        printf '%s\n' "$STUB_RELATED"
+        return
+    fi
     if [ "${1:-}" = save-output ]; then
         shift
         msw_stub_save "$@"
@@ -945,6 +1037,9 @@ msw_gh() {
     esac
 }
 """
+# What the stubbed `msw_tool frontmatter render --key related` prints without a real binary.
+STUB_RELATED = "## Related\n\n| Item | Relation | Evidence |\n| --- | --- | --- |\n| #3 | overlaps | Stub evidence. |"
+STUBS += f"STUB_RELATED='{STUB_RELATED}'\n"
 FAKE_GITHUB = {
     "assign-approvers.py": "import sys\n\n\ndef bee_login():\n    return 'bee'\n\n\n"
     "if __name__ == '__main__':\n    print('owner' if sys.argv[1] == 'assign' else 'released')\n",
@@ -999,6 +1094,7 @@ def stub_run(script: str, stub: Path, tmp: Path, **env: str) -> tuple:
     log = stub / "log"
     log.write_text("")
     (stub / "facts.jsonl").write_text("")
+    (stub / "comments.md").write_text("")
     done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
                           env={**HERMETIC, "MSW_STUB": str(stub), **REAL, **env})  # fmt: skip
     return done, log.read_text()
@@ -1547,13 +1643,18 @@ def test_plan_package_facts(tmp: Path):
     ok = done.returncode == 0 and facts(stub) == [want] and log.endswith("state 1 awaiting approval\n")
     check("plan-package records the plan request at the package's created_at, after its last write", ok,
           f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    package = (stub / "comments.md").read_text()
+    check("plan-package's package lists the related rows after its list items", f").\n\n{STUB_RELATED}\n" in package,
+          package[-400:])  # fmt: skip
 
 
 def test_judged_plan_facts(tmp: Path):
     repo, _, stub, assessment = plan_job(tmp)
     script = repo / ".claude" / "skills" / "msw-judged-plan" / "judged-plan.sh"
     for fail, name in (("0", "records the delegated decision at the record's created_at"), ("1", "a failed call")):
-        done, log = stub_run(f'bash "{script}" 1 x "{assessment}"', stub, tmp, MSW_STUB_FACT_FAIL=fail)
+        done, log = stub_run(
+            f'bash "{script}" 1 x "{assessment}"', stub, tmp, MSW_STUB_FACT_FAIL=fail, MSW_RUST_BIN=show_binary(tmp)
+        )
         want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "plan_approval", "--stage", "plan"]
         want += ["--url", "https://example.invalid/record", "--time", "2026-12-03T11:00:00Z"]
         want += ["--actor-kind", "delegated", "--actor", "keeper", "--verdict", "approved"]
@@ -1572,7 +1673,7 @@ def test_judged_decomposition_facts(tmp: Path):
         sub.mkdir()
         repo, job, stub = stubbed(sub)
         (job / "inputs" / "artefacts").mkdir()
-        (job / "inputs" / "artefacts" / "decomposition.md").write_text("# Decomposition: x\n")
+        (job / "inputs" / "artefacts" / "decomposition.md").write_text(decomposition_text(related=[]))
         (job / "inputs" / "issue.md").write_text("# x\n")
         children = repo / ".claude" / "skills" / "msw-judged-decomposition" / "file-children.py"
         children.write_text("import os\nimport sys\n\nprint('filed', os.environ.get('MSW_TOKEN'))\n"
@@ -1593,12 +1694,29 @@ def test_judged_decomposition_facts(tmp: Path):
              "--outcome", "decomposed", "--end", "2026-12-03T11:00:00Z"],
         ]  # fmt: skip
         ok = calls == want and "filed stub-token" in done.stdout and log.endswith("state 1 implementing\n")
+        ok = ok and f"confidence of at least 80.\n\n{STUB_RELATED}\n\n## Commands" in (stub / "comments.md").read_text()
         if filed == "0":
             ok = ok and done.returncode == 0
         else:
             ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
         check(f"judged-decomposition {name}: request, delegated decision and decomposed root", ok,
               f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+
+
+def test_judged_decomposition_related_stop(tmp: Path):
+    """A decomposition with a duplicate row refuses related-stop before anything is published."""
+    repo, job, stub = stubbed(tmp)
+    (job / "inputs" / "artefacts").mkdir()
+    text = decomposition_text(related=related_rows(("#12", "duplicate")))
+    (job / "inputs" / "artefacts" / "decomposition.md").write_text(text)
+    (job / "inputs" / "issue.md").write_text("# x\n")
+    assessment = write(tmp, "assessment.md", ASSESSMENT)
+    script = repo / ".claude" / "skills" / "msw-judged-decomposition" / "judged-decomposition.sh"
+    done, log = stub_run(f'bash "{script}" 1 x "{assessment}"', stub, tmp, MSW_RUST_BIN=show_binary(tmp))
+    ok = done.returncode == 1 and refused(done) == "related-stop" and facts(stub) == []
+    ok = ok and not any(line.startswith(("comment", "publish", "record", "state")) for line in log.splitlines())
+    check("judged-decomposition on a duplicate row refuses related-stop, posting nothing", ok,
+          f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def test_judged_land_facts(tmp: Path):
@@ -1733,6 +1851,7 @@ def main() -> int:
             test_plan_package_facts,
             test_judged_plan_facts,
             test_judged_decomposition_facts,
+            test_judged_decomposition_related_stop,
             test_judged_land_facts,
         ):
             sub = tmp / test.__name__

@@ -2,7 +2,8 @@
 # plan-package.sh ISSUE SLUG ASSESSMENT NOTE_FILE [--widened] : a plan that goes to the maintainer
 #   (plan-approval/README.md, "Outcomes" and "The approval package"): the assessment, the Plan and
 #   `Plan assessment` artefacts, the decision, the shadow record, the TL;DR, the approval package
-#   with NOTE_FILE's lines, the owner's assignment, the Pipeline state and `awaiting approval`.
+#   with NOTE_FILE's lines and the plan's related list rendered by `tool frontmatter render --key
+#   related`, the owner's assignment, the Pipeline state and `awaiting approval`.
 #   --widened publishes the plan as `Plan widened` and refreshes the held copy landing reads.
 #   Last, it records the package's decision_requested (plan_approval) with msw_fact, and exits 1
 #   (fact-not-recorded) after every tracker write when it was not recorded.
@@ -33,6 +34,7 @@ hits="$(python3 -I "$package" hits "$job/outputs/floor-run1.json")"
 read -r mode decision < <(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["mode"], d["decision"])' \
     "$job/outputs/decision.json")
 sha="$(shasum -a 256 "$job/inputs/artefacts/plan.md" | cut -c1-64)"
+related="$(cd "$MSW_ROOT" && msw_tool frontmatter render "$job/inputs/artefacts/plan.md" --key related)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 {
@@ -41,6 +43,7 @@ trap 'rm -rf "$tmp"' EXIT
     cat "$note"
     printf -- '- **Floor:** %s.\n- **Confidence: %s** ([Plan assessment](%s)): %s\n' "$hits" "$confidence" "$ASSESSMENT_URL" "$why"
     printf -- '- **Mode `%s`:** decision **%s** ([decision](%s), [shadow record](%s)).\n' "$mode" "$decision" "$DECISION_URL" "$SHADOW_URL"
+    printf '\n%s\n' "$related"
 } >"$tmp/package.md"
 read -r package_url package_at < <(msw_comment_at "$issue" "$tmp/package.md")
 echo "package $package_url"

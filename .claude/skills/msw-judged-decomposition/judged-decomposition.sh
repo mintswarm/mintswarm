@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # judged-decomposition.sh ISSUE SLUG ASSESSMENT : approves a decomposition under the maintainer's
 #   standing judged-80 policy, only when the decomposition floor exits 0 and preconditions.py
-#   decomposition passes on the assessment (confidence of at least 80, no unwaived hard trigger).
-#   Then the Decomposition and assessment artefacts, the verdict, the package, the keeper's
+#   decomposition passes on the decomposition and the assessment (no duplicate or contradicts row
+#   in the related list, confidence of at least 80, no unwaived hard trigger).
+#   Then the Decomposition and assessment artefacts, the verdict, the package with the related
+#   list rendered by `tool frontmatter render --key related`, the keeper's
 #   `decomposition approved` record, the release, the children (check-parent before each) and
 #   `implementing` (Session procedure, step 11). file-children.py gets a bee token with issues read
 #   for its link_changed facts, and its exit 3 (filed, a fact not recorded) counts as filed. Last,
@@ -28,10 +30,11 @@ msw_fetch
 floor_exit=0
 (cd "$worktree" && msw_tool decomposition-floor --decomposition .mintswarm/job/inputs/artefacts/decomposition.md \
     --issue-document .mintswarm/job/inputs/issue.md --base "$base") || floor_exit=$?
-msw_check python3 -I "$(msw_helper preconditions.py)" decomposition --assessment "$job/outputs/assessment.md" \
-    --floor-exit "$floor_exit"
+msw_check python3 -I "$(msw_helper preconditions.py)" decomposition --decomposition "$decomposition" \
+    --assessment "$job/outputs/assessment.md" --floor-exit "$floor_exit"
 
 cd "$MSW_ROOT"
+related="$(msw_tool frontmatter render "$decomposition" --key related)"
 work="$(git rev-parse "origin/$MSW_WORK_BRANCH")"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -47,6 +50,7 @@ sha="$(shasum -a 256 "$decomposition" | cut -c1-64)"
     printf '## Approval package: decomposition\n\n- **[Decomposition](%s)**. **[Assessment](%s): %s**, no unwaived hard trigger; floor clean.\n' \
         "$link" "$assessed" "$confidence"
     printf "%s\n\n" "- **Judged-80:** approved by the session under the maintainer's standing policy at confidence of at least 80."
+    printf '%s\n\n' "$related"
     python3 -I "$MSW_GITHUB/watch-plan-approvals.py" --commands decomposition
 } >"$tmp/package.md"
 read -r package package_at < <(msw_comment_at "$issue" "$tmp/package.md")
