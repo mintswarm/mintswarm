@@ -33,7 +33,7 @@ Checks:
 - every refusal by its rule: no document block (rule 1), an unclosed
   document (rule 2), a long backtick run (rule 3), a document without
   frontmatter or with an unclosed one (rule 4), a frontmatter failing its
-  schema, not YAML or naming no kind (rule 5), an msw-result block and two
+  schema, not YAML or naming no kind (rule 5), an `msw-result` block and two
   document blocks (rule 6), a wrapper fence (rule 7), an unclosed code
   fence in the document (rule 8), a fence tagged `msw-result` or with a
   kind's name (rule 9), and `needs_input` without a blocking question
@@ -97,7 +97,7 @@ DOCUMENT = (
 )
 REPLY = "Review done.\n\n````markdown\n" + DOCUMENT + "````\n"
 SUMMARY = "The review is complete: no findings, verdict pass."
-RESULT_BLOCK = "```yaml\nmsw-result:\n  status: complete\n  artefact: review\n```\n"
+MSW_RESULT_FENCE = "```yaml\nmsw-result:\n  status: complete\n  artefact: review\n```\n"
 
 
 def load(path, name):
@@ -312,10 +312,10 @@ class SaveOutput(Harness):
         path = self.transcript(
             record("msg_1", text(REPLY)),
             user("please fix"),
-            record("msg_2", handback(REPLY + "\n" + RESULT_BLOCK)),
+            record("msg_2", handback(REPLY + "\n" + MSW_RESULT_FENCE)),
         )
         proc = self.run_script(str(path), str(self.out))
-        self.assert_rejected(proc, "rule 6", "msw-result block", message="assistant message 2 of 2 (msg_2)")
+        self.assert_rejected(proc, "rule 6", "`msw-result` block", message="assistant message 2 of 2 (msg_2)")
 
     def test_unfenced_final_document_not_replaced(self):
         draft = REPLY.replace("Pass, no findings.", "DRAFT")
@@ -462,7 +462,7 @@ class SaveOutput(Harness):
             ("rule 5", broken(REPLY, 'reason: ""\n', 'reason: ""\nextra: 1\n'), "line 4"),
             ("rule 5", broken(REPLY, "questions: []", "questions: [}"), "line 4"),
             ("rule 5", broken(REPLY, "artefact: review", "artefact: summary"), "line 4"),
-            ("rule 6", REPLY + "\n" + RESULT_BLOCK, "msw-result block"),
+            ("rule 6", REPLY + "\n" + MSW_RESULT_FENCE, "`msw-result` block"),
             ("rule 6", REPLY + "\nAnd again:\n\n" + REPLY, "2 document blocks"),
             ("rule 7", "```text\n" + REPLY + "```\n", "inside the code fence opened on line 1"),
             ("rule 8", broken(REPLY, "```\n````\n", "```\n\n```json\n{}\n````\n"), "never closed in the document"),

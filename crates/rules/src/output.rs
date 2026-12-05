@@ -235,7 +235,7 @@ fn closes(line: &str, run: usize) -> bool {
 
 /// The reply line of the first `msw-result` block: a fence tagged `yaml` whose next line starts
 /// with `msw-result:`, anywhere, or a fence tagged `msw-result` outside `document`.
-fn result_block(lines: &[&str], document: (usize, usize)) -> Option<usize> {
+fn msw_result_fence(lines: &[&str], document: (usize, usize)) -> Option<usize> {
     (0..lines.len()).find(|&i| {
         code_fence(lines[i]).is_some_and(|(_, info)| match tag(info) {
             "yaml" => lines
@@ -414,10 +414,10 @@ fn extract(text: &str, round: u32, path: &str) -> Result<Capture, Fault> {
     let span = found
         .as_ref()
         .map_or((0, 0), |&(first, last, _)| (first, last));
-    if let Some(at) = result_block(&lines, span) {
+    if let Some(at) = msw_result_fence(&lines, span) {
         return Err(Fault::new(
             format!(
-                "line {}: an msw-result block; the stage result goes in the document's \
+                "line {}: an `msw-result` block; the stage result goes in the document's \
                  frontmatter",
                 at + 1
             ),

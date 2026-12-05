@@ -166,7 +166,7 @@ fn the_reply_used_by_the_cli_tests_is_saved() {
 }
 
 #[test]
-fn a_reply_with_a_result_block_leaves_no_file_behind() {
+fn a_reply_with_an_msw_result_fence_leaves_no_file_behind() {
     let text = format!("{REPLY}\n```yaml\nmsw-result:\n  status: complete\n```\n");
     let rejected = |dir: &Path| {
         fs::write(dir.join("input"), &text).expect("the input is written");
