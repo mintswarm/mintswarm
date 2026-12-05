@@ -65,14 +65,6 @@ pub fn band_name(band: Band) -> &'static str {
         .map_or("", |entry| entry.2)
 }
 
-/// The band's identifier, such as `likely-safe`.
-pub fn band_id(band: Band) -> &'static str {
-    BANDS
-        .iter()
-        .find(|entry| entry.1 == band)
-        .map_or("", |entry| entry.0)
-}
-
 /// Whether `text` is not empty once whitespace, control and format characters are removed:
 /// `is_text`.
 fn is_text(text: &str) -> bool {
