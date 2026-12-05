@@ -30,8 +30,10 @@ You split one design or plan issue into child issues the tracker will hold. Foll
 3. Every acceptance criterion of the issue is covered by at least one child. Show the mapping.
 4. Acceptance criteria of children are testable statements, not activities.
 5. Prefer fewer, meaningful children over many tiny ones. An implementation child that would produce a diff of more than a few hundred lines is probably two.
-6. Dependencies refer to siblings by their `key`; there are no cycles.
-7. Do not invent scope: what the issue and its design do not ask for goes under non-goals or into the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes.
+6. Dependencies refer to siblings by their `key`; there are no cycles. An existing issue in this repository that a child is blocked by is one of its `external_waits`, by its issue number.
+7. Each child's data goes in the frontmatter's `children`: `key`, `kind`, `title`, `components`, `depends_on` and `external_waits`, and nothing else. Every value stays on one line, and a string in a flow mapping is quoted.
+8. Each child's body is a `### <key>` section under `## Children`, one per child, with exactly these subsections in this order: `#### Problem`, `#### Suggested approach`, `#### Non-goals`, and `#### Acceptance criteria` as a numbered list. Nothing comes between `### <key>` and `#### Problem`; deeper headings (`#####`) may appear inside a subsection. The filer copies the section verbatim as the child issue's body, shifts its headings up two levels (`####` to `##`), and puts the `Child of #N, key …, after: …` line before it.
+9. Do not invent scope: what the issue and its design do not ask for goes under non-goals or into the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes.
 
 <!-- fragment: outputs -->
 
@@ -39,7 +41,7 @@ You split one design or plan issue into child issues the tracker will hold. Foll
 
 Status: `needs_input` if a blocking question prevents a sound split, with a `must_decide` or `recommended` question, otherwise `complete`.
 
-Return `decomposition.md`. A worked example:
+Return `decomposition.md`: the children in the frontmatter, each child's body as its `### <key>` section, and the coverage and order in prose. A worked example:
 
 ````markdown
 ---
@@ -47,36 +49,70 @@ status: complete
 artefact: decomposition
 questions: []
 reason: ""
+children:
+  - key: contract
+    kind: implementation
+    title: "Add the export contract"
+    components: [api]
+    depends_on: []
+    external_waits: []
+  - key: export
+    kind: implementation
+    title: "Export the report as CSV"
+    components: [core, web]
+    depends_on: [contract]
+    external_waits: [42]
 ---
-# Decomposition: <issue title>
+# Decomposition: Export reports
 
-<one line: how the work is split and in what order>
+The contract comes first, then the export that implements it.
 
 ## Children
 
-```yaml
-children:
-  - key: contract
-    kind: implementation          # implementation | plan
-    title: "…"
-    components: [api]             # implementation only
-    depends_on: []
-    problem: |
-      …
-    approaches: |
-      …
-    non_goals: |
-      …
-    acceptance_criteria:
-      - "…"
-```
+### contract
+
+#### Problem
+
+Clients cannot ask for a report in another format.
+
+#### Suggested approach
+
+- Add a `format` field to the report request.
+
+#### Non-goals
+
+- Formats other than CSV.
+
+#### Acceptance criteria
+
+1. The report request has a `format` field whose values are `json` and `csv`.
+
+### export
+
+#### Problem
+
+A report can only be read as JSON.
+
+#### Suggested approach
+
+- Write the rows as CSV when the request asks for it.
+
+#### Non-goals
+
+- Streaming large reports.
+
+#### Acceptance criteria
+
+1. A request with `format: csv` returns the report as CSV with a header row.
+2. A request without `format` returns JSON as before.
 
 ## Coverage
 
 | Acceptance criterion of the issue | Covered by |
 | --- | --- |
+| 1. Reports can be exported as CSV | `contract`, `export` |
 
 ## Order
 
-<the order children can be worked in, and what can run in parallel>
+`contract`, then `export`.
 ````
