@@ -1,5 +1,4 @@
-//! The reply in a Claude Code subagent transcript, selected as `save-output.py` does without
-//! `--text`.
+//! The reply in a Claude Code subagent transcript, selected when a saver is given no `--text`.
 //!
 //! The transcript is split into lines with universal newlines (`\r\n`, `\r` and `\n`), as Python
 //! reads a text file, and each line is decoded as `json.loads` does; lines that do not decode are
@@ -9,12 +8,10 @@
 //! input of its `SubagentHandback` tool calls, joined by newlines; messages whose text is blank
 //! are not counted.
 //!
-//! Divergences: any record on which `save-output.py` raises is read leniently here, so a
-//! transcript Python fails on still selects a reply. A lone surrogate in extracted text or in a
-//! `message.id` becomes U+FFFD (Python fails to write the document or to print the id), a `text`
-//! or `message` value that is not a string counts as empty (Python fails to join it), and a
-//! `SubagentHandback` `input` that is not an object counts as having no `message` (Python fails
-//! to call `.get` on it).
+//! Odd records are read leniently, so a reply is still selected: a lone surrogate in extracted
+//! text or in a `message.id` becomes U+FFFD, a `text` or `message` value that is not a string
+//! counts as empty, and a `SubagentHandback` `input` that is not an object counts as having no
+//! `message`.
 
 use super::pyjson::{self, PyStr, Value};
 use super::{Capture, Fault, extract, opener};
@@ -32,7 +29,7 @@ pub struct Selected {
 }
 
 impl Selected {
-    /// The message as `save-output.py` names it: `assistant message K of M (<id or no id>)`.
+    /// The message as the savers name it: `assistant message K of M (<id or no id>)`.
     pub fn describe(&self) -> String {
         format!(
             "assistant message {} of {} ({})",
@@ -132,14 +129,15 @@ fn has_opener(text: &str) -> bool {
         .any(|line| opener(line.strip_suffix('\r').unwrap_or(line)).is_some())
 }
 
-/// Whether `text` has no document opener but starts with a `# ` title.
+/// Whether `text` has no document opener but starts with a `# ` title or a `---` line, as a
+/// document left unfenced does.
 fn unfenced_document(text: &str) -> bool {
     if has_opener(text) {
         return false;
     }
     text.split('\n')
         .find(|line| !py_strip(line).is_empty())
-        .is_some_and(|line| line.starts_with("# "))
+        .is_some_and(|line| line.starts_with("# ") || py_strip(line) == "---")
 }
 
 /// The index of the reply: the last message if it is an unfenced document, else the last message
@@ -155,9 +153,9 @@ fn pick_reply(messages: &[(Option<String>, String)]) -> usize {
         .unwrap_or(last)
 }
 
-/// Selects the reply in a Claude Code transcript and captures it at stage round `round`, as
-/// `save-output.py --round <round>` does without `--text`.
-pub fn capture_transcript(transcript: &str, round: u32) -> TranscriptCapture {
+/// Selects the reply in a Claude Code transcript and captures it at stage round `round`, to be
+/// saved at `path`.
+pub fn capture_transcript(transcript: &str, round: u32, path: &str) -> TranscriptCapture {
     let messages = assistant_messages(transcript);
     if messages.is_empty() {
         return TranscriptCapture {
@@ -169,13 +167,13 @@ pub fn capture_transcript(transcript: &str, round: u32) -> TranscriptCapture {
     let (id, text) = &messages[index];
     let result = if unfenced_document(text) {
         Err(Fault::new(
-            "no document block: the final message starts with a '# ' title but is not in a block \
-             opened by a line of 4 or more backticks followed by 'markdown'; no earlier block is \
-             used",
+            "no document block: the final message starts like a document, with a '# ' title or a \
+             '---' line, but is not in a block opened by a line of 4 or more backticks followed \
+             by 'markdown'; no earlier block is used",
             "rule 1",
         ))
     } else {
-        extract(text, round)
+        extract(text, round, path)
     };
     TranscriptCapture {
         message: Some(Selected {

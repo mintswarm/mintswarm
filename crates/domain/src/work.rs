@@ -1,5 +1,5 @@
-//! What a runner executes: stage jobs and step jobs, and what a stage returns: its result block
-//! and the outcome a saver records from it.
+//! What a runner executes: stage jobs and step jobs, and what a stage returns: the outcome a saver
+//! records from its reply's frontmatter header.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -87,40 +87,13 @@ pub struct StepJob {
     pub inputs: Vec<InputFile>,
 }
 
-/// The status a stage reports in its result block.
+/// The status a stage reports in its frontmatter header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeStatus {
     Complete,
     NeedsInput,
     Failed,
-}
-
-/// The result block that ends a stage agent's reply, as `.mintswarm/stages.md` lays it out: the
-/// artefact's kind and its one output path, with no digest and no stage round.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResultBlock {
-    pub status: OutcomeStatus,
-    /// The kind of the artefact the stage returns.
-    pub artefact: ArtefactKind,
-    /// Where the stage's output document is saved.
-    pub outputs: Vec<String>,
-    /// The stage's open questions and assumptions; `needs_input` exactly when one is
-    /// `must_decide` or `recommended`.
-    pub questions: Vec<Question>,
-    /// Non-empty for `failed`.
-    pub reason: String,
-    /// The commit message implement and address propose.
-    pub commit: Option<String>,
-    /// The PR title the first implement round proposes.
-    pub pr_title: Option<String>,
-}
-
-impl ResultBlock {
-    /// Checks the questions and the status rule, as [`StageOutcome::check`] does.
-    pub fn check(&self) -> Result<(), Vec<QuestionViolation>> {
-        check_questions(self.status, &self.questions)
-    }
 }
 
 /// One saved output document of a stage.
@@ -134,7 +107,7 @@ pub struct StageOutput {
     pub sha256: String,
 }
 
-/// What a stage returns: its result block with the job's stage round and its outputs typed,
+/// What a stage returns: its frontmatter header with the job's stage round and its outputs typed,
 /// whichever producer read it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageOutcome {
@@ -169,8 +142,8 @@ impl StageOutcome {
     }
 }
 
-/// The question checks and the status rule of [`StageOutcome::check`] and [`ResultBlock::check`],
-/// over `status` and `questions`, in the order [`StageOutcome::check`] lists.
+/// The question checks and the status rule of [`StageOutcome::check`], over `status` and
+/// `questions`, in the order it lists; the savers run them on a frontmatter header.
 pub fn check_questions(
     status: OutcomeStatus,
     questions: &[Question],

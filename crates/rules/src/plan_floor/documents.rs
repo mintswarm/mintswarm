@@ -3,41 +3,19 @@
 
 use std::collections::BTreeSet;
 
+use mintswarm_domain::question::QuestionKind;
 use mintswarm_domain::records::{Json, RuleResult};
 
 use super::rule;
+use crate::frontmatter::{self, ReadError};
 use crate::json;
 use crate::markdown::{document_lines, headings, is_py_space, issue_body, py_strip, section};
 use crate::py::{flat, repr_str};
 
-const MUST_DECIDE: &str = "- **Must decide:**";
-const RECOMMENDED: &str = "- **Recommended:**";
-const ASSUMPTION: &str = "- **Assumption:**";
-const BLOCKING: &str = "- **Blocking:**";
-const NON_BLOCKING: &str = "- **Non-blocking (assumed):**";
 const KIND: &str = "- **Kind:**";
 const COMPONENTS: &str = "- **Components:**";
 
-/// What a `## Questions` bullet counts as.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Count {
-    MustDecide,
-    Recommended,
-    /// The old marker, either blocking kind.
-    Blocking,
-    Assumption,
-}
-
-/// The `## Questions` markers, in the order they are tried.
-const MARKERS: [(&str, Count); 5] = [
-    (MUST_DECIDE, Count::MustDecide),
-    (RECOMMENDED, Count::Recommended),
-    (BLOCKING, Count::Blocking),
-    (ASSUMPTION, Count::Assumption),
-    (NON_BLOCKING, Count::Assumption),
-];
-
-/// A question kind of a result record.
+/// A question kind of a result record or a frontmatter header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     MustDecide,
@@ -90,93 +68,48 @@ fn record_questions(text: &str) -> Result<Vec<(Kind, String)>, &'static str> {
 
 /// The `blocking-questions` reasons of one document, as `question_reasons` gives them; `record`
 /// is the text of its result record, or `None` when it has none.
+///
+/// The questions come from the record when there is one, and otherwise from the document's
+/// frontmatter header; prose is never read. Each `must_decide` or `recommended` question is one
+/// reason, `<what>: blocking question (<kind>): <question>`.
 fn question_reasons(text: &str, what: &str, record: Option<&str>) -> Vec<String> {
-    let mut reasons = Vec::new();
-    let mut questions = None;
-    if let Some(record) = record {
-        match record_questions(record) {
-            Err(cause) => reasons.push(format!("{what}: the result record is not usable: {cause}")),
-            Ok(pairs) => {
-                for (kind, question) in &pairs {
-                    if *kind != Kind::Assumption {
-                        reasons.push(format!(
-                            "{what}: blocking question ({}): {}",
-                            kind.name(),
-                            flat(question)
-                        ));
-                    }
-                }
-                questions = Some(pairs);
+    let pairs = match record {
+        Some(record) => match record_questions(record) {
+            Ok(pairs) => pairs,
+            Err(cause) => return vec![format!("{what}: the result record is not usable: {cause}")],
+        },
+        None => match frontmatter::read(text) {
+            Ok(document) => document
+                .frontmatter
+                .header()
+                .questions
+                .iter()
+                .map(|question| {
+                    let kind = match question.kind {
+                        QuestionKind::MustDecide => Kind::MustDecide,
+                        QuestionKind::Recommended => Kind::Recommended,
+                        QuestionKind::Assumption => Kind::Assumption,
+                    };
+                    (kind, question.question.clone())
+                })
+                .collect(),
+            Err(ReadError::NoBlock) => {
+                return vec![format!("{what}: no result record and no frontmatter")];
             }
-        }
-    }
-    let lines = document_lines(text);
-    let questions_section = match section(&lines, "Questions", &[2]) {
-        Ok(found) => found,
-        Err(error) => {
-            reasons.push(error.message(what, "Questions"));
-            return reasons;
-        }
+            Err(_) => return vec![format!("{what}: the frontmatter is not usable")],
+        },
     };
-    let (mut must_decide, mut recommended, mut blocking, mut assumption, mut unknown) =
-        (0usize, 0usize, 0usize, 0usize, 0usize);
-    for (offset, line) in questions_section.body.iter().enumerate() {
-        let number = questions_section.start + offset + 1;
-        let entry = line.trim_start_matches([' ', '\t']);
-        if entry.is_empty() {
-            continue;
-        }
-        let indented = line.starts_with([' ', '\t']);
-        let marker = MARKERS.iter().find(|(m, _)| entry.starts_with(m));
-        match marker {
-            Some((m, count)) if *count != Count::Assumption || !indented => {
-                if record.is_none() && *count != Count::Assumption {
-                    reasons.push(format!(
-                        "{what}: blocking question: {}",
-                        flat(&entry[m.len()..])
-                    ));
-                }
-                match count {
-                    Count::MustDecide => must_decide += 1,
-                    Count::Recommended => recommended += 1,
-                    Count::Blocking => blocking += 1,
-                    Count::Assumption => assumption += 1,
-                }
-            }
-            _ if indented => {}
-            _ if line.starts_with("# ") => reasons.push(format!(
-                "{what}: line {number} of '## Questions' is a '# ' heading inside the section"
-            )),
-            _ => {
-                reasons.push(format!(
-                    "{what}: line {number} of '## Questions' is not an entry with a known marker"
-                ));
-                unknown += 1;
-            }
-        }
-    }
-    if let Some(pairs) = questions {
-        let of = |kind: Kind| pairs.iter().filter(|(k, _)| *k == kind).count();
-        let (m, r, a) = (
-            of(Kind::MustDecide),
-            of(Kind::Recommended),
-            of(Kind::Assumption),
-        );
-        let agree = unknown == 0
-            && assumption == a
-            && must_decide <= m
-            && recommended <= r
-            && (m - must_decide) + (r - recommended) == blocking;
-        if !agree {
-            reasons.push(format!(
-                "{what}: the '## Questions' bullets (must decide {must_decide}, \
-                 recommended {recommended}, blocking {blocking}, assumption {assumption}, \
-                 unknown {unknown}) disagree with the result record (must decide {m}, \
-                 recommended {r}, assumption {a})"
-            ));
-        }
-    }
-    reasons
+    pairs
+        .iter()
+        .filter(|(kind, _)| *kind != Kind::Assumption)
+        .map(|(kind, question)| {
+            format!(
+                "{what}: blocking question ({}): {}",
+                kind.name(),
+                flat(question)
+            )
+        })
+        .collect()
 }
 
 /// The words of `text` joined by single spaces: `" ".join(text.split())`.

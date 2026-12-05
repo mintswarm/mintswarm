@@ -1,7 +1,7 @@
 //! `mintswarm-runner tool save-output` run as the built binary, each case in a temporary
 //! directory of its own, against the exit code, stdout, stderr and directory contents written in
-//! the test: a reply is saved with its record, a transcript names the message it saved from, a
-//! rejected reply prints the fault and the broken rule, and a usage error, a missing or bad
+//! the test: a frontmatter reply is saved with its record, a transcript names the message it saved
+//! from, a rejected reply prints the fault and the broken rule and leaves no file, and a usage error, a missing or bad
 //! `--round`, an unreadable input or an unwritable output is refused with exit 2 and leaves the
 //! directory as it was.
 
@@ -12,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use mintswarm_rules::binding::digest;
 use mintswarm_rules::output::{STAGES, capture};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
@@ -45,10 +46,13 @@ fn save_output<S: AsRef<OsStr>>(dir: &Path, operands: &[S]) -> Output {
         .expect("mintswarm-runner runs")
 }
 
+/// The document of [`REPLY`], as saved.
+const DOCUMENT: &str = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n---\n\
+                        # Review\n\nAll good.\n";
+
 /// A reply that `--text` saves.
-const REPLY: &str = "````markdown\n# Review\n\nAll good.\n````\n\n```yaml\nmsw-result:\n  \
-                     status: complete\n  artefact: review\n  outputs: \
-                     [.mintswarm/job/outputs/review.md]\n  questions: []\n  reason: \"\"\n```\n";
+const REPLY: &str = "````markdown\n---\nstatus: complete\nartefact: review\nquestions: []\n\
+                     reason: \"\"\n---\n# Review\n\nAll good.\n````\n";
 
 /// What a run gave: its exit code, stdout, stderr and the paths left in its directory.
 #[derive(Debug, PartialEq)]
@@ -132,14 +136,51 @@ fn the_reply_used_by_the_cli_tests_is_saved() {
         &["--text", "--round", "1", "input", "out/review.md"],
     );
     assert_eq!(run.status.code(), Some(0), "{run:?}");
-    assert!(
-        String::from_utf8_lossy(&run.stdout).ends_with("saved 20 characters to out/review.md\n"),
-        "{run:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        format!("saved {} characters to out/review.md\n", DOCUMENT.len())
     );
     assert_eq!(
         names(&dir.path().join("out")),
         set(&["review.md", "review.result.json"])
     );
+    let saved = fs::read(dir.path().join("out/review.md")).expect("the document");
+    assert_eq!(saved, DOCUMENT.as_bytes());
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(dir.path().join("out/review.result.json")).expect("the record"),
+    )
+    .expect("the record is JSON");
+    assert_eq!(
+        record,
+        serde_json::json!({
+            "status": "complete",
+            "artefact": "review",
+            "round": 1,
+            "outputs": [{"kind": "review", "path": "out/review.md", "sha256": digest(&saved)}],
+            "questions": [],
+            "reason": "",
+            "commit": null,
+            "pr_title": null,
+        })
+    );
+}
+
+#[test]
+fn a_reply_with_a_result_block_leaves_no_file_behind() {
+    let text = format!("{REPLY}\n```yaml\nmsw-result:\n  status: complete\n```\n");
+    let rejected = |dir: &Path| {
+        fs::write(dir.join("input"), &text).expect("the input is written");
+        true
+    };
+    let ran = run_in(
+        rejected,
+        &["--text", "--round", "1", "input", "out/review.md"],
+    )
+    .expect("no skip");
+    assert_eq!(ran.code, Some(1), "{ran:?}");
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    assert!(ran.stderr.contains("\nbreaks rule 6 of "), "{ran:?}");
+    assert_eq!(ran.left, ["input"]);
 }
 
 #[test]
@@ -154,7 +195,7 @@ fn a_rejected_reply_prints_the_fault_and_the_broken_rule() {
         &["--text", "--round", "1", "input", "out/review.md"],
     )
     .expect("no skip");
-    let Err(fault) = capture(text, 1) else {
+    let Err(fault) = capture(text, 1, "out/review.md") else {
         panic!("the text has no document block");
     };
     assert_eq!(
@@ -187,11 +228,11 @@ fn a_transcript_names_the_message_it_saved() {
         ran,
         Ran {
             code: Some(0),
-            stdout: "msw-result:\n  status: complete\n  artefact: review\n  outputs: \
-                     [.mintswarm/job/outputs/review.md]\n  questions: []\n  reason: \"\"\n\
-                     document from assistant message 1 of 1 (msg_1)\n\
-                     saved 20 characters to out/review.md\n"
-                .to_string(),
+            stdout: format!(
+                "document from assistant message 1 of 1 (msg_1)\n\
+                 saved {} characters to out/review.md\n",
+                DOCUMENT.len()
+            ),
             stderr: String::new(),
             left: ["input", "out", "out/review.md", "out/review.result.json"]
                 .map(str::to_string)
@@ -210,7 +251,10 @@ fn an_output_with_a_trailing_slash_is_saved_to_the_named_file() {
     );
     assert_eq!(run.status.code(), Some(0), "{run:?}");
     assert!(
-        String::from_utf8_lossy(&run.stdout).ends_with("saved 20 characters to out/review.md/\n"),
+        String::from_utf8_lossy(&run.stdout).ends_with(&format!(
+            "saved {} characters to out/review.md/\n",
+            DOCUMENT.len()
+        )),
         "{run:?}"
     );
     assert_eq!(names(dir.path()), set(&["input", "out"]));

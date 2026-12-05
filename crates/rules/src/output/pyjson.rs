@@ -1,17 +1,13 @@
-//! JSON as Python's `json` module accepts it, for the `questions` array and transcript lines.
+//! JSON as Python's `json` module accepts it, for transcript lines.
 //!
-//! Unlike [`crate::json::read`], this decoder accepts what `save-output.py` accepts, so that
-//! capture reaches the same decision on the same input:
+//! Unlike [`crate::json::read`], this decoder accepts what a Claude Code transcript may hold:
 //! - `NaN`, `Infinity` and `-Infinity` are numbers;
-//! - a `\u` escape of a lone surrogate is kept: the string's [`PyStr::has_surrogate`] holds, and
-//!   its code points are kept for messages;
-//! - [`raw_decode`] keeps the first value of a repeated key and lists the repeats, as
-//!   `save-output.py`'s `JsonObject` hook does; [`loads`] keeps the last, as plain `json.loads`;
-//! - an error carries only where decoding stopped, in characters, from which the caller decides
-//!   whether the text was cut short. It carries no message: callers give their own.
+//! - a `\u` escape of a lone surrogate is kept: the string's [`PyStr::has_surrogate`] holds;
+//! - [`loads`] keeps the last value of a repeated key, as plain `json.loads`;
+//! - an error carries only where decoding stopped, in characters. It carries no message: callers
+//!   give their own.
 //!
-//! A number keeps its literal text, from which [`Value::as_u64`] reads a token count; capture
-//! reads only its type. Nesting deeper than [`MAX_DEPTH`] is an error at the opening bracket.
+//! A number keeps its literal text, from which [`Value::as_u64`] reads a token count. Nesting deeper than [`MAX_DEPTH`] is an error at the opening bracket.
 
 /// The deepest nesting of arrays and objects decoded.
 pub const MAX_DEPTH: usize = 512;
@@ -63,41 +59,12 @@ impl PyStr {
     pub fn is(&self, s: &str) -> bool {
         self.as_str() == Some(s)
     }
-
-    /// The string as Rust's `{:?}` writes it, a lone surrogate as `\u{d800}`.
-    pub fn debug(&self) -> String {
-        let Some(points) = &self.code_points else {
-            return format!("{:?}", self.text);
-        };
-        let mut out = String::from('"');
-        let mut run = String::new();
-        let flush = |out: &mut String, run: &mut String| {
-            let quoted = format!("{run:?}");
-            out.push_str(&quoted[1..quoted.len() - 1]);
-            run.clear();
-        };
-        for &p in points {
-            match char::from_u32(p) {
-                Some(c) => run.push(c),
-                None => {
-                    flush(&mut out, &mut run);
-                    out.push_str(&format!("\\u{{{p:x}}}"));
-                }
-            }
-        }
-        flush(&mut out, &mut run);
-        out.push('"');
-        out
-    }
 }
 
-/// A decoded JSON object: its keys in order of first appearance, each with one value, and the
-/// keys that appeared more than once.
+/// A decoded JSON object: its keys in order of first appearance, each with one value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
     pub entries: Vec<(PyStr, Value)>,
-    /// Each repeated key once, in order of its first repeat; empty for [`loads`].
-    pub duplicates: Vec<PyStr>,
 }
 
 impl Object {
@@ -120,18 +87,6 @@ pub enum Value {
 }
 
 impl Value {
-    /// The value's type as `save-output.py`'s `json_type` names it.
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            Value::Null => "null",
-            Value::Bool(_) => "a boolean",
-            Value::Number(_) => "a number",
-            Value::String(_) => "a string",
-            Value::Array(_) => "an array",
-            Value::Object(_) => "an object",
-        }
-    }
-
     /// The string, when the value is one.
     pub fn as_str(&self) -> Option<&PyStr> {
         match self {
@@ -156,26 +111,6 @@ pub struct DecodeError {
     pub pos: usize,
 }
 
-/// How an object treats a repeated key.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Repeats {
-    /// Keep the first value and list the repeats.
-    KeepFirst,
-    /// Keep the last value, at the key's first position, as a plain `dict` does.
-    KeepLast,
-}
-
-/// Decodes the JSON value at the start of `text`, as `json.JSONDecoder(object_pairs_hook=...)
-/// .raw_decode(text)` does with `save-output.py`'s `JsonObject`; returns the value and the index
-/// just past it. Leading whitespace is not skipped.
-pub fn raw_decode(text: &[char]) -> Result<(Value, usize), DecodeError> {
-    Decoder {
-        s: text,
-        repeats: Repeats::KeepFirst,
-    }
-    .scan(0, 0)
-}
-
 /// Decodes `text` as `json.loads` does: one value with only whitespace around it, a repeated key
 /// keeping its last value. A leading byte order mark is an error, as in Python.
 pub fn loads(text: &str) -> Result<Value, DecodeError> {
@@ -183,10 +118,7 @@ pub fn loads(text: &str) -> Result<Value, DecodeError> {
     if chars.first() == Some(&'\u{feff}') {
         return Err(DecodeError { pos: 0 });
     }
-    let decoder = Decoder {
-        s: &chars,
-        repeats: Repeats::KeepLast,
-    };
+    let decoder = Decoder { s: &chars };
     let start = decoder.skip_whitespace(0);
     let (value, end) = decoder.scan(start, 0)?;
     let end = decoder.skip_whitespace(end);
@@ -198,7 +130,6 @@ pub fn loads(text: &str) -> Result<Value, DecodeError> {
 
 struct Decoder<'s> {
     s: &'s [char],
-    repeats: Repeats,
 }
 
 fn error(pos: usize) -> DecodeError {
@@ -392,7 +323,6 @@ impl Decoder<'_> {
     fn object(&self, i: usize, depth: usize) -> Result<(Value, usize), DecodeError> {
         let mut object = Object {
             entries: Vec::new(),
-            duplicates: Vec::new(),
         };
         let mut i = self.skip_whitespace(i);
         if self.at(i) == Some('}') {
@@ -411,14 +341,7 @@ impl Decoder<'_> {
             let (value, end) = self.scan(i, depth)?;
             match object.entries.iter_mut().find(|(k, _)| *k == key) {
                 None => object.entries.push((key, value)),
-                Some(entry) => match self.repeats {
-                    Repeats::KeepLast => entry.1 = value,
-                    Repeats::KeepFirst => {
-                        if !object.duplicates.contains(&key) {
-                            object.duplicates.push(key);
-                        }
-                    }
-                },
+                Some(entry) => entry.1 = value,
             }
             i = self.skip_whitespace(end);
             match self.at(i) {
@@ -434,13 +357,11 @@ impl Decoder<'_> {
 mod tests {
     use super::*;
 
-    fn decode(text: &str) -> Result<(Value, usize), usize> {
-        let chars: Vec<char> = text.chars().collect();
-        raw_decode(&chars).map_err(|e| e.pos)
+    fn decode(text: &str) -> Result<Value, usize> {
+        loads(text).map_err(|e| e.pos)
     }
 
-    /// Where decoding stops, which decides whether the questions array was cut short: only
-    /// whitespace from there on.
+    /// Where decoding stops.
     #[test]
     fn errors_stop_where_the_text_breaks() {
         let cases: &[(&str, usize)] = &[
@@ -485,43 +406,28 @@ mod tests {
     }
 
     #[test]
-    fn values_and_ends_match_python() {
-        let (value, end) = decode("[]x").unwrap();
-        assert_eq!((value, end), (Value::Array(vec![]), 2));
-        assert_eq!(decode("[ \n ]").unwrap().1, 5);
-        let (value, end) = decode("[\"\\ud800\\udc00x\"]").unwrap();
-        assert_eq!(end, 17);
-        let Value::Array(items) = value else { panic!() };
+    fn values_match_python() {
+        assert_eq!(decode("[ \n ]"), Ok(Value::Array(vec![])));
+        let Ok(Value::Array(items)) = decode("[\"\\ud800\\udc00x\"]") else {
+            panic!()
+        };
         assert_eq!(items[0].as_str().unwrap().as_str(), Some("\u{10000}x"));
-        let (value, _) = decode("[\"q\\ud800\", \"\\ud800\\ud800\"]").unwrap();
-        let Value::Array(items) = value else { panic!() };
+        let Ok(Value::Array(items)) = decode("[\"q\\ud800\", \"\\ud800\\ud800\"]") else {
+            panic!()
+        };
         let lone = items[0].as_str().unwrap();
         assert!(lone.has_surrogate());
-        assert_eq!(lone.debug(), "\"q\\u{d800}\"");
-        assert_eq!(items[1].as_str().unwrap().debug(), "\"\\u{d800}\\u{d800}\"");
-        let (value, _) = decode("[NaN, -Infinity, 1.5e3, true, null]").unwrap();
-        let Value::Array(items) = value else { panic!() };
-        let names: Vec<_> = items.iter().map(Value::type_name).collect();
-        assert_eq!(
-            names,
-            ["a number", "a number", "a number", "a boolean", "null"]
-        );
+        assert_eq!(lone.lossy(), "q\u{fffd}");
+        assert_eq!(items[1].as_str().unwrap().as_str(), None);
     }
 
     #[test]
-    fn repeated_keys() {
-        let (value, _) = decode("{\"a\": 1, \"b\": 2, \"a\": \"x\", \"a\": 3, \"b\": 4}").unwrap();
-        let Value::Object(object) = value else {
-            panic!()
-        };
-        assert_eq!(object.get("a"), Some(&Value::Number("1".into())));
-        let duplicates: Vec<_> = object.duplicates.iter().map(PyStr::lossy).collect();
-        assert_eq!(duplicates, ["a", "b"]);
+    fn a_repeated_key_keeps_its_last_value() {
         let Value::Object(object) = loads(" {\"a\": 1, \"a\": \"x\"} \n").unwrap() else {
             panic!()
         };
         assert!(object.get("a").unwrap().as_str().unwrap().is("x"));
-        assert!(object.duplicates.is_empty());
+        assert_eq!(object.entries.len(), 1);
     }
 
     #[test]

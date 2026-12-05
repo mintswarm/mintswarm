@@ -1,38 +1,46 @@
-//! Stage output capture: the stage-aware checks, the result-block fixtures and transcript edge
-//! cases beyond `save-output-selftest.py`.
+//! Stage reply capture: a valid reply's document and record, each refusal by its rule name, the
+//! stage-aware checks and transcript edge cases.
 
 #![cfg(test)]
 
 use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::question::QuestionViolation;
-use mintswarm_domain::work::{OutcomeStatus, ResultBlock, StageOutcome, StageOutput};
+use mintswarm_domain::work::{OutcomeStatus, StageOutcome, StageOutput};
 use mintswarm_rules::binding::digest;
 use mintswarm_rules::output::{
-    CONTENT_RULE, EXPECTED_RULE, canonical, capture, capture_transcript, check_expected,
+    CONTENT_RULE, EXPECTED, EXPECTED_RULE, QUESTIONS, RULES, canonical, capture,
+    capture_transcript, check_expected,
 };
 
-const DOCUMENT: &str = "# Review round 1: An issue\n\nPass, no findings.\n\n## Findings\n\n```yaml\nfindings: []\n```\n";
+const PATH: &str = ".mintswarm/job/outputs/review.md";
 
-/// A reply holding DOCUMENT and a result block made of `lines`, as the self-test's `result_reply`.
-fn result_reply(lines: &[&str]) -> String {
-    format!(
-        "````markdown\n{DOCUMENT}````\n\n```yaml\n{}\n```\n",
-        lines.join("\n")
-    )
+/// A review document with an empty-questions frontmatter, and a nested fence in its body.
+const DOCUMENT: &str = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n---\n\
+# Review round 1: An issue\n\nPass, no findings.\n\n## Findings\n\n```yaml\nfindings: []\n```\n";
+
+/// `document` in a four-backtick document block.
+fn reply_of(document: &str) -> String {
+    format!("````markdown\n{document}````\n")
 }
 
-/// A reply holding DOCUMENT and a valid result block with `artefact` and `outputs` as given.
-fn reply_with(artefact: &str, outputs: &str) -> String {
-    let artefact = format!("  artefact: {artefact}");
-    let outputs = format!("  outputs: {outputs}");
-    result_reply(&[
-        "msw-result:",
-        "  status: complete",
-        &artefact,
-        &outputs,
-        "  questions: []",
-        "  reason: \"\"",
-    ])
+/// The reply holding DOCUMENT.
+fn reply() -> String {
+    reply_of(DOCUMENT)
+}
+
+/// The rule name of the fault `capture` gives for `reply`.
+fn refused(reply: &str) -> &'static str {
+    match capture(reply, 1, PATH) {
+        Ok(_) => panic!("saved: {reply}"),
+        Err(fault) => {
+            let quoted = RULES.iter().find(|(name, _)| *name == fault.rule);
+            match quoted {
+                Some((_, text)) => assert_eq!(fault.quote, *text, "{reply}"),
+                None => assert_eq!(fault.quote, CONTENT_RULE, "{reply}"),
+            }
+            fault.rule
+        }
+    }
 }
 
 fn outcome(
@@ -66,6 +74,166 @@ fn listed(fault: &str) -> Vec<&str> {
         .lines()
         .filter_map(|line| line.strip_prefix("- "))
         .collect()
+}
+
+#[test]
+fn a_valid_reply_gives_its_document_and_record() {
+    let captured = capture(&reply(), 1, PATH).expect("the reply is saved");
+    assert_eq!(captured.document, DOCUMENT);
+    assert_eq!(captured.characters, DOCUMENT.chars().count());
+    let expected = StageOutcome {
+        status: OutcomeStatus::Complete,
+        artefact: ArtefactKind::Review,
+        round: 1,
+        outputs: vec![StageOutput {
+            kind: ArtefactKind::Review,
+            path: PATH.into(),
+            sha256: digest(DOCUMENT.as_bytes()),
+        }],
+        questions: Vec::new(),
+        reason: String::new(),
+        commit: None,
+        pr_title: None,
+    };
+    assert_eq!(captured.outcome, expected);
+    let record: StageOutcome = serde_json::from_str(&captured.record).unwrap();
+    assert_eq!(record, expected);
+}
+
+#[test]
+fn the_record_takes_every_header_key_from_the_frontmatter() {
+    let document = "---\nstatus: needs_input\nartefact: handoff\nquestions:\n  - id: q1\n    \
+kind: recommended\n    question: Which parser?\n    why: It decides the component.\n    \
+shape: one\n    options:\n      - {id: a, label: domain, consequence: Types and parser together.}\n      \
+- {id: b, label: runner, consequence: Only the runner parses.}\n    recommendation: {choice: [a], \
+reason: The types live in domain.}\nreason: \"\"\ncommit: \"feat(domain): add the parser\"\n\
+pr_title: \"feat(domain): a parser\"\n---\n# Handoff: a parser\n\nDone.\n";
+    let captured = capture(&reply_of(document), 3, "out/handoff.md").expect("saved");
+    let outcome = &captured.outcome;
+    assert_eq!(outcome.status, OutcomeStatus::NeedsInput);
+    assert_eq!(outcome.artefact, ArtefactKind::Handoff);
+    assert_eq!(outcome.round, 3);
+    assert_eq!(outcome.questions.len(), 1);
+    assert_eq!(outcome.questions[0].id, "q1");
+    assert_eq!(
+        outcome.commit.as_deref(),
+        Some("feat(domain): add the parser")
+    );
+    assert_eq!(outcome.pr_title.as_deref(), Some("feat(domain): a parser"));
+    assert_eq!(
+        outcome.outputs,
+        [StageOutput {
+            kind: ArtefactKind::Handoff,
+            path: "out/handoff.md".into(),
+            sha256: digest(captured.document.as_bytes()),
+        }]
+    );
+    let record: serde_json::Value = serde_json::from_str(&captured.record).unwrap();
+    assert_eq!(record["round"], 3);
+    assert_eq!(record["questions"][0]["kind"], "recommended");
+}
+
+#[test]
+fn each_refusal_names_its_rule() {
+    let doc = DOCUMENT;
+    let body = doc.split_once("---\n# ").map(|(_, rest)| rest).unwrap();
+    let cases: Vec<(&str, String)> = vec![
+        ("rule 1", "No document here.\n".into()),
+        ("rule 1", "".into()),
+        ("rule 2", format!("````markdown\n{doc}")),
+        ("rule 3", reply_of(&format!("{doc}````text\nx\n````\n"))),
+        ("rule 4", reply_of(&format!("# {body}"))),
+        ("rule 4", reply_of("---\nstatus: complete\n# Title\n")),
+        (
+            "rule 5",
+            reply_of(&doc.replace("artefact: review", "artefact: summary")),
+        ),
+        (
+            "rule 5",
+            reply_of(&doc.replace("reason: \"\"", "reason: \"\"\nextra: 1")),
+        ),
+        (
+            "rule 5",
+            reply_of(&doc.replace("questions: []", "questions: [}")),
+        ),
+        (
+            "rule 5",
+            reply_of(&doc.replace("artefact: review", "artefact: decision")),
+        ),
+        ("rule 5", reply_of(&doc.replace("artefact: review\n", ""))),
+        (
+            "rule 6",
+            format!(
+                "{}\n```yaml\nmsw-result:\n  status: complete\n```\n",
+                reply()
+            ),
+        ),
+        (
+            "rule 6",
+            format!("{}\n```msw-result\nstatus: complete\n```\n", reply()),
+        ),
+        ("rule 6", format!("{}\n{}", reply(), reply())),
+        ("rule 7", format!("```text\n{}```\n", reply())),
+        ("rule 7", format!("`````\n{}`````\n", reply())),
+        ("rule 8", reply_of(&format!("{doc}\n```json\n{{}}\n"))),
+        (
+            "rule 9",
+            reply_of(&format!("{doc}\n```msw-result\nx\n```\n")),
+        ),
+        ("rule 9", reply_of(&format!("{doc}\n```plan\nx\n```\n"))),
+        (
+            "rule 9",
+            reply_of(&format!("{doc}\n  ```review extra\nx\n  ```\n")),
+        ),
+        (
+            QUESTIONS,
+            reply_of(&doc.replace("status: complete", "status: needs_input")),
+        ),
+    ];
+    for (rule, reply) in cases {
+        assert_eq!(refused(&reply), rule, "{reply}");
+    }
+}
+
+#[test]
+fn needs_input_without_a_blocking_question_lists_the_status_rule() {
+    let reply = reply_of(&DOCUMENT.replace("status: complete", "status: needs_input"));
+    let fault = capture(&reply, 1, PATH).expect_err("needs_input with no question");
+    assert_eq!(fault.rule, QUESTIONS);
+    assert_eq!(fault.quote, CONTENT_RULE);
+    assert_eq!(
+        listed(&fault.fault),
+        [QuestionViolation::NeedsInputWithoutBlocking.to_string()]
+    );
+}
+
+#[test]
+fn fences_that_follow_the_rules_are_saved() {
+    let quoted = format!("{DOCUMENT}\n````text\n```json\n{{}}\n```\n````\n");
+    let five = format!("`````markdown\n{quoted}`````\n");
+    let with_text = format!(
+        "Here it is.\n\n```bash\nls\n```\n\n{}\nText after the document is ignored.\n```\n",
+        reply()
+    );
+    let indented = reply_of(&format!(
+        "{DOCUMENT}\n1. A step:\n   ```rust\n   fn f() {{}}\n   ```\n"
+    ));
+    for reply in [five, with_text, indented] {
+        assert!(capture(&reply, 1, PATH).is_ok(), "{reply}");
+    }
+}
+
+#[test]
+fn a_crlf_reply_is_saved_in_the_canonical_form() {
+    let reply = reply()
+        .replace('\n', "\r\n")
+        .replacen("````\r\n", "\n\n````\r\n", 1);
+    let captured = capture(&reply, 1, PATH).expect("the reply is saved");
+    assert_eq!(captured.document, DOCUMENT);
+    assert_eq!(
+        captured.outcome.outputs[0].sha256,
+        digest(DOCUMENT.as_bytes())
+    );
 }
 
 #[test]
@@ -138,7 +306,7 @@ fn check_expected_names_each_field() {
     ];
     for (outcome, field) in cases {
         let fault = check_expected(&outcome, ArtefactKind::Plan).expect_err(field);
-        assert_eq!(fault.rule, "Result block");
+        assert_eq!(fault.rule, EXPECTED);
         assert_eq!(fault.quote, EXPECTED_RULE);
         let found = listed(&fault.fault);
         assert_eq!(found.len(), 1, "{}", fault.fault);
@@ -154,92 +322,13 @@ fn check_expected_names_each_field() {
     assert!(
         fault
             .fault
-            .starts_with("the result block has 3 violations:\n")
+            .starts_with("the frontmatter has 3 violations:\n")
     );
-}
-
-/// `questions` empty under `needs_input` is rejected by `capture`, before `check_expected` runs,
-/// under the `needs_input` status rule. Its message, which the domain's `StageOutcome::check`
-/// gives, names the field through that rule rather than starting with `questions:`.
-#[test]
-fn needs_input_without_a_blocking_question_is_rejected() {
-    let reply = result_reply(&[
-        "msw-result:",
-        "  status: needs_input",
-        "  artefact: review",
-        "  outputs: [.mintswarm/job/outputs/review.md]",
-        "  questions: []",
-        "  reason: \"\"",
-    ]);
-    let fault = capture(&reply, 1).expect_err("needs_input with no question");
-    assert_eq!(fault.rule, "Result block");
-    assert_eq!(fault.quote, CONTENT_RULE);
-    assert_eq!(
-        listed(&fault.fault),
-        [QuestionViolation::NeedsInputWithoutBlocking.to_string()]
-    );
-}
-
-/// The result-block fixtures: each case's name, its `block.yaml` and its `result.json`.
-const RESULT_BLOCKS: [(&str, &str, &str); 3] = [
-    (
-        "complete-assumptions",
-        include_str!("fixtures/result-blocks/complete-assumptions/block.yaml"),
-        include_str!("fixtures/result-blocks/complete-assumptions/result.json"),
-    ),
-    (
-        "complete-empty",
-        include_str!("fixtures/result-blocks/complete-empty/block.yaml"),
-        include_str!("fixtures/result-blocks/complete-empty/result.json"),
-    ),
-    (
-        "needs-input",
-        include_str!("fixtures/result-blocks/needs-input/block.yaml"),
-        include_str!("fixtures/result-blocks/needs-input/result.json"),
-    ),
-];
-
-#[test]
-fn each_result_block_fixture_gives_its_record() {
-    for (case, block, result) in RESULT_BLOCKS {
-        let lines: Vec<&str> = block.trim_end_matches('\n').split('\n').collect();
-        let block: ResultBlock = serde_json::from_str(result)
-            .unwrap_or_else(|error| panic!("{case}: result.json: {error}"));
-        let expected = StageOutcome {
-            status: block.status,
-            artefact: block.artefact,
-            round: 1,
-            outputs: vec![StageOutput {
-                kind: block.artefact,
-                path: block.outputs[0].clone(),
-                sha256: digest(DOCUMENT.as_bytes()),
-            }],
-            questions: block.questions,
-            reason: block.reason,
-            commit: block.commit,
-            pr_title: block.pr_title,
-        };
-        let captured =
-            capture(&result_reply(&lines), 1).unwrap_or_else(|fault| panic!("{case}: {fault}"));
-        assert_eq!(captured.outcome, expected, "{case}");
-        let record: StageOutcome = serde_json::from_str(&captured.record).unwrap();
-        assert_eq!(record, expected, "{case}");
-        assert_eq!(captured.document, DOCUMENT);
-        assert_eq!(captured.characters, DOCUMENT.chars().count());
-    }
 }
 
 #[test]
 fn transcript_edge_records_select_as_python_does() {
-    let reply = result_reply(&[
-        "msw-result:",
-        "  status: complete",
-        "  artefact: review",
-        "  outputs: [.mintswarm/job/outputs/review.md]",
-        "  questions: []",
-        "  reason: \"\"",
-    ]);
-    let reply_json = serde_json::to_string(&reply).unwrap();
+    let reply_json = serde_json::to_string(&reply()).unwrap();
     let assistant = |id: &str, text: &str| {
         format!(
             r#"{{"type": "assistant", "message": {{"id": "{id}", "role": "assistant", "content": [{{"type": "text", "text": {text}}}]}}}}"#
@@ -257,16 +346,31 @@ fn transcript_edge_records_select_as_python_does() {
         "not json".into(),
     ]
     .join("\n");
-    let found = capture_transcript(&transcript, 1);
+    let found = capture_transcript(&transcript, 1, PATH);
     let message = found.message.expect("a message is selected");
     assert_eq!(message.describe(), "assistant message 1 of 4 (msg_1)");
     assert_eq!(found.result.expect("the reply is saved").document, DOCUMENT);
 
-    let none = capture_transcript("{\"type\": \"user\"}\n", 1);
+    let none = capture_transcript("{\"type\": \"user\"}\n", 1, PATH);
     assert_eq!(none.message, None);
     let fault = none.result.expect_err("no assistant text");
     assert_eq!(fault.fault, "no assistant text in the transcript");
     assert_eq!(fault.rule, "rule 1");
+}
+
+#[test]
+fn an_unfenced_final_message_is_refused_under_rule_1() {
+    for text in [DOCUMENT, "# Review\n\nNo frontmatter.\n"] {
+        let earlier = serde_json::to_string(&reply()).unwrap();
+        let last = serde_json::to_string(text).unwrap();
+        let transcript = format!(
+            "{{\"type\": \"assistant\", \"message\": {{\"id\": \"m1\", \"role\": \"assistant\", \"content\": [{{\"type\": \"text\", \"text\": {earlier}}}]}}}}\n\
+             {{\"type\": \"assistant\", \"message\": {{\"id\": \"m2\", \"role\": \"assistant\", \"content\": [{{\"type\": \"text\", \"text\": {last}}}]}}}}\n"
+        );
+        let found = capture_transcript(&transcript, 1, PATH);
+        assert_eq!(found.message.expect("selected").index, 1, "{text}");
+        assert_eq!(found.result.expect_err("unfenced").rule, "rule 1", "{text}");
+    }
 }
 
 #[test]
@@ -306,60 +410,5 @@ fn canonical_maps_line_endings_and_final_newlines() {
     ] {
         let once = canonical(text);
         assert_eq!(canonical(&once), once, "{text:?}");
-    }
-}
-
-#[test]
-fn capture_refuses_an_unknown_artefact_kind() {
-    let fault = capture(
-        &reply_with("summary", "[.mintswarm/job/outputs/summary.md]"),
-        1,
-    )
-    .expect_err("an unknown kind");
-    assert_eq!(fault.rule, "Result block");
-    assert_eq!(fault.quote, CONTENT_RULE);
-    assert_eq!(listed(&fault.fault).len(), 1, "{}", fault.fault);
-}
-
-#[test]
-fn capture_refuses_a_block_without_exactly_one_output() {
-    for outputs in ["[]", "[.mintswarm/job/outputs/plan.md, extra.md]"] {
-        let fault = capture(&reply_with("plan", outputs), 1).expect_err(outputs);
-        assert_eq!(fault.rule, "Result block");
-        assert_eq!(fault.quote, CONTENT_RULE);
-        assert_eq!(listed(&fault.fault).len(), 1, "{}", fault.fault);
-    }
-}
-
-#[test]
-fn capture_records_the_kind_path_and_sha256_of_the_saved_bytes() {
-    let reply = reply_with("review", "[.mintswarm/job/outputs/review.md]")
-        .replace('\n', "\r\n")
-        .replacen("````\r\n", "\n\n````\r\n", 1);
-    let captured = capture(&reply, 1).expect("the reply is saved");
-    assert_eq!(captured.document, DOCUMENT);
-    assert_eq!(
-        captured.outcome.outputs,
-        [StageOutput {
-            kind: ArtefactKind::Review,
-            path: ".mintswarm/job/outputs/review.md".into(),
-            sha256: digest(captured.document.as_bytes()),
-        }]
-    );
-    assert_eq!(captured.outcome.artefact, ArtefactKind::Review);
-}
-
-#[test]
-fn capture_records_its_round() {
-    let reply = reply_with("review", "[.mintswarm/job/outputs/review.md]");
-    for round in [1, 2] {
-        let captured = capture(&reply, round).expect("the reply is saved");
-        assert_eq!(captured.outcome.round, round);
-        let record: serde_json::Value = serde_json::from_str(&captured.record).unwrap();
-        assert_eq!(record["round"], round);
-        assert_eq!(
-            record["outputs"][0]["path"],
-            ".mintswarm/job/outputs/review.md"
-        );
     }
 }

@@ -28,7 +28,7 @@
 //! 2. `commit`: when something is staged, `tool commit` with the title and `Refs #<issue>`, which
 //!    formats the staged files with the configured `pipeline.gates.format` commands and commits
 //!    them as the bot; nothing staged is nothing to do.
-//! 3. `address`: copies an `--address` file whose first byte is `#` to
+//! 3. `address`: copies an `--address` file whose first bytes are `#`, or `---` and LF, to
 //!    `.mintswarm/job/outputs/address.md`, or saves it there with `save-output --round N`.
 //! 4. `base-config`: writes the project config's source document at `origin/<work branch>` to
 //!    `.mintswarm/job/inputs/base-config.yaml`, and the config's `pipeline.gates.run` to

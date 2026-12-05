@@ -10,9 +10,9 @@
 //!   - [`binding`]: sha256 digests and the bindings of files to them;
 //!   - [`exit`]: the 0, 1 and 2 exit-code contract;
 //!   - [`io_phrase`]: the fixed phrases for a file that cannot be read or written.
-//! - [`output`]: a stage's output document and `msw-result` block, captured from its final reply
-//!   or a Claude Code transcript as `save-output.py` captures them, and the stage-aware checks
-//!   on the outcome.
+//! - [`output`]: a stage's reply, its one output document opened by the frontmatter whose header
+//!   is the stage result, captured from its final reply or a Claude Code transcript as both
+//!   savers capture it, and the stage-aware checks on the outcome.
 //! - [`frontmatter`]: the one reader of a stage artefact's frontmatter, which splits a document
 //!   at its `---` lines and reads the block as its kind's, and the renderers of its data keys
 //!   for people, such as the questions as `## Questions` bullets.

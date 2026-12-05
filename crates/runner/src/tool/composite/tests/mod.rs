@@ -17,7 +17,7 @@ use tempfile::TempDir;
 
 use mintswarm_config::{CONFIG_FILE, SETUP_FILE};
 
-use super::{Settings, read_status};
+use super::{Settings, is_saved_document, read_status};
 use crate::exec::git::tests::{SETUP_LOCATION, fixture_command, setup_yaml};
 use crate::tool::run_gates::Env;
 
@@ -498,4 +498,21 @@ fn a_rename_record_s_original_path_is_not_an_entry() {
     let status = read_status(b"UU both\0?? .mintswarm/job/x\0?? a/__pycache__/b.pyc\0");
     assert_eq!(status.unmerged, vec![b"both".to_vec()]);
     assert!(status.untracked.is_empty());
+}
+
+#[test]
+fn a_saved_document_starts_with_a_title_or_its_frontmatter() {
+    for saved in [&b"# Handoff\n"[..], b"---\nstatus: complete\n---\n# Handoff\n", b"#"] {
+        assert!(is_saved_document(saved), "{saved:?}");
+    }
+    for other in [
+        &b"{\"type\": \"assistant\"}\n"[..],
+        b"---\r\nstatus: complete\n",
+        b"----\n",
+        b"--- \n",
+        b" # Handoff\n",
+        b"",
+    ] {
+        assert!(!is_saved_document(other), "{other:?}");
+    }
 }

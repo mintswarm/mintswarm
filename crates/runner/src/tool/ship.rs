@@ -36,7 +36,7 @@
 //!    branch goes to a separate rebase round.
 //! 4. `vcs-json`: writes `.mintswarm/job/inputs/vcs.json` with the one merge base of HEAD and
 //!    `origin/<work branch>`.
-//! 5. `handoff`: copies a `--handoff` file whose first byte is `#` to
+//! 5. `handoff`: copies a `--handoff` file whose first bytes are `#`, or `---` and LF, to
 //!    `.mintswarm/job/outputs/handoff.md`, or saves it there with `save-output --round N`.
 //! 6. `base-config`: writes the project config's source document at `origin/<work branch>` to
 //!    `.mintswarm/job/inputs/base-config.yaml`, and the config's `pipeline.gates.run` to
