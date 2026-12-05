@@ -16,17 +16,20 @@ use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::queue::{Retries, RetryDecision};
-use mintswarm_proto::job::counters::ItemCounters;
+use mintswarm_domain::records::Mode;
+use mintswarm_proto::job::counters::{Facts, ItemCounters, JobCounters, WorkItem};
 use mintswarm_proto::job::kind::Kind;
-use mintswarm_proto::job::planner::EscalationPayload;
+use mintswarm_proto::job::planner::{EscalationPayload, PlanInput, plan};
 use mintswarm_proto::job::queue::{
     AssignSettings, AttemptFailure, Carry, Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder,
     JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, RetrySettings,
     ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
+use mintswarm_proto::job::v1;
 use mintswarm_proto::job::v1::{
-    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+    AssignReason, BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobStatus,
+    WorkItemKind,
 };
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
@@ -2112,6 +2115,14 @@ const JOB_KIND_UP: &str =
 const JOB_KIND_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261205104047_job_kind_names.down.sql");
 
+/// The migration that renames the assign reasons in effect payloads to their generated `job/v1`
+/// names, by its file stem.
+const ASSIGN_REASON_NAMES: &str = "20261205134030_assign_reason_names";
+const ASSIGN_REASON_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261205134030_assign_reason_names.up.sql");
+const ASSIGN_REASON_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261205134030_assign_reason_names.down.sql");
+
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -2207,6 +2218,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        ASSIGN_REASON_DOWN,
+        "the assign reason names' down migration",
+    )
+    .await;
     run_migration(&admin, JOB_KIND_DOWN, "the job kind names' down migration").await;
     run_migration(
         &admin,
@@ -2252,6 +2269,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, JOB_KIND_UP, "the job kind names' up migration").await;
+    run_migration(
+        &admin,
+        ASSIGN_REASON_UP,
+        "the assign reason names' up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -2631,6 +2654,18 @@ async fn schema_ready_reads_the_ledger_row() {
         )
         .await
         .expect("the ledger row is stored");
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+
+    admin
+        .execute(
+            "INSERT INTO mintswarm_migrations.ledger (schema, version) VALUES ('mintswarm', $1)",
+            &[&&ASSIGN_REASON_NAMES[..14]],
+        )
+        .await
+        .expect("the ledger row is stored");
     queue.schema_ready().await.expect("the schema is ready");
 }
 
@@ -2959,6 +2994,203 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
     assert_eq!(catalog(&admin).await, unmigrated);
     run_migration(&admin, JOB_KIND_UP, "the job kind names' up migration").await;
     assert_eq!(catalog(&admin).await, migrated);
+
+    migrations::apply(db.config(), migrations::embedded())
+        .await
+        .expect("the later migrations apply");
+    queue.schema_ready().await.expect("the schema is ready");
+}
+
+/// The `assign` effect payload `planner::plan` gives for one row that assigns for `reason`: the
+/// finished job's kind, the event and the facts under which that row's guard holds.
+fn planned_assign(reason: AssignReason) -> Value {
+    let (kind, event, item_kind) = match reason {
+        AssignReason::Unspecified => panic!("no row assigns for an unspecified reason"),
+        AssignReason::NeedsInput => (
+            JobKind::Analyse,
+            v1::Event::StageNeedsInput,
+            WorkItemKind::Implementation,
+        ),
+        AssignReason::Design => (
+            JobKind::Design,
+            v1::Event::StageComplete,
+            WorkItemKind::Design,
+        ),
+        AssignReason::Decomposition => (
+            JobKind::Decompose,
+            v1::Event::StageComplete,
+            WorkItemKind::Plan,
+        ),
+        AssignReason::PlanApproval => (
+            JobKind::DecidePlan,
+            v1::Event::Decided,
+            WorkItemKind::Implementation,
+        ),
+        AssignReason::Review => (
+            JobKind::DecideLanding,
+            v1::Event::Decided,
+            WorkItemKind::Implementation,
+        ),
+        AssignReason::ExternalSteps => (
+            JobKind::Release,
+            v1::Event::Released,
+            WorkItemKind::Implementation,
+        ),
+        AssignReason::Escalation => (
+            JobKind::Analyse,
+            v1::Event::ModelUnavailable,
+            WorkItemKind::Implementation,
+        ),
+    };
+    // Every flag is false, so the plan decision is human; the release has external steps.
+    let mut facts = Facts::new(3, Mode::Shadow, Mode::Shadow);
+    facts.external_steps = reason == AssignReason::ExternalSteps;
+    let planned = plan(&PlanInput {
+        kind: Kind::Job(kind),
+        running: true,
+        event,
+        item: WorkItem::new(item_kind),
+        job: JobCounters::default(),
+        retries: RETRIES,
+        escalation: None,
+        blocked: None,
+        admitted: true,
+        facts: &facts,
+        children: &[],
+    })
+    .unwrap_or_else(|error| panic!("{kind} on {event} is planned: {error:?}"));
+    let assigns: Vec<_> = planned
+        .effects
+        .iter()
+        .filter(|effect| effect.payload["action"] == "assign")
+        .collect();
+    assert_eq!(assigns.len(), 1, "{kind} on {event}: {:?}", planned.effects);
+    assert_eq!(assigns[0].kind, Kind::Job(JobKind::Effect));
+    assigns[0].payload.clone()
+}
+
+/// Every stored job payload, as the row's id and the stored text, sorted.
+async fn stored_payloads(admin: &Client) -> Vec<(i64, String)> {
+    admin
+        .query(
+            "SELECT id, payload::text FROM mintswarm.jobs ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+#[tokio::test]
+async fn old_assign_reasons_migrate_to_the_generated_names() {
+    let (db, _) = pg::migrated_database(&tree_before(ASSIGN_REASON_NAMES))
+        .await
+        .expect("the test database is migrated up to the assign reason names");
+    let admin = admin(&db).await;
+    let queue = PgJobQueue::new(pool_on(&db));
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+    let item: i64 = admin
+        .query_one(
+            "INSERT INTO mintswarm.work_items (project_id, issue, kind) \
+             VALUES ($1, 1, $2) RETURNING id",
+            &[&PROJECT, &WorkItemKind::Implementation.as_str_name()],
+        )
+        .await
+        .expect("a work item is stored")
+        .get(0);
+    let insert_job = "INSERT INTO mintswarm.jobs (work_item_id, kind, executor, payload) \
+                      VALUES ($1, $2, $3, $4::text::jsonb) RETURNING id";
+    let insert = async |kind: &str, payload: &Value| -> i64 {
+        admin
+            .query_one(
+                insert_job,
+                &[
+                    &item,
+                    &kind,
+                    &Executor::Plane.as_str_name(),
+                    &payload.to_string(),
+                ],
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{payload} is stored: {error:?}"))
+            .get(0)
+    };
+
+    // `effect_job`'s old output, wrapping `effect_args`' old output: the assign reason by its
+    // snake_case name, for every reason.
+    let effect = JobKind::Effect.as_str_name();
+    let mut assigns = Vec::new();
+    for reason in specified::<AssignReason>() {
+        let payload = json!({
+            "action": "assign",
+            "args": {"reason": old_name(reason.as_str_name(), "ASSIGN_REASON_")},
+        });
+        assigns.push((insert(effect, &payload).await, reason));
+    }
+    // Left as they are: an effect that is not an assign, an effect whose reason is no listed old
+    // name, and a job of another kind whose payload holds an old reason.
+    let controls = [
+        insert(effect, &json!({"action": "mark_pr_ready", "args": {}})).await,
+        insert(
+            effect,
+            &json!({"action": "assign", "args": {"reason": "no_such_reason"}}),
+        )
+        .await,
+        insert(
+            JobKind::Analyse.as_str_name(),
+            &json!({"args": {"reason": "review"}}),
+        )
+        .await,
+    ];
+    let old = stored_payloads(&admin).await;
+
+    migrations::apply(db.config(), &tree_through(ASSIGN_REASON_NAMES))
+        .await
+        .expect("the assign reason names migration applies");
+    for (id, reason) in &assigns {
+        let value: Value = serde_json::from_str(&stored(&admin, "jobs", "payload", *id).await)
+            .expect("the payload is JSON");
+        let name = value["args"]["reason"].as_str().expect("a reason name");
+        assert_eq!(AssignReason::from_str_name(name), Some(*reason), "{id}");
+        assert_eq!(value, planned_assign(*reason), "{id}");
+    }
+    let migrated = stored_payloads(&admin).await;
+    for id in controls {
+        let before = old.iter().find(|(row, _)| *row == id).expect("seeded");
+        assert_eq!(
+            stored(&admin, "jobs", "payload", id).await,
+            before.1,
+            "{id}"
+        );
+    }
+
+    run_migration(
+        &admin,
+        ASSIGN_REASON_DOWN,
+        "the assign reason names' down migration",
+    )
+    .await;
+    assert_eq!(stored_payloads(&admin).await, old);
+    run_migration(
+        &admin,
+        ASSIGN_REASON_UP,
+        "the assign reason names' up migration",
+    )
+    .await;
+    assert_eq!(stored_payloads(&admin).await, migrated);
 
     migrations::apply(db.config(), migrations::embedded())
         .await
