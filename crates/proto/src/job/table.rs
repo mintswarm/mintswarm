@@ -1870,7 +1870,7 @@ mod tests {
     }
 
     #[test]
-    fn action_names_are_snake_case() {
+    fn action_names_are_snake_case_over_generated_kinds() {
         let mut names: Vec<_> = table()
             .iter()
             .flat_map(|row| row.actions.iter().map(|a| a.to_string()))
@@ -1878,17 +1878,30 @@ mod tests {
             .collect();
         names.sort();
         names.dedup();
-        let snake = |text: &str| text.chars().all(|c| c.is_ascii_lowercase() || c == '_');
-        let generated = |text: &str| text.chars().all(|c| c.is_ascii_uppercase() || c == '_');
+        let snake = |text: &str| {
+            !text.is_empty() && text.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+        };
         for name in &names {
             let (head, argument) = match name.split_once('(') {
-                Some((head, rest)) => (head, rest.strip_suffix(')').expect("closed argument")),
-                None => (name.as_str(), ""),
+                Some((head, rest)) => (head, Some(rest.strip_suffix(')').expect("closed"))),
+                None => (name.as_str(), None),
             };
-            assert!(
-                snake(head) && (snake(argument) || generated(argument)),
-                "{name}"
-            );
+            assert!(snake(head), "{name}");
+            let Some(argument) = argument else {
+                continue;
+            };
+            // Only a kind or a cause is named by its generated `job/v1` name; every other
+            // argument is snake_case.
+            let well_named = match head {
+                "job" => JobKind::from_str_name(argument)
+                    .is_some_and(|kind| kind != JobKind::Unspecified),
+                "interaction" => InteractionKind::from_str_name(argument)
+                    .is_some_and(|kind| kind != InteractionKind::Unspecified),
+                "escalate" => EscalationCause::from_str_name(argument)
+                    .is_some_and(|cause| cause != EscalationCause::Unspecified),
+                _ => snake(argument),
+            };
+            assert!(well_named, "{name}");
         }
     }
 
