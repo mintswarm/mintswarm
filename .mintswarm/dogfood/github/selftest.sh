@@ -28,8 +28,8 @@
 # each); the bot identity include; push.sh pushes and refusals; the inline
 # credential helper; bot-gh.sh; keeper-gh.sh, which always mints the keeper's
 # token and refuses the bee's config; reviewer resolution; assignment and release of
-# approvers; re-classification of a split issue and the parent check before
-# children are filed; landing a PR as the keeper with land.py, on the keeper's
+# approvers; re-classification of a split issue, read from the analysis
+# frontmatter, and the parent check before children are filed; landing a PR as the keeper with land.py, on the keeper's
 # approval steer (a bee one never counts) or, for a glossary PR, a person's or
 # the keeper's plan or design record as its source, run inside a
 # sandbox repository whose config at --base gives merge.apps, and each of its
@@ -40,7 +40,7 @@
 # per-account cache (learnt from an issue, a recreated field, a refused stale id,
 # a renamed field, a failure that keeps the cache, fields resolve, the account
 # key); its verdict mode for plan, decomp and pr; its short-title mode (the
-# analysis section read strictly, written only when the field or label is
+# analysis frontmatter's short_title, written only when the field or label is
 # empty, and the case-keeping fallback and sanitising rule); and the README's
 # msw-state section against tracker.state.options, whose checks run the shared
 # tracker-state.json cases as the Rust loader does; push.sh, land.py and
@@ -71,6 +71,13 @@
 # keys; root and append --issue, which read the tracker, stay faked. The other
 # cases run as without MSW_IMPL.
 #
+# reclassify.py split and msw-state.py short-title read and set read the
+# analysis frontmatter through mintswarm-runner tool frontmatter show. They get
+# MSW_RUST_BIN, when it names an executable file, per call as the frontmatter
+# runner, kept apart from the fake fact runner; the analyses in their cases hold
+# no data section in the prose. Without one, as in the Linux check, those cases
+# print one skip line each and the other cases still run.
+#
 # Prints one line per check and exits 0 only if every check passed.
 # Needs shellcheck, jq, yq, openssl, python3 and git.
 #
@@ -82,6 +89,10 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+frontmatter_runner=""   # the mintswarm-runner reclassify.py and msw-state.py read frontmatter with, when given
+if [ -n "${MSW_RUST_BIN:-}" ] && [ -f "$MSW_RUST_BIN" ] && [ -x "$MSW_RUST_BIN" ]; then
+  frontmatter_runner="$(cd "$(dirname "$MSW_RUST_BIN")" && pwd)/$(basename "$MSW_RUST_BIN")"
+fi
 case "${MSW_IMPL:-}" in
   "") real_runner="" ;;
   rust)
@@ -2910,150 +2921,145 @@ C="$here/reclassify.py"
 check "reclassify.py compiles" \
   python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
   "$C" "$sandbox/reclassify.pyc"
-rc() { python3 -I "$C" "$@"; }
+rc() { MSW_RUST_BIN="$frontmatter_runner" python3 -I "$C" "$@"; }
 writes() { jq -c 'select(.cmd == "gh") | .argv | select(index("PATCH") or index("POST"))' "$argv_log" | wc -l | tr -d ' '; }
 issue_type() { jq -r --arg n "$1" '.[$n].type // "null"' "$MSW_STUB_STATE/issues.json"; }
 comments() { jq -r --arg n "$1" '.[$n].comments // [] | length' "$MSW_STUB_STATE/issues.json"; }
 comment_body() { jq -r --arg n "$1" '.[$n].comments[0].body' "$MSW_STUB_STATE/issues.json"; }
-analysis() {  # analysis FILE JSON: an analysis whose ## Split holds JSON
-  printf '# Analysis: x\n\n## Components\n\nagents, docs\n\n## Split\n\n```json\n%s\n```\n\n## Approaches\n\n```json\n{"not": "this"}\n```\n' \
-    "$2" > "$1"
-}
-URL=https://github.com/mintswarm/mintswarm/issues/21#artifact-1
-FINDING="It spans agents and docs."
-analysis "$sandbox/split.md" '{"split": {"proposed": true, "reason": "components", "components": ["agents", "docs"], "finding": "It spans agents and docs."}}'
-analysis "$sandbox/nosplit.md" '{"split": {"proposed": false, "reason": "none", "components": ["agents"], "finding": ""}}'
-analysis "$sandbox/broken.md" '{"split": {"proposed": true,'
-printf '# Analysis: x\n\n## Components\n\nagents\n' > "$sandbox/missing.md"
-cat > "$sandbox/decoy.md" <<'MD'
+if [ -n "$frontmatter_runner" ]; then
+  analysis() {  # analysis FILE SPLIT [STATUS]: an analysis whose frontmatter's split is SPLIT, a YAML flow mapping, with no data section in the prose
+    printf -- '---\nstatus: %s\nartefact: analysis\nreason: ""\nsplit: %s\nsize: {value: M, reasons: [One reason.]}\nshort_title: Split change\n---\n# Analysis: x\n\n## Components\n\nagents, docs\n\n## Approaches\n\n```json\n{"not": "this"}\n```\n' \
+      "${3:-complete}" "$2" > "$1"
+  }
+  URL=https://github.com/mintswarm/mintswarm/issues/21#artifact-1
+  FINDING="It spans agents and docs."
+  analysis "$sandbox/split.md" '{proposed: true, reason: components, components: [agents, docs], finding: "It spans agents and docs."}'
+  analysis "$sandbox/nosplit.md" '{proposed: false, reason: none, components: [agents], finding: ""}'
+  analysis "$sandbox/refused.md" '{proposed: true, reason: none, components: [agents], finding: "A finding."}'
+  printf -- '---\nstatus: failed\nartefact: analysis\nreason: An input is missing.\n---\n# Analysis: x\n' > "$sandbox/missing.md"
+  printf -- '---\nstatus: complete\nartefact: design\nreason: ""\n---\n# Design: x\n' > "$sandbox/design.md"
+  cat > "$sandbox/prose.md" <<'MD'
 # Analysis: x
 
-## Existing context
+## Split
 
-The analyse template ends with:
+```json
+{"split": {"proposed": true, "reason": "components", "components": ["agents"], "finding": "In the prose."}}
+```
+MD
+  analysis "$sandbox/decoy.md" '{proposed: false, reason: none, components: [agents], finding: ""}'
+  cat >> "$sandbox/decoy.md" <<'MD'
 
-````markdown
 ## Split
 
 ```json
 {"split": {"proposed": true, "reason": "other", "components": [], "finding": "decoy"}}
 ```
-````
-
-~~~
-## Split
-~~~
-
-## Split
-
-```json
-{"split": {"proposed": false, "reason": "none", "components": ["agents"], "finding": ""}}
-```
-
-## Approaches
-
-```json
-{"not": "this"}
-```
 MD
-epic_base="$(commit_config 'tracker: {kinds: {design: {issue_type: Design}, plan: {issue_type: Epic}, implementation: {issue_type: Task}}}')"
+  epic_base="$(commit_config 'tracker: {kinds: {design: {issue_type: Design}, plan: {issue_type: Epic}, implementation: {issue_type: Task}}}')"
 
-seed 21 '{"assignees": [], "events": [], "type": "Task"}'
-before="$(writes)"
-out="$(rc split 21 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-check "split re-classifies a Task and prints kind, state, comment and package" eq "$out" "kind: plan
+  seed 21 '{"assignees": [], "events": [], "type": "Task"}'
+  before="$(writes)"
+  out="$(rc split 21 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
+  check "split re-classifies a Task and prints kind, state, comment and package" eq "$out" "kind: plan
 state: Decomposing (re-classified as plan)
 comment: https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100
 package: Re-classified from Task to Plan: $FINDING (https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100)"
-check "split PATCHes the issue through bot-gh.sh" \
-  gh_argv_seen '["api","--method","PATCH","repos/{owner}/{repo}/issues/21","--input","-"]'
-check "split sends the plan type on stdin" present '{"type": "Plan"}' "$MSW_STUB_STATE/stdin-gh.log"
-check "issue 21 is now a Plan" eq "$(issue_type 21)" "Plan"
-check "split posts one comment and makes two writes in all" eq "$(comments 21) $(( $(writes) - before ))" "1 2"
-check "the comment holds the marker" present "<!-- mintswarm: reclassified -->" <(comment_body 21)
-check "the comment names the old and new types" present 'from `Task` to `Plan`' <(comment_body 21)
-check "the comment holds the finding" present "$FINDING" <(comment_body 21)
-check "the comment holds the analysis URL" present "$URL" <(comment_body 21)
-check "the comment names the components" present '`agents`, `docs`' <(comment_body 21)
+  check "split PATCHes the issue through bot-gh.sh" \
+    gh_argv_seen '["api","--method","PATCH","repos/{owner}/{repo}/issues/21","--input","-"]'
+  check "split sends the plan type on stdin" present '{"type": "Plan"}' "$MSW_STUB_STATE/stdin-gh.log"
+  check "issue 21 is now a Plan" eq "$(issue_type 21)" "Plan"
+  check "split posts one comment and makes two writes in all" eq "$(comments 21) $(( $(writes) - before ))" "1 2"
+  check "the comment holds the marker" present "<!-- mintswarm: reclassified -->" <(comment_body 21)
+  check "the comment names the old and new types" present 'from `Task` to `Plan`' <(comment_body 21)
+  check "the comment holds the finding" present "$FINDING" <(comment_body 21)
+  check "the comment holds the analysis URL" present "$URL" <(comment_body 21)
+  check "the comment names the components" present '`agents`, `docs`' <(comment_body 21)
 
-before="$(writes)"
-out="$(rc split 21 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-check "a re-run on the Plan issue prints the four lines with the existing comment's URL" eq "$out" "kind: plan
+  before="$(writes)"
+  out="$(rc split 21 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
+  check "a re-run on the Plan issue prints the four lines with the existing comment's URL" eq "$out" "kind: plan
 state: Decomposing (re-classified as plan)
 comment: https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100
 package: Re-classified from Task to Plan: $FINDING (https://github.com/mintswarm/mintswarm/issues/21#issuecomment-100)"
-check "and sends no PATCH and no second comment" eq "$(( $(writes) - before )) $(comments 21)" "0 1"
-check "it lists the issue's comments, all pages" \
-  gh_argv_seen '["api","--paginate","--slurp","repos/{owner}/{repo}/issues/21/comments"]'
+  check "and sends no PATCH and no second comment" eq "$(( $(writes) - before )) $(comments 21)" "0 1"
+  check "it lists the issue's comments, all pages" \
+    gh_argv_seen '["api","--paginate","--slurp","repos/{owner}/{repo}/issues/21/comments"]'
 
-seed 27 '{"assignees": [], "events": [], "type": "Task", "comment_failures": 1}'
-comment_fails() {  # exit 1 when the comment POST fails, after the type has changed
-  local rc=0
-  rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" >"$sandbox/rc.out" 2>&1 || rc=$?
-  cat "$sandbox/rc.out"
-  eq "$rc" 1
-}
-check "a failed comment POST fails split with 1" comment_fails
-check "and leaves the issue a Plan with no comment" eq "$(issue_type 27) $(comments 27)" "Plan 0"
-before="$(writes)"
-out="$(rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-check "a re-run posts the missing comment and prints all four lines" eq "$out" "kind: plan
+  seed 27 '{"assignees": [], "events": [], "type": "Task", "comment_failures": 1}'
+  comment_fails() {  # exit 1 when the comment POST fails, after the type has changed
+    local rc=0
+    rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" >"$sandbox/rc.out" 2>&1 || rc=$?
+    cat "$sandbox/rc.out"
+    eq "$rc" 1
+  }
+  check "a failed comment POST fails split with 1" comment_fails
+  check "and leaves the issue a Plan with no comment" eq "$(issue_type 27) $(comments 27)" "Plan 0"
+  before="$(writes)"
+  out="$(rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
+  check "a re-run posts the missing comment and prints all four lines" eq "$out" "kind: plan
 state: Decomposing (re-classified as plan)
 comment: https://github.com/mintswarm/mintswarm/issues/27#issuecomment-100
 package: Re-classified from Task to Plan: $FINDING (https://github.com/mintswarm/mintswarm/issues/27#issuecomment-100)"
-check "with exactly one comment, one write and no PATCH" eq "$(comments 27) $(( $(writes) - before ))" "1 1"
-check "the late comment holds the marker and names Task to Plan" \
-  present 'from `Task` to `Plan`' <(comment_body 27)
-check "and the marker" present "<!-- mintswarm: reclassified -->" <(comment_body 27)
-before="$(writes)"
-out="$(rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-check "a further re-run writes nothing and reuses the comment" \
-  eq "$(comments 27) $(( $(writes) - before )) $(sed -n 3p <<<"$out")" \
-  "1 0 comment: https://github.com/mintswarm/mintswarm/issues/27#issuecomment-100"
+  check "with exactly one comment, one write and no PATCH" eq "$(comments 27) $(( $(writes) - before ))" "1 1"
+  check "the late comment holds the marker and names Task to Plan" \
+    present 'from `Task` to `Plan`' <(comment_body 27)
+  check "and the marker" present "<!-- mintswarm: reclassified -->" <(comment_body 27)
+  before="$(writes)"
+  out="$(rc split 27 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
+  check "a further re-run writes nothing and reuses the comment" \
+    eq "$(comments 27) $(( $(writes) - before )) $(sed -n 3p <<<"$out")" \
+    "1 0 comment: https://github.com/mintswarm/mintswarm/issues/27#issuecomment-100"
 
-seed 22 '{"assignees": [], "events": [], "type": "Task"}'
-before="$(writes)"
-out="$(rc split 22 --analysis "$sandbox/nosplit.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
-check "no proposed split prints kind: implementation" eq "$out" "kind: implementation"
-check "and writes nothing" eq "$(( $(writes) - before ))" "0"
-check "issue 22 stays a Task" eq "$(issue_type 22)" "Task"
+  seed 22 '{"assignees": [], "events": [], "type": "Task"}'
+  before="$(writes)"
+  out="$(rc split 22 --analysis "$sandbox/nosplit.md" --analysis-url "$URL" --base "$real_base" 2>/dev/null)" || out="(failed)"
+  check "no proposed split prints kind: implementation" eq "$out" "kind: implementation"
+  check "and writes nothing" eq "$(( $(writes) - before ))" "0"
+  check "issue 22 stays a Task" eq "$(issue_type 22)" "Task"
 
-out="$(rc split 22 --analysis "$sandbox/decoy.md" --analysis-url "$URL" --base "$real_base" 2>&1)" || out="(failed) $out"
-check "a fenced ## Split decoy is ignored" eq "$out" "kind: implementation"
-check "a missing ## Split section exits 2" exits_2 rc split 22 --analysis "$sandbox/missing.md" --analysis-url "$URL" --base "$real_base"
-check "broken json in ## Split exits 2" exits_2 rc split 22 --analysis "$sandbox/broken.md" --analysis-url "$URL" --base "$real_base"
-check "an analysis URL not on github.com exits 2" \
-  exits_2 rc split 22 --analysis "$sandbox/split.md" --analysis-url https://example.com/a --base "$real_base"
-seed 23 '{"assignees": [], "events": [], "type": "Design"}'
-before="$(writes)"
-check "a Design issue with a proposed split exits 2" \
-  exits_2 rc split 23 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base"
-check "and nothing is written for any of them" eq "$(( $(writes) - before )) $(issue_type 22) $(issue_type 23)" "0 Task Design"
+  out="$(rc split 22 --analysis "$sandbox/decoy.md" --analysis-url "$URL" --base "$real_base" 2>&1)" || out="(failed) $out"
+  check "a ## Split section in the prose is ignored" eq "$out" "kind: implementation"
+  check "a prose ## Split without frontmatter exits 2" exits_2 rc split 22 --analysis "$sandbox/prose.md" --analysis-url "$URL" --base "$real_base"
+  check "a failed analysis without split exits 2" exits_2 rc split 22 --analysis "$sandbox/missing.md" --analysis-url "$URL" --base "$real_base"
+  check "a split the frontmatter reader refuses exits 2" exits_2 rc split 22 --analysis "$sandbox/refused.md" --analysis-url "$URL" --base "$real_base"
+  check "a design's frontmatter exits 2" exits_2 rc split 22 --analysis "$sandbox/design.md" --analysis-url "$URL" --base "$real_base"
+  check "an unreadable analysis exits 2" exits_2 rc split 22 --analysis "$sandbox/absent.md" --analysis-url "$URL" --base "$real_base"
+  check "an analysis URL not on github.com exits 2" \
+    exits_2 rc split 22 --analysis "$sandbox/split.md" --analysis-url https://example.com/a --base "$real_base"
+  seed 23 '{"assignees": [], "events": [], "type": "Design"}'
+  before="$(writes)"
+  check "a Design issue with a proposed split exits 2" \
+    exits_2 rc split 23 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base"
+  check "and nothing is written for any of them" eq "$(( $(writes) - before )) $(issue_type 22) $(issue_type 23)" "0 Task Design"
 
-seed 24 '{"assignees": [], "events": [], "type": "Task", "untypeable": true}'
-split_untypeable() {  # exit 1 when GitHub does not take the type, with no comment
-  local rc=0
-  rc split 24 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" >"$sandbox/rc.out" 2>&1 || rc=$?
-  cat "$sandbox/rc.out"
-  eq "$rc" 1 && grep -qF "did not set #24's type to Plan" "$sandbox/rc.out"
-}
-check "an issue GitHub does not re-type fails split with 1" split_untypeable
-check "and gets no comment" eq "$(comments 24)" "0"
+  seed 24 '{"assignees": [], "events": [], "type": "Task", "untypeable": true}'
+  split_untypeable() {  # exit 1 when GitHub does not take the type, with no comment
+    local rc=0
+    rc split 24 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" >"$sandbox/rc.out" 2>&1 || rc=$?
+    cat "$sandbox/rc.out"
+    eq "$rc" 1 && grep -qF "did not set #24's type to Plan" "$sandbox/rc.out"
+  }
+  check "an issue GitHub does not re-type fails split with 1" split_untypeable
+  check "and gets no comment" eq "$(comments 24)" "0"
 
-seed 25 '{"assignees": [], "events": [], "type": "Task"}'
-before="$(writes)"
-out="$(rc split 25 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" --dry-run 2>/dev/null)" || out="(failed)"
-check "split --dry-run prints kind, state and package" eq "$out" "kind: plan
+  seed 25 '{"assignees": [], "events": [], "type": "Task"}'
+  before="$(writes)"
+  out="$(rc split 25 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$real_base" --dry-run 2>/dev/null)" || out="(failed)"
+  check "split --dry-run prints kind, state and package" eq "$out" "kind: plan
 state: Decomposing (re-classified as plan)
 package: Re-classified from Task to Plan: $FINDING"
-check "and writes nothing" eq "$(( $(writes) - before )) $(issue_type 25) $(comments 25)" "0 Task 0"
+  check "and writes nothing" eq "$(( $(writes) - before )) $(issue_type 25) $(comments 25)" "0 Task 0"
 
-seed 26 '{"assignees": [], "events": [], "type": "Task"}'
-rc split 26 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$epic_base" >/dev/null 2>&1 || true
-check "the plan type comes from the config at the base and goes into the PATCH body" \
-  present '{"type": "Epic"}' "$MSW_STUB_STATE/stdin-gh.log"
-check "and into the comment" present 'from `Task` to `Epic`' <(comment_body 26)
-check "issue 26 is now an Epic" eq "$(issue_type 26)" "Epic"
+  seed 26 '{"assignees": [], "events": [], "type": "Task"}'
+  rc split 26 --analysis "$sandbox/split.md" --analysis-url "$URL" --base "$epic_base" >/dev/null 2>&1 || true
+  check "the plan type comes from the config at the base and goes into the PATCH body" \
+    present '{"type": "Epic"}' "$MSW_STUB_STATE/stdin-gh.log"
+  check "and into the comment" present 'from `Task` to `Epic`' <(comment_body 26)
+  check "issue 26 is now an Epic" eq "$(issue_type 26)" "Epic"
+else
+  skip "reclassify.py split: no frontmatter runner (MSW_RUST_BIN)"
+fi
 
 seed 31 '{"assignees": [], "events": [], "type": "Plan"}'
 seed 32 '{"assignees": [], "events": [], "type": "Design"}'
@@ -3686,7 +3692,7 @@ MS="$here/msw-state.py"
 check "msw-state.py compiles" \
   python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
   "$MS" "$sandbox/msw-state.pyc"
-ms() { python3 -I "$MS" "$@"; }
+ms() { MSW_RUST_BIN="$frontmatter_runner" python3 -I "$MS" "$@"; }
 field_posts() { jq -c 'select(.cmd == "gh") | .argv | select(index("POST")) | select(any(.[]; endswith("/issue-field-values")))' "$argv_log" | wc -l | tr -d ' '; }
 label_writes() { jq -c 'select(.cmd == "gh") | .argv | select(index("POST") or index("PUT")) | select(any(.[]; endswith("/labels")))' "$argv_log" | wc -l | tr -d ' '; }
 graphql_calls() { jq -c 'select(.cmd == "gh") | .argv | select(.[1] == "graphql")' "$argv_log" | wc -l | tr -d ' '; }
@@ -4042,81 +4048,87 @@ check "a verdict block with a status key exits 2" exits_2 ms verdict set 71 plan
 # --- msw-state.py short-title ------------------------------------------------
 
 short_of() { jq -r --arg n "$1" '[.[$n].fields // [] | .[] | select(.issue_field_name == "msw-short-title") | .value] | join(",")' "$MSW_STUB_STATE/issues.json"; }
-st_analysis() {  # st_analysis NAME SECTION: an analysis whose ## Size is followed by SECTION, written to $sandbox/NAME
-  printf '# Analysis: x\n\n## Split\n\n```json\n{"split": {"proposed": false, "reason": "none", "components": [], "finding": ""}}\n```\n\n## Size\nsize: M\n- a reason\n%s## Approaches\nnone\n' \
-    "$2" > "$sandbox/$1"
-}
-st_read() {  # st_read RC NAME SECTION: short-title read exits RC on that analysis
-  st_analysis "$2" "$3"
-  ms_rc "$1" short-title read "$sandbox/$2"
-}
-st_good="$sandbox/st-good.md"
-st_analysis st-good.md $'## Short title\n\nshort title: Factory metrics  \n\n'
 cp "$MSW_FIELD_CACHE" "$sandbox/st-cache.json"
-pycache() { if [ -e "$here/__pycache__" ]; then echo yes; else echo no; fi; }
-pycache_before="$(pycache)"
-check "short-title read prints a natural-case name" eq "$(ms short-title read "$st_good" 2>&1)" "short title: Factory metrics"
-check "and leaves no bytecode next to the scripts" eq "$(pycache)" "$pycache_before"
-check "an upper-case name is read as written" st_read 0 st-upper.md $'## Short title\nshort title: FACTORY METRICS\n'
-check "a 24-character name is read" st_read 0 st-24.md $'## Short title\nshort title: Abcdefghijk Mnopqrstuvwx\n'
-check "a missing section exits 1" st_read 1 st-missing.md ''
-check "a section after another heading exits 1" st_read 1 st-after.md $'## Risks\nnone\n## Short title\nshort title: Factory metrics\n'
-check "four words exit 1" st_read 1 st-four.md $'## Short title\nshort title: One two three four\n'
-check "one word exits 1" st_read 1 st-one.md $'## Short title\nshort title: Metrics\n'
-check "25 characters exit 1" st_read 1 st-25.md $'## Short title\nshort title: Abcdefghijkl Mnopqrstuvwx\n'
-check "prose after the line exits 1" st_read 1 st-prose.md $'## Short title\nshort title: Factory metrics\nBecause it counts.\n'
-check "punctuation in the name exits 1" st_read 1 st-punct.md $'## Short title\nshort title: Factory-metrics now\n'
-check "a double space in the name exits 1" st_read 1 st-space.md $'## Short title\nshort title: Factory  metrics\n'
-check "a heading inside a fence does not count" st_read 1 st-fence.md $'```text\n## Short title\nshort title: Factory metrics\n```\n'
-check "two sections exit 1" st_read 1 st-two.md $'## Short title\nshort title: Factory metrics\n## Short title\nshort title: Other name\n'
-check "an unreadable analysis exits 2" ms_rc 2 short-title read "$sandbox/st-nonexistent.md"
+if [ -n "$frontmatter_runner" ]; then
+  st_analysis() {  # st_analysis NAME LINE [STATUS]: an analysis whose frontmatter ends with LINE, its short_title or nothing, with no data section in the prose, written to $sandbox/NAME
+    printf -- '---\nstatus: %s\nartefact: analysis\nreason: %s\nsplit: {proposed: false, reason: none, components: [], finding: ""}\nsize: {value: M, reasons: [a reason]}\n%s---\n# Analysis: x\n\n## Approaches\nnone\n' \
+      "${3:-complete}" "$( [ "${3:-complete}" = failed ] && echo 'An input is missing.' || echo '""')" "$2" > "$sandbox/$1"
+  }
+  st_read() {  # st_read RC NAME LINE [STATUS]: short-title read exits RC on that analysis
+    st_analysis "$2" "$3" "${4:-complete}"
+    ms_rc "$1" short-title read "$sandbox/$2"
+  }
+  st_good="$sandbox/st-good.md"
+  st_analysis st-good.md $'short_title: Factory metrics  \n'
+  pycache() { if [ -e "$here/__pycache__" ]; then echo yes; else echo no; fi; }
+  pycache_before="$(pycache)"
+  check "short-title read prints a natural-case name" eq "$(ms short-title read "$st_good" 2>&1)" "short title: Factory metrics"
+  check "and leaves no bytecode next to the scripts" eq "$(pycache)" "$pycache_before"
+  check "an upper-case name is read as written" st_read 0 st-upper.md $'short_title: FACTORY METRICS\n'
+  check "a 24-character name is read" st_read 0 st-24.md $'short_title: Abcdefghijk Mnopqrstuvwx\n'
+  check "a complete analysis without short_title exits 1" st_read 1 st-missing.md ''
+  check "a needs_input analysis without short_title exits 1" st_read 1 st-needs-input.md '' needs_input
+  check "a failed analysis without short_title exits 1" st_read 1 st-failed.md '' failed
+  check "four words exit 1" st_read 1 st-four.md $'short_title: One two three four\n'
+  check "one word exits 1" st_read 1 st-one.md $'short_title: Metrics\n'
+  check "25 characters exit 1" st_read 1 st-25.md $'short_title: Abcdefghijkl Mnopqrstuvwx\n'
+  check "punctuation in the name exits 1" st_read 1 st-punct.md $'short_title: Factory-metrics now\n'
+  check "a double space in the name exits 1" st_read 1 st-space.md $'short_title: "Factory  metrics"\n'
+  printf '# Analysis: x\n\n## Short title\nshort title: Factory metrics\n' > "$sandbox/st-prose.md"
+  check "a prose ## Short title without frontmatter exits 1" ms_rc 1 short-title read "$sandbox/st-prose.md"
+  printf -- '---\nstatus: complete\nartefact: design\nreason: ""\n---\n# Design: x\n' > "$sandbox/st-design.md"
+  check "a design's frontmatter exits 1" ms_rc 1 short-title read "$sandbox/st-design.md"
+  check "an unreadable analysis exits 2" ms_rc 2 short-title read "$sandbox/st-nonexistent.md"
 
-printf '%s\n' '{"mintswarm": {"msw-short-title": 50411001}}' > "$MSW_FIELD_CACHE"
-seed 91 '{"title": "feat(core): Bootstrap crates/core"}'
-posts_before="$(field_posts)"
-out="$(ms short-title set 91 --analysis "$st_good" --base "$real_base" 2>&1)" || out="(failed) $out"
-check "short-title set writes an empty field once, in the name's case" \
-  eq "$out $(( $(field_posts) - posts_before )) $(short_of 91)" "set #91 msw-short-title to Factory metrics (was none) 1 Factory metrics"
-check "with the exact body" \
-  present '{"issue_field_values": [{"field_id": 50411001, "value": "Factory metrics"}]}' "$MSW_STUB_STATE/stdin-gh.log"
-posts_before="$(field_posts)"
-out="$(ms short-title set 91 --analysis "$st_good" --base "$real_base" 2>&1)" || out="(failed) $out"
-check "a re-run writes nothing" eq "$out $(( $(field_posts) - posts_before ))" \
-  "#91 msw-short-title is already set to Factory metrics; left unchanged 0"
-for v in "OAuth callback" "none"; do
-  seed 92 "$(jq -nc --arg v "$v" '{fields: [{issue_field_id: 50411001, issue_field_name: "msw-short-title", data_type: "text", value: $v}]}')"
+  printf '%s\n' '{"mintswarm": {"msw-short-title": 50411001}}' > "$MSW_FIELD_CACHE"
+  seed 91 '{"title": "feat(core): Bootstrap crates/core"}'
   posts_before="$(field_posts)"
-  out="$(ms short-title set 92 --analysis "$st_good" --base "$real_base" 2>&1)" || out="(failed) $out"
-  check "a hand-set value ($v) is left unchanged" eq "$out $(( $(field_posts) - posts_before )) $(short_of 92)" \
-    "#92 msw-short-title is already set to $v; left unchanged 0 $v"
-done
-seed 93 '{"fields": [{"issue_field_id": 50411001, "issue_field_name": "msw-short-title", "data_type": "text", "value": "  "}]}'
-out="$(ms short-title set 93 --analysis "$st_good" --base "$real_base" 2>&1)" || out="(failed) $out"
-check "a blank value is written" eq "$out $(short_of 93)" "set #93 msw-short-title to Factory metrics (was none) Factory metrics"
-printf '%s\n' '{"mintswarm": {}}' > "$MSW_FIELD_CACHE"
-seed 94 '{}'
-posts_before="$(field_posts)"
-check "an unresolved id exits 1" ms_rc 1 short-title set 94 --analysis "$st_good" --base "$real_base"
-check "naming fields resolve and writing nothing" \
-  eq "$(grep -c 'msw-state.py fields resolve ISSUE' "$sandbox/ms.out") $(( $(field_posts) - posts_before )) $(short_of 94)" "1 0 "
-out="$(ms short-title set 94 --analysis "$st_good" --base "$real_base" --dry-run 2>&1)" || out="(failed) $out"
-check "--dry-run prints the line and writes nothing" eq "$out $(( $(field_posts) - posts_before )) $(short_of 94)" \
-  "set #94 msw-short-title to Factory metrics (was none) 0 "
-check "set exits 2 on a malformed section" exits_2 ms short-title set 94 --analysis "$sandbox/st-four.md" --base "$real_base"
-check "set exits 2 on a base without tracker.short_title" exits_2 ms short-title set 94 --analysis "$st_good" --base "$labels_only_base"
-check "set exits 2 on a short_title block with a status key" exits_2 ms short-title set 94 --analysis "$st_good" \
-  --base "$(commit_config 'tracker: {short_title: {source: labels, label: "msw-short-title:{option}", status: off}}')"
+  out="$(ms short-title set 91 --analysis "$st_good" --base "$real_base" 2>&1)" || out="(failed) $out"
+  check "short-title set writes an empty field once, in the name's case" \
+    eq "$out $(( $(field_posts) - posts_before )) $(short_of 91)" "set #91 msw-short-title to Factory metrics (was none) 1 Factory metrics"
+  check "with the exact body" \
+    present '{"issue_field_values": [{"field_id": 50411001, "value": "Factory metrics"}]}' "$MSW_STUB_STATE/stdin-gh.log"
+  posts_before="$(field_posts)"
+  out="$(ms short-title set 91 --analysis "$st_good" --base "$real_base" 2>&1)" || out="(failed) $out"
+  check "a re-run writes nothing" eq "$out $(( $(field_posts) - posts_before ))" \
+    "#91 msw-short-title is already set to Factory metrics; left unchanged 0"
+  for v in "OAuth callback" "none"; do
+    seed 92 "$(jq -nc --arg v "$v" '{fields: [{issue_field_id: 50411001, issue_field_name: "msw-short-title", data_type: "text", value: $v}]}')"
+    posts_before="$(field_posts)"
+    out="$(ms short-title set 92 --analysis "$st_good" --base "$real_base" 2>&1)" || out="(failed) $out"
+    check "a hand-set value ($v) is left unchanged" eq "$out $(( $(field_posts) - posts_before )) $(short_of 92)" \
+      "#92 msw-short-title is already set to $v; left unchanged 0 $v"
+  done
+  seed 93 '{"fields": [{"issue_field_id": 50411001, "issue_field_name": "msw-short-title", "data_type": "text", "value": "  "}]}'
+  out="$(ms short-title set 93 --analysis "$st_good" --base "$real_base" 2>&1)" || out="(failed) $out"
+  check "a blank value is written" eq "$out $(short_of 93)" "set #93 msw-short-title to Factory metrics (was none) Factory metrics"
+  printf '%s\n' '{"mintswarm": {}}' > "$MSW_FIELD_CACHE"
+  seed 94 '{}'
+  posts_before="$(field_posts)"
+  check "an unresolved id exits 1" ms_rc 1 short-title set 94 --analysis "$st_good" --base "$real_base"
+  check "naming fields resolve and writing nothing" \
+    eq "$(grep -c 'msw-state.py fields resolve ISSUE' "$sandbox/ms.out") $(( $(field_posts) - posts_before )) $(short_of 94)" "1 0 "
+  out="$(ms short-title set 94 --analysis "$st_good" --base "$real_base" --dry-run 2>&1)" || out="(failed) $out"
+  check "--dry-run prints the line and writes nothing" eq "$out $(( $(field_posts) - posts_before )) $(short_of 94)" \
+    "set #94 msw-short-title to Factory metrics (was none) 0 "
+  check "set exits 2 on a malformed short_title" exits_2 ms short-title set 94 --analysis "$sandbox/st-four.md" --base "$real_base"
+  check "set exits 2 on a base without tracker.short_title" exits_2 ms short-title set 94 --analysis "$st_good" --base "$labels_only_base"
+  check "set exits 2 on a short_title block with a status key" exits_2 ms short-title set 94 --analysis "$st_good" \
+    --base "$(commit_config 'tracker: {short_title: {source: labels, label: "msw-short-title:{option}", status: off}}')"
 
-st_labels_base="$(commit_config 'tracker: {short_title: {source: labels, label: "msw-short-title:{option}"}}')"
-seed 95 '{"labels": ["bug"]}'
-out="$(ms short-title set 95 --analysis "$st_good" --base "$st_labels_base" 2>&1)" || out="(failed) $out"
-check "labels mode: no label adds one" eq "$out $(labels_of 95)" \
-  "set #95 msw-short-title to Factory metrics (was none) bug,msw-short-title:Factory metrics"
-seed 96 '{"labels": ["msw-short-title:OAuth callback"]}'
-writes_before="$(label_writes)"
-out="$(ms short-title set 96 --analysis "$st_good" --base "$st_labels_base" 2>&1)" || out="(failed) $out"
-check "labels mode: an existing label is left alone" eq "$out $(( $(label_writes) - writes_before )) $(labels_of 96)" \
-  "#96 msw-short-title is already set to OAuth callback; left unchanged 0 msw-short-title:OAuth callback"
+  st_labels_base="$(commit_config 'tracker: {short_title: {source: labels, label: "msw-short-title:{option}"}}')"
+  seed 95 '{"labels": ["bug"]}'
+  out="$(ms short-title set 95 --analysis "$st_good" --base "$st_labels_base" 2>&1)" || out="(failed) $out"
+  check "labels mode: no label adds one" eq "$out $(labels_of 95)" \
+    "set #95 msw-short-title to Factory metrics (was none) bug,msw-short-title:Factory metrics"
+  seed 96 '{"labels": ["msw-short-title:OAuth callback"]}'
+  writes_before="$(label_writes)"
+  out="$(ms short-title set 96 --analysis "$st_good" --base "$st_labels_base" 2>&1)" || out="(failed) $out"
+  check "labels mode: an existing label is left alone" eq "$out $(( $(label_writes) - writes_before )) $(labels_of 96)" \
+    "#96 msw-short-title is already set to OAuth callback; left unchanged 0 msw-short-title:OAuth callback"
+else
+  skip "msw-state.py short-title read and set: no frontmatter runner (MSW_RUST_BIN)"
+fi
 
 st_name() {  # st_name WANT TITLE [VALUE]: short-title name prints WANT
   eq "$(ms short-title name --title "$2" ${3+--value "$3"} 2>&1)" "$1"

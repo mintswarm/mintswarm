@@ -80,9 +80,9 @@
 //!
 //! [`render_agents`] is the port of `render-agents.py`: it writes the Claude agents from the
 //! stages, or reports their drift, in the format `check sync` checks. [`size`] is the port of
-//! `plan-approval/size.py`: it reads the `## Size` of an analysis or a plan and prints a plan's
-//! size, raised to the lines floor. As [`field`] is, both are checked by `rust-test` rather than
-//! a self-test.
+//! `plan-approval/size.py`: it reads an analysis's size from its frontmatter, or a plan's from its
+//! `## Size` section, and prints a plan's size, raised to the lines floor. As [`field`] is, both
+//! are checked by `rust-test` rather than a self-test.
 //!
 //! [`readiness`] is the port of `readiness/check.py`: it reports which pipeline features the
 //! repository is missing at one commit, over [`mintswarm_rules::readiness`], and with

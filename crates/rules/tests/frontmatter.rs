@@ -752,7 +752,10 @@ fn the_related_list_of_a_decomposition_renders_as_a_table() {
 fn an_empty_or_absent_related_list_renders_as_none() {
     for related in ["related: []\n", "related: null\n", ""] {
         let analysis = read(&format!(
-            "---\nstatus: complete\nartefact: analysis\nreason: ''\n{related}---\n"
+            "---\nstatus: complete\nartefact: analysis\nreason: ''\n\
+             split: {{ proposed: false, reason: none, finding: '' }}\n\
+             size: {{ value: M, reasons: [One reason.] }}\n\
+             short_title: Related list\n{related}---\n"
         ))
         .expect("the analysis reads");
         assert_eq!(

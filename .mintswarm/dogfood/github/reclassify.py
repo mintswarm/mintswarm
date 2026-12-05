@@ -18,22 +18,22 @@ copy: `git show COMMIT:.mintswarm/config.yaml` piped to
         plan:           {issue_type: Plan}
         implementation: {issue_type: Task}
 
-split reads the analysis at PATH. It must hold exactly one `## Split` section
-with exactly one json fence:
+split reads the `split` key of the frontmatter of the analysis at PATH:
 
-    {"split": {"proposed": true, "reason": "components",
-               "components": ["agents", "docs"], "finding": "one line"}}
+    split: {proposed: true, reason: components, components: [agents, docs],
+            finding: one line}
 
-Headings and fences are found as the plan-approval floor finds them: a fence
-opens on a line whose first non-space characters are 3 or more backticks or
-tildes and closes on a line holding only a run of the same character at least
-as long; headings inside a fence do not count. The section runs to the next
-`# ` or `## ` heading, and its json fence is a fence at its top level whose
-opening line is exactly ```json.
-
-reason is components, other or none; with proposed true it is not none and
-finding is not empty. URL is the analysis artifact's html_url and must start
-with https://github.com/. With proposed false split prints
+It reads the frontmatter through `mintswarm-runner tool frontmatter show`, the
+command floor.py's frontmatter_command gives ($MSW_RUST_BIN when it is set,
+runner-at-base.sh otherwise; ../plan-approval/floor.py is loaded by path, only
+when needed, without writing bytecode), so the domain reader has checked it:
+reason is components, other or none, with proposed true it is not none and
+finding is not empty, and an absent or null components list reads as none. The
+prose is never read. A file that cannot be read, a runner that cannot be run, a
+frontmatter the runner refuses, another kind's frontmatter and one without
+`split` (as a failed analysis may leave it out) exit 2. URL is the analysis
+artifact's html_url and must start with https://github.com/. With proposed
+false split prints
 `kind: implementation` and writes nothing. Otherwise it reads the issue:
 
 - typed as the plan type already: it lists the issue's comments and, when none
@@ -70,23 +70,29 @@ configuration. Standard library only.
 import argparse
 import importlib.util
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BOT_GH = HERE / "bot-gh.sh"
+FLOOR = HERE.parent / "plan-approval" / "floor.py"
 CONFIG = ".mintswarm/config.yaml"
 MARKER = "<!-- mintswarm: reclassified -->"
 STATE = "Decomposing (re-classified as plan)"
-REASONS = ("components", "other", "none")
 KINDS = ("implementation", "plan", "design")
-FENCE_RUN = re.compile(r"`{3,}|~{3,}")
 
 
 class UsageError(Exception):
     pass
+
+
+class RunnerError(Exception):
+    """floor.py cannot be loaded, or the runner it names cannot be run."""
+
+
+class FrontmatterError(Exception):
+    """The runner refuses the document's frontmatter, or prints no JSON object for it."""
 
 
 def run(argv: list, data: str = None) -> str:
@@ -121,72 +127,60 @@ def issue_types(ref: str) -> dict:
     return types
 
 
+def shown_frontmatter(path: str) -> dict:
+    """The frontmatter of the document at path, as `mintswarm-runner tool frontmatter show` prints it.
+
+    The command is floor.py's frontmatter_command, floor.py loaded by path, only when this is called, without
+    writing bytecode. Raises RunnerError when floor.py cannot be loaded or the runner cannot be run, and
+    FrontmatterError when the runner refuses the frontmatter or prints no JSON object."""
+    written = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to floor.py or errors.py
+    try:
+        spec = importlib.util.spec_from_file_location("msw_plan_floor", FLOOR)
+        floor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(floor)
+    except Exception:
+        raise RunnerError("cannot load floor.py") from None
+    finally:
+        sys.dont_write_bytecode = written
+    try:
+        command = floor.frontmatter_command(path)
+    except floor.InputError as err:
+        raise RunnerError(err.message) from None
+    try:
+        shown = subprocess.run(command, capture_output=True)
+    except OSError:
+        raise RunnerError(f"cannot run {command[0]}") from None
+    if shown.returncode != 0:
+        detail = shown.stderr.decode("utf-8", "replace").strip()
+        raise FrontmatterError(
+            f"the frontmatter is not usable: {detail}" if detail else "the frontmatter is not usable"
+        )
+    try:
+        frontmatter = json.loads(shown.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise FrontmatterError("the frontmatter is not usable: the runner printed no JSON") from None
+    if not isinstance(frontmatter, dict):
+        raise FrontmatterError("the frontmatter is not usable: the runner printed no JSON object")
+    return frontmatter
+
+
 def read_split(path: str) -> dict:
+    """The analysis's frontmatter split, its components a list; UsageError when there is none to read."""
     try:
-        text = Path(path).read_text(encoding="utf-8")
-    except OSError as exc:
+        Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise UsageError(f"cannot read the analysis: {exc}") from exc
-    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
-    marks, blocks = scan(lines)
-    starts = [i for i in marks if lines[i].rstrip() == "## Split"]
-    if len(starts) != 1:
-        raise UsageError(f"the analysis must have exactly one '## Split' section, not {len(starts)}")
-    start = starts[0]
-    end = next((i for i in marks if i > start), len(lines))
-    fences = [(o, c) for o, c in blocks if start < o < end and lines[o].rstrip(" \t") == "```json"]
-    if len(fences) != 1:
-        raise UsageError(f"'## Split' must hold exactly one json fence, not {len(fences)}")
-    opening, closing = fences[0]
-    if closing is None or closing > end:
-        raise UsageError("the json fence in '## Split' is not closed")
     try:
-        doc = json.loads("\n".join(lines[opening + 1 : closing]))
-    except json.JSONDecodeError as exc:
-        raise UsageError(f"'## Split' is not valid json: {exc}") from exc
-    split = doc.get("split") if isinstance(doc, dict) else None
+        frontmatter = shown_frontmatter(path)
+    except (RunnerError, FrontmatterError) as err:
+        raise UsageError(f"the analysis: {err}") from None
+    if frontmatter.get("artefact") != "analysis":
+        raise UsageError(f"the document is a {frontmatter.get('artefact')}, not an analysis")
+    split = frontmatter.get("split")
     if not isinstance(split, dict):
-        raise UsageError("'## Split' must hold an object with a 'split' object")
-    proposed, reason = split.get("proposed"), split.get("reason")
-    components, finding = split.get("components"), split.get("finding")
-    if not isinstance(proposed, bool):
-        raise UsageError("split.proposed must be true or false")
-    if reason not in REASONS:
-        raise UsageError(f"split.reason must be one of {', '.join(REASONS)}, not {reason!r}")
-    if not isinstance(components, list) or not all(isinstance(c, str) for c in components):
-        raise UsageError("split.components must be a list of component names")
-    if not isinstance(finding, str) or "\n" in finding or "\r" in finding:
-        raise UsageError("split.finding must be one line")
-    if proposed and (reason == "none" or not finding.strip()):
-        raise UsageError("a proposed split needs a reason other than none and a finding")
-    return split
-
-
-def scan(lines: list) -> tuple:
-    """Indices of `# ` and `## ` headings outside fences, and (opening, closing) of each top-level fence.
-
-    closing is None for a fence left open at the end."""
-    marks, blocks = [], []
-    fence = None  # (character, length, opening index) of the open fence
-    for i, line in enumerate(lines):
-        stripped = line.lstrip(" \t")
-        run = FENCE_RUN.match(stripped)
-        if fence is not None:
-            if (
-                run
-                and run.group()[0] == fence[0]
-                and len(run.group()) >= fence[1]
-                and not stripped[len(run.group()) :].strip()
-            ):
-                blocks.append((fence[2], i))
-                fence = None
-            continue
-        if run:
-            fence = (run.group()[0], len(run.group()), i)
-        elif line.startswith("## ") or line.startswith("# "):
-            marks.append(i)
-    if fence is not None:
-        blocks.append((fence[2], None))
-    return marks, blocks
+        raise UsageError("the analysis frontmatter holds no split")
+    return {**split, "components": split.get("components") or []}
 
 
 def gh(args: list, body: dict = None):

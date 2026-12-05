@@ -273,7 +273,8 @@ pipeline:
         crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml"]
       - name: github-selftest
-        command: "bash .mintswarm/dogfood/github/selftest.sh"
+        command: "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner bash .mintswarm/dogfood/github/selftest.sh"
+        crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml", ".shellcheckrc", ".github/CODEOWNERS", "crates/config/tests/conformance/project-setup.json", "crates/config/tests/conformance/tracker-state.json"]
       - name: github-selftest-rust
         command: "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner bash .mintswarm/dogfood/github/selftest.sh"
@@ -388,10 +389,8 @@ pipeline:
           cargo build --locked -p mintswarm-runner &&
           printf '%s\n'
           'agents generator .mintswarm/dogfood/render-agents.py'
-          'data fence .mintswarm/stages/analyse.md json'
           'data fence .mintswarm/stages/plan.md json'
           'data fence .mintswarm/stages/review.md yaml'
-          'data fence .claude/agents/msw-analyse.md json'
           'data fence .claude/agents/msw-plan.md json'
           'data fence .claude/agents/msw-review.md yaml'
           'dockerignore includes Cargo.toml'

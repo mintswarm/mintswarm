@@ -1,14 +1,16 @@
 //! `mintswarm-runner tool size analysis PATH | plan PATH`, the port of
-//! `.mintswarm/dogfood/plan-approval/size.py`: it reads the `## Size` section of an analysis or a
-//! plan, and prints a plan's size for the approval package.
+//! `.mintswarm/dogfood/plan-approval/size.py`: it reads the size of an analysis from its
+//! frontmatter, or the `## Size` section of a plan, and prints a plan's size for the approval
+//! package.
 //!
-//! PATH is read as UTF-8, relative to the working directory. The section is the one the analyse
-//! and plan stages write:
+//! PATH is read as UTF-8, relative to the working directory. An analysis's size is the `size` key
+//! of its frontmatter, read with [`frontmatter::read`], which the domain reader has checked. A
+//! plan's section is the one the plan stage writes:
 //!
 //! - lines are split at LF, and a trailing CR is dropped, as [`document_lines`] gives them;
 //! - there is exactly one level-2 `## Size` heading among [`headings`], and the section runs to
 //!   the next heading;
-//! - the heading just before it is `## Split` in an analysis and `## Footprint` in a plan;
+//! - the heading just before it is `## Footprint`;
 //! - ignoring blank lines, and with trailing spaces and tabs stripped, its first line is exactly
 //!   `size: V`, V a [`Size`] by its canonical name;
 //! - then come one to three lines, each `- ` followed by non-blank text; any other line makes
@@ -16,8 +18,9 @@
 //!
 //! Modes:
 //!
-//! - `analysis`: exit 0 and print `size: V` when the section is usable; exit 1 and print one
-//!   `unusable size: <reason>` line when it is missing or malformed.
+//! - `analysis`: exit 0 and print `size: V` when the frontmatter reads as an analysis's and holds
+//!   a size; exit 1 and print one `unusable size: <reason>` line when it does not read, is another
+//!   kind's, or holds no size, as a `failed` analysis may.
 //! - `plan`: read the section and the footprint's `production_lines` through
 //!   [`footprint::parse`], whose lines floor [`floor`] gives, and exit 0 printing the approval
 //!   package's size lines: `size: <judged>` when the judged size is at or above the floor;
@@ -34,6 +37,7 @@ use std::path::Path;
 
 use mintswarm_domain::scale::{Scale, Size};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
+use mintswarm_rules::frontmatter;
 use mintswarm_rules::io_phrase::{NOT_UTF8, read_phrase};
 use mintswarm_rules::markdown::{document_lines, headings, py_rstrip, py_strip};
 use mintswarm_rules::plan_floor::footprint;
@@ -75,9 +79,9 @@ fn size(argv: &[OsString], cwd: &Path) -> Result<(Verdict, Vec<String>), Unusabl
     let [mode, path] = argv else {
         return Err(Unusable::new(USAGE));
     };
-    let after = match mode.to_str() {
-        Some("analysis") => "## Split",
-        Some("plan") => "## Footprint",
+    let analysis = match mode.to_str() {
+        Some("analysis") => true,
+        Some("plan") => false,
         _ => {
             return Err(Unusable::new(format!(
                 "unknown mode {:?}; {USAGE}",
@@ -94,13 +98,14 @@ fn size(argv: &[OsString], cwd: &Path) -> Result<(Verdict, Vec<String>), Unusabl
     })?;
     let text = String::from_utf8(bytes)
         .map_err(|_| Unusable::new(format!("cannot read {shown}: {NOT_UTF8}")))?;
-    let lines = document_lines(&text);
-    if after == "## Split" {
-        return Ok(match read_size(&lines, after) {
+    if analysis {
+        return Ok(match analysis_size(&text) {
             Ok(size) => (Verdict::Clean, vec![format!("size: {size}")]),
             Err(reason) => (Verdict::Hit, vec![format!("unusable size: {reason}")]),
         });
     }
+    let lines = document_lines(&text);
+    let after = "## Footprint";
     let planned = footprint::parse(&text)
         .map_err(|error| Unusable::new(format!("the plan's footprint is unusable: {error}")))?
         .production_lines;
@@ -114,6 +119,21 @@ fn size(argv: &[OsString], cwd: &Path) -> Result<(Verdict, Vec<String>), Unusabl
         ],
     };
     Ok((Verdict::Clean, lines))
+}
+
+/// The size an analysis's frontmatter holds, or why there is none.
+fn analysis_size(text: &str) -> Result<Size, String> {
+    let document = frontmatter::read(text).map_err(|error| error.to_string())?;
+    let data = document.frontmatter.analysis().ok_or_else(|| {
+        format!(
+            "the document is a {}, not an analysis",
+            document.frontmatter.header().artefact.as_str()
+        )
+    })?;
+    data.size
+        .as_ref()
+        .map(|size| size.value)
+        .ok_or_else(|| "the frontmatter holds no size".to_owned())
 }
 
 /// The size the one `## Size` section of `lines` states, which must follow the heading `after`,

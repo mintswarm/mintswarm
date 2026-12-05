@@ -130,19 +130,21 @@ tracker.short_title, a block like the verdicts' (source, field and label; a
 status key exits 2) whose field is a free-text organisation issue field.
 
 `short-title read ANALYSIS` reads the name the analyse stage proposed: the
-analysis must hold exactly one `## Short title` heading outside fences (found
-with reclassify.py's scan, loaded without writing bytecode), the heading before
-it must be `## Size`, and its body, ignoring blank lines and trailing spaces and
-tabs, must be exactly the one line `short title: NAME`, NAME two or three words
-of ASCII letters and digits in any case, single-spaced, at most WIDTH (24)
-characters. It prints `short title: NAME` and exits 0; a missing or malformed
-section exits 1 with one reason line, an unreadable file exits 2.
+`short_title` key of the analysis's frontmatter, read through `mintswarm-runner
+tool frontmatter show` with reclassify.py's shown_frontmatter (reclassify.py
+loaded without writing bytecode), so the domain reader has checked that NAME is
+two or three words of ASCII letters and digits in any case, single-spaced, at
+most WIDTH (24) characters. The prose is never read. It prints `short title:
+NAME` and exits 0; a frontmatter the runner refuses, another kind's frontmatter
+and one without `short_title` (as a failed analysis may leave it out) exit 1
+with one reason line, and a file that cannot be read or a runner that cannot be
+run exits 2.
 
-`short-title set ISSUE --analysis PATH` reads the name the same way (a missing
-or malformed section exits 2) and writes it only when the issue holds none, so
-a name a person set is never overwritten. In field mode the field's raw text is
-read: absent or blank is empty, any other text (the literal none included) is
-set. When set it prints `#N msw-short-title is already set to SANITISED; left
+`short-title set ISSUE --analysis PATH` reads the name the same way (a refused
+frontmatter or a missing name exits 2) and writes it only when the issue holds
+none, so a name a person set is never overwritten. In field mode the field's raw
+text is read: absent or blank is empty, any other text (the literal none
+included) is set. When set it prints `#N msw-short-title is already set to SANITISED; left
 unchanged` and writes nothing; otherwise it resolves the id and POSTs as set
 does, with the same retry, rename and answer checks, and prints `set #N
 msw-short-title to NAME (was none)`. A value set by a person between the read
@@ -226,9 +228,7 @@ FILLER = frozenset(
     " it its this that these those".split()
 )
 DISALLOWED = re.compile(r"[^A-Za-z0-9 ./&-]")
-SHORT_NAME = re.compile(r"[A-Za-z0-9]+(?: [A-Za-z0-9]+){1,2}")
 PREFIX = re.compile(r"^\s*[A-Za-z]+(?:\([^)]*\))?!?:\s*")
-SHORT_HEADING = "## Short title"
 FIELD_CACHE = Path.home() / ".config" / "mintswarm" / "issue-fields.json"
 STATUSES_QUERY = (
     "query($id: ID!) { node(id: $id) { ... on Issue { repository {"
@@ -771,7 +771,7 @@ def resolve_fields(numbers: list, base: str) -> int:
 
 
 class SectionError(Exception):
-    """A missing or malformed `## Short title` section."""
+    """An analysis frontmatter that is refused, another kind's or without `short_title`."""
 
 
 def sanitise(value: str) -> str:
@@ -793,40 +793,34 @@ def display_name(value, title: str) -> str:
     return (sanitise(value) if value else "") or fallback_name(title)
 
 
-def heading_scan():
-    """reclassify.py's scan, loaded without writing bytecode."""
+def load_reclassify():
+    """reclassify.py, loaded without writing bytecode."""
     spec = importlib.util.spec_from_file_location("msw_reclassify", HERE / "reclassify.py")
     module = importlib.util.module_from_spec(spec)
     sys.dont_write_bytecode = True
     spec.loader.exec_module(module)
-    return module.scan
+    return module
 
 
 def read_short_title(path: str) -> str:
-    """The name in the analysis's `## Short title` section; UsageError when unreadable, SectionError when bad."""
+    """The analysis frontmatter's short_title; UsageError when the file cannot be read or the runner cannot be run,
+    SectionError when the frontmatter is refused, another kind's or holds no short_title."""
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise UsageError(f"cannot read the analysis: {exc}") from exc
-    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
-    marks, _ = heading_scan()(lines)
-    starts = [i for i in marks if lines[i].rstrip(" \t") == SHORT_HEADING]
-    if len(starts) != 1:
-        raise SectionError(f"the analysis must have exactly one '{SHORT_HEADING}' section, not {len(starts)}")
-    start = starts[0]
-    before = [i for i in marks if i < start]
-    if not before or lines[before[-1]].rstrip(" \t") != "## Size":
-        raise SectionError(f"'{SHORT_HEADING}' must come right after '## Size'")
-    end = next((i for i in marks if i > start), len(lines))
-    body = [line.rstrip(" \t") for line in lines[start + 1 : end] if line.strip(" \t")]
-    if len(body) != 1 or not body[0].startswith("short title: "):
-        raise SectionError(f"'{SHORT_HEADING}' must hold exactly one line 'short title: NAME'")
-    name = body[0][len("short title: ") :]
-    if not SHORT_NAME.fullmatch(name) or len(name) > WIDTH:
-        raise SectionError(
-            f"the short title {name!r} must be two or three words of ASCII letters and digits, single-spaced,"
-            f" at most {WIDTH} characters"
-        )
+    reclassify = load_reclassify()
+    try:
+        frontmatter = reclassify.shown_frontmatter(path)
+    except reclassify.RunnerError as err:
+        raise UsageError(str(err)) from None
+    except reclassify.FrontmatterError as err:
+        raise SectionError(f"the analysis: {err}") from None
+    if frontmatter.get("artefact") != "analysis":
+        raise SectionError(f"the document is a {frontmatter.get('artefact')}, not an analysis")
+    name = frontmatter.get("short_title")
+    if not isinstance(name, str):
+        raise SectionError("the analysis frontmatter holds no short_title")
     return name
 
 

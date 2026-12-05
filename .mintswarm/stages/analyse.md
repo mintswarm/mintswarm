@@ -23,9 +23,9 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 
 1. Restate what is asked in your own words, and what is explicitly not asked. In `## What is asked`, read an acceptance criterion that an ancestor decision rereads as the nearest decision rereads it (the issue's own decisions first, then the parent's, then further ancestors, the latest winning within one issue), citing that decision's issue and URL.
 2. Find what already exists: code, documents in `docs/architecture/`, conventions in `AGENTS.md` and `CONTRIBUTING.md`, earlier artefacts. Cite paths.
-3. Name the components the work touches. An implementation issue carries every component its change must touch to leave the repository consistent; name any component the work needs but the issue lacks, so that its `component:<name>` label is added. Record the result in `## Split`: for an implementation issue that bundles independent changes that should be split into children, set `proposed` to `true`, `reason` to `components` (independent changes in different components) or `other`, `components` to the components it spans and `finding` to the one-line finding that calls for the split; spanning several components is no reason to split on its own. Otherwise set `proposed` to `false`, `reason` to `none` and `finding` to an empty string. The section is always there; `proposed` counts only for implementation issues.
-4. Estimate the size in `## Size`. For an implementation issue, the size is the expected cost of its phase 2: implement, the gates, review and address rounds, and landing. For a design or plan issue, it is the judged size of the work the issue covers. A size states no wall-clock time.
-5. Name the item in `## Short title`: two or three words of ASCII letters and digits in natural case, separated by single spaces, at most 24 characters, for example `Factory metrics`, short enough for displays with little room. The tooling writes it to the issue's short-title field when that is empty; you change nothing.
+3. Name the components the work touches. An implementation issue carries every component its change must touch to leave the repository consistent; name any component the work needs but the issue lacks, so that its `component:<name>` label is added. Record the result under `split` in the frontmatter: for an implementation issue that bundles independent changes that should be split into children, set `proposed` to `true`, `reason` to `components` (independent changes in different components) or `other`, `components` to the components it spans and `finding` to the one-line finding that calls for the split; spanning several components is no reason to split on its own. Otherwise set `proposed` to `false`, `reason` to `none` and `finding` to an empty string. The key is always there; `proposed` counts only for implementation issues.
+4. Estimate the size under `size` in the frontmatter. For an implementation issue, the size is the expected cost of its phase 2: implement, the gates, review and address rounds, and landing. For a design or plan issue, it is the judged size of the work the issue covers. A size states no wall-clock time.
+5. Name the item under `short_title` in the frontmatter: two or three words of ASCII letters and digits in natural case, separated by single spaces, at most 24 characters, for example `Factory metrics`, short enough for displays with little room. The tooling writes it to the issue's short-title field when that is empty; you change nothing.
 6. Outline the approaches worth considering, with their main trade-off each. Do not choose for the plan stage unless one is clearly forced.
 7. List risks and unknowns.
 8. Propose glossary changes in `## Glossary`, as "Glossary section" below describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. On a plan issue, whose decomposition coins no terms, the section is always `None.`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
@@ -37,11 +37,13 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 
 ## Output
 
-`## Split` holds exactly one json fence with the object the worked example below shows: `proposed` is a boolean, `reason` is `components`, `other` or `none`, `components` is a list of component names and `finding` is one line.
+The frontmatter carries three data keys beside the header, as the worked example below shows:
 
-`## Size` comes right after `## Split` and opens no fence. Ignoring blank lines, its first line is exactly `size: <value>`, the value one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case, no leading or trailing text; trailing spaces and tabs on any line of the section are ignored); then come one to three reasons, each one line starting with `- `, and nothing else: no prose, continuation line, nested bullet or fence. A missing or malformed section makes the analysis unusable, as a malformed `## Split` does.
+- `split`: `proposed` is a boolean, `reason` is `components`, `other` or `none`, `components` is a list of component names and `finding` is one line. A proposed split has a reason other than `none` and a non-empty finding.
+- `size`: `value` is one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case), and `reasons` lists one to three reasons, each one non-blank line.
+- `short_title`: two or three words of ASCII letters and digits separated by single spaces, at most 24 characters.
 
-`## Short title` comes right after `## Size` and opens no fence. Ignoring blank lines, it holds only the line `short title: <name>`, the name two or three words of ASCII letters and digits separated by single spaces and at most 24 characters (trailing spaces and tabs are ignored); nothing else: no prose, bullet or fence. A missing or malformed section makes the analysis unusable, as for `## Size`.
+The prose holds no split, size or short-title section. Both savers refuse an analysis that is not `failed` and lacks any of the three keys or breaks these rules; a `failed` analysis may leave them out.
 
 Status: `needs_input` exactly when the frontmatter holds a `must_decide` or `recommended` question, otherwise `complete`.
 
@@ -62,6 +64,11 @@ questions:
       - {id: b, label: Replace it, consequence: Every script changes in the same PR.}
     recommendation: {choice: [a], reason: Nothing asks for a new command line.}
 reason: ""
+split: {proposed: false, reason: none, components: [cli], finding: ""}
+size:
+  value: M
+  reasons: [Every caller of the command line keeps its form.]
+short_title: Command line
 ---
 # Analysis: <issue title>
 
@@ -71,17 +78,6 @@ reason: ""
 ## What is not asked
 ## Existing context
 ## Components
-## Split
-
-```json
-{"split": {"proposed": false, "reason": "none", "components": ["…"], "finding": ""}}
-```
-
-## Size
-size: M
-- <reason>
-## Short title
-short title: <name>
 ## Approaches
 ## Risks
 ## Glossary
