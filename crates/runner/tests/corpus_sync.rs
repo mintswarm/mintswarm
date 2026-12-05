@@ -300,8 +300,18 @@ impl World {
     /// #180's edge reads: its parent #100, its sub-issues #181 and #182, and its blocked-by
     /// links, #175 here and #42 in another repository.
     fn edges_180(&self) {
-        self.ok(&json!({ "number": 100 }));
-        self.ok(&json!([{ "number": 181 }, { "number": 182 }]));
+        self.links_180(&issue(100, OWN), &[issue(181, OWN), issue(182, OWN)]);
+        self.blocked_180();
+    }
+
+    /// #180's parent and sub-issues reads, answering `parent` and the page `subs`.
+    fn links_180(&self, parent: &Value, subs: &[Value]) {
+        self.ok(parent);
+        self.ok(&json!(subs));
+    }
+
+    /// #180's blocked-by read: #175 here and #42 in another repository.
+    fn blocked_180(&self) {
         self.ok(&json!([
             {
                 "number": 175,
@@ -422,6 +432,35 @@ impl World {
             .unwrap()
     }
 
+    /// Every edge row as its item, kind and target, ordered.
+    fn edges(&self) -> Vec<(i64, String, i64)> {
+        let db = self.db();
+        let mut statement = db
+            .prepare("SELECT number, kind, target_number FROM edges ORDER BY number, kind, target_number")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// Runs a sync over the replies `script` queues, expecting exit 0 and `changes` changes.
+    async fn sync_changing(&self, changes: i64, script: impl Fn(&World)) {
+        let seq = self.seq();
+        script(self);
+        let ran = self.sync(&[]).await;
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert_eq!(self.seq(), seq + changes);
+    }
+
+    /// Runs the pass `script` queues once more and checks that it changes nothing at all.
+    async fn sync_unchanged(&self, script: impl Fn(&World)) {
+        let before = self.dump();
+        self.sync_changing(0, script).await;
+        assert_eq!(self.dump(), before);
+    }
+
     /// Each chunk's id with its document, ascending.
     fn chunk_ids(&self) -> Vec<(i64, i64, String)> {
         let db = self.db();
@@ -451,6 +490,18 @@ fn recorded_items() -> Value {
 
 fn recorded_comments() -> Value {
     serde_json::from_str(COMMENTS).unwrap()
+}
+
+/// This tracker's repository and another one.
+const OWN: &str = "acme/widgets";
+const OTHER: &str = "acme-tools/gadgets";
+
+/// Issue `number` of `repository` as a parent or sub-issue reply names it.
+fn issue(number: u64, repository: &str) -> Value {
+    json!({
+        "number": number,
+        "repository_url": format!("https://api.github.com/repos/{repository}"),
+    })
 }
 
 fn item_of(number: u64) -> Value {
@@ -836,4 +887,281 @@ async fn the_next_since_is_the_previous_listing_date() {
         .unwrap();
     let trackers: Value = serde_json::from_str(&trackers).unwrap();
     assert_eq!(trackers[0]["since"], json!("2001-01-01T01:00:00Z"));
+}
+
+// --- parent and sub-issue links -------------------------------------------------------------------
+
+/// The first pass, with #170 listed as a sub-issue of #180.
+async fn with_170_under_180(world: &World) {
+    world.config();
+    world.items(&recorded_items(), DATE);
+    world.comments(&recorded_comments(), DATE);
+    world.links_180(
+        &issue(100, OWN),
+        &[issue(181, OWN), issue(182, OWN), issue(170, OWN)],
+    );
+    world.blocked_180();
+    world.permissions();
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(world.edges().contains(&(170, "parent".to_owned(), 180)));
+}
+
+/// #180 alone, listed at `LATER` with `subs` sub-issues by its summary, and no comments.
+fn listing_180(world: &World, subs: u64) {
+    let mut item = item_of(180);
+    item["sub_issues_summary"]["total"] = json!(subs);
+    world.config();
+    world.items(&json!([item]), LATER);
+    world.comments(&json!([]), LATER);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn links_into_another_repository_are_skipped() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+
+    // #180's parent and a sub-issue numbered 170 are in another repository: #180 loses its
+    // parent, and the stored #170 of this tracker gains none.
+    let script = |world: &World| {
+        listing_180(world, 3);
+        world.links_180(
+            &issue(185, OTHER),
+            &[issue(181, OWN), issue(182, OWN), issue(170, OTHER)],
+        );
+        world.blocked_180();
+    };
+    world.sync_changing(1, script).await;
+    assert_eq!(world.edges(), [(180, "blocked_by".to_owned(), 175)]);
+    world.sync_unchanged(script).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_that_no_longer_lists_a_stored_child_clears_its_parent() {
+    let world = World::new().await;
+    with_170_under_180(&world).await;
+
+    let script = |world: &World| {
+        listing_180(world, 2);
+        world.links_180(&issue(100, OWN), &[issue(181, OWN), issue(182, OWN)]);
+        world.blocked_180();
+    };
+    world.sync_changing(1, script).await;
+    assert_eq!(
+        world.edges(),
+        [
+            (180, "blocked_by".to_owned(), 175),
+            (180, "parent".to_owned(), 100),
+        ]
+    );
+    world.sync_unchanged(script).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_whose_summary_reports_no_sub_issues_clears_its_stored_children() {
+    let world = World::new().await;
+    with_170_under_180(&world).await;
+
+    // No parent or sub-issue read is made; #180 keeps its own stored parent.
+    let script = |world: &World| {
+        listing_180(world, 0);
+        world.blocked_180();
+    };
+    world.sync_changing(1, script).await;
+    assert_eq!(
+        world.edges(),
+        [
+            (180, "blocked_by".to_owned(), 175),
+            (180, "parent".to_owned(), 100),
+        ]
+    );
+    world.sync_unchanged(script).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_child_newly_listed_by_a_parent_gains_its_parent() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+
+    let script = |world: &World| {
+        listing_180(world, 3);
+        world.links_180(
+            &issue(100, OWN),
+            &[issue(181, OWN), issue(182, OWN), issue(170, OWN)],
+        );
+        world.blocked_180();
+    };
+    world.sync_changing(1, script).await;
+    assert_eq!(
+        world.edges(),
+        [
+            (170, "parent".to_owned(), 180),
+            (180, "blocked_by".to_owned(), 175),
+            (180, "parent".to_owned(), 100),
+        ]
+    );
+    world.sync_unchanged(script).await;
+}
+
+// --- titles, trust and rebuilds --------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retitled_item_rereads_and_rechunks_all_its_comments() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let before = world.document_seqs();
+    world.embeds.clear();
+
+    let mut retitled = item_of(180);
+    retitled["title"] = json!("feat(runner): GitHub REST reads");
+    let mut items = recorded_items();
+    for item in items.as_array_mut().unwrap() {
+        if item["number"] == 180 {
+            *item = retitled.clone();
+        }
+    }
+    let first = world.paths().len();
+    let comments_180: Vec<Value> = recorded_comments()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|comment| comment["issue_url"].as_str().unwrap().ends_with("/180"))
+        .cloned()
+        .collect();
+    // The listing names no comment of #180, so only the re-read brings 9001 in.
+    let others: Vec<Value> = recorded_comments()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|comment| !comment["issue_url"].as_str().unwrap().ends_with("/180"))
+        .cloned()
+        .collect();
+    world
+        .sync_changing(3, |world| {
+            world.later_pass(&items, &json!(others));
+            world.ok(&retitled);
+            world.ok(&json!(comments_180));
+        })
+        .await;
+    let rereads: Vec<String> = world.paths()[first..]
+        .iter()
+        .filter(|path| path.starts_with(&format!("{REPO}/issues/180/comments")))
+        .map(|path| decoded(path))
+        .collect();
+    assert_eq!(rereads.len(), 1, "{rereads:?}");
+    assert!(!rereads[0].contains("since="), "{}", rereads[0]);
+
+    let after = world.document_seqs();
+    for (old, new) in before.iter().zip(&after) {
+        assert_eq!(old.2 != new.2, old.0 == 180, "{old:?} {new:?}");
+    }
+    let embedded = world.embeds.texts();
+    assert!(
+        embedded
+            .iter()
+            .any(|text| text.contains("keep pull requests"))
+    );
+    world
+        .sync_unchanged(|world| world.later_pass(&items, &json!(others)))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_whose_author_lost_trust_is_tombstoned() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+
+    let comment = recorded_comments()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|comment| comment["id"] == 9001)
+        .unwrap()
+        .clone();
+    // Two days on every cached permission has expired: #180's orphan read, then helper, who
+    // can no longer write, and maintainer, who still can.
+    let script = |world: &World| {
+        world.config();
+        world.items(&json!([]), EXPIRED);
+        world.comments(&json!([comment.clone()]), EXPIRED);
+        world.ok(&item_of(180));
+        world.ok(&json!([]));
+    };
+    world
+        .sync_changing(1, |world| {
+            script(world);
+            world.permission(false);
+            world.permission(true);
+        })
+        .await;
+    let deleted: bool = world
+        .db()
+        .query_row(
+            "SELECT deleted FROM documents WHERE number = 180 AND part = 'comment:9001'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(deleted);
+    world.sync_unchanged(script).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_of_a_filled_corpus_lists_everything_again() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let before = world.dump();
+    let first = world.paths().len();
+
+    world.first_pass(DATE);
+    let ran = world.sync(&["--rebuild"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.dump(), before);
+    let listings: Vec<String> = world.paths()[first..]
+        .iter()
+        .filter(|path| path.contains("/issues?") || path.contains("/issues/comments?"))
+        .map(|path| decoded(path))
+        .collect();
+    assert_eq!(listings.len(), 2, "{listings:?}");
+    assert!(listings.iter().all(|path| !path.contains("since=")));
+    // Listed again at the same `Date`, within the authors cache.
+    world
+        .sync_unchanged(|world| {
+            world.config();
+            world.items(&recorded_items(), DATE);
+            world.comments(&recorded_comments(), DATE);
+            world.edges_180();
+        })
+        .await;
+}
+
+// --- the settings location -------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_config_is_read_at_the_settings_location() {
+    let world = World::new().await;
+    let setup = SETUP.replace(
+        "settings: { repo: acme/widgets, ref: main, path: .mintswarm }",
+        "settings: { repo: acme/widgets, ref: mintswarm-settings, path: factory }",
+    );
+    fs::write(world.session.path().join("project-setup.yaml"), setup).unwrap();
+    world.first_pass(DATE);
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let paths = world.paths();
+    assert!(
+        paths[0].starts_with(&format!("{REPO}/branches/mintswarm-settings")),
+        "{}",
+        paths[0]
+    );
+    assert!(
+        paths[1].starts_with(&format!("{REPO}/contents/factory/config.yaml")),
+        "{}",
+        paths[1]
+    );
 }

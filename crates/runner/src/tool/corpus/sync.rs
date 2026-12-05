@@ -200,14 +200,9 @@ fn sync(
         keeper: Some(Login(keeper)),
         bee: Some(Login(bee)),
     };
-    let mut source = GitHubSource::new(
-        context.api_base,
-        token,
-        tracker,
-        record.definitions(),
-        factory,
-    )
-    .map_err(|error| chain(&error))?;
+    let mut source =
+        GitHubSource::new(context.api_base, token, tracker, record.settings(), factory)
+            .map_err(|error| chain(&error))?;
     let github = source_kind.as_deref() == Some(SourceKind::GitHub.as_str());
     let view: Box<dyn StoredView> = if args.rebuild || !github {
         Box::new(EmptyCorpus)

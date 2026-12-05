@@ -4,12 +4,14 @@
 //! [`GitHubSource::changes`] makes one incremental pass. Every GitHub read comes first, in this
 //! order:
 //!
-//! 1. the head of the definitions location's branch, then its `config.yaml` at that commit, for
-//!    `tracker.ingest.trusted.authors` and `tracker.kinds`;
+//! 1. the head of the settings location's branch, then its `config.yaml` at that commit, for
+//!    `tracker.ingest.trusted.authors` and `tracker.kinds`: the interim rule of a settings
+//!    commit that holds `config.yaml` in place of `settings.yaml`;
 //! 2. the items, issues and pull requests, then the comments, each updated since the tracker's
 //!    `since` in `meta.trackers` (everything without one), deduplicated by number and by id;
 //! 3. for each listed item by number, its parent and sub-issues when `sub_issues_summary.total`
-//!    is positive, and its blocked-by links when `total_blocked_by` is; nothing for any other;
+//!    is positive, and its blocked-by links when `total_blocked_by` is; nothing for any other.
+//!    Every link into another repository is skipped;
 //! 4. for each item with listed comments that the item listing lacks, the item and its comments
 //!    since the cursor; a 404 drops the item and its comments from the pass;
 //! 5. for each item whose title differs from the stored one, all its comments, since every comment
@@ -37,9 +39,12 @@ use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::project::{Location, Tracker};
 use mintswarm_domain::time::parse_utc_seconds;
-use mintswarm_domain::tracker::{Cursor, Direction, LinkKind, Login, RepoRole};
+use mintswarm_domain::tracker::{Cursor, Direction, Login, RepoRole};
 use mintswarm_domain::vcs::RepoPath;
-use mintswarm_github::{CorpusComment, CorpusItem, GitHubReads, Kinds, ReadError, Token};
+use mintswarm_github::{
+    CorpusComment, CorpusItem, GitHubReads, Kinds, MAX_PAGES, PER_PAGE, ReadError, Token,
+};
+use serde_json::Value;
 
 use super::{CorpusSource, Head, Pass, SourceError, StoredView};
 use crate::corpus::apply::{Change, Edge, EdgeKind, ItemRecord};
@@ -60,19 +65,19 @@ pub struct GitHubSource {
     tracker: Tracker,
     owner: String,
     name: String,
-    definitions: Location,
+    settings: Location,
     factory: FactoryLogins,
 }
 
 impl GitHubSource {
     /// The source of `tracker`, read on the API at `api_base` with `token`, taking its config
-    /// from `definitions` and judging marker comments by `factory`'s logins. A locator that is
+    /// from the settings location `settings` and judging marker comments by `factory`'s logins. A locator that is
     /// not `owner/name` is [`SourceError::Unusable`].
     pub fn new(
         api_base: &str,
         token: Token,
         tracker: &Tracker,
-        definitions: &Location,
+        settings: &Location,
         factory: FactoryLogins,
     ) -> Result<GitHubSource, SourceError> {
         let (owner, name) = split(&tracker.locator)?;
@@ -82,7 +87,7 @@ impl GitHubSource {
             tracker: tracker.clone(),
             owner: owner.to_owned(),
             name: name.to_owned(),
-            definitions: definitions.clone(),
+            settings: settings.clone(),
             factory,
         })
     }
@@ -195,9 +200,9 @@ impl GitHubSource {
         })
     }
 
-    /// The repository config at the head of the definitions location's branch.
+    /// The repository config in `config.yaml` at the head of the settings location's branch.
     async fn read_config(&self) -> Result<RepoConfig, SourceError> {
-        let location = &self.definitions;
+        let location = &self.settings;
         let (owner, name) = split(&location.repository)?;
         let reads = GitHubReads::new(
             &self.api_base,
@@ -258,18 +263,9 @@ impl GitHubSource {
             (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         for (&number, item) in &items {
             if item.sub_issues > 0 {
-                let links = reads
-                    .read_links(token, IssueNumber(number))
-                    .await
-                    .map_err(failed(format!("the sub-issues of #{number}")))?;
-                let of = |kind: LinkKind| {
-                    links
-                        .iter()
-                        .filter(move |link| link.kind == kind)
-                        .map(|link| link.number)
-                };
-                own_parent.insert(number, of(LinkKind::Parent).next());
-                subs.insert(number, of(LinkKind::SubItem).collect());
+                let (parent, children) = self.read_links(reads, number).await?;
+                own_parent.insert(number, parent);
+                subs.insert(number, children);
             } else {
                 subs.insert(number, Vec::new());
             }
@@ -346,6 +342,68 @@ impl GitHubSource {
             blocked,
             date: listed.date,
         })
+    }
+
+    /// Item `number`'s parent and sub-issues in this repository, from the raw replies: a link
+    /// whose `repository_url` names another repository is skipped, since an edge's target is
+    /// always on this tracker.
+    async fn read_links(
+        &self,
+        reads: &GitHubReads,
+        number: u64,
+    ) -> Result<(Option<u64>, Vec<u64>), SourceError> {
+        let token = &self.token;
+        let parent = match reads
+            .read_parent_reply(token, IssueNumber(number))
+            .await
+            .map_err(failed(format!("the parent of #{number}")))?
+        {
+            Some(reply) => self.same_repo(&reply, &format!("the parent of #{number}"))?,
+            None => None,
+        };
+        let what = format!("the sub-issues of #{number}");
+        let path = format!("issues/{number}/sub_issues");
+        let mut children = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let raw = reads
+                .read_raw_page(token, &path, page)
+                .await
+                .map_err(failed(what.clone()))?;
+            let reply: Value = serde_json::from_slice(&raw)
+                .map_err(|_| SourceError::Unusable(format!("{what}: the reply is not JSON")))?;
+            let entries = reply
+                .as_array()
+                .ok_or_else(|| SourceError::Unusable(format!("{what}: the reply is not a list")))?;
+            for entry in entries {
+                children.extend(self.same_repo(entry, &what)?);
+            }
+            if entries.len() < PER_PAGE {
+                return Ok((parent, children));
+            }
+        }
+        Err(SourceError::Unusable(format!(
+            "{what}: more than {MAX_PAGES} pages"
+        )))
+    }
+
+    /// The number of the issue `entry` when its `repository_url` names this tracker's
+    /// repository, ASCII case-insensitively, and `None` for another repository. An entry without
+    /// a number or a `repository_url` is [`SourceError::Unusable`].
+    fn same_repo(&self, entry: &Value, what: &str) -> Result<Option<u64>, SourceError> {
+        let number = entry.get("number").and_then(Value::as_u64);
+        let repository = entry
+            .get("repository_url")
+            .and_then(Value::as_str)
+            .and_then(|url| url.split_once("/repos/"))
+            .map(|(_, repository)| repository.trim_end_matches('/'));
+        match (number, repository) {
+            (Some(number), Some(repository)) => Ok(repository
+                .eq_ignore_ascii_case(&self.tracker.locator)
+                .then_some(number)),
+            _ => Err(SourceError::Unusable(format!(
+                "{what}: an entry names no number or repository"
+            ))),
+        }
     }
 
     /// Step 6 of the pass: whether each author login in play can write, by lower-case login,
