@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use mintswarm_domain::ids::JobId;
-use mintswarm_domain::job::{BlockReason, InteractionKind, JobKind, Kind};
+use mintswarm_domain::job::{InteractionKind, JobKind, Kind};
 use mintswarm_domain::projection::{
     AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,
     PLANNING, QUEUED, VALUES,
@@ -14,6 +14,8 @@ use mintswarm_proto::job::projection::{
     ItemJobs, ItemView, JobView, KindProjection, kind_projection, project,
 };
 use mintswarm_proto::job::queue::Edge;
+use mintswarm_proto::job::specified;
+use mintswarm_proto::job::v1::BlockReason;
 
 use KindProjection::{ByReviewRound, NotProjected, Release, Value};
 
@@ -489,7 +491,7 @@ fn every_result_is_one_of_the_ten_and_never_plan_approved() {
         .collect();
     let reasons = [None]
         .into_iter()
-        .chain(BlockReason::ALL.iter().copied().map(Some));
+        .chain(specified::<BlockReason>().map(Some));
     let reasons: Vec<Option<BlockReason>> = reasons.collect();
     let mut sets: Vec<Vec<Kind>> = kinds.iter().map(|kind| vec![*kind]).collect();
     for (index, first) in kinds.iter().enumerate() {

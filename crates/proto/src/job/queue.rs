@@ -16,12 +16,11 @@ use std::fmt;
 use std::future::Future;
 use std::time::{Duration, SystemTime};
 
+use crate::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
-use mintswarm_domain::job::{
-    AttemptOutcome, BlockReason, Executor, JobKind, JobStatus, Kind, WorkItemKind,
-};
+use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use serde_json::Value;

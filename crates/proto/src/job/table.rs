@@ -5,8 +5,9 @@
 //! written in [`JobState`] and are re-keyed here, keeping their guards and actions.
 
 use super::counters::{Facts, GATE_ROUND_CAP, JobCounters, WorkItem};
+use crate::job::v1::WorkItemKind;
 use mintswarm_domain::job::{
-    AssignReason, EscalationCause, Event, InteractionKind, JobKind, Kind, Step, WorkItemKind,
+    AssignReason, EscalationCause, Event, InteractionKind, JobKind, Kind, Step,
 };
 use mintswarm_domain::names::named_enum;
 use mintswarm_domain::queue::Retries;
@@ -1584,9 +1585,9 @@ fn build() -> Vec<Row> {
 mod tests {
     use super::{Action, ActionClass, Guard, GuardInput, Row, Target, rows_for, table};
     use crate::job::counters::{Facts, ItemCounters, JobCounters, WorkItem};
-    use mintswarm_domain::job::{
-        EscalationCause, Event, InteractionKind, JobKind, Kind, Step, WorkItemKind,
-    };
+    use crate::job::specified;
+    use crate::job::v1::WorkItemKind;
+    use mintswarm_domain::job::{EscalationCause, Event, InteractionKind, JobKind, Kind, Step};
     use mintswarm_domain::queue::Retries;
     use mintswarm_domain::records::Mode;
 
@@ -1638,7 +1639,9 @@ mod tests {
         let causes = EscalationCause::ALL;
         let escalation = rng.below(causes.len() as u64 + 1) as usize;
         let item = WorkItem {
-            kind: WorkItemKind::ALL[rng.below(3) as usize],
+            kind: specified::<WorkItemKind>()
+                .nth(rng.below(3) as usize)
+                .expect("three work item kinds"),
             paused: rng.flag(),
             counters: ItemCounters {
                 review_round: rng.below(6),

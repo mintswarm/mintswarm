@@ -11,8 +11,9 @@
 
 use std::collections::BTreeSet;
 
+use crate::job::v1::BlockReason;
 use mintswarm_domain::ids::JobId;
-use mintswarm_domain::job::{BlockReason, InteractionKind, JobKind, Kind};
+use mintswarm_domain::job::{InteractionKind, JobKind, Kind};
 use mintswarm_domain::projection::{
     AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,
     PLANNING, QUEUED,
