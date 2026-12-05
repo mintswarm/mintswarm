@@ -717,7 +717,7 @@ async fn the_prune_runners_job_runs_and_repeats() {
         let done: i64 = scalar(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'prune_runners' AND outcome = 'succeeded'",
+             WHERE kind = 'prune_runners' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
         )
         .await;
         done >= 1

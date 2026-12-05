@@ -148,7 +148,7 @@ Events (design §8.1, `events.proto`):
 - Its `body` is one of:
   - `AttemptStarted`;
   - `AttemptStartFailed`, with an `AttemptStartFailedReason` of `duplicate` or `unsupported`;
-  - `AttemptOutcome`, with an `AttemptOutcomeKind`, a `reason` and an optional branch `head`; the plane stores a kind it does not know as `failed`;
+  - `AttemptOutcome`, with an `AttemptOutcomeKind`, a `reason` and an optional branch `head`; the plane stores a kind it does not know as `ATTEMPT_OUTCOME_KIND_FAILED`;
   - `Usage`, with cost and account limits;
   - `Progress`, sent only under the `progress_events` feature: a change of context usage, a compaction, or a gate that started or finished;
   - `Facts`, job-fenced: the facts the attempt recorded, as an OTLP `ExportTraceServiceRequest` in `spans` and an `ExportLogsServiceRequest` in `logs`, at least one of them set. They are the messages a journal line holds, and `proto::otlp` decodes both alike;

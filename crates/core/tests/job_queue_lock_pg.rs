@@ -17,13 +17,14 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::{JOB_QUEUE_LOCK_KEY, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId};
-use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
+use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_proto::job::queue::{
     AssignSettings, AttemptRecord, Edge, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope,
     NewWorkItem, RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -217,7 +218,7 @@ async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
             Box::pin(async move {
                 e.complete(
                     completed.fence,
-                    LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+                    LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                     Value::Null,
                     Successors::default(),
                 )
@@ -228,9 +229,14 @@ async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
         (
             "fail",
             Box::pin(async move {
-                f.fail(failed.fence, AttemptOutcome::Failed, Value::Null, RETRIES)
-                    .await
-                    .map(drop)
+                f.fail(
+                    failed.fence,
+                    AttemptOutcomeKind::Failed,
+                    Value::Null,
+                    RETRIES,
+                )
+                .await
+                .map(drop)
             }),
         ),
         (
@@ -606,7 +612,7 @@ async fn timed<T>(call: impl Future<Output = Result<T, PgJobQueueError>>) -> (Ti
 async fn complete_timed(queue: &PgJobQueue, taken: Taken) -> Timing {
     timed(queue.complete(
         taken.fence,
-        LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+        LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
         Value::Null,
         Successors::default(),
     ))

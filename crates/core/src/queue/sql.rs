@@ -464,9 +464,9 @@ pub(super) const ANY_EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.job
      WHERE status = 'JOB_STATUS_LEASED' AND lease_expires_at <= statement_timestamp())";
 
 /// Takes back every expired lease (design 8.4), mirroring `Job::expire`, and logs each lost
-/// attempt as `lost`, `AttemptOutcome::Lost`: `$1` and `$2` are the per-kind overrides' kinds
-/// and maxima, `$3` the default `max_attempts`. Gives each job's id and whether the lost attempt
-/// exhausted it.
+/// attempt as `ATTEMPT_OUTCOME_KIND_LOST`, `AttemptOutcomeKind::Lost`: `$1` and `$2` are the
+/// per-kind overrides' kinds and maxima, `$3` the default `max_attempts`. Gives each job's id and
+/// whether the lost attempt exhausted it.
 ///
 /// The update checks the lapse again on the row as it stands when it reaches it, so a lease a
 /// concurrent lock-free `renew` has just renewed is kept, and is neither logged nor given.
@@ -496,7 +496,7 @@ pub(super) const EXPIRE: &str = concat!(
      SELECT l.id, l.project_id, l.issue, l.kind, l.lease_attempt, l.lease_epoch, \
      l.lease_holder, l.lease_granted_at, ",
     clock!(),
-    ", 'lost', 'null'::jsonb \
+    ", 'ATTEMPT_OUTCOME_KIND_LOST', 'null'::jsonb \
      FROM lapsed l JOIN reopened r ON r.id = l.id) \
      SELECT r.id, r.attempts >= coalesce(o.max_attempts, $3::bigint) \
      FROM reopened r LEFT JOIN overrides o ON o.kind = r.kind \
@@ -683,9 +683,9 @@ pub(super) const PENDING_ASSIGNMENTS: &str = concat!(
 /// Each of the runners `$1`'s record per job kind from the attempt log, over the attempt
 /// outcomes `$2`: its attempts, its successes and the mean length of a success in seconds.
 pub(super) const RUNNER_STATS: &str = "SELECT a.executor, a.kind, count(*), \
-     count(*) FILTER (WHERE a.outcome = 'succeeded'), \
+     count(*) FILTER (WHERE a.outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'), \
      (avg(extract(epoch FROM a.ended_at - a.started_at)) \
-     FILTER (WHERE a.outcome = 'succeeded'))::double precision \
+     FILTER (WHERE a.outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'))::double precision \
      FROM mintswarm.job_attempts a \
      WHERE a.executor = ANY($1::text[]) AND a.outcome = ANY($2::text[]) \
      GROUP BY a.executor, a.kind";
@@ -715,13 +715,18 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 
 /// Whether the queue's schema, as the `20261203193607_plane`, `20261203193837_refused_jobs`,
 /// `20261203221632_runner_registry`, `20261203231555_pins`, `20261204014144_runner_service`,
-/// `20261204153634_field_maps` and `20261205014607_job_v1_names` migrations create it, is in
-/// place: the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
-/// `jobs_service_kind` constraint admitting `evaluate` and `sweep_commit`, the runners' `mode`
-/// column, the jobs' `refused_at` column, the registration tokens table, the pins' `job_config`
-/// table, the runners' `revoked_at` column, the records table, the `field_maps` table and the
-/// `jobs_status_check` constraint over the generated `job/v1` names. False until the leader has
+/// `20261204153634_field_maps`, `20261205014607_job_v1_names` and
+/// `20261205103737_attempt_outcome_names` migrations create it, is in place: the plane-wide jobs'
+/// `jobs_scope` constraint, the GitHub status table, the job log, the `jobs_service_kind`
+/// constraint admitting `evaluate` and `sweep_commit`, the runners' `mode` column, the jobs'
+/// `refused_at` column, the registration tokens table, the pins' `job_config` table, the runners'
+/// `revoked_at` column, the records table, the `field_maps` table, the `jobs_status_check`
+/// constraint over the generated `job/v1` names, and the migrations ledger's row of
+/// `20261205103737_attempt_outcome_names`, which changes data only. False until the leader has
 /// migrated.
+///
+/// The ledger is read through `query_to_xml` only once `to_regclass` finds it, because a plain
+/// query of a missing table fails when the statement is parsed: a missing ledger reads as false.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
      AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
@@ -744,7 +749,12 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.field_maps') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_status_check' AND conrelid = to_regclass('mintswarm.jobs') \
-         AND pg_get_constraintdef(oid) LIKE '%JOB_STATUS_OPEN%')";
+         AND pg_get_constraintdef(oid) LIKE '%JOB_STATUS_OPEN%') \
+     AND CASE WHEN to_regclass('mintswarm_migrations.ledger') IS NULL THEN false \
+         ELSE (xpath('/row/ready/text()', query_to_xml(\
+         'SELECT EXISTS (SELECT 1 FROM mintswarm_migrations.ledger \
+         WHERE schema = ''mintswarm'' AND version = ''20261205103737'') AS ready', \
+         false, true, '')))[1]::text::boolean END";
 
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
@@ -802,10 +812,9 @@ pub(super) const ALL: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use mintswarm_domain::job::AttemptOutcome;
-
     use mintswarm_proto::job::queue::LoggedOutcome;
     use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus};
+    use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
     use super::{
         ALL, ANY_EXPIRED, ANY_TO_ASSIGN, CLOCK, EXPIRE, LOG_REASSIGNED, PLANE_TIME,
@@ -1118,7 +1127,7 @@ mod tests {
 
     #[test]
     fn expiry_logs_the_lost_outcome() {
-        let literal = format!("'{}'", AttemptOutcome::Lost.as_str());
+        let literal = format!("'{}'", AttemptOutcomeKind::Lost.as_str_name());
         assert!(EXPIRE.contains(&literal), "{EXPIRE}");
         assert!(!EXPIRE.contains("'expired'"), "{EXPIRE}");
     }
@@ -1127,7 +1136,7 @@ mod tests {
     fn the_assigner_logs_reassigned_and_counts_successes() {
         let literal = format!("'{}'", LoggedOutcome::Reassigned.as_str());
         assert!(LOG_REASSIGNED.contains(&literal), "{LOG_REASSIGNED}");
-        let succeeded = format!("'{}'", AttemptOutcome::Succeeded.as_str());
+        let succeeded = format!("'{}'", AttemptOutcomeKind::Succeeded.as_str_name());
         assert!(RUNNER_STATS.contains(&succeeded), "{RUNNER_STATS}");
     }
 
@@ -1367,7 +1376,7 @@ mod tests {
     }
 
     /// `SCHEMA_READY` keeps every probe the earlier migrations gave it, beside the probe of the
-    /// generated status names.
+    /// generated status names and the probe of the attempt outcome names' ledger row.
     #[test]
     fn schema_ready_keeps_every_probe() {
         for probe in [
@@ -1385,6 +1394,8 @@ mod tests {
             "'mintswarm.field_maps'",
             "'jobs_status_check'",
             "'%JOB_STATUS_OPEN%'",
+            "'mintswarm_migrations.ledger'",
+            "''20261205103737''",
         ] {
             assert!(SCHEMA_READY.contains(probe), "SCHEMA_READY lost {probe}");
         }

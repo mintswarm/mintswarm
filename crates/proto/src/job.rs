@@ -4,8 +4,14 @@
 //! projection in [`projection`].
 //!
 //! The generated `Executor`, `JobStatus`, `BlockReason` and `WorkItemKind` are the job DAG's
-//! stored vocabulary: each writes its `as_str_name()` through `Display`, and [`specified`] walks
-//! the values of any of them.
+//! stored vocabulary, and `runner/v1`'s `AttemptOutcomeKind` is the attempt log's: each writes
+//! its `as_str_name()` through `Display`, and [`specified`] walks the values of any of them.
+//! `AttemptOutcomeKind` also carries the stage table's retry rules: `event`, `counts_as_attempt`
+//! and `retries`.
+
+use mintswarm_domain::job::Event;
+
+use crate::runner::v1::AttemptOutcomeKind;
 
 /// Version 1 of the job vocabulary, generated from `job.proto`.
 pub use crate::mintswarm::job::v1;
@@ -17,12 +23,12 @@ pub mod projection;
 pub mod queue;
 pub mod table;
 
-/// Implements `Display` as `as_str_name()` for generated `job/v1` enums, so log and error text
-/// names a value as it is stored.
+/// Implements `Display` as `as_str_name()` for generated enums, so log and error text names a
+/// value as it is stored.
 macro_rules! display_as_str_name {
-    ($($name:ident),+ $(,)?) => {
+    ($($ty:ty),+ $(,)?) => {
         $(
-            impl ::std::fmt::Display for v1::$name {
+            impl ::std::fmt::Display for $ty {
                 fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                     f.write_str(self.as_str_name())
                 }
@@ -31,7 +37,68 @@ macro_rules! display_as_str_name {
     };
 }
 
-display_as_str_name!(Executor, JobStatus, BlockReason, WorkItemKind);
+display_as_str_name!(
+    v1::Executor,
+    v1::JobStatus,
+    v1::BlockReason,
+    v1::WorkItemKind,
+    AttemptOutcomeKind,
+);
+
+/// The stage table's rules over how one stage attempt ended (§6, "Failure, retry, cap and
+/// escalation").
+///
+/// `Unspecified` is read as `Failed` in each of them: it is the kind a runner reports that the
+/// plane does not know, and the receive checks' `effective_kind` reads it so (§10).
+impl AttemptOutcomeKind {
+    /// The event this outcome raises in the stage's state. `succeeded` raises none: the envelope
+    /// raises `stage_complete` or `stage_needs_input`.
+    pub const fn event(self) -> Option<Event> {
+        match self {
+            Self::Unspecified => Some(Event::AttemptFailed),
+            Self::Succeeded => None,
+            Self::Failed | Self::TimedOut | Self::Stalled | Self::InvalidOutput | Self::Lost => {
+                Some(Event::AttemptFailed)
+            }
+            Self::Throttled => Some(Event::AttemptThrottled),
+            Self::ModelUnavailable => Some(Event::ModelUnavailable),
+            Self::Cancelled => Some(Event::AttemptCancelled),
+        }
+    }
+
+    /// Whether the outcome raises the stage's `attempt_failed` event and counts against
+    /// [`ATTEMPT_CAP`](mintswarm_domain::job::ATTEMPT_CAP) in the stage table: only the failures
+    /// that retry.
+    ///
+    /// It is the stage table's rule. The job queue's `fail` counts every failure it is given
+    /// against `max_attempts`, `throttled` included.
+    pub const fn counts_as_attempt(self) -> bool {
+        match self {
+            Self::Unspecified => true,
+            Self::Failed | Self::TimedOut | Self::Stalled | Self::InvalidOutput | Self::Lost => {
+                true
+            }
+            Self::Succeeded | Self::Cancelled | Self::Throttled | Self::ModelUnavailable => false,
+        }
+    }
+
+    /// Whether the outcome is retryable in principle: every outcome but `succeeded` and
+    /// `model_unavailable`. Whether the stage actually runs again is the table's call, through
+    /// the guards `attempts_left` (counted failures) and `job_not_cancelled` (`cancelled`).
+    pub const fn retries(self) -> bool {
+        match self {
+            Self::Unspecified => true,
+            Self::Succeeded | Self::ModelUnavailable => false,
+            Self::Failed
+            | Self::TimedOut
+            | Self::Stalled
+            | Self::Cancelled
+            | Self::Throttled
+            | Self::InvalidOutput
+            | Self::Lost => true,
+        }
+    }
+}
 
 /// Every value of a generated enum other than its `*_UNSPECIFIED`, in number order: `E::try_from`
 /// over the numbers from 1 up to the first one that does not convert.

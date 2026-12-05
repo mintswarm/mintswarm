@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
-use mintswarm_domain::job::{AttemptOutcome, InteractionKind, JobKind, Kind};
+use mintswarm_domain::job::{Event, InteractionKind, JobKind, Kind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use mintswarm_proto::job::queue::{
@@ -17,7 +17,9 @@ use mintswarm_proto::job::queue::{
     Expired, Expiry, Fenced, Holder, Job, JobQueue, JobScope, LoggedOutcome, MoveReason, NewEdge,
     NewJob, NewJobScope, RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
 };
+use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
 const RETRIES: Retries = Retries {
@@ -159,10 +161,10 @@ fn a_host_wait_longer_than_the_backoff_sets_not_before() {
 
 #[test]
 fn a_bare_outcome_is_a_failure_with_no_wait() {
-    let failure = AttemptFailure::from(AttemptOutcome::Throttled);
-    assert_eq!(failure.outcome, AttemptOutcome::Throttled);
+    let failure = AttemptFailure::from(AttemptOutcomeKind::Throttled);
+    assert_eq!(failure.outcome, AttemptOutcomeKind::Throttled);
     assert_eq!(failure.retry_after, None);
-    assert_eq!(AttemptFailure::failed().outcome, AttemptOutcome::Failed);
+    assert_eq!(AttemptFailure::failed().outcome, AttemptOutcomeKind::Failed);
 }
 
 #[test]
@@ -175,7 +177,7 @@ fn a_never_retry_failure_refuses_whatever_the_retries() {
     let decision = job
         .fail_after(
             retries,
-            AttemptFailure::refused(AttemptOutcome::Failed),
+            AttemptFailure::refused(AttemptOutcomeKind::Failed),
             at(5),
         )
         .unwrap();
@@ -195,7 +197,7 @@ fn a_never_retry_failure_refuses_whatever_the_retries() {
 #[test]
 fn a_refusal_on_the_last_attempt_refuses() {
     let (mut job, _) = leased(RETRIES.max_attempts - 1);
-    let failure = AttemptFailure::refused(AttemptOutcome::Throttled);
+    let failure = AttemptFailure::refused(AttemptOutcomeKind::Throttled);
     assert_eq!(failure.class, RetryClass::Never);
     assert_eq!(
         failure.decide(RETRIES, RETRIES.max_attempts),
@@ -220,7 +222,7 @@ fn a_plain_failure_leaves_refused_at_unset() {
     assert_eq!(AttemptFailure::failed().class, RetryClass::Retryable);
     assert_eq!(RetryClass::default(), RetryClass::Retryable);
     assert_eq!(
-        AttemptFailure::from(AttemptOutcome::Failed).class,
+        AttemptFailure::from(AttemptOutcomeKind::Failed).class,
         RetryClass::Retryable
     );
 
@@ -472,10 +474,67 @@ fn holder_names_plane_instances_and_runners() {
 #[test]
 fn logged_outcomes_take_the_attempt_names() {
     assert_eq!(
-        LoggedOutcome::Attempt(AttemptOutcome::Lost).as_str(),
-        "lost"
+        LoggedOutcome::Attempt(AttemptOutcomeKind::Lost).as_str(),
+        "ATTEMPT_OUTCOME_KIND_LOST"
     );
     assert_eq!(LoggedOutcome::Reassigned.to_string(), "reassigned");
+}
+
+#[test]
+fn attempt_outcome_kinds_round_trip_their_names() {
+    let kinds: Vec<AttemptOutcomeKind> = (0..)
+        .map_while(|n| AttemptOutcomeKind::try_from(n).ok())
+        .collect();
+    assert!(kinds.contains(&AttemptOutcomeKind::Unspecified));
+    assert!(kinds.contains(&AttemptOutcomeKind::Lost));
+    for kind in kinds {
+        assert_eq!(
+            AttemptOutcomeKind::from_str_name(kind.as_str_name()),
+            Some(kind),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn outcomes_follow_the_retry_rules() {
+    for outcome in specified::<AttemptOutcomeKind>() {
+        assert_eq!(
+            outcome.counts_as_attempt(),
+            outcome.event() == Some(Event::AttemptFailed),
+            "{outcome}"
+        );
+    }
+    assert!(!AttemptOutcomeKind::Throttled.counts_as_attempt());
+    assert!(AttemptOutcomeKind::Throttled.retries());
+    assert!(!AttemptOutcomeKind::ModelUnavailable.retries());
+    assert_eq!(AttemptOutcomeKind::Succeeded.event(), None);
+
+    let unknown = AttemptOutcomeKind::Unspecified;
+    assert_eq!(unknown.event(), AttemptOutcomeKind::Failed.event());
+    assert!(unknown.counts_as_attempt());
+    assert!(unknown.retries());
+}
+
+#[test]
+fn logged_outcomes_round_trip_their_names() {
+    let own = [
+        LoggedOutcome::Suspended,
+        LoggedOutcome::Reassigned,
+        LoggedOutcome::Dropped,
+        LoggedOutcome::Rejected,
+        LoggedOutcome::Unread,
+    ];
+    let attempts = specified::<AttemptOutcomeKind>().map(LoggedOutcome::Attempt);
+    for outcome in attempts.chain(own) {
+        assert_eq!(
+            LoggedOutcome::from_str_name(outcome.as_str()),
+            Some(outcome),
+            "{outcome}"
+        );
+    }
+    assert_eq!(LoggedOutcome::from_str_name("lost"), None);
+    assert_eq!(LoggedOutcome::from_str_name("expired"), None);
 }
 
 /// A store that declares exactly the storage primitives and the assigner pass. It compiles only

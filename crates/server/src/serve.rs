@@ -1608,9 +1608,9 @@ mod tests {
         use mintswarm_core::assigner::AssignerReport;
         use mintswarm_core::executor::{ExecutorReport, Step};
         use mintswarm_domain::ids::{JobId, RunnerId};
-        use mintswarm_domain::job::AttemptOutcome;
         use mintswarm_domain::queue::RetryDecision;
         use mintswarm_proto::job::queue::{Assigned, AssignedJob, MoveReason};
+        use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
         let job = JobId("7".to_owned());
         let cases = [
@@ -1636,10 +1636,14 @@ mod tests {
             (
                 Report::executor(&ExecutorReport::Failed {
                     job: &job,
-                    outcome: AttemptOutcome::Failed,
+                    outcome: AttemptOutcomeKind::Failed,
                     decision: RetryDecision::Escalate,
                 }),
-                serde_json::json!({ "executor": "failed", "job": "7", "detail": "failed: Escalate" }),
+                serde_json::json!({
+                    "executor": "failed",
+                    "job": "7",
+                    "detail": "ATTEMPT_OUTCOME_KIND_FAILED: Escalate",
+                }),
             ),
             (
                 Report::assigner(&AssignerReport::Assigned(&Assigned {

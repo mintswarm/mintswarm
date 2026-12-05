@@ -19,7 +19,7 @@ use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
-use mintswarm_domain::job::{AttemptOutcome, InteractionKind, JobKind, Kind};
+use mintswarm_domain::job::{InteractionKind, JobKind, Kind};
 use mintswarm_domain::plane::{Heartbeat, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{Requirements, RunnerPresence, misfit, seen_within};
@@ -30,6 +30,7 @@ use mintswarm_proto::job::queue::{
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -421,7 +422,7 @@ async fn expiry_matches(attempts: i32, expiry: Expiry) {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert_eq!(outcomes, [AttemptOutcome::Lost.as_str()]);
+    assert_eq!(outcomes, [AttemptOutcomeKind::Lost.as_str_name()]);
 }
 
 #[tokio::test]
@@ -437,7 +438,7 @@ async fn expiry_at_the_last_attempt_matches_job_expire() {
 #[tokio::test]
 async fn fail_matches_retries_decide() {
     let (_db, queue, admin) = setup().await;
-    let refused = AttemptFailure::refused(AttemptOutcome::Failed);
+    let refused = AttemptFailure::refused(AttemptOutcomeKind::Failed);
     for (issue, attempts, failure) in [
         (1u64, 0i32, AttemptFailure::failed()),
         (2, 1, AttemptFailure::failed()),
@@ -817,7 +818,7 @@ async fn carry_matches(taken: Value, current: Value, base: Value, repeat: bool) 
     let accepted = queue
         .complete(
             leased.fence,
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
                 repeat_after: repeat.then_some(Duration::from_secs(60)),

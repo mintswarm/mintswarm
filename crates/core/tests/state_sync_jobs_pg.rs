@@ -862,7 +862,10 @@ async fn a_retried_fan_out_still_gives_the_blocked_issue_its_cause() {
         .await
         .expect("the hand-off plans");
     until("the failed attempt", async || {
-        world.attempts("evaluate", "failed").await >= 1
+        world
+            .attempts("evaluate", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .await
+            >= 1
     })
     .await;
     Hooked::set(&world.p.tracker.fail_fields, 3, false);
@@ -994,7 +997,10 @@ async fn a_sweep_corrects_drift_and_stores_its_checkpoint_after_its_evaluations(
     })
     .await;
     until("#8 failing", async || {
-        world.attempts("evaluate", "failed").await >= 1
+        world
+            .attempts("evaluate", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .await
+            >= 1
     })
     .await;
     assert_eq!(world.jobs("sweep_commit").await, 1);
@@ -1024,16 +1030,26 @@ async fn a_sweep_corrects_drift_and_stores_its_checkpoint_after_its_evaluations(
 
     // A failed listing plans no commit.
     fake.fail_listings();
-    let sweeps = world.attempts("sweep", "succeeded").await;
+    let sweeps = world
+        .attempts("sweep", "ATTEMPT_OUTCOME_KIND_SUCCEEDED")
+        .await;
     plan_sweep(&world.queue, &world.p.project)
         .await
         .expect("the sweep is planned");
     until("the second sweep", async || {
-        world.attempts("sweep", "succeeded").await > sweeps
+        world
+            .attempts("sweep", "ATTEMPT_OUTCOME_KIND_SUCCEEDED")
+            .await
+            > sweeps
     })
     .await;
     assert_eq!(world.jobs("sweep_commit").await, 0);
-    assert_eq!(world.attempts("sweep_commit", "succeeded").await, 1);
+    assert_eq!(
+        world
+            .attempts("sweep_commit", "ATTEMPT_OUTCOME_KIND_SUCCEEDED")
+            .await,
+        1
+    );
 }
 
 #[tokio::test]
@@ -1057,7 +1073,12 @@ async fn a_dropped_instances_evaluation_is_retried_after_its_lease_expires() {
         world.field(&world.p, 7).as_deref() == Some(BLOCKED)
     })
     .await;
-    assert_eq!(world.attempts("evaluate", "lost").await, 1);
+    assert_eq!(
+        world
+            .attempts("evaluate", "ATTEMPT_OUTCOME_KIND_LOST")
+            .await,
+        1
+    );
 }
 
 #[tokio::test]
@@ -1071,7 +1092,10 @@ async fn a_job_of_a_project_an_instance_does_not_serve_waits_for_one_that_does()
         .await
         .expect("the hand-off plans");
     until("the refused attempt", async || {
-        world.attempts("evaluate", "failed").await >= 1
+        world
+            .attempts("evaluate", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .await
+            >= 1
     })
     .await;
     assert_eq!(world.jobs("evaluate").await, 1, "the job stays");

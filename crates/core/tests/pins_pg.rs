@@ -25,7 +25,7 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId, WorkItemId};
-use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
+use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::projection::QUEUED;
 use mintswarm_domain::queue::{Retries, RetryDecision};
@@ -38,6 +38,7 @@ use mintswarm_proto::job::queue::{
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -226,7 +227,7 @@ impl Setup {
                     .queue
                     .complete(
                         taken.fence,
-                        LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+                        LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                         done.usage.clone(),
                         done.successors.clone(),
                     )

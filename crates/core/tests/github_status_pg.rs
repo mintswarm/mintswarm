@@ -332,7 +332,7 @@ async fn several_instances_leave_one_poll_job_which_runs_again_after_its_interva
         scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'github_status_poll' AND outcome = 'succeeded'",
+             WHERE kind = 'github_status_poll' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
         )
         .await
             >= 3
@@ -419,7 +419,7 @@ async fn an_exhausted_poll_job_is_reopened_for_its_next_run() {
         scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'github_status_poll' AND outcome = 'failed'",
+             WHERE kind = 'github_status_poll' AND outcome = 'ATTEMPT_OUTCOME_KIND_FAILED'",
         )
         .await
             >= 1
@@ -441,7 +441,7 @@ async fn an_exhausted_poll_job_is_reopened_for_its_next_run() {
         scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'github_status_poll' AND outcome = 'failed'",
+             WHERE kind = 'github_status_poll' AND outcome = 'ATTEMPT_OUTCOME_KIND_FAILED'",
         )
         .await
             >= 2

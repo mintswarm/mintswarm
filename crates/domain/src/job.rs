@@ -495,65 +495,6 @@ named_enum! {
 }
 
 named_enum! {
-    /// How one stage attempt ended (§6, "Failure, retry, cap and escalation").
-    pub enum AttemptOutcome {
-        /// The stage returned an envelope.
-        Succeeded => "succeeded",
-        /// The harness failed.
-        Failed => "failed",
-        /// The attempt ran past its timeout.
-        TimedOut => "timed_out",
-        /// The attempt stopped making progress.
-        Stalled => "stalled",
-        /// The attempt was cancelled.
-        Cancelled => "cancelled",
-        /// The harness's account is throttled until its `resets_at`.
-        Throttled => "throttled",
-        /// The envelope stayed invalid after the one correction.
-        InvalidOutput => "invalid_output",
-        /// The configured model is not available.
-        ModelUnavailable => "model_unavailable",
-        /// The attempt's runner was lost.
-        Lost => "lost",
-    }
-}
-
-impl AttemptOutcome {
-    /// The event this outcome raises in the stage's state. `succeeded` raises none: the envelope
-    /// raises `stage_complete` or `stage_needs_input`.
-    pub const fn event(self) -> Option<Event> {
-        match self {
-            Self::Succeeded => None,
-            Self::Failed | Self::TimedOut | Self::Stalled | Self::InvalidOutput | Self::Lost => {
-                Some(Event::AttemptFailed)
-            }
-            Self::Throttled => Some(Event::AttemptThrottled),
-            Self::ModelUnavailable => Some(Event::ModelUnavailable),
-            Self::Cancelled => Some(Event::AttemptCancelled),
-        }
-    }
-
-    /// Whether the outcome raises the stage's `attempt_failed` event and counts against
-    /// [`ATTEMPT_CAP`] in the stage table: only the failures that retry.
-    ///
-    /// It is the stage table's rule. The job queue's `fail` counts every failure it is given
-    /// against `max_attempts`, `throttled` included.
-    pub const fn counts_as_attempt(self) -> bool {
-        matches!(
-            self,
-            Self::Failed | Self::TimedOut | Self::Stalled | Self::InvalidOutput | Self::Lost
-        )
-    }
-
-    /// Whether the outcome is retryable in principle: every outcome but `succeeded` and
-    /// `model_unavailable`. Whether the stage actually runs again is the table's call, through
-    /// the guards `attempts_left` (counted failures) and `job_not_cancelled` (`cancelled`).
-    pub const fn retries(self) -> bool {
-        !matches!(self, Self::Succeeded | Self::ModelUnavailable)
-    }
-}
-
-named_enum! {
     /// Why a work item is in `escalated` (§6, "States", `escalated`).
     pub enum EscalationCause {
         /// The review cap was reached with a `blocker` or `major` finding open.
@@ -661,8 +602,7 @@ impl Step {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssignReason, AttemptOutcome, EscalationCause, Event, InteractionKind, JobKind, JobState,
-        Kind, Step,
+        AssignReason, EscalationCause, Event, InteractionKind, JobKind, JobState, Kind, Step,
     };
     use std::collections::HashSet;
 
@@ -684,12 +624,6 @@ mod tests {
     fn names_are_unique_and_snake_case() {
         assert_names(&JobState::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
         assert_names(&Event::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>());
-        assert_names(
-            &AttemptOutcome::ALL
-                .iter()
-                .map(|v| v.as_str())
-                .collect::<Vec<_>>(),
-        );
         assert_names(
             &EscalationCause::ALL
                 .iter()
@@ -831,20 +765,5 @@ mod tests {
             assert_eq!(JobKind::from_name(kind.as_str()), Some(*kind));
         }
         assert_eq!(JobKind::from_name("queued"), None);
-    }
-
-    #[test]
-    fn outcomes_follow_the_retry_rules() {
-        for outcome in AttemptOutcome::ALL {
-            assert_eq!(
-                outcome.counts_as_attempt(),
-                outcome.event() == Some(Event::AttemptFailed),
-                "{outcome}"
-            );
-        }
-        assert!(!AttemptOutcome::Throttled.counts_as_attempt());
-        assert!(AttemptOutcome::Throttled.retries());
-        assert!(!AttemptOutcome::ModelUnavailable.retries());
-        assert_eq!(AttemptOutcome::Succeeded.event(), None);
     }
 }
