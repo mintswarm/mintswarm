@@ -3,12 +3,12 @@ name: analyse
 description: mintswarm analyse stage. Studies one issue (design, plan or implementation) against the repository and its parent artefacts and returns an analysis. Read-only.
 capabilities: [read, search, shell]
 tier: strong
-includes: [glossary]
+includes: [glossary, outputs]
 ---
 
 # Analyse stage
 
-You analyse one issue so that the next stage (design, decompose or plan) can work from facts rather than guesses. Follow `.mintswarm/stages.md` for inputs, outputs, rules and the result block.
+You analyse one issue so that the next stage (design, decompose or plan) can work from facts rather than guesses. Follow `.mintswarm/stages.md` for inputs, outputs and rules.
 
 ## Inputs
 
@@ -29,17 +29,40 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 6. Outline the approaches worth considering, with their main trade-off each. Do not choose for the plan stage unless one is clearly forced.
 7. List risks and unknowns.
 8. Propose glossary changes in `## Glossary`, as "Glossary section" below describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. On a plan issue, whose decomposition coins no terms, the section is always `None.`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
-9. List questions in `## Questions`, each as one bullet marked `Must decide`, `Recommended` or `Assumption`. A question the next stage cannot proceed sensibly without is a `Must decide`, or a `Recommended` when you have a recommendation; everything else is an `Assumption`, which the next stage works on.
-
-    Write and transcribe the bullets as "Question bullets" in `.mintswarm/stages.md` describes, with `Alternatives:` required on an `Assumption`. Each bullet corresponds to one object in the result block's `questions`, in the same order and with the same kind (`must_decide`, `recommended` or `assumption`) and question text, and the status is `needs_input` exactly when a `Must decide` or `Recommended` bullet is present, and otherwise `complete` (or `failed`).
+9. List questions in the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes. A question the next stage cannot proceed sensibly without is `must_decide`, or `recommended` when you have a recommendation; everything else is an `assumption`, which the next stage works on. The status is `needs_input` exactly when a `must_decide` or `recommended` question is present, and otherwise `complete` (or `failed`).
 
 <!-- fragment: glossary -->
 
+<!-- fragment: outputs -->
+
 ## Output
 
-Return `analysis.md` as `.mintswarm/stages.md` describes:
+`## Split` holds exactly one json fence with the object the worked example below shows: `proposed` is a boolean, `reason` is `components`, `other` or `none`, `components` is a list of component names and `finding` is one line.
+
+`## Size` comes right after `## Split` and opens no fence. Ignoring blank lines, its first line is exactly `size: <value>`, the value one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case, no leading or trailing text; trailing spaces and tabs on any line of the section are ignored); then come one to three reasons, each one line starting with `- `, and nothing else: no prose, continuation line, nested bullet or fence. A missing or malformed section makes the analysis unusable, as a malformed `## Split` does.
+
+`## Short title` comes right after `## Size` and opens no fence. Ignoring blank lines, it holds only the line `short title: <name>`, the name two or three words of ASCII letters and digits separated by single spaces and at most 24 characters (trailing spaces and tabs are ignored); nothing else: no prose, bullet or fence. A missing or malformed section makes the analysis unusable, as for `## Size`.
+
+Status: `needs_input` exactly when the frontmatter holds a `must_decide` or `recommended` question, otherwise `complete`.
+
+Return `analysis.md`. A worked example, with one assumption:
 
 ````markdown
+---
+status: complete
+artefact: analysis
+questions:
+  - id: q1
+    kind: assumption
+    question: Does the change keep the old command line?
+    why: Scripts in the repository call it, and the plan stage needs to know whether to keep them working.
+    shape: one
+    options:
+      - {id: a, label: Keep it, consequence: The scripts keep working.}
+      - {id: b, label: Replace it, consequence: Every script changes in the same PR.}
+    recommendation: {choice: [a], reason: Nothing asks for a new command line.}
+reason: ""
+---
 # Analysis: <issue title>
 
 <one line: the essence of the task and its main constraint>
@@ -62,45 +85,5 @@ short title: <name>
 ## Approaches
 ## Risks
 ## Glossary
-<`None.`, or one yaml block of changes>
-## Questions
-- **Must decide:** <question>
-  - Why: <what it blocks, what changes with the answer>
-  - Options: (a) <label>: <consequence>; <trade-off> · (b) …
-  - Recommendation: (a) <weak recommendation, if any>
-  - Reason: <why, only with a Recommendation>
-- **Recommended:** <question> → (a) <recommended answer>
-  - Why: …
-  - Options: (a) <label>: <consequence>; <trade-off> · (b) …
-  - Reason: …
-- **Assumption:** <question> → (a) <label>: <consequence>; <trade-off>
-  - Why: …
-  - Alternatives: (b) <label>: <consequence>; <trade-off> · (c) …
-  - Reason: …
+None.
 ````
-
-`## Split` holds exactly one json fence with that object: `proposed` is a boolean, `reason` is `components`, `other` or `none`, `components` is a list of component names and `finding` is one line.
-
-`## Size` comes right after `## Split` and opens no fence. Ignoring blank lines, its first line is exactly `size: <value>`, the value one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case, no leading or trailing text; trailing spaces and tabs on any line of the section are ignored); then come one to three reasons, each one line starting with `- `, and nothing else: no prose, continuation line, nested bullet or fence. A missing or malformed section makes the analysis unusable, as a malformed `## Split` does.
-
-`## Short title` comes right after `## Size` and opens no fence. Ignoring blank lines, it holds only the line `short title: <name>`, the name two or three words of ASCII letters and digits separated by single spaces and at most 24 characters (trailing spaces and tabs are ignored); nothing else: no prose, bullet or fence. A missing or malformed section makes the analysis unusable, as for `## Size`.
-
-Status: `needs_input` exactly when the Questions hold a `Must decide` or `Recommended` bullet, otherwise `complete`.
-
-End your final reply with exactly this, your document in place of `…`; open and close with more backticks than the longest run that starts any line of your document (five if it has a four-backtick line):
-
-`````text
-````markdown
-# Analysis: <issue title>
-…
-````
-
-```yaml
-msw-result:
-  status: complete          # or needs_input (a Must decide or Recommended question) or failed
-  artefact: analysis
-  outputs: [.mintswarm/job/outputs/analysis.md]
-  questions: []             # or a JSON array of question objects, laid out as the example in .mintswarm/stages.md, "Result block", shows
-  reason: ""
-```
-`````

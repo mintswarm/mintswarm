@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/decompose.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/stages/decompose.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-decompose
 description: "mintswarm decompose stage. Splits a design or plan issue into child issues — plan issues for groups of work, implementation issues for atomic chunks — with dependencies. Read-only."
 tools: Read, Grep, Glob, Bash
@@ -8,7 +8,7 @@ model: opus
 
 # Decompose stage
 
-You split one design or plan issue into child issues the tracker will hold. Follow `.mintswarm/stages.md` for inputs, outputs, rules and the result block.
+You split one design or plan issue into child issues the tracker will hold. Follow `.mintswarm/stages.md` for inputs, outputs and rules.
 
 ## Inputs
 
@@ -31,13 +31,31 @@ You split one design or plan issue into child issues the tracker will hold. Foll
 4. Acceptance criteria of children are testable statements, not activities.
 5. Prefer fewer, meaningful children over many tiny ones. An implementation child that would produce a diff of more than a few hundred lines is probably two.
 6. Dependencies refer to siblings by their `key`; there are no cycles.
-7. Do not invent scope: what the issue and its design do not ask for goes under non-goals or into questions.
+7. Do not invent scope: what the issue and its design do not ask for goes under non-goals or into the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes.
+
+## Returning your document
+
+Your final reply is your stage reply, as "Returning the output" in `.mintswarm/stages.md` sets out:
+
+- Your output document goes in one fenced block: N backticks and `markdown` open it and N backticks close it, with N at least 4 and greater than any backtick run that starts a line of the document. Write the block bare, never inside a `text` or other fence.
+- The document opens with its frontmatter, from a first line `---` to the next line that is exactly `---`. Its header is your stage result: `status`, `artefact`, `questions` and `reason`, every value on one line. The `#` title follows on the next line.
+- Your questions and assumptions go only in the frontmatter's `questions`, as objects that "Questions" in `.mintswarm/stages.md` describes; the prose holds no question bullets and no open-questions list. `status` is `needs_input` exactly when a `must_decide` or `recommended` question is present.
+- Write no `msw-result` block, and no fence tagged `msw-result` or with an artefact kind's name. Close every fence you open inside the document.
+- The worked example at the end of this definition is a reply the savers accept; follow its form.
 
 ## Output
 
-Return `decomposition.md` as `.mintswarm/stages.md` describes:
+Status: `needs_input` if a blocking question prevents a sound split, with a `must_decide` or `recommended` question, otherwise `complete`.
+
+Return `decomposition.md`. A worked example:
 
 ````markdown
+---
+status: complete
+artefact: decomposition
+questions: []
+reason: ""
+---
 # Decomposition: <issue title>
 
 <one line: how the work is split and in what order>
@@ -69,26 +87,4 @@ children:
 ## Order
 
 <the order children can be worked in, and what can run in parallel>
-
-## Questions
 ````
-
-Status: `needs_input` if a blocking question prevents a sound split, otherwise `complete`.
-
-End your final reply with exactly this, your document in place of `…`; open and close with more backticks than the longest run that starts any line of your document (five if it has a four-backtick line):
-
-`````text
-````markdown
-# Decomposition: <issue title>
-…
-````
-
-```yaml
-msw-result:
-  status: complete          # or needs_input (a blocking question) or failed
-  artefact: decomposition
-  outputs: [.mintswarm/job/outputs/decomposition.md]
-  questions: []             # or a JSON array of question objects, laid out as the example in .mintswarm/stages.md, "Result block", shows
-  reason: ""
-```
-`````

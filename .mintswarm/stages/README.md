@@ -6,6 +6,7 @@ The harness-neutral source of every mintswarm stage agent: capabilities, model t
 
 - `<stage>.md` is the definition of one stage, the source of truth for its agent: `analyse`, `design`, `decompose`, `plan`, `assess`, `assess-decomposition`, `implement`, `gates`, `review` and `landing`.
 - `fragments/<name>.md` is a fragment: a section several stages share, written once and spliced into each stage that includes it.
+- `fragments/outputs.md` states the reply contract; every stage includes it.
 - `.mintswarm/stages.md`, next to this directory, is different: it holds the rules every stage follows, and the definitions refer to it.
 - `.claude/agents/msw-<stage>.md` is generated from these files by `mintswarm-runner tool render-agents`; its header still names `.mintswarm/dogfood/render-agents.py` as the generator. Never edit it by hand.
 
@@ -19,7 +20,7 @@ name: plan
 description: mintswarm plan stage. Turns one implementation issue into ordered steps, …
 capabilities: [read, search, shell]
 tier: strong
-includes: [glossary]
+includes: [glossary, outputs]
 ---
 <instructions>
 ```
@@ -33,6 +34,8 @@ The frontmatter is a subset of YAML:
 - The keys are `name`, `description`, `capabilities` and `tier`, all required, and `includes`, optional; no others are allowed. `name` equals the file name without `.md`.
 
 The body is everything after the closing `---` line. It is the stage's instructions and is copied to every harness byte for byte, with its fragments spliced in.
+
+Every definition includes the `outputs` fragment, which states the reply contract of "Returning the output" in `.mintswarm/stages.md`, and ends with one worked example: a bare `markdown` fence, never inside another fence, holding a document that opens with valid frontmatter. It is the last `markdown` fence of the definition, and `save-output-selftest` saves it with both savers.
 
 ## Fragments
 

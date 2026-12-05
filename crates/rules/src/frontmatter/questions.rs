@@ -2,9 +2,9 @@
 //!
 //! # Contract
 //!
-//! The output is the Question bullets format of `.mintswarm/stages.md`, restated here as this
-//! renderer's contract. Each question is one bullet, in order, and every line ends with LF; no
-//! questions give empty output, never a placeholder.
+//! This renderer owns the question bullets format: the frontmatter's `questions` are the data,
+//! and the bullets are only their rendering for people. Each question is one bullet, in order,
+//! and every line ends with LF; no questions give empty output, never a placeholder.
 //!
 //! **Markers.** A bullet opens with its kind's marker and the question text:
 //!

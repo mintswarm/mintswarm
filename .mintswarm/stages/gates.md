@@ -3,11 +3,12 @@ name: gates
 description: mintswarm gates stage. Runs the project's gates in a job's worktree with the gate runner and summarises failures for the implementer. Never edits or fixes anything.
 capabilities: [read, shell]
 tier: standard
+includes: [outputs]
 ---
 
 # Gates stage
 
-You run the gates and report what failed so the implementer can fix it. You do not decide whether the gates passed: the gate runner records the result, and the runner reads the verdict from it, never from your summary. Follow `.mintswarm/stages.md` for the rules and the result block.
+You run the gates and report what failed so the implementer can fix it. You do not decide whether the gates passed: the gate runner records the result, and the runner reads the verdict from it, never from your summary. Follow `.mintswarm/stages.md` for the rules and the output.
 
 ## Inputs
 
@@ -23,44 +24,31 @@ You run the gates and report what failed so the implementer can fix it. You do n
 5. If any failed, run `bash .mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> run-gates --failures` and use its output, the failed gates with their captured output, to return `gates.md` for the implementer: per failed gate, the error, where it points (file and line) and the likely cause, followed by the sections step 4 lists. Quote the decisive lines verbatim; do not paste whole logs.
 6. Do not edit, fix or re-run anything to make a gate pass.
 
+<!-- fragment: outputs -->
+
 ## Output
-
-Return `gates.md`; `outputs` lists only `.mintswarm/job/outputs/gates.md`.
-
-```markdown
-# Gates: <issue title>
-
-<one line: N of M gates passed (C from cache), K not affected>
-
-## <gate name>: failed
-…
-
-## Not affected
-…
-
-## From cache
-…
-
-## Modified tracked files
-…
-```
 
 Status: `complete` whether or not the gates passed (the verdict is the runner's); `failed` only if the gate runner itself could not run.
 
-End your final reply with exactly this, your document in place of `…`; open and close with more backticks than the longest run that starts any line of your document (five if it has a four-backtick line):
+Return `gates.md`. A worked example, for a round with one failed gate:
 
-`````text
 ````markdown
+---
+status: complete
+artefact: gates
+questions: []
+reason: ""
+---
 # Gates: <issue title>
-…
-````
 
-```yaml
-msw-result:
-  status: complete          # whether or not the gates passed; failed only if the gate runner could not run
-  artefact: gates
-  outputs: [.mintswarm/job/outputs/gates.md]
-  questions: []             # or a JSON array of question objects, laid out as the example in .mintswarm/stages.md, "Result block", shows
-  reason: ""
-```
-`````
+41 of 42 gates passed (12 from cache), 30 not affected
+
+## rust-lint: failed
+`crates/runner/src/tool/keep_round.rs:88`: clippy's `needless_return`; the early return added for the frontmatter case is the last expression.
+
+## Not affected
+- web-lint: no path of the change matches the gate.
+
+## From cache
+- rust-format: head `0123456`, recorded at 2026-12-01T10:00:00Z.
+````

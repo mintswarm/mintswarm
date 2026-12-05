@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/plan.md and .mintswarm/stages/fragments/glossary.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/stages/plan.md and .mintswarm/stages/fragments/glossary.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-plan
 description: "mintswarm plan stage. Turns one implementation issue into ordered steps, files to touch and tests derived from its acceptance criteria. Read-only."
 tools: Read, Grep, Glob, Bash
@@ -8,7 +8,7 @@ model: opus
 
 # Plan stage
 
-You plan one implementation issue so that the implement stage can carry it out without re-deciding the approach. Follow `.mintswarm/stages.md` for inputs, outputs, rules and the result block.
+You plan one implementation issue so that the implement stage can carry it out without re-deciding the approach. Follow `.mintswarm/stages.md` for inputs, outputs and rules.
 
 ## Inputs
 
@@ -24,13 +24,11 @@ You plan one implementation issue so that the implement stage can carry it out w
 1. Choose one approach and say why in two or three sentences; mention the rejected ones in one line each.
 2. Steps are ordered, each small enough to verify on its own, each naming the files it touches. A step names them after `files:` as paths in backticks, separated by `, `, up to the first `;`; a step that changes no file writes `files: none;`. Only the backticked paths there count, and together over all steps they are exactly the paths in the footprint's `files`.
 3. Every acceptance criterion maps to a test or, where no test is possible, to a stated manual check. If the project has no tests (`pipeline.gates.tests: none`), say how each criterion will be verified instead.
-4. Stay inside the union of the paths of the issue's components and the config's `shared` paths. If the work cannot be done without touching a component the issue lacks, stop with `needs_input` and ask a `- **Recommended:**` question whose options are to add that component's label to the issue or to leave that part of the work to another issue.
+4. Stay inside the union of the paths of the issue's components and the config's `shared` paths. If the work cannot be done without touching a component the issue lacks, stop with `needs_input` and ask a `recommended` question whose options are to add that component's label to the issue or to leave that part of the work to another issue.
 5. Name the gates from the config that the change must pass.
 6. The Verification table has one row per acceptance criterion of the issue, in the issue's order, and no other rows. Its first cell is the criterion verbatim: without its list marker (a number, `-` or `- [ ]`), with no added emphasis, quotes or rewording. Write any `|` in either cell as `\|`, and join a criterion that spans several lines with single spaces. The first cell stays verbatim; when an ancestor decision rereads the criterion, the second cell verifies it as the nearest decision rereads it (the issue's own decisions first, then the parent's, then further ancestors, the latest winning within one issue), citing that decision's issue and URL.
-7. List questions in `## Questions`, each as one bullet marked `Must decide`, `Recommended` or `Assumption`. A question the implement stage cannot proceed sensibly without is a `Must decide`, or a `Recommended` when you have a recommendation; a decision the plan went ahead with and works on is an `Assumption`.
-
-    Write and transcribe the bullets as "Question bullets" in `.mintswarm/stages.md` describes, with `Alternatives:` required on an `Assumption`. Each bullet corresponds to one object in the result block's `questions`, in the same order and with the same kind (`must_decide`, `recommended` or `assumption`) and question text, and the status is `needs_input` exactly when a `Must decide` or `Recommended` bullet is present, and otherwise `complete` (or `failed`).
-8. Where the plan departs from an `Assumption` bullet of the analysis, it declares this in the footprint's `overridden_assumptions`; the analysis's other assumptions stand.
+7. List questions in the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes. A question the implement stage cannot proceed sensibly without is `must_decide`, or `recommended` when you have a recommendation; a decision the plan went ahead with and works on is an `assumption`. The status is `needs_input` exactly when a `must_decide` or `recommended` question is present, and otherwise `complete` (or `failed`).
+8. Where the plan departs from an `assumption` question of the analysis, it declares this in the footprint's `overridden_assumptions`; the analysis's other assumptions stand.
 9. Before returning, check the footprint: if `files` contains `.mintswarm/config.yaml` or a file a `pipeline.gates.run` command names, `gate_changes` is not empty and has an entry for each such file that starts with the file's path, exactly as in `files`, followed by `:`.
 10. When every change is the output of a named tool or transformation (a formatter, a renderer, a rename), add a `## Mechanical check` section after `## Verification` and before `## Gates`, and have a step run its check. The section holds:
     - the tool or transformation, with its exact version where the output depends on it;
@@ -49,7 +47,7 @@ You plan one implementation issue so that the implement stage can carry it out w
     - **Format:** ignoring blank lines, the first line is exactly `size: <value>`, the value one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case, no leading or trailing text; trailing spaces and tabs on any line of the section are ignored). Then come one to three reasons, each one line starting with `- `, and nothing else: no prose, continuation line, nested bullet or fence.
     - **Lines floor:** the footprint's `production_lines` (`estimated_lines` in a footprint without it) gives the smallest size the plan can have: `XS` up to 25 lines, `S` up to 75, `M` up to 200, `L` up to 500, `XL` up to 1200, `2XL` up to 3000, `3XL` up to 7000 and `4XL` above. A judged size below that floor is raised to it in the approval package, which says so.
     - **Assessment:** a missing or malformed section is an assessment finding.
-13. Add a `## Glossary` section right before `## Questions`, as "Glossary section" below describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the plan and the glossary, plus any term the plan itself coins; a proposed change the plan drops is left out, and `## Risks` says why. It is the issue's final word on its terms: the plan approval approves it, the session then proposes it as a glossary PR, and implement changes no term.
+13. Add a `## Glossary` section as the plan's last section, as "Glossary section" below describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the plan and the glossary, plus any term the plan itself coins; a proposed change the plan drops is left out, and `## Risks` says why. It is the issue's final word on its terms: the plan approval approves it, the session then proposes it as a glossary PR, and implement changes no term.
 
 ## Footprint
 
@@ -77,7 +75,7 @@ The footprint declares what the change will touch, for the plan-approval floor a
 | `new_dependencies` | list of objects `{"name": "…", "manifest": "…"}` | each dependency the change adds, and the path of the manifest it is added to, for example `Cargo.toml`; one entry per manifest. The plan floor reads the session's screen of every entry, and an entry that is unscreened or disqualified (a known advisory, a yanked or deprecated version, a likely typosquat) is a hit; the number of entries is not limited |
 | `external_steps` | list of strings | each step a person, or anything outside the repository, must take for the change to work: a secret, a label, a setting, a command on someone's machine; not the runner's own work (push, PR, gates). A required tool version (for example an exact formatter release) is not an external step; it goes under Gates or Risks, or in `## Mechanical check` under rule 10 |
 | `gate_changes` | list of strings | every change to `.mintswarm/config.yaml` and to any file a `pipeline.gates.run` command names, including edits outside the `pipeline.gates` block, for example in `pipeline.plan`; one line per such file, starting with the file's path exactly as in `files` followed by `:`, then what changes in it, and saying so when no gate is added, removed or altered, for example `.mintswarm/config.yaml: pipeline.plan.approval.mode changes; no gate is added, removed or altered`; `[]` means the change touches no such file |
-| `overridden_assumptions` | list of objects `{"assumption": "…", "reason": "…"}` | each `Assumption` bullet of the analysis the plan departs from: `assumption` is the text after the first `→` of that analysis bullet, verbatim with leading and trailing whitespace removed; `reason` says what the plan does instead and why |
+| `overridden_assumptions` | list of objects `{"assumption": "…", "reason": "…"}` | each `assumption` question of the analysis the plan departs from: `assumption` is that question's `question` text, verbatim; `reason` says what the plan does instead and why |
 
 ## Glossary section
 
@@ -99,11 +97,29 @@ The entries follow the glossary's rules, which `mintswarm-glossary check` applie
 
 No other line of the section opens a fence, and the block is not quoted anywhere else in the document.
 
+## Returning your document
+
+Your final reply is your stage reply, as "Returning the output" in `.mintswarm/stages.md` sets out:
+
+- Your output document goes in one fenced block: N backticks and `markdown` open it and N backticks close it, with N at least 4 and greater than any backtick run that starts a line of the document. Write the block bare, never inside a `text` or other fence.
+- The document opens with its frontmatter, from a first line `---` to the next line that is exactly `---`. Its header is your stage result: `status`, `artefact`, `questions` and `reason`, every value on one line. The `#` title follows on the next line.
+- Your questions and assumptions go only in the frontmatter's `questions`, as objects that "Questions" in `.mintswarm/stages.md` describes; the prose holds no question bullets and no open-questions list. `status` is `needs_input` exactly when a `must_decide` or `recommended` question is present.
+- Write no `msw-result` block, and no fence tagged `msw-result` or with an artefact kind's name. Close every fence you open inside the document.
+- The worked example at the end of this definition is a reply the savers accept; follow its form.
+
 ## Output
 
-Return `plan.md` as `.mintswarm/stages.md` describes:
+Status: `needs_input` exactly when the frontmatter holds a `must_decide` or `recommended` question, including a recommended split, otherwise `complete`.
+
+Return `plan.md`. A worked example:
 
 ````markdown
+---
+status: complete
+artefact: plan
+questions: []
+reason: ""
+---
 # Plan: <issue title>
 
 <one line: the approach and its size>
@@ -145,39 +161,5 @@ size: M
 ## Gates
 ## Risks
 ## Glossary
-<`None.`, or one yaml block of changes>
-## Questions
-- **Must decide:** <question>
-  - Why: <what it blocks, what changes with the answer>
-  - Options: (a) <label>: <consequence>; <trade-off> · (b) …
-  - Recommendation: (a) <weak recommendation, if any>
-  - Reason: <why, only with a Recommendation>
-- **Recommended:** <question> → (a) <recommended answer>
-  - Why: …
-  - Options: (a) <label>: <consequence>; <trade-off> · (b) …
-  - Reason: …
-- **Assumption:** <question> → (a) <label>: <consequence>; <trade-off>
-  - Why: …
-  - Alternatives: (b) <label>: <consequence>; <trade-off> · (c) …
-  - Reason: …
+None.
 ````
-
-Status: `needs_input` exactly when the Questions hold a `Must decide` or `Recommended` bullet, including a recommended split, otherwise `complete`.
-
-End your final reply with exactly this, your document in place of `…`; open and close with more backticks than the longest run that starts any line of your document (five if it has a four-backtick line):
-
-`````text
-````markdown
-# Plan: <issue title>
-…
-````
-
-```yaml
-msw-result:
-  status: complete          # or needs_input (a Must decide or Recommended question) or failed
-  artefact: plan
-  outputs: [.mintswarm/job/outputs/plan.md]
-  questions: []             # or a JSON array of question objects, laid out as the example in .mintswarm/stages.md, "Result block", shows
-  reason: ""
-```
-`````
