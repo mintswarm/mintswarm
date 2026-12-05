@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::Path;
 
+use mintswarm_domain::corpus::KNOWN_MARKERS;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{Decision, Json, MaintainerDecision};
 use mintswarm_domain::tracker::{CheckState, Login, Review};
@@ -580,4 +581,34 @@ fn a_body_not_in_disk_form_is_not_written() {
             "{body:?}"
         );
     }
+}
+
+#[test]
+fn the_corpus_known_markers_are_the_decision_record_lines() {
+    let mut lines: Vec<String> = Vec::new();
+    for kind in PackageKind::ALL {
+        for ruling in Ruling::ALL {
+            let marker = Marker::Decision {
+                kind,
+                ruling,
+                answer: None,
+            };
+            for line in marker.lines().lines() {
+                assert!(
+                    KNOWN_MARKERS.contains(&line),
+                    "{line:?} is a known corpus marker"
+                );
+                if !lines.iter().any(|known| known == line) {
+                    lines.push(line.to_owned());
+                }
+            }
+        }
+    }
+    let mut known: Vec<&str> = KNOWN_MARKERS.to_vec();
+    known.sort_unstable();
+    lines.sort_unstable();
+    assert_eq!(
+        known, lines,
+        "the known markers are exactly the record lines"
+    );
 }

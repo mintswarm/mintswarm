@@ -5,6 +5,7 @@ pub mod approval;
 pub mod artefact;
 pub mod auth;
 pub mod codeowners;
+pub mod corpus;
 pub mod cost;
 pub mod ctrf;
 pub mod decomposition;
