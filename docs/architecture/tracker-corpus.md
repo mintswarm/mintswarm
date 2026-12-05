@@ -8,7 +8,9 @@ The tracker corpus is an index of a project's issues and pull requests that the 
 - [`crates/runner/src/corpus/store.rs`](../../crates/runner/src/corpus/store.rs): the schema, `SCHEMA_VERSION`, `SourceKind`, `CorpusError`, `CorpusWriter` and `CorpusReader`.
 - [`crates/runner/src/corpus/apply.rs`](../../crates/runner/src/corpus/apply.rs): `Change`, `ItemRecord`, `Edge`, `Applied` and `apply_in`.
 - [`crates/runner/src/corpus/lexical.rs`](../../crates/runner/src/corpus/lexical.rs): the lexical query, its `Filters` and `match_expression`.
+- [`crates/runner/src/corpus/embed/model_dir.rs`](../../crates/runner/src/corpus/embed/model_dir.rs): `open`, which opens the embedder a runner directory's `runner.yaml` configures, and `ModelDirError`.
 - [`crates/runner/tests/corpus_store.rs`](../../crates/runner/tests/corpus_store.rs): the tests.
+- [`crates/runner/tests/embed_model_dir.rs`](../../crates/runner/tests/embed_model_dir.rs) and [`crates/runner/tests/embed_local.rs`](../../crates/runner/tests/embed_local.rs): the tests of opening the model, on made-up files and on the real ones.
 
 ## One project per runner directory
 
@@ -20,9 +22,15 @@ The corpus lives at the top of the runner directory under fixed names, which `ru
 
 - **`corpus.sqlite`**, with SQLite's `corpus.sqlite-wal` and `corpus.sqlite-shm`. The file runs in write-ahead logging mode.
 - **`corpus.lock`**, which a writer holds with an exclusive, non-blocking `flock` for as long as it is open. A second writer is refused with `CorpusError::Locked`. The corpus never touches the runner store's `lock`, and the store neither creates nor opens the corpus entries.
-- **`models/`**, the embedding model files (planned).
+- **`models/`**, reserved for the embedding model files a runner downloads at registration (planned). A runner directory may keep its configured model files there.
 
 `CorpusWriter::open(dir, source)` takes the lock, creates `corpus.sqlite` when it is absent and holds the one read-write connection. `CorpusReader::open(dir)` opens the file read-only without the lock, so the seed and the search tools can read while a writer writes. Each query a reader runs sees the last committed change. A reader with no file is refused with `CorpusError::Missing`, and one with a file of another schema version with `CorpusError::SchemaMismatch`.
+
+## The embedding model
+
+`embedding_model_dir` in `runner.yaml` names the directory that directly holds the embedding model's files: `model.onnx` (the fp32 export of bge-small-en-v1.5), `tokenizer.json`, `config.json`, `special_tokens_map.json` and `tokenizer_config.json`. The key is optional and has no default. A relative path resolves against the runner directory, for example `models/bge-small-en-v1.5`; an absolute one stands as it is. `join`, `run` and `add-service` never read the key, so a key naming a directory that does not exist fails none of them.
+
+`corpus::embed::model_dir::open(dir)` reads the key and loads the files. The model id it records is the model's name and the SHA-256 of `model.onnx` as found. The files load through fastembed with its download feature off, and nothing is ever downloaded. A missing `runner.yaml`, an unset key, a missing file or an unreadable one gives a `ModelDirError` naming the key, the `runner.yaml` path and, once the key is read, the resolved path, and writes nothing.
 
 ## Source kind and rebuild
 
@@ -60,7 +68,7 @@ A corpus source gives a sequence of `Change`s, each with its own sequence number
 
 ## Planned
 
-- `chunk_vectors`, a sqlite-vec table of 384-dimension vectors with the filter columns as metadata; `embeddings`, the cache from `(model, text_sha256)` to a vector; `meta.model`; and the embedder that reads `models/`.
+- `chunk_vectors`, a sqlite-vec table of 384-dimension vectors with the filter columns as metadata; `embeddings`, the cache from `(model, text_sha256)` to a vector; `meta.model`; and the model download at registration with the plane-held pin.
 - Fused search: the semantic query and the reciprocal rank fusion of the two lists.
 - The corpus sources: the GitHub source behind `tool corpus sync`, and the plane feed with its snapshot resync into the store's `tmp/`.
 - The seed and `msw-tracker`, the tools the planning stages read the corpus with.

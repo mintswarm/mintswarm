@@ -1,10 +1,12 @@
 //! The runner config: how many jobs a runner runs at once, how often it polls, the wall-clock
-//! limit of each stage, how GitHub calls are retried, and the machine's gate slots.
+//! limit of each stage, how GitHub calls are retried, the machine's gate slots, and
+//! `embedding_model_dir`, the directory holding the embedding model files.
 //!
 //! The caller finds and reads the file; this module parses its text.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use mintswarm_domain::retry::RetryPolicy;
@@ -91,11 +93,15 @@ pub struct RunnerConfig {
     github_retry: RetryPolicy,
     gate_slots: Option<NonZeroU32>,
     gate_wait: Option<Duration>,
+    embedding_model_dir: Option<PathBuf>,
 }
 
 impl RunnerConfig {
     /// The longest `gate_wait`: one week.
     pub const MAX_GATE_WAIT: Duration = Duration::from_secs(7 * 24 * 3600);
+
+    /// The key naming the directory that holds the embedding model files.
+    pub const EMBEDDING_MODEL_DIR: &str = "embedding_model_dir";
 
     /// `workers`: how many jobs run at once, 1 when absent.
     pub fn workers(&self) -> u64 {
@@ -132,6 +138,13 @@ impl RunnerConfig {
     pub fn gate_wait(&self) -> Option<Duration> {
         self.gate_wait
     }
+
+    /// `embedding_model_dir`: the directory holding the embedding model files, exactly as
+    /// written, `None` when absent. The runner resolves a relative path against the runner
+    /// directory.
+    pub fn embedding_model_dir(&self) -> Option<&std::path::Path> {
+        self.embedding_model_dir.as_deref()
+    }
 }
 
 /// Parse and validate a runner config.
@@ -146,7 +159,11 @@ impl RunnerConfig {
 /// 20 s) and `total` (default [`DEFAULT_TOTAL`](mintswarm_domain::retry::DEFAULT_TOTAL), 127 s),
 /// the last three in positive seconds. `gate_slots` (an integer of 1 or more) and `gate_wait`
 /// (whole seconds from 1 to [`RunnerConfig::MAX_GATE_WAIT`], one week) have no default here:
-/// the runner resolves them when absent. Any other key is rejected, under `github_retry` too.
+/// the runner resolves them when absent. `embedding_model_dir` (a non-empty path) is optional
+/// and has no default: it names the directory holding the embedding model files, is kept
+/// exactly as written and is not checked against the file system; the runner resolves a
+/// relative path against the runner directory. Any other key is rejected, under
+/// `github_retry` too.
 pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
     let value = parse_yaml(text)?;
     let root = Path::root();
@@ -161,6 +178,7 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
             "github_retry",
             "gate_slots",
             "gate_wait",
+            RunnerConfig::EMBEDDING_MODEL_DIR,
         ]
         .contains(&key.as_str())
     }) {
@@ -241,6 +259,22 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         ),
     };
 
+    let embedding_model_dir = match map.get(RunnerConfig::EMBEDDING_MODEL_DIR) {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    Error::schema(
+                        &root.key(RunnerConfig::EMBEDDING_MODEL_DIR),
+                        "must be a non-empty path",
+                    )
+                })?,
+        ),
+    };
+
     Ok(RunnerConfig {
         workers,
         poll_interval: Duration::from_secs(poll_interval),
@@ -248,6 +282,7 @@ pub fn load_runner_config(text: &str) -> Result<RunnerConfig, Error> {
         github_retry,
         gate_slots,
         gate_wait,
+        embedding_model_dir,
     })
 }
 

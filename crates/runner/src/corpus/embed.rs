@@ -4,11 +4,14 @@
 //! An [`Embedder`] names the model that makes its vectors, by name and model-file SHA-256
 //! ([`ModelId`]), and returns vectors of [`Embedder::dims`] `f32` values with unit L2 norm. A
 //! backend passes each vector through [`normalise`], so the unit norm holds whatever the model
-//! returns. [`local::LocalEmbedder`] is the local backend, bge-small-en-v1.5 on fastembed.
+//! returns. [`local::LocalEmbedder`] is the local backend, bge-small-en-v1.5 on fastembed, and
+//! [`model_dir::open`] opens it from the model directory a runner directory's `runner.yaml`
+//! names.
 
 use std::fmt;
 
 pub mod local;
+pub mod model_dir;
 
 /// The model that made a vector: its name and the SHA-256 of its model file, as lowercase hex.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -26,8 +29,8 @@ impl fmt::Display for ModelId {
 /// Why an embedding could not be made.
 #[derive(Debug, thiserror::Error)]
 pub enum EmbedError {
-    /// A model file the pin names is not in the model directory.
-    #[error("model file {path} is missing; fetch the model before opening it")]
+    /// A model file the backend needs is not in the model directory.
+    #[error("model file {path} is missing")]
     MissingFile { path: String },
     /// A model file's SHA-256 is not the pinned one.
     #[error("model file {path} has SHA-256 {actual}, but the pin records {expected}")]
