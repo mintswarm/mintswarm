@@ -1,5 +1,5 @@
 //! The generated `StageResult` schema: it uses only the keyword subset, a
-//! fully populated message and the result-block fixtures fit it exactly, and
+//! fully populated message and the stage-result fixtures fit it exactly, and
 //! the walker refuses the field kinds the subset cannot describe.
 
 #![cfg(test)]
@@ -45,9 +45,9 @@ fn generated_value() -> Value {
     serde_json::from_str(&generated()).expect("the schema is JSON")
 }
 
-/// The result-block fixtures, by file name.
+/// The stage-result fixtures, by file name.
 fn fixtures() -> Vec<(String, Value)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/result-blocks");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stage-results");
     let mut fixtures: Vec<(String, Value)> = std::fs::read_dir(&dir)
         .expect("fixtures directory")
         .map(|entry| {
@@ -184,7 +184,7 @@ fn full_stage_result_matches_the_schema() {
 }
 
 #[test]
-fn result_block_fixtures_validate() {
+fn stage_result_fixtures_validate() {
     let schema = generated_value();
     for (name, fixture) in fixtures() {
         assert_eq!(problems(&fixture, &schema), Vec::<String>::new(), "{name}");

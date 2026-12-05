@@ -51,7 +51,7 @@ message RunnerEvent {
     ArtefactPut artefact = 17;
     // What the runner did with a directive.
     DirectiveReceipt receipt = 18;
-    // The stage's result block.
+    // The stage's result.
     StageResult stage_result = 19;
     // The attempt suspended, and its job checkpoint is in the plane (#753
     // design §10.1).
@@ -322,7 +322,8 @@ enum DirectiveDisposition {
   DIRECTIVE_DISPOSITION_UNSUPPORTED = 5;
 }
 
-// The stage's result block.
+// The stage's result: the frontmatter header of its document, plus the outputs
+// and round the saver fills.
 message StageResult {
   // The stage's status.
   StageStatus status = 1;
@@ -354,7 +355,7 @@ message StageOutput {
   string sha256 = 3;
 }
 
-// The status a stage reports in its result block.
+// The status a stage reports in its frontmatter header.
 enum StageStatus {
   // Not set; never sent.
   STAGE_STATUS_UNSPECIFIED = 0;

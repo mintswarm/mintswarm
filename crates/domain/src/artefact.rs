@@ -18,7 +18,7 @@ mod codegen;
 mod tests {
     use super::ArtefactKind;
 
-    /// The result-block values `.mintswarm/stages.md` uses, and `decision`.
+    /// The frontmatter's `artefact` values, and `decision`.
     const NAMES: [&str; 11] = [
         "analysis",
         "design",

@@ -1,5 +1,6 @@
 //! JSON Schemas generated from the compiled descriptors (design §12.4,
-//! "Generated, never maintained by hand"): the stage result block's,
+//! "Generated, never maintained by hand"): the stage result's (the frontmatter
+//! header plus the outputs and round the saver fills),
 //! [`stage_result_schema`], committed at [`STAGE_RESULT_SCHEMA`], and each
 //! artefact kind's frontmatter schema, [`frontmatter_schemas`], committed under
 //! [`FRONTMATTER_SCHEMAS`].

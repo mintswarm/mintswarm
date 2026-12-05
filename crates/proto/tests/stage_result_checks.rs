@@ -118,8 +118,8 @@ fn a_valid_result_is_accepted_unchanged() {
 }
 
 #[test]
-fn the_result_block_fixtures_are_accepted() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/result-blocks");
+fn the_stage_result_fixtures_are_accepted() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stage-results");
     let mut read = 0;
     for entry in std::fs::read_dir(&dir).expect("fixtures directory") {
         let path = entry.expect("directory entry").path();
