@@ -324,10 +324,13 @@ msw_ancestors() {
 }
 
 # msw_saved_document FILE: true when FILE is a saved stage document: its first bytes are `---`
-# followed by LF, the opening line of its frontmatter.
+# followed by LF or CRLF, the opening line of its frontmatter.
 msw_saved_document() {
     [ -f "$1" ] || return 1
-    [ "$(head -c4 "$1" | tr '\n' '|')" = "---|" ]
+    case "$(head -c5 "$1" | tr '\r\n' '^|')" in
+    "---|"* | "---^|") return 0 ;;
+    *) return 1 ;;
+    esac
 }
 
 # msw_fence FILE: the backticks of a markdown fence that can wrap FILE, one more than the longest
@@ -340,8 +343,9 @@ msw_fence() {
 # msw_save_document DOCUMENT OUTPUT [ROUND]: saves DOCUMENT to OUTPUT with its result record
 # beside it, through tool save-output at stage round ROUND (1 when absent). A saved stage document
 # (msw_saved_document) is wrapped in a markdown fence (msw_fence) in a temporary file and saved
-# with --text, byte for byte; anything else is saved as a transcript. Refuses document-invalid
-# when the tool does not accept it.
+# with --text, in the tool's canonical form (UTF-8, LF line endings, one final newline); anything
+# else is saved as a transcript. Refuses document-invalid when the tool refuses the document
+# (exit 1); any other failure of the tool exits 2.
 msw_save_document() {
     local reply fence saved=0
     mkdir -p "$(dirname "$2")"
@@ -363,8 +367,11 @@ msw_save_document() {
     else
         saved=1
     fi
-    [ "$saved" -eq 0 ] ||
-        msw_refuse document-invalid "$1 is neither a saved stage document nor a transcript save-output accepts"
+    case "$saved" in
+    0) ;;
+    1) msw_refuse document-invalid "$1 is neither a saved stage document nor a transcript save-output accepts" ;;
+    *) msw_fail "tool save-output failed with exit $saved on $1" ;;
+    esac
 }
 
 # msw_abs PATH: PATH made absolute against the shell's directory.
