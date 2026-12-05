@@ -21,7 +21,7 @@ The document has these parts:
 
 ## Documents and names
 
-- **Documents.** A document's top-level keys are `version`, `agents`, `artefacts`, `actions`, `pipelines` and `imports`. The document set is the union of every file under `pipelines/`, and file order never matters, because names resolve late. Built-in kinds, providers and actions are only named in a document, never defined.
+- **Documents.** A document's top-level keys are `version`, `agents`, `artefacts`, `actions`, `pipelines` and `imports`. The document set is the union of every file under `pipelines/`. Names are unique across it, and a duplicate is a load error; a project entry that replaces a pipeline pack's entry is not a duplicate (see One namespace below). File order never matters, because names resolve late. Built-in kinds, providers and actions are only named in a document, never defined.
 
   ```yaml
   version: 1
@@ -88,7 +88,7 @@ Each reference form is spelled once:
 
 No string reads as two forms:
 
-- a pack reference starts with `@` and holds no `:`;
+- a pack reference starts with `@`, which no other form can hold, because names never hold `@` and a local reference never starts with it;
 - an artefact reference holds exactly one `:` and no `@` or `/`, because names hold neither;
 - a call path with an output appears only under `ref`, where `/` separates segments and the one `:` precedes the output;
 - `$in.` and `$param.` are prefixes no name can take, because a name never holds `$` or `.`;
@@ -169,7 +169,7 @@ An action's other keys are `inputs`, `outputs`, `outcomes`, `params`, `outcome`,
 run_gates:
   impl:
     kind: command
-    argv: ["mintswarm-runner", "tool", "gates", "--select", "changed"]
+    argv: ["mintswarm-runner", "tool", "run-gates", "--cache", "build/gate-cache"]
     exit_codes: { 0: pass, 1: fail }
   outputs: { report: gate_report }
 ```
@@ -197,7 +197,11 @@ approve:
   before:
     - call: assign
       params: { reason: $param.action }
-# a call site
+```
+
+A call site gives the value:
+
+```yaml
 - call: approve
   as: approve_plan
   params: { action: approve_plan }
@@ -247,7 +251,7 @@ gated_plan:
 
 ## Durations
 
-A duration is a positive decimal integer without a leading zero, followed by `m` (minutes), `h` (hours) or `d` (days) and nothing else: `30m`, `4h`, `2d`. Durations count in plane time.
+A duration is a positive decimal integer without a leading zero, followed by `m` (minutes), `h` (hours) or `d` (days) and nothing else: `30m`, `4h`, `2d`.
 
 ## Exit codes
 
@@ -384,7 +388,7 @@ The rules below are normative for the types, the loader and the engine.
 - **The `exceeded` chain** has the issuing call site (`from`) as its root. It never re-enters the loop without a counter change, except by a person's `do_step`. Its endings:
   - **`skip` accepts the loop.** Control resumes at the call site after `from`. The pass is not raised, no counter changes, the held resets are dropped, and the loop's latest revisions stay current.
   - **`do_step`** is legal only as a person's choice. It applies the held resets and runs the guarded call once more. It raises the pass, with the guarded call as the target, and raises no counter.
-  - **`{ restart: <call> }`** targets another call, under its own `rounds` entry, whose counter it consumes. The held resets are dropped. Resets written inside the `exceeded` chain are conditional on its own transfer, like any chain's.
+  - **`{ restart: <call> }`** must target another call, under its own `rounds` entry, whose counter it consumes; a `restart` of the guarded call itself is refused. The held resets are dropped. Resets written inside the `exceeded` chain are conditional on its own transfer, like any chain's.
   - **`exit` and `stop`** leave the frame, and the held resets are dropped.
 - **Every backward transfer needs a matching `rounds` entry**, whether it comes from an outcome map, `on_status`, a hook, a timeout chain or an `exceeded` chain. An unguarded backward transfer is a load error.
 - **Counters are frame-local.**
@@ -514,7 +518,7 @@ If every job's executor returns, every automatic execution reaches completion, f
   - Each backward transfer in that frame raises it by one and records the transfer's **target position** for the new pass. Backward transfers are a guarded `restart` that goes ahead, a `do_step`, and the failover restart.
   - A cancelled transfer whose `exceeded` chain accepts with `skip` raises nothing.
   - `skip_to` and other forward moves do not change the pass.
-- **The failover restart.** When a run's worktree has to be prepared again on another runner from the branch's last pushed head, the engine restarts the current frame at the first call site of the current pass that ran after the last push. It is a backward transfer for these rules, with that call site as the target:
+- **The failover restart.** When a run's worktree has to be prepared again on another runner from the branch's last pushed head, the engine restarts the current frame at the first call site of the current pass that ran after the last push, as [the job log](job-log.md) records it. It is a backward transfer for these rules, with that call site as the target:
   - the redone call sites' new revisions are the only current ones at or below the target;
   - forward references to their earlier revisions become stale, and resolve again from the redone revisions;
   - revisions above the target stay current.
@@ -690,11 +694,11 @@ The checker is planned, with the language:
   1. parse every document against the schema, refusing unknown keys;
   2. resolve imports and names, and refuse a missing file or name;
   3. substitute load-time parameters and expand includes, refusing a cycle in the include graph;
-  4. type check bindings, providers, cross-run refs, built-in calls, outcome keys and a human action's `who`;
+  4. type check bindings against declared kinds, including the frontmatter-typed inputs of built-ins; providers against the closed list; cross-run refs against their candidate origins; calls against the built-in signatures; outcome keys against known outcomes; and a human action's `who` against the pinned `tracker.actions` names;
   5. check routing: exhaustive sequence outcomes, positions only on call sites, the legality of `do_step` and `reset`, and no control expression in a trigger's `exceeded` chain;
   6. check termination: guards on backward transfers, counter rank and the reset graph, the shape of `exceeded` chains, and the acyclic invocation graph;
   7. check definite assignment and revision position, including cross-run refs in each candidate origin;
-  8. check well-formedness: reachable nodes, a way out of every human action, every required sequence output produced, and unambiguous triggers;
+  8. check well-formedness: every node is reachable; every human action has a way out, at least one known outcome whose routing leaves the wait other than by a backward transfer to the same call (falling through, `skip`, `skip_to`, `exit` or `stop`), and timeouts are optional; every required sequence output is produced; and triggers are unambiguous;
   9. check security: capabilities within the ceiling and the permission grants, no credential-bearing provider bound to a `command` action, and merges only through the `merge` built-in;
   10. report the safeguards each pipeline leaves out and the lifecycle state of every action.
 
