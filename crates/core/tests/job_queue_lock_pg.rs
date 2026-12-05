@@ -17,13 +17,13 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::{JOB_QUEUE_LOCK_KEY, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId};
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AssignSettings, AttemptRecord, Edge, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope,
     NewWorkItem, RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
-use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};

@@ -15,15 +15,19 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
-use mintswarm_domain::job::{InteractionKind, JobKind, Kind};
 use mintswarm_domain::queue::{Retries, RetryDecision};
+use mintswarm_proto::job::counters::ItemCounters;
+use mintswarm_proto::job::kind::Kind;
+use mintswarm_proto::job::planner::EscalationPayload;
 use mintswarm_proto::job::queue::{
     AssignSettings, AttemptFailure, Carry, Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder,
     JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, RetrySettings,
     ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
-use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{
+    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::error::{DbError, SqlState};
@@ -811,7 +815,7 @@ async fn each_ended_attempt_logs_one_row() {
         let row = &rows[0];
         assert_eq!(row.get::<_, String>(0), PROJECT);
         assert_eq!(row.get::<_, Option<i64>>(1), Some(index as i64 + 1));
-        assert_eq!(row.get::<_, String>(2), "implement");
+        assert_eq!(row.get::<_, String>(2), "JOB_KIND_IMPLEMENT");
         assert_eq!(row.get::<_, String>(3), taken.fence.attempt.0);
         assert_eq!(row.get::<_, i64>(4) as u64, taken.fence.lease_epoch.0);
         assert_eq!(row.get::<_, String>(5), "plane:i-1");
@@ -907,14 +911,9 @@ async fn plane_time_is_postgres_now() {
 #[tokio::test]
 async fn every_kind_round_trips_through_an_insert_and_a_take() {
     let (_db, queue, _admin) = setup().await;
-    let kinds: Vec<Kind> = JobKind::ALL
-        .iter()
-        .map(|kind| Kind::Job(*kind))
-        .chain(
-            InteractionKind::ALL
-                .iter()
-                .map(|kind| Kind::Interaction(*kind)),
-        )
+    let kinds: Vec<Kind> = specified::<JobKind>()
+        .map(Kind::Job)
+        .chain(specified::<InteractionKind>().map(Kind::Interaction))
         .collect();
     let jobs = kinds
         .iter()
@@ -981,14 +980,11 @@ async fn only_service_kinds_may_lack_a_work_item() {
         "{refused:?}"
     );
 
-    for kind in JobKind::ALL
-        .iter()
-        .filter(|kind| !Kind::Job(**kind).may_lack_work_item())
-    {
+    for kind in specified::<JobKind>().filter(|kind| !Kind::Job(*kind).may_lack_work_item()) {
         let raw = admin
             .execute(
                 "INSERT INTO mintswarm.jobs (project_id, kind, executor) VALUES ($1, $2, 'EXECUTOR_PLANE')",
-                &[&PROJECT, &kind.as_str()],
+                &[&PROJECT, &kind.as_str_name()],
             )
             .await
             .expect_err("a job of this kind needs a work item");
@@ -1567,7 +1563,7 @@ async fn a_plane_wide_job_has_no_project_and_logs_its_attempt_without_one() {
         .unwrap();
     assert_eq!(row.get::<_, Option<String>>(0), None);
     assert_eq!(row.get::<_, Option<i64>>(1), None);
-    assert_eq!(row.get::<_, String>(2), "prune_attempts");
+    assert_eq!(row.get::<_, String>(2), "JOB_KIND_PRUNE_ATTEMPTS");
     assert_eq!(row.get::<_, String>(3), "ATTEMPT_OUTCOME_KIND_SUCCEEDED");
 
     let in_item = NewJob {
@@ -1590,7 +1586,7 @@ async fn a_plane_wide_job_has_no_project_and_logs_its_attempt_without_one() {
     );
     let raw = admin
         .execute(
-            "INSERT INTO mintswarm.jobs (kind, executor) VALUES ('evaluate', 'EXECUTOR_PLANE')",
+            "INSERT INTO mintswarm.jobs (kind, executor) VALUES ('JOB_KIND_EVALUATE', 'EXECUTOR_PLANE')",
             &[],
         )
         .await
@@ -1603,7 +1599,7 @@ async fn a_plane_wide_job_has_no_project_and_logs_its_attempt_without_one() {
     let raw = admin
         .execute(
             "INSERT INTO mintswarm.jobs (project_id, kind, executor) \
-             VALUES ($1, 'prune_attempts', 'EXECUTOR_PLANE')",
+             VALUES ($1, 'JOB_KIND_PRUNE_ATTEMPTS', 'EXECUTOR_PLANE')",
             &[&PROJECT],
         )
         .await
@@ -2108,6 +2104,14 @@ const ATTEMPT_OUTCOME_DOWN: &str = include_str!(
     "../migrations/mintswarm/migrations/20261205103737_attempt_outcome_names.down.sql"
 );
 
+/// The migration that renames the stored job kinds, interaction kinds, resume counters and
+/// escalation payloads to their generated `job/v1` names, by its file stem.
+const JOB_KIND_NAMES: &str = "20261205104047_job_kind_names";
+const JOB_KIND_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261205104047_job_kind_names.up.sql");
+const JOB_KIND_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261205104047_job_kind_names.down.sql");
+
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -2203,6 +2207,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, JOB_KIND_DOWN, "the job kind names' down migration").await;
     run_migration(
         &admin,
         ATTEMPT_OUTCOME_DOWN,
@@ -2246,6 +2251,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the attempt outcome names' up migration",
     )
     .await;
+    run_migration(&admin, JOB_KIND_UP, "the job kind names' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -2366,7 +2372,7 @@ async fn old_job_names_migrate_to_the_generated_names() {
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
                 &[
                     &item,
-                    &kind.as_str(),
+                    &old_name(kind.as_str_name(), "JOB_KIND_"),
                     &old_name(executor.as_str_name(), "EXECUTOR_"),
                     &old_name(status.as_str_name(), "JOB_STATUS_"),
                     &i32::from(status == JobStatus::Failed),
@@ -2714,7 +2720,7 @@ async fn job_names_constraints_refuse_old_names() {
         .expect("a work item is stored")
         .get(0);
     let insert = "INSERT INTO mintswarm.jobs (work_item_id, kind, executor, status) \
-                  VALUES ($1, 'implement', $2, $3)";
+                  VALUES ($1, 'JOB_KIND_IMPLEMENT', $2, $3)";
     let plane = Executor::Plane.as_str_name();
     admin
         .execute(insert, &[&item, &plane, &open])
@@ -2731,6 +2737,233 @@ async fn job_names_constraints_refuse_old_names() {
             "{executor} {status}"
         );
     }
+
+    let services = definition("jobs_service_kind").await;
+    let scope = definition("jobs_scope").await;
+    for kind in specified::<JobKind>() {
+        let name = kind.as_str_name();
+        let old = quoted(&old_name(name, "JOB_KIND_"));
+        let kind = Kind::Job(kind);
+        assert_eq!(
+            services.contains(&quoted(name)),
+            kind.may_lack_work_item(),
+            "{services}"
+        );
+        assert_eq!(scope.contains(&quoted(name)), kind.plane_wide(), "{scope}");
+        assert!(!services.contains(&old), "{services}");
+        assert!(!scope.contains(&old), "{scope}");
+    }
+    let service = "INSERT INTO mintswarm.jobs (project_id, issue, kind, executor) \
+                   VALUES ($1, 1, $2, $3)";
+    let refused = admin
+        .execute(service, &[&PROJECT, &"evaluate", &plane])
+        .await
+        .expect_err("an old service kind is refused");
+    assert_eq!(refused.code(), Some(&SqlState::CHECK_VIOLATION));
+    assert_eq!(
+        refused.as_db_error().and_then(DbError::constraint),
+        Some("jobs_service_kind")
+    );
+    admin
+        .execute(
+            service,
+            &[&PROJECT, &JobKind::Evaluate.as_str_name(), &plane],
+        )
+        .await
+        .expect("a generated service kind is stored");
+}
+
+/// Every stored job and attempt kind, escalation payload and work item counters, as its
+/// table, the row's id and the stored text, sorted.
+async fn stored_kinds(admin: &Client) -> Vec<(String, i64, String)> {
+    admin
+        .query(
+            "SELECT 'jobs.kind', id, kind FROM mintswarm.jobs \
+             UNION ALL SELECT 'jobs.payload', id, payload::text FROM mintswarm.jobs \
+             UNION ALL SELECT 'job_attempts.kind', id, kind FROM mintswarm.job_attempts \
+             UNION ALL SELECT 'work_items.counters', id, counters::text FROM mintswarm.work_items \
+             ORDER BY 1, 2",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+/// The stored text of `column` (`kind`, `payload` or `counters`) of `table`'s row `id`.
+async fn stored(admin: &Client, table: &str, column: &str, id: i64) -> String {
+    admin
+        .query_one(
+            &format!("SELECT {column}::text FROM mintswarm.{table} WHERE id = $1"),
+            &[&id],
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{table} {id} is there: {error:?}"))
+        .get(0)
+}
+
+#[tokio::test]
+async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
+    let (db, _) = pg::migrated_database(&tree_before(JOB_KIND_NAMES))
+        .await
+        .expect("the test database is migrated up to the job kind names");
+    let admin = admin(&db).await;
+    let queue = PgJobQueue::new(pool_on(&db));
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    let unmigrated = catalog(&admin).await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+
+    // `ItemCounters`' old output: the step and the resume kind by their snake_case names.
+    let old_counters = json!({"step": "address", "resume": "plan"});
+    let item: i64 = admin
+        .query_one(
+            "INSERT INTO mintswarm.work_items (project_id, issue, kind, counters) \
+             VALUES ($1, 1, $2, $3::text::jsonb) RETURNING id",
+            &[
+                &PROJECT,
+                &WorkItemKind::Implementation.as_str_name(),
+                &old_counters.to_string(),
+            ],
+        )
+        .await
+        .expect("old counters are stored")
+        .get(0);
+
+    let insert_job = "INSERT INTO mintswarm.jobs (work_item_id, kind, executor, payload) \
+                      VALUES ($1, $2, $3, $4::text::jsonb) RETURNING id";
+    let insert_attempt = "INSERT INTO mintswarm.job_attempts (job_id, project_id, issue, kind, \
+                          attempt, lease_epoch, executor, started_at, ended_at, outcome) \
+                          VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
+                          'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
+    let kinds: Vec<Kind> = specified::<JobKind>()
+        .map(Kind::Job)
+        .chain(specified::<InteractionKind>().map(Kind::Interaction))
+        .collect();
+    let mut jobs = Vec::new();
+    let mut attempts = Vec::new();
+    for kind in &kinds {
+        let old = match kind {
+            Kind::Job(_) => old_name(kind.as_str_name(), "JOB_KIND_"),
+            Kind::Interaction(_) => old_name(kind.as_str_name(), "INTERACTION_KIND_"),
+        };
+        // Every old CHECK holds: a plane-wide kind has neither a work item nor a project, and
+        // every other kind has the work item.
+        let work_item = (!kind.plane_wide()).then_some(item);
+        let id: i64 = admin
+            .query_one(
+                insert_job,
+                &[&work_item, &old, &Executor::Plane.as_str_name(), &"{}"],
+            )
+            .await
+            .unwrap_or_else(|error| panic!("an old {old} job is stored: {error:?}"))
+            .get(0);
+        jobs.push((id, *kind));
+        let attempt: i64 = admin
+            .query_one(insert_attempt, &[&id, &PROJECT, &old])
+            .await
+            .unwrap_or_else(|error| panic!("an old {old} attempt is stored: {error:?}"))
+            .get(0);
+        attempts.push((attempt, *kind));
+    }
+    let outside: i64 = admin
+        .query_one(insert_attempt, &[&0i64, &PROJECT, &"no_such_kind"])
+        .await
+        .expect("an attempt of an unlisted kind is stored")
+        .get(0);
+
+    // `EscalationPayload::to_value`'s old output: the cause and the resume kind by their
+    // snake_case names, for every cause, and once with an interaction kind to resume.
+    let mut escalations = Vec::new();
+    let resumes = specified::<EscalationCause>()
+        .map(|cause| (cause, Kind::Job(JobKind::Address)))
+        .chain([(
+            EscalationCause::MergeRefused,
+            Kind::Interaction(InteractionKind::ReviewPr),
+        )]);
+    for (cause, resume) in resumes {
+        let old_resume = match resume {
+            Kind::Job(_) => old_name(resume.as_str_name(), "JOB_KIND_"),
+            Kind::Interaction(_) => old_name(resume.as_str_name(), "INTERACTION_KIND_"),
+        };
+        let payload = json!({
+            "cause": old_name(cause.as_str_name(), "ESCALATION_CAUSE_"),
+            "resume": old_resume,
+        });
+        let id: i64 = admin
+            .query_one(
+                insert_job,
+                &[
+                    &item,
+                    &"escalation",
+                    &Executor::Interactive.as_str_name(),
+                    &payload.to_string(),
+                ],
+            )
+            .await
+            .expect("an old escalation is stored")
+            .get(0);
+        escalations.push((id, EscalationPayload { cause, resume }));
+    }
+    let old = stored_kinds(&admin).await;
+
+    migrations::apply(db.config(), &tree_through(JOB_KIND_NAMES))
+        .await
+        .expect("the job kind names migration applies");
+    let migrated = catalog(&admin).await;
+    for (table, rows) in [("jobs", &jobs), ("job_attempts", &attempts)] {
+        for (id, kind) in rows {
+            let name = stored(&admin, table, "kind", *id).await;
+            assert_eq!(Kind::from_str_name(&name), Some(*kind), "{table} {id}");
+            assert_eq!(name, kind.as_str_name(), "{table} {id}");
+        }
+    }
+    assert_eq!(
+        stored(&admin, "job_attempts", "kind", outside).await,
+        "no_such_kind"
+    );
+    let counters: Value =
+        serde_json::from_str(&stored(&admin, "work_items", "counters", item).await)
+            .expect("the counters are JSON");
+    assert_eq!(counters["step"], "address");
+    let read: ItemCounters =
+        serde_json::from_value(counters).expect("the migrated counters read back");
+    assert_eq!(read.resume, Some(JobKind::Plan));
+    for (id, payload) in &escalations {
+        assert_eq!(
+            stored(&admin, "jobs", "kind", *id).await,
+            InteractionKind::Escalation.as_str_name()
+        );
+        let value: Value = serde_json::from_str(&stored(&admin, "jobs", "payload", *id).await)
+            .expect("the payload is JSON");
+        assert_eq!(
+            EscalationPayload::from_value(&value),
+            Some(*payload),
+            "{id}"
+        );
+    }
+
+    run_migration(&admin, JOB_KIND_DOWN, "the job kind names' down migration").await;
+    assert_eq!(stored_kinds(&admin).await, old);
+    assert_eq!(catalog(&admin).await, unmigrated);
+    run_migration(&admin, JOB_KIND_UP, "the job kind names' up migration").await;
+    assert_eq!(catalog(&admin).await, migrated);
+
+    migrations::apply(db.config(), migrations::embedded())
+        .await
+        .expect("the later migrations apply");
+    queue.schema_ready().await.expect("the schema is ready");
 }
 
 /// Job `id`'s status, attempts and `refused_at`.
@@ -3096,6 +3329,15 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
         .expect("the registry rows are stored");
     let before = catalog_by_name(&admin).await;
     for round in 0..2 {
+        // The later migrations are reverted first and applied again last, in version order: the
+        // job kind names' re-adds the CHECKs the registry's adds, over the generated names.
+        run_migration(&admin, JOB_KIND_DOWN, "the job kind names' down migration").await;
+        run_migration(
+            &admin,
+            ATTEMPT_OUTCOME_DOWN,
+            "the attempt outcome names' down migration",
+        )
+        .await;
         run_migration(&admin, REGISTRY_DOWN, "the registry's down migration").await;
         assert!(
             matches!(
@@ -3126,6 +3368,13 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
             );
         }
         run_migration(&admin, REGISTRY_UP, "the registry's up migration").await;
+        run_migration(
+            &admin,
+            ATTEMPT_OUTCOME_UP,
+            "the attempt outcome names' up migration",
+        )
+        .await;
+        run_migration(&admin, JOB_KIND_UP, "the job kind names' up migration").await;
         assert_eq!(catalog_by_name(&admin).await, before, "round {round}");
         queue.schema_ready().await.expect("the schema is ready");
         let runners: i64 = admin

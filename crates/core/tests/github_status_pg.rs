@@ -23,15 +23,15 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::queue::Retries;
 use mintswarm_github::status_page::{ComponentReading, StatusPageClient, WatchedComponent};
 use mintswarm_github::test_fixtures::responder::Responder;
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Holder, Job, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
     TakeFilter,
 };
-use mintswarm_proto::job::v1::{Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus, WorkItemKind};
 use serde_json::json;
 use tokio::time::Instant;
 use tokio_postgres::{Client, NoTls};
@@ -237,7 +237,7 @@ fn poll_handlers(client: StatusPageClient, db: &TestDatabase) -> Handlers {
 async fn poll_jobs(admin: &Client) -> i64 {
     scalar(
         admin,
-        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'github_status_poll'",
+        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'JOB_KIND_GITHUB_STATUS_POLL'",
     )
     .await
 }
@@ -272,7 +272,7 @@ async fn the_jobs_table_takes_a_plane_wide_poll_row_and_refuses_one_with_a_work_
         .expect("a plane-wide poll job is accepted");
     let plane_wide: i64 = scalar(
         &admin,
-        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'github_status_poll' \
+        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'JOB_KIND_GITHUB_STATUS_POLL' \
          AND work_item_id IS NULL AND project_id IS NULL",
     )
     .await;
@@ -296,7 +296,7 @@ async fn the_jobs_table_takes_a_plane_wide_poll_row_and_refuses_one_with_a_work_
     queue.insert(vec![item], vec![]).await.expect("inserted");
     let refused = admin
         .execute(
-            "UPDATE mintswarm.jobs SET kind = 'github_status_poll' WHERE kind = 'effect'",
+            "UPDATE mintswarm.jobs SET kind = 'JOB_KIND_GITHUB_STATUS_POLL' WHERE kind = 'JOB_KIND_EFFECT'",
             &[],
         )
         .await
@@ -332,7 +332,7 @@ async fn several_instances_leave_one_poll_job_which_runs_again_after_its_interva
         scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'github_status_poll' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
+             WHERE kind = 'JOB_KIND_GITHUB_STATUS_POLL' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
         )
         .await
             >= 3
@@ -341,7 +341,7 @@ async fn several_instances_leave_one_poll_job_which_runs_again_after_its_interva
     let runs: Vec<SystemTime> = admin
         .query(
             "SELECT started_at FROM mintswarm.job_attempts \
-             WHERE kind = 'github_status_poll' ORDER BY started_at",
+             WHERE kind = 'JOB_KIND_GITHUB_STATUS_POLL' ORDER BY started_at",
             &[],
         )
         .await
@@ -356,13 +356,13 @@ async fn several_instances_leave_one_poll_job_which_runs_again_after_its_interva
     let jobs: i64 = scalar(
         &admin,
         "SELECT count(DISTINCT job_id) FROM mintswarm.job_attempts \
-         WHERE kind = 'github_status_poll'",
+         WHERE kind = 'JOB_KIND_GITHUB_STATUS_POLL'",
     )
     .await;
     assert_eq!(jobs, 1, "the same job ran each time");
     let key: String = scalar(
         &admin,
-        "SELECT coalesce_key FROM mintswarm.jobs WHERE kind = 'github_status_poll'",
+        "SELECT coalesce_key FROM mintswarm.jobs WHERE kind = 'JOB_KIND_GITHUB_STATUS_POLL'",
     )
     .await;
     assert_eq!(key, GITHUB_STATUS_POLL_KEY);
@@ -386,7 +386,7 @@ async fn an_instance_on_a_database_holding_the_prune_job_plans_one_poll_job() {
     assert_eq!(watch_poll_jobs(&admin, Duration::from_secs(1)).await, 1);
     let prune: i64 = scalar(
         &admin,
-        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'prune_attempts'",
+        "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'JOB_KIND_PRUNE_ATTEMPTS'",
     )
     .await;
     assert_eq!(prune, 1);
@@ -419,7 +419,7 @@ async fn an_exhausted_poll_job_is_reopened_for_its_next_run() {
         scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'github_status_poll' AND outcome = 'ATTEMPT_OUTCOME_KIND_FAILED'",
+             WHERE kind = 'JOB_KIND_GITHUB_STATUS_POLL' AND outcome = 'ATTEMPT_OUTCOME_KIND_FAILED'",
         )
         .await
             >= 1
@@ -428,7 +428,7 @@ async fn an_exhausted_poll_job_is_reopened_for_its_next_run() {
     until("the re-opening", async || {
         let row = admin
             .query_one(
-                "SELECT status, attempts FROM mintswarm.jobs WHERE kind = 'github_status_poll'",
+                "SELECT status, attempts FROM mintswarm.jobs WHERE kind = 'JOB_KIND_GITHUB_STATUS_POLL'",
                 &[],
             )
             .await
@@ -441,7 +441,7 @@ async fn an_exhausted_poll_job_is_reopened_for_its_next_run() {
         scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'github_status_poll' AND outcome = 'ATTEMPT_OUTCOME_KIND_FAILED'",
+             WHERE kind = 'JOB_KIND_GITHUB_STATUS_POLL' AND outcome = 'ATTEMPT_OUTCOME_KIND_FAILED'",
         )
         .await
             >= 2

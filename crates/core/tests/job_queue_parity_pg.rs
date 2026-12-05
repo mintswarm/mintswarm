@@ -19,17 +19,19 @@ use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
-use mintswarm_domain::job::{InteractionKind, JobKind, Kind};
 use mintswarm_domain::plane::{Heartbeat, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{Requirements, RunnerPresence, misfit, seen_within};
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AssignSettings, AttemptFailure, Carry, EdgeEnd, Expiry, Fenced, Holder, Job, JobQueue,
     JobScope, Lease, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, RetrySettings,
     ServiceScope, Successors, TakeFilter,
 };
 use mintswarm_proto::job::specified;
-use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{
+    BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -185,7 +187,7 @@ async fn read(admin: &Client, id: &JobId) -> Read {
     let job = Job {
         id: id.clone(),
         scope,
-        kind: Kind::from_name(&row.get::<_, String>(3)).expect("the stored kind is known"),
+        kind: Kind::from_str_name(&row.get::<_, String>(3)).expect("the stored kind is known"),
         executor: specified::<Executor>()
             .find(|value| value.as_str_name() == executor)
             .expect("the stored name is known"),

@@ -29,16 +29,16 @@ use mintswarm_core::runner_link::{HelloOutcome, LinkSettings, RunnerLink, Runner
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RunnerId};
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::plane::{
     AttemptPhase, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
     RunnerState,
 };
 use mintswarm_domain::work::StepKind;
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     Holder, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings, TakeFilter,
 };
-use mintswarm_proto::job::v1::{Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus, WorkItemKind};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -717,7 +717,7 @@ async fn the_prune_runners_job_runs_and_repeats() {
         let done: i64 = scalar(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'prune_runners' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
+             WHERE kind = 'JOB_KIND_PRUNE_RUNNERS' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
         )
         .await;
         done >= 1
@@ -726,7 +726,7 @@ async fn the_prune_runners_job_runs_and_repeats() {
     assert!(runners(&admin).await.is_empty());
     let usage: String = scalar(
         &admin,
-        "SELECT usage::text FROM mintswarm.job_attempts WHERE kind = 'prune_runners' LIMIT 1",
+        "SELECT usage::text FROM mintswarm.job_attempts WHERE kind = 'JOB_KIND_PRUNE_RUNNERS' LIMIT 1",
     )
     .await;
     let usage: Value = serde_json::from_str(&usage).expect("usage is JSON");
@@ -734,7 +734,7 @@ async fn the_prune_runners_job_runs_and_repeats() {
     let jobs = admin
         .query(
             "SELECT coalesce_key, status, not_before > statement_timestamp() + interval '23 hours' \
-             FROM mintswarm.jobs WHERE kind = 'prune_runners'",
+             FROM mintswarm.jobs WHERE kind = 'JOB_KIND_PRUNE_RUNNERS'",
             &[],
         )
         .await

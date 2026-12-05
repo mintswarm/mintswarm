@@ -34,7 +34,6 @@ use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
 use mintswarm_core::watch::WEBHOOK_KIND;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
-use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits,
@@ -42,7 +41,9 @@ use mintswarm_domain::tracker::{
     Links, Login, ParentIssue, Reactions, RepoRole, Statuses, SubItem, TrackerBase,
 };
 use mintswarm_github::{IssueList, IssueQuery};
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{Coalesced, RetrySettings};
+use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::watch::v1::{
     GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
 };
@@ -746,7 +747,7 @@ async fn two_instances_never_evaluate_one_number_at_once() {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     until("the queue to empty", async || {
-        world.jobs("evaluate").await == 0
+        world.jobs("JOB_KIND_EVALUATE").await == 0
     })
     .await;
     assert!(world.lines_of(7).len() >= 2, "{:?}", world.lines_of(7));
@@ -781,7 +782,7 @@ async fn a_delivery_during_a_lease_gives_exactly_one_further_evaluation() {
     }
     Hooked::set(&world.p.tracker.hold, 7, false);
     until("the queue to empty", async || {
-        world.jobs("evaluate").await == 0
+        world.jobs("JOB_KIND_EVALUATE").await == 0
     })
     .await;
 
@@ -863,7 +864,7 @@ async fn a_retried_fan_out_still_gives_the_blocked_issue_its_cause() {
         .expect("the hand-off plans");
     until("the failed attempt", async || {
         world
-            .attempts("evaluate", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
             .await
             >= 1
     })
@@ -998,12 +999,12 @@ async fn a_sweep_corrects_drift_and_stores_its_checkpoint_after_its_evaluations(
     .await;
     until("#8 failing", async || {
         world
-            .attempts("evaluate", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
             .await
             >= 1
     })
     .await;
-    assert_eq!(world.jobs("sweep_commit").await, 1);
+    assert_eq!(world.jobs("JOB_KIND_SWEEP_COMMIT").await, 1);
     assert_eq!(
         world.p.store.load(REPO).await.expect("the store answers"),
         None,
@@ -1023,30 +1024,30 @@ async fn a_sweep_corrects_drift_and_stores_its_checkpoint_after_its_evaluations(
     })
     .await;
     until("the commit to end", async || {
-        world.jobs("sweep_commit").await == 0
+        world.jobs("JOB_KIND_SWEEP_COMMIT").await == 0
     })
     .await;
-    assert_eq!(world.jobs("sweep").await, 1, "the sweep repeats");
+    assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 1, "the sweep repeats");
 
     // A failed listing plans no commit.
     fake.fail_listings();
     let sweeps = world
-        .attempts("sweep", "ATTEMPT_OUTCOME_KIND_SUCCEEDED")
+        .attempts("JOB_KIND_SWEEP", "ATTEMPT_OUTCOME_KIND_SUCCEEDED")
         .await;
     plan_sweep(&world.queue, &world.p.project)
         .await
         .expect("the sweep is planned");
     until("the second sweep", async || {
         world
-            .attempts("sweep", "ATTEMPT_OUTCOME_KIND_SUCCEEDED")
+            .attempts("JOB_KIND_SWEEP", "ATTEMPT_OUTCOME_KIND_SUCCEEDED")
             .await
             > sweeps
     })
     .await;
-    assert_eq!(world.jobs("sweep_commit").await, 0);
+    assert_eq!(world.jobs("JOB_KIND_SWEEP_COMMIT").await, 0);
     assert_eq!(
         world
-            .attempts("sweep_commit", "ATTEMPT_OUTCOME_KIND_SUCCEEDED")
+            .attempts("JOB_KIND_SWEEP_COMMIT", "ATTEMPT_OUTCOME_KIND_SUCCEEDED")
             .await,
         1
     );
@@ -1075,7 +1076,7 @@ async fn a_dropped_instances_evaluation_is_retried_after_its_lease_expires() {
     .await;
     assert_eq!(
         world
-            .attempts("evaluate", "ATTEMPT_OUTCOME_KIND_LOST")
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_LOST")
             .await,
         1
     );
@@ -1093,12 +1094,12 @@ async fn a_job_of_a_project_an_instance_does_not_serve_waits_for_one_that_does()
         .expect("the hand-off plans");
     until("the refused attempt", async || {
         world
-            .attempts("evaluate", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
             .await
             >= 1
     })
     .await;
-    assert_eq!(world.jobs("evaluate").await, 1, "the job stays");
+    assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 1, "the job stays");
     assert_eq!(world.field(&world.q, 4).as_deref(), Some(QUEUED));
 
     // The instance that does not serve it stops, so its refusals cannot use up the retries
@@ -1156,7 +1157,7 @@ async fn a_settle_repeat_runs_once_its_delay_after_the_first_run() {
         at.duration_since(first)
     );
     until("the queue to empty", async || {
-        world.jobs("evaluate").await == 0
+        world.jobs("JOB_KIND_EVALUATE").await == 0
     })
     .await;
     tokio::time::sleep(settle).await;
