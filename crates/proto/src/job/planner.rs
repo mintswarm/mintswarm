@@ -22,11 +22,11 @@ use super::table::{
     Action, ActionClass, GuardInput, Lifecycle, PlanError, Row, Target, escalate, matched,
 };
 use crate::job::kind::Kind;
+use crate::job::v1;
 use crate::job::v1::{
     BlockReason, EscalationCause, Executor, InteractionKind, JobKind, WorkItemKind,
 };
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::job::Event;
 use mintswarm_domain::queue::Retries;
 use serde_json::{Map, Value, json};
 
@@ -84,7 +84,7 @@ pub struct PlanInput<'a> {
     /// Whether an attempt of it was running.
     pub running: bool,
     /// The event.
-    pub event: Event,
+    pub event: v1::Event,
     /// The work item, before the row's writes.
     pub item: WorkItem,
     /// The finished job's counters, before the row's writes.
@@ -369,7 +369,7 @@ pub fn exhausted(
     let row = super::table::table().iter().enumerate().find(|(_, row)| {
         row.from == kind
             && row.running
-            && row.event == Event::AttemptFailed
+            && row.event == v1::Event::AttemptFailed
             && row.guard == super::table::Guard::AttemptsExhausted
     });
     let actions: Vec<Action> = match row {
@@ -383,7 +383,7 @@ pub fn exhausted(
     let synthetic = Row {
         from: kind,
         running: true,
-        event: Event::AttemptFailed,
+        event: v1::Event::AttemptFailed,
         guard: super::table::Guard::AttemptsExhausted,
         target: Target::Interaction(InteractionKind::Escalation),
         actions,
@@ -391,7 +391,7 @@ pub fn exhausted(
     let input = PlanInput {
         kind,
         running: true,
-        event: Event::AttemptFailed,
+        event: v1::Event::AttemptFailed,
         item,
         job,
         retries: Retries::default(),
@@ -434,7 +434,7 @@ fn new_counters(finished: JobCounters, write: JobCounterWrite) -> JobCounters {
 /// The args of an effect: only the action's own inputs.
 fn effect_args(action: Action) -> Value {
     match action {
-        Action::Assign(reason) => json!({ "reason": reason.as_str() }),
+        Action::Assign(reason) => json!({ "reason": reason.as_str_name() }),
         _ => Value::Object(Map::new()),
     }
 }
@@ -620,7 +620,7 @@ fn plan_row(row: &Row, input: &PlanInput<'_>) -> Result<Planned, PlanError> {
         });
     }
 
-    if row.from == Kind::Job(JobKind::FileChildren) && row.event == Event::ChildrenFiled {
+    if row.from == Kind::Job(JobKind::FileChildren) && row.event == v1::Event::ChildrenFiled {
         plan_children(&mut planned, input.children)?;
     }
 
@@ -756,8 +756,8 @@ mod tests {
     use crate::job::counters::{Facts, JobCounters, WorkItem};
     use crate::job::kind::Kind;
     use crate::job::table::{Guard, Target, table};
+    use crate::job::v1;
     use crate::job::v1::{BlockReason, InteractionKind, JobKind, WorkItemKind};
-    use mintswarm_domain::job::Event;
     use mintswarm_domain::queue::Retries;
     use mintswarm_domain::records::Mode;
 
@@ -855,7 +855,7 @@ mod tests {
         }
         let rows = table()
             .iter()
-            .filter(|r| r.guard == Guard::AttemptsExhausted && r.event == Event::AttemptFailed)
+            .filter(|r| r.guard == Guard::AttemptsExhausted && r.event == v1::Event::AttemptFailed)
             .count();
         assert_eq!(rows, JobKind::STAGES.len());
     }

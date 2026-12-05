@@ -7,8 +7,8 @@
 use super::counters::{Facts, GATE_ROUND_CAP, JobCounters, WorkItem};
 use crate::job::kind::{Kind, Step};
 use crate::job::specified;
-use crate::job::v1::{EscalationCause, InteractionKind, JobKind, WorkItemKind};
-use mintswarm_domain::job::{AssignReason, Event};
+use crate::job::v1;
+use crate::job::v1::{AssignReason, EscalationCause, InteractionKind, JobKind, WorkItemKind};
 use mintswarm_domain::names::named_enum;
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::records::Mode;
@@ -16,7 +16,7 @@ use std::fmt;
 use std::sync::LazyLock;
 
 #[cfg(doc)]
-use mintswarm_domain::job::JobState;
+use crate::job::v1::JobState;
 
 named_enum! {
     /// A named guard of a row; [`Guard::holds`] evaluates it on a [`GuardInput`].
@@ -482,7 +482,7 @@ pub struct Row {
     /// false for an event that finds the job waiting.
     pub running: bool,
     /// The event the row takes.
-    pub event: Event,
+    pub event: v1::Event,
     /// The guard that must hold.
     pub guard: Guard,
     /// What the row plans.
@@ -499,9 +499,9 @@ impl Row {
     pub fn post_release(&self) -> bool {
         let release = self.from == Kind::Job(JobKind::Release);
         let completes = if self.running {
-            Event::Released
+            v1::Event::Released
         } else {
-            Event::ChildrenDone
+            v1::Event::ChildrenDone
         };
         (release && self.event == completes)
             || self.from == Kind::Interaction(InteractionKind::ExternalSteps)
@@ -516,12 +516,12 @@ impl Row {
             Target::Lifecycle(_) => false,
             _ => matches!(
                 self.event,
-                Event::AttemptFailed
-                    | Event::AttemptThrottled
-                    | Event::ModelUnavailable
-                    | Event::AttemptCancelled
-                    | Event::InputUnusable
-                    | Event::StageNeedsInput
+                v1::Event::AttemptFailed
+                    | v1::Event::AttemptThrottled
+                    | v1::Event::ModelUnavailable
+                    | v1::Event::AttemptCancelled
+                    | v1::Event::InputUnusable
+                    | v1::Event::StageNeedsInput
             ),
         }
     }
@@ -567,7 +567,7 @@ pub enum PlanError {
         /// Whether an attempt of it was running.
         running: bool,
         /// The refused event.
-        event: Event,
+        event: v1::Event,
     },
     /// Rows exist for the key, but none of their guards holds.
     GuardRefused {
@@ -576,28 +576,28 @@ pub enum PlanError {
         /// Whether an attempt of it was running.
         running: bool,
         /// The refused event.
-        event: Event,
+        event: v1::Event,
     },
     /// The row resumes a job, none remains, and there is no fallback kind to plan.
     NoResumeKind {
         /// The finished job's kind.
         from: Kind,
         /// The refused event.
-        event: Event,
+        event: v1::Event,
     },
     /// The row escalates, and the escalation has no kind to resume.
     NoEscalationResume {
         /// The finished job's kind.
         from: Kind,
         /// The refused event.
-        event: Event,
+        event: v1::Event,
     },
     /// A `Start` row carries an effect-class action, which it may not.
     EffectOnStart {
         /// The row's kind.
         from: Kind,
         /// The row's event.
-        event: Event,
+        event: v1::Event,
     },
     /// A filed child names a dependency on itself or on a sibling that was not filed.
     BadChildDependency {
@@ -664,7 +664,7 @@ pub fn table() -> &'static [Row] {
 pub fn rows_for(
     from: Kind,
     running: bool,
-    event: Event,
+    event: v1::Event,
 ) -> Result<Vec<(usize, &'static Row)>, PlanError> {
     let rows: Vec<_> = table()
         .iter()
@@ -687,7 +687,7 @@ pub fn rows_for(
 pub fn matched(
     from: Kind,
     running: bool,
-    event: Event,
+    event: v1::Event,
     input: &GuardInput<'_>,
 ) -> Result<(usize, &'static Row), PlanError> {
     rows_for(from, running, event)?
@@ -713,11 +713,11 @@ pub(super) fn escalate(cause: EscalationCause) -> [Action; 3] {
 
 fn build() -> Vec<Row> {
     use Action as A;
-    use Event as E;
     use Guard as G;
     use InteractionKind as I;
     use JobKind as J;
     use Target::{CurrentStep, End, Interaction, Release, Resume, Retry, Start};
+    use v1::Event as E;
 
     let job = Kind::Job;
     let wait = Kind::Interaction;
@@ -1587,8 +1587,10 @@ mod tests {
     use crate::job::counters::{Facts, ItemCounters, JobCounters, WorkItem};
     use crate::job::kind::{Kind, Step};
     use crate::job::specified;
-    use crate::job::v1::{EscalationCause, InteractionKind, JobKind, WorkItemKind};
-    use mintswarm_domain::job::Event;
+    use crate::job::v1;
+    use crate::job::v1::{
+        AssignReason, EscalationCause, InteractionKind, JobKind, JobState, WorkItemKind,
+    };
     use mintswarm_domain::queue::Retries;
     use mintswarm_domain::records::Mode;
 
@@ -1724,7 +1726,7 @@ mod tests {
     type Condition = fn(&GuardInput<'_>) -> bool;
 
     /// A (kind, running, event) key the modes split, with its guards and its [`Condition`].
-    type Split = (Kind, bool, Event, Vec<Guard>, Condition);
+    type Split = (Kind, bool, v1::Event, Vec<Guard>, Condition);
 
     /// The keys the modes split, with the guards of each and the condition, apart from the
     /// modes, under which one of them must hold.
@@ -1736,31 +1738,31 @@ mod tests {
         let by_review_cap: Condition = |i| i.escalation == Some(EscalationCause::ReviewCap);
         let job = Kind::Job;
         let keys = [
-            (job(JobKind::Plan), true, Event::StageComplete, always),
+            (job(JobKind::Plan), true, v1::Event::StageComplete, always),
             // Under `human` the plan never reaches the floor, so neither guard holds there.
             (
                 job(JobKind::PlanFloor),
                 true,
-                Event::FloorRecorded,
+                v1::Event::FloorRecorded,
                 plan_floor,
             ),
-            (job(JobKind::Review), true, Event::VerdictPass, always),
+            (job(JobKind::Review), true, v1::Event::VerdictPass, always),
             (
                 job(JobKind::Review),
                 true,
-                Event::VerdictChangesRequired,
+                v1::Event::VerdictChangesRequired,
                 no_blocking,
             ),
             (
                 Kind::Interaction(InteractionKind::Escalation),
                 false,
-                Event::Accept,
+                v1::Event::Accept,
                 by_review_cap,
             ),
             (
                 job(JobKind::LandingFloor),
                 true,
-                Event::FloorRecorded,
+                v1::Event::FloorRecorded,
                 landing_floor,
             ),
         ];
@@ -1805,7 +1807,7 @@ mod tests {
                     }
                     // At the review cap, `steer` and `continue` hold whatever the modes are.
                     let by_review_cap = input.escalation == Some(EscalationCause::ReviewCap);
-                    for event in [Event::Steer, Event::Continue] {
+                    for event in [v1::Event::Steer, v1::Event::Continue] {
                         let rows = rows_for(escalation, false, event).expect("a key");
                         let cap_rows = rows
                             .iter()
@@ -1890,8 +1892,8 @@ mod tests {
             let Some(argument) = argument else {
                 continue;
             };
-            // Only a kind or a cause is named by its generated `job/v1` name; every other
-            // argument is snake_case.
+            // A kind, a cause, an assign reason or a step's state is named by its generated
+            // `job/v1` name; every other argument is snake_case.
             let well_named = match head {
                 "job" => JobKind::from_str_name(argument)
                     .is_some_and(|kind| kind != JobKind::Unspecified),
@@ -1899,6 +1901,10 @@ mod tests {
                     .is_some_and(|kind| kind != InteractionKind::Unspecified),
                 "escalate" => EscalationCause::from_str_name(argument)
                     .is_some_and(|cause| cause != EscalationCause::Unspecified),
+                "assign" => AssignReason::from_str_name(argument)
+                    .is_some_and(|reason| reason != AssignReason::Unspecified),
+                "set_step" => JobState::from_str_name(argument)
+                    .is_some_and(|state| state != JobState::Unspecified),
                 _ => snake(argument),
             };
             assert!(well_named, "{name}");
@@ -1940,7 +1946,7 @@ mod tests {
         for row in table() {
             let completion = matches!(
                 (row.running, row.event),
-                (true, Event::Released) | (false, Event::ChildrenDone)
+                (true, v1::Event::Released) | (false, v1::Event::ChildrenDone)
             );
             let expected = (row.from == release && completion) || row.from == external;
             assert_eq!(row.post_release(), expected, "{row:?}");

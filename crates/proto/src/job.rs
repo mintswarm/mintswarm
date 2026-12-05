@@ -4,13 +4,12 @@
 //! projection in [`projection`] and the rules of the kind vocabulary in [`kind`].
 //!
 //! The generated `Executor`, `JobStatus`, `BlockReason`, `WorkItemKind`, `JobKind`,
-//! `InteractionKind` and `EscalationCause` are the job DAG's stored vocabulary, and `runner/v1`'s
-//! `AttemptOutcomeKind` is the attempt log's: each writes its `as_str_name()` through `Display`,
-//! and [`specified`] walks the values of any of them.
+//! `InteractionKind`, `EscalationCause`, `JobState`, `Event` and `AssignReason` are the job
+//! loop's and the job DAG's stored vocabulary, and `runner/v1`'s `AttemptOutcomeKind` is the
+//! attempt log's: each writes its `as_str_name()` through `Display`, and [`specified`] walks the
+//! values of any of them. `Event` is always named qualified, as `v1::Event`.
 //! `AttemptOutcomeKind` also carries the stage table's retry rules: `event`, `counts_as_attempt`
 //! and `retries`.
-
-use mintswarm_domain::job::Event;
 
 use crate::runner::v1::AttemptOutcomeKind;
 
@@ -47,6 +46,9 @@ display_as_str_name!(
     v1::JobKind,
     v1::InteractionKind,
     v1::EscalationCause,
+    v1::JobState,
+    v1::Event,
+    v1::AssignReason,
     AttemptOutcomeKind,
 );
 
@@ -57,21 +59,21 @@ display_as_str_name!(
 /// plane does not know, and the receive checks' `effective_kind` reads it so (§10).
 impl AttemptOutcomeKind {
     /// The event this outcome raises in the stage's state. `succeeded` raises none: the envelope
-    /// raises `stage_complete` or `stage_needs_input`.
-    pub const fn event(self) -> Option<Event> {
+    /// raises `EVENT_STAGE_COMPLETE` or `EVENT_STAGE_NEEDS_INPUT`.
+    pub const fn event(self) -> Option<v1::Event> {
         match self {
-            Self::Unspecified => Some(Event::AttemptFailed),
+            Self::Unspecified => Some(v1::Event::AttemptFailed),
             Self::Succeeded => None,
             Self::Failed | Self::TimedOut | Self::Stalled | Self::InvalidOutput | Self::Lost => {
-                Some(Event::AttemptFailed)
+                Some(v1::Event::AttemptFailed)
             }
-            Self::Throttled => Some(Event::AttemptThrottled),
-            Self::ModelUnavailable => Some(Event::ModelUnavailable),
-            Self::Cancelled => Some(Event::AttemptCancelled),
+            Self::Throttled => Some(v1::Event::AttemptThrottled),
+            Self::ModelUnavailable => Some(v1::Event::ModelUnavailable),
+            Self::Cancelled => Some(v1::Event::AttemptCancelled),
         }
     }
 
-    /// Whether the outcome raises the stage's `attempt_failed` event and counts against
+    /// Whether the outcome raises the stage's `EVENT_ATTEMPT_FAILED` and counts against
     /// [`ATTEMPT_CAP`](mintswarm_domain::queue::ATTEMPT_CAP) in the stage table: only the failures
     /// that retry.
     ///

@@ -1,13 +1,77 @@
 //! The hand-written rules of the `job/v1` kind vocabulary: the stage and step classes of the
-//! generated [`JobKind`], the resume rules of the generated [`EscalationCause`], a job's stored
-//! [`Kind`] and the [`Step`] that produced the change under gates and review.
+//! generated [`JobKind`] and [`JobState`], the resume rules of the generated
+//! [`EscalationCause`], a job's stored [`Kind`] and the [`Step`] that produced the change under
+//! gates and review.
 //!
 //! Every value is stored and displayed by its generated `as_str_name()`; a `*_UNSPECIFIED` value
 //! is never stored, and no rule here gives it a class.
 
-use crate::job::v1::{EscalationCause, InteractionKind, JobKind};
-use mintswarm_domain::job::JobState;
+use crate::job::v1::{EscalationCause, InteractionKind, JobKind, JobState};
 use serde::{Deserialize, Serialize};
+
+impl JobState {
+    /// The states that run a stage agent; each takes the attempt-outcome events.
+    pub const STAGES: &'static [Self] = &[
+        Self::Analysing,
+        Self::Designing,
+        Self::Decomposing,
+        Self::Planning,
+        Self::Assessing,
+        Self::Implementing,
+        Self::SummarisingGates,
+        Self::Reviewing,
+        Self::Addressing,
+        Self::LandingJudging,
+    ];
+
+    /// The deterministic step states; each takes `EVENT_INPUT_UNUSABLE`, which is never retried
+    /// (§6).
+    pub const STEPS: &'static [Self] = &[
+        Self::Preparing,
+        Self::Reclassifying,
+        Self::FilingChildren,
+        Self::PlanFloor,
+        Self::Deciding,
+        Self::Committing,
+        Self::Gating,
+        Self::Pushing,
+        Self::LandingFloor,
+        Self::LandingDeciding,
+        Self::Releasing,
+    ];
+
+    /// The states in which the work item waits for a person.
+    pub const HUMAN_WAITS: &'static [Self] = &[
+        Self::AwaitingInput,
+        Self::AwaitingDesignApproval,
+        Self::AwaitingDecompositionApproval,
+        Self::AwaitingPlanApproval,
+        Self::Ready,
+        Self::AwaitingExternalSteps,
+        Self::Escalated,
+    ];
+
+    /// Whether the work item's life has ended: `JOB_STATE_DONE`, `JOB_STATE_REJECTED` or
+    /// `JOB_STATE_CANCELLED`; never for `Unspecified`.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Rejected | Self::Cancelled)
+    }
+
+    /// Whether the work item waits for a person in this state; never for `Unspecified`.
+    pub fn is_human_wait(self) -> bool {
+        Self::HUMAN_WAITS.contains(&self)
+    }
+
+    /// Whether this state runs a stage agent; never for `Unspecified`.
+    pub fn is_stage(self) -> bool {
+        Self::STAGES.contains(&self)
+    }
+
+    /// Whether this state runs a deterministic step; never for `Unspecified`.
+    pub fn is_step(self) -> bool {
+        Self::STEPS.contains(&self)
+    }
+}
 
 impl JobKind {
     /// The kinds that run a stage agent; each takes the attempt-outcome events. They are the
@@ -25,8 +89,8 @@ impl JobKind {
         Self::LandingJudge,
     ];
 
-    /// The deterministic step kinds of the pipeline; each takes `input_unusable`, which is never
-    /// retried (§6). They are the step values of [`JobState::STEPS`], in the same order.
+    /// The deterministic step kinds of the pipeline; each takes `EVENT_INPUT_UNUSABLE`, which is
+    /// never retried (§6). They are the step values of [`JobState::STEPS`], in the same order.
     pub const STEPS: &'static [Self] = &[
         Self::Prepare,
         Self::Reclassify,
