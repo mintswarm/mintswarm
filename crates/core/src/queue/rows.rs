@@ -1,7 +1,8 @@
 //! Checked conversions between the job queue's rows and the domain's values: decimal ids to and
 //! from `bigint`, `u64` epochs and numbers, kind, status and executor names, and holder text.
 //! Executors, statuses, block reasons, work item kinds and job and interaction kinds are stored by
-//! their generated `job/v1` value names; `*_UNSPECIFIED` is never stored. A value out of range is an error, never a panic.
+//! their generated `job/v1` value names; `*_UNSPECIFIED` is never stored. A value out of range is
+//! an error, never a panic.
 
 use std::time::SystemTime;
 
