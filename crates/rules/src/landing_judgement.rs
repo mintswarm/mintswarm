@@ -2,8 +2,9 @@
 //! threshold, as `.mintswarm/dogfood/landing/judgement.py` reads and applies them.
 //!
 //! The landing document (`.mintswarm/stages/landing.md`, "## Output") carries the assess stage's
-//! envelope, checked by the plan's own `envelope_problems` against [`RULES`]: the landing hard
-//! and authority triggers, with the problems naming the `landing document`.
+//! envelope under `envelope` in its `landing` frontmatter, checked by the plan's own
+//! `envelope_problems` against [`RULES`]: the landing hard and authority triggers, with the
+//! problems naming the `landing document`.
 //!
 //! - [`judgement`]: the layer's fields for the document's bytes;
 //! - [`judged_decision`]: `auto` only for a clean landing floor and a usable layer with no hard
@@ -11,6 +12,7 @@
 //!
 //! The landing decision, its record and its shadow comment are not here.
 
+use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::records::{Band, Decision, Doubt, LayerStatus, Verdict as RuleVerdict};
 
 use crate::plan_decision::envelope::{EnvelopeRules, envelope_problems};
@@ -34,9 +36,10 @@ pub const HARD_TRIGGERS: [&str; 8] = [
 /// band, in `judgement.py`'s order.
 pub const AUTHORITY_TRIGGERS: [&str; 3] = ["weakens-safeguard", "credentials", "not-revertible"];
 
-/// The landing document's envelope rules: [`NOUN`], [`HARD_TRIGGERS`] and
+/// The landing document's envelope rules: the kind `landing`, [`NOUN`], [`HARD_TRIGGERS`] and
 /// [`AUTHORITY_TRIGGERS`].
 pub const RULES: EnvelopeRules = EnvelopeRules {
+    kind: ArtefactKind::Landing,
     noun: NOUN,
     hard: &HARD_TRIGGERS,
     authority: &AUTHORITY_TRIGGERS,
@@ -80,9 +83,9 @@ impl LandingJudgement {
     }
 }
 
-/// The judgement layer's fields for a landing document's `bytes`: `judgement`. A missing,
-/// repeated or malformed envelope, a line starting with `Risk:` and bytes that are not UTF-8 are
-/// all unusable.
+/// The judgement layer's fields for a landing document's `bytes`: `judgement`. A frontmatter that
+/// does not read as a landing document's, a missing envelope or one that breaks the rules, a line
+/// starting with `Risk:` and bytes that are not UTF-8 are all unusable.
 pub fn judgement(bytes: &[u8]) -> LandingJudgement {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return LandingJudgement::unusable(format!("the {NOUN} is not UTF-8"));

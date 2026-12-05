@@ -128,28 +128,36 @@ pub fn judgement_rows(
     if layer.status != LayerStatus::Usable {
         return rows;
     }
-    let triggers = code_list(
+    rows.push(hard_triggers_row(
         layer
             .hard_triggers
             .iter()
             .map(String::as_str)
             .filter(|t| !authority.contains(t)),
-    );
+    ));
+    rows.extend(layer.doubts.iter().map(doubt_row));
+    rows
+}
+
+/// The Hard triggers row: `- **Hard triggers:** ` and the `triggers` in code spans, or `none`.
+pub fn hard_triggers_row<'a>(triggers: impl IntoIterator<Item = &'a str>) -> String {
+    let triggers = code_list(triggers);
     let triggers = if triggers.is_empty() {
         "none".to_owned()
     } else {
         triggers
     };
-    rows.push(format!("- **Hard triggers:** {triggers}"));
-    for doubt in layer.doubts {
-        rows.push(format!(
-            "- **Doubt:** {}; if wrong: {}; resolved by: {}",
-            span(&doubt.statement),
-            span(&doubt.consequence),
-            span(&doubt.resolution)
-        ));
-    }
-    rows
+    format!("- **Hard triggers:** {triggers}")
+}
+
+/// The Doubt row of `doubt`: its statement, consequence and resolution, each as a span.
+pub fn doubt_row(doubt: &Doubt) -> String {
+    format!(
+        "- **Doubt:** {}; if wrong: {}; resolved by: {}",
+        span(&doubt.statement),
+        span(&doubt.consequence),
+        span(&doubt.resolution)
+    )
 }
 
 /// A value of the screen record as a code span: `unknown` when absent or null, JSON's words for

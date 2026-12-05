@@ -1,11 +1,16 @@
 //! The envelope check and the plan's judgement layer, as `envelope_problems`, `envelope_fields`
 //! and `judgement_layer` in `.mintswarm/dogfood/plan-approval/decision.py` read them.
 //!
-//! The envelope check reads a document's envelope against an [`EnvelopeRules`] value: [`PLAN`]
-//! for the assessment, and [`crate::landing_judgement::RULES`] for the landing document.
-//! `judgement_layer` is the plan's layer, built on the check with [`PLAN`].
+//! The envelope is the `envelope` key of the document's frontmatter, read through
+//! [`crate::frontmatter::read`], which refuses every shape problem: a wrong type, an unknown key,
+//! a line break, an unknown band, and a complete reply without an envelope. The check then applies
+//! the rules that tie the envelope's fields together against an [`EnvelopeRules`] value: [`PLAN`]
+//! for the assessment, and [`crate::landing_judgement::RULES`] for the landing document. No prose
+//! is read for the envelope; the body is checked only for its `# ` title and for a line starting
+//! with `Risk:`. `judgement_layer` is the plan's layer, built on the check with [`PLAN`].
 
 use mintswarm_domain::records::{Band, Doubt, ExpectedJudge, Json, JudgementLayer, LayerStatus};
+use mintswarm_domain::{ArtefactKind, AssessmentEnvelope};
 
 use super::Input;
 use crate::binding::digest;
@@ -23,20 +28,17 @@ pub const BANDS: [(&str, Band, &str, u32, u32); 5] = [
     ("safe", Band::Safe, "Safe", 95, 100),
 ];
 
-/// The envelope's keys, in order.
-const ENVELOPE_KEYS: [&str; 5] = ["confidence", "band", "hard_triggers", "reason", "doubts"];
-/// A doubt's keys, in order.
-const DOUBT_KEYS: [&str; 3] = ["statement", "consequence", "resolution"];
 /// The most doubts an envelope may hold.
 const MAX_DOUBTS: usize = 10;
-const FENCE_OPEN: &str = "```json";
-const FENCE_CLOSE: &str = "```";
 
-/// What one kind of document's envelope is checked against: the noun its problems name it by,
-/// the hard trigger identifiers it may list, and those of them that are authority triggers, as
-/// `decision.py`'s `envelope_problems` takes them as `noun`, `triggers` and `authority`.
+/// What one kind of document's envelope is checked against: the kind its frontmatter names, the
+/// noun its problems name it by, the hard trigger identifiers it may list, and those of them that
+/// are authority triggers, as `decision.py`'s `envelope_problems` takes them as `kind`, `noun`,
+/// `triggers` and `authority`.
 #[derive(Clone, Copy, Debug)]
 pub struct EnvelopeRules {
+    /// The artefact kind the document's frontmatter must name.
+    pub kind: ArtefactKind,
     /// The noun the problems name the document by, such as `assessment`.
     pub noun: &'static str,
     /// The hard trigger identifiers the envelope may list.
@@ -46,8 +48,10 @@ pub struct EnvelopeRules {
     pub authority: &'static [&'static str],
 }
 
-/// The plan assessment's rules: the noun `assessment` and the plan's trigger sets.
+/// The plan assessment's rules: the kind `assessment`, the noun `assessment` and the plan's
+/// trigger sets.
 pub const PLAN: EnvelopeRules = EnvelopeRules {
+    kind: ArtefactKind::Assessment,
     noun: "assessment",
     hard: &HARD_TRIGGERS,
     authority: &AUTHORITY_TRIGGERS,
@@ -61,84 +65,37 @@ pub fn band_name(band: Band) -> &'static str {
         .map_or("", |entry| entry.2)
 }
 
-/// A usable envelope's content.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Envelope {
-    pub confidence: u32,
-    pub band: Band,
-    pub hard_triggers: Vec<String>,
-    pub reason: String,
-    pub doubts: Vec<Doubt>,
+/// Whether `text` is not empty once whitespace, control and format characters are removed:
+/// `is_text`.
+fn is_text(text: &str) -> bool {
+    !inert(text).is_empty()
 }
 
-/// Whether `value` is a string that is not empty once whitespace, control and format characters
-/// are removed: `is_text`.
-fn is_text(value: &Json) -> bool {
-    matches!(value, Json::String(s) if !inert(s).is_empty())
-}
-
-fn keys(entries: &[(String, Json)]) -> Vec<&str> {
-    entries.iter().map(|(key, _)| key.as_str()).collect()
-}
-
-fn text(value: &Json) -> String {
-    match value {
-        Json::String(s) => s.clone(),
-        _ => String::new(),
-    }
-}
-
-/// Problems with the envelope's parsed content, as `envelope_fields` gives the first of them.
-fn envelope_fields(envelope: &Json, rules: &EnvelopeRules) -> Result<Envelope, String> {
+/// Problems with the envelope's content, as `envelope_fields` gives the first of them. The
+/// frontmatter reader has already refused every shape problem.
+fn envelope_fields(envelope: &AssessmentEnvelope, rules: &EnvelopeRules) -> Result<(), String> {
     let noun = rules.noun;
-    let entries = match envelope {
-        Json::Object(entries) if keys(entries) == ENVELOPE_KEYS => entries,
-        _ => {
-            return Err(format!(
-                "the {noun}'s envelope is not an object with exactly {}, in order",
-                ENVELOPE_KEYS.join(", ")
-            ));
-        }
-    };
-    let field = |index: usize| &entries[index].1;
-    let confidence = match field(0) {
-        Json::Int(i) if (0..=100).contains(i) => u32::try_from(*i).unwrap_or(0),
-        _ => {
-            return Err(format!(
-                "the {noun}'s confidence is not an integer from 0 to 100"
-            ));
-        }
-    };
-    let band = match field(1) {
-        Json::String(name) => BANDS.iter().find(|entry| entry.0 == name),
-        _ => None,
-    };
-    let Some(&(band_id, band, _, low, high)) = band else {
-        let names: Vec<&str> = BANDS.iter().map(|entry| entry.0).collect();
+    if envelope.confidence > 100 {
         return Err(format!(
-            "the {noun}'s band is not one of {}",
-            names.join(", ")
+            "the {noun}'s confidence is not an integer from 0 to 100"
         ));
-    };
-    if !(low..=high).contains(&confidence) {
+    }
+    // `BANDS` names every band, so the fallback is never taken.
+    let (band_id, low, high) = BANDS
+        .iter()
+        .find(|entry| entry.1 == envelope.band)
+        .map_or(("", 0, 0), |entry| (entry.0, entry.3, entry.4));
+    if !(low..=high).contains(&envelope.confidence) {
         return Err(format!(
             "the {noun}'s confidence is outside its band's range"
         ));
     }
-    let hard: Vec<String> = match field(2) {
-        Json::Array(items)
-            if items
-                .iter()
-                .all(|t| matches!(t, Json::String(s) if rules.hard.contains(&s.as_str()))) =>
-        {
-            items.iter().map(text).collect()
-        }
-        _ => {
-            return Err(format!(
-                "the {noun}'s hard_triggers is not a list of known hard trigger identifiers"
-            ));
-        }
-    };
+    let hard = &envelope.hard_triggers;
+    if !hard.iter().all(|t| rules.hard.contains(&t.as_str())) {
+        return Err(format!(
+            "the {noun}'s hard_triggers lists an unknown hard trigger identifier"
+        ));
+    }
     if hard
         .iter()
         .enumerate()
@@ -152,121 +109,61 @@ fn envelope_fields(envelope: &Json, rules: &EnvelopeRules) -> Result<Envelope, S
             "the {noun}'s band must be blocked exactly when hard_triggers lists an unusable trigger"
         ));
     }
-    if !is_text(field(3)) {
+    if !is_text(&envelope.reason) {
         return Err(format!("the {noun}'s envelope gives no reason"));
     }
-    let doubts = match field(4) {
-        Json::Array(items) if items.len() <= MAX_DOUBTS => items,
-        _ => {
-            return Err(format!(
-                "the {noun}'s doubts is not a list of at most {MAX_DOUBTS}"
-            ));
-        }
-    };
-    let mut parsed = Vec::with_capacity(doubts.len());
-    for doubt in doubts {
-        match doubt {
-            Json::Object(entries)
-                if keys(entries) == DOUBT_KEYS && entries.iter().all(|(_, v)| is_text(v)) =>
-            {
-                parsed.push(Doubt {
-                    statement: text(&entries[0].1),
-                    consequence: text(&entries[1].1),
-                    resolution: text(&entries[2].1),
-                });
-            }
-            _ => {
-                return Err(format!(
-                    "a doubt is not an object with exactly non-empty {}, in order",
-                    DOUBT_KEYS.join(", ")
-                ));
-            }
-        }
+    if envelope.doubts.len() > MAX_DOUBTS {
+        return Err(format!("the {noun} has more than {MAX_DOUBTS} doubts"));
     }
-    if band_id == "likely-safe" && parsed.is_empty() {
+    if !envelope.doubts.iter().all(|doubt: &Doubt| {
+        is_text(&doubt.statement) && is_text(&doubt.consequence) && is_text(&doubt.resolution)
+    }) {
+        return Err("a doubt has an empty statement, consequence or resolution".to_owned());
+    }
+    if band_id == "likely-safe" && envelope.doubts.is_empty() {
         return Err(format!("the {noun}'s band is likely-safe without a doubt"));
     }
-    if band_id == "safe" && !parsed.is_empty() {
+    if band_id == "safe" && !envelope.doubts.is_empty() {
         return Err(format!("the {noun}'s band is safe with a doubt"));
     }
-    Ok(Envelope {
-        confidence,
-        band,
-        hard_triggers: hard,
-        reason: text(field(3)),
-        doubts: parsed,
-    })
-}
-
-/// The confidence and reason of a summary line `<confidence> confidence: <reason>`, as
-/// `decision.py`'s `SUMMARY` matches it: 0, or 1 to 3 digits without a leading zero.
-fn summary(line: &str) -> Option<(u32, &str)> {
-    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let (number, rest) = line.split_at(digits);
-    let reason = rest.strip_prefix(" confidence: ")?;
-    let valid = number == "0" || (1..=3).contains(&number.len()) && !number.starts_with('0');
-    if !valid {
-        return None;
-    }
-    Some((number.parse().ok()?, reason))
+    Ok(())
 }
 
 /// The envelope of a document's `text`, checked against `rules`, or the problem that makes it
-/// unusable, as `envelope_problems` gives it. The rules apply to the text after a leading
-/// frontmatter block, or to the whole text when it has none.
-pub(crate) fn envelope_problems(text: &str, rules: &EnvelopeRules) -> Result<Envelope, String> {
+/// unusable, as `envelope_problems` gives it: the frontmatter must read as `rules.kind`'s, the
+/// body must open with a `# ` title and hold no line starting with `Risk:`, and the frontmatter
+/// must carry an envelope that keeps the rules.
+pub(crate) fn envelope_problems(
+    text: &str,
+    rules: &EnvelopeRules,
+) -> Result<AssessmentEnvelope, String> {
     let noun = rules.noun;
-    let text = crate::frontmatter::split(text).map_or(text, |(_, body)| body);
-    let lines: Vec<&str> = text
+    let Ok(document) = crate::frontmatter::read(text) else {
+        return Err(format!("the {noun}'s frontmatter is not usable"));
+    };
+    if document.frontmatter.header().artefact != rules.kind {
+        return Err(format!(
+            "the {noun}'s artefact is not {}",
+            rules.kind.as_str()
+        ));
+    }
+    let lines: Vec<&str> = document
+        .body
         .split('\n')
         .map(|line| line.trim_end_matches(['\r', ' ', '\t']))
         .collect();
     if lines.iter().any(|line| line.starts_with("Risk:")) {
         return Err(format!("the {noun} has a line starting with 'Risk:'"));
     }
-    let content: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|line| !py_strip(line).is_empty())
-        .collect();
-    if !content.first().is_some_and(|line| line.starts_with("# ")) {
+    let title = lines.iter().find(|line| !py_strip(line).is_empty());
+    if !title.is_some_and(|line| line.starts_with("# ")) {
         return Err(format!("the {noun} does not start with a '# ' title"));
     }
-    let Some((stated, reason)) = content.get(1).and_then(|line| summary(line)) else {
-        return Err(format!(
-            "the line after the {noun}'s title is not '<confidence> confidence: <reason>'"
-        ));
+    let Some(envelope) = document.frontmatter.envelope() else {
+        return Err(format!("the {noun} has no envelope"));
     };
-    if inert(reason).is_empty() {
-        return Err(format!("the {noun}'s summary gives no reason"));
-    }
-    let opens: Vec<usize> = (0..lines.len())
-        .filter(|&i| lines[i] == FENCE_OPEN)
-        .collect();
-    let start = match opens.as_slice() {
-        [] => return Err(format!("the {noun} has no envelope")),
-        [open] => open + 1,
-        _ => return Err(format!("the {noun} has more than one envelope")),
-    };
-    let Some(close) = (start..lines.len()).find(|&i| lines[i] == FENCE_CLOSE) else {
-        return Err(format!("the {noun}'s envelope is not closed"));
-    };
-    let (envelope, surrogate) = match read_keeping_surrogates(&lines[start..close].join("\n")) {
-        Ok(read) => read,
-        Err(_) => return Err(format!("the {noun}'s envelope is not strict JSON")),
-    };
-    if surrogate {
-        return Err(format!(
-            "the {noun}'s envelope holds a string with a lone surrogate"
-        ));
-    }
-    let envelope = envelope_fields(&envelope, rules)?;
-    if stated != envelope.confidence {
-        return Err(format!(
-            "the {noun}'s summary confidence differs from its envelope"
-        ));
-    }
-    Ok(envelope)
+    envelope_fields(envelope, rules)?;
+    Ok(envelope.clone())
 }
 
 /// `text` read as strict JSON as Python reads it, which keeps a `\u` escape of a lone surrogate:
@@ -427,15 +324,6 @@ pub(crate) fn not_run_layer(expected: &ExpectedJudge) -> JudgementLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn summary_takes_python_numbers() {
-        assert_eq!(summary("95 confidence: x"), Some((95, "x")));
-        assert_eq!(summary("0 confidence: "), Some((0, "")));
-        assert_eq!(summary("095 confidence: x"), None);
-        assert_eq!(summary("1000 confidence: x"), None);
-        assert_eq!(summary("low risk: x"), None);
-    }
 
     #[test]
     fn lone_surrogates_are_kept_and_reported() {

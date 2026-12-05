@@ -34,7 +34,9 @@ with its exit 0 or 3 (lines printed, a fact not recorded) and any other exit ref
 for a plan, a design or a decomposition approved by comment, the cited comment against the issue
 owner and the latest package, with `approve` (or, for a plan, `/approve-plan`) as its first line;
 it prints the approver's login, the package URL and, for `--kind`, the package digest. `decomposition` checks
-the decomposition assessment's envelope and the decomposition floor's exit. `identities` prints
+the decomposition assessment's envelope, the `envelope` of its frontmatter read through
+`tool frontmatter show` (an absent or null `hard_triggers` read as empty), and the decomposition
+floor's exit. `identities` prints
 the bee's login, the keeper's login and the bee cut-over, loaded from the github scripts of the
 checkout this file sits in.
 """
@@ -412,11 +414,18 @@ def approval_comment(args: dict) -> str:
 
 
 def decomposition(args: dict) -> str:
-    text = Path(args["--assessment"]).read_text(encoding="utf-8")
-    block = re.search(r"^```json\n(.*?)\n```$", text, re.S | re.M)
-    if not block:
+    path = args["--assessment"]
+    try:
+        shown = subprocess.run(frontmatter_command(path), capture_output=True)
+    except OSError as exc:
+        raise ValueError(f"cannot read the frontmatter of {path}") from exc
+    if shown.returncode != 0:
+        raise ValueError(f"the frontmatter of {path} is not usable")
+    frontmatter = json.loads(shown.stdout.decode("utf-8"))
+    envelope = frontmatter.get("envelope") if isinstance(frontmatter, dict) else None
+    if not isinstance(envelope, dict):
         raise ValueError("the assessment has no envelope")
-    check_judgement(json.loads(block.group(1)), need_status=False)
+    check_judgement(dict(envelope, hard_triggers=envelope.get("hard_triggers") or []), need_status=False)
     if args["--floor-exit"] != "0":
         refuse("floor-failed", f"the decomposition floor exited {args['--floor-exit']}")
     return ""

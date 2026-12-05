@@ -90,8 +90,9 @@ Checks:
   not a list or has an entry without a string login; every round with
   `commit` the head and `current` true; the approval with and without
   decision, kickoff floor and assessment, and by acme-bee[bot], the
-  assessment's confidence and band read from its envelope, and null for a
-  document with two envelopes; exit 2
+  assessment's confidence and band read from its frontmatter envelope
+  through `tool frontmatter show` ($MSW_RUST_BIN, passed through), and
+  null for a document whose envelope is fenced in its prose; exit 2
   with no facts file for a keeper config that is missing or has no usable
   slug, a head
   mismatch, a bad fetched_at, a tampered kept
@@ -224,6 +225,9 @@ class Sandbox:
         self.keeper = tmp / "keeper-app.json"
         write(self.keeper, json.dumps({"slug": "acme-keeper", "bot_user_id": 8}) + "\n")
         env["MSW_KEEPER_CONFIG"] = str(self.keeper)
+        # collect-facts.py reads the assessment's frontmatter through $MSW_RUST_BIN, from the case's directory.
+        if os.environ.get("MSW_RUST_BIN"):
+            env["MSW_RUST_BIN"] = os.path.abspath(os.environ["MSW_RUST_BIN"])
         self.env = env
         self.git("init", "-q", "-b", "master")
         write(self.repo / "README.md", "a tracked file\n")
@@ -1856,10 +1860,14 @@ def assemble_tests(sb: Sandbox, short: Path, stale_rounds: Path) -> None:
     floor_record = {"tool": "mintswarm-plan-floor", "version": 1, "verdict": "hit"}
     floor_data = write(sb.tmp / "floor.json", json.dumps(floor_record) + "\n")
     envelope = (
-        '```json\n{"confidence": 88, "band": "likely-safe", "hard_triggers": [], "reason": "y", '
-        '"doubts": [{"statement": "s", "consequence": "c", "resolution": "r"}]}\n```\n'
+        '{"confidence": 88, "band": "likely-safe", "hard_triggers": [], "reason": "y", '
+        '"doubts": [{"statement": "s", "consequence": "c", "resolution": "r"}]}'
     )
-    assessment = write(sb.tmp / "assessment.md", "# Assessment: x\n\n88 confidence: y\n\n## Envelope\n\n" + envelope)
+    assessment = write(
+        sb.tmp / "assessment.md",
+        '---\nstatus: complete\nartefact: assessment\nquestions: []\nreason: ""\n'
+        f"envelope: {envelope}\n---\n# Assessment: x\n\nThe judgement.\n",
+    )
     decision_record = {"tool": "mintswarm-approval-decision", "version": 1, "decision": "auto"}
     decision_data = write(sb.tmp / "decision.json", json.dumps(decision_record) + "\n")
     proc, facts = assemble(
@@ -1906,10 +1914,10 @@ def assemble_tests(sb: Sandbox, short: Path, stale_rounds: Path) -> None:
             }
         )
     T.check("assemble: an approval by acme-bee[bot] with decision, kickoff floor and assessment", ok, detail(proc))
-    write(sb.tmp / "assessment-2.md", "# Assessment: x\n\n88 confidence: y\n\n" + envelope + "\n" + envelope)
+    write(sb.tmp / "assessment-2.md", f"# Assessment: x\n\n88 confidence: y\n\n```json\n{envelope}\n```\n")
     proc, facts = assemble(sb, ["--assessment", str(sb.tmp / "assessment-2.md")])
     T.check(
-        "assemble: an assessment with two envelopes has confidence and band null, and no decision or kickoff "
+        "assemble: an assessment with a fenced envelope has confidence and band null, and no decision or kickoff "
         "floor key",
         written(proc, facts)
         and facts["approval"]["assessment"]["confidence"] is None

@@ -8,6 +8,9 @@ It checks, with no network and no credential:
 - `preconditions.py` (loaded by path from this directory): every case of the landing, plan,
   approval and decomposition checks, each refusal by its `refused:` code alone, never its wording;
   and `maintainer.py`'s output form;
+- `package.py band` and `preconditions.py decomposition` on assessments whose envelope is in their
+  frontmatter, read through `tool frontmatter show`: an envelope without `hard_triggers`, a
+  frontmatter the tool refuses and a document with no frontmatter;
 - the factory-branch refusal of `common.sh`, in temporary repositories;
 - the skills' structure: each `msw-*` directory's `SKILL.md`, its name, invocation and
   `allowed-tools`; the helper ownership map `MSW_HELPERS` of `common.sh`; how every script
@@ -29,12 +32,15 @@ It checks, with no network and no credential:
 - a scan of every tracked file under `.claude/` but this one for home and scratch paths, personal
   tokens, digit runs, GitHub node ids and CODEOWNERS logins.
 
-With MSW_IMPL=rust and MSW_RUST_BIN a mintswarm-runner binary, it runs only the fact cases and
-the `file-children.py` cases. It passes `fact request` and `fact decision` to that binary on a
+With MSW_IMPL=rust and MSW_RUST_BIN a mintswarm-runner binary, it runs only the fact cases, the
+`file-children.py` cases, and the band and decomposition-precondition cases, which then read the
+frontmatter through that binary. It passes `fact request` and `fact decision` to that binary on a
 temporary MINTSWARM_JOURNAL seeded with real `stage_run_started` and `confidence_scored` lines,
 then reads each line's eventName and attribute keys; `root` and `append --issue`, which read the
 tracker, stay logged only. `file-children.py` reads the frontmatter through that binary's
-`tool frontmatter show`; without MSW_IMPL=rust, the fake runner answers it from a JSON file.
+`tool frontmatter show`; without MSW_IMPL=rust, the fake runner answers it from a JSON file, and a
+fake `frontmatter show` answers the band and decomposition-precondition cases from the document's
+JSON frontmatter, refusing one without an envelope on a complete reply or with an unknown band.
 
 Prints one `ok` or `FAIL` line per check, and exits 1 when any check fails.
 """
@@ -476,17 +482,99 @@ def test_approval(tmp: Path):
     expect("approval --kind read permission refuses", argv, "approver-no-write")
 
 
-def test_decomposition(tmp: Path):
-    def case(name, envelope, refusal=None, exit_="0"):
-        text = f"# Assessment\n\n```json\n{json.dumps(envelope)}\n```\n"
-        argv = ["decomposition", "--assessment", write(tmp, "a.md", text), "--floor-exit", exit_]
-        expect(f"decomposition {name}", argv, refusal)
+FAKE_SHOW = r"""#!/usr/bin/env bash
+# tool frontmatter show PATH: the document's frontmatter, written as one JSON object, refused (exit 2)
+# when it is not one, when a complete reply has no envelope, or when the envelope's band is unknown.
+exec python3 -I -c '
+import json, sys
+lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
+if lines[0] != "---" or "---" not in lines[1:]:
+    sys.exit(2)
+try:
+    shown = json.loads("\n".join(lines[1 : lines.index("---", 1)]))
+except ValueError:
+    sys.exit(2)
+envelope = shown.get("envelope") if isinstance(shown, dict) else None
+if not isinstance(shown, dict) or (shown.get("status") == "complete" and envelope is None):
+    sys.exit(2)
+bands = ("blocked", "uncertain", "needs-review", "likely-safe", "safe")
+if envelope is not None and envelope.get("band") not in bands:
+    sys.exit(2)
+print(json.dumps(shown))
+' "$4"
+"""
 
-    case("confidence 85 passes", {"confidence": 85, "band": "likely-safe", "hard_triggers": []})
-    case("confidence 79 refuses", {"confidence": 79, "band": "needs-review", "hard_triggers": []}, "low-confidence")
-    case("a trigger refuses", {"confidence": 90, "hard_triggers": ["outside-scope"]}, "hard-trigger")
-    case("the credentials trigger passes", {"confidence": 90, "hard_triggers": ["credentials"]})
-    case("a failed floor refuses", {"confidence": 90, "hard_triggers": []}, "floor-failed", exit_="1")
+
+def show_binary(tmp: Path) -> str:
+    """The binary `tool frontmatter show` runs on: the real one under MSW_IMPL=rust, else FAKE_SHOW."""
+    if REAL:
+        return REAL["MSW_STUB_REAL"]
+    fake = tmp / "fake-show"
+    fake.write_text(FAKE_SHOW)
+    fake.chmod(0o755)
+    return str(fake)
+
+
+def assessment_document(envelope) -> str:
+    """An assessment with envelope in its frontmatter, written as one JSON object, which is YAML."""
+    frontmatter = {"status": "complete", "artefact": "assessment", "questions": [], "reason": ""}
+    if envelope is not None:
+        frontmatter["envelope"] = envelope
+    return f"---\n{json.dumps(frontmatter)}\n---\n# Assessment\n\nThe judgement.\n"
+
+
+def decomposition_envelope(confidence: int, band: str, triggers=None) -> dict:
+    envelope = {"confidence": confidence, "band": band, "reason": "small", "doubts": []}
+    if triggers is not None:
+        envelope["hard_triggers"] = triggers
+    return envelope
+
+
+def test_decomposition(tmp: Path):
+    binary = show_binary(tmp)
+
+    def case(name, text, refusal=None, exit_="0"):
+        argv = ["decomposition", "--assessment", write(tmp, "a.md", text), "--floor-exit", exit_]
+        saved = os.environ.get("MSW_RUST_BIN")
+        os.environ["MSW_RUST_BIN"] = binary
+        try:
+            expect(f"decomposition {name}", argv, refusal)
+        finally:
+            if saved is None:
+                os.environ.pop("MSW_RUST_BIN")
+            else:
+                os.environ["MSW_RUST_BIN"] = saved
+
+    def judged(confidence, band, triggers=None):
+        return assessment_document(decomposition_envelope(confidence, band, triggers))
+
+    case("confidence 85 passes", judged(85, "likely-safe", []))
+    case("confidence 79 refuses", judged(79, "needs-review", []), "low-confidence")
+    case("a trigger refuses", judged(90, "likely-safe", ["outside-scope"]), "hard-trigger")
+    case("the credentials trigger passes", judged(90, "likely-safe", ["credentials"]))
+    case("a failed floor refuses", judged(90, "likely-safe", []), "floor-failed", exit_="1")
+    case("an envelope without hard_triggers passes at 85", judged(85, "likely-safe"))
+    case("a frontmatter the tool refuses", judged(85, "risky", []), "unreadable-input")
+    case("no frontmatter", "# Assessment\n\nThe judgement.\n", "unreadable-input")
+
+
+def test_band(tmp: Path):
+    """`package.py band` on assessments whose envelope is in their frontmatter."""
+    binary = show_binary(tmp)
+    package = SKILLS / "msw-plan-package" / "package.py"
+    cases = (
+        ("a full envelope", assessment_document(decomposition_envelope(88, "likely-safe", [])), "Likely safe · 88|likely-safe|small"),
+        ("an envelope without hard_triggers", assessment_document(decomposition_envelope(88, "likely-safe")), "Likely safe · 88|likely-safe|small"),
+        ("a frontmatter the tool refuses", assessment_document(decomposition_envelope(88, "risky", [])), "unusable|unusable|"),
+        ("no frontmatter", "# Assessment\n\nThe judgement.\n", "unusable|unusable|"),
+    )  # fmt: skip
+    for name, text, want in cases:
+        path = write(tmp, "assessment.md", text)
+        done = subprocess.run([sys.executable, "-I", str(package), "band", path], capture_output=True, text=True,
+                              env=dict(HERMETIC, MSW_RUST_BIN=binary))  # fmt: skip
+        check(
+            f"band {name}", done.returncode == 0 and done.stdout == want + "\n", f"{done.stdout!r} {done.stderr[-300:]}"
+        )
 
 
 def test_maintainer(tmp: Path):
@@ -743,10 +831,11 @@ def test_own_helpers(tmp: Path):
 def test_split_read(tmp: Path):
     common = SKILLS / "msw-new-job" / "common.sh"
     envelope = {"confidence": 88, "band": "likely-safe", "reason": "small"}
-    assessment = write(tmp, "assessment.md", f"# Assessment\n\n```json\n{json.dumps(envelope)}\n```\n")
+    assessment = write(tmp, "assessment.md", assessment_document(envelope))
     done = bash(
         f'set -euo pipefail; source "{common}"; package="$(msw_helper package.py)"; '
-        f'IFS="|" read -r confidence _ why < <(python3 -I "$package" band "{assessment}"); '
+        f'IFS="|" read -r confidence _ why < <(MSW_RUST_BIN="{show_binary(tmp)}" python3 -I "$package" band '
+        f'"{assessment}"); '
         'printf "%s\\n%s\\n" "$confidence" "$why"',
         tmp,
     )
@@ -1360,7 +1449,8 @@ plan_publish() {
 }
 """
 ASSESSMENT = (
-    '# Assessment\n\n```json\n{"confidence": 92, "band": "likely-safe", "reason": "r", "hard_triggers": []}\n```\n'
+    '---\n{"status": "complete", "artefact": "assessment", "questions": [], "reason": "", "envelope": '
+    '{"confidence": 92, "band": "likely-safe", "reason": "r", "hard_triggers": []}}\n---\n# Assessment\n\nr\n'
 )
 
 
@@ -1430,7 +1520,9 @@ def test_judged_decomposition_facts(tmp: Path):
                             "sys.exit(int(os.environ.get('MSW_STUB_FILE', '0')))\n")  # fmt: skip
         assessment = write(sub, "assessment.md", ASSESSMENT)
         script = repo / ".claude" / "skills" / "msw-judged-decomposition" / "judged-decomposition.sh"
-        done, log = stub_run(f'bash "{script}" 1 x "{assessment}"', stub, sub, MSW_STUB_FILE=filed)
+        done, log = stub_run(
+            f'bash "{script}" 1 x "{assessment}"', stub, sub, MSW_STUB_FILE=filed, MSW_RUST_BIN=show_binary(sub)
+        )
         calls = facts(stub)
         item = ["--repo", "example/repo", "--issue", "1", "--kind", "decomposition_approval", "--stage", "decompose"]
         want = [
@@ -1555,13 +1647,13 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         if REAL:
-            for test in (test_real_facts, test_file_children):
+            for test in (test_real_facts, test_file_children, test_band, test_decomposition):
                 sub = tmp / test.__name__
                 sub.mkdir()
                 test(sub)
             print(f"{'FAIL' if failures else 'ok'}: {len(failures)} failed")
             return 1 if failures else 0
-        for test in (test_landing, test_plan, test_approval, test_decomposition, test_maintainer):
+        for test in (test_landing, test_plan, test_approval, test_decomposition, test_band, test_maintainer):
             sub = tmp / test.__name__
             sub.mkdir()
             test(sub)

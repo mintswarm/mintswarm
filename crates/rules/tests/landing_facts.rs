@@ -970,12 +970,17 @@ fn unreadable_requested_reviewers_are_refused() {
 
 // --- the approval --------------------------------------------------------------------------------
 
-const ENVELOPE: &str = "```json\n{\"confidence\": 88, \"band\": \"likely-safe\", \"hard_triggers\": [], \
+/// The assessment's envelope, a JSON object in its frontmatter.
+const ENVELOPE: &str = "{\"confidence\": 88, \"band\": \"likely-safe\", \"hard_triggers\": [], \
                         \"reason\": \"y\", \"doubts\": [{\"statement\": \"s\", \"consequence\": \"c\", \
-                        \"resolution\": \"r\"}]}\n```\n";
+                        \"resolution\": \"r\"}]}";
 
 fn assessment() -> Vec<u8> {
-    format!("# Assessment: x\n\n88 confidence: y\n\n## Envelope\n\n{ENVELOPE}").into_bytes()
+    format!(
+        "---\nstatus: complete\nartefact: assessment\nquestions: []\nreason: \"\"\n\
+         envelope: {ENVELOPE}\n---\n# Assessment: x\n\nThe judgement.\n"
+    )
+    .into_bytes()
 }
 
 #[test]
@@ -1041,11 +1046,12 @@ fn an_approval_with_decision_kickoff_floor_and_assessment() {
 }
 
 #[test]
-fn an_assessment_with_two_envelopes_has_null_confidence_and_band() {
+fn an_assessment_with_a_fenced_envelope_has_null_confidence_and_band() {
     let mut case = Case::new();
     case.args = args(&[], &["--assessment", "/tmp/a.md"]).unwrap();
-    case.assessment =
-        Some(format!("# Assessment: x\n\n88 confidence: y\n\n{ENVELOPE}\n{ENVELOPE}").into_bytes());
+    case.assessment = Some(
+        format!("# Assessment: x\n\n88 confidence: y\n\n```json\n{ENVELOPE}\n```\n").into_bytes(),
+    );
     let facts = case.facts();
     let assessed = facts.approval.assessment.unwrap();
     assert_eq!((assessed.confidence, assessed.band), (None, None));
