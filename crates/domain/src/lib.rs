@@ -7,6 +7,7 @@ pub mod auth;
 pub mod codeowners;
 pub mod cost;
 pub mod ctrf;
+pub mod decomposition;
 pub mod digest;
 pub mod facts;
 pub mod field;
@@ -41,6 +42,7 @@ pub mod vcs;
 pub mod work;
 
 pub use artefact::ArtefactKind;
+pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
 pub use frontmatter::{Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_kind};
 pub use question::{
     Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
