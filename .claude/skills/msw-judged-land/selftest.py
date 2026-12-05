@@ -871,7 +871,7 @@ msw_keeper() {
 msw_mint() { msw_token=stub-token; }
 # msw_stub_save [--text] --round N INPUT OUTPUT: tool save-output. With --text, INPUT without its
 # fence lines; a transcript (first byte `{`) as a fixed document; anything else refused, as the
-# tool refuses it. A record goes beside OUTPUT.
+# tool refuses it. A record goes beside OUTPUT. $MSW_STUB_SAVE_FAIL, when set, is its exit code.
 msw_stub_save() {
     local text=0
     if [ "$1" = --text ]; then
@@ -879,6 +879,7 @@ msw_stub_save() {
         shift
     fi
     shift 2
+    [ -z "${MSW_STUB_SAVE_FAIL:-}" ] || return "$MSW_STUB_SAVE_FAIL"
     if [ "$text" = 1 ]; then
         sed '1d;$d' "$1" >"$2"
     elif [ "$(head -c1 "$1")" = "{" ]; then
@@ -889,7 +890,8 @@ msw_stub_save() {
     fi
     printf '{"outputs": [{"path": "%s"}]}\n' "$2" >"${2%.md}.result.json"
 }
-# msw_tool --head REF save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name;
+# msw_tool --head REF save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name,
+# then exits $MSW_STUB_JOB_INPUTS (0 when unset);
 # fact ARGS...: one JSON line in $MSW_STUB/facts.jsonl; the call numbered $MSW_STUB_FACT_FAIL exits
 # 2; with $MSW_STUB_REAL, request and decision run on that binary too.
 msw_tool() {
@@ -903,7 +905,7 @@ msw_tool() {
     fi
     if [ "${1:-}" = job-inputs ]; then
         msw_stub_log "job-inputs $(basename "$2")"
-        return
+        return "${MSW_STUB_JOB_INPUTS:-0}"
     fi
     [ "${1:-}" = fact ] || msw_fail "unstubbed msw_tool $*"
     shift
@@ -1036,6 +1038,24 @@ def test_save_output(tmp: Path):
     expected = "job-inputs analysis.result.json\n" + tail.format("")
     check("save-output analysis lays out a transcript's document with its record",
           done.returncode == 0 and log == expected, f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    crlf = (fronted + analysis("")).replace("\n", "\r\n")
+    document = tmp / "crlf.md"
+    document.write_bytes(crlf.encode())
+    done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp)
+    check("save-output saves a document with CRLF line endings through --text",
+          done.returncode == 0 and log == "job-inputs analysis.result.json\n" + tail.format(""),
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    document = write(tmp, "analysis.md", fronted + analysis(""))
+    done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp, MSW_STUB_SAVE_FAIL="2")
+    check("save-output fails with exit 2, not document-invalid, when the tool fails otherwise",
+          done.returncode == 2 and refused(done) is None and log == "",
+          f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    for status in ("1", "2"):
+        done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp, MSW_STUB_JOB_INPUTS=status)
+        check(f"save-output fails with exit 2 naming job-inputs on its exit {status}",
+              done.returncode == 2 and refused(done) is None and "job-inputs" in done.stderr
+              and log == "job-inputs analysis.result.json\n",
+              f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
     document = write(tmp, "bare.md", analysis("short title: Skill fixes"))
     done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp)
     check("save-output refuses a document without its frontmatter",

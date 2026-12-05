@@ -23,7 +23,8 @@ esac
 job="$(msw_job_dir "$issue" "$slug")"
 worktree="$(msw_worktree "$issue" "$slug")"
 msw_save_document "$document" "$job/outputs/$kind.md" "$round"
-(cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" job-inputs "$job/outputs/$kind.result.json")
+(cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" job-inputs "$job/outputs/$kind.result.json") ||
+    msw_fail "tool job-inputs could not lay out $job/outputs/$kind.md and its record in inputs/artefacts"
 msw_fetch
 
 case "$kind" in
