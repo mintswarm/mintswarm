@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::ItemKey;
-use mintswarm_domain::job::{AttemptOutcome, InteractionKind, Kind};
+use mintswarm_domain::job::{InteractionKind, Kind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{self, Candidate, StatsTable, capacity_key};
@@ -22,7 +22,9 @@ use mintswarm_proto::job::queue::{
     Expiry, Fenced, Holder, JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope,
     RetrySettings, Successors, TakeFilter, Taken,
 };
+use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 
@@ -205,13 +207,15 @@ impl PgJobQueue {
 
     /// Succeeds once the database holds the queue's schema as the `20261203193607_plane`,
     /// `20261203193837_refused_jobs`, `20261203221632_runner_registry`, `20261203231555_pins`,
-    /// `20261204014144_runner_service`, `20261204153634_field_maps` and
-    /// `20261205014607_job_v1_names` migrations create it: the plane-wide jobs' `jobs_scope`
-    /// constraint, the GitHub status and job log tables, the `evaluate` and `sweep_commit`
-    /// service kinds, the runners' `mode` column, `jobs.refused_at`, the registration tokens
-    /// table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
-    /// `field_maps` table and the jobs' statuses stored by their generated `job/v1` names. Fails
-    /// with [`PgJobQueueError::NotMigrated`] before that.
+    /// `20261204014144_runner_service`, `20261204153634_field_maps`,
+    /// `20261205014607_job_v1_names` and `20261205103737_attempt_outcome_names` migrations create
+    /// it: the plane-wide jobs' `jobs_scope` constraint, the GitHub status and job log tables, the
+    /// `evaluate` and `sweep_commit` service kinds, the runners' `mode` column, `jobs.refused_at`,
+    /// the registration tokens table, the pins' `job_config` table, `runners.revoked_at`, the
+    /// records table, the `field_maps` table, the jobs' statuses stored by their generated
+    /// `job/v1` names, and the migrations ledger's row of
+    /// `20261205103737_attempt_outcome_names`, which changes data only. Fails with
+    /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.
     pub async fn schema_ready(&self) -> Result<(), PgJobQueueError> {
         let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
         let row = object.query_one(sql::SCHEMA_READY, &[]).await.map_err(pg)?;
@@ -841,7 +845,9 @@ async fn assign_in(tx: &LockedTx, params: &AssignParams) -> Result<Assigned, PgJ
         })
         .collect::<Result<BTreeMap<_, _>, PgJobQueueError>>()?;
     let names: Vec<String> = runners.iter().map(|r| r.runner.0.clone()).collect();
-    let outcomes: Vec<&str> = AttemptOutcome::ALL.iter().map(|o| o.as_str()).collect();
+    let outcomes: Vec<&str> = specified::<AttemptOutcomeKind>()
+        .map(|o| o.as_str_name())
+        .collect();
     let stats: StatsTable = tx
         .query(sql::RUNNER_STATS, &[&names, &outcomes])
         .await?

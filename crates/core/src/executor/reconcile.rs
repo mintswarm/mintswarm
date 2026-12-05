@@ -12,8 +12,8 @@
 //!    then its blockers and its parent, and the parent's state when the DAG has no row for it.
 //!    An issue the tracker does not find is `gone`. For a number in another repository, which
 //!    the project's tracker cannot read, the state comes from the blockers read of the
-//!    lowest-keyed row it blocks. A rate limit fails the attempt as `throttled`, with the host's
-//!    wait; any other error fails it.
+//!    lowest-keyed row it blocks. A rate limit fails the attempt as
+//!    `ATTEMPT_OUTCOME_KIND_THROTTLED`, with the host's wait; any other error fails it.
 //! 3. **Write, under the lock.** One `LockedTx` of the job queue: it re-reads the row and its
 //!    parent, resolves the owner (D5), judges trust, applies [`diff`], writes the row, its edges
 //!    and stubs and its bookkeeping, refreshes the stubs in other repositories the blockers read
@@ -35,7 +35,7 @@ use mintswarm_domain::item_dag::{
     self, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemState, Observed, ObservedIssue,
     ReplanCause, RowWrite, Surface, diff,
 };
-use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
+use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::tracker::{
     Collaborators, Dependency, Direction, Issue, Issues, Links, Login, ParentIssue,
@@ -44,6 +44,7 @@ use mintswarm_proto::job::queue::{
     AttemptFailure, Job, JobScope, NewJob, NewJobScope, ServiceScope,
 };
 use mintswarm_proto::job::v1::Executor;
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use mintswarm_proto::watch::v1::ActorClass;
 use mintswarm_rules::approver::item_owner;
 use serde_json::{Value, json};
@@ -224,7 +225,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             // Transient: the trust loop retries the load at least this often, so the attempts
             // outlast a lagging load.
             return Err(AttemptFailure {
-                outcome: AttemptOutcome::Failed,
+                outcome: AttemptOutcomeKind::Failed,
                 retry_after: Some(TRANSIENT_RETRY_MIN),
                 class: RetryClass::Retryable,
             });
@@ -725,12 +726,12 @@ fn issue_state(issue: &Issue) -> ItemState {
     ItemState::from_open(issue.state.eq_ignore_ascii_case("open"))
 }
 
-/// A tracker error as the attempt's failure: `throttled` with the host's wait for a rate limit,
-/// and `failed` otherwise.
+/// A tracker error as the attempt's failure: `ATTEMPT_OUTCOME_KIND_THROTTLED` with the host's
+/// wait for a rate limit, and `ATTEMPT_OUTCOME_KIND_FAILED` otherwise.
 fn failure(error: &impl ReadFailure) -> AttemptFailure {
     match error.read_failure() {
         ReadFailureKind::RateLimited { retry_after } => AttemptFailure {
-            outcome: AttemptOutcome::Throttled,
+            outcome: AttemptOutcomeKind::Throttled,
             retry_after,
             class: RetryClass::Retryable,
         },
@@ -792,7 +793,7 @@ mod tests {
             }
         }
         let failed = failure(&Limited);
-        assert_eq!(failed.outcome, AttemptOutcome::Throttled);
+        assert_eq!(failed.outcome, AttemptOutcomeKind::Throttled);
         assert_eq!(failed.retry_after, Some(Duration::from_secs(120)));
     }
 }

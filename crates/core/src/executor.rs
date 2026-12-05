@@ -39,7 +39,7 @@
 //!   exhausted job, and, at once, at start.
 //!
 //! Dropping the [`PlaneExecutor`] aborts every task, handlers included; an aborted job's lease
-//! lapses and the expiry pass of any instance takes it back as `lost`.
+//! lapses and the expiry pass of any instance takes it back as `ATTEMPT_OUTCOME_KIND_LOST`.
 
 pub mod github_status;
 pub mod listen;
@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mintswarm_domain::ids::JobId;
-use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
+use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::queue::{
@@ -63,6 +63,7 @@ use mintswarm_proto::job::queue::{
     RetrySettings, Successors, TakeFilter,
 };
 use mintswarm_proto::job::v1::Executor;
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
@@ -282,7 +283,7 @@ pub enum ExecutorReport<'a> {
         /// The job.
         job: &'a JobId,
         /// The outcome it failed with.
-        outcome: AttemptOutcome,
+        outcome: AttemptOutcomeKind,
         /// What follows.
         decision: RetryDecision,
     },
@@ -602,7 +603,7 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                 .queue
                 .complete(
                     fence,
-                    LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+                    LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                     done.usage,
                     done.successors,
                 )

@@ -17,10 +17,11 @@ use std::future::Future;
 use std::time::{Duration, SystemTime};
 
 use crate::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use crate::runner::v1::AttemptOutcomeKind;
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
-use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
+use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use serde_json::Value;
@@ -133,7 +134,7 @@ pub struct Job {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttemptFailure {
     /// The outcome the attempt is logged with.
-    pub outcome: AttemptOutcome,
+    pub outcome: AttemptOutcomeKind,
     /// The host's wait; a retry waits at least this long.
     pub retry_after: Option<Duration>,
     /// Whether the job may be retried; [`RetryClass::Never`] refuses it.
@@ -141,10 +142,10 @@ pub struct AttemptFailure {
 }
 
 impl AttemptFailure {
-    /// A plain failure: [`AttemptOutcome::Failed`] with no host wait, retryable.
+    /// A plain failure: [`AttemptOutcomeKind::Failed`] with no host wait, retryable.
     pub const fn failed() -> Self {
         Self {
-            outcome: AttemptOutcome::Failed,
+            outcome: AttemptOutcomeKind::Failed,
             retry_after: None,
             class: RetryClass::Retryable,
         }
@@ -152,7 +153,7 @@ impl AttemptFailure {
 
     /// A never-retry failure logged with `outcome`: it refuses the job, whatever the retries
     /// left.
-    pub const fn refused(outcome: AttemptOutcome) -> Self {
+    pub const fn refused(outcome: AttemptOutcomeKind) -> Self {
         Self {
             outcome,
             retry_after: None,
@@ -171,9 +172,9 @@ impl AttemptFailure {
     }
 }
 
-impl From<AttemptOutcome> for AttemptFailure {
+impl From<AttemptOutcomeKind> for AttemptFailure {
     /// `outcome` with no host wait, retryable.
-    fn from(outcome: AttemptOutcome) -> Self {
+    fn from(outcome: AttemptOutcomeKind) -> Self {
         Self {
             outcome,
             retry_after: None,
@@ -378,7 +379,7 @@ impl Job {
     ///
     /// A `leased` job whose lease expired by `now` becomes `open`: its lease is cleared, its
     /// last executor kept, `open_since` set to `now` and its epoch left as it is. The lost attempt
-    /// counts against `attempts`, as [`AttemptOutcome::Lost`] does, so a job re-opened this way
+    /// counts against `attempts`, as [`AttemptOutcomeKind::Lost`] does, so a job re-opened this way
     /// may be exhausted and not ready: [`Expiry::Exhausted`] tells the caller to raise its
     /// escalation, as [`RetryDecision::Escalate`] does after [`Job::fail`].
     pub fn expire(&mut self, retries: Retries, now: SystemTime) -> Option<Expiry> {
@@ -410,9 +411,9 @@ impl Job {
     /// Records `failure` of the leased job and applies [`AttemptFailure::decide`] under
     /// `retries`, waiting at least the failure's host `retry_after` before a retry.
     ///
-    /// Every failure of a job counts as an attempt, [`AttemptOutcome::Throttled`] included, as
+    /// Every failure of a job counts as an attempt, [`AttemptOutcomeKind::Throttled`] included, as
     /// design §5.4 sets ("tracker errors fail the attempt under `pipeline.retries`").
-    /// [`AttemptOutcome::counts_as_attempt`] is the stage table's rule, not the queue's.
+    /// [`AttemptOutcomeKind::counts_as_attempt`] is the stage table's rule, not the queue's.
     /// `attempts` grows by one, the job becomes `failed` and its lease is cleared; the job stays
     /// and keeps blocking. On [`RetryDecision::Retry`], `not_before` moves to `now` plus the
     /// larger of the backoff and `retry_after`. On [`RetryDecision::Escalate`], `not_before` is
@@ -638,7 +639,7 @@ pub enum Fenced<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoggedOutcome {
     /// One of the attempt outcomes.
-    Attempt(AttemptOutcome),
+    Attempt(AttemptOutcomeKind),
     /// The job was suspended and its lease released.
     Suspended,
     /// The runner assignment went stale and moved to another runner.
@@ -652,16 +653,32 @@ pub enum LoggedOutcome {
 }
 
 impl LoggedOutcome {
-    /// The outcome's stable snake_case name.
-    pub const fn as_str(self) -> &'static str {
+    /// The outcome's stored name: an attempt outcome's generated `ATTEMPT_OUTCOME_KIND_*` name,
+    /// or the log's own snake_case name.
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::Attempt(outcome) => outcome.as_str(),
+            Self::Attempt(outcome) => outcome.as_str_name(),
             Self::Suspended => "suspended",
             Self::Reassigned => "reassigned",
             Self::Dropped => "dropped",
             Self::Rejected => "rejected",
             Self::Unread => "unread",
         }
+    }
+
+    /// Reads a stored name back, as [`LoggedOutcome::as_str`] writes it: an attempt outcome's
+    /// generated name, or one of the log's own names. `None` for any other text.
+    pub fn from_str_name(name: &str) -> Option<Self> {
+        AttemptOutcomeKind::from_str_name(name)
+            .map(Self::Attempt)
+            .or(match name {
+                "suspended" => Some(Self::Suspended),
+                "reassigned" => Some(Self::Reassigned),
+                "dropped" => Some(Self::Dropped),
+                "rejected" => Some(Self::Rejected),
+                "unread" => Some(Self::Unread),
+                _ => None,
+            })
     }
 }
 
@@ -859,7 +876,7 @@ pub trait JobQueue: Send + Sync {
 
     /// Fails the fenced attempt under [`Job::fail_after`] with `retries` and the failure, and
     /// logs it with the failure's outcome and `usage` in the same transaction. A bare
-    /// [`AttemptOutcome`] is a retryable failure with no host wait. A [`RetryClass::Never`]
+    /// [`AttemptOutcomeKind`] is a retryable failure with no host wait. A [`RetryClass::Never`]
     /// failure gives [`RetryDecision::Refuse`] and stores the job's `refused_at`, whatever
     /// `retries` gives.
     fn fail(

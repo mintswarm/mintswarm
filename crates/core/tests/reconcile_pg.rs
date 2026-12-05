@@ -29,7 +29,7 @@ use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
 use mintswarm_domain::item_dag::{
     Depth, ItemKey, ItemState, ReplanCause, Surface, reconcile_key, reconcile_payload,
 };
-use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
+use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::tracker::{
     Dependency, Direction, Issue, IssueType, Kinds, Link, LinkKind, Login,
 };
@@ -38,6 +38,7 @@ use mintswarm_proto::job::queue::{
     RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::v1::{Executor, WorkItemKind};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -274,7 +275,7 @@ impl Fixture {
         self.queue
             .complete(
                 fence,
-                LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+                LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                 done.usage,
                 done.successors,
             )
@@ -548,7 +549,7 @@ async fn unloaded_settings_fail_transient_and_change_nothing() {
         .add_issue(issue(1, &[], Some(IssueType::Implementation), "alice"));
     let handler = fx.handler_with(&fx.tracker, ProjectAdmission::default());
     let failure = fx.run_with(&handler, &key(1)).await.unwrap_err();
-    assert_eq!(failure.outcome, AttemptOutcome::Failed);
+    assert_eq!(failure.outcome, AttemptOutcomeKind::Failed);
     assert_eq!(failure.retry_after, Some(TRANSIENT_RETRY_MIN));
     assert_eq!(fx.tracker.issue_reads(), reads);
     let after = fx.row(&key(1)).await.unwrap();
@@ -564,7 +565,7 @@ async fn rate_limited_read_fails_throttled_with_retry_after() {
     fx.tracker
         .rate_limited(&IssueNumber(1), Duration::from_secs(120));
     let failure = fx.run(1).await.unwrap_err();
-    assert_eq!(failure.outcome, AttemptOutcome::Throttled);
+    assert_eq!(failure.outcome, AttemptOutcomeKind::Throttled);
     assert_eq!(failure.retry_after, Some(Duration::from_secs(120)));
     assert_eq!(fx.count("item_dag_nodes").await, 0);
     assert_eq!(fx.count("jobs").await, 0);
@@ -836,7 +837,7 @@ async fn failure_before_commit_leaves_dag_and_queue_unchanged() {
         .await
         .unwrap();
     let failure = fx.run(1).await.unwrap_err();
-    assert_eq!(failure.outcome, AttemptOutcome::Failed);
+    assert_eq!(failure.outcome, AttemptOutcomeKind::Failed);
     assert_eq!(fx.count("item_dag_nodes").await, 0);
     assert_eq!(fx.count("item_dag_edges").await, 0);
     assert!(fx.replans().await.is_empty());
@@ -855,7 +856,7 @@ async fn failure_before_commit_leaves_dag_and_queue_unchanged() {
         }],
     );
     let failure = fx.run(1).await.unwrap_err();
-    assert_eq!(failure.outcome, AttemptOutcome::Failed);
+    assert_eq!(failure.outcome, AttemptOutcomeKind::Failed);
     assert_eq!(fx.snapshot().await, before);
     assert!(fx.replans().await.is_empty());
 }

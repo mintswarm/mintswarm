@@ -25,10 +25,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
-use mintswarm_domain::job::AttemptOutcome;
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_proto::job::queue::{AttemptFailure, Job, JobScope};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
 use super::{Done, HandlerFuture, PlaneJobHandler};
@@ -198,7 +198,7 @@ pub fn failure(error: &PinError) -> AttemptFailure {
         Some(PENDING_RETRY)
     };
     AttemptFailure {
-        outcome: AttemptOutcome::Failed,
+        outcome: AttemptOutcomeKind::Failed,
         retry_after,
         class: RetryClass::Retryable,
     }

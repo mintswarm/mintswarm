@@ -15,7 +15,7 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
-use mintswarm_domain::job::{AttemptOutcome, InteractionKind, JobKind, Kind};
+use mintswarm_domain::job::{InteractionKind, JobKind, Kind};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::queue::{
     AssignSettings, AttemptFailure, Carry, Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder,
@@ -24,6 +24,7 @@ use mintswarm_proto::job::queue::{
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::{Client, NoTls};
@@ -277,7 +278,7 @@ async fn complete_swaps_the_job_for_its_successors() {
     let accepted = queue
         .complete(
             taken[0].fence.clone(),
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
                 jobs: vec![plane_job(1, JobKind::Gates)],
@@ -323,7 +324,7 @@ async fn complete_swaps_the_job_for_its_successors() {
     let accepted = queue
         .complete(
             taken[0].fence.clone(),
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
         )
@@ -350,7 +351,7 @@ async fn complete_with_a_cycle_in_its_successors_changes_nothing() {
     let refused = queue
         .complete(
             taken[0].fence.clone(),
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
                 jobs: vec![plane_job(1, JobKind::Gates), plane_job(1, JobKind::Push)],
@@ -399,7 +400,7 @@ async fn failed_and_cancelled_blockers_keep_blocking() {
     let decision = queue
         .fail(
             taken[0].fence.clone(),
-            AttemptOutcome::Failed,
+            AttemptOutcomeKind::Failed,
             Value::Null,
             Retries {
                 max_attempts: 3,
@@ -606,7 +607,7 @@ async fn last_job_takes_its_work_item() {
     queue
         .complete(
             taken.fence,
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
         )
@@ -682,7 +683,7 @@ async fn complete_rolls_back_as_one_transaction() {
     let failed = queue
         .complete(
             taken.fence.clone(),
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
                 jobs: vec![plane_job(3, JobKind::Prepare)],
@@ -759,7 +760,7 @@ async fn each_ended_attempt_logs_one_row() {
     queue
         .complete(
             completed.fence.clone(),
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             json!({"tokens": 1}),
             Successors::default(),
         )
@@ -768,7 +769,7 @@ async fn each_ended_attempt_logs_one_row() {
     queue
         .fail(
             failed.fence.clone(),
-            AttemptOutcome::TimedOut,
+            AttemptOutcomeKind::TimedOut,
             Value::Null,
             RETRIES,
         )
@@ -781,7 +782,7 @@ async fn each_ended_attempt_logs_one_row() {
         queue
             .complete(
                 completed.fence.clone(),
-                LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+                LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                 Value::Null,
                 Successors::default(),
             )
@@ -791,9 +792,9 @@ async fn each_ended_attempt_logs_one_row() {
     );
 
     for (index, (taken, outcome)) in [
-        (&completed, "succeeded"),
-        (&failed, "timed_out"),
-        (&expired, "lost"),
+        (&completed, "ATTEMPT_OUTCOME_KIND_SUCCEEDED"),
+        (&failed, "ATTEMPT_OUTCOME_KIND_TIMED_OUT"),
+        (&expired, "ATTEMPT_OUTCOME_KIND_LOST"),
     ]
     .into_iter()
     .enumerate()
@@ -840,7 +841,12 @@ async fn stamps_come_from_the_plane_clock() {
     assert_eq!(expires.duration_since(granted).unwrap(), lease);
 
     queue
-        .fail(taken.fence, AttemptOutcome::Failed, Value::Null, RETRIES)
+        .fail(
+            taken.fence,
+            AttemptOutcomeKind::Failed,
+            Value::Null,
+            RETRIES,
+        )
         .await
         .unwrap();
     let row = admin
@@ -1185,7 +1191,7 @@ async fn coalesce_onto_a_leased_job_sets_rerun_and_completion_reopens_it_once() 
     assert_eq!(rerun, Coalesced::Rerun(id.clone()));
     assert_eq!(payload(&admin, &id).await, (json!({"a": 1, "b": 2}), true));
 
-    let done = LoggedOutcome::Attempt(AttemptOutcome::Succeeded);
+    let done = LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded);
     let first = queue
         .complete(taken.fence, done, Value::Null, Successors::default())
         .await
@@ -1218,7 +1224,12 @@ async fn coalesce_merges_into_a_failed_job_and_leaves_a_cancelled_one() {
         .clone();
     let taken = take(&queue, 1, LEASE).await.remove(0);
     queue
-        .fail(taken.fence, AttemptOutcome::TimedOut, Value::Null, RETRIES)
+        .fail(
+            taken.fence,
+            AttemptOutcomeKind::TimedOut,
+            Value::Null,
+            RETRIES,
+        )
         .await
         .unwrap();
     let merged = queue
@@ -1281,7 +1292,12 @@ async fn repeat_after_reopens_the_job_with_a_delayed_not_before() {
     // One counted failure first, so that the repeat has a count to reset.
     let failed = take(&queue, 1, LEASE).await.remove(0);
     queue
-        .fail(failed.fence, AttemptOutcome::Failed, Value::Null, RETRIES)
+        .fail(
+            failed.fence,
+            AttemptOutcomeKind::Failed,
+            Value::Null,
+            RETRIES,
+        )
         .await
         .unwrap();
     admin
@@ -1298,7 +1314,7 @@ async fn repeat_after_reopens_the_job_with_a_delayed_not_before() {
     queue
         .complete(
             taken.fence,
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
                 repeat_after: Some(repeat),
@@ -1358,7 +1374,7 @@ async fn repeat_exhausted_reopens_only_an_exhausted_failure() {
 
     let taken = take(&queue, 1, LEASE).await.remove(0);
     queue
-        .fail(taken.fence, AttemptOutcome::Failed, Value::Null, twice)
+        .fail(taken.fence, AttemptOutcomeKind::Failed, Value::Null, twice)
         .await
         .unwrap();
     assert_eq!(status(&admin, &id).await, JobStatus::Failed.as_str_name());
@@ -1377,7 +1393,7 @@ async fn repeat_exhausted_reopens_only_an_exhausted_failure() {
         .unwrap();
     let taken = take(&queue, 1, LEASE).await.remove(0);
     let decision = queue
-        .fail(taken.fence, AttemptOutcome::Failed, Value::Null, twice)
+        .fail(taken.fence, AttemptOutcomeKind::Failed, Value::Null, twice)
         .await
         .unwrap();
     assert_eq!(decision, Fenced::Accepted(RetryDecision::Escalate));
@@ -1535,7 +1551,7 @@ async fn a_plane_wide_job_has_no_project_and_logs_its_attempt_without_one() {
     queue
         .complete(
             taken.fence,
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
         )
@@ -1552,7 +1568,7 @@ async fn a_plane_wide_job_has_no_project_and_logs_its_attempt_without_one() {
     assert_eq!(row.get::<_, Option<String>>(0), None);
     assert_eq!(row.get::<_, Option<i64>>(1), None);
     assert_eq!(row.get::<_, String>(2), "prune_attempts");
-    assert_eq!(row.get::<_, String>(3), "succeeded");
+    assert_eq!(row.get::<_, String>(3), "ATTEMPT_OUTCOME_KIND_SUCCEEDED");
 
     let in_item = NewJob {
         scope: plane_job(1, JobKind::Evaluate).scope,
@@ -1718,7 +1734,12 @@ async fn coalesce_pulls_an_open_holder_forward_and_leaves_an_earlier_one_and_a_f
         .map(|at| taken.swap_remove(at))
         .expect("the failed holder is taken");
     queue
-        .fail(taken.fence, AttemptOutcome::TimedOut, Value::Null, RETRIES)
+        .fail(
+            taken.fence,
+            AttemptOutcomeKind::TimedOut,
+            Value::Null,
+            RETRIES,
+        )
         .await
         .unwrap();
     let backoff = not_before(&admin, &failed).await;
@@ -1761,7 +1782,7 @@ async fn a_carried_rerun_keeps_the_base_and_the_new_keys() {
     queue
         .complete(
             taken.fence,
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
                 carry: Some(Carry {
@@ -1801,7 +1822,7 @@ async fn a_carried_repeat_with_no_change_leaves_exactly_the_base() {
     queue
         .complete(
             taken.fence,
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
                 repeat_after: Some(Duration::from_secs(60)),
@@ -1828,7 +1849,7 @@ async fn a_carried_repeat_with_no_change_leaves_exactly_the_base() {
     queue
         .complete(
             taken.fence,
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
                 repeat_after: Some(Duration::from_secs(60)),
@@ -1872,7 +1893,7 @@ async fn a_carried_repeat_keeps_a_key_changed_during_the_attempt() {
     queue
         .complete(
             taken.fence,
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors {
                 repeat_after: Some(Duration::from_secs(3600)),
@@ -1948,7 +1969,7 @@ async fn a_live_edge_end_on_a_deleted_job_is_skipped() {
     queue
         .complete(
             taken[0].fence.clone(),
-            LoggedOutcome::Attempt(AttemptOutcome::Succeeded),
+            LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
             Value::Null,
             Successors::default(),
         )
@@ -2004,7 +2025,7 @@ async fn repeat_exhausted_kind_reopens_every_exhausted_job_of_the_kind() {
     let sweep = take(&queue, 1, LEASE).await.remove(0);
     assert_eq!(sweep.job.id, other);
     queue
-        .fail(sweep.fence, AttemptOutcome::Failed, Value::Null, once)
+        .fail(sweep.fence, AttemptOutcomeKind::Failed, Value::Null, once)
         .await
         .unwrap();
     // 1 and 2 fail for good, 3 stays leased and 4 is cancelled after failing.
@@ -2012,7 +2033,7 @@ async fn repeat_exhausted_kind_reopens_every_exhausted_job_of_the_kind() {
         queue
             .fail(
                 taken.fence.clone(),
-                AttemptOutcome::Failed,
+                AttemptOutcomeKind::Failed,
                 Value::Null,
                 once,
             )
@@ -2078,6 +2099,41 @@ const JOB_V1_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261205014607_job_v1_names.up.sql");
 const JOB_V1_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261205014607_job_v1_names.down.sql");
+/// The migration that renames the stored attempt outcomes to their generated `runner/v1` names,
+/// by its file stem.
+const ATTEMPT_OUTCOME_NAMES: &str = "20261205103737_attempt_outcome_names";
+const ATTEMPT_OUTCOME_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261205103737_attempt_outcome_names.up.sql");
+const ATTEMPT_OUTCOME_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261205103737_attempt_outcome_names.down.sql"
+);
+
+/// The version of an embedded file: the leading 14 digits of its file name.
+fn version_of_file(path: &str) -> &str {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.get(..14)
+        .unwrap_or_else(|| panic!("{path} starts with a version"))
+}
+
+/// The embedded files of the migrations before the one with file stem `stem`.
+fn tree_before(stem: &str) -> Vec<(&'static str, &'static [u8])> {
+    let version = &stem[..14];
+    migrations::embedded()
+        .iter()
+        .copied()
+        .filter(|(path, _)| version_of_file(path) < version)
+        .collect()
+}
+
+/// The embedded files of the migrations up to and including the one with file stem `stem`.
+fn tree_through(stem: &str) -> Vec<(&'static str, &'static [u8])> {
+    let version = &stem[..14];
+    migrations::embedded()
+        .iter()
+        .copied()
+        .filter(|(path, _)| version_of_file(path) <= version)
+        .collect()
+}
 
 /// Runs migration text `sql` on `admin` in one transaction, in the `mintswarm` schema.
 async fn run_migration(admin: &Client, sql: &str, what: &str) {
@@ -2147,6 +2203,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        ATTEMPT_OUTCOME_DOWN,
+        "the attempt outcome names' down migration",
+    )
+    .await;
     run_migration(&admin, JOB_V1_DOWN, "the job/v1 names' down migration").await;
     run_migration(&admin, FIELD_MAPS_DOWN, "the field maps' down migration").await;
     run_migration(&admin, SERVICE_DOWN, "the runner service's down migration").await;
@@ -2178,6 +2240,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     run_migration(&admin, SERVICE_UP, "the runner service's up migration").await;
     run_migration(&admin, FIELD_MAPS_UP, "the field maps' up migration").await;
     run_migration(&admin, JOB_V1_UP, "the job/v1 names' up migration").await;
+    run_migration(
+        &admin,
+        ATTEMPT_OUTCOME_UP,
+        "the attempt outcome names' up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -2238,14 +2306,7 @@ async fn attempt_executors(admin: &Client) -> Vec<String> {
 
 #[tokio::test]
 async fn old_job_names_migrate_to_the_generated_names() {
-    let is_job_v1 = |path: &str| path.contains(JOB_V1_NAMES);
-    let earlier: Vec<(&str, &[u8])> = migrations::embedded()
-        .iter()
-        .copied()
-        .filter(|(path, _)| !is_job_v1(path))
-        .collect();
-    assert_eq!(earlier.len() + 2, migrations::embedded().len());
-    let (db, _) = pg::migrated_database(&earlier)
+    let (db, _) = pg::migrated_database(&tree_before(JOB_V1_NAMES))
         .await
         .expect("the test database is migrated up to the job/v1 names");
     let admin = admin(&db).await;
@@ -2360,10 +2421,9 @@ async fn old_job_names_migrate_to_the_generated_names() {
         .expect("the attempt log is stored");
     let old = stored_names(&admin).await;
 
-    migrations::apply(db.config(), migrations::embedded())
+    migrations::apply(db.config(), &tree_through(JOB_V1_NAMES))
         .await
         .expect("the job/v1 names migration applies");
-    queue.schema_ready().await.expect("the schema is ready");
     let migrated = catalog(&admin).await;
     let renamed = stored_names(&admin).await;
     assert_eq!(renamed.len(), old.len());
@@ -2381,6 +2441,26 @@ async fn old_job_names_migrate_to_the_generated_names() {
         assert!(!after.ends_with("_UNSPECIFIED"), "{column} {key}");
     }
     assert_eq!(attempt_executors(&admin).await, ["plane:x", "r1"]);
+
+    let generated = stored_names(&admin).await;
+    run_migration(&admin, JOB_V1_DOWN, "the job/v1 names' down migration").await;
+    let reverted = stored_names(&admin).await;
+    assert_eq!(reverted.len(), generated.len());
+    for ((column, key, name), (_, _, back)) in generated.iter().zip(&reverted) {
+        assert_eq!(back, &old_name(name, prefix_of(column)), "{column} {key}");
+    }
+    assert_eq!(catalog(&admin).await, unmigrated);
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, JOB_V1_UP, "the job/v1 names' up migration").await;
+    assert_eq!(catalog(&admin).await, migrated);
+
+    migrations::apply(db.config(), migrations::embedded())
+        .await
+        .expect("the later migrations apply");
+    queue.schema_ready().await.expect("the schema is ready");
 
     let taken = take(&queue, 10, LEASE).await;
     assert_eq!(ids(&taken), [JobId(open.to_string())]);
@@ -2404,21 +2484,147 @@ async fn old_job_names_migrate_to_the_generated_names() {
             .collect::<Vec<_>>(),
         [JobId(failed.to_string())]
     );
+}
 
-    let generated = stored_names(&admin).await;
-    run_migration(&admin, JOB_V1_DOWN, "the job/v1 names' down migration").await;
-    let reverted = stored_names(&admin).await;
-    assert_eq!(reverted.len(), generated.len());
-    for ((column, key, name), (_, _, back)) in generated.iter().zip(&reverted) {
-        assert_eq!(back, &old_name(name, prefix_of(column)), "{column} {key}");
-    }
-    assert_eq!(catalog(&admin).await, unmigrated);
+/// The attempt log's outcomes by row id, in id order.
+async fn attempt_outcomes(admin: &Client) -> Vec<(i64, String)> {
+    admin
+        .query(
+            "SELECT id, outcome FROM mintswarm.job_attempts ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+#[tokio::test]
+async fn old_attempt_outcomes_migrate_to_the_generated_names() {
+    let (db, _) = pg::migrated_database(&tree_before(ATTEMPT_OUTCOME_NAMES))
+        .await
+        .expect("the test database is migrated up to the attempt outcome names");
+    let admin = admin(&db).await;
+    let queue = PgJobQueue::new(pool_on(&db));
     assert!(matches!(
         queue.schema_ready().await,
         Err(PgJobQueueError::NotMigrated)
     ));
-    run_migration(&admin, JOB_V1_UP, "the job/v1 names' up migration").await;
-    assert_eq!(catalog(&admin).await, migrated);
+
+    let own = [
+        LoggedOutcome::Suspended,
+        LoggedOutcome::Reassigned,
+        LoggedOutcome::Dropped,
+        LoggedOutcome::Rejected,
+        LoggedOutcome::Unread,
+    ];
+    let mut expected = Vec::new();
+    for kind in specified::<AttemptOutcomeKind>() {
+        let old = old_name(kind.as_str_name(), "ATTEMPT_OUTCOME_KIND_");
+        expected.push((old, LoggedOutcome::Attempt(kind)));
+    }
+    for outcome in own {
+        expected.push((outcome.as_str().to_owned(), outcome));
+    }
+    for (index, (old, _)) in expected.iter().enumerate() {
+        let attempt = format!("a{index}");
+        admin
+            .execute(
+                "INSERT INTO mintswarm.job_attempts (job_id, project_id, issue, kind, attempt, \
+                 lease_epoch, executor, started_at, ended_at, outcome) \
+                 VALUES (1, 'p', 1, 'implement', $1, 1, 'r1', now(), now(), $2)",
+                &[&attempt, old],
+            )
+            .await
+            .expect("an old outcome is stored");
+    }
+    let seeded = attempt_outcomes(&admin).await;
+    assert_eq!(seeded.len(), expected.len());
+
+    migrations::apply(db.config(), &tree_through(ATTEMPT_OUTCOME_NAMES))
+        .await
+        .expect("the attempt outcome names migration applies");
+    let migrated = attempt_outcomes(&admin).await;
+    assert_eq!(migrated.len(), expected.len());
+    for ((id, stored), (old, outcome)) in migrated.iter().zip(&expected) {
+        assert_eq!(
+            LoggedOutcome::from_str_name(stored),
+            Some(*outcome),
+            "row {id}: {stored}"
+        );
+        match outcome {
+            LoggedOutcome::Attempt(_) => {
+                assert!(
+                    stored.starts_with("ATTEMPT_OUTCOME_KIND_"),
+                    "row {id}: {stored}"
+                );
+            }
+            _ => assert_eq!(stored, old, "row {id}"),
+        }
+    }
+
+    run_migration(
+        &admin,
+        ATTEMPT_OUTCOME_DOWN,
+        "the attempt outcome names' down migration",
+    )
+    .await;
+    assert_eq!(attempt_outcomes(&admin).await, seeded);
+    run_migration(
+        &admin,
+        ATTEMPT_OUTCOME_UP,
+        "the attempt outcome names' up migration",
+    )
+    .await;
+    assert_eq!(attempt_outcomes(&admin).await, migrated);
+
+    migrations::apply(db.config(), migrations::embedded())
+        .await
+        .expect("the later migrations apply");
+    queue.schema_ready().await.expect("the schema is ready");
+}
+
+#[tokio::test]
+async fn schema_ready_reads_the_ledger_row() {
+    let db = pg::database().await.expect("a test database");
+    let admin = admin(&db).await;
+    let queue = PgJobQueue::new(pool_on(&db));
+    admin
+        .batch_execute("CREATE SCHEMA mintswarm")
+        .await
+        .expect("the schema is created");
+    for (path, bytes) in migrations::embedded() {
+        if !path.ends_with(".up.sql") {
+            continue;
+        }
+        let sql = std::str::from_utf8(bytes).expect("a migration is text");
+        run_migration(&admin, sql, path).await;
+    }
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+
+    admin
+        .batch_execute(
+            "CREATE SCHEMA mintswarm_migrations; \
+             CREATE TABLE mintswarm_migrations.ledger (schema text, version text);",
+        )
+        .await
+        .expect("the ledger is created");
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+
+    admin
+        .execute(
+            "INSERT INTO mintswarm_migrations.ledger (schema, version) VALUES ('mintswarm', $1)",
+            &[&&ATTEMPT_OUTCOME_NAMES[..14]],
+        )
+        .await
+        .expect("the ledger row is stored");
     queue.schema_ready().await.expect("the schema is ready");
 }
 
@@ -2545,7 +2751,7 @@ async fn refuse_next(queue: &PgJobQueue, retries: Retries) -> JobId {
     let decision = queue
         .fail(
             taken.fence,
-            AttemptFailure::refused(AttemptOutcome::Failed),
+            AttemptFailure::refused(AttemptOutcomeKind::Failed),
             Value::Null,
             retries,
         )
@@ -2584,7 +2790,7 @@ async fn a_never_retry_failure_refuses_the_job_after_one_attempt() {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert_eq!(outcomes, [AttemptOutcome::Failed.as_str()]);
+    assert_eq!(outcomes, [AttemptOutcomeKind::Failed.as_str_name()]);
     let lease_holder: Option<String> = admin
         .query_one(
             "SELECT lease_holder FROM mintswarm.jobs WHERE id = $1",
@@ -2703,7 +2909,12 @@ async fn a_refused_job_is_never_reopened() {
     let control = take(&queue, 1, LEASE).await.remove(0);
     assert_eq!(control.job.id, jobs[2]);
     let decision = queue
-        .fail(control.fence, AttemptOutcome::Failed, Value::Null, twice)
+        .fail(
+            control.fence,
+            AttemptOutcomeKind::Failed,
+            Value::Null,
+            twice,
+        )
         .await
         .unwrap();
     assert_eq!(decision, Fenced::Accepted(RetryDecision::Escalate));
@@ -2788,7 +2999,12 @@ async fn the_refused_jobs_migration_reverts_and_applies_again() {
         .unwrap();
     let taken = take(&queue, 1, LEASE).await.remove(0);
     queue
-        .fail(taken.fence, AttemptOutcome::Failed, Value::Null, RETRIES)
+        .fail(
+            taken.fence,
+            AttemptOutcomeKind::Failed,
+            Value::Null,
+            RETRIES,
+        )
         .await
         .unwrap();
     let statuses = [

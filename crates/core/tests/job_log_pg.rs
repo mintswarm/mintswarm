@@ -733,7 +733,7 @@ async fn succeeded_folds(admin: &Client) -> i64 {
     scalar(
         admin,
         "SELECT count(*) FROM mintswarm.job_attempts \
-         WHERE kind = 'prune_job_log' AND outcome = 'succeeded'",
+         WHERE kind = 'prune_job_log' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
     )
     .await
 }

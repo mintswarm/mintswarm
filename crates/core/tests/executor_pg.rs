@@ -25,13 +25,14 @@ use mintswarm_core::plane;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
-use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
+use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::queue::{Retries, RetryClass};
 use mintswarm_proto::job::queue::{
     AttemptFailure, Holder, Job, JobQueue, JobScope, NewJob, NewJobScope, NewWorkItem,
     RetrySettings, ServiceScope, TakeFilter,
 };
 use mintswarm_proto::job::v1::{Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::json;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -230,7 +231,7 @@ async fn an_abandoned_lease_reopens_within_lease_plus_one_tick() {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert_eq!(outcomes, ["lost"]);
+    assert_eq!(outcomes, ["ATTEMPT_OUTCOME_KIND_LOST"]);
 }
 
 /// Records which jobs run, failing on any job entered while it already runs.
@@ -560,7 +561,7 @@ async fn prune_attempts_deletes_old_rows_and_requeues_itself() {
                   ended_at, outcome) \
                  VALUES (0, $1, 'effect', $2, 1, 'plane:x', \
                   now() - make_interval(secs => $3::bigint), \
-                  now() - make_interval(secs => $3::bigint), 'succeeded')",
+                  now() - make_interval(secs => $3::bigint), 'ATTEMPT_OUTCOME_KIND_SUCCEEDED')",
                 &[&PROJECT, &attempt, &(age as i64)],
             )
             .await
@@ -579,7 +580,7 @@ async fn prune_attempts_deletes_old_rows_and_requeues_itself() {
         scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'prune_attempts' AND outcome = 'succeeded'",
+             WHERE kind = 'prune_attempts' AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
             &[],
         )
         .await
@@ -647,7 +648,7 @@ impl PlaneJobHandler for ThrottledForAnHour {
     fn run(&self, _job: Job) -> HandlerFuture {
         Box::pin(async {
             Err(AttemptFailure {
-                outcome: AttemptOutcome::Throttled,
+                outcome: AttemptOutcomeKind::Throttled,
                 retry_after: Some(Duration::from_secs(3600)),
                 class: RetryClass::Retryable,
             })
@@ -698,7 +699,7 @@ async fn a_handler_wait_longer_than_the_backoff_sets_not_before() {
         &[&key(&id)],
     )
     .await;
-    assert_eq!(outcome, "throttled");
+    assert_eq!(outcome, "ATTEMPT_OUTCOME_KIND_THROTTLED");
 }
 
 /// The status, counted failures and `not_before` of the one `prune_attempts` job.
@@ -733,7 +734,7 @@ async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
         scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'prune_attempts' AND outcome = 'failed'",
+             WHERE kind = 'prune_attempts' AND outcome = 'ATTEMPT_OUTCOME_KIND_FAILED'",
             &[],
         )
         .await
@@ -830,7 +831,7 @@ async fn a_prune_job_exhausted_by_a_lost_lease_is_reopened_for_its_next_run() {
         let lost = scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE kind = 'prune_attempts' AND outcome = 'lost'",
+             WHERE kind = 'prune_attempts' AND outcome = 'ATTEMPT_OUTCOME_KIND_LOST'",
             &[],
         )
         .await;
@@ -1056,7 +1057,7 @@ async fn an_exhausted_job_of_a_reopened_kind_is_reopened_after_its_delay() {
         scalar::<i64>(
             &admin,
             "SELECT count(*) FROM mintswarm.job_attempts \
-             WHERE job_id = $1 AND outcome = 'succeeded'",
+             WHERE job_id = $1 AND outcome = 'ATTEMPT_OUTCOME_KIND_SUCCEEDED'",
             &[&key(&evaluate_id)],
         )
         .await
@@ -1089,7 +1090,7 @@ impl PlaneJobHandler for RefusesOrFails {
         );
         Box::pin(async move {
             Err(if refuse {
-                AttemptFailure::refused(AttemptOutcome::Failed)
+                AttemptFailure::refused(AttemptOutcomeKind::Failed)
             } else {
                 AttemptFailure::failed()
             })
@@ -1190,7 +1191,9 @@ async fn a_refused_job_of_a_reopened_kind_is_never_reopened() {
     let restarted = executor_with(&db, handlers, retries, TIMINGS);
     until(
         "the control's run after the re-opening at start",
-        async || attempts_logged(&admin, &control_id, Some("succeeded")).await == 1,
+        async || {
+            attempts_logged(&admin, &control_id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await == 1
+        },
     )
     .await;
     drop(restarted);
@@ -1202,7 +1205,7 @@ async fn a_refused_job_of_a_reopened_kind_is_never_reopened() {
     );
     assert!(refused(&admin, &refused_id).await);
     assert_eq!(
-        attempts_logged(&admin, &refused_id, Some("succeeded")).await,
+        attempts_logged(&admin, &refused_id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await,
         0
     );
 }

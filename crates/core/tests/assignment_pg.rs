@@ -19,7 +19,7 @@ use mintswarm_core::runner_link::{
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
+use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::plane::{
     AttemptPhase, Fence, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
     RunnerState, Work,
@@ -32,6 +32,7 @@ use mintswarm_proto::job::queue::{
     AssignSettings, JobQueue, MoveReason, NewJob, NewJobScope, NewWorkItem, RetrySettings,
 };
 use mintswarm_proto::job::v1::{Executor, JobStatus, WorkItemKind};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
 
@@ -1088,7 +1089,7 @@ async fn failed_job_keeps_its_assignment_after_backoff() {
     queue
         .fail(
             fence,
-            AttemptOutcome::Failed,
+            AttemptOutcomeKind::Failed,
             Value::Null,
             Retries::default(),
         )
