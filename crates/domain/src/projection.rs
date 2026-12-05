@@ -8,7 +8,7 @@
 //! `mintswarm_proto::job::projection`. `docs/architecture/job-queue.md`, "Issue state", describes
 //! the rules as a whole.
 
-use crate::job::named_enum;
+use crate::names::named_enum;
 
 named_enum! {
     /// A lifecycle state: one of the ten places in the factory's lifecycle a work item can be

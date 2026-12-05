@@ -1,6 +1,7 @@
 //! Rust code generated from the protos under `api/proto/`: the shared
 //! `Secret`, the runner protocol, the job vocabulary, the watch protocol and
-//! the authentication contract.
+//! the authentication contract; and the hand-written job rules in [`job`]: the
+//! pipeline table, its planner and its counters.
 //!
 //! It also generates the eight vendored OTLP packages under `api/proto/opentelemetry/`:
 //! `opentelemetry.proto.{common,resource,trace,logs,metrics}.v1` and
@@ -23,7 +24,8 @@
 pub use prost_reflect::prost_types;
 
 /// The `mintswarm.*` packages, mounted at their package path so the generated
-/// paths to the OTLP packages resolve; each is re-exported at the crate root.
+/// paths to the OTLP packages resolve; `job::v1` is re-exported from the
+/// hand-written [`job`] module, and the other packages at the crate root.
 mod mintswarm {
     /// The `mintswarm.common.v1` package.
     pub mod common {
@@ -413,15 +415,26 @@ fn element_path(
     None
 }
 
+pub mod link;
+
+pub use link::PlaneLink;
+
 pub mod otlp;
 
 pub mod schema;
 
-/// The protocol's conformance scenarios and the fake plane, an in-memory
-/// `RunnerService` on loopback that runner-side code is tested against.
+/// The protocol's conformance scenarios; the fake plane, an in-memory
+/// `RunnerService` on loopback that runner-side code is tested against; the
+/// fake runner, a scripted client that the plane's stream side is tested
+/// against; the scenario driver, which runs the scenarios fake against fake;
+/// and the conformance suite, which runs the scenarios' link-level cases
+/// against any [`PlaneLink`].
 #[cfg(feature = "fakes")]
 pub mod fakes {
+    pub mod conformance;
+    pub mod driver;
     pub mod plane;
+    pub mod runner;
     pub mod scenarios;
 }
 

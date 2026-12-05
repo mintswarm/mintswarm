@@ -4,17 +4,18 @@
 //! and a guard. Its [`Target`] and actions say what the planner plans next; the base rows were
 //! written in [`JobState`] and are re-keyed here, keeping their guards and actions.
 
-use super::{
-    AssignReason, EscalationCause, Event, Facts, GATE_ROUND_CAP, InteractionKind, JobCounters,
-    JobKind, Kind, Step, WorkItem, WorkItemKind, named_enum,
+use super::counters::{Facts, GATE_ROUND_CAP, JobCounters, WorkItem};
+use mintswarm_domain::job::{
+    AssignReason, EscalationCause, Event, InteractionKind, JobKind, Kind, Step, WorkItemKind,
 };
-use crate::queue::Retries;
-use crate::records::Mode;
+use mintswarm_domain::names::named_enum;
+use mintswarm_domain::queue::Retries;
+use mintswarm_domain::records::Mode;
 use std::fmt;
 use std::sync::LazyLock;
 
 #[cfg(doc)]
-use super::JobState;
+use mintswarm_domain::job::JobState;
 
 named_enum! {
     /// A named guard of a row; [`Guard::holds`] evaluates it on a [`GuardInput`].
@@ -1582,12 +1583,12 @@ fn build() -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::{Action, ActionClass, Guard, GuardInput, Row, Target, rows_for, table};
-    use crate::job::{
-        EscalationCause, Event, Facts, InteractionKind, ItemCounters, JobCounters, JobKind, Kind,
-        Step, WorkItem, WorkItemKind,
+    use crate::job::counters::{Facts, ItemCounters, JobCounters, WorkItem};
+    use mintswarm_domain::job::{
+        EscalationCause, Event, InteractionKind, JobKind, Kind, Step, WorkItemKind,
     };
-    use crate::queue::Retries;
-    use crate::records::Mode;
+    use mintswarm_domain::queue::Retries;
+    use mintswarm_domain::records::Mode;
 
     /// A small deterministic generator, so the overlap check samples the same inputs every run.
     struct XorShift(u64);

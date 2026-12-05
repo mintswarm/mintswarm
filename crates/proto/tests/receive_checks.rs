@@ -1236,6 +1236,61 @@ fn the_default_instance_of_every_checked_type_is_refused() {
     refuses::<GetBlobResponse>();
     refuses::<ConnectResponse>();
     refuses::<Assignment>();
+    refuses::<HelloAccepted>();
+    refuses::<HelloRejected>();
+    refuses::<Directive>();
+    refuses::<Credential>();
+}
+
+#[test]
+fn a_message_a_link_returns_is_checked_on_its_own() {
+    accepted(accepted_hello());
+    accepted(HelloRejected {
+        status: HelloRejectionStatus::UpgradeRequired.into(),
+        detail: String::new(),
+        min_protocol_minor: 2,
+        plane_version: String::new(),
+    });
+    directives().into_iter().for_each(accepted);
+    let Some(credential_response::Result::Credential(granted)) = credential().result else {
+        panic!("the credential is kept");
+    };
+    accepted(granted);
+
+    refused(
+        HelloAccepted::default().receive(),
+        "mintswarm.runner.v1.HelloAccepted",
+        "session_id",
+        Rule::EmptyId,
+    );
+    refused(
+        HelloRejected::default().receive(),
+        "mintswarm.runner.v1.HelloRejected",
+        "status",
+        Rule::Unspecified,
+    );
+    refused(
+        Directive::default().receive(),
+        "mintswarm.runner.v1.Directive",
+        "directive_id",
+        Rule::EmptyId,
+    );
+    refused(
+        Credential::default().receive(),
+        "mintswarm.runner.v1.Credential",
+        "token",
+        Rule::Missing,
+    );
+    refused(
+        HelloAccepted {
+            pending_directives: vec![Directive::default()],
+            ..accepted_hello()
+        }
+        .receive(),
+        "mintswarm.runner.v1.HelloAccepted",
+        "pending_directives[0].directive_id",
+        Rule::EmptyId,
+    );
 }
 
 #[test]

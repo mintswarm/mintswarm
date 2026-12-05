@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::field::{FieldMap, FieldRead, OptionSpec};
 use crate::ids::JobId;
-use crate::job::named_enum;
+use crate::names::named_enum;
 use crate::scale::{Scale, Size};
 
 named_enum! {

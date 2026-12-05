@@ -7,37 +7,52 @@ license.workspace = true
 publish = false
 
 [features]
-# The fakes of the protocol's services, such as the fake plane in `src/fakes/plane.rs`;
+# The fakes of the protocol's services, such as the fake plane in `src/fakes/plane.rs`
+# and the fake runner in `src/fakes/runner.rs`;
 # their dependencies stay out of a plain library build.
-fakes = ["dep:jsonwebtoken", "dep:sha2", "dep:tokio"]
+fakes = [
+    "dep:jsonwebtoken",
+    "dep:sha2",
+    "tokio/rt",
+    "tokio/net",
+    "tokio/time",
+    "tokio/macros",
+]
 # Exports test fixtures, such as the golden journal lines, to other crates' tests; see
 # `test_fixtures` in `src/lib.rs`.
 test-fixtures = []
 
 [dependencies]
 # `otlp` encodes and decodes `domain::facts::Fact`; the receive checks call
-# `BranchName::is_valid`, the branch-name rule; the hand-written `job` module builds
-# the queue model, the assigner rules and the kind projection on the domain's ids,
-# job vocabulary, plane types and retry rule; also serves `tests/job_v1.rs`,
+# `BranchName::is_valid`, the branch-name rule; the job modules `job::table`,
+# `job::planner` and `job::counters` use the job vocabulary, and `job::queue`,
+# `job::assignment` and `job::projection` build the queue model, the assigner rules
+# and the kind projection on the domain's ids, job vocabulary, plane types and retry
+# rule; also serves `tests/job_v1.rs`,
 # the temporary parity test against `domain::job`, and `tests/artefact_kind.rs`,
 # the drift test of the generated `ArtefactKind`.
 mintswarm-domain = { path = "../domain" }
 prost = { workspace = true }
 prost-reflect = { workspace = true, features = ["serde"] }
-# `derive` for the assigner rules' serialisable runner facts in `job::assignment`.
+# `derive` for the job modules' serialisable types, such as the runner facts in
+# `job::assignment`.
 serde = { workspace = true, features = ["derive"] }
 # For the generated JSON Schemas in `schema` and the OTLP/JSON lines of `otlp`;
 # `float_roundtrip` reads a 17-digit double back exactly.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
-# The fake plane, behind `fakes`: `jsonwebtoken` verifies the runner's EdDSA assertions,
-# `sha2` hashes the blobs it stores, and `tokio` binds its loopback listener, signals
-# its shutdown, and runs each `Connect` session as a task whose `select!` loop sleeps
-# until its next deadline.
+# `sync` only, for the `Notify` of `PlaneLink::directive_notify`. Behind `fakes`, the fakes
+# add `rt`, `net`, `time` and `macros`: the fake plane binds its loopback listener, signals
+# its shutdown, and runs each `Connect` session as a task whose `select!` loop sleeps until
+# its next deadline, and the fake runner runs its reader task.
+tokio = { workspace = true, features = ["sync"] }
+# Behind `fakes`: `jsonwebtoken` verifies the runner's EdDSA assertions in the fake plane
+# and signs them in the fake runner, and `sha2` hashes the blobs the fake plane and the
+# fake runner handle and the records and capability digests the conformance suite in
+# `src/fakes/conformance.rs` sends.
 jsonwebtoken = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true, features = ["rt", "net", "sync", "time", "macros"] }
 
 [dev-dependencies]
 # Builds this crate with `fakes` for its own tests and lints; a plain
@@ -51,7 +66,8 @@ mintswarm-domain = { path = "../domain", features = ["test-fixtures"] }
 # schemas against the domain `Frontmatter`.
 yaml-rust2 = { workspace = true }
 # The runtime of the fake plane's tests in `tests/fake_plane.rs`, whose stream tests
-# guard each read with a timeout.
+# guard each read with a timeout, and of the conformance suite's tests in
+# `tests/conformance.rs`.
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [build-dependencies]

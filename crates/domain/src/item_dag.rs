@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 
 use crate::ids::{IssueNumber, ProjectId};
 use crate::item_graph::{self, EdgeDelta, ItemRef};
-use crate::job::named_enum;
+use crate::names::named_enum;
 use crate::tracker::{Dependency, IssueType, Login};
 
 pub use crate::item_graph::{EdgeKind, ItemState};
