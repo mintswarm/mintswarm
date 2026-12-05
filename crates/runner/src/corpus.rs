@@ -8,13 +8,18 @@
 //! - [`apply`]: the changes a corpus source gives, each applied in one transaction with the
 //!   advance of `meta.seq` (§6.2, §7);
 //! - [`lexical`]: the FTS5 half of search (§6.5);
+//! - [`vectors`]: the sqlite-vec registration, the chunk vectors and the embeddings cache kept in
+//!   step with the chunks, and the KNN half of search (§6.2, §6.4, §6.5);
+//! - [`search`]: the two halves fused by reciprocal rank fusion (§6.5);
 //! - [`OWNED_ENTRIES`]: the top-level names the corpus may hold in a runner directory, which
 //!   [`crate::runner_dir::is_owned`] accepts. The runner store neither creates nor opens them.
 
 pub mod apply;
 pub mod embed;
 pub mod lexical;
+pub mod search;
 pub mod store;
+pub mod vectors;
 
 /// The corpus database, at the top of the runner directory.
 pub const CORPUS_FILE: &str = "corpus.sqlite";

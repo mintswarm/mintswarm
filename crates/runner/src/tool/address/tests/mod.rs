@@ -512,7 +512,7 @@ fn stub(dir: &Path, name: &str, marker: &Path) {
 /// `python3`, `python`, `yq` and `gh`; the round needs no other program. `bash` and `sh` are real
 /// because they start only the configured gate commands (run-gates) and format commands
 /// (`tool commit`), which the criterion leaves out. The child is a re-run of this test binary,
-/// since the workspace forbids the unsafe code `std::env::set_var` needs.
+/// since the workspace denies the unsafe code `std::env::set_var` needs.
 #[test]
 fn a_full_run_with_local_gates_runs_no_dogfood_script() {
     let dir = tempfile::TempDir::new().expect("a temporary directory");

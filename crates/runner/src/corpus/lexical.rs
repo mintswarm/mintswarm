@@ -47,6 +47,53 @@ pub struct LexicalHit {
     pub score: f64,
 }
 
+/// The table and columns the lexical query reads an item's tracker and number from.
+const CHUNK_COLUMNS: (&str, &str) = ("chunks.tracker_key", "chunks.number");
+
+/// The state, type and tracker clauses of `filters` on the columns prefixed by `qualifier`
+/// (`chunks.` or none), each starting with ` AND `, and their parameters in order. The lexical
+/// and the semantic query both take their filters from here, so they filter alike; a type
+/// filter never matches an item with no type, stored as NULL in `chunks` and `''` in vec0.
+pub(crate) fn filter_sql(filters: &Filters, qualifier: &str) -> (String, Vec<String>) {
+    let mut clause = String::new();
+    let mut params = Vec::new();
+    match filters.state {
+        StateFilter::Open => clause.push_str(&format!(" AND {qualifier}state = 'open'")),
+        StateFilter::Closed => {
+            clause.push_str(&format!(" AND {qualifier}state IN ('closed', 'merged')"));
+        }
+        StateFilter::All => {}
+    }
+    if !filters.types.is_empty() {
+        let placeholders = vec!["?"; filters.types.len()].join(", ");
+        clause.push_str(&format!(" AND {qualifier}type IN ({placeholders})"));
+        params.extend(filters.types.iter().map(|item_type| item_type.to_string()));
+    }
+    if let Some(tracker) = &filters.tracker {
+        clause.push_str(&format!(" AND {qualifier}tracker_key = ?"));
+        params.push(tracker.to_string());
+    }
+    (clause, params)
+}
+
+/// An item's tracker and number as stored, checked; `columns` names the two columns for
+/// [`CorpusError::Value`].
+pub(crate) fn item_key(
+    tracker_key: String,
+    number: i64,
+    columns: (&'static str, &'static str),
+) -> Result<(TrackerKey, IssueNumber), CorpusError> {
+    let tracker_key = TrackerKey::new(tracker_key).map_err(|err| CorpusError::Value {
+        column: columns.0,
+        value: err.key,
+    })?;
+    let number = u64::try_from(number).map_err(|_| CorpusError::Value {
+        column: columns.1,
+        value: number.to_string(),
+    })?;
+    Ok((tracker_key, IssueNumber(number)))
+}
+
 /// The FTS5 match expression of `query`: each whitespace-separated term in `"`, with inner `"`
 /// doubled, joined by ` OR `; `None` when the query has no terms. Quoting keeps FTS5's own
 /// syntax, such as `-`, `*`, `NEAR(` and `OR`, out of the expression.
@@ -73,21 +120,10 @@ pub fn lexical(
          FROM chunks_fts JOIN chunks ON chunks.chunk_id = chunks_fts.rowid \
          WHERE chunks_fts MATCH ?",
     );
+    let (clause, filter_params) = filter_sql(filters, "chunks.");
+    statement.push_str(&clause);
     let mut params = vec![expression];
-    match filters.state {
-        StateFilter::Open => statement.push_str(" AND chunks.state = 'open'"),
-        StateFilter::Closed => statement.push_str(" AND chunks.state IN ('closed', 'merged')"),
-        StateFilter::All => {}
-    }
-    if !filters.types.is_empty() {
-        let placeholders = vec!["?"; filters.types.len()].join(", ");
-        statement.push_str(&format!(" AND chunks.type IN ({placeholders})"));
-        params.extend(filters.types.iter().map(|item_type| item_type.to_string()));
-    }
-    if let Some(tracker) = &filters.tracker {
-        statement.push_str(" AND chunks.tracker_key = ?");
-        params.push(tracker.to_string());
-    }
+    params.extend(filter_params);
     statement.push_str(&format!(
         " ORDER BY bm25(chunks_fts), chunks.chunk_id LIMIT {LEXICAL_TOP}"
     ));
@@ -108,18 +144,11 @@ pub fn lexical(
     for row in rows {
         let (chunk_id, tracker_key, number, score) =
             row.map_err(sql("cannot read a lexical hit"))?;
-        let tracker_key = TrackerKey::new(tracker_key).map_err(|err| CorpusError::Value {
-            column: "chunks.tracker_key",
-            value: err.key,
-        })?;
-        let number = u64::try_from(number).map_err(|_| CorpusError::Value {
-            column: "chunks.number",
-            value: number.to_string(),
-        })?;
+        let (tracker_key, number) = item_key(tracker_key, number, CHUNK_COLUMNS)?;
         hits.push(LexicalHit {
             chunk_id,
             tracker_key,
-            number: IssueNumber(number),
+            number,
             score,
         });
     }

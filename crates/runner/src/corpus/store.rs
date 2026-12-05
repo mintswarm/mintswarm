@@ -6,7 +6,11 @@
 //! committed change. The file records its source kind and schema version in `meta`; a writer
 //! asked for another kind or finding another version rebuilds the file empty, never merges.
 //!
-//! The vector table, the embeddings cache and `meta.model` are not part of this schema yet.
+//! Besides the items, documents and chunks, the schema holds each chunk's vector in the
+//! sqlite-vec table `chunk_vectors`, the `embeddings` cache of vectors by model and text hash,
+//! and `meta.model`, the model of every vector in the file (§6.2, §6.4). A writer keeps chunks
+//! and vectors one to one in each change's transaction, and search refuses while `meta.model` is
+//! not the embedder's model.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,12 +23,15 @@ use rustix::fs::FlockOperation;
 use rustix::io::Errno;
 
 use super::apply::{Applied, Change, apply_in};
+use super::embed::{EmbedError, Embedder};
 use super::lexical::{Filters, LexicalHit, lexical};
+use super::search::{SearchHit, search};
+use super::vectors::{self, follow, sync_model};
 use super::{CORPUS_FILE, LOCK_FILE};
 
 /// The version of the schema below. A file of another version is rebuilt by a writer and
 /// refused by a reader.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// The mode `corpus.lock` is created with.
 const LOCK_MODE: u32 = 0o600;
@@ -32,8 +39,12 @@ const LOCK_MODE: u32 = 0o600;
 /// How long a connection waits for another connection's lock on the database.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The schema, every table `STRICT`. `chunks_fts` indexes `chunks.text` as external content,
-/// kept in step by the three triggers; `chunk_id` is never reused.
+/// The schema, every table but the virtual ones `STRICT`. `chunks_fts` indexes `chunks.text` as
+/// external content, kept in step by the three triggers; `chunk_id` is never reused.
+/// `chunk_vectors` holds one cosine vector per chunk with the chunk's filter columns as vec0
+/// metadata, `''` for no type since vec0 stores no NULL; the writer keeps it in step.
+/// `embeddings` caches every vector made, by model and text hash; `meta.model` is NULL until the
+/// first write.
 const SCHEMA: &str = "
 CREATE TABLE meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -41,7 +52,8 @@ CREATE TABLE meta (
     seq INTEGER NOT NULL,
     trackers TEXT,
     full_pass_at TEXT,
-    schema_version INTEGER NOT NULL
+    schema_version INTEGER NOT NULL,
+    model TEXT
 ) STRICT;
 
 CREATE TABLE items (
@@ -109,6 +121,23 @@ CREATE TRIGGER chunks_au AFTER UPDATE OF text ON chunks BEGIN
     INSERT INTO chunks_fts (chunks_fts, rowid, text) VALUES ('delete', old.chunk_id, old.text);
     INSERT INTO chunks_fts (rowid, text) VALUES (new.chunk_id, new.text);
 END;
+
+CREATE VIRTUAL TABLE chunk_vectors USING vec0(
+    chunk_id INTEGER PRIMARY KEY,
+    embedding float[384] distance_metric=cosine,
+    tracker_key TEXT,
+    number INTEGER,
+    type TEXT,
+    state TEXT,
+    role TEXT
+);
+
+CREATE TABLE embeddings (
+    model TEXT NOT NULL,
+    text_sha256 TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    PRIMARY KEY (model, text_sha256)
+) STRICT;
 
 CREATE TABLE authors (
     tracker_key TEXT NOT NULL,
@@ -208,6 +237,25 @@ pub enum CorpusError {
         /// The item's number.
         number: IssueNumber,
     },
+    /// The corpus's vectors are of another model than the embedder's: a set-up error. Search
+    /// serves nothing until a write re-embeds the corpus under the embedder's model.
+    #[error("the corpus vectors are of model {corpus}, not the embedder's {embedder}")]
+    ModelMismatch {
+        /// `meta.model`.
+        corpus: String,
+        /// The embedder's model.
+        embedder: String,
+    },
+    /// The embedder failed. The text is `context` alone; the underlying error is only the
+    /// `source()`.
+    #[error("{context}")]
+    Embed {
+        /// What was being embedded.
+        context: String,
+        /// The underlying error.
+        #[source]
+        source: EmbedError,
+    },
     /// A value the corpus cannot store or read: a number above `i64::MAX`, or a stored tracker
     /// key that is not one.
     #[error("unknown value `{value}` in {column}")]
@@ -251,6 +299,7 @@ impl CorpusWriter {
     /// `meta.schema_version` is not [`SCHEMA_VERSION`].
     pub fn open(dir: &Path, source: SourceKind) -> Result<CorpusWriter, CorpusError> {
         let lock = take_lock(dir)?;
+        vectors::register()?;
         let path = dir.join(CORPUS_FILE);
         let mut conn = Connection::open(&path).map_err(sql("cannot open the corpus"))?;
         let journal_mode = conn
@@ -279,12 +328,23 @@ impl CorpusWriter {
 
     /// Apply `change` in one transaction with the advance of `meta.seq`: either all of it is
     /// committed or nothing is. It returns the chunks it removed and added.
-    pub fn apply(&mut self, change: &Change) -> Result<Applied, CorpusError> {
+    ///
+    /// In the same transaction, when `meta.model` is not `embedder`'s model, every chunk's
+    /// vector is first made again under that model and `meta.model` set to it; then the vectors
+    /// follow the change. A chunk text the `embeddings` cache holds under the model is never
+    /// passed to `embedder`.
+    pub fn apply(
+        &mut self,
+        change: &Change,
+        embedder: &mut dyn Embedder,
+    ) -> Result<Applied, CorpusError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql("cannot begin a corpus change"))?;
+        sync_model(&tx, embedder)?;
         let applied = apply_in(&tx, change)?;
+        follow(&tx, change, &applied, embedder)?;
         tx.commit().map_err(sql("cannot commit a corpus change"))?;
         Ok(applied)
     }
@@ -292,6 +352,18 @@ impl CorpusWriter {
     /// The lexical query of §6.5 over the corpus as committed.
     pub fn lexical(&self, query: &str, filters: &Filters) -> Result<Vec<LexicalHit>, CorpusError> {
         lexical(&self.conn, query, filters)
+    }
+
+    /// The fused search of §6.5 over the corpus as committed; see
+    /// [`crate::corpus::search::search`].
+    pub fn search(
+        &self,
+        query: &str,
+        filters: &Filters,
+        limit: Option<usize>,
+        embedder: &mut dyn Embedder,
+    ) -> Result<Vec<SearchHit>, CorpusError> {
+        search(&self.conn, query, filters, limit, embedder)
     }
 }
 
@@ -316,6 +388,7 @@ impl CorpusReader {
             }
             Err(err) => return Err(io(&path, "cannot read")(err)),
         }
+        vectors::register()?;
         let conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -341,6 +414,17 @@ impl CorpusReader {
     /// The lexical query of §6.5.
     pub fn lexical(&self, query: &str, filters: &Filters) -> Result<Vec<LexicalHit>, CorpusError> {
         lexical(&self.conn, query, filters)
+    }
+
+    /// The fused search of §6.5; see [`crate::corpus::search::search`].
+    pub fn search(
+        &self,
+        query: &str,
+        filters: &Filters,
+        limit: Option<usize>,
+        embedder: &mut dyn Embedder,
+    ) -> Result<Vec<SearchHit>, CorpusError> {
+        search(&self.conn, query, filters, limit, embedder)
     }
 }
 

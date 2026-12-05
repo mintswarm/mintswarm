@@ -1,16 +1,24 @@
 //! The runner's corpus store: its lock, apply in one transaction, tombstones, the rebuild on
-//! another source kind or schema version, the lexical query and the lock-free reader.
+//! another source kind or schema version, the lexical query and the lock-free reader; the chunk
+//! vectors, the embeddings cache, the model change and the fused search.
 
 #![cfg(test)]
 
-use std::path::Path;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 
 use mintswarm_domain::corpus::{Document, DocumentKey, Fields, ItemState, ItemType, Marks, Part};
 use mintswarm_domain::ids::{IssueNumber, TrackerKey};
 use mintswarm_domain::project::TrackerRole;
-use mintswarm_runner::corpus::apply::{Change, Edge, EdgeKind, ItemRecord};
-use mintswarm_runner::corpus::lexical::{Filters, LEXICAL_TOP, StateFilter, match_expression};
+use mintswarm_runner::corpus::apply::{Applied, Change, Edge, EdgeKind, ItemRecord};
+use mintswarm_runner::corpus::embed::{EmbedError, Embedder, ModelId, normalise};
+use mintswarm_runner::corpus::lexical::{
+    Filters, LEXICAL_TOP, LexicalHit, StateFilter, match_expression,
+};
+use mintswarm_runner::corpus::search::SearchHit;
 use mintswarm_runner::corpus::store::{CorpusError, CorpusReader, CorpusWriter, SourceKind};
+use mintswarm_runner::corpus::vectors::{self, DIMS};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -89,9 +97,143 @@ fn tombstone(seq: i64, key: &str, number: u64, part: Part) -> Change {
     }
 }
 
-/// A read-write connection beside the writer.
+/// A deterministic embedder: each word of a text adds ±1 at a place its hash under the model's
+/// name picks, plus a small model-seeded constant, normalised. It records the texts it embeds and
+/// can be set to fail on one call of `embed_documents`.
+#[derive(Debug)]
+struct FakeEmbedder {
+    model: ModelId,
+    /// Every text passed to `embed_documents`, in order.
+    embedded: Vec<String>,
+    /// The `embed_documents` calls made.
+    calls: usize,
+    /// The 1-based `embed_documents` call that fails.
+    fail_on: Option<usize>,
+}
+
+impl FakeEmbedder {
+    fn new(name: &str) -> FakeEmbedder {
+        FakeEmbedder {
+            model: ModelId {
+                name: name.to_owned(),
+                sha256: "00".to_owned(),
+            },
+            embedded: Vec::new(),
+            calls: 0,
+            fail_on: None,
+        }
+    }
+
+    /// The vector of `text` under this model.
+    fn vector(&self, text: &str) -> Vec<f32> {
+        let place = |word: &str| {
+            let mut hasher = DefaultHasher::new();
+            (self.model.name.as_str(), word).hash(&mut hasher);
+            hasher.finish()
+        };
+        let mut vector = vec![0.0_f32; DIMS];
+        vector[(place("") % DIMS as u64) as usize] += 0.01;
+        for word in text.split_whitespace() {
+            let hash = place(&word.to_lowercase());
+            let sign = if hash & 1 == 0 { 1.0 } else { -1.0 };
+            vector[((hash >> 1) % DIMS as u64) as usize] += sign;
+        }
+        normalise(vector).unwrap()
+    }
+
+    /// `vector(text)` as vec0 stores it.
+    fn bytes(&self, text: &str) -> Vec<u8> {
+        self.vector(text)
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+}
+
+impl Embedder for FakeEmbedder {
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn dims(&self) -> usize {
+        DIMS
+    }
+
+    fn embed_documents(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.calls += 1;
+        if self.fail_on == Some(self.calls) {
+            return Err(EmbedError::Backend("injected".to_owned()));
+        }
+        self.embedded
+            .extend(texts.iter().map(|text| (*text).to_owned()));
+        Ok(texts.iter().map(|text| self.vector(text)).collect())
+    }
+
+    fn embed_query(&mut self, text: &str) -> Result<Vec<f32>, EmbedError> {
+        Ok(self.vector(text))
+    }
+}
+
+/// The corpus writer of a test with its embedder; every apply is followed by the check that
+/// chunks and vectors match one to one, whether the apply succeeded or not.
+#[derive(Debug)]
+struct Writer {
+    writer: CorpusWriter,
+    embedder: FakeEmbedder,
+    dir: PathBuf,
+}
+
+impl Writer {
+    fn apply(&mut self, change: &Change) -> Result<Applied, CorpusError> {
+        let result = self.writer.apply(change, &mut self.embedder);
+        assert_vectors_match_chunks(&self.dir);
+        result
+    }
+
+    fn seq(&self) -> Result<i64, CorpusError> {
+        self.writer.seq()
+    }
+
+    fn lexical(&self, query: &str, filters: &Filters) -> Result<Vec<LexicalHit>, CorpusError> {
+        self.writer.lexical(query, filters)
+    }
+
+    fn search(
+        &mut self,
+        query: &str,
+        filters: &Filters,
+        limit: Option<usize>,
+    ) -> Result<Vec<SearchHit>, CorpusError> {
+        self.writer
+            .search(query, filters, limit, &mut self.embedder)
+    }
+}
+
+/// A read-write connection beside the writer, with sqlite-vec registered.
 fn raw(dir: &Path) -> Connection {
+    vectors::register().unwrap();
     Connection::open(dir.join("corpus.sqlite")).unwrap()
+}
+
+/// The ids `query` returns on a raw connection, ascending.
+fn ids(dir: &Path, query: &str) -> Vec<i64> {
+    let conn = raw(dir);
+    let mut statement = conn.prepare(query).unwrap();
+    let mut ids: Vec<i64> = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Check that every chunk has a vector row and every vector row a chunk.
+fn assert_vectors_match_chunks(dir: &Path) {
+    assert_eq!(
+        ids(dir, "SELECT chunk_id FROM chunks"),
+        ids(dir, "SELECT chunk_id FROM chunk_vectors")
+    );
 }
 
 /// The one integer `query` returns on a raw connection.
@@ -120,10 +262,14 @@ fn integrity_check(dir: &Path) {
         .unwrap();
 }
 
-/// A fresh corpus directory with a GitHub writer.
-fn writer() -> (TempDir, CorpusWriter) {
+/// A fresh corpus directory with a GitHub writer and an embedder of model `a`.
+fn writer() -> (TempDir, Writer) {
     let tmp = TempDir::new().unwrap();
-    let writer = CorpusWriter::open(tmp.path(), SourceKind::GitHub).unwrap();
+    let writer = Writer {
+        writer: CorpusWriter::open(tmp.path(), SourceKind::GitHub).unwrap(),
+        embedder: FakeEmbedder::new("a"),
+        dir: tmp.path().to_owned(),
+    };
     (tmp, writer)
 }
 
@@ -395,6 +541,12 @@ fn filled() -> TempDir {
 
 /// Check that the corpus in `dir` is empty, from `source`, at sequence number 0.
 fn assert_empty(dir: &Path, writer: &CorpusWriter, source: &str) {
+    assert_vectors_match_chunks(dir);
+    assert_eq!(count(dir, "SELECT count(*) FROM embeddings"), 0);
+    assert_eq!(
+        count(dir, "SELECT count(*) FROM meta WHERE model IS NULL"),
+        1
+    );
     assert_eq!(writer.seq().unwrap(), 0);
     for table in ["items", "edges", "documents", "chunks", "authors"] {
         assert_eq!(
@@ -440,7 +592,7 @@ fn other_schema_version_rebuilds_empty() {
             err,
             CorpusError::SchemaMismatch {
                 found: 0,
-                expected: 1
+                expected: 2
             }
         ),
         "{err:?}"
@@ -651,4 +803,600 @@ fn reader_without_a_file_is_missing() {
     let err = CorpusReader::open(tmp.path()).unwrap_err();
     assert!(matches!(err, CorpusError::Missing { .. }), "{err:?}");
     assert!(!tmp.path().join("corpus.sqlite").exists());
+}
+
+/// The vector vec0 holds for `chunk_id`, as bytes.
+fn stored_vector(dir: &Path, chunk_id: i64) -> Vec<u8> {
+    raw(dir)
+        .query_row(
+            "SELECT embedding FROM chunk_vectors WHERE chunk_id = ?1",
+            [chunk_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Every chunk's id and text, by id.
+fn chunk_texts(dir: &Path) -> Vec<(i64, String)> {
+    let conn = raw(dir);
+    let mut statement = conn
+        .prepare("SELECT chunk_id, text FROM chunks ORDER BY chunk_id")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Check that every chunk's vector is `embedder`'s vector of its text.
+fn assert_vectors_of(dir: &Path, embedder: &FakeEmbedder) {
+    for (chunk_id, text) in chunk_texts(dir) {
+        assert_eq!(
+            stored_vector(dir, chunk_id),
+            embedder.bytes(&text),
+            "{text}"
+        );
+    }
+}
+
+/// `meta.model`.
+fn model(dir: &Path) -> Option<String> {
+    raw(dir)
+        .query_row("SELECT model FROM meta", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// The ids of `applied`'s added chunks, ascending.
+fn added_ids(applied: &Applied) -> Vec<i64> {
+    let mut ids: Vec<i64> = applied.added.iter().map(|chunk| chunk.chunk_id).collect();
+    ids.sort();
+    ids
+}
+
+/// The numbers of `hits`, ascending.
+fn hit_numbers(hits: &[SearchHit]) -> Vec<u64> {
+    let mut numbers: Vec<u64> = hits.iter().map(|hit| hit.number.0).collect();
+    numbers.sort();
+    numbers
+}
+
+/// An item body of `sections` sections, each with its own heading and word.
+fn long_body(sections: usize) -> String {
+    (0..sections)
+        .map(|index| format!("## Section {index}\n\nword{index}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[test]
+fn upsert_replaces_vectors_with_chunks() {
+    let (tmp, mut writer) = writer();
+    let dir = tmp.path();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    let first = writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    assert_eq!(
+        ids(dir, "SELECT chunk_id FROM chunk_vectors"),
+        added_ids(&first)
+    );
+    assert_vectors_of(dir, &writer.embedder);
+    assert_eq!(model(dir).as_deref(), Some("a@sha256:00"));
+
+    let second = writer
+        .apply(&upsert_item(3, TRACKER, 7, open_fields("Seven"), "pears"))
+        .unwrap();
+    let vectors = ids(dir, "SELECT chunk_id FROM chunk_vectors");
+    assert_eq!(vectors, added_ids(&second));
+    assert!(
+        first
+            .added
+            .iter()
+            .all(|chunk| !vectors.contains(&chunk.chunk_id))
+    );
+    assert_vectors_of(dir, &writer.embedder);
+    integrity_check(dir);
+}
+
+#[test]
+fn failed_upsert_keeps_old_vectors() {
+    let (tmp, mut writer) = writer();
+    let dir = tmp.path();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    let first = writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    writer.embedder.fail_on = Some(writer.embedder.calls + 1);
+    let err = writer
+        .apply(&upsert_item(3, TRACKER, 7, open_fields("Seven"), "pears"))
+        .unwrap_err();
+    assert!(matches!(err, CorpusError::Embed { .. }), "{err:?}");
+    assert_eq!(writer.seq().unwrap(), 2);
+    assert_eq!(
+        ids(dir, "SELECT chunk_id FROM chunk_vectors"),
+        added_ids(&first)
+    );
+    assert_vectors_of(dir, &writer.embedder);
+    assert_eq!(fts_matches(dir, "apples"), 1);
+    assert_eq!(fts_matches(dir, "pears"), 0);
+    assert_eq!(count(dir, "SELECT count(*) FROM embeddings"), 2);
+    integrity_check(dir);
+}
+
+#[test]
+fn tombstone_removes_vectors() {
+    let (tmp, mut writer) = writer();
+    let dir = tmp.path();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    let item_document = writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    writer
+        .apply(&upsert(
+            3,
+            TRACKER,
+            7,
+            Part::Comment(42),
+            open_fields("Seven"),
+            "bananas",
+        ))
+        .unwrap();
+    assert_eq!(count(dir, "SELECT count(*) FROM chunk_vectors"), 3);
+    writer
+        .apply(&tombstone(4, TRACKER, 7, Part::Comment(42)))
+        .unwrap();
+    assert_eq!(
+        ids(dir, "SELECT chunk_id FROM chunk_vectors"),
+        added_ids(&item_document)
+    );
+    writer.apply(&tombstone(5, TRACKER, 7, Part::Item)).unwrap();
+    assert_eq!(count(dir, "SELECT count(*) FROM chunk_vectors"), 0);
+    // The cache keeps what was embedded.
+    assert_eq!(count(dir, "SELECT count(*) FROM embeddings"), 3);
+}
+
+#[test]
+fn item_change_rewrites_vector_metadata() {
+    let (tmp, mut writer) = writer();
+    let dir = tmp.path();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    let embedded = writer.embedder.embedded.len();
+    writer
+        .apply(&item(
+            3,
+            TRACKER,
+            7,
+            fields("Seven", None, ItemState::Closed),
+        ))
+        .unwrap();
+    assert_eq!(
+        count(
+            dir,
+            "SELECT count(*) FROM chunk_vectors \
+             WHERE type = '' AND state = 'closed' AND role = 'tracking' \
+             AND tracker_key = 'main' AND number = 7"
+        ),
+        2
+    );
+    writer
+        .apply(&item(
+            4,
+            TRACKER,
+            7,
+            fields("Seven", Some(ItemType::Plan), ItemState::Merged),
+        ))
+        .unwrap();
+    assert_eq!(
+        count(
+            dir,
+            "SELECT count(*) FROM chunk_vectors WHERE type = 'plan' AND state = 'merged'"
+        ),
+        2
+    );
+    assert_eq!(writer.embedder.embedded.len(), embedded);
+    assert_vectors_of(dir, &writer.embedder);
+}
+
+#[test]
+fn unchanged_text_is_not_embedded_again() {
+    let (tmp, mut writer) = writer();
+    let dir = tmp.path();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    assert_eq!(writer.embedder.embedded, ["#7 Seven", "#7 Seven\n\napples"]);
+
+    // The same document again.
+    writer
+        .apply(&upsert_item(3, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    // The same text in another document.
+    writer
+        .apply(&upsert(
+            4,
+            TRACKER,
+            7,
+            Part::Comment(42),
+            open_fields("Seven"),
+            "apples",
+        ))
+        .unwrap();
+    assert_eq!(writer.embedder.embedded.len(), 2);
+    assert_eq!(writer.embedder.calls, 1);
+
+    // One text twice in one document: two chunks, embedded once.
+    let paragraph = "word ".repeat(200);
+    let applied = writer
+        .apply(&upsert(
+            5,
+            TRACKER,
+            7,
+            Part::Comment(43),
+            open_fields("Seven"),
+            &format!("{paragraph}\n\n{paragraph}"),
+        ))
+        .unwrap();
+    assert_eq!(applied.added.len(), 2);
+    assert_eq!(applied.added[0].text_sha256, applied.added[1].text_sha256);
+    assert_eq!(writer.embedder.embedded.len(), 3);
+    assert_vectors_of(dir, &writer.embedder);
+
+    // Another model embeds every text once; back to the first model, the cache serves all.
+    writer.embedder = FakeEmbedder::new("b");
+    writer
+        .apply(&item(6, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    assert_eq!(writer.embedder.embedded.len(), 3);
+    assert_vectors_of(dir, &writer.embedder);
+    writer.embedder = FakeEmbedder::new("a");
+    writer
+        .apply(&item(7, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    assert_eq!(writer.embedder.calls, 0);
+    assert_eq!(model(dir).as_deref(), Some("a@sha256:00"));
+    assert_vectors_of(dir, &writer.embedder);
+}
+
+#[test]
+fn failed_apply_leaves_no_chunk_without_vector() {
+    let (tmp, mut writer) = writer();
+    let dir = tmp.path();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    // 71 distinct chunks: two embedder calls, the second fails.
+    writer.embedder.fail_on = Some(2);
+    let err = writer
+        .apply(&upsert_item(
+            2,
+            TRACKER,
+            7,
+            open_fields("Seven"),
+            &long_body(70),
+        ))
+        .unwrap_err();
+    assert!(matches!(err, CorpusError::Embed { .. }), "{err:?}");
+    assert_eq!(writer.seq().unwrap(), 1);
+    assert_eq!(count(dir, "SELECT count(*) FROM chunks"), 0);
+    assert_eq!(count(dir, "SELECT count(*) FROM embeddings"), 0);
+
+    writer.embedder.fail_on = None;
+    let applied = writer
+        .apply(&upsert_item(
+            3,
+            TRACKER,
+            7,
+            open_fields("Seven"),
+            &long_body(70),
+        ))
+        .unwrap();
+    assert_eq!(applied.added.len(), 71);
+    assert_eq!(count(dir, "SELECT count(*) FROM chunk_vectors"), 71);
+
+    // A model change whose re-embed fails on its second call.
+    let mut other = FakeEmbedder::new("b");
+    other.fail_on = Some(2);
+    writer.embedder = other;
+    let err = writer
+        .apply(&item(4, TRACKER, 7, open_fields("Seven")))
+        .unwrap_err();
+    assert!(matches!(err, CorpusError::Embed { .. }), "{err:?}");
+    assert_eq!(writer.seq().unwrap(), 3);
+    assert_eq!(count(dir, "SELECT count(*) FROM chunk_vectors"), 71);
+    integrity_check(dir);
+}
+
+#[test]
+fn model_change_reembeds_on_next_write() {
+    let (tmp, mut writer) = writer();
+    let dir = tmp.path();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    let reader = CorpusReader::open(dir).unwrap();
+    let mut first = FakeEmbedder::new("a");
+    let mut second = FakeEmbedder::new("b");
+    let found = reader
+        .search("apples", &Filters::default(), None, &mut first)
+        .unwrap();
+    assert_eq!(hit_numbers(&found), [7]);
+    let err = reader
+        .search("apples", &Filters::default(), None, &mut second)
+        .unwrap_err();
+    assert!(matches!(err, CorpusError::ModelMismatch { .. }), "{err:?}");
+
+    writer.embedder = FakeEmbedder::new("b");
+    let err = writer
+        .search("apples", &Filters::default(), None)
+        .unwrap_err();
+    assert!(matches!(err, CorpusError::ModelMismatch { .. }), "{err:?}");
+    writer
+        .apply(&item(3, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    assert_eq!(writer.embedder.embedded, ["#7 Seven", "#7 Seven\n\napples"]);
+    assert_eq!(model(dir).as_deref(), Some("b@sha256:00"));
+    assert_vectors_of(dir, &writer.embedder);
+    assert_eq!(count(dir, "SELECT count(*) FROM embeddings"), 4);
+
+    let found = reader
+        .search("apples", &Filters::default(), None, &mut second)
+        .unwrap();
+    assert_eq!(hit_numbers(&found), [7]);
+    let err = reader
+        .search("apples", &Filters::default(), None, &mut first)
+        .unwrap_err();
+    assert!(matches!(err, CorpusError::ModelMismatch { .. }), "{err:?}");
+}
+
+#[test]
+fn failed_reembed_keeps_old_model() {
+    let (tmp, mut writer) = writer();
+    let dir = tmp.path();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    let mut other = FakeEmbedder::new("b");
+    other.fail_on = Some(1);
+    writer.embedder = other;
+    let err = writer
+        .apply(&item(3, TRACKER, 7, open_fields("Seven")))
+        .unwrap_err();
+    assert!(matches!(err, CorpusError::Embed { .. }), "{err:?}");
+    assert_eq!(writer.seq().unwrap(), 2);
+    assert_eq!(model(dir).as_deref(), Some("a@sha256:00"));
+    assert_vectors_of(dir, &FakeEmbedder::new("a"));
+    assert_eq!(count(dir, "SELECT count(*) FROM embeddings"), 2);
+    let reader = CorpusReader::open(dir).unwrap();
+    let err = reader
+        .search(
+            "apples",
+            &Filters::default(),
+            None,
+            &mut FakeEmbedder::new("b"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, CorpusError::ModelMismatch { .. }), "{err:?}");
+    assert_eq!(
+        reader
+            .search(
+                "apples",
+                &Filters::default(),
+                None,
+                &mut FakeEmbedder::new("a")
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn search_before_any_write_or_without_terms_finds_nothing() {
+    let (tmp, mut writer) = writer();
+    assert_eq!(model(tmp.path()), None);
+    assert!(
+        writer
+            .search("apples", &Filters::default(), None)
+            .unwrap()
+            .is_empty()
+    );
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    assert!(
+        writer
+            .search(" \t", &Filters::default(), None)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn search_filters_both_queries() {
+    let (_tmp, mut writer) = writer();
+    let items = [
+        (TRACKER, 1, Some(ItemType::Implementation), ItemState::Open),
+        (TRACKER, 2, Some(ItemType::Plan), ItemState::Closed),
+        (TRACKER, 3, Some(ItemType::PullRequest), ItemState::Merged),
+        ("other", 4, Some(ItemType::Design), ItemState::Open),
+        (TRACKER, 5, None, ItemState::Open),
+    ];
+    let mut seq = 0;
+    for (key, number, item_type, state) in items {
+        let fields = fields(&format!("Item {number}"), item_type, state);
+        seq += 1;
+        writer
+            .apply(&item(seq, key, number, fields.clone()))
+            .unwrap();
+        seq += 1;
+        writer
+            .apply(&upsert_item(seq, key, number, fields, "needle"))
+            .unwrap();
+    }
+    // `zebra` matches no chunk lexically, so its results come from the vector query alone.
+    assert!(
+        writer
+            .lexical("zebra", &Filters::default())
+            .unwrap()
+            .is_empty()
+    );
+    let state = |state| Filters {
+        state,
+        ..Filters::default()
+    };
+    let cases: [(Filters, &[u64]); 6] = [
+        (Filters::default(), &[1, 2, 3, 4, 5]),
+        (state(StateFilter::Open), &[1, 4, 5]),
+        (state(StateFilter::Closed), &[2, 3]),
+        (
+            Filters {
+                types: vec![ItemType::Plan, ItemType::PullRequest],
+                ..Filters::default()
+            },
+            &[2, 3],
+        ),
+        (
+            Filters {
+                tracker: Some(tracker("other")),
+                ..Filters::default()
+            },
+            &[4],
+        ),
+        (
+            Filters {
+                state: StateFilter::Open,
+                types: vec![ItemType::Implementation, ItemType::Design],
+                tracker: Some(tracker(TRACKER)),
+            },
+            &[1],
+        ),
+    ];
+    for (filters, expected) in cases {
+        for query in ["needle", "zebra"] {
+            let hits = writer.search(query, &filters, Some(50)).unwrap();
+            assert_eq!(hit_numbers(&hits), expected, "{query} {filters:?}");
+        }
+    }
+}
+
+#[test]
+fn search_filters_follow_item_changes() {
+    let (_tmp, mut writer) = writer();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    let open = Filters {
+        state: StateFilter::Open,
+        ..Filters::default()
+    };
+    let plans = Filters {
+        types: vec![ItemType::Plan],
+        ..Filters::default()
+    };
+    for query in ["apples", "zebra"] {
+        assert_eq!(
+            hit_numbers(&writer.search(query, &open, None).unwrap()),
+            [7]
+        );
+        assert!(writer.search(query, &plans, None).unwrap().is_empty());
+    }
+    writer
+        .apply(&item(
+            3,
+            TRACKER,
+            7,
+            fields("Seven", Some(ItemType::Plan), ItemState::Closed),
+        ))
+        .unwrap();
+    for query in ["apples", "zebra"] {
+        assert!(writer.search(query, &open, None).unwrap().is_empty());
+        assert_eq!(
+            hit_numbers(&writer.search(query, &plans, None).unwrap()),
+            [7]
+        );
+    }
+}
+
+#[test]
+fn search_caps_the_limit_at_fifty() {
+    let (_tmp, mut writer) = writer();
+    let mut seq = 0;
+    for number in 1..=60 {
+        let title = format!("Item {number}");
+        seq += 1;
+        writer
+            .apply(&item(seq, TRACKER, number, open_fields(&title)))
+            .unwrap();
+        seq += 1;
+        writer
+            .apply(&upsert_item(seq, TRACKER, number, open_fields(&title), ""))
+            .unwrap();
+    }
+    assert_eq!(count(&writer.dir, "SELECT count(*) FROM chunks"), 60);
+    let hits = writer
+        .search("Item", &Filters::default(), Some(100))
+        .unwrap();
+    assert_eq!(hits.len(), 50);
+    assert!(hits.windows(2).all(|pair| {
+        pair[0].score > pair[1].score
+            || (pair[0].score == pair[1].score
+                && (&pair[0].tracker_key, &pair[0].number)
+                    < (&pair[1].tracker_key, &pair[1].number))
+    }));
+    assert_eq!(
+        writer
+            .search("Item", &Filters::default(), None)
+            .unwrap()
+            .len(),
+        10
+    );
+}
+
+#[test]
+fn wrong_length_query_vector_is_the_search_query_error() {
+    let (tmp, _writer) = writer();
+    let err = vectors::semantic(&raw(tmp.path()), &[0.0; 3], &Filters::default()).unwrap_err();
+    match err {
+        CorpusError::Embed { context, source } => {
+            assert_eq!(context, "cannot embed the search query");
+            assert!(
+                matches!(
+                    source,
+                    EmbedError::WrongDimension {
+                        expected: DIMS,
+                        actual: 3
+                    }
+                ),
+                "{source:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
 }
