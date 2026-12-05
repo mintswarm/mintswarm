@@ -1,12 +1,14 @@
 //! `rules::frontmatter`: the document reader and its refusals by class, the renderer table with a
-//! fixture key, and the questions renderer's exact bullets over every kind and shape, with each
-//! refusal by class.
+//! fixture key, the questions renderer's exact bullets over every kind and shape, with each
+//! refusal by class, and the envelope renderer's exact package and landing-comment lines.
 
+use mintswarm_domain::records::LayerStatus;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
 use mintswarm_rules::frontmatter::questions::QuestionRule;
 use mintswarm_rules::frontmatter::{
     Document, ReadError, RenderError, Renderers, read, render, render_with, split,
 };
+use mintswarm_rules::render::comment::{JudgementView, judgement_rows};
 use serde_json::{Value, json};
 
 const VALID: &str = "---\n\
@@ -130,7 +132,7 @@ fn a_registered_key_dispatches_to_its_renderer() {
     let renderers = Renderers::default().with("fixture", reason);
     assert_eq!(
         renderers.keys().collect::<Vec<_>>(),
-        ["fixture", "questions"]
+        ["envelope", "fixture", "questions"]
     );
     assert_eq!(
         render_with(&renderers, &document, "fixture").expect("it renders"),
@@ -138,7 +140,7 @@ fn a_registered_key_dispatches_to_its_renderer() {
     );
     assert!(matches!(
         render_with(&renderers, &document, "other"),
-        Err(RenderError::UnknownKey { key, known }) if key == "other" && known == ["fixture", "questions"]
+        Err(RenderError::UnknownKey { key, known }) if key == "other" && known == ["envelope", "fixture", "questions"]
     ));
     assert!(matches!(
         render(&document, "fixture"),
@@ -602,4 +604,110 @@ fn a_refusal_names_the_question() {
         ),
         Err(RenderError::Question { id, .. }) if id == "q3"
     ));
+}
+
+// --- the envelope renderer -----------------------------------------------------------------------
+
+/// A fixture assessment: needs-review, one authority trigger and two doubts.
+const ASSESSMENT: &str = "---\n\
+status: complete\n\
+artefact: assessment\n\
+questions: []\n\
+reason: ''\n\
+envelope:\n\
+\x20 confidence: 72\n\
+\x20 band: needs-review\n\
+\x20 hard_triggers: [credentials]\n\
+\x20 reason: The plan adds a token to the runner.\n\
+\x20 doubts:\n\
+\x20   - statement: The token may reach project code.\n\
+\x20     consequence: A leaked credential.\n\
+\x20     resolution: Read the runner's environment handling.\n\
+\x20   - statement: The gate may not cover it.\n\
+\x20     consequence: A broken gate lands.\n\
+\x20     resolution: Run the gate.\n\
+---\n\
+# Assessment: a plan\n\
+\n\
+The judgement.\n";
+
+/// A fixture landing document: likely-safe with one doubt and no trigger.
+const LANDING: &str = "---\n\
+status: complete\n\
+artefact: landing\n\
+questions: []\n\
+reason: ''\n\
+envelope:\n\
+\x20 confidence: 88\n\
+\x20 band: likely-safe\n\
+\x20 reason: Every criterion is met inside the footprint.\n\
+\x20 doubts:\n\
+\x20   - { statement: The stub is right., consequence: A wrong merge., resolution: Read it. }\n\
+---\n\
+# Landing: a change\n\
+\n\
+The judgement.\n";
+
+#[test]
+fn the_envelope_renders_the_package_lines_of_an_assessment() {
+    let document = read(ASSESSMENT).expect("the assessment reads");
+    assert_eq!(
+        render(&document, "envelope").expect("it renders"),
+        "- **Confidence:** `Needs review · 72`, `The plan adds a token to the runner.`\n\
+         - **Hard triggers:** `credentials`\n\
+         - **Doubt:** `The token may reach project code.`; if wrong: `A leaked credential.`; \
+         resolved by: `Read the runner's environment handling.`\n\
+         - **Doubt:** `The gate may not cover it.`; if wrong: `A broken gate lands.`; resolved \
+         by: `Run the gate.`\n"
+    );
+}
+
+#[test]
+fn the_envelope_renders_the_landing_comment_lines() {
+    let document = read(LANDING).expect("the landing document reads");
+    assert_eq!(
+        render(&document, "envelope").expect("it renders"),
+        "- **Confidence:** `Likely safe · 88`, `Every criterion is met inside the footprint.`\n\
+         - **Hard triggers:** none\n\
+         - **Doubt:** `The stub is right.`; if wrong: `A wrong merge.`; resolved by: `Read it.`\n"
+    );
+}
+
+#[test]
+fn each_doubt_row_is_the_row_the_comments_write() {
+    for text in [ASSESSMENT, LANDING] {
+        let document = read(text).expect("the document reads");
+        let envelope = document.frontmatter.envelope().expect("an envelope");
+        let reasons = [envelope.reason.clone()];
+        let view = JudgementView {
+            status: LayerStatus::Usable,
+            band: Some(envelope.band),
+            confidence: Some(envelope.confidence),
+            hard_triggers: &envelope.hard_triggers,
+            doubts: &envelope.doubts,
+            reasons: &reasons,
+        };
+        let comment: Vec<String> = judgement_rows(view, 80, "", &[])
+            .into_iter()
+            .filter(|row| row.starts_with("- **Doubt:**"))
+            .collect();
+        let rendered = render(&document, "envelope").expect("it renders");
+        let package: Vec<&str> = rendered
+            .lines()
+            .filter(|row| row.starts_with("- **Doubt:**"))
+            .collect();
+        assert_eq!(package, comment);
+        assert_eq!(package.len(), envelope.doubts.len());
+        assert!(!envelope.doubts.is_empty());
+    }
+}
+
+#[test]
+fn a_document_without_an_envelope_renders_nothing() {
+    let failed =
+        read("---\nstatus: failed\nartefact: assessment\nreason: an input is missing\n---\n")
+            .expect("a failed assessment reads");
+    assert_eq!(render(&failed, "envelope"), Err(RenderError::NoEnvelope));
+    let plan = read(VALID).expect("the plan reads");
+    assert_eq!(render(&plan, "envelope"), Err(RenderError::NoEnvelope));
 }
