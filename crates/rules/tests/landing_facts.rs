@@ -1234,7 +1234,10 @@ fn a_review_round_with_the_wrong_title_is_refused() {
 #[test]
 fn a_review_round_title_may_follow_a_frontmatter() {
     let frontmatter = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n---\n";
-    let fronted = format!("{frontmatter}{}", review_with("```yaml\nfindings:\n  - severity: nit\n```\n"));
+    let fronted = format!(
+        "{frontmatter}{}",
+        review_with("```yaml\nfindings:\n  - severity: nit\n```\n")
+    );
     let mut case = Case::new();
     case.rounds = only(vec![review(1, HEAD, &fronted)]);
     assert_eq!(counts(&case), [0, 0, 0, 1]);

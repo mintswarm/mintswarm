@@ -266,7 +266,8 @@ fn a_usable_tldr_is_posted_unchanged() {
 }
 
 /// The frontmatter that opens a saved plan.
-const FRONTMATTER: &str = "---\nstatus: complete\nartefact: plan\nquestions: []\nreason: \"\"\n---\n";
+const FRONTMATTER: &str =
+    "---\nstatus: complete\nartefact: plan\nquestions: []\nreason: \"\"\n---\n";
 
 #[test]
 fn the_tldr_follows_a_leading_frontmatter() {

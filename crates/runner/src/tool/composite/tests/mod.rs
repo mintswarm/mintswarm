@@ -502,7 +502,11 @@ fn a_rename_record_s_original_path_is_not_an_entry() {
 
 #[test]
 fn a_saved_document_starts_with_a_title_or_its_frontmatter() {
-    for saved in [&b"# Handoff\n"[..], b"---\nstatus: complete\n---\n# Handoff\n", b"#"] {
+    for saved in [
+        &b"# Handoff\n"[..],
+        b"---\nstatus: complete\n---\n# Handoff\n",
+        b"#",
+    ] {
         assert!(is_saved_document(saved), "{saved:?}");
     }
     for other in [
