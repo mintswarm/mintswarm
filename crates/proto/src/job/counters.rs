@@ -1,8 +1,8 @@
 //! The counters a work item's guards read, the counters a job carries itself, the writes a row
 //! makes to them, and the work item and facts the pipeline table's guards are evaluated on.
 
-use crate::job::v1::WorkItemKind;
-use mintswarm_domain::job::{JobKind, Step};
+use crate::job::kind::Step;
+use crate::job::v1::{JobKind, WorkItemKind};
 use mintswarm_domain::records::Mode;
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +27,7 @@ pub struct ItemCounters {
     /// Whether the next plan decision must go to a human, whatever the mode (`replan`, N3).
     pub plan_approval_forced: bool,
     /// The stage that an `answer` interaction resumes when the asking job no longer remains.
-    #[serde(with = "job_kind_name", skip_serializing_if = "Option::is_none")]
+    #[serde(with = "job_kind_str_name", skip_serializing_if = "Option::is_none")]
     pub resume: Option<JobKind>,
 }
 
@@ -38,15 +38,16 @@ impl ItemCounters {
     }
 }
 
-/// An optional [`JobKind`] stored as its snake_case name.
-mod job_kind_name {
-    use mintswarm_domain::job::JobKind;
+/// An optional [`JobKind`] stored as its generated `as_str_name()`; a `JOB_KIND_UNSPECIFIED` is
+/// refused when read.
+mod job_kind_str_name {
+    use crate::job::v1::JobKind;
     use serde::de::Error as _;
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(kind: &Option<JobKind>, s: S) -> Result<S::Ok, S::Error> {
         match kind {
-            Some(kind) => s.serialize_some(kind.as_str()),
+            Some(kind) => s.serialize_some(kind.as_str_name()),
             None => s.serialize_none(),
         }
     }
@@ -55,7 +56,8 @@ mod job_kind_name {
         let Some(name) = Option::<String>::deserialize(d)? else {
             return Ok(None);
         };
-        JobKind::from_name(&name)
+        JobKind::from_str_name(&name)
+            .filter(|kind| *kind != JobKind::Unspecified)
             .map(Some)
             .ok_or_else(|| D::Error::custom(format!("unknown job kind {name}")))
     }
@@ -219,7 +221,8 @@ impl Facts {
 #[cfg(test)]
 mod tests {
     use super::{CounterWrite, ItemCounters, JobCounterWrite, JobCounters};
-    use mintswarm_domain::job::{JobKind, Step};
+    use crate::job::kind::Step;
+    use crate::job::v1::JobKind;
 
     #[test]
     fn item_counters_read_missing_keys_as_defaults() {
@@ -233,13 +236,15 @@ mod tests {
         };
         let value = serde_json::to_value(counters).unwrap();
         assert_eq!(value["step"], "address");
-        assert_eq!(value["resume"], "plan");
+        assert_eq!(value["resume"], "JOB_KIND_PLAN");
         assert_eq!(
             serde_json::from_value::<ItemCounters>(value).unwrap(),
             counters
         );
-        let unknown = serde_json::json!({"resume": "queued"});
-        assert!(serde_json::from_value::<ItemCounters>(unknown).is_err());
+        for refused in ["queued", "plan", "JOB_KIND_UNSPECIFIED"] {
+            let refused = serde_json::json!({ "resume": refused });
+            assert!(serde_json::from_value::<ItemCounters>(refused).is_err());
+        }
     }
 
     #[test]

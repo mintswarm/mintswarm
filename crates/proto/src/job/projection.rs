@@ -11,9 +11,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::job::v1::BlockReason;
+use crate::job::kind::Kind;
+use crate::job::v1::{BlockReason, InteractionKind, JobKind};
 use mintswarm_domain::ids::JobId;
-use mintswarm_domain::job::{InteractionKind, JobKind, Kind};
 use mintswarm_domain::projection::{
     AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,
     PLANNING, QUEUED,
@@ -78,8 +78,8 @@ pub enum KindProjection {
     /// `implementing` while the job is the blocked job of a `children` edge (a decomposed
     /// parent's `release`), `awaiting merge` otherwise.
     Release,
-    /// Not an own job: a service job, `await_closed` (external items only) or `capacity`. The
-    /// projection never reads it.
+    /// Not an own job: a service job, `await_closed` (external items only), `capacity` or an
+    /// unspecified kind. The projection never reads it.
     NotProjected,
 }
 
@@ -123,7 +123,8 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
             | JobKind::GithubStatusPoll
             | JobKind::PruneJobLog
             | JobKind::PruneRunners
-            | JobKind::AwaitClosed => NotProjected,
+            | JobKind::AwaitClosed
+            | JobKind::Unspecified => NotProjected,
         },
         Kind::Interaction(kind) => match kind {
             InteractionKind::ApproveDesign
@@ -134,7 +135,7 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
             | InteractionKind::Escalation
             | InteractionKind::ExternalSteps
             | InteractionKind::Cancelled => Value(ESCALATED),
-            InteractionKind::Capacity => NotProjected,
+            InteractionKind::Capacity | InteractionKind::Unspecified => NotProjected,
         },
     }
 }
