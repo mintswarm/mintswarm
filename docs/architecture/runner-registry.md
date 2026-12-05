@@ -18,6 +18,8 @@ The runner registry is the control plane's record of the runners registered to i
 - **`registration_tokens`**, one row per token: `token_id`, `project_id` (deleted with the project), `token_sha256` (unique, lowercase hex), the `tags` it gives a runner, `created_at`, `expires_at`, `max_uses` (at least 1), `uses` (from 0 up to `max_uses`) and `revoked_at`.
 - **`runner_capabilities`**, a runner's capability history, deleted with the runner: `id`, `runner_id`, `observed_at`, `hello_sha256` (lowercase hex) and `capabilities`. The index `runner_capabilities_latest` on `(runner_id, id DESC)` reads a runner's latest row.
 
+A runner serves one project, its `project_id`: runners for several projects are separate runner directories, each with its own `join` and its own [tracker corpus](tracker-corpus.md#one-project-per-runner-directory).
+
 Every time the registry stores or compares is the plane's clock, `statement_timestamp()`.
 
 ## Tokens
