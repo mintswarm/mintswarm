@@ -3,8 +3,8 @@
 //! frozen base table, and what the planner plans for them.
 
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::job::{ATTEMPT_CAP, Event, JobState};
-use mintswarm_domain::queue::Retries;
+use mintswarm_domain::projection::VALUES;
+use mintswarm_domain::queue::{ATTEMPT_CAP, Retries};
 use mintswarm_domain::records::Mode;
 use mintswarm_proto::job::counters::{
     CounterWrite, Facts, GATE_ROUND_CAP, JobCounterWrite, JobCounters, ReleaseWrite, WorkItem,
@@ -14,11 +14,13 @@ use mintswarm_proto::job::planner::{
     BlockedFate, ChildDependency, EscalationPayload, FiledChild, PlanEnd, PlanInput, Planned,
     PlannedEdge, ResumeTarget, enter, executor_of, exhausted, plan,
 };
+use mintswarm_proto::job::specified;
 use mintswarm_proto::job::table::{
     ActionClass, Guard, Lifecycle, PlanError, Row, Target, rows_for, table,
 };
+use mintswarm_proto::job::v1;
 use mintswarm_proto::job::v1::{
-    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, WorkItemKind,
+    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobState, WorkItemKind,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -30,53 +32,61 @@ const BASE_ROWS: &str = include_str!("fixtures/job-table/base-rows.tsv");
 
 /// The key mapping: each base state's job or interaction kind and `running` flag.
 const KEY_OF: &[(&str, &str, bool)] = &[
-    ("preparing", "JOB_KIND_PREPARE", true),
-    ("analysing", "JOB_KIND_ANALYSE", true),
-    ("reclassifying", "JOB_KIND_RECLASSIFY", true),
-    ("designing", "JOB_KIND_DESIGN", true),
-    ("decomposing", "JOB_KIND_DECOMPOSE", true),
-    ("filing_children", "JOB_KIND_FILE_CHILDREN", true),
-    ("planning", "JOB_KIND_PLAN", true),
-    ("plan_floor", "JOB_KIND_PLAN_FLOOR", true),
-    ("assessing", "JOB_KIND_ASSESS", true),
-    ("deciding", "JOB_KIND_DECIDE_PLAN", true),
-    ("implementing", "JOB_KIND_IMPLEMENT", true),
-    ("committing", "JOB_KIND_COMMIT", true),
-    ("gating", "JOB_KIND_GATES", true),
-    ("summarising_gates", "JOB_KIND_SUMMARISE_GATES", true),
-    ("pushing", "JOB_KIND_PUSH", true),
-    ("reviewing", "JOB_KIND_REVIEW", true),
-    ("addressing", "JOB_KIND_ADDRESS", true),
-    ("landing_floor", "JOB_KIND_LANDING_FLOOR", true),
-    ("landing_judging", "JOB_KIND_LANDING_JUDGE", true),
-    ("landing_deciding", "JOB_KIND_DECIDE_LANDING", true),
-    ("releasing", "JOB_KIND_RELEASE", true),
-    ("queued", "JOB_KIND_PREPARE", false),
-    ("awaiting_children", "JOB_KIND_RELEASE", false),
-    ("merging", "JOB_KIND_AWAIT_MERGED", false),
-    ("awaiting_input", "INTERACTION_KIND_ANSWER", false),
+    ("JOB_STATE_PREPARING", "JOB_KIND_PREPARE", true),
+    ("JOB_STATE_ANALYSING", "JOB_KIND_ANALYSE", true),
+    ("JOB_STATE_RECLASSIFYING", "JOB_KIND_RECLASSIFY", true),
+    ("JOB_STATE_DESIGNING", "JOB_KIND_DESIGN", true),
+    ("JOB_STATE_DECOMPOSING", "JOB_KIND_DECOMPOSE", true),
+    ("JOB_STATE_FILING_CHILDREN", "JOB_KIND_FILE_CHILDREN", true),
+    ("JOB_STATE_PLANNING", "JOB_KIND_PLAN", true),
+    ("JOB_STATE_PLAN_FLOOR", "JOB_KIND_PLAN_FLOOR", true),
+    ("JOB_STATE_ASSESSING", "JOB_KIND_ASSESS", true),
+    ("JOB_STATE_DECIDING", "JOB_KIND_DECIDE_PLAN", true),
+    ("JOB_STATE_IMPLEMENTING", "JOB_KIND_IMPLEMENT", true),
+    ("JOB_STATE_COMMITTING", "JOB_KIND_COMMIT", true),
+    ("JOB_STATE_GATING", "JOB_KIND_GATES", true),
     (
-        "awaiting_design_approval",
+        "JOB_STATE_SUMMARISING_GATES",
+        "JOB_KIND_SUMMARISE_GATES",
+        true,
+    ),
+    ("JOB_STATE_PUSHING", "JOB_KIND_PUSH", true),
+    ("JOB_STATE_REVIEWING", "JOB_KIND_REVIEW", true),
+    ("JOB_STATE_ADDRESSING", "JOB_KIND_ADDRESS", true),
+    ("JOB_STATE_LANDING_FLOOR", "JOB_KIND_LANDING_FLOOR", true),
+    ("JOB_STATE_LANDING_JUDGING", "JOB_KIND_LANDING_JUDGE", true),
+    (
+        "JOB_STATE_LANDING_DECIDING",
+        "JOB_KIND_DECIDE_LANDING",
+        true,
+    ),
+    ("JOB_STATE_RELEASING", "JOB_KIND_RELEASE", true),
+    ("JOB_STATE_QUEUED", "JOB_KIND_PREPARE", false),
+    ("JOB_STATE_AWAITING_CHILDREN", "JOB_KIND_RELEASE", false),
+    ("JOB_STATE_MERGING", "JOB_KIND_AWAIT_MERGED", false),
+    ("JOB_STATE_AWAITING_INPUT", "INTERACTION_KIND_ANSWER", false),
+    (
+        "JOB_STATE_AWAITING_DESIGN_APPROVAL",
         "INTERACTION_KIND_APPROVE_DESIGN",
         false,
     ),
     (
-        "awaiting_decomposition_approval",
+        "JOB_STATE_AWAITING_DECOMPOSITION_APPROVAL",
         "INTERACTION_KIND_APPROVE_DECOMPOSITION",
         false,
     ),
     (
-        "awaiting_plan_approval",
+        "JOB_STATE_AWAITING_PLAN_APPROVAL",
         "INTERACTION_KIND_APPROVE_PLAN",
         false,
     ),
-    ("ready", "INTERACTION_KIND_REVIEW_PR", false),
+    ("JOB_STATE_READY", "INTERACTION_KIND_REVIEW_PR", false),
     (
-        "awaiting_external_steps",
+        "JOB_STATE_AWAITING_EXTERNAL_STEPS",
         "INTERACTION_KIND_EXTERNAL_STEPS",
         false,
     ),
-    ("escalated", "INTERACTION_KIND_ESCALATION", false),
+    ("JOB_STATE_ESCALATED", "INTERACTION_KIND_ESCALATION", false),
 ];
 
 fn key_of(state: &str) -> Option<(&'static str, bool)> {
@@ -224,7 +234,7 @@ fn plan_case(row: &Row, case: &Case) -> Planned {
     planned
 }
 
-fn the_row(from: Kind, running: bool, event: Event, guard: Guard) -> &'static Row {
+fn the_row(from: Kind, running: bool, event: v1::Event, guard: Guard) -> &'static Row {
     rows_for(from, running, event)
         .expect("a key of the table")
         .into_iter()
@@ -293,6 +303,19 @@ fn every_base_row_has_a_counterpart() {
             actions,
         ] = cols[..].try_into().unwrap();
         let running = running == "true";
+        assert!(
+            JobState::from_str_name(base).is_some_and(|s| s != JobState::Unspecified),
+            "{line}"
+        );
+        assert!(
+            v1::Event::from_str_name(event).is_some_and(|e| e != v1::Event::Unspecified),
+            "{line}"
+        );
+        assert!(
+            JobState::from_str_name(base_target).is_some_and(|s| s != JobState::Unspecified)
+                || ["resume", "current_step"].contains(&base_target),
+            "{line}"
+        );
         assert_eq!(key_of(base), Some((kind, running)), "{line}");
         states.entry(base).or_default().insert((kind, running));
         let rows: Vec<_> = table()
@@ -301,7 +324,7 @@ fn every_base_row_has_a_counterpart() {
             .filter(|(_, r)| {
                 r.from.as_str_name() == kind
                     && r.running == running
-                    && r.event.as_str() == event
+                    && r.event.as_str_name() == event
                     && r.guard.as_str() == guard
             })
             .collect();
@@ -368,7 +391,7 @@ fn unknown_keys_are_refused() {
     let row = Row {
         from: Kind::Job(JobKind::Land),
         running: true,
-        event: Event::Dispatch,
+        event: v1::Event::Dispatch,
         guard: Guard::Always,
         target: Target::End,
         actions: Vec::new(),
@@ -378,14 +401,14 @@ fn unknown_keys_are_refused() {
         Some(PlanError::NotInTable {
             from: row.from,
             running: true,
-            event: Event::Dispatch
+            event: v1::Event::Dispatch
         })
     );
     // `dispatch` without the facts that allow it.
     let row = the_row(
         Kind::Job(JobKind::Prepare),
         false,
-        Event::Dispatch,
+        v1::Event::Dispatch,
         Guard::Dispatchable,
     );
     assert!(matches!(
@@ -425,7 +448,7 @@ fn file_children_plans_children_and_edges() {
     let row = the_row(
         Kind::Job(JobKind::FileChildren),
         true,
-        Event::ChildrenFiled,
+        v1::Event::ChildrenFiled,
         Guard::Always,
     );
     let children = [
@@ -535,7 +558,10 @@ fn file_children_plans_children_and_edges() {
 
 #[test]
 fn effects_name_no_msw_state_value() {
-    let states: HashSet<&str> = JobState::ALL.iter().map(|s| s.as_str()).collect();
+    let states: HashSet<&str> = specified::<JobState>()
+        .map(|s| s.as_str_name())
+        .chain(VALUES)
+        .collect();
     let effect_names: HashSet<&str> = table()
         .iter()
         .flat_map(|r| r.actions.iter())
@@ -626,7 +652,7 @@ fn io_actions_become_effect_jobs() {
     // The release step escalates: the escalation blocks release through one `interaction` edge
     // only, and its effects block release and the escalation.
     let release = Kind::Job(JobKind::Release);
-    let row = the_row(release, true, Event::InputUnusable, Guard::Always);
+    let row = the_row(release, true, v1::Event::InputUnusable, Guard::Always);
     let planned = plan_row(row);
     assert_eq!(planned.jobs.len(), 1);
     assert_eq!(planned.jobs[0].kind, escalation_kind());
@@ -647,7 +673,7 @@ fn io_actions_become_effect_jobs() {
     // The cancel rows of release, running or waiting, and of the external steps.
     let external = Kind::Interaction(InteractionKind::ExternalSteps);
     for (from, running) in [(release, true), (release, false), (external, false)] {
-        let row = the_row(from, running, Event::Cancel, Guard::Always);
+        let row = the_row(from, running, v1::Event::Cancel, Guard::Always);
         let planned = plan_row(row);
         assert_eq!(planned.lifecycle, Some(Lifecycle::Cancel), "{row:?}");
         assert!(planned.edges.is_empty(), "{row:?}");
@@ -659,7 +685,7 @@ fn io_actions_become_effect_jobs() {
 #[test]
 fn release_completion_plans_post_release_jobs() {
     let release = Kind::Job(JobKind::Release);
-    let row = the_row(release, true, Event::Released, Guard::ExternalSteps);
+    let row = the_row(release, true, v1::Event::Released, Guard::ExternalSteps);
     let planned = plan_row(row);
     assert_eq!(planned.jobs.len(), 1);
     assert_eq!(
@@ -682,7 +708,7 @@ fn release_completion_plans_post_release_jobs() {
         );
     }
 
-    let row = the_row(release, true, Event::Released, Guard::NoExternalSteps);
+    let row = the_row(release, true, v1::Event::Released, Guard::NoExternalSteps);
     let planned = plan_row(row);
     assert_eq!(row.target, Target::End);
     assert!(planned.jobs.is_empty());
@@ -695,7 +721,7 @@ fn decomposed_parent_release_completes_on_children_done() {
     let row = the_row(
         Kind::Job(JobKind::Release),
         false,
-        Event::ChildrenDone,
+        v1::Event::ChildrenDone,
         Guard::Always,
     );
     assert!(row.post_release());
@@ -708,7 +734,7 @@ fn decomposed_parent_release_completes_on_children_done() {
 
 #[test]
 fn answer_resumes_the_asking_stage() {
-    let asking = the_row(analyse(), true, Event::StageNeedsInput, Guard::Always);
+    let asking = the_row(analyse(), true, v1::Event::StageNeedsInput, Guard::Always);
     let planned = plan_row(asking);
     assert_eq!(planned.jobs.len(), 1);
     assert_eq!(
@@ -727,7 +753,7 @@ fn answer_resumes_the_asking_stage() {
     assert_eq!(planned.item.counters.resume, Some(JobKind::Analyse));
 
     let answer = Kind::Interaction(InteractionKind::Answer);
-    let answered = the_row(answer, false, Event::Answered, Guard::TrustedAnswer);
+    let answered = the_row(answer, false, v1::Event::Answered, Guard::TrustedAnswer);
     let mut case = setup(answered);
     case.item = planned.item;
     let resumed = plan_case(answered, &case);
@@ -779,7 +805,7 @@ fn dispatching_a_queued_item_plans_nothing() {
     let row = the_row(
         Kind::Job(JobKind::Prepare),
         false,
-        Event::Dispatch,
+        v1::Event::Dispatch,
         Guard::Dispatchable,
     );
     assert_eq!(row.target, Target::Start);
@@ -794,7 +820,7 @@ fn dispatching_a_queued_item_plans_nothing() {
 #[test]
 fn planned_jobs_carry_their_counters() {
     let gates = Kind::Job(JobKind::Gates);
-    let row = the_row(gates, true, Event::GatesFailed, Guard::GateRoundsLeft);
+    let row = the_row(gates, true, v1::Event::GatesFailed, Guard::GateRoundsLeft);
     let mut case = setup(row);
     case.job = JobCounters {
         attempts: 2,
@@ -813,7 +839,7 @@ fn planned_jobs_carry_their_counters() {
     let row = the_row(
         Kind::Job(JobKind::Commit),
         true,
-        Event::Committed,
+        v1::Event::Committed,
         Guard::Always,
     );
     let mut case = setup(row);
@@ -833,7 +859,7 @@ fn planned_jobs_carry_their_counters() {
     let row = the_row(
         Kind::Job(JobKind::Push),
         true,
-        Event::PushConflict,
+        v1::Event::PushConflict,
         Guard::Always,
     );
     let mut case = setup(row);
@@ -845,7 +871,12 @@ fn planned_jobs_carry_their_counters() {
     assert_eq!(planned.jobs[0].counters, JobCounters::default());
 
     // A retry keeps the job and counts the failure on it.
-    let row = the_row(analyse(), true, Event::AttemptFailed, Guard::AttemptsLeft);
+    let row = the_row(
+        analyse(),
+        true,
+        v1::Event::AttemptFailed,
+        Guard::AttemptsLeft,
+    );
     let planned = plan_row(row);
     assert_eq!(
         planned.kept,
@@ -863,7 +894,7 @@ fn escalation_continue_and_steer_reset_the_resumed_job() {
         attempts: CounterWrite::Reset,
         gate_rounds: CounterWrite::Reset,
     };
-    for event in [Event::Continue, Event::Steer] {
+    for event in [v1::Event::Continue, v1::Event::Steer] {
         let row = the_row(escalation_kind(), false, event, Guard::EscalatedOtherwise);
         let planned = plan_row(row);
         let resume = planned.resume.clone().expect("a resume");
@@ -917,7 +948,12 @@ fn escalation_continue_and_steer_reset_the_resumed_job() {
 fn superseding_an_escalation_drops_the_blocked_job() {
     // `replan` after an `attempts_exhausted` escalation whose failed job stays: the job is
     // dropped, and `plan` is planned in its place.
-    let row = the_row(escalation_kind(), false, Event::Replan, Guard::Replannable);
+    let row = the_row(
+        escalation_kind(),
+        false,
+        v1::Event::Replan,
+        Guard::Replannable,
+    );
     let mut case = setup(row);
     case.blocked = Some(Kind::Job(JobKind::Implement));
     case.escalation = Some(EscalationPayload {
@@ -956,11 +992,11 @@ fn superseding_an_escalation_drops_the_blocked_job() {
     let resume = the_row(
         escalation_kind(),
         false,
-        Event::Continue,
+        v1::Event::Continue,
         Guard::EscalatedOtherwise,
     );
     assert_eq!(plan_row(resume).blocked, Some(BlockedFate::Reopen));
-    let cancel = the_row(escalation_kind(), false, Event::Cancel, Guard::Always);
+    let cancel = the_row(escalation_kind(), false, v1::Event::Cancel, Guard::Always);
     assert_eq!(plan_row(cancel).blocked, None);
 
     // Only the rows of an answer or an escalation decide it.
@@ -1026,7 +1062,7 @@ fn exhaustion_plans_one_escalation_blocking_the_job() {
     let row = the_row(
         analyse(),
         true,
-        Event::AttemptFailed,
+        v1::Event::AttemptFailed,
         Guard::AttemptsExhausted,
     );
     let planned = plan_row(row);
@@ -1084,7 +1120,7 @@ fn deadmitted_item_plans_nothing() {
 
 #[test]
 fn escalation_cancel_names_lifecycle() {
-    let row = the_row(escalation_kind(), false, Event::Cancel, Guard::Always);
+    let row = the_row(escalation_kind(), false, v1::Event::Cancel, Guard::Always);
     let planned = plan_row(row);
     assert_eq!(planned.lifecycle, Some(Lifecycle::Cancel));
     assert_eq!(planned.resume, None);

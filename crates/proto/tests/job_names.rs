@@ -1,17 +1,45 @@
-//! The stored names of `Executor`, `JobStatus`, `BlockReason`, `WorkItemKind`, `JobKind`,
-//! `InteractionKind` and `EscalationCause`: every value of each, read from the embedded
-//! descriptor set through `mintswarm_proto::descriptor_pool`, round-trips through `as_str_name()`
-//! and `from_str_name()`, `Display` writes the same name, and `job::specified` walks exactly the
-//! values other than `*_UNSPECIFIED`, in number order. A job's stored `Kind` reads back every
-//! job and interaction kind name, and no other.
+//! The stored names of all ten `job/v1` enums, `Executor`, `JobStatus`, `BlockReason`,
+//! `WorkItemKind`, `JobKind`, `InteractionKind`, `EscalationCause`, `JobState`, `Event` and
+//! `AssignReason`: every value of each, read from the embedded descriptor set through
+//! `mintswarm_proto::descriptor_pool`, round-trips through `as_str_name()` and `from_str_name()`,
+//! `Display` writes the same name, and `job::specified` walks exactly the values other than
+//! `*_UNSPECIFIED`, in number order. A job's stored `Kind` reads back every job and interaction
+//! kind name, and no other. `job.proto` holds exactly these ten enums and no message.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::specified;
-use mintswarm_proto::job::v1::{
-    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
-};
+use mintswarm_proto::job::v1;
+use mintswarm_proto::job::v1::{InteractionKind, JobKind};
+use mintswarm_proto::prost_types::EnumDescriptorProto;
+
+/// The vocabulary file, its name in the descriptor set.
+const JOB_PROTO: &str = "mintswarm/job/v1/job.proto";
+
+/// The ten enums the package holds.
+const VOCABULARY: [&str; 10] = [
+    "WorkItemKind",
+    "JobState",
+    "Event",
+    "EscalationCause",
+    "AssignReason",
+    "JobKind",
+    "InteractionKind",
+    "Executor",
+    "JobStatus",
+    "BlockReason",
+];
+
+/// `job.proto`'s message count and enum descriptors, from the embedded descriptor set.
+fn job_file() -> (usize, Vec<EnumDescriptorProto>) {
+    let file = mintswarm_proto::descriptor_pool()
+        .expect("the embedded descriptor set decodes")
+        .get_file_by_name(JOB_PROTO)
+        .expect("the descriptor set holds job.proto");
+    let file = file.file_descriptor_proto();
+    (file.message_type.len(), file.enum_type.clone())
+}
 
 /// A test that every value of `mintswarm_proto::job::v1::$name` in the descriptor pool
 /// round-trips through its names and is walked by `specified`.
@@ -34,10 +62,10 @@ macro_rules! round_trip {
 
             let mut expected = Vec::new();
             for (number, name) in &values {
-                let value = $name::try_from(*number)
+                let value = v1::$name::try_from(*number)
                     .unwrap_or_else(|_| panic!("{name} = {number} converts"));
                 assert_eq!(value.as_str_name(), name);
-                assert_eq!($name::from_str_name(name), Some(value), "{name}");
+                assert_eq!(v1::$name::from_str_name(name), Some(value), "{name}");
                 assert_eq!(value.to_string(), *name);
                 if *number == 0 {
                     assert!(name.ends_with("_UNSPECIFIED"), "{name} is numbered 0");
@@ -46,7 +74,7 @@ macro_rules! round_trip {
                 }
             }
 
-            let walked: Vec<$name> = specified::<$name>().collect();
+            let walked: Vec<v1::$name> = specified::<v1::$name>().collect();
             assert_eq!(walked, expected);
         }
     };
@@ -59,6 +87,9 @@ round_trip!(work_item_kind_round_trips, WorkItemKind);
 round_trip!(job_kind_round_trips, JobKind);
 round_trip!(interaction_kind_round_trips, InteractionKind);
 round_trip!(escalation_cause_round_trips, EscalationCause);
+round_trip!(job_state_round_trips, JobState);
+round_trip!(event_round_trips, Event);
+round_trip!(assign_reason_round_trips, AssignReason);
 
 #[test]
 fn kind_reads_back_every_stored_name() {
@@ -83,4 +114,17 @@ fn kind_reads_back_every_stored_name() {
     ] {
         assert_eq!(Kind::from_str_name(refused), None, "{refused}");
     }
+}
+
+#[test]
+fn package_holds_only_the_vocabulary() {
+    let (messages, enums) = job_file();
+    assert_eq!(messages, 0, "job.proto defines no messages");
+
+    let names: BTreeSet<&str> = enums.iter().map(EnumDescriptorProto::name).collect();
+    assert_eq!(names, BTreeSet::from(VOCABULARY));
+    assert!(
+        names.iter().all(|name| !name.contains("AttemptOutcome")),
+        "the attempt outcome is runner.v1's AttemptOutcomeKind"
+    );
 }

@@ -9,7 +9,6 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
-use mintswarm_domain::job::{Event, JobState};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use mintswarm_proto::job::kind::{Kind, Step};
@@ -19,8 +18,9 @@ use mintswarm_proto::job::queue::{
     NewJob, NewJobScope, RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
+use mintswarm_proto::job::v1;
 use mintswarm_proto::job::v1::{
-    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobStatus,
+    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, JobState, JobStatus,
 };
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
@@ -504,7 +504,7 @@ fn outcomes_follow_the_retry_rules() {
     for outcome in specified::<AttemptOutcomeKind>() {
         assert_eq!(
             outcome.counts_as_attempt(),
-            outcome.event() == Some(Event::AttemptFailed),
+            outcome.event() == Some(v1::Event::AttemptFailed),
             "{outcome}"
         );
     }
@@ -884,4 +884,22 @@ fn kind_classes_mirror_the_state_classes() {
     }
     assert!(!JobKind::Unspecified.is_stage());
     assert!(!JobKind::Unspecified.is_step());
+}
+
+#[test]
+fn state_classes_are_disjoint() {
+    for state in specified::<JobState>() {
+        let classes = [
+            state.is_terminal(),
+            state.is_human_wait(),
+            state.is_stage(),
+            state.is_step(),
+        ];
+        assert!(classes.iter().filter(|c| **c).count() <= 1, "{state}");
+    }
+    let unspecified = JobState::Unspecified;
+    assert!(!unspecified.is_terminal());
+    assert!(!unspecified.is_human_wait());
+    assert!(!unspecified.is_stage());
+    assert!(!unspecified.is_step());
 }

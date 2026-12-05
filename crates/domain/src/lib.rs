@@ -17,7 +17,6 @@ pub mod hosting;
 pub mod ids;
 pub mod item_dag;
 pub mod item_graph;
-pub mod job;
 pub mod markup;
 pub mod names;
 pub mod ownership;

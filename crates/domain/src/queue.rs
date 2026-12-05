@@ -9,7 +9,8 @@
 
 use std::time::Duration;
 
-use crate::job::ATTEMPT_CAP;
+/// The number of failed attempts after which a stage escalates instead of running again (#3).
+pub const ATTEMPT_CAP: u32 = 3;
 
 /// The `backoff_seconds` of [`Retries::default`], the backoff `pipeline.retries` falls back to.
 pub const DEFAULT_BACKOFF_SECONDS: u64 = 30;

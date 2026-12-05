@@ -208,16 +208,17 @@ impl PgJobQueue {
 
     /// Succeeds once the database holds the queue's schema as the `20261203193607_plane`,
     /// `20261203193837_refused_jobs`, `20261203221632_runner_registry`, `20261203231555_pins`,
-    /// `20261204014144_runner_service`, `20261204153634_field_maps`,
-    /// `20261205014607_job_v1_names`, `20261205103737_attempt_outcome_names` and
-    /// `20261205104047_job_kind_names` migrations create it: the plane-wide jobs' `jobs_scope`
+    /// `20261204014144_runner_service`, `20261204153634_field_maps`, `20261205014607_job_v1_names`,
+    /// `20261205103737_attempt_outcome_names`, `20261205104047_job_kind_names` and
+    /// `20261205134030_assign_reason_names` migrations create it: the plane-wide jobs' `jobs_scope`
     /// constraint, the GitHub status and job log tables, the `evaluate` and `sweep_commit` service
     /// kinds, stored by their generated `job/v1` names (`JOB_KIND_EVALUATE` and
     /// `JOB_KIND_SWEEP_COMMIT`), the runners' `mode` column, `jobs.refused_at`, the registration
     /// tokens table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
     /// `field_maps` table, the jobs' statuses stored by their generated `job/v1` names, and the
-    /// migrations ledger's row of `20261205103737_attempt_outcome_names`, which changes data
-    /// only. Fails with [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.
+    /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
+    /// `20261205134030_assign_reason_names`, which change data only. Fails with
+    /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.
     pub async fn schema_ready(&self) -> Result<(), PgJobQueueError> {
         let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
         let row = object.query_one(sql::SCHEMA_READY, &[]).await.map_err(pg)?;

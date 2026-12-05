@@ -23,14 +23,13 @@ fakes = [
 test-fixtures = []
 
 [dependencies]
-# `otlp` encodes and decodes `domain::facts::Fact`; the receive checks call
-# `BranchName::is_valid`, the branch-name rule; the job modules `job::table`,
-# `job::planner` and `job::counters` use the job vocabulary, and `job::queue`,
-# `job::assignment` and `job::projection` build the queue model, the assigner rules
-# and the kind projection on the domain's ids, job vocabulary, plane types and retry
-# rule; also serves `tests/job_v1.rs`,
-# the temporary parity test against `domain::job`, and `tests/artefact_kind.rs`,
-# the drift test of the generated `ArtefactKind`.
+# `otlp` encodes and decodes the facts of `domain::facts` and `tracker::IssueType`; the
+# receive checks use `vcs::BranchName` and `ids::RepoKey`; the job modules build on the
+# domain's ids, plane types and `work::StepKind`, the retry rule (`queue::{Retries,
+# RetryClass, RetryDecision, DEFAULT_ASSIGNMENT_TIMEOUT, ATTEMPT_CAP}`), `records::Mode`,
+# `names::named_enum` and the `msw-state` constants of `projection` (`NONE` to `DONE`,
+# and `VALUES` in `tests/job_loop.rs`); also serves `tests/artefact_kind.rs` and
+# `tests/frontmatter.rs` with `ArtefactKind` and `Frontmatter`.
 mintswarm-domain = { path = "../domain" }
 prost = { workspace = true }
 prost-reflect = { workspace = true, features = ["serde"] }

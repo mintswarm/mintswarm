@@ -4,8 +4,7 @@
 #![cfg(test)]
 
 use mintswarm_config::{RepoConfig, load_repo_config};
-use mintswarm_domain::job::ATTEMPT_CAP;
-use mintswarm_domain::queue::Retries;
+use mintswarm_domain::queue::{ATTEMPT_CAP, Retries};
 use serde_json::{Value, json};
 
 const REPO_JSON: &str = include_str!("conformance/repo-config.json");
