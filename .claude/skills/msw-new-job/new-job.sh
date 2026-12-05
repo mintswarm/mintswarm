@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # new-job.sh ISSUE SLUG KIND : starts a job: the worktree and branch mintswarm/<issue>-<slug> from
 #   origin/<work branch>, inputs/issue.md, the parent's issue and artefacts, inputs/vcs.json, the
-#   Pipeline state artefact, the `analysing` state and the ancestor decisions.
+#   Pipeline state artefact, the `analysing` state and the ancestor decisions. Copies the main
+#   checkout's build/ort and build/models into the worktree when it has them, so the job's runner
+#   builds and tests need no fetch.
 # new-job.sh --refresh ISSUE SLUG : rebuilds inputs/issue.md, keeping its kind.
 # Refuses job-exists for an existing worktree, no-job-dir for --refresh without one.
 set -euo pipefail
@@ -68,6 +70,12 @@ branch="mintswarm/$issue-$slug"
 msw_fetch
 main="$(msw_main_root)"
 git -C "$main" worktree add -q -b "$branch" "$worktree" "origin/$MSW_WORK_BRANCH" || msw_fail "cannot add the worktree"
+for asset in ort models; do
+    if [ -d "$main/build/$asset" ]; then
+        mkdir -p "$worktree/build"
+        cp -R "$main/build/$asset" "$worktree/build/" || msw_fail "cannot copy build/$asset into the worktree"
+    fi
+done
 job="$worktree/.mintswarm/job"
 mkdir -p "$job/inputs/artefacts" "$job/outputs"
 issue_document "$issue" "$kind" "$job/inputs/issue.md"
