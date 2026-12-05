@@ -24,8 +24,8 @@ use mintswarm_runner::tool::landing_floor;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     address, artefact, check, commit, decomposition_floor, fact, frontmatter, gate_launch,
-    gate_paths, gate_select, glossary, guideline_pack, msw_vcs, plan_decision, plan_floor, pr,
-    pr_labels, push, readiness, render_agents, run_gates, save_output, ship, size,
+    gate_paths, gate_select, glossary, guideline_pack, job_inputs, msw_vcs, plan_decision,
+    plan_floor, pr, pr_labels, push, readiness, render_agents, run_gates, save_output, ship, size,
 };
 
 /// The mintswarm runner
@@ -214,6 +214,17 @@ enum Tool {
     )]
     KeepRound {
         /// The arguments of `keep-round.py`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Hand upstream stages' saved documents to a new job from their result records
+    #[command(
+        name = "job-inputs",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool job-inputs RECORD..."
+    )]
+    JobInputs {
+        /// The result records, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -678,6 +689,15 @@ fn main() -> ExitCode {
         Command::Tool(Tool::KeepRound { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             keep_round::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::JobInputs { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            job_inputs::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),
