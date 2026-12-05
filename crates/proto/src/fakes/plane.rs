@@ -58,6 +58,51 @@
 //! handled. It covers nothing still on the wire, so a test first sends a
 //! `Heartbeat` and awaits its `HeartbeatAck`.
 //!
+//! # Claims and dispatch
+//!
+//! [`RunningFakePlane::assign`] and [`RunningFakePlane::assign_work`] queue
+//! exactly what they are given for the runner, a default `StageJob` or a
+//! typed `StepJob`, each checked as the runner will receive it. Queuing first
+//! writes the attempt's lease row: with no row, or one below the epoch, the
+//! row becomes `Assigned` at the epoch (a re-grant, for an existing row); a
+//! row at the epoch keeps its state; a row above it is a bug in the test,
+//! which panics. A row's epoch never decreases. The attempt number is one
+//! more than the job's other attempts assigned so far.
+//!
+//! A claim takes up to its `slots` of the runner's queue, in order, at once;
+//! with nothing to take it stays open, and queuing work, or setting
+//! [`RunningFakePlane::ignore_step_kinds`], answers it without waiting for
+//! the plane clock. A claim still open after `claim_wait_seconds` gets
+//! `no_work`. A `StepJob` whose kind is missing from the stream's
+//! `Hello.step_kinds` stays queued unless the runner's bypass is set, and the
+//! items behind it can still go out. A taken assignment's lease is renewed
+//! to `lease_seconds` from now.
+//!
+//! One lease test governs dispatch, re-delivery and credential answers: the
+//! fence `(job_id, attempt_id, lease_epoch)` matches the attempt's row, which
+//! is `Assigned` or `Started` and runs past plane now. A queued assignment
+//! that fails it when a claim would take it is dropped.
+//!
+//! An accepted `Hello` under an unchanged outbox epoch queues again each
+//! assignment of the runner that is still `Assigned`, with no
+//! `attempt_started`, and within its lease (design §7.2). A started attempt
+//! is not re-delivered; a lease seeded with [`RunningFakePlane::seed_lease`]
+//! has no assignment to re-deliver.
+//!
+//! # Credentials
+//!
+//! A `CredentialRequest` that fails the lease test is `Denied{stale_fence}`.
+//! A fetch at the current lease gets a `contents: read` credential that lives
+//! as long as an access token. A push at the current lease takes a grant
+//! armed for that very lease, a `contents: write` credential expiring its
+//! `expires_in` after plane now; otherwise it is held, and a grant armed for
+//! another lease is discarded. [`RunningFakePlane::grant_push_credential`]
+//! answers the attempt's oldest held request that still passes the lease
+//! test, denies the stale ones before it and drops those whose stream ended;
+//! with none answered, it arms the grant for the attempt's current lease, if
+//! it has one. Revoking or re-granting a lease denies its held requests and
+//! discards its armed grant at once. The `PushBinding` is not checked.
+//!
 //! A stream ends with OK after a rejected `HelloAck`, `GoAway{superseded}`,
 //! `GoAway{token_expired}` or the runner's `Goodbye`; with `GoAway{shutdown}`
 //! and then `UNAVAILABLE` on a restart or when the [`RunningFakePlane`] is
@@ -105,9 +150,11 @@ use crate::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, ConnectRequest, Directive, GetBlobHeader,
     GetBlobRequest, GetBlobResponse, PlaneAttemptState, ProjectRepository, PutBlobRequest,
     PutBlobResponse, RegisterRequest, RegisterResponse, StatBlobsRequest, StatBlobsResponse,
-    directive, get_blob_response, put_blob_request,
+    StepJob, assignment, directive, get_blob_response, put_blob_request,
 };
 
+mod assign;
+mod credentials;
 mod ledger;
 mod stream;
 
@@ -472,20 +519,69 @@ impl RunningFakePlane {
         }
     }
 
-    /// Revokes the attempt's lease: its heartbeats are answered `revoked` and
-    /// its events are fenced. Returns whether the attempt was known.
+    /// Queues a default `StageJob` of `attempt_id` of `job_id` under lease
+    /// `epoch` for the runner's next claim, answering an open one at once.
+    ///
+    /// # Panics
+    ///
+    /// When the attempt's lease is already at a higher epoch.
+    pub fn assign(&self, runner_id: &str, job_id: &str, attempt_id: &str, epoch: u64) {
+        let work = assignment::Work::Stage(assign::default_stage_job(job_id, attempt_id));
+        let mut state = self.plane.lock();
+        self.plane
+            .queue_assignment(&mut state, runner_id, job_id, attempt_id, epoch, work);
+    }
+
+    /// Queues `work` as a `StepJob` of `attempt_id` of `job_id` under lease
+    /// `epoch`, as [`assign`](Self::assign) does; the ids are set from the
+    /// arguments, and an empty `base` becomes the fake's commit.
+    ///
+    /// # Panics
+    ///
+    /// When the attempt's lease is already at a higher epoch, or `work` fails
+    /// the `Assignment` receive check.
+    pub fn assign_work(
+        &self,
+        runner_id: &str,
+        job_id: &str,
+        attempt_id: &str,
+        epoch: u64,
+        work: StepJob,
+    ) {
+        let work = assignment::Work::Step(assign::step_work(job_id, attempt_id, work));
+        let mut state = self.plane.lock();
+        self.plane
+            .queue_assignment(&mut state, runner_id, job_id, attempt_id, epoch, work);
+    }
+
+    /// Makes dispatch to the runner ignore its `Hello.step_kinds`, or heed
+    /// them again, until set otherwise; open claims are served at once.
+    pub fn ignore_step_kinds(&self, runner_id: &str, ignore: bool) {
+        Plane::set_ignore_step_kinds(&mut self.plane.lock(), runner_id, ignore);
+    }
+
+    /// Answers the attempt's held push credential request with a credential
+    /// expiring `expires_in` after plane now, or arms the grant for its next
+    /// push request at the current lease.
+    pub fn grant_push_credential(&self, attempt_id: &str, expires_in: Duration) {
+        Plane::grant_push(&mut self.plane.lock(), attempt_id, expires_in);
+    }
+
+    /// Revokes the attempt's lease: its heartbeats are answered `revoked`,
+    /// its events are fenced and its held push requests denied. Returns
+    /// whether the attempt was known.
     pub fn revoke_lease(&self, attempt_id: &str) -> bool {
-        match self.plane.lock().ledger.attempts.get_mut(attempt_id) {
-            Some(attempt) => {
-                attempt.state = AttemptState::Revoked;
-                true
-            }
-            None => false,
-        }
+        let mut state = self.plane.lock();
+        let Some(attempt) = state.ledger.attempts.get_mut(attempt_id) else {
+            return false;
+        };
+        attempt.state = AttemptState::Revoked;
+        Plane::recheck_held(&mut state, attempt_id);
+        true
     }
 
     /// Seeds a lease, replacing any the attempt had: seeding at a higher
-    /// epoch re-grants it.
+    /// epoch re-grants it, denying the held push requests of the old lease.
     pub fn seed_lease(&self, lease: SeededLease) {
         let mut state = self.plane.lock();
         let now = state.clock.now();
@@ -500,7 +596,7 @@ impl RunningFakePlane {
             state.ledger.runner(&lease.runner_id).outbox_epoch = Some(epoch);
         }
         state.ledger.attempts.insert(
-            lease.attempt_id,
+            lease.attempt_id.clone(),
             AttemptRecord {
                 runner_id: lease.runner_id,
                 job_id: lease.job_id,
@@ -509,6 +605,7 @@ impl RunningFakePlane {
                 state: attempt_state,
             },
         );
+        Plane::recheck_held(&mut state, &lease.attempt_id);
     }
 
     /// Issues a directive to the runner and returns its `directive_id`. A live

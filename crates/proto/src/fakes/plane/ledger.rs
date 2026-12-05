@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::assign::Dispatch;
+use super::credentials::Credentials;
 use super::stream::Command;
 use super::{Plane, RESTART_GRACE, Restart, State};
 use crate::runner::v1::{
@@ -61,7 +63,8 @@ pub struct AttemptRecord {
 }
 
 impl AttemptRecord {
-    fn held(&self) -> bool {
+    /// Whether the attempt's runner still holds it: `Assigned` or `Started`.
+    pub(super) fn held(&self) -> bool {
         matches!(self.state, AttemptState::Assigned | AttemptState::Started)
     }
 }
@@ -134,6 +137,10 @@ pub(super) struct Ledger {
     directives: Vec<DirectiveRecord>,
     /// The counters.
     pub(super) counters: Counters,
+    /// The runners' queues and stored assignments.
+    pub(super) dispatch: Dispatch,
+    /// The held push requests and armed grants.
+    pub(super) credentials: Credentials,
 }
 
 /// A runner's accepted session.
@@ -237,7 +244,7 @@ impl Ledger {
     }
 
     /// Whether `key` is still the runner's registered session.
-    fn check(&self, runner_id: &str, key: &SessionKey) -> Result<(), EndReason> {
+    pub(super) fn check(&self, runner_id: &str, key: &SessionKey) -> Result<(), EndReason> {
         match self.registry.get(runner_id) {
             Some(registered) if registered.key == *key && key.generation == self.generation => {
                 Ok(())
@@ -339,6 +346,7 @@ impl State {
         let ledger = &mut self.ledger;
         ledger.live.remove(&key.session_id);
         ledger.end_reasons.remove(&key.session_id);
+        ledger.credentials.drop_session(key);
         if ledger
             .registry
             .get(runner_id)
@@ -352,6 +360,7 @@ impl State {
     pub(super) fn unregister(&mut self, runner_id: &str, reason: EndReason) {
         let ledger = &mut self.ledger;
         if let Some(registered) = ledger.registry.remove(runner_id) {
+            ledger.credentials.drop_session(&registered.key);
             ledger
                 .end_reasons
                 .insert(registered.key.session_id.clone(), reason);
@@ -386,6 +395,7 @@ impl State {
         let ledger = &mut self.ledger;
         ledger.generation = ledger.generation.saturating_add(1);
         for (_, registered) in ledger.registry.drain() {
+            ledger.credentials.drop_session(&registered.key);
             ledger
                 .end_reasons
                 .insert(registered.key.session_id, EndReason::Restarted);
@@ -406,6 +416,8 @@ impl State {
                 ledger.runners.clear();
                 ledger.events.clear();
                 ledger.directives.clear();
+                ledger.dispatch.clear();
+                ledger.credentials.clear();
                 self.blobs.clear();
             }
         }
@@ -631,11 +643,15 @@ impl Plane {
             commands: commands.clone(),
         };
         if let Some(older) = ledger.registry.insert(runner_id.to_owned(), registered) {
+            ledger.credentials.drop_session(&older.key);
             ledger
                 .end_reasons
                 .insert(older.key.session_id.clone(), EndReason::Superseded);
             // A session that ended has nothing to close.
             let _ = older.commands.send(Command::End(EndReason::Superseded));
+        }
+        if !new_epoch {
+            Self::requeue_unstarted(state, runner_id);
         }
         Ok(HelloAck {
             result: Some(hello_ack::Result::Accepted(accepted)),

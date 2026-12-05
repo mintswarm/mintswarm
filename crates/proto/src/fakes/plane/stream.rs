@@ -18,9 +18,9 @@ use super::ledger::{EndReason, Ingested, SessionKey};
 use super::{NEED_BLOBS, Plane};
 use crate::check::{Receive, Rule};
 use crate::runner::v1::{
-    ClaimRefusalReason, ClaimRefused, ClaimResult, ConnectRequest, ConnectResponse, Directive,
-    GoAway, GoAwayReason, NoWork, Reauthenticated, Resend, RunnerMode, claim_result,
-    connect_request, connect_response, hello_ack,
+    Assignment, ClaimRefusalReason, ClaimRefused, ClaimResult, ConnectRequest, ConnectResponse,
+    CredentialResponse, Directive, GoAway, GoAwayReason, NoWork, Reauthenticated, Resend,
+    RunnerMode, claim_result, connect_request, connect_response, hello_ack,
 };
 
 /// What the plane tells a session from outside its stream.
@@ -39,6 +39,11 @@ pub(super) enum Command {
     /// The runner's acks are no longer withheld or delayed: send a pending
     /// `Ack` now.
     AcksReleased,
+    /// Work was queued for the runner, or its step-kinds bypass changed:
+    /// serve the open claims.
+    WorkQueued,
+    /// Send the answer to a held credential request.
+    Credential(CredentialResponse),
     /// End the stream for the reason given.
     End(EndReason),
 }
@@ -86,6 +91,17 @@ struct Accepted {
     outbox_epoch: String,
     observer: bool,
     need_blobs: bool,
+    /// The step kinds the `Hello` declared.
+    step_kinds: Vec<i32>,
+}
+
+/// A claim waiting for work or for its `no_work`.
+#[derive(Debug)]
+struct OpenClaim {
+    request_id: String,
+    slots: u32,
+    /// The plane time of its `no_work`.
+    due: SystemTime,
 }
 
 /// One `Connect` stream's state.
@@ -98,8 +114,8 @@ struct Session {
     /// When the stream's access token expires, by the plane clock.
     token_expiry: SystemTime,
     accepted: Option<Accepted>,
-    /// Open claims, by `request_id`, with the plane time of their `no_work`.
-    claims: Vec<(String, SystemTime)>,
+    /// Open claims, oldest first.
+    claims: Vec<OpenClaim>,
     /// When a delayed `Ack` is sent.
     ack_due: Option<SystemTime>,
     /// Whether an `Ack` waits for the runner's acks to be released.
@@ -144,7 +160,7 @@ impl Session {
         let deadline = self
             .claims
             .iter()
-            .map(|(_, due)| *due)
+            .map(|claim| claim.due)
             .chain(self.ack_due)
             .chain(std::iter::once(self.token_expiry))
             .min()?;
@@ -156,6 +172,57 @@ impl Session {
         // A runner that stopped reading has closed its stream; the inbound
         // side ends the session.
         let _ = self.out.send(Ok(ConnectResponse { body: Some(body) }));
+    }
+
+    /// Sends `body` after checking it as the runner will, in debug builds.
+    fn send_checked(&self, body: connect_response::Body) {
+        let response = ConnectResponse { body: Some(body) };
+        debug_assert!(
+            response.clone().receive().is_ok(),
+            "the fake plane built a response its receive check refuses: {response:?}"
+        );
+        let _ = self.out.send(Ok(response));
+    }
+
+    /// Answers the claim `request_id` with `assignments`.
+    fn send_work(&self, request_id: String, assignments: Vec<Assignment>) {
+        self.send_checked(connect_response::Body::ClaimResult(ClaimResult {
+            request_id,
+            assignments,
+            result: None,
+        }));
+    }
+
+    /// Answers each open claim, oldest first, that the runner's queue has
+    /// work for.
+    fn serve_claims(&mut self) -> Flow {
+        let Some(accepted) = &self.accepted else {
+            return Flow::Continue;
+        };
+        if accepted.observer {
+            return Flow::Continue;
+        }
+        let step_kinds = accepted.step_kinds.clone();
+        let mut open = Vec::new();
+        for claim in std::mem::take(&mut self.claims) {
+            let taken = {
+                let mut state = self.plane.lock();
+                self.plane.take_work(
+                    &mut state,
+                    &self.runner_id,
+                    &self.key,
+                    &step_kinds,
+                    claim.slots,
+                )
+            };
+            match taken {
+                Err(reason) => return self.end(reason),
+                Ok(work) if work.is_empty() => open.push(claim),
+                Ok(work) => self.send_work(claim.request_id, work),
+            }
+        }
+        self.claims = open;
+        Flow::Continue
     }
 
     /// Ends the stream with `status`.
@@ -221,6 +288,11 @@ impl Session {
                 }
                 Flow::Continue
             }
+            Command::WorkQueued => self.serve_claims(),
+            Command::Credential(response) => {
+                self.send_checked(connect_response::Body::CredentialResponse(response));
+                Flow::Continue
+            }
             Command::End(reason) => self.end(reason),
         }
     }
@@ -231,11 +303,11 @@ impl Session {
         let now = self.plane.lock().clock.now();
         let (due, open): (Vec<_>, Vec<_>) = std::mem::take(&mut self.claims)
             .into_iter()
-            .partition(|(_, at)| *at <= now);
+            .partition(|claim| claim.due <= now);
         self.claims = open;
-        for (request_id, _) in due {
+        for claim in due {
             self.send(connect_response::Body::ClaimResult(ClaimResult {
-                request_id,
+                request_id: claim.request_id,
                 assignments: Vec::new(),
                 result: Some(claim_result::Result::NoWork(NoWork {})),
             }));
@@ -313,14 +385,31 @@ impl Session {
         let observer = accepted.observer;
         let need_blobs = accepted.need_blobs;
         let outbox_epoch = accepted.outbox_epoch.clone();
+        let step_kinds = accepted.step_kinds.clone();
         match body {
             Body::Hello(_) => self.refuse("a second Hello on the stream"),
             Body::Claim(claim) => {
-                let due = {
-                    let state = self.plane.lock();
-                    self.plane.claim(&state, &self.runner_id, &self.key)
+                let outcome = {
+                    let mut state = self.plane.lock();
+                    self.plane
+                        .claim(&state, &self.runner_id, &self.key)
+                        .and_then(|due| {
+                            if observer {
+                                return Ok((due, Vec::new()));
+                            }
+                            let work = self.plane.take_work(
+                                &mut state,
+                                &self.runner_id,
+                                &self.key,
+                                &step_kinds,
+                                claim.slots,
+                            )?;
+                            Ok((due, work))
+                        })
                 };
-                match due {
+                self.claims
+                    .retain(|open| open.request_id != claim.request_id);
+                match outcome {
                     Err(reason) => self.end(reason),
                     Ok(_) if observer => {
                         self.send(connect_response::Body::ClaimResult(ClaimResult {
@@ -332,15 +421,24 @@ impl Session {
                         }));
                         Flow::Continue
                     }
-                    Ok(due) => {
-                        self.claims.retain(|(id, _)| *id != claim.request_id);
-                        self.claims.push((claim.request_id, due));
+                    Ok((due, work)) if work.is_empty() => {
+                        self.claims.push(OpenClaim {
+                            request_id: claim.request_id,
+                            slots: claim.slots,
+                            due,
+                        });
+                        Flow::Continue
+                    }
+                    Ok((_, work)) => {
+                        self.send_work(claim.request_id, work);
                         Flow::Continue
                     }
                 }
             }
             Body::CancelClaim(cancel) => self.checked(|session| {
-                session.claims.retain(|(id, _)| *id != cancel.request_id);
+                session
+                    .claims
+                    .retain(|open| open.request_id != cancel.request_id);
             }),
             Body::Heartbeat(heartbeat) => {
                 let ack = {
@@ -401,9 +499,22 @@ impl Session {
                 }
             }
             Body::Goodbye(_) => Flow::Exit,
-            Body::Capabilities(_) | Body::Telemetry(_) | Body::CredentialRequest(_) => {
-                self.checked(|_| {})
+            Body::CredentialRequest(request) => {
+                let answer = {
+                    let mut state = self.plane.lock();
+                    self.plane
+                        .credential(&mut state, &self.runner_id, &self.key, &request)
+                };
+                match answer {
+                    Ok(Some(response)) => {
+                        self.send_checked(connect_response::Body::CredentialResponse(response));
+                        Flow::Continue
+                    }
+                    Ok(None) => Flow::Continue,
+                    Err(reason) => self.end(reason),
+                }
             }
+            Body::Capabilities(_) | Body::Telemetry(_) => self.checked(|_| {}),
         }
     }
 
@@ -439,6 +550,7 @@ impl Session {
                         outbox_epoch: hello.outbox_epoch.clone(),
                         observer: hello.mode == RunnerMode::Observer as i32,
                         need_blobs: accepted.features.iter().any(|f| f == NEED_BLOBS),
+                        step_kinds: hello.step_kinds.clone(),
                     }),
                     _ => None,
                 };

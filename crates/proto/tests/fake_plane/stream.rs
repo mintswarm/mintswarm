@@ -1,7 +1,8 @@
 //! The fake plane's `Connect` stream: the first-message rule, supersession,
 //! cumulative acknowledgement, deduplication, gaps, fences, held blobs,
 //! claims, heartbeats, directives, outbox epochs, the receive checks, token
-//! expiry and the fault hooks.
+//! expiry and the fault hooks. The `assignment` submodule holds the
+//! assignment, dispatch and credential tests.
 //!
 //! Every read is guarded by a 10 s timeout, which only stops a hung test.
 //! Every timed test runs on a frozen plane clock and calls `sync()` before
@@ -31,6 +32,10 @@ use super::{
 };
 
 use connect_response::Body as Down;
+
+// A non-root module's path attribute resolves next to its file.
+#[path = "assignment.rs"]
+mod assignment;
 
 /// The longest a test waits for one message before it fails as hung.
 const HANG_GUARD: Duration = Duration::from_secs(10);
