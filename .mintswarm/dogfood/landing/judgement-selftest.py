@@ -53,6 +53,9 @@ is loaded by its file path. The cases:
   received; the template has the five dimension headings; and "## Bands"
   says require_human and floor hits do not lower the confidence.
 
+A stage's template is its worked example, the last `markdown` fence of the
+definition.
+
 Exits 0 when every case passes, 1 otherwise.
 """
 
@@ -392,6 +395,16 @@ def section(lines: list, title: str, until: str) -> list:
     return lines[start : lines.index(until, start)]
 
 
+def worked_example(lines: list) -> list:
+    """The lines inside the stage's worked example, its last `markdown` fence: the document template."""
+    opens = [i for i, line in enumerate(lines) if re.fullmatch(r"`{4,}markdown", line)]
+    if not opens:
+        return []
+    fence = lines[opens[-1]][: -len("markdown")]
+    close = next((i for i in range(opens[-1] + 1, len(lines)) if lines[i] == fence), len(lines))
+    return lines[opens[-1] + 1 : close]
+
+
 def trigger_lists(path: Path) -> tuple:
     """(band 1's unusable triggers, the authority triggers) as listed under "## Bands" in a stage."""
     bands_section = section(path.read_text(encoding="utf-8").split("\n"), "## Bands", "## Output")
@@ -471,7 +484,7 @@ def check_stage() -> None:
         "require-human" not in triggers and "require_human" not in triggers,
         repr(triggers),
     )
-    output = section(lines, "## Output", "## Status")
+    output = worked_example(lines)
     opens = [i for i, line in enumerate(output) if line == "```json"]
     T.check("stage: one json fence in the stage", [line for line in lines if line == "```json"] == ["```json"], "")
     keys = []
@@ -582,7 +595,7 @@ def check_decomposition_stage() -> None:
         [line for line in lines if line == "```json"] == ["```json"],
         "",
     )
-    output = section(lines, "## Output", "## Status")
+    output = worked_example(lines)
     keys = []
     opens = [i for i, line in enumerate(output) if line == "```json"]
     if len(opens) == 1:
