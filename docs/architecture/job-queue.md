@@ -22,7 +22,7 @@ The job queue is a live-only DAG of jobs: what the control plane does itself, wh
 ## Work items and jobs
 
 - **A work item** is one tracker issue the factory works on. Its `WorkItemKind` is `WORK_ITEM_KIND_DESIGN`, `WORK_ITEM_KIND_PLAN` or `WORK_ITEM_KIND_IMPLEMENTATION`, from the issue type, or `WORK_ITEM_KIND_EXTERNAL` for a blocker outside the factory: an untrusted, hand-worked or foreign issue, which holds one `await_closed` job and is never projected.
-- **A job** is one unit of the pipeline model: a stage run, a step, a landing step, a service step, or a wait. It belongs to one work item, except a service job, which has none: an `evaluate`, `sweep`, `sweep_commit`, `reconcile` or `replan` job carries its project, and for `evaluate`, `reconcile` and `replan` its tracker number, instead, and the plane-wide `prune_attempts`, `github_status_poll`, `prune_job_log` and `prune_runners` jobs have no project either (`queue::JobScope::Service` and `queue::JobScope::Plane`). Its kind is a `JobKind`, or an `InteractionKind` for an interaction job; both are stored in one `kind` column, and the two name sets are disjoint. `job::Kind` holds either.
+- **A job** is one unit of the pipeline model: a stage run, a step, a landing step, a service step, or a wait. It belongs to one work item, except a service job, which has none: an `evaluate`, `sweep`, `sweep_commit`, `reconcile` or `replan` job carries its project, and for `evaluate`, `reconcile` and `replan` its tracker number, instead, and the plane-wide `prune_attempts`, `github_status_poll`, `prune_job_log` and `prune_runners` jobs have no project either (`queue::JobScope::Service` and `queue::JobScope::Plane`). Its kind is a `JobKind`, or an `InteractionKind` for an interaction job; both are stored in one `kind` column, and the two name sets are disjoint. `job::kind::Kind` holds either.
 - **An interaction job** waits for a person: an answer, an approval, a PR review, external steps, an escalation, a cancelled job's decision, or an empty runner pool (`capacity`). The UI, an MCP session or a tracker command completes it, and the first answer wins. The open interaction jobs are the attention list.
 - **The executor.** Each job has exactly one `Executor`:
 
@@ -126,7 +126,7 @@ The queue holds live work only, never history.
 - Failed and cancelled jobs stay in the queue and keep blocking, until they are retried or a person decides. A refused job is never retried: it stays and blocks its dependants until a person cancels or deletes it.
 - Attempt history goes to the attempt log outside the queue, which is never read for readiness.
 
-A job's work item is optional, for the service jobs that have none (`job::Kind::may_lack_work_item`): `evaluate`, `sweep`, `sweep_commit`, `reconcile` and `replan`, and the plane-wide `prune_attempts`, `github_status_poll`, `prune_job_log` and `prune_runners` (`job::Kind::plane_wide`), so a store's work-item reference is nullable.
+A job's work item is optional, for the service jobs that have none (`job::kind::Kind::may_lack_work_item`): `evaluate`, `sweep`, `sweep_commit`, `reconcile` and `replan`, and the plane-wide `prune_attempts`, `github_status_poll`, `prune_job_log` and `prune_runners` (`job::kind::Kind::plane_wide`), so a store's work-item reference is nullable.
 
 The attempt log is append-only and pruned by age: the `prune_attempts` job deletes every row whose attempt ended more than `ATTEMPT_LOG_RETENTION` (30 days) before the plane's clock.
 
