@@ -15,9 +15,6 @@
 
 use crate::names::named_enum;
 
-/// The number of failed attempts after which a stage escalates instead of running again (#3).
-pub const ATTEMPT_CAP: u32 = 3;
-
 named_enum! {
     /// A state of the job loop (§6, "States"). `paused` is a flag on `WorkItem`, never a state.
     pub enum JobState {

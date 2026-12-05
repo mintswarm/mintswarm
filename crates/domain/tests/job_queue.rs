@@ -6,9 +6,8 @@
 
 use std::time::Duration;
 
-use mintswarm_domain::job::ATTEMPT_CAP;
 use mintswarm_domain::queue::{
-    DEFAULT_ASSIGNMENT_TIMEOUT, DEFAULT_BACKOFF_SECONDS, Retries, RetryDecision,
+    ATTEMPT_CAP, DEFAULT_ASSIGNMENT_TIMEOUT, DEFAULT_BACKOFF_SECONDS, Retries, RetryDecision,
 };
 
 const RETRIES: Retries = Retries {

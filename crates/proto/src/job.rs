@@ -72,7 +72,7 @@ impl AttemptOutcomeKind {
     }
 
     /// Whether the outcome raises the stage's `attempt_failed` event and counts against
-    /// [`ATTEMPT_CAP`](mintswarm_domain::job::ATTEMPT_CAP) in the stage table: only the failures
+    /// [`ATTEMPT_CAP`](mintswarm_domain::queue::ATTEMPT_CAP) in the stage table: only the failures
     /// that retry.
     ///
     /// It is the stage table's rule. The job queue's `fail` counts every failure it is given

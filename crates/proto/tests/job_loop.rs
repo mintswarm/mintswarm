@@ -3,8 +3,8 @@
 //! frozen base table, and what the planner plans for them.
 
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::job::{ATTEMPT_CAP, Event, JobState};
-use mintswarm_domain::queue::Retries;
+use mintswarm_domain::job::{Event, JobState};
+use mintswarm_domain::queue::{ATTEMPT_CAP, Retries};
 use mintswarm_domain::records::Mode;
 use mintswarm_proto::job::counters::{
     CounterWrite, Facts, GATE_ROUND_CAP, JobCounterWrite, JobCounters, ReleaseWrite, WorkItem,
