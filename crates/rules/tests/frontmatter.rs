@@ -1,6 +1,7 @@
 //! `rules::frontmatter`: the document reader and its refusals by class, the renderer table with a
 //! fixture key, the questions renderer's exact bullets over every kind and shape, with each
-//! refusal by class, and the envelope renderer's exact package and landing-comment lines.
+//! refusal by class, the envelope renderer's exact package and landing-comment lines, and the
+//! related renderer's exact table and empty section.
 
 use mintswarm_domain::records::LayerStatus;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
@@ -132,7 +133,7 @@ fn a_registered_key_dispatches_to_its_renderer() {
     let renderers = Renderers::default().with("fixture", reason);
     assert_eq!(
         renderers.keys().collect::<Vec<_>>(),
-        ["envelope", "fixture", "questions"]
+        ["envelope", "fixture", "questions", "related"]
     );
     assert_eq!(
         render_with(&renderers, &document, "fixture").expect("it renders"),
@@ -140,7 +141,7 @@ fn a_registered_key_dispatches_to_its_renderer() {
     );
     assert!(matches!(
         render_with(&renderers, &document, "other"),
-        Err(RenderError::UnknownKey { key, known }) if key == "other" && known == ["envelope", "fixture", "questions"]
+        Err(RenderError::UnknownKey { key, known }) if key == "other" && known == ["envelope", "fixture", "questions", "related"]
     ));
     assert!(matches!(
         render(&document, "fixture"),
@@ -710,4 +711,61 @@ fn a_document_without_an_envelope_renders_nothing() {
     assert_eq!(render(&failed, "envelope"), Err(RenderError::NoEnvelope));
     let plan = read(VALID).expect("the plan reads");
     assert_eq!(render(&plan, "envelope"), Err(RenderError::NoEnvelope));
+}
+
+/// The table two rows render as; the second row's `|` is escaped and its backticks become `'`.
+const RELATED_TABLE: &str = "## Related\n\
+\n\
+| Item | Relation | Evidence |\n\
+| --- | --- | --- |\n\
+| #12 | depends_on | It needs the store. |\n\
+| acme/tools#3 | overlaps | Reads 'a \\| b' the same way. |\n";
+
+/// The two related rows, as YAML lines.
+const RELATED_ROWS: &str = "related:\n\
+\x20 - { item: \"#12\", relation: depends_on, evidence: It needs the store. }\n\
+\x20 - { item: \"acme/tools#3\", relation: overlaps, evidence: \"Reads `a | b` the same way.\" }\n";
+
+#[test]
+fn the_related_list_of_a_plan_renders_as_a_table() {
+    let plan = read(&format!(
+        "---\nstatus: complete\nartefact: plan\nreason: ''\n{RELATED_ROWS}---\n# Plan\n"
+    ))
+    .expect("the plan reads");
+    assert_eq!(render(&plan, "related").expect("it renders"), RELATED_TABLE);
+}
+
+#[test]
+fn the_related_list_of_a_decomposition_renders_as_a_table() {
+    let decomposition = read(&format!(
+        "---\nstatus: complete\nartefact: decomposition\nreason: ''\n\
+         children:\n  - {{ key: a, kind: implementation, title: A child }}\n{RELATED_ROWS}---\n"
+    ))
+    .expect("the decomposition reads");
+    assert_eq!(
+        render(&decomposition, "related").expect("it renders"),
+        RELATED_TABLE
+    );
+}
+
+#[test]
+fn an_empty_or_absent_related_list_renders_as_none() {
+    for related in ["related: []\n", "related: null\n", ""] {
+        let analysis = read(&format!(
+            "---\nstatus: complete\nartefact: analysis\nreason: ''\n{related}---\n"
+        ))
+        .expect("the analysis reads");
+        assert_eq!(
+            render(&analysis, "related").expect("it renders"),
+            "## Related\n\nNone.\n",
+            "{related:?}"
+        );
+    }
+}
+
+#[test]
+fn a_kind_without_a_related_list_is_refused() {
+    let review = read("---\nstatus: complete\nartefact: review\nreason: ''\n---\n")
+        .expect("the review reads");
+    assert_eq!(render(&review, "related"), Err(RenderError::NoRelated));
 }

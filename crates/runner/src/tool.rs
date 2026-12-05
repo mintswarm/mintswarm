@@ -106,6 +106,11 @@
 //! both over [`mintswarm_rules::frontmatter`], whose renderer table it passes the key to. It is
 //! checked by `rust-test` rather than a self-test.
 //!
+//! [`job_inputs`] has no Python counterpart: it hands upstream stages' saved documents to a new
+//! job, copying the one document each given result record lists, sha256-checked, into the job's
+//! `inputs/artefacts/` with the record beside it, all or none. It is checked by `rust-test` rather
+//! than a self-test.
+//!
 //! [`atomic_write`] is the runner's one single-file atomic writer, which `save_output`,
 //! [`render_agents`] and [`step_record`] write through. [`step_record`] is the composites' driver
 //! over an ordered list of named steps, whose record of completed steps lets a rerun resume after
@@ -129,6 +134,7 @@ pub mod gate_paths;
 pub mod gate_select;
 pub mod glossary;
 pub mod guideline_pack;
+pub mod job_inputs;
 pub mod keep_round;
 pub mod landing_facts;
 pub mod landing_floor;

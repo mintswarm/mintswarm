@@ -180,6 +180,42 @@
       "pattern": "^[^\r\n]*$",
       "type": "string"
     },
+    "related": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "evidence": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "item": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "relation": {
+            "enum": [
+              "duplicate",
+              "overlaps",
+              "depends_on",
+              "blocks",
+              "contradicts",
+              "supersedes"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "evidence",
+          "item",
+          "relation"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "status": {
       "enum": [
         "complete",

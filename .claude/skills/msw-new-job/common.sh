@@ -323,24 +323,55 @@ msw_ancestors() {
             --responses .mintswarm/job/ancestors/responses --issue "$1" --base "$base")
 }
 
-# msw_saved_document FILE: true when FILE is a saved stage document, its first bytes `#`, or `---`
-# followed by LF, the opening line of its frontmatter.
+# msw_saved_document FILE: true when FILE is a saved stage document: its first bytes are `---`
+# followed by LF or CRLF, the opening line of its frontmatter.
 msw_saved_document() {
     [ -f "$1" ] || return 1
-    [ "$(head -c1 "$1")" = "#" ] || [ "$(head -c4 "$1" | tr '\n' '|')" = "---|" ]
+    case "$(head -c5 "$1" | tr '\r\n' '^|')" in
+    "---|"* | "---^|") return 0 ;;
+    *) return 1 ;;
+    esac
 }
 
-# msw_save_document DOCUMENT OUTPUT [ROUND]: copies a saved stage document (msw_saved_document),
-# or saves a transcript with tool save-output; refuses document-invalid otherwise.
+# msw_fence FILE: the backticks of a markdown fence that can wrap FILE, one more than the longest
+# run of backticks that starts any of its lines after leading spaces, and at least 4.
+msw_fence() {
+    awk '{ sub(/^ */, ""); match($0, /^`*/); if (RLENGTH > n) n = RLENGTH }
+        END { n = (n + 1 < 4) ? 4 : n + 1; while (n-- > 0) printf "`"; printf "\n" }' "$1"
+}
+
+# msw_save_document DOCUMENT OUTPUT [ROUND]: saves DOCUMENT to OUTPUT with its result record
+# beside it, through tool save-output at stage round ROUND (1 when absent). A saved stage document
+# (msw_saved_document) is wrapped in a markdown fence (msw_fence) in a temporary file and saved
+# with --text, in the tool's canonical form (UTF-8, LF line endings, one final newline); anything
+# else is saved as a transcript. Refuses document-invalid when the tool refuses the document
+# (exit 1); any other failure of the tool exits 2.
 msw_save_document() {
+    local reply fence saved=0
     mkdir -p "$(dirname "$2")"
     if msw_saved_document "$1"; then
-        cp "$1" "$2"
-    elif [ -f "$1" ] && (cd "$MSW_ROOT" && msw_tool --head "origin/$(msw_work_branch)" save-output --round "${3:-1}" "$1" "$2" >/dev/null); then
-        :
+        fence="$(msw_fence "$1")"
+        reply="$(mktemp)"
+        {
+            printf '%smarkdown\n' "$fence"
+            cat "$1"
+            [ -z "$(tail -c1 "$1")" ] || printf '\n'
+            printf '%s\n' "$fence"
+        } >"$reply"
+        (cd "$MSW_ROOT" && msw_tool --head "origin/$(msw_work_branch)" save-output --text --round "${3:-1}" "$reply" "$2" >/dev/null) ||
+            saved=$?
+        rm -f "$reply"
+    elif [ -f "$1" ]; then
+        (cd "$MSW_ROOT" && msw_tool --head "origin/$(msw_work_branch)" save-output --round "${3:-1}" "$1" "$2" >/dev/null) ||
+            saved=$?
     else
-        msw_refuse document-invalid "$1 is neither a saved stage document nor a transcript save-output accepts"
+        saved=1
     fi
+    case "$saved" in
+    0) ;;
+    1) msw_refuse document-invalid "$1 is neither a saved stage document nor a transcript save-output accepts" ;;
+    *) msw_fail "tool save-output failed with exit $saved on $1" ;;
+    esac
 }
 
 # msw_abs PATH: PATH made absolute against the shell's directory.

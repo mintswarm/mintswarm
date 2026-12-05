@@ -4,11 +4,14 @@
 //! The header is the proto `StageResult` without the two fields the saver fills, `outputs` and
 //! `round`: [`Header`]. A kind's data keys are the fields of the message its `artefact_data`
 //! option names, [`ArtefactKind::data_message`]; a kind without that option has the header keys
-//! only, read here with [`NoData`]. A kind whose [`ArtefactKind::has_frontmatter`] is false has
-//! no frontmatter. `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema
-//! per kind under `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a
-//! kind's frontmatter by the same rules: snake_case keys, lower-case enum values, no other key at
-//! any depth, no line break in any string, and the kind's own `artefact`.
+//! only, read here with [`NoData`]. An analysis, a design and a plan share one data type,
+//! [`RelatedData`], read into [`KindFrontmatter::Related`]; [`KindFrontmatter::related`] gives
+//! the related list of those and of a decomposition. A kind whose
+//! [`ArtefactKind::has_frontmatter`] is false has no frontmatter.
+//! `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema per kind under
+//! `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a kind's
+//! frontmatter by the same rules: snake_case keys, lower-case enum values, no other key at any
+//! depth, no line break in any string, and the kind's own `artefact`.
 //!
 //! The keys are split between the header and the data by the field names serde derive gives the
 //! two types themselves, and the keys of each question, option, recommendation and reference are
@@ -26,6 +29,7 @@ use crate::artefact::ArtefactKind;
 use crate::assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 use crate::decomposition::DecompositionData;
 use crate::question::{Question, QuestionOption, Recommendation, Reference, null_as_default};
+use crate::related::{RelatedData, RelatedItem};
 use crate::work::OutcomeStatus;
 
 /// The frontmatter header: the proto `StageResult`'s fields but `outputs` and `round`, with the
@@ -193,7 +197,9 @@ impl<D: DeserializeOwned> Frontmatter<D> {
 pub enum KindFrontmatter {
     /// A kind with the header keys only.
     Plain(Frontmatter<NoData>),
-    /// A decomposition, with its children.
+    /// An analysis, a design or a plan, with its related list.
+    Related(Frontmatter<RelatedData>),
+    /// A decomposition, with its children and its related list.
     Decomposition(Frontmatter<DecompositionData>),
     /// An assessment, with its envelope.
     Assessment(Frontmatter<AssessmentData>),
@@ -206,6 +212,7 @@ impl KindFrontmatter {
     pub fn header(&self) -> &Header {
         match self {
             Self::Plain(frontmatter) => &frontmatter.header,
+            Self::Related(frontmatter) => &frontmatter.header,
             Self::Decomposition(frontmatter) => &frontmatter.header,
             Self::Assessment(frontmatter) => &frontmatter.header,
             Self::Landing(frontmatter) => &frontmatter.header,
@@ -217,7 +224,17 @@ impl KindFrontmatter {
         match self {
             Self::Assessment(frontmatter) => frontmatter.data.envelope.as_ref(),
             Self::Landing(frontmatter) => frontmatter.data.envelope.as_ref(),
-            Self::Plain(_) | Self::Decomposition(_) => None,
+            Self::Plain(_) | Self::Related(_) | Self::Decomposition(_) => None,
+        }
+    }
+
+    /// The related list of an analysis, a design, a plan or a decomposition, empty when the key
+    /// is absent or `null`; `None` for a kind that carries no related list.
+    pub fn related(&self) -> Option<&[RelatedItem]> {
+        match self {
+            Self::Related(frontmatter) => Some(&frontmatter.data.related),
+            Self::Decomposition(frontmatter) => Some(&frontmatter.data.related),
+            Self::Plain(_) | Self::Assessment(_) | Self::Landing(_) => None,
         }
     }
 }
@@ -234,6 +251,9 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
     match kind {
         // Each family child adds an arm here for the kind whose data type it adds, beside a
         // `KindFrontmatter` variant holding `Frontmatter<ThatData>`.
+        ArtefactKind::Analysis | ArtefactKind::Design | ArtefactKind::Plan => {
+            Frontmatter::from_value(kind, value).map(KindFrontmatter::Related)
+        }
         ArtefactKind::Decomposition => {
             Frontmatter::from_value(kind, value).map(KindFrontmatter::Decomposition)
         }
@@ -385,6 +405,7 @@ mod tests {
     use crate::artefact::ArtefactKind;
     use crate::decomposition::ChildKind;
     use crate::records::{Band, Doubt};
+    use crate::related::{RelatedItem, Relation};
     use crate::work::OutcomeStatus;
 
     fn minimal() -> Value {
@@ -663,6 +684,12 @@ mod tests {
                         matches!(frontmatter, KindFrontmatter::Landing(_)),
                         "{kind:?}"
                     );
+                } else if RELATED[..3].contains(&kind) {
+                    assert!(
+                        matches!(&frontmatter, KindFrontmatter::Related(read)
+                            if read.data.related.is_empty()),
+                        "{kind:?}"
+                    );
                 } else {
                     assert!(matches!(frontmatter, KindFrontmatter::Plain(_)), "{kind:?}");
                 }
@@ -887,6 +914,104 @@ mod tests {
                     "{kind:?} {name}: {read:?}"
                 );
             }
+        }
+    }
+
+    /// The kinds that carry a related list; the decomposition last.
+    const RELATED: [ArtefactKind; 4] = [
+        ArtefactKind::Analysis,
+        ArtefactKind::Design,
+        ArtefactKind::Plan,
+        ArtefactKind::Decomposition,
+    ];
+
+    /// Reads the minimal `kind` sample with a two-row related list, after `change`.
+    fn related(
+        kind: ArtefactKind,
+        change: impl FnOnce(&mut Value),
+    ) -> Result<KindFrontmatter, FrontmatterError> {
+        let mut value = minimal_of(kind);
+        value["related"] = json!([
+            { "item": "#12", "relation": "depends_on", "evidence": "It needs the store." },
+            { "item": "acme/tools#3", "relation": "overlaps", "evidence": "Same reader." }
+        ]);
+        change(&mut value);
+        read_kind(kind, value)
+    }
+
+    #[test]
+    fn each_related_kind_reads_its_rows() {
+        for kind in RELATED {
+            let read = related(kind, |_| {}).expect("the related list reads");
+            let rows = read.related().expect("a related list");
+            assert_eq!(
+                rows,
+                [
+                    RelatedItem {
+                        item: "#12".to_owned(),
+                        relation: Relation::DependsOn,
+                        evidence: "It needs the store.".to_owned(),
+                    },
+                    RelatedItem {
+                        item: "acme/tools#3".to_owned(),
+                        relation: Relation::Overlaps,
+                        evidence: "Same reader.".to_owned(),
+                    },
+                ],
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_absent_or_null_related_list_reads_as_empty() {
+        for kind in RELATED {
+            let absent = related(kind, |value| {
+                value.as_object_mut().expect("an object").remove("related");
+            })
+            .expect("an absent list reads");
+            assert_eq!(absent.related(), Some(&[][..]), "{kind:?}");
+            let null =
+                related(kind, |value| value["related"] = Value::Null).expect("a null list reads");
+            assert_eq!(null.related(), Some(&[][..]), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_related_row_missing_a_field_is_refused() {
+        for kind in RELATED {
+            for field in ["item", "relation", "evidence"] {
+                let read = related(kind, |value| {
+                    value["related"][1]
+                        .as_object_mut()
+                        .expect("an object")
+                        .remove(field);
+                });
+                assert!(
+                    matches!(read, Err(FrontmatterError::Data(_))),
+                    "{kind:?} {field}: {read:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_kinds_carry_no_related_list() {
+        for kind in ArtefactKind::ALL {
+            if RELATED.contains(&kind) || !kind.has_frontmatter() {
+                continue;
+            }
+            let read = read_kind(kind, minimal_of(kind)).expect("a minimal sample reads");
+            assert_eq!(read.related(), None, "{kind:?}");
+            let mut value = minimal_of(kind);
+            value["related"] = json!([]);
+            assert_eq!(
+                read_kind(kind, value),
+                Err(FrontmatterError::UnknownKey {
+                    key: "related".to_owned()
+                }),
+                "{kind:?}"
+            );
         }
     }
 

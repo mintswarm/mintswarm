@@ -2,7 +2,9 @@
 //! agree: for every kind with frontmatter, both accept the same YAML samples and refuse the same
 //! mutations, unknown keys inside a question and its options included, the schema holds the
 //! header keys with their serde names and the kind's data keys, and the domain `Header` has the
-//! fields of `StageResult` but the saver-filled ones. The divergences the domain alone refuses
+//! fields of `StageResult` but the saver-filled ones. The related list of an analysis, a design,
+//! a plan and a decomposition reads the same way in both, every relation included, and both
+//! refuse it on any other kind. The divergences the domain alone refuses
 //! are pinned here: a decomposition without `children`, a complete assessment or landing document
 //! without `envelope`, and an envelope band that is none of the five band identifiers.
 
@@ -142,6 +144,43 @@ fn with_questions(kind: ArtefactKind) -> String {
            \x20     - { kind: file, target: crates/proto/src/schema.rs, lines: \"1-10\" }\n"
 }
 
+/// Whether `kind` carries a related list.
+fn related(kind: ArtefactKind) -> bool {
+    matches!(
+        kind,
+        ArtefactKind::Analysis
+            | ArtefactKind::Design
+            | ArtefactKind::Plan
+            | ArtefactKind::Decomposition
+    )
+}
+
+/// The minimal sample for `kind` with a related list holding one row per relation.
+fn with_related(kind: ArtefactKind) -> String {
+    minimal(kind)
+        + "related:\n\
+           \x20 - { item: \"#12\", relation: duplicate, evidence: Same change. }\n\
+           \x20 - { item: \"#13\", relation: overlaps, evidence: Part of it. }\n\
+           \x20 - { item: \"acme/tools#4\", relation: depends_on, evidence: Needs the store. }\n\
+           \x20 - { item: \"#15\", relation: blocks, evidence: Waits on this. }\n\
+           \x20 - { item: \"#16\", relation: contradicts, evidence: Asks the opposite. }\n\
+           \x20 - { item: \"#17\", relation: supersedes, evidence: \"Replaces it: `old`.\" }\n"
+}
+
+/// The kinds that carry a related list, each with its parsed schema.
+fn related_kinds() -> Vec<(ArtefactKind, Value)> {
+    let related: Vec<(ArtefactKind, Value)> = kinds()
+        .into_iter()
+        .filter(|(kind, _)| related(*kind))
+        .collect();
+    assert_eq!(
+        related.len(),
+        4,
+        "the analysis, design, plan and decomposition schemas"
+    );
+    related
+}
+
 /// Whether the domain reads `value` as a `kind` frontmatter, with the kind's data type.
 fn domain(kind: ArtefactKind, value: &Value) -> Result<KindFrontmatter, FrontmatterError> {
     read_kind(kind, value.clone())
@@ -245,6 +284,20 @@ fn both_readers_accept_the_samples() {
             assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
             let read = domain(kind, &value).unwrap_or_else(|error| panic!("{sample}: {error}"));
             assert_eq!(read.envelope(), None, "{sample}");
+        }
+        if related(kind) {
+            let sample = with_related(kind);
+            let value = yaml(&sample);
+            assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
+            let read = domain(kind, &value).unwrap_or_else(|error| panic!("{sample}: {error}"));
+            assert_eq!(read.related().map(<[_]>::len), Some(6), "{sample}");
+            for list in ["[]", "null"] {
+                let sample = format!("{}related: {list}\n", minimal(kind));
+                let value = yaml(&sample);
+                assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
+                let read = domain(kind, &value).unwrap_or_else(|error| panic!("{sample}: {error}"));
+                assert_eq!(read.related(), Some(&[][..]), "{sample}");
+            }
         }
     }
 }
@@ -542,5 +595,77 @@ fn only_the_domain_refuses_an_unknown_band() {
                 "{kind:?}: {band}"
             );
         }
+    }
+}
+
+/// A named change to the second row of the related sample.
+type RelatedMutation = (&'static str, fn(&mut Value));
+
+#[test]
+fn both_readers_refuse_the_related_mutations() {
+    let mutations: [RelatedMutation; 8] = [
+        ("an unknown relation", |row| {
+            row["relation"] = Value::from("related_to");
+        }),
+        ("the unspecified relation", |row| {
+            row["relation"] = Value::from("unspecified");
+        }),
+        ("an upper-case relation", |row| {
+            row["relation"] = Value::from("OVERLAPS");
+        }),
+        ("a missing item", |row| {
+            row.as_object_mut().expect("a row").remove("item");
+        }),
+        ("a missing relation", |row| {
+            row.as_object_mut().expect("a row").remove("relation");
+        }),
+        ("a missing evidence", |row| {
+            row.as_object_mut().expect("a row").remove("evidence");
+        }),
+        ("an unknown row key", |row| row["note"] = Value::from("x")),
+        ("a line break in the evidence", |row| {
+            row["evidence"] = Value::from("one\ntwo");
+        }),
+    ];
+    for (kind, schema) in related_kinds() {
+        for (name, mutate) in mutations {
+            let mut value = yaml(&with_related(kind));
+            mutate(&mut value["related"][1]);
+            assert!(
+                !problems(&value, &schema).is_empty(),
+                "{kind:?}: the schema accepts {name}"
+            );
+            let error = domain(kind, &value).expect_err(name);
+            let expected = match name {
+                "a line break in the evidence" => {
+                    matches!(error, FrontmatterError::LineBreak { .. })
+                }
+                _ => matches!(error, FrontmatterError::Data(_)),
+            };
+            assert!(expected, "{kind:?}: {name} gave {error:?}");
+        }
+    }
+}
+
+#[test]
+fn both_readers_refuse_related_on_other_kinds() {
+    let others: Vec<(ArtefactKind, Value)> = kinds()
+        .into_iter()
+        .filter(|(kind, _)| !related(*kind))
+        .collect();
+    assert!(!others.is_empty(), "other kinds have frontmatter");
+    for (kind, schema) in others {
+        let value = yaml(&format!("{}related: []\n", minimal(kind)));
+        assert!(
+            !problems(&value, &schema).is_empty(),
+            "{kind:?}: the schema accepts related"
+        );
+        assert_eq!(
+            domain(kind, &value),
+            Err(FrontmatterError::UnknownKey {
+                key: "related".to_owned()
+            }),
+            "{kind:?}"
+        );
     }
 }
