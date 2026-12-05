@@ -1,8 +1,10 @@
 //! The records the plane posts when it judges a command or a merge, design #548 §7, and the
 //! readers of their markers.
 //!
-//! - [`Marker`] and [`read`]: the opening marker lines of every record, the only copy of them,
-//!   written by [`Marker::lines`] and read back by [`read`] and [`answer_of`];
+//! - [`Marker`] and [`read`]: the opening marker lines of every record, of which [`Marker`] is
+//!   the only writer, written by [`Marker::lines`] and read back by [`read`] and [`answer_of`];
+//!   `mintswarm_domain::corpus::KNOWN_MARKERS` lists the decision-record lines, and a test
+//!   checks them against [`Marker`];
 //! - [`record`]: the approval and rejection record of a plan, design or decomposition;
 //! - [`refusal`], [`help`], [`hint`] and [`pr_hint`]: the answers to a comment;
 //! - [`set_back`]: the reply when a hand-set approval is set back to
