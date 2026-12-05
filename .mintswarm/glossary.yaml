@@ -721,10 +721,12 @@ terms:
   - term: "tracker"
     definition: >-
       Where a project's issues live, independent of its code repositories; on GitHub, one
-      repository's issues, keyed in the project by its tracker key.
+      repository's issues, keyed in the project by its tracker key. Each tracker has a role:
+      tracking, which mintswarm writes to, or source, which it only reads.
     kind: "project"
-    see: ["tracker key"]
-    symbols: ["Tracker"]
+    see: ["tracker key", "tracker corpus"]
+    refs: ["docs/architecture/project-trackers.md#roles-and-targets"]
+    symbols: ["Tracker", "TrackerRole"]
 
   - term: "tracker key"
     definition: >-
@@ -753,3 +755,60 @@ terms:
     see: ["work-item DAG", "blocker", "sub-issue"]
     refs: ["crates/domain/src/item_dag.rs"]
     symbols: ["ItemGraph", "ItemRef", "EdgeDelta"]
+
+  - term: "tracker corpus"
+    definition: >-
+      The searchable text of every item on a project's trackers, tracking and source: every
+      item's title, and the bodies, comments and approved artefacts the trust rules admit, each
+      with its tracker, role and the sequence number at which it first appeared. The control
+      plane keeps its current text, and each runner of the project a searchable copy in its
+      runner directory. It is apart from the project's domain knowledge.
+    kind: "project"
+    see: ["corpus source", "tracker seed", "served-results log", "related list", "tracker", "runner directory"]
+    not: ["domain knowledge"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/848"]
+
+  - term: "corpus source"
+    definition: >-
+      Where a runner's copy of the tracker corpus reads its changes from: the GitHub source,
+      which reads the trackers itself with a token, or the plane feed, which serves the changes
+      since a corpus sequence number.
+    kind: "project"
+    see: ["tracker corpus"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/848"]
+
+  - term: "tracker seed"
+    definition: >-
+      The capped list of tracker items a planning stage's inputs give it at the start of its
+      job, built from the tracker corpus: the items its issue refers to, its structural
+      neighbours and the top search results, with a line saying how many were left out.
+    kind: "project"
+    see: ["tracker corpus"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/848"]
+
+  - term: "served-results log"
+    definition: >-
+      The record of every msw-tracker call a stage made: its arguments, the corpus sequence
+      number, the result rows and, for view, the served text, compressed. It is the exact
+      evidence of what the stage saw, and is kept as long as the job's records.
+    kind: "project"
+    see: ["tracker corpus"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/848"]
+
+  - term: "related list"
+    definition: >-
+      The related key in the frontmatter of an analysis, design, plan or decomposition: the
+      other tracker items the work relates to, each with one relation (duplicate, overlaps,
+      depends on, blocks, contradicts or supersedes) and one line of evidence.
+    kind: "project"
+    see: ["tracker corpus"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/848"]
+
+  - term: "runner directory"
+    definition: >-
+      The directory a runner is joined and run in, which holds its runner.yaml, its store, its
+      service file and its project's tracker corpus, and nothing else. A runner serves one
+      project, so runners for several projects are separate runner directories.
+    kind: "project"
+    see: ["runner", "project", "tracker corpus"]
+    refs: ["crates/runner/src/runner_dir.rs"]
