@@ -21,7 +21,11 @@
 //! as the JSON GitHub sent, for a caller that saves them. [`GitHubReads::list_issue_summaries`] and
 //! [`GitHubReads::list_pulls`] list issues and pull requests as [`IssueSummary`] and
 //! [`PullSummary`], which carry no title, body or login. [`comment_mark`] tells steers and notes
-//! from other comments.
+//! from other comments. For the tracker corpus, [`GitHubReads::list_corpus_items`] lists issues
+//! and pull requests since a time, [`GitHubReads::list_corpus_comments`] the repository's
+//! comments since a time, both on every page and outside the ETag cache, and
+//! [`GitHubReads::read_corpus_item`] one item with its comments, as [`CorpusItem`] and
+//! [`CorpusComment`] with each author's `author_association`, the milestone and `merged_at`.
 //! [`GitHubRepoReads`] reads a branch's head, the default branch's name, a file's bytes or text
 //! and the CODEOWNERS file in force at a commit through the same GET path, so the plane needs no
 //! clone.
@@ -65,6 +69,7 @@ mod assignees;
 mod catalogue;
 mod comments;
 mod config;
+mod corpus_reads;
 mod etag;
 mod fields;
 mod identity;
@@ -91,6 +96,10 @@ pub use assignees::{AssignedEvent, releasable};
 pub use catalogue::GitHubFieldCatalogue;
 pub use comments::{CommentClient, CommentError, PROBE_MARGIN};
 pub use config::{AppConfig, ConfigError, KeyStore};
+pub use corpus_reads::{
+    CorpusComment, CorpusCommentList, CorpusItem, CorpusItemList, CorpusItemRead, CorpusPage,
+    CorpusPull, corpus_comments_of,
+};
 pub use fields::{FieldClient, FieldPass};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};

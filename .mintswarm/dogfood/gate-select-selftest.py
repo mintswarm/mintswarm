@@ -19,6 +19,8 @@ list the calls that wait for a `<stub>.release.<n>` file or start a long-lived g
 of the helper's wrapper that started it, then `<stub>.prior.<n>`, whether `<stub>.release.<n-1>`
 existed when it started, `<stub>.token.<n>`, `set` or `unset` as MSW_TOKEN is in its environment,
 then `<stub>.started.<n>`, which the cases wait on as handshakes, never on sleeps. Stub `cargo`
+accepts `xtask ort-fetch --cargo-config .cargo/config.toml`, for which it writes `ort.seen`, the
+content of `build/ort/copied.txt` in its working directory or `absent`, and exits 0. It also
 accepts `build --locked -p mintswarm-runner` and `-p mintswarm-server`, and writes
 $CARGO_TARGET_DIR/debug/<package>, the same stub tool for either, which prints the commit it was built
 from, the content of `file.txt` at that commit, its working directory and its arguments on stdout,
@@ -52,6 +54,9 @@ alone, never stub cargo or rustup. The `--server` cases cover a server subcomman
 unchanged without the `tool` word, the server's and the runner's binaries under one merge base with
 one build each, MSW_TOKEN reaching the server alone, `--server --checkout` refused, and `--server
 --head origin/<work branch>` building at the work branch's tip, not at HEAD's older fork point.
+The onnxruntime case covers a merge base whose `.cargo/config.toml` names ORT_LIB_LOCATION: the
+helper copies the repository's `build/ort` into `src/build/`, runs `cargo xtask ort-fetch` there
+before the build, and leaves `src` clean.
 After each case the scratch repository shows nothing outside
 build/ in `git status --porcelain --untracked-files=all`; every process a case started is reaped or
 killed by process group. Prints one line per case; exits 0 only when every case passes, the whole
@@ -136,6 +141,14 @@ if code:
     sys.exit(code)
 if name == "rustup":
     sys.exit(0 if sys.argv[1:] == ["toolchain", "install"] else 9)
+if sys.argv[1:] == ["xtask", "ort-fetch", "--cargo-config", ".cargo/config.toml"]:
+    copied = os.path.join("build", "ort", "copied.txt")
+    if os.path.exists(copied):
+        with open(copied) as handle:
+            write("ort.seen", handle.read())
+    else:
+        write("ort.seen", "absent")
+    sys.exit(0)
 if sys.argv[1:4] != ["build", "--locked", "-p"] or sys.argv[4:] not in (["mintswarm-runner"], ["mintswarm-server"]):
     sys.exit(9)
 commit = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
@@ -582,6 +595,25 @@ def case_passthrough(f: Case) -> None:
     expect_tool(f, out, f.c[2], args, cwd=sub)
     expect(err == b"stub tool stderr\n", f"stderr on an installed-binary run: {err!r}")
     expect(f.calls("cargo") == 1, f"{f.calls('cargo')} builds for one merge base")
+
+
+def case_onnxruntime(f: Case) -> None:
+    f.write(".cargo/config.toml", '[env]\nORT_LIB_LOCATION = { value = "build/ort/1.28.0", relative = true }\n')
+    f.git("add", ".cargo/config.toml")
+    f.git("commit", "-q", "-m", "links onnxruntime")
+    commit = f.head()
+    f.write("build/ort/copied.txt", "from the main checkout\n")
+    code, out, err = f.runner("--base", commit, "--head", commit, "--checkout", "gate-select").finish()
+    expect(code == 0, f"the run exited {code}: {err!r}")
+    src = f.mb(commit) / "src"
+    expect_tool(f, out, commit, ["--checkout", str(src)])
+    calls = (f.ctl / "cargo.count").read_text().splitlines()
+    expected = ["xtask ort-fetch --cargo-config .cargo/config.toml", "build --locked -p mintswarm-runner"]
+    expect(calls == expected, f"cargo calls {calls}, expected {expected}")
+    seen = (f.ctl / "ort.seen").read_text()
+    expect(seen == "from the main checkout\n", f"ort-fetch saw {seen!r} in build/ort")
+    status = f.git("status", "--porcelain", "--untracked-files=normal", cwd=src)
+    expect(status == "", f"src is not clean: {status!r}")
 
 
 def case_sigkill_release(f: Case) -> None:
@@ -1181,6 +1213,7 @@ CASES = [
     ("server-token", case_server_token),
     ("server-checkout-refused", case_server_checkout_refused),
     ("server-at-work-branch-tip", case_server_at_work_branch_tip),
+    ("onnxruntime", case_onnxruntime),
 ]
 
 

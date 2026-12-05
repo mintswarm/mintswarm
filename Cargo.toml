@@ -33,11 +33,15 @@ chacha20poly1305 = "0.10.1"
 clap = "4.6.9"
 deadpool-postgres = "0.14.2"
 ed25519-dalek = "2.2.0"
+# 7.1.0 is the last release on ort 2.0.0-rc.13 (Rust 1.88); later ones need Rust 1.92. No default
+# features: no Hugging Face download, no image models, and no onnxruntime download.
+fastembed = { version = "=7.1.0", default-features = false }
 flate2 = "1.1.11"
 hmac = "0.13.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 jsonwebtoken = "9.3.1" # first user: hold simple_asn1 0.6.3 and time 0.3.41 in Cargo.lock, or move the toolchain to 1.88
+lzma-rust2 = { version = "0.15.8", default-features = false, features = ["std"] }
 prost = "0.14.6"
 prost-reflect = "0.16.5"
 protox = "0.9.1"

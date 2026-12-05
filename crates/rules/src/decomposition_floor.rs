@@ -319,7 +319,7 @@ fn read_children(text: &str) -> Result<Vec<DecompositionChild>, &'static str> {
     let children = match frontmatter::read(text) {
         Ok(document) => match document.frontmatter {
             KindFrontmatter::Decomposition(read) => read.data.children,
-            KindFrontmatter::Plain(_) => return Err(NOT_A_DECOMPOSITION),
+            _ => return Err(NOT_A_DECOMPOSITION),
         },
         Err(_) => return Err(NOT_A_DECOMPOSITION),
     };

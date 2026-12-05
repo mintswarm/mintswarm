@@ -13,12 +13,13 @@
 //! [`ReadError::GraphQl`].
 //!
 //! Every GET goes through one ETag cache, so a repeated read is revalidated with
-//! `If-None-Match` and a 304 is served from the cache. Lists are read with `per_page=100`, page
-//! by page, following the `Link` header's `rel="next"`, and a list with a page after its 30th
-//! is refused. Every GET goes through the retry layer: a transient failure is retried within the
-//! client's [`RetryPolicy`], and a read whose retries run out fails with [`ReadError::Exhausted`].
-//! After a rate-limited reply that names a wait, the client sends nothing until that long has
-//! passed.
+//! `If-None-Match` and a 304 is served from the cache. Lists are read with `per_page=100`, page by
+//! page, following the `Link` header's `rel="next"`, and a list with a page after its 30th is
+//! refused. The corpus listings of the `corpus_reads` module are the exception: they read every
+//! page, outside the ETag cache. Every GET goes through the retry layer: a transient failure is
+//! retried within the client's [`RetryPolicy`], and a read whose retries run out fails with
+//! [`ReadError::Exhausted`]. After a rate-limited reply that names a wait, the client sends nothing
+//! until that long has passed.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -241,6 +242,15 @@ struct Pages {
     items: Vec<Value>,
     first: Option<(Arc<Value>, Option<String>)>,
     more: bool,
+}
+
+/// One uncached GET's JSON, its next-page hint and its raw `Date` header.
+#[derive(Debug)]
+pub(crate) struct UncachedPage {
+    pub body: Value,
+    /// The `Link` header's answer: whether a `rel="next"` page exists; `None` without a `Link`.
+    pub next: Option<bool>,
+    pub date: Option<String>,
 }
 
 /// One read's JSON and whether the list it is a page of goes on.
@@ -653,16 +663,30 @@ impl GitHubReads {
         let reply = self.rest.get(path, token, None).await?;
         if reply.status.is_success() {
             Ok(reply.body)
-        } else if reply.status == StatusCode::NOT_FOUND {
-            Err(ReadError::NotFound {
-                endpoint: reply.endpoint,
-            })
         } else {
-            Err(ReadError::Status {
-                endpoint: reply.endpoint,
-                status: reply.status.as_u16(),
-            })
+            Err(refused(reply))
         }
+    }
+
+    /// One GET of the full `path` without `If-None-Match`, neither reading nor filling the ETag
+    /// cache: its JSON, its next-page hint and its raw `Date`. Refusals are those of
+    /// [`GitHubReads::read_raw_reply`], and a body that is not JSON is [`ReadError::Unexpected`].
+    pub(crate) async fn get_uncached(
+        &self,
+        token: &Token,
+        path: &str,
+    ) -> Result<UncachedPage, ReadError> {
+        let reply = self.rest.get(path, token, None).await?;
+        if !reply.status.is_success() {
+            return Err(refused(reply));
+        }
+        let body = serde_json::from_slice::<Value>(&reply.body)
+            .map_err(|_| unexpected(&reply.endpoint))?;
+        Ok(UncachedPage {
+            body,
+            next: reply.next_page,
+            date: reply.date,
+        })
     }
 
     /// When the body of `issue` was last edited, through one read-only GraphQL query: the reply
@@ -738,11 +762,16 @@ impl GitHubReads {
         &self.repo
     }
 
+    /// How this client maps issue kinds.
+    pub(crate) fn kinds(&self) -> &Kinds {
+        &self.kinds
+    }
+
     pub(crate) fn repo_path(&self) -> String {
         format!("/repos/{}/{}", self.owner, self.repo)
     }
 
-    fn issue_path(&self, issue: u64) -> String {
+    pub(crate) fn issue_path(&self, issue: u64) -> String {
         format!("{}/issues/{issue}", self.repo_path())
     }
 
@@ -973,7 +1002,7 @@ fn map_issue_summary(body: &Value, endpoint: &str) -> Result<IssueSummary, ReadE
 }
 
 /// The names of the `labels` array, whose entries are label objects or bare names.
-fn labels_at(body: &Value, endpoint: &str) -> Result<Vec<String>, ReadError> {
+pub(crate) fn labels_at(body: &Value, endpoint: &str) -> Result<Vec<String>, ReadError> {
     let bad = || unexpected(endpoint);
     body.get("labels")
         .and_then(Value::as_array)
@@ -1087,6 +1116,21 @@ pub(crate) fn graphql_reply(reply: &Reply) -> GraphQlReply {
     }
 }
 
+/// The error of a reply whose status is not a success: [`ReadError::NotFound`] for a 404, and
+/// [`ReadError::Status`] for any other.
+fn refused(reply: Reply) -> ReadError {
+    if reply.status == StatusCode::NOT_FOUND {
+        ReadError::NotFound {
+            endpoint: reply.endpoint,
+        }
+    } else {
+        ReadError::Status {
+            endpoint: reply.endpoint,
+            status: reply.status.as_u16(),
+        }
+    }
+}
+
 pub(crate) fn unexpected(endpoint: &str) -> ReadError {
     ReadError::Unexpected {
         endpoint: endpoint.to_owned(),
@@ -1135,7 +1179,7 @@ pub(crate) fn u64_at(body: &Value, key: &str, endpoint: &str) -> Result<u64, Rea
 /// A missing or `null` summary reads as 0, as [`text_at`] reads a missing body as empty:
 /// older API responses omit the summaries. A summary that is present but has no count is
 /// refused.
-fn summary_total_at(
+pub(crate) fn summary_total_at(
     body: &Value,
     summary: &str,
     total: &str,

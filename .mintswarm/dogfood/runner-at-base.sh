@@ -43,6 +43,13 @@
 # the process group and exits 2, and a watchdog kills that group when the helper dies first, by
 # any signal.
 #
+# A runner build links onnxruntime statically from `src/build/ort`, where `src/.cargo/config.toml`
+# names an ORT_LIB_LOCATION: before `cargo build` the helper copies `$top/build/ort` into
+# `src/build/` when `src` has none, and runs `cargo xtask ort-fetch --cargo-config
+# .cargo/config.toml` in `src`, under the build cap and the target lock, with the shared target.
+# The task does nothing when the copy holds the pinned archive, and fetches it otherwise. A merge
+# base whose config names no ORT_LIB_LOCATION skips both, as does --server.
+#
 # `src` is reused for a build only when it is its own worktree, at the merge base, with clean
 # tracked files; otherwise it is removed and added again, and a failed build removes it. With
 # --checkout, a run also requires `src` to be clean, with no untracked file that is not ignored
@@ -400,6 +407,18 @@ while ! ready; do
 
         exec 8>>"$root/locks/target" || fail "cannot open the lock target"
         lock 8 target ex || exit 2
+        if [ "$package" = mintswarm-runner ] && grep -q '^ORT_LIB_LOCATION' "$src/.cargo/config.toml" 2>/dev/null; then
+            if [ -d "$top/build/ort" ] && [ ! -e "$src/build/ort" ]; then
+                if ! { mkdir -p "$src/build" && cp -R "$top/build/ort" "$src/build/"; } 9>&- 8>&- 7>&-; then
+                    remove_src 9>&- 8>&-
+                    fail "cannot copy build/ort into the worktree of $mb"
+                fi
+            fi
+            if ! CARGO_TARGET_DIR="$root/target" bounded "$build_cap" "$src" cargo xtask ort-fetch --cargo-config .cargo/config.toml >&2; then
+                remove_src 9>&- 8>&-
+                fail "cargo xtask ort-fetch failed at $mb"
+            fi
+        fi
         if ! CARGO_TARGET_DIR="$root/target" bounded "$build_cap" "$src" cargo build --locked -p "$package" >&2; then
             remove_src 9>&- 8>&-
             fail "the build of $mb failed"

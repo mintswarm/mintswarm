@@ -1,6 +1,8 @@
 //! The runner's tracker corpus, design #848 §6: the one corpus of the runner's one project,
 //! kept at the top of the runner directory.
 //!
+//! - [`embed`]: the embedding facade that turns corpus chunks and search queries into vectors,
+//!   and its local bge-small backend;
 //! - [`store`]: the files, the writer's lock, the schema, the locked [`store::CorpusWriter`]
 //!   and the lock-free read-only [`store::CorpusReader`] (§6.1, §6.2);
 //! - [`apply`]: the changes a corpus source gives, each applied in one transaction with the
@@ -10,6 +12,7 @@
 //!   [`crate::runner_dir::is_owned`] accepts. The runner store neither creates nor opens them.
 
 pub mod apply;
+pub mod embed;
 pub mod lexical;
 pub mod store;
 

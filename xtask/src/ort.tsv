@@ -1,0 +1,4 @@
+target	feature_set	url	sha256_hash
+aarch64-apple-darwin	coreml	https://cdn.pyke.io/0/pyke:ort-rs/ms@1.28.0/aarch64-apple-darwin+coreml.tar.lzma2	6934874e2e953576d9c1db47ff1af39c62c4f4220dbe6f988e131f72879674c7
+aarch64-unknown-linux-gnu	none	https://cdn.pyke.io/0/pyke:ort-rs/ms@1.28.0/aarch64-unknown-linux-gnu.tar.lzma2	06a050ab9137ccb32421d0cb49e9ccf72d9e18ab0aeb8f8d038d1b5cc844b35a
+x86_64-unknown-linux-gnu	none	https://cdn.pyke.io/0/pyke:ort-rs/ms@1.28.0/x86_64-unknown-linux-gnu.tar.lzma2	e454f710f8a49f53aa5b4ff51e3454ae1835777e431c6c35c5255ce6f205fd68

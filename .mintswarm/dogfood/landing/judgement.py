@@ -3,18 +3,21 @@
 Dogfooding stand-in for the judgement layer of the landing decision. It is a
 library, not a script: the landing decision loads it by its file path, as
 landing/collect-facts.py loads plan-approval/decision.py, and calls the
-functions below. It writes no files and runs nothing. Standard library only;
+functions below. It writes only a temporary copy of the document outside the
+repository, and runs only `mintswarm-runner tool frontmatter show` through
+decision.py. Standard library only;
 it loads ../plan-approval/decision.py, found next to this file through its
 own path, with that module's floor.py set, and floor.py next to this file
 (for MIN_CONFIDENCE), and sets sys.dont_write_bytecode first, so no
 __pycache__ is left behind.
 
 The landing document (.mintswarm/stages/landing.md, "## Output") carries the
-same envelope as the assess stage's assessment, parsed by decision.py's own
-envelope_problems with the landing hard and authority triggers and with the
-problems naming the `landing document`:
+same envelope as the assess stage's assessment, under `envelope` in its
+`landing` frontmatter, read by decision.py's own envelope_problems through
+`tool frontmatter show`, with the kind `landing`, the landing hard and
+authority triggers and the problems naming the `landing document`:
 
-- `confidence`, an integer from 0 to 100 equal to the summary line's;
+- `confidence`, an integer from 0 to 100;
 - `band`, one of BANDS: `blocked` (0), `uncertain` (1-49), `needs-review`
   (50-79), `likely-safe` (80-94, at least one doubt) or `safe` (95-100, no
   doubt);
@@ -22,7 +25,8 @@ problems naming the `landing document`:
   exactly when it lists one outside AUTHORITY_TRIGGERS (an unusable
   trigger), and an authority trigger may be listed in any band;
 - `reason`, the decisive reason;
-- `doubts`, at most 10 {`statement`, `consequence`, `resolution`}.
+- `doubts`, at most 10 {`statement`, `consequence`, `resolution`};
+- `hard_triggers` and `doubts` read as empty when absent or null.
 
 The contract the landing decision consumes:
 
@@ -35,8 +39,9 @@ The contract the landing decision consumes:
   strings that never quote the document), `confidence`, `band`,
   `hard_triggers`, `doubts` and `reasons` (the envelope's reason as its only
   entry). For an unusable document every field but `status` and `problems`
-  is null, or [] for a list. A missing, repeated or malformed envelope, a
-  line starting with `Risk:` and bytes that are not UTF-8 are all unusable.
+  is null, or [] for a list. A frontmatter the tool refuses, a missing
+  envelope or one that breaks the rules, a line starting with `Risk:` and
+  bytes that are not UTF-8 are all unusable.
 - judged_decision(floor_verdict, layer, min_confidence): `auto` only when
   the landing floor's verdict is `clean`, the layer is usable with no hard
   trigger of either kind and its confidence is at least min_confidence
@@ -96,13 +101,13 @@ def load_landing_floor() -> ModuleType:
 decision = load_decision()
 MIN_CONFIDENCE = load_landing_floor().MIN_CONFIDENCE
 BANDS = decision.BANDS
-ENVELOPE_KEYS = decision.ENVELOPE_KEYS
-DOUBT_KEYS = decision.DOUBT_KEYS
 
 
 def envelope_problems(text: str) -> tuple:
     """(problems, envelope) for a landing document's text; envelope is None when unusable."""
-    return decision.envelope_problems(text, triggers=HARD_TRIGGERS, noun=NOUN, authority=AUTHORITY_TRIGGERS)
+    return decision.envelope_problems(
+        text, triggers=HARD_TRIGGERS, noun=NOUN, authority=AUTHORITY_TRIGGERS, kind="landing"
+    )
 
 
 def judgement(data: bytes) -> dict:

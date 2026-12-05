@@ -56,7 +56,10 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.DecompositionData"
   ];
   // The assessment of a plan, a decomposition or a landing.
-  ARTEFACT_KIND_ASSESSMENT = 5 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  ARTEFACT_KIND_ASSESSMENT = 5 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.AssessmentData"
+  ];
   // The implement stage's handoff.
   ARTEFACT_KIND_HANDOFF = 6 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
   // The answer to a round of review findings.
@@ -66,7 +69,10 @@ enum ArtefactKind {
   // A review round's findings.
   ARTEFACT_KIND_REVIEW = 9 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
   // The landing stage's report.
-  ARTEFACT_KIND_LANDING = 10 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  ARTEFACT_KIND_LANDING = 10 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.LandingData"
+  ];
   // A decision record.
   ARTEFACT_KIND_DECISION = 11 [
     (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
@@ -106,4 +112,49 @@ message DecompositionChild {
 message DecompositionData {
   // The children, in the order the decomposition lists them.
   repeated DecompositionChild children = 1;
+}
+
+// One doubt an assessment envelope raises: something the judge could not
+// rule out. Every field is one line.
+message AssessmentDoubt {
+  // What the judge could not rule out.
+  string statement = 1;
+  // What follows if it is wrong.
+  string consequence = 2;
+  // What would settle it.
+  string resolution = 3;
+}
+
+// The judgement an assessment or a landing document carries under `envelope`
+// in its frontmatter.
+message AssessmentEnvelope {
+  // The confidence, an integer from 0 to 100 within the band's range.
+  uint32 confidence = 1;
+  // The band: one of `safe`, `likely-safe`, `needs-review`, `uncertain` and
+  // `blocked`. The schema reads it as a string; the domain reader refuses any
+  // other value, so an unknown band is refused by the domain only.
+  string band = 2;
+  // The hard trigger identifiers the judge found, each listed once.
+  repeated string hard_triggers = 3;
+  // The decisive reason, on one line.
+  string reason = 4;
+  // The doubts, at most 10.
+  repeated AssessmentDoubt doubts = 5;
+}
+
+// The data keys of an assessment's frontmatter: the plan, decomposition or
+// landing assessment's envelope.
+message AssessmentData {
+  // The envelope. The schema cannot require it; the domain reader refuses a
+  // `complete` reply without it, and a `failed` or `needs_input` reply may
+  // leave it out.
+  AssessmentEnvelope envelope = 1;
+}
+
+// The data keys of a landing document's frontmatter.
+message LandingData {
+  // The envelope. The schema cannot require it; the domain reader refuses a
+  // `complete` reply without it, and a `failed` or `needs_input` reply may
+  // leave it out.
+  AssessmentEnvelope envelope = 1;
 }

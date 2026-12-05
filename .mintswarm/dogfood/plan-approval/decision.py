@@ -82,34 +82,35 @@ validated base config, recomputed here, so an edited verdict that is
 consistent in itself still does not count. A usable verdict is therefore
 clean only when all of floor.py's rules ran and are clean.
 
-The judgement layer is usable only if the assessment is UTF-8 and, with
-lines split at LF only and trailing CR, space and tab removed from each
+The judgement layer is usable only if the assessment is UTF-8 and
 (envelope_problems, which landing/collect-facts.py loads by path; landing/
-judgement.py loads it too, with its own hard triggers and naming the
+judgement.py loads it too, with its own kind, hard triggers and naming the
 landing document in the problems):
 
-- no line starts with `Risk:`;
-- the first non-blank line is a `# ` title, and the next non-blank line is
-  `<confidence> confidence: <reason>`, with a reason that is not empty once
-  whitespace, control and format characters are removed;
-- exactly one line is the fence opener ```json, closed by the next line of
-  exactly three backticks; between them is the envelope, strict JSON (no
-  duplicate keys, NaN or Infinity) with no string holding a lone surrogate
-  (an escape such as \\ud800, which UTF-8 cannot encode), one object with
-  exactly the keys `confidence`, `band`, `hard_triggers`, `reason` and
-  `doubts`, in order;
-- `confidence` is an integer (not a boolean) from 0 to 100, equal to the
-  summary line's, and inside the range of `band`, one of the BANDS
-  identifiers: `blocked` (0), `uncertain` (1-49), `needs-review` (50-79),
-  `likely-safe` (80-94) or `safe` (95-100);
+- `mintswarm-runner tool frontmatter show` reads its frontmatter as its
+  kind's (floor.frontmatter_command runs it: $MSW_RUST_BIN, or
+  runner-at-base.sh), which refuses a wrong type, an unknown key, a line
+  break, an unknown band and a complete reply without `envelope`, and the
+  frontmatter's `artefact` is `assessment`;
+- in the body after the frontmatter, with lines split at LF only and
+  trailing CR, space and tab removed from each, no line starts with `Risk:`
+  and the first non-blank line is a `# ` title;
+- the frontmatter's `envelope` is present, with `hard_triggers` and `doubts`
+  read as empty when absent or null;
+- `confidence` is at most 100 and inside the range of `band`, one of the
+  BANDS identifiers: `blocked` (0), `uncertain` (1-49), `needs-review`
+  (50-79), `likely-safe` (80-94) or `safe` (95-100);
 - `hard_triggers` holds unique HARD_TRIGGERS identifiers, and the band is
   `blocked` exactly when it holds one outside AUTHORITY_TRIGGERS (an
   unusable trigger); an authority trigger, which routes the plan to a
   person without changing the confidence, may be listed in any band;
-- `reason` is a non-empty string as above;
-- `doubts` holds at most 10 objects, each with exactly the non-empty strings
-  `statement`, `consequence` and `resolution`, in order; `likely-safe` has
-  at least one doubt and `safe` none.
+- `reason` is not empty once whitespace, control and format characters are
+  removed;
+- `doubts` holds at most 10, each with a `statement`, `consequence` and
+  `resolution` that are not empty as above; `likely-safe` has at least one
+  doubt and `safe` none.
+
+No envelope is read out of the prose.
 
 The envelope's reason is the layer's only entry in `reasons`.
 
@@ -229,6 +230,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unicodedata
@@ -275,11 +277,7 @@ HARD_TRIGGERS = (
 )
 # The hard triggers that only route the plan to a person: listed in any band, never forcing `blocked`.
 AUTHORITY_TRIGGERS = ("not-revertible", "credentials", "weakens-safeguard", "undeclared-high")
-ENVELOPE_KEYS = ["confidence", "band", "hard_triggers", "reason", "doubts"]
-DOUBT_KEYS = ["statement", "consequence", "resolution"]
 MAX_DOUBTS = 10
-FENCE_OPEN = "```json"
-FENCE_CLOSE = "```"
 SPAN_LIMIT = 600
 SPAN_MARK = " … (truncated)"
 REQUIRED = (
@@ -305,7 +303,6 @@ MODE_REASONS = {
     "dangerously-auto": "mode dangerously-auto: no assessment runs; a clean floor approves without a human",
 }
 ASSESSMENT_REFUSED = "mode dangerously-auto runs no assessment"
-SUMMARY = re.compile(r"(0|[1-9][0-9]{0,2}) confidence: (.*)", re.DOTALL)
 
 floor: ModuleType  # floor.py, set by main() before anything uses it
 
@@ -531,25 +528,22 @@ def is_text(value) -> bool:
     return isinstance(value, str) and bool(inert(value))
 
 
-def envelope_fields(envelope, triggers=HARD_TRIGGERS, noun="assessment", authority=AUTHORITY_TRIGGERS) -> list:
-    """Problems with the envelope's parsed content, as fixed strings naming the document by `noun`.
+def envelope_fields(envelope: dict, triggers=HARD_TRIGGERS, noun="assessment", authority=AUTHORITY_TRIGGERS) -> list:
+    """Problems with the envelope's content, as fixed strings naming the document by `noun`; the frontmatter
+    reader has already refused every shape problem.
 
     The band is `blocked` exactly when `hard_triggers` lists a trigger outside `authority`.
     """
-    if not isinstance(envelope, dict) or list(envelope) != ENVELOPE_KEYS:
-        return [f"the {noun}'s envelope is not an object with exactly " + ", ".join(ENVELOPE_KEYS) + ", in order"]
     confidence = envelope["confidence"]
     band = envelope["band"]
-    if type(confidence) is not int or not 0 <= confidence <= 100:
+    if confidence > 100:
         return [f"the {noun}'s confidence is not an integer from 0 to 100"]
-    if not isinstance(band, str) or band not in BANDS:
-        return [f"the {noun}'s band is not one of " + ", ".join(BANDS)]
     _, low, high = BANDS[band]
     if not low <= confidence <= high:
         return [f"the {noun}'s confidence is outside its band's range"]
     hard = envelope["hard_triggers"]
-    if not isinstance(hard, list) or not all(isinstance(t, str) and t in triggers for t in hard):
-        return [f"the {noun}'s hard_triggers is not a list of known hard trigger identifiers"]
+    if not all(t in triggers for t in hard):
+        return [f"the {noun}'s hard_triggers lists an unknown hard trigger identifier"]
     if len(set(hard)) != len(hard):
         return [f"the {noun}'s hard_triggers repeats a trigger"]
     if any(t not in authority for t in hard) != (band == "blocked"):
@@ -557,11 +551,11 @@ def envelope_fields(envelope, triggers=HARD_TRIGGERS, noun="assessment", authori
     if not is_text(envelope["reason"]):
         return [f"the {noun}'s envelope gives no reason"]
     doubts = envelope["doubts"]
-    if not isinstance(doubts, list) or len(doubts) > MAX_DOUBTS:
-        return [f"the {noun}'s doubts is not a list of at most {MAX_DOUBTS}"]
+    if len(doubts) > MAX_DOUBTS:
+        return [f"the {noun} has more than {MAX_DOUBTS} doubts"]
     for doubt in doubts:
-        if not isinstance(doubt, dict) or list(doubt) != DOUBT_KEYS or not all(is_text(doubt[k]) for k in DOUBT_KEYS):
-            return ["a doubt is not an object with exactly non-empty " + ", ".join(DOUBT_KEYS) + ", in order"]
+        if not all(is_text(doubt[k]) for k in ("statement", "consequence", "resolution")):
+            return ["a doubt has an empty statement, consequence or resolution"]
     if band == "likely-safe" and not doubts:
         return [f"the {noun}'s band is likely-safe without a doubt"]
     if band == "safe" and doubts:
@@ -569,63 +563,65 @@ def envelope_fields(envelope, triggers=HARD_TRIGGERS, noun="assessment", authori
     return []
 
 
-def after_frontmatter(text: str) -> str:
-    """The text after a leading frontmatter block, or all of it: line 1 is exactly `---` and the
-    block ends at the next line that is exactly `---`."""
-    if not text.startswith("---\n"):
-        return text
-    offset = 4
-    while True:
-        end = text.find("\n", offset)
-        line = text[offset:] if end < 0 else text[offset:end]
-        if line == "---":
-            return "" if end < 0 else text[end + 1 :]
-        if end < 0:
-            return text
-        offset = end + 1
+def shown_frontmatter(text: str):
+    """The frontmatter of a document's text as `tool frontmatter show` prints it, or None when the tool refuses
+    it; raises InputError when the tool cannot be run."""
+    with tempfile.TemporaryDirectory(prefix="msw-decision-frontmatter-") as tmp:
+        path = os.path.join(tmp, "document.md")
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        try:
+            shown = subprocess.run(floor.frontmatter_command(path), capture_output=True)
+        except OSError as exc:
+            raise floor.cannot_run("mintswarm-runner", exc) from exc
+    if shown.returncode != 0:
+        return None
+    try:
+        frontmatter = floor.strict_json(shown.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return frontmatter if isinstance(frontmatter, dict) else None
 
 
-def envelope_problems(text: str, triggers=HARD_TRIGGERS, noun="assessment", authority=AUTHORITY_TRIGGERS) -> tuple:
-    """(problems, fields) for a document's text; fields is the envelope's object, or None when unusable.
+def envelope_problems(
+    text: str, triggers=HARD_TRIGGERS, noun="assessment", authority=AUTHORITY_TRIGGERS, kind="assessment"
+) -> tuple:
+    """(problems, fields) for a document's text; fields is the envelope, or None when unusable.
 
-    `triggers` are the hard trigger identifiers the envelope may name, `authority` those of them that
-    never force `blocked`, and `noun` names the document in the problems; the defaults are the assess
-    stage's. The rules apply to the text after a leading frontmatter block, or to the whole text.
+    The envelope is the frontmatter's `envelope`, read through `tool frontmatter show`; `kind` is the artefact
+    the frontmatter must name, `triggers` the hard trigger identifiers the envelope may name, `authority` those
+    of them that never force `blocked`, and `noun` names the document in the problems; the defaults are the
+    assess stage's. The body after the frontmatter is checked for its title and for a `Risk:` line only.
     """
-    text = after_frontmatter(text)
-    lines = [line.rstrip("\r \t") for line in text.split("\n")]
-    if any(line.startswith("Risk:") for line in lines):
+    frontmatter = shown_frontmatter(text)
+    if frontmatter is None:
+        return [f"the {noun}'s frontmatter is not usable"], None
+    if frontmatter.get("artefact") != kind:
+        return [f"the {noun}'s artefact is not {kind}"], None
+    lines = text.split("\n")
+    body = lines[lines.index("---", 1) + 1 :]
+    body = [line.rstrip("\r \t") for line in body]
+    if any(line.startswith("Risk:") for line in body):
         return [f"the {noun} has a line starting with 'Risk:'"], None
-    content = [line for line in lines if line.strip()]
+    content = [line for line in body if line.strip()]
     if not content or not content[0].startswith("# "):
         return [f"the {noun} does not start with a '# ' title"], None
-    summary = SUMMARY.fullmatch(content[1]) if len(content) > 1 else None
-    if summary is None:
-        return [f"the line after the {noun}'s title is not '<confidence> confidence: <reason>'"], None
-    if not inert(summary.group(2)):
-        return [f"the {noun}'s summary gives no reason"], None
-    opens = [i for i, line in enumerate(lines) if line == FENCE_OPEN]
-    if not opens:
+    shown = frontmatter.get("envelope")
+    if shown is None:
         return [f"the {noun} has no envelope"], None
-    if len(opens) > 1:
-        return [f"the {noun} has more than one envelope"], None
-    start = opens[0] + 1
-    closes = [i for i in range(start, len(lines)) if lines[i] == FENCE_CLOSE]
-    if not closes:
-        return [f"the {noun}'s envelope is not closed"], None
-    try:
-        envelope = floor.strict_json("\n".join(lines[start : closes[0]]))
-    except (ValueError, RecursionError):
-        return [f"the {noun}'s envelope is not strict JSON"], None
-    try:
-        json.dumps(envelope, ensure_ascii=False).encode("utf-8")
-    except UnicodeEncodeError:  # a \uD800-style escape decodes to a lone surrogate
-        return [f"the {noun}'s envelope holds a string with a lone surrogate"], None
+    envelope = {
+        "confidence": shown["confidence"],
+        "band": shown["band"],
+        "hard_triggers": shown.get("hard_triggers") or [],
+        "reason": shown["reason"],
+        "doubts": [
+            {key: doubt[key] for key in ("statement", "consequence", "resolution")}
+            for doubt in shown.get("doubts") or []
+        ],
+    }
     problems = envelope_fields(envelope, triggers, noun, authority)
     if problems:
         return problems, None
-    if int(summary.group(1)) != envelope["confidence"]:
-        return [f"the {noun}'s summary confidence differs from its envelope"], None
     return [], envelope
 
 

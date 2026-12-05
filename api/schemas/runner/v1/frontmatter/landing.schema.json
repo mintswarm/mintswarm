@@ -14,6 +14,72 @@
         "null"
       ]
     },
+    "envelope": {
+      "additionalProperties": false,
+      "properties": {
+        "band": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        },
+        "confidence": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "doubts": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "consequence": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              },
+              "resolution": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              },
+              "statement": {
+                "pattern": "^[^\r\n]*$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "consequence",
+              "resolution",
+              "statement"
+            ],
+            "type": "object"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "hard_triggers": {
+          "items": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "reason": {
+          "pattern": "^[^\r\n]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "band",
+        "confidence",
+        "reason"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "pr_title": {
       "pattern": "^[^\r\n]*$",
       "type": [

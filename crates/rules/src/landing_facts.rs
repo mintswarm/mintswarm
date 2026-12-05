@@ -20,7 +20,7 @@
 //! - the review requests are the requested reviewers who already gave an approving or
 //!   changes-requested review;
 //! - the approval binds the decision and kickoff-floor records and the assessment by sha256, the
-//!   assessment with the confidence and band its envelope gives.
+//!   assessment with the confidence and band its frontmatter envelope gives.
 //!
 //! The keeper's login is the caller's to read: [`assemble`] takes it when it has it and returns
 //! [`Refusal::NeedsKeeper`] at the first counted bot item with the marker when it has not, so the

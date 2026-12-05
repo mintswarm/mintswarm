@@ -15,7 +15,8 @@
 //!   savers capture it, and the stage-aware checks on the outcome.
 //! - [`frontmatter`]: the one reader of a stage artefact's frontmatter, which splits a document
 //!   at its `---` lines and reads the block as its kind's, and the renderers of its data keys
-//!   for people, such as the questions as `## Questions` bullets.
+//!   for people, such as the questions as `## Questions` bullets and an assessment's envelope as
+//!   its Confidence, Hard triggers and Doubt lines.
 //! - [`plan_floor`]: the plan floor, `plan-approval/floor.py`'s rules over a sha256-bound input
 //!   bundle.
 //! - [`decomposition_floor`]: the decomposition floor, `decomposition-approval/floor.py`'s
@@ -25,7 +26,7 @@
 //! - [`plan_decision`]: the plan-approval decision, `plan-approval/decision.py`'s two layers and
 //!   mode over the same bundle, with the `decision.json` record.
 //! - [`landing_judgement`]: the landing decision's judgement layer, the landing document's
-//!   envelope read with the landing triggers, and the judged decision on the landing threshold.
+//!   frontmatter envelope read with the landing triggers, and the judged decision on the landing threshold.
 //! - [`landing_decision`]: the landing decision, `landing/decision.py`'s floor verdict held to its
 //!   bindings, judgement layer and landing mode, with the `landing.json` record and its comment.
 //! - [`landing_facts`]: the landing facts, `landing/collect-facts.py assemble`'s rules over the

@@ -16,7 +16,8 @@
 //! `tool fact append`, `end`, `request`, `decision` and `root`, `tool field state set` and `tool
 //! pr open` (and `tool ship` through it) write through, and its reader, which `tool fact end`,
 //! `request` and `decision` read with, are [`journal`]. The runner's tracker corpus, its one
-//! project's issues and pull requests indexed for search, is [`corpus`].
+//! project's issues and pull requests indexed for search, is [`corpus`],
+//! with its embedding facade [`corpus::embed`].
 
 /// What stays on the runner whoever owns the job loop.
 pub mod exec {
