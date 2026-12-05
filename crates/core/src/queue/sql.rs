@@ -716,15 +716,15 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// Whether the queue's schema, as the `20261203193607_plane`, `20261203193837_refused_jobs`,
 /// `20261203221632_runner_registry`, `20261203231555_pins`, `20261204014144_runner_service`,
 /// `20261204153634_field_maps`, `20261205014607_job_v1_names`,
-/// `20261205103737_attempt_outcome_names` and `20261205104047_job_kind_names` migrations create
-/// it, is in place: the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job
+/// `20261205103737_attempt_outcome_names`, `20261205104047_job_kind_names` and
+/// `20261205134030_assign_reason_names` migrations create it, is in place: the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job
 /// log, the `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and
 /// `JOB_KIND_SWEEP_COMMIT` by their generated `job/v1` names, the runners' `mode` column, the
 /// jobs' `refused_at` column, the registration tokens table, the pins' `job_config` table, the
 /// runners' `revoked_at` column, the records table, the `field_maps` table, the
 /// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's
-/// row of `20261205103737_attempt_outcome_names`, which changes data only. False until the
-/// leader has migrated.
+/// rows of `20261205103737_attempt_outcome_names` and `20261205134030_assign_reason_names`,
+/// which change data only. False until the leader has migrated.
 ///
 /// The ledger is read through `query_to_xml` only once `to_regclass` finds it, because a plain
 /// query of a missing table fails when the statement is parsed: a missing ledger reads as false.
@@ -755,6 +755,11 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
          ELSE (xpath('/row/ready/text()', query_to_xml(\
          'SELECT EXISTS (SELECT 1 FROM mintswarm_migrations.ledger \
          WHERE schema = ''mintswarm'' AND version = ''20261205103737'') AS ready', \
+         false, true, '')))[1]::text::boolean END \
+     AND CASE WHEN to_regclass('mintswarm_migrations.ledger') IS NULL THEN false \
+         ELSE (xpath('/row/ready/text()', query_to_xml(\
+         'SELECT EXISTS (SELECT 1 FROM mintswarm_migrations.ledger \
+         WHERE schema = ''mintswarm'' AND version = ''20261205134030'') AS ready', \
          false, true, '')))[1]::text::boolean END";
 
 /// Every SQL text above, for the checks below.
@@ -1377,7 +1382,8 @@ mod tests {
     }
 
     /// `SCHEMA_READY` keeps every probe the earlier migrations gave it, beside the probes of the
-    /// generated status and kind names and the probe of the attempt outcome names' ledger row.
+    /// generated status and kind names and the probes of the attempt outcome names' and the
+    /// assign reason names' ledger rows.
     #[test]
     fn schema_ready_keeps_every_probe() {
         for probe in [
@@ -1397,6 +1403,7 @@ mod tests {
             "'%JOB_STATUS_OPEN%'",
             "'mintswarm_migrations.ledger'",
             "''20261205103737''",
+            "''20261205134030''",
         ] {
             assert!(SCHEMA_READY.contains(probe), "SCHEMA_READY lost {probe}");
         }
