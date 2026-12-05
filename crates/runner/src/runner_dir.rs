@@ -1,5 +1,11 @@
 //! The runner directory, design §12: the directory a runner is started in, which holds its
-//! `runner.yaml`, its store and the service file that starts it, and nothing else.
+//! `runner.yaml`, its store, the service file that starts it and its project's tracker corpus
+//! ([`crate::corpus::OWNED_ENTRIES`]: `corpus.sqlite` with its `-wal` and `-shm` files,
+//! `corpus.lock` and `models`), and nothing else.
+//!
+//! A runner serves exactly one project, the one its registration ties it to, so its directory
+//! holds one corpus and names no project in its files. To serve several projects from one
+//! machine, set up a separate runner directory for each, each with its own `join`.
 //!
 //! [`claim`] makes a directory a runner directory (`mintswarm-runner join`), [`open`] opens one
 //! to run in it (`mintswarm-runner run`), and [`add_service`] writes the systemd unit or launchd
@@ -16,6 +22,7 @@ use std::path::{Path, PathBuf};
 use mintswarm_config::{RunnerConfig, load_runner_config};
 use sha2::{Digest, Sha256};
 
+use crate::corpus;
 use crate::exec::store::{self, OutboxMode, Store, StoreError, SystemClock};
 
 /// The runner config, at the top of the runner directory.
@@ -123,13 +130,17 @@ impl ServiceKind {
     }
 }
 
-/// Whether a runner owns the top-level entry `name`: one of the store's entries,
-/// `runner.yaml`, or a service file `mintswarm-runner-<12 hex digits>.service` or `.plist`.
+/// Whether a runner owns the top-level entry `name`: one of the store's entries, one of the
+/// corpus's, `runner.yaml`, or a service file `mintswarm-runner-<12 hex digits>.service` or
+/// `.plist`.
 pub fn is_owned(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    name == RUNNER_YAML || store::owned_entries().any(|owned| owned == name) || is_service(name)
+    name == RUNNER_YAML
+        || store::owned_entries().any(|owned| owned == name)
+        || corpus::OWNED_ENTRIES.contains(&name)
+        || is_service(name)
 }
 
 /// Whether `name` is a service file name that [`add_service`] writes.
