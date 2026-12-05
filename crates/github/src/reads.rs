@@ -13,13 +13,13 @@
 //! [`ReadError::GraphQl`].
 //!
 //! Every GET goes through one ETag cache, so a repeated read is revalidated with
-//! `If-None-Match` and a 304 is served from the cache. Lists are read with `per_page=100`, page
-//! by page, following the `Link` header's `rel="next"`, and a list with a page after its 30th
-//! is refused. The corpus listings of the `corpus_reads` module are the exception: they read every
-//! page, outside the ETag cache. Every GET goes through the retry layer: a transient failure is retried within the
-//! client's [`RetryPolicy`], and a read whose retries run out fails with [`ReadError::Exhausted`].
-//! After a rate-limited reply that names a wait, the client sends nothing until that long has
-//! passed.
+//! `If-None-Match` and a 304 is served from the cache. Lists are read with `per_page=100`, page by
+//! page, following the `Link` header's `rel="next"`, and a list with a page after its 30th is
+//! refused. The corpus listings of the `corpus_reads` module are the exception: they read every
+//! page, outside the ETag cache. Every GET goes through the retry layer: a transient failure is
+//! retried within the client's [`RetryPolicy`], and a read whose retries run out fails with
+//! [`ReadError::Exhausted`]. After a rate-limited reply that names a wait, the client sends nothing
+//! until that long has passed.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
