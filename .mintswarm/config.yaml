@@ -261,13 +261,16 @@ pipeline:
         command: "python3 .mintswarm/dogfood/landing/floor-selftest.py"
         paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml"]
       - name: landing-facts-selftest
-        command: "python3 .mintswarm/dogfood/landing/facts-selftest.py"
+        command: "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/landing/facts-selftest.py"
+        crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/**"]
       - name: landing-judgement-selftest
-        command: "python3 .mintswarm/dogfood/landing/judgement-selftest.py"
+        command: "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/landing/judgement-selftest.py"
+        crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/**", ".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md", ".mintswarm/stages/assess-decomposition.md"]
       - name: landing-decision-selftest
-        command: "python3 .mintswarm/dogfood/landing/decision-selftest.py"
+        command: "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/landing/decision-selftest.py"
+        crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml"]
       - name: github-selftest
         command: "bash .mintswarm/dogfood/github/selftest.sh"
@@ -386,15 +389,9 @@ pipeline:
           printf '%s\n'
           'agents generator .mintswarm/dogfood/render-agents.py'
           'data fence .mintswarm/stages/analyse.md json'
-          'data fence .mintswarm/stages/assess-decomposition.md json'
-          'data fence .mintswarm/stages/assess.md json'
-          'data fence .mintswarm/stages/landing.md json'
           'data fence .mintswarm/stages/plan.md json'
           'data fence .mintswarm/stages/review.md yaml'
           'data fence .claude/agents/msw-analyse.md json'
-          'data fence .claude/agents/msw-assess-decomposition.md json'
-          'data fence .claude/agents/msw-assess.md json'
-          'data fence .claude/agents/msw-landing.md json'
           'data fence .claude/agents/msw-plan.md json'
           'data fence .claude/agents/msw-review.md yaml'
           'dockerignore includes Cargo.toml'
