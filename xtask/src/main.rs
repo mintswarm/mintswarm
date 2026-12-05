@@ -18,11 +18,22 @@
 //!   `XREF_VERIFY_TOKEN`, waiting `S` seconds (at most 2400) for the events; it writes the JSON
 //!   report to `F` and appends a table to `M`. It runs only from the manually dispatched
 //!   `xref-verify` workflow.
+//! - `ort-fetch --cargo-config C` fetches pyke's static onnxruntime archive for the host into the
+//!   `ORT_LIB_LOCATION` the cargo config `C` gives, which must be `build/ort/<version>` relative
+//!   to the config's root, and checks it against the SHA-256 in `ort.tsv`; it makes no request
+//!   when that archive is already unpacked there.
+//! - `model-fetch --pins P --dir D [--record]` fetches the files the model pins file `P` names
+//!   into `D/models/<stem of P>/`, each checked against its SHA-256 in `P` and skipped when
+//!   already present; `--record` fetches the files without a hash and writes their hashes into
+//!   `P`, checking each file Hugging Face stores in LFS against its tree listing first.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod attributes;
+mod fetch;
+mod model_fetch;
+mod ort_fetch;
 mod schemas;
 mod tenet_imports;
 mod vendored;
@@ -33,6 +44,8 @@ const USAGE: &str = "usage: cargo xtask schemas --api <dir>
        cargo xtask tenet-imports --config <file> --clones <dir>
        cargo xtask xref-verify --api <url> --upstream <owner/repo> --fork <owner/repo> \
            --run-tag <tag> --wait <seconds> --report <file> --summary <file>
+       cargo xtask ort-fetch --cargo-config <file>
+       cargo xtask model-fetch --pins <file> --dir <dir> [--record]
 regenerate this repository's schemas with: cargo xtask schemas --api api";
 
 /// One task, with every path it reads or writes.
@@ -50,6 +63,14 @@ enum Task {
     TenetImports { config: PathBuf, clones: PathBuf },
     /// Verify cross-reference events on a scratch repository pair.
     XrefVerify(xref_verify::Options),
+    /// Fetch the host's onnxruntime archive where the cargo config points.
+    OrtFetch { cargo_config: PathBuf },
+    /// Fetch a model's pinned files, or record their first hashes.
+    ModelFetch {
+        pins: PathBuf,
+        dir: PathBuf,
+        record: bool,
+    },
 }
 
 /// The command line does not name one task with all its arguments.
@@ -159,6 +180,20 @@ fn parse(args: &[&str]) -> Result<Task, UsageError> {
                 summary: required(&found, "--summary")?,
             }))
         }
+        ["ort-fetch", rest @ ..] => {
+            let found = flags(rest, &["--cargo-config"], &[])?;
+            Ok(Task::OrtFetch {
+                cargo_config: required(&found, "--cargo-config")?,
+            })
+        }
+        ["model-fetch", rest @ ..] => {
+            let found = flags(rest, &["--pins", "--dir"], &["--record"])?;
+            Ok(Task::ModelFetch {
+                pins: required(&found, "--pins")?,
+                dir: required(&found, "--dir")?,
+                record: found.iter().any(|(name, _)| *name == "--record"),
+            })
+        }
         _ => Err(UsageError),
     }
 }
@@ -200,6 +235,10 @@ fn main() -> ExitCode {
         ),
         Task::TenetImports { config, clones } => tenet_imports::check(&config, &clones),
         Task::XrefVerify(options) => xref_verify(&options),
+        Task::OrtFetch { cargo_config } => fetch::ReqwestTransport::new()
+            .and_then(|transport| ort_fetch::run(&cargo_config, &transport)),
+        Task::ModelFetch { pins, dir, record } => fetch::ReqwestTransport::new()
+            .and_then(|transport| model_fetch::run(&pins, &dir, record, &transport)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -431,6 +470,46 @@ mod tests {
         let mut args = XREF.to_vec();
         args.extend_from_slice(&["--token", "t"]);
         assert_eq!(xref(&args), Err(UsageError));
+    }
+
+    #[test]
+    fn ort_fetch_needs_the_cargo_config() {
+        assert_eq!(
+            parse(&["ort-fetch", "--cargo-config", ".cargo/config.toml"]),
+            Ok(Task::OrtFetch {
+                cargo_config: ".cargo/config.toml".into()
+            })
+        );
+        assert_eq!(parse(&["ort-fetch"]), Err(UsageError));
+        assert_eq!(parse(&["ort-fetch", "--cargo-config"]), Err(UsageError));
+    }
+
+    #[test]
+    fn model_fetch_takes_its_flags_in_any_order() {
+        let task = |record| {
+            Ok(Task::ModelFetch {
+                pins: "p.tsv".into(),
+                dir: "build".into(),
+                record,
+            })
+        };
+        assert_eq!(
+            parse(&["model-fetch", "--pins", "p.tsv", "--dir", "build"]),
+            task(false)
+        );
+        assert_eq!(
+            parse(&[
+                "model-fetch",
+                "--record",
+                "--dir",
+                "build",
+                "--pins",
+                "p.tsv"
+            ]),
+            task(true)
+        );
+        assert_eq!(parse(&["model-fetch", "--pins", "p.tsv"]), Err(UsageError));
+        assert_eq!(parse(&["model-fetch", "--dir", "build"]), Err(UsageError));
     }
 
     #[test]
