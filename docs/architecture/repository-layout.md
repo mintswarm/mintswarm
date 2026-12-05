@@ -115,6 +115,7 @@ mintswarm/
 │   │   ├── job-log.md            # the plane's history log
 │   │   ├── job-queue.md          # the job DAG model
 │   │   ├── metrics.md            # factory metrics and facts
+│   │   ├── pipelines.md          # pipeline definition language
 │   │   ├── project-trackers.md   # tracker roles and mappings
 │   │   ├── projects.md           # project record and routing
 │   │   ├── repository-layout.md  # where each thing goes
