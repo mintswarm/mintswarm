@@ -464,9 +464,9 @@ pub(super) const ANY_EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.job
      WHERE status = 'JOB_STATUS_LEASED' AND lease_expires_at <= statement_timestamp())";
 
 /// Takes back every expired lease (design 8.4), mirroring `Job::expire`, and logs each lost
-/// attempt as `ATTEMPT_OUTCOME_KIND_LOST`, `AttemptOutcomeKind::Lost`: `$1` and `$2` are the per-kind overrides' kinds
-/// and maxima, `$3` the default `max_attempts`. Gives each job's id and whether the lost attempt
-/// exhausted it.
+/// attempt as `ATTEMPT_OUTCOME_KIND_LOST`, `AttemptOutcomeKind::Lost`: `$1` and `$2` are the
+/// per-kind overrides' kinds and maxima, `$3` the default `max_attempts`. Gives each job's id and
+/// whether the lost attempt exhausted it.
 ///
 /// The update checks the lapse again on the row as it stands when it reaches it, so a lease a
 /// concurrent lock-free `renew` has just renewed is kept, and is neither logged nor given.
