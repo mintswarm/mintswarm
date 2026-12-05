@@ -151,6 +151,8 @@ pub fn issue_body<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
 /// A fenced block [`scan_fences`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FencedBlock<'a> {
+    /// The index of the opening fence line in the lines given to [`scan_fences`].
+    pub line: usize,
     /// The first word of the info string, or empty.
     pub info: &'a str,
     /// The lines between the opening and closing fence.
@@ -202,19 +204,23 @@ fn fence_closes(line: &str, c: char, len: usize) -> bool {
 pub fn scan_fences<'a>(lines: &[&'a str]) -> Fences<'a> {
     let mut outside = Vec::new();
     let mut blocks = Vec::new();
-    let mut open: Option<(char, usize, &'a str, Vec<&'a str>)> = None;
+    let mut open: Option<(char, usize, usize, &'a str, Vec<&'a str>)> = None;
     for (index, line) in lines.iter().copied().enumerate() {
         match open.take() {
             None => match fence_open(line) {
-                Some((c, len, info)) => open = Some((c, len, info, Vec::new())),
+                Some((c, len, info)) => open = Some((c, len, index, info, Vec::new())),
                 None => outside.push((index, line)),
             },
-            Some((c, len, info, content)) if fence_closes(line, c, len) => {
-                blocks.push(FencedBlock { info, content });
+            Some((c, len, start, info, content)) if fence_closes(line, c, len) => {
+                blocks.push(FencedBlock {
+                    line: start,
+                    info,
+                    content,
+                });
             }
-            Some((c, len, info, mut content)) => {
+            Some((c, len, start, info, mut content)) => {
                 content.push(line);
-                open = Some((c, len, info, content));
+                open = Some((c, len, start, info, content));
             }
         }
     }

@@ -157,6 +157,18 @@ fn fences_match_collect_facts_py() {
 }
 
 #[test]
+fn fenced_blocks_give_their_opening_line() {
+    let lines = document_lines("intro\n```json\n{}\n```\n\ntext\n  ~~~~ yaml\na: 1\n~~~~\n");
+    let fences = scan_fences(&lines);
+    let got: Vec<(usize, &str)> = fences
+        .blocks
+        .iter()
+        .map(|block| (block.line, block.info))
+        .collect();
+    assert_eq!(got, vec![(1, "json"), (6, "yaml")]);
+}
+
+#[test]
 fn whitespace_is_pythons_set() {
     for c in [
         '\u{1c}', '\u{1d}', '\u{1e}', '\u{1f}', '\u{85}', '\u{a0}', '\u{3000}', '\u{b}',
