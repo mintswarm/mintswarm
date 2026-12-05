@@ -199,8 +199,9 @@ of objects, each with a string `question` and a `kind` of `must_decide`,
 frontmatter when its first line is exactly `---`; it is usable when
 `mintswarm-runner tool frontmatter show` reads it as its kind's, by the one
 strict schema the savers use, and whose questions are then read as a
-record's. The plan's footprint is read the same way. The tool is $MSW_RUST_BIN when that is set, an executable path,
-and otherwise `runner-at-base.sh frontmatter` beside this directory.
+record's. The plan's footprint is read the same way. The tool is
+$MSW_RUST_BIN when that is set, an executable path, and otherwise
+`runner-at-base.sh frontmatter` beside this directory.
 
 The limits of the limit-* rules are NAMES': per key, the largest
 limits_by_component override among NAMES, and the flat limit where none

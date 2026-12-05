@@ -113,7 +113,8 @@ def plan_size(path: str, floor) -> tuple:
     try:
         frontmatter = shown(path, floor)
     except SizeError as exc:
-        raise UsageError(f"the plan's {exc}") from exc
+        # shown words it "the frontmatter …"; the plan's reason is "the plan's frontmatter …", as tool size has it.
+        raise UsageError(f"the plan's {str(exc)[len('the '):]}") from exc
     if frontmatter.get("artefact") != "plan":
         raise UsageError(f"the document's artefact is {frontmatter.get('artefact')}, not plan")
     footprint = frontmatter.get("footprint")
