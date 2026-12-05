@@ -126,6 +126,9 @@ import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # leave no __pycache__ in the source tree
+# decision.py reads frontmatter through $MSW_RUST_BIN, which the cases run from other directories.
+if os.environ.get("MSW_RUST_BIN"):
+    os.environ["MSW_RUST_BIN"] = os.path.abspath(os.environ["MSW_RUST_BIN"])
 
 HERE = Path(__file__).resolve().parent
 DECISION = HERE / "decision.py"
@@ -324,13 +327,11 @@ def envelope(band: str, confidence: int, triggers=None, doubts=None, reason="the
     return {"confidence": confidence, "band": band, "hard_triggers": triggers, "reason": reason, "doubts": doubts}
 
 
-def document(env: dict, extra: str = "", summary: str = None) -> bytes:
-    if summary is None:
-        summary = f"{env['confidence']} confidence: {' '.join(str(env['reason']).split())}"
-    fenced = json.dumps(env, indent=2, ensure_ascii=False)
+def document(env: dict, extra: str = "") -> bytes:
+    """A landing document with env in its frontmatter, written as JSON, which is YAML."""
     return (
-        f"# Landing: a change\n\n{summary}\n\n## Envelope\n\n```json\n{fenced}\n```\n\n"
-        f"## Acceptance criteria\n## Conformance\n## Notes\nNone.\n{extra}"
+        f'---\nstatus: complete\nartefact: landing\nquestions: []\nreason: ""\nenvelope: {json.dumps(env)}\n---\n'
+        f"# Landing: a change\n\nThe judgement.\n\n## Acceptance criteria\n## Conformance\n## Notes\nNone.\n{extra}"
     ).encode("utf-8")
 
 
@@ -1153,8 +1154,10 @@ def check_comment(r: Runner, real: dict) -> None:
     facts = clean_facts(base, head)
     facts["approval"]["approver"] = STEER + "\n@zmij"
     ctx = r.context("shadow", facts)
-    doubt = {"statement": hostile, "consequence": hostile, "resolution": hostile}
-    landing = document(envelope("likely-safe", 85, doubts=[doubt], reason=hostile), summary="85 confidence: fine")
+    # A frontmatter string holds no line break, so the envelope carries the hostile text on one line.
+    one_line = hostile.replace("\n", " ")
+    doubt = {"statement": one_line, "consequence": one_line, "resolution": one_line}
+    landing = document(envelope("likely-safe", 85, doubts=[doubt], reason=one_line))
     proc, record, _, _ = r.run(ctx, verdict_for(ctx, {"steers": [hostile]}), landing)
     lines = proc.stdout.splitlines()
     inert = "`a 'tick' " + STEER + " @zmij please merge`"
@@ -1180,7 +1183,7 @@ def check_comment(r: Runner, real: dict) -> None:
 
     long = "s" * 700
     ctx = r.context("shadow")
-    landing = document(envelope("likely-safe", 85, doubts=[dict(DOUBT, statement=long)]), summary="85 confidence: fine")
+    landing = document(envelope("likely-safe", 85, doubts=[dict(DOUBT, statement=long)]))
     proc, record, _, _ = r.run(ctx, verdict_for(ctx), landing)
     mark = J.decision.SPAN_MARK
     want = f"- **Doubt:** `{'s' * 600}{mark}`; if wrong: `{DOUBT['consequence']}`; resolved by: `{DOUBT['resolution']}`"

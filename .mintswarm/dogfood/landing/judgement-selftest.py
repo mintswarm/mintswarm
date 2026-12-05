@@ -3,9 +3,11 @@
 
     python3 .mintswarm/dogfood/landing/judgement-selftest.py
 
-Table-driven, standard library only and offline; it writes no files.
-Landing documents are built in memory and read through judgement.py, which
-is loaded by its file path. The cases:
+Table-driven, standard library only and offline; it writes only temporary
+files outside the repository. Landing documents are built in memory and read
+through judgement.py, which is loaded by its file path and reads their
+frontmatter through `mintswarm-runner tool frontmatter show` ($MSW_RUST_BIN,
+or runner-at-base.sh when it is unset). The cases:
 
 - bands: each band at its lowest and highest value is usable, a value just
   outside each band is not, `likely-safe` needs a doubt and `safe` has none;
@@ -21,13 +23,16 @@ is loaded by its file path. The cases:
   at `safe` 100, an unusable layer, a `hit` floor and a missing floor; a
   min_confidence that floor.py would refuse (None, 89, True, 101, 0) is
   `human`, and judgement.py's MIN_CONFIDENCE, taken from floor.py, is 90;
-- malformed and repeated envelopes, each unusable with a fixed problem that
-  names the landing document;
+- malformed envelopes, a fence-only document and a frontmatter of another
+  kind, each unusable with a fixed problem that names the landing document;
+  an envelope without `hard_triggers` or `doubts` is usable;
 - consumable as is: judgement() gives the envelope's own values, with the
   keys of plan-approval/decision.py's judgement layer, in its order;
 - stage agreement: the band ranges under "## Bands" in
-  .mintswarm/stages/landing.md are judgement.py's, its envelope template has
-  the envelope keys in order, and no line of it starts with `Risk:`; in
+  .mintswarm/stages/landing.md are judgement.py's, its worked example's
+  frontmatter envelope, read through `tool frontmatter show`, has the five
+  envelope keys, the stage holds no json fence, and no line of the example
+  starts with `Risk:`; in
   landing.md and assess.md the unusable triggers under band 1 and the
   authority triggers listed before the bands are judgement.py's and
   decision.py's respectively, in order, "## Bands" says an authority
@@ -47,8 +52,8 @@ is loaded by its file path. The cases:
   .mintswarm/stages/assess-decomposition.md (identifier, display name and
   range) are assess.md's, in order, with both start-at-top phrases; its
   hard triggers are exactly criterion-uncovered, contradicts-design,
-  outside-scope and work-dropped; its envelope template has the envelope
-  keys in order and the stage has one json fence; "## Inputs" lists
+  outside-scope and work-dropped; its worked example's frontmatter envelope
+  has the five envelope keys and the stage holds no json fence; "## Inputs" lists
   exactly the four inputs and says the decomposer's reasoning is never
   received; the template has the five dimension headings; and "## Bands"
   says require_human and floor hits do not lower the confidence.
@@ -63,11 +68,17 @@ import ast
 import copy
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # leave no __pycache__ in the source tree
+# decision.py reads frontmatter through $MSW_RUST_BIN, which the cases run from other directories.
+if os.environ.get("MSW_RUST_BIN"):
+    os.environ["MSW_RUST_BIN"] = os.path.abspath(os.environ["MSW_RUST_BIN"])
 
 HERE = Path(__file__).resolve().parent
 JUDGEMENT = HERE / "judgement.py"
@@ -114,13 +125,29 @@ def envelope(band: str, confidence: int, triggers=None, doubts=None, reason="the
     return {"confidence": confidence, "band": band, "hard_triggers": triggers, "reason": reason, "doubts": doubts}
 
 
-def document(env, summary=None, body: str = None, raw_envelope: str = None) -> str:
-    """A landing document around an envelope; summary defaults to the envelope's confidence."""
-    if summary is None:
-        summary = f"{env['confidence']} confidence: {env['reason']}" if isinstance(env, dict) else "90 confidence: x"
-    fenced = raw_envelope if raw_envelope is not None else json.dumps(env, indent=2, ensure_ascii=False)
+ENVELOPE_FIELDS = {"confidence", "band", "hard_triggers", "reason", "doubts"}
+
+
+def document(env, body: str = None, status: str = "complete", artefact: str = "landing") -> str:
+    """A landing document with env in its frontmatter, written as JSON, which is YAML; None leaves it out."""
+    reason = '""' if status == "complete" else '"an input is missing"'
+    header = f"---\nstatus: {status}\nartefact: {artefact}\nquestions: []\nreason: {reason}\n"
+    if env is not None:
+        header += f"envelope: {json.dumps(env)}\n"
     rest = body if body is not None else "## Acceptance criteria\n## Conformance\n## Notes\nNone.\n"
-    return f"# Landing: a change\n\n{summary}\n\n## Envelope\n\n```json\n{fenced}\n```\n\n{rest}"
+    return f"{header}---\n# Landing: a change\n\nThe judgement.\n\n{rest}"
+
+
+def shown_frontmatter(text: str):
+    """The frontmatter `tool frontmatter show` prints for text, or None when it refuses it."""
+    with tempfile.TemporaryDirectory(prefix="msw-judgement-selftest-") as tmp:
+        path = os.path.join(tmp, "document.md")
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        shown = subprocess.run(J.decision.floor.frontmatter_command(path), capture_output=True)
+    if shown.returncode != 0:
+        return None
+    return json.loads(shown.stdout.decode("utf-8"))
 
 
 def judge(text) -> dict:
@@ -222,7 +249,7 @@ def check_triggers() -> None:
         document(envelope("blocked", 0, ["credentials", "credentials"])),
         f"the {NOUN}'s hard_triggers repeats a trigger",
     )
-    unknown = f"the {NOUN}'s hard_triggers is not a list of known hard trigger identifiers"
+    unknown = f"the {NOUN}'s hard_triggers lists an unknown hard trigger identifier"
     for trigger in ("outside-scope", "undeclared-high", "require-human"):
         expect_unusable(
             f"trigger {trigger} is not a landing trigger", document(envelope("blocked", 0, [trigger])), unknown
@@ -285,53 +312,61 @@ def check_threshold() -> None:
 def check_malformed() -> None:
     good = envelope("safe", 97)
     text = document(good)
-    body = json.dumps(good, indent=2)
+    not_usable = f"the {NOUN}'s frontmatter is not usable"
+    fenced = f"# Landing: a change\n\n97 confidence: x\n\n```json\n{json.dumps(good, indent=2)}\n```\n"
     cases = [
-        ("no envelope", text.replace("```json\n", "```text\n"), f"the {NOUN} has no envelope"),
+        ("a fence-only document", fenced, not_usable),
+        ("a complete document without an envelope", document(None), not_usable),
+        ("a failed document without an envelope", document(None, status="failed"), f"the {NOUN} has no envelope"),
+        ("an assessment", document(good, artefact="assessment"), f"the {NOUN}'s artefact is not landing"),
+        ("an extra key", document(dict(good, risk="low")), not_usable),
+        ("a boolean confidence", document(dict(good, confidence=True)), not_usable),
+        ("a string confidence", document(dict(good, confidence="97")), not_usable),
+        ("a band that is not a string", document(dict(good, band=5)), not_usable),
+        ("a band range", document(dict(good, band="95-100")), not_usable),
+        ("a band display name", document(dict(good, band="Safe")), not_usable),
+        ("a line break in the reason", document(dict(good, reason="one\ntwo")), not_usable),
         (
-            "two json fences",
-            text + "\n```json\n{}\n```\n",
-            f"the {NOUN} has more than one envelope",
+            "a confidence of 101",
+            document(dict(good, confidence=101)),
+            f"the {NOUN}'s confidence is not an integer from 0 to 100",
         ),
-        ("an unclosed fence", document(good, body="").rstrip("\n").rsplit("```", 1)[0], None),
-        ("not strict JSON", document(good, raw_envelope=body.rstrip("}") + ",}"), None),
+        ("a blank reason", document(dict(good, reason=" \t\u200b")), f"the {NOUN}'s envelope gives no reason"),
         (
-            "a duplicate key",
-            document(good, raw_envelope=body.replace('"band"', '"confidence": 97,\n  "band"', 1)),
-            None,
-        ),
-        ("NaN", document(good, raw_envelope=body.replace('"confidence": 97', '"confidence": NaN')), None),
-        ("a lone surrogate", document(good, raw_envelope=body.replace("the change", "\\ud800 change")), None),
-        (
-            "keys out of order",
-            document({k: good[k] for k in ["band", "confidence", "hard_triggers", "reason", "doubts"]}),
-            None,
-        ),
-        ("an extra key", document(dict(good, risk="low")), None),
-        ("a boolean confidence", document(dict(good, confidence=True), summary="1 confidence: x"), None),
-        ("a band that is not a string", document(dict(good, band=5)), None),
-        ("a band range", document(dict(good, band="95-100")), None),
-        ("a band display name", document(dict(good, band="Safe")), None),
-        ("a summary confidence that differs", document(good, summary="96 confidence: close"), None),
-        ("a missing summary", document(good, summary="## Envelope"), None),
-        ("a blank reason", document(dict(good, reason=" \t​")), None),
-        (
-            "a malformed doubt",
+            "a doubt without a resolution",
             document(envelope("likely-safe", 85, doubts=[{"statement": "s", "consequence": "c"}])),
-            "a doubt is not an object with exactly non-empty statement, consequence, resolution, in order",
+            not_usable,
         ),
-        ("11 doubts", document(envelope("likely-safe", 85, doubts=[DOUBT] * 11)), None),
+        (
+            "a doubt with an empty field",
+            document(envelope("likely-safe", 85, doubts=[dict(DOUBT, consequence="")])),
+            "a doubt has an empty statement, consequence or resolution",
+        ),
+        (
+            "11 doubts",
+            document(envelope("likely-safe", 85, doubts=[DOUBT] * 11)),
+            f"the {NOUN} has more than 10 doubts",
+        ),
         (
             "a line starting with Risk:",
             text + "Risk: low\n",
             f"the {NOUN} has a line starting with 'Risk:'",
         ),
         ("not UTF-8", text.encode("utf-8") + b"\xff\xfe", f"the {NOUN} is not UTF-8"),
-        ("no title", text.replace("# Landing: a change\n", ""), None),
-        ("empty", "", None),
+        ("no title", text.replace("# Landing: a change\n", ""), f"the {NOUN} does not start with a '# ' title"),
+        ("empty", "", not_usable),
     ]
     for name, case, problem in cases:
         expect_unusable(f"malformed {name}", case, problem)
+    layer = expect_usable(
+        "an envelope without hard_triggers or doubts",
+        document({"confidence": 97, "band": "safe", "reason": "the change does what the plan says"}),
+    )
+    T.check(
+        "an envelope without hard_triggers or doubts: both empty",
+        layer["hard_triggers"] == [] and layer["doubts"] == [],
+        json.dumps(layer),
+    )
 
 
 def decision_layer_keys() -> list:
@@ -380,13 +415,7 @@ def check_consumable() -> None:
         list(judge(b"\xff")) == ours,
         json.dumps(list(judge(b"\xff"))),
     )
-    T.check(
-        "consumable: bands, envelope and doubt keys are decision.py's",
-        J.BANDS is J.decision.BANDS
-        and J.ENVELOPE_KEYS is J.decision.ENVELOPE_KEYS
-        and J.DOUBT_KEYS is J.decision.DOUBT_KEYS,
-        "",
-    )
+    T.check("consumable: the bands are decision.py's", J.BANDS is J.decision.BANDS, "")
 
 
 def section(lines: list, title: str, until: str) -> list:
@@ -485,14 +514,15 @@ def check_stage() -> None:
         repr(triggers),
     )
     output = worked_example(lines)
-    opens = [i for i, line in enumerate(output) if line == "```json"]
-    T.check("stage: one json fence in the stage", [line for line in lines if line == "```json"] == ["```json"], "")
-    keys = []
-    if len(opens) == 1:
-        close = next(i for i in range(opens[0] + 1, len(output)) if output[i] == "```")
-        keys = [m.group(1) for line in output[opens[0] + 1 : close] if (m := re.match(r'  "([a-z_]+)":', line))]
-    T.check("stage: the envelope template has the envelope keys, in order", keys == J.ENVELOPE_KEYS, repr(keys))
-    for heading in ("## Envelope", "## Acceptance criteria", "## Conformance", "## Notes"):
+    T.check("stage: no json fence in the stage", "```json" not in lines, "")
+    shown = shown_frontmatter("\n".join(output) + "\n")
+    keys = set((shown or {}).get("envelope") or {})
+    T.check(
+        "stage: the worked example's frontmatter envelope has the envelope keys",
+        shown is not None and keys == ENVELOPE_FIELDS,
+        repr(keys),
+    )
+    for heading in ("## Acceptance criteria", "## Conformance", "## Notes"):
         T.check(f"stage: the template has {heading}", heading in output, "")
 
 
@@ -590,20 +620,13 @@ def check_decomposition_stage() -> None:
         triggers == DECOMPOSITION_TRIGGERS,
         repr(triggers),
     )
-    T.check(
-        "decomposition: one json fence in the stage",
-        [line for line in lines if line == "```json"] == ["```json"],
-        "",
-    )
+    T.check("decomposition: no json fence in the stage", "```json" not in lines, "")
     output = worked_example(lines)
-    keys = []
-    opens = [i for i, line in enumerate(output) if line == "```json"]
-    if len(opens) == 1:
-        close = next((i for i in range(opens[0] + 1, len(output)) if output[i] == "```"), len(output))
-        keys = [m.group(1) for line in output[opens[0] + 1 : close] if (m := re.match(r'  "([a-z_]+)":', line))]
+    shown = shown_frontmatter("\n".join(output) + "\n")
+    keys = set((shown or {}).get("envelope") or {})
     T.check(
-        "decomposition: the envelope template has the envelope keys, in order",
-        keys == J.ENVELOPE_KEYS,
+        "decomposition: the worked example's frontmatter envelope has the envelope keys",
+        shown is not None and keys == ENVELOPE_FIELDS,
         repr(keys),
     )
     inputs = section(lines, "## Inputs", "## Reading")

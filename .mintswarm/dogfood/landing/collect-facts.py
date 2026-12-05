@@ -163,8 +163,9 @@ ensure_ascii off):
                  "mintswarm-plan-floor"), then `assessment` {path, sha256,
                  confidence, band} only when --assessment is given
                  (confidence, 0 to 100, and band, the band's identifier,
-                 from the document's envelope as plan-approval/decision.py's
-                 envelope_problems reads it, both null when it reports any
+                 from the document's frontmatter envelope as
+                 plan-approval/decision.py's envelope_problems reads it
+                 through `tool frontmatter show`, both null when it reports any
                  problem; decision.py is loaded by path, with its floor.py,
                  and a load failure is unusable input)
 
