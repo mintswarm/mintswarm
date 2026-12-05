@@ -59,4 +59,3 @@ Derived from the approved plan of #14, merged as f6b3313, component `agents`. `f
 7. **Review requests** — files: `.mintswarm/dogfood/github/request-review.py` (new), `.mintswarm/config.yaml`.
 8. **Offline self-test** — files: `.mintswarm/dogfood/github/selftest.sh` (new).
 9. **README** — files: `.mintswarm/dogfood/github/README.md` (new).
-

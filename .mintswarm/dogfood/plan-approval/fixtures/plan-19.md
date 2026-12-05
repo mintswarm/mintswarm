@@ -32,4 +32,3 @@ Derived from the approved plan of #19, merged as 4e7ba0a, component `tooling`. `
 
 1. **Add the file** — files: `.github/CODEOWNERS` (new).
 2. **Maintainer: turn on Code Owner review** — files: none.
-

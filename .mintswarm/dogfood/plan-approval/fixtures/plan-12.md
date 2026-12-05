@@ -48,4 +48,3 @@ Derived from the approved plan of #12, merged as a19e259, component `agents`. `f
 6. **Stage conventions** — files: `.mintswarm/stages.md`.
 7. **Text after the result block** — files: `.mintswarm/dogfood/save-output.py`.
 8. **Line separators in frontmatter** — files: `.mintswarm/dogfood/render-agents.py`, `.mintswarm/stages/README.md`.
-

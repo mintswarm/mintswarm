@@ -32,4 +32,3 @@ Derived from the approved plan of #20, merged as bb7f812, component `docs`. `fil
 1. **Rewrite the "Reserved prefix" paragraph** — files: `CONTRIBUTING.md`.
 2. **Fix the commit example** — files: `CONTRIBUTING.md`.
 3. **Reword the `dogfood/` entry** — files: `docs/architecture/repository-layout.md`.
-

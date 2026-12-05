@@ -29,4 +29,3 @@ Derived from the change of #10, merged as d56cbb7 through #17, component `docs`.
 ## Steps
 
 1. **Say who writes `mintswarm/*` branches** — files: `AGENTS.md`.
-

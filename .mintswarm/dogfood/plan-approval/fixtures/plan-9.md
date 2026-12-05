@@ -50,4 +50,3 @@ Derived from the approved plan of #9, merged as e867c3f, component `agents`. `fi
 3. **Convention** — files: `.mintswarm/stages.md`.
 4. **Stage definitions** — files: `.mintswarm/stages/analyse.md`, `.mintswarm/stages/decompose.md`, `.mintswarm/stages/plan.md`, `.mintswarm/stages/review.md`, `.mintswarm/stages/gates.md`, `.mintswarm/stages/implement.md`, and the regenerated `.claude/agents/msw-analyse.md`, `.claude/agents/msw-decompose.md`, `.claude/agents/msw-plan.md`, `.claude/agents/msw-review.md`, `.claude/agents/msw-gates.md`, `.claude/agents/msw-implement.md`.
 5. **Vocabulary and README** — files: `.mintswarm/stages/README.md`.
-
