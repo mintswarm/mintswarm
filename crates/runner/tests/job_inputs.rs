@@ -462,3 +462,36 @@ fn usage_errors_exit_2() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(String::from_utf8_lossy(&output.stderr), usage);
 }
+
+#[test]
+fn a_failed_rename_on_a_refresh_keeps_the_earlier_copies() {
+    let (_dir, job, plan, handoff) = two_upstream_jobs();
+    assert_eq!(call(&job, &[&plan, &handoff]).code, 0);
+    let artefacts = job.join(ARTEFACTS);
+    // the handoff record's target becomes a non-empty directory, so its rename fails after the
+    // plan, its record and the handoff have been renamed into place
+    let blocked = artefacts.join("handoff.result.json");
+    fs::remove_file(&blocked).expect("the earlier record is removed");
+    fs::create_dir(&blocked).expect("a directory where the record goes");
+    fs::write(blocked.join("keep"), "").expect("a file that keeps the directory non-empty");
+    let revised = "---\nstatus: complete\nartefact: plan\n---\n# Plan: revised\n";
+    let document = plan.with_file_name("plan.md");
+    fs::write(&document, revised).expect("the plan is saved again");
+    let text = record_text(
+        "plan",
+        &[(
+            "plan",
+            document.to_str().expect("UTF-8"),
+            digest(revised.as_bytes()),
+        )],
+    );
+    fs::write(&plan, text).expect("its record is saved again");
+    let before = snapshot(&job);
+    let ran = call(&job, &[&plan, &handoff]);
+    assert_eq!(ran.code, 2, "{ran:?}");
+    assert_eq!(snapshot(&job), before);
+    assert_eq!(
+        fs::read(artefacts.join("plan.md")).expect("the earlier plan"),
+        PLAN.as_bytes()
+    );
+}

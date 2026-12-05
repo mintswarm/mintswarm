@@ -18,9 +18,10 @@
 //! and a target named `parent` or `rounds`. Exit 2 is usage, a working directory without
 //! `.mintswarm/job`, a record or document that cannot be read or does not decode, and a write
 //! that fails. Neither writes anything: every file is staged beside its target first and then
-//! renamed into place, and a rename that fails removes those already placed, as
-//! [`save_output::write_both`] does. A file of the same name from an earlier run is replaced;
-//! nothing else is removed.
+//! renamed into place. A file of the same name from an earlier run is kept as a hard link until
+//! every rename has succeeded, so a rename that fails puts the earlier files back and removes the
+//! new ones that replaced nothing. A file of the same name is replaced only by a run that
+//! succeeds; nothing else is removed.
 //!
 //! The tool writes only the named files directly under `inputs/artefacts/`. It never writes under
 //! `inputs/parent/`, `inputs/rounds/` or `inputs/artefacts/parent/`, nor `issue.md` or
@@ -171,25 +172,63 @@ fn check_record(cwd: &Path, operand: &OsStr) -> Result<Checked, String> {
     }))
 }
 
+/// A hard link to the file a target held before it was replaced, named `.<name>.backup.` and a
+/// random suffix beside it. Dropping it removes the link and leaves the target as it is.
+fn back_up(path: &Path) -> std::io::Result<Option<tempfile::NamedTempFile<()>>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        _ => return Ok(None),
+    }
+    let (Some(name), Some(dir)) = (path.file_name(), path.parent()) else {
+        return Ok(None);
+    };
+    let mut prefix = OsString::from(".");
+    prefix.push(name);
+    prefix.push(".backup.");
+    tempfile::Builder::new()
+        .prefix(&prefix)
+        .make_in(dir, |link| fs::hard_link(path, link))
+        .map(Some)
+}
+
 /// Writes every `(path, bytes)` all or none: each staged beside its path first, then renamed into
-/// place, the files already placed removed when a rename fails.
+/// place. A file a target held is kept as a hard link until every rename has succeeded; when a
+/// rename fails, the targets already replaced get their earlier files back and those that held
+/// none are removed.
 fn write_all(writes: &[(PathBuf, &[u8])]) -> std::io::Result<()> {
-    // a staged temporary is removed when it is dropped, so an early return leaves none behind
+    // a staged temporary or a backup is removed when it is dropped, so an early return leaves
+    // none behind
     let staged = writes
         .iter()
         .map(|(path, bytes)| atomic_write::stage(path, bytes))
         .collect::<std::io::Result<Vec<_>>>()?;
-    let mut done: Vec<&Path> = Vec::with_capacity(writes.len());
-    for ((path, _), staged) in writes.iter().zip(staged) {
+    let backups = writes
+        .iter()
+        .map(|(path, _)| back_up(path))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut done = Vec::with_capacity(writes.len());
+    for (((path, _), staged), backup) in writes.iter().zip(staged).zip(backups) {
         if let Err(error) = staged.persist() {
-            for placed in done {
-                let _ = fs::remove_file(placed);
+            for (placed, backup) in done.into_iter().rev() {
+                restore(placed, backup);
             }
             return Err(error);
         }
-        done.push(path);
+        done.push((path.as_path(), backup));
     }
     Ok(())
+}
+
+/// Puts back the file `placed` held before this run, or removes `placed` when it held none.
+fn restore(placed: &Path, backup: Option<tempfile::NamedTempFile<()>>) {
+    match backup {
+        Some(backup) => {
+            let _ = backup.persist(placed);
+        }
+        None => {
+            let _ = fs::remove_file(placed);
+        }
+    }
 }
 
 /// Runs the tool on its operands, the arguments after `tool job-inputs` exactly as given, in the
