@@ -166,10 +166,14 @@ The envelope is what the runner reads. It is the `envelope` key of the frontmatt
   - `reason` is the decisive reason, a non-empty single-line string.
   - `doubts` is a list of at most 10 mappings, each with exactly the non-empty single-line strings `statement`, `consequence` and `resolution`. A `likely-safe` envelope has at least one doubt, and a `safe` envelope has none; it is `[]` when there is none.
 - `envelope` is required when the status is `complete`, and left out when it is `failed`.
-- The first line after the frontmatter is the `# ` title, and the next line summarises the judgement in one line.
+- In the body after the frontmatter, the first non-blank line is the `# ` title.
 - Lines are split at LF (`\n`) only, as the savers split a reply, and trailing CR, space and tab characters are removed from each line before the next rule is matched: no line starts with `Risk:`.
+- A document whose frontmatter does not read as an `assessment` frontmatter (`artefact: assessment`, by the savers' rules), or that breaks any rule above, is unusable, and `decision` treats it as `human`, which is safe.
+
+Write the document this way too; no reader checks these, and breaking them does not make the document unusable:
+
+- The title is the line right after the frontmatter, and the next line summarises the judgement in one line.
 - The document holds no `json` fence; the envelope is never repeated in the prose.
-- A document that breaks any of these is unusable, and `decision` treats it as `human`, which is safe.
 
 Glossary gives the section's verdict on each of Form, Consistency, Definitions, Use and Carried forward, naming entries by their term; when the section is `None.` and the plan drops nothing the analysis proposes, it says so in one line. It opens no fence and never quotes the plan's block.
 

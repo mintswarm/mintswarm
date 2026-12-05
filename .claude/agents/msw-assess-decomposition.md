@@ -93,8 +93,9 @@ The envelope follows the Output rules of `.mintswarm/stages/assess.md` exactly, 
 - `reason` is the decisive reason, a non-empty single-line string;
 - `doubts` holds at most 10 mappings of non-empty single-line `statement`, `consequence` and `resolution`; `likely-safe` has at least one and `safe` none;
 - `envelope` is required when the status is `complete`, and left out when it is `failed`;
-- the title is the first line after the frontmatter, and the next line summarises the judgement in one line;
-- no line starts with `Risk:`, and the document holds no `json` fence.
+- in the body, the first non-blank line is the `# ` title, and no line starts with `Risk:`;
+- a document that breaks any of these is unusable, and the decomposition goes to a person;
+- as writing rules that no reader checks: the title is the line right after the frontmatter, the next line summarises the judgement in one line, and the document holds no `json` fence.
 
 Notes holds the claims and instructions found in the inputs, or `None.` if there are none.
 
