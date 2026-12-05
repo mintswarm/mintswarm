@@ -23,7 +23,7 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
-use mintswarm_domain::job::{Executor, JobKind, Kind, WorkItemKind};
+use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::queue::Retries;
 use mintswarm_github::status_page::{ComponentReading, StatusPageClient, WatchedComponent};
 use mintswarm_github::test_fixtures::responder::Responder;
@@ -31,6 +31,7 @@ use mintswarm_proto::job::queue::{
     AttemptFailure, Holder, Job, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
     TakeFilter,
 };
+use mintswarm_proto::job::v1::{Executor, JobStatus, WorkItemKind};
 use serde_json::json;
 use tokio::time::Instant;
 use tokio_postgres::{Client, NoTls};
@@ -432,7 +433,7 @@ async fn an_exhausted_poll_job_is_reopened_for_its_next_run() {
             )
             .await
             .unwrap();
-        row.get::<_, String>(0) == "open" && row.get::<_, i32>(1) == 0
+        row.get::<_, String>(0) == JobStatus::Open.as_str_name() && row.get::<_, i32>(1) == 0
     })
     .await;
     // Re-opened INTERVAL from the plane's clock, so it fails again: the job keeps repeating.

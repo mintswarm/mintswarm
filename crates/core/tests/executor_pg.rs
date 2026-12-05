@@ -25,12 +25,13 @@ use mintswarm_core::plane;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
-use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, Kind, WorkItemKind};
+use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
 use mintswarm_domain::queue::{Retries, RetryClass};
 use mintswarm_proto::job::queue::{
     AttemptFailure, Holder, Job, JobQueue, JobScope, NewJob, NewJobScope, NewWorkItem,
     RetrySettings, ServiceScope, TakeFilter,
 };
+use mintswarm_proto::job::v1::{Executor, JobStatus, WorkItemKind};
 use serde_json::json;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -203,7 +204,7 @@ async fn an_abandoned_lease_reopens_within_lease_plus_one_tick() {
             &[&key(&id)],
         )
         .await
-            == "open"
+            == JobStatus::Open.as_str_name()
     })
     .await;
     let margin = Duration::from_millis(800);
@@ -489,7 +490,7 @@ async fn a_lease_whose_renewals_hang_is_abandoned_before_it_lapses() {
         &[&key(&id)],
     )
     .await;
-    assert_eq!(status, "leased");
+    assert_eq!(status, JobStatus::Leased.as_str_name());
     admin.batch_execute("ROLLBACK").await.unwrap();
 
     let reports = reports.lock().expect("unpoisoned").clone();
@@ -614,7 +615,7 @@ async fn prune_attempts_deletes_old_rows_and_requeues_itself() {
     )
     .await;
     assert_eq!(job.get::<_, i64>(0), ran, "the same job re-opened");
-    assert_eq!(job.get::<_, String>(1), "open");
+    assert_eq!(job.get::<_, String>(1), JobStatus::Open.as_str_name());
     assert_eq!(
         job.get::<_, Option<String>>(3).as_deref(),
         Some(PRUNE_ATTEMPTS_KEY)
@@ -671,7 +672,7 @@ async fn a_handler_wait_longer_than_the_backoff_sets_not_before() {
             &[&key(&id)],
         )
         .await
-            == "failed"
+            == JobStatus::Failed.as_str_name()
     })
     .await;
     let attempts: i32 = scalar(
@@ -740,7 +741,7 @@ async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
     })
     .await;
     until("the re-opening", async || {
-        prune_job(&admin).await.0 == "open"
+        prune_job(&admin).await.0 == JobStatus::Open.as_str_name()
     })
     .await;
     let (_, attempts, not_before) = prune_job(&admin).await;
@@ -758,7 +759,7 @@ async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
     // it, is re-opened at once at start.
     admin
         .execute(
-            "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1 \
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED', attempts = 1 \
              WHERE kind = 'prune_attempts'",
             &[],
         )
@@ -766,7 +767,7 @@ async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
         .unwrap();
     let restarted = executor_with(&db, Handlers::new(), retries.clone(), TIMINGS);
     until("the re-opening at start", async || {
-        prune_job(&admin).await.0 == "open"
+        prune_job(&admin).await.0 == JobStatus::Open.as_str_name()
     })
     .await;
     let (_, attempts, not_before) = prune_job(&admin).await;
@@ -777,7 +778,7 @@ async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
     // So is one an expiry exhausted, `open` with its retries spent, which no take picks up.
     admin
         .execute(
-            "UPDATE mintswarm.jobs SET status = 'open', attempts = 1, \
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_OPEN', attempts = 1, \
              not_before = now() + interval '1 day' WHERE kind = 'prune_attempts'",
             &[],
         )
@@ -789,7 +790,7 @@ async fn an_exhausted_prune_job_is_reopened_for_its_next_run() {
     })
     .await;
     let (status, _, not_before) = prune_job(&admin).await;
-    assert_eq!(status, "open");
+    assert_eq!(status, JobStatus::Open.as_str_name());
     assert!(not_before <= queue.plane_time().await.unwrap());
 }
 
@@ -834,7 +835,7 @@ async fn a_prune_job_exhausted_by_a_lost_lease_is_reopened_for_its_next_run() {
         )
         .await;
         let (status, attempts, _) = prune_job(&admin).await;
-        lost == 1 && status == "open" && attempts == 0
+        lost == 1 && status == JobStatus::Open.as_str_name() && attempts == 0
     })
     .await;
     let (_, _, not_before) = prune_job(&admin).await;
@@ -1013,7 +1014,7 @@ async fn an_exhausted_job_of_a_reopened_kind_is_reopened_after_its_delay() {
     .await;
     until("the re-opening", async || {
         let (status, attempts, _) = row_of(&admin, &evaluate_id).await;
-        status == "open" && attempts == 0
+        status == JobStatus::Open.as_str_name() && attempts == 0
     })
     .await;
     let (_, _, not_before) = row_of(&admin, &evaluate_id).await;
@@ -1025,18 +1026,22 @@ async fn an_exhausted_job_of_a_reopened_kind_is_reopened_after_its_delay() {
     };
     assert!(gap < Duration::from_secs(60), "{gap:?}");
     until("the effect's failure", async || {
-        row_of(&admin, &effect_id).await.0 == "failed"
+        row_of(&admin, &effect_id).await.0 == JobStatus::Failed.as_str_name()
     })
     .await;
     let (status, attempts, _) = row_of(&admin, &effect_id).await;
-    assert_eq!((status.as_str(), attempts), ("failed", 1), "left exhausted");
+    assert_eq!(
+        (status.as_str(), attempts),
+        (JobStatus::Failed.as_str_name(), 1),
+        "left exhausted"
+    );
     drop(executor);
 
     // An exhausted job left from before is re-opened at once at start: the
     // run that succeeds is due only because that re-opening has no delay.
     admin
         .execute(
-            "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1 WHERE id = $1",
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED', attempts = 1 WHERE id = $1",
             &[&key(&evaluate_id)],
         )
         .await
@@ -1062,7 +1067,7 @@ async fn an_exhausted_job_of_a_reopened_kind_is_reopened_after_its_delay() {
     let (status, attempts, _) = row_of(&admin, &effect_id).await;
     assert_eq!(
         (status.as_str(), attempts),
-        ("failed", 1),
+        (JobStatus::Failed.as_str_name(), 1),
         "never re-opened"
     );
 }
@@ -1154,14 +1159,14 @@ async fn a_refused_job_of_a_reopened_kind_is_never_reopened() {
     until("the control's re-opening", async || {
         attempts_logged(&admin, &control_id, None).await == 1 && {
             let (status, attempts, _) = row_of(&admin, &control_id).await;
-            status == "open" && attempts == 0
+            status == JobStatus::Open.as_str_name() && attempts == 0
         }
     })
     .await;
     let (status, attempts, _) = row_of(&admin, &refused_id).await;
     assert_eq!(
         (status.as_str(), attempts),
-        ("failed", 1),
+        (JobStatus::Failed.as_str_name(), 1),
         "never re-opened"
     );
     assert!(refused(&admin, &refused_id).await);
@@ -1172,7 +1177,7 @@ async fn a_refused_job_of_a_reopened_kind_is_never_reopened() {
     // whose run is due only because that re-opening has no delay.
     admin
         .execute(
-            "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1 WHERE id = ANY($1)",
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED', attempts = 1 WHERE id = ANY($1)",
             &[&vec![key(&control_id), key(&refused_id)]],
         )
         .await
@@ -1190,7 +1195,11 @@ async fn a_refused_job_of_a_reopened_kind_is_never_reopened() {
     .await;
     drop(restarted);
     let (status, attempts, _) = row_of(&admin, &refused_id).await;
-    assert_eq!((status.as_str(), attempts), ("failed", 1), "still refused");
+    assert_eq!(
+        (status.as_str(), attempts),
+        (JobStatus::Failed.as_str_name(), 1),
+        "still refused"
+    );
     assert!(refused(&admin, &refused_id).await);
     assert_eq!(
         attempts_logged(&admin, &refused_id, Some("succeeded")).await,

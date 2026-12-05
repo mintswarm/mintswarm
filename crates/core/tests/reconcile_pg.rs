@@ -29,7 +29,7 @@ use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
 use mintswarm_domain::item_dag::{
     Depth, ItemKey, ItemState, ReplanCause, Surface, reconcile_key, reconcile_payload,
 };
-use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, Kind, WorkItemKind};
+use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
 use mintswarm_domain::tracker::{
     Dependency, Direction, Issue, IssueType, Kinds, Link, LinkKind, Login,
 };
@@ -37,6 +37,7 @@ use mintswarm_proto::job::queue::{
     AttemptFailure, Coalesced, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope, NewWorkItem,
     RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
+use mintswarm_proto::job::v1::{Executor, WorkItemKind};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 

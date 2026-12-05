@@ -19,9 +19,7 @@ use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
-use mintswarm_domain::job::{
-    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, Kind, WorkItemKind,
-};
+use mintswarm_domain::job::{AttemptOutcome, InteractionKind, JobKind, Kind};
 use mintswarm_domain::plane::{Heartbeat, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{Requirements, RunnerPresence, misfit, seen_within};
@@ -30,6 +28,8 @@ use mintswarm_proto::job::queue::{
     JobScope, Lease, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, RetrySettings,
     ServiceScope, Successors, TakeFilter,
 };
+use mintswarm_proto::job::specified;
+use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -185,13 +185,11 @@ async fn read(admin: &Client, id: &JobId) -> Read {
         id: id.clone(),
         scope,
         kind: Kind::from_name(&row.get::<_, String>(3)).expect("the stored kind is known"),
-        executor: *Executor::ALL
-            .iter()
-            .find(|value| value.as_str() == executor)
+        executor: specified::<Executor>()
+            .find(|value| value.as_str_name() == executor)
             .expect("the stored name is known"),
-        status: *JobStatus::ALL
-            .iter()
-            .find(|value| value.as_str() == status)
+        status: specified::<JobStatus>()
+            .find(|value| value.as_str_name() == status)
             .expect("the stored name is known"),
         requirements: serde_json::from_str(&row.get::<_, String>(6))
             .expect("the stored value is JSON"),
@@ -294,12 +292,12 @@ async fn ready_selection_matches_job_ready() {
             .unwrap();
     }
     set(
-        "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1 WHERE id = $1",
+        "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED', attempts = 1 WHERE id = $1",
         2,
     )
     .await;
     set(
-        "UPDATE mintswarm.jobs SET status = 'failed', attempts = 3 WHERE id = $1",
+        "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED', attempts = 3 WHERE id = $1",
         3,
     )
     .await;
@@ -311,12 +309,12 @@ async fn ready_selection_matches_job_ready() {
     )
     .await;
     set(
-        "UPDATE mintswarm.jobs SET status = 'cancelled' WHERE id = $1",
+        "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_CANCELLED' WHERE id = $1",
         7,
     )
     .await;
     set(
-        "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1, refused_at = now() \
+        "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED', attempts = 1, refused_at = now() \
          WHERE id = $1",
         11,
     )
@@ -720,8 +718,12 @@ async fn assign_candidates_match_the_domain_rules() {
             .iter()
             .map(|row| row.get(0))
             .collect();
-        let blocked = reasons.iter().any(|reason| reason != "capacity");
-        let has_capacity = reasons.iter().any(|reason| reason == "capacity");
+        let blocked = reasons
+            .iter()
+            .any(|reason| reason != BlockReason::Capacity.as_str_name());
+        let has_capacity = reasons
+            .iter()
+            .any(|reason| reason == BlockReason::Capacity.as_str_name());
         let kind_retries: Retries = retries.for_kind(row.job.kind);
         if !row.job.ready(blocked, row.paused, kind_retries, now) {
             continue;

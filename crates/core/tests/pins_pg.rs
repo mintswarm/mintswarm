@@ -25,7 +25,7 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId, WorkItemId};
-use mintswarm_domain::job::{AttemptOutcome, BlockReason, JobKind, Kind, WorkItemKind};
+use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::projection::QUEUED;
 use mintswarm_domain::queue::{Retries, RetryDecision};
@@ -36,6 +36,8 @@ use mintswarm_proto::job::queue::{
     AttemptFailure, Edge, EdgeEnd, Fenced, Holder, Job, JobQueue, LoggedOutcome, NewEdge, NewJob,
     NewJobScope, NewWorkItem, RetrySettings, TakeFilter,
 };
+use mintswarm_proto::job::specified;
+use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -204,7 +206,7 @@ impl Setup {
             .queue
             .take(
                 TakeFilter {
-                    executor: mintswarm_domain::job::Executor::Plane,
+                    executor: Executor::Plane,
                     runner: None,
                     kinds: Some(vec![Kind::Job(JobKind::Pin)]),
                     limit: 1,
@@ -309,9 +311,8 @@ impl Setup {
             .map(|row| Edge {
                 blocked: JobId(row.get::<_, i64>(0).to_string()),
                 blocker: JobId(row.get::<_, i64>(1).to_string()),
-                reason: *BlockReason::ALL
-                    .iter()
-                    .find(|reason| reason.as_str() == row.get::<_, &str>(2))
+                reason: specified::<BlockReason>()
+                    .find(|reason| reason.as_str_name() == row.get::<_, &str>(2))
                     .expect("a known reason"),
             })
             .collect();
@@ -463,7 +464,7 @@ async fn a_rate_limited_pin_leaves_the_item_queued_with_no_pins_or_rows() {
         .await
         .expect("the pin is there")
         .get(0);
-    assert_eq!(status, "failed");
+    assert_eq!(status, JobStatus::Failed.as_str_name());
     assert!(setup.wait_of(&jobs[0]).await >= wait.as_secs_f64() - 5.0);
     let prepare_epoch: i64 = setup
         .admin
@@ -612,7 +613,7 @@ async fn config_pushed_after_pinning_changes_no_pins_or_rows() {
         .queue
         .take(
             TakeFilter {
-                executor: mintswarm_domain::job::Executor::Plane,
+                executor: Executor::Plane,
                 runner: None,
                 kinds: Some(vec![Kind::Job(JobKind::Pin)]),
                 limit: 1,
