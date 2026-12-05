@@ -16,12 +16,13 @@ use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::job::{
-    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, Kind, WorkItemKind,
 };
-use mintswarm_domain::queue::{
+use mintswarm_domain::queue::{Retries, RetryDecision};
+use mintswarm_proto::job::queue::{
     AttemptFailure, Carry, Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder, JobQueue, JobScope,
-    Kind, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision,
-    RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
+    LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, RetrySettings, ServiceScope,
+    Successors, TakeFilter, Taken,
 };
 use serde_json::{Value, json};
 use tokio_postgres::error::SqlState;

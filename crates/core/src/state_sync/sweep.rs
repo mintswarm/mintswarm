@@ -27,13 +27,13 @@ use std::time::Duration;
 
 use mintswarm_config::{Trust, TrustMatch};
 use mintswarm_domain::ids::{JobId, ProjectId};
-use mintswarm_domain::job::{BlockReason, Executor, JobKind};
-use mintswarm_domain::queue::{
-    AttemptFailure, Carry, Coalesced, EdgeEnd, Job, JobQueue, JobScope, Kind, NewEdge, NewJob,
-    NewJobScope, ServiceScope, Successors,
-};
+use mintswarm_domain::job::{BlockReason, Executor, JobKind, Kind};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{IssueList, IssueQuery, IssueState};
+use mintswarm_proto::job::queue::{
+    AttemptFailure, Carry, Coalesced, EdgeEnd, Job, JobQueue, JobScope, NewEdge, NewJob,
+    NewJobScope, ServiceScope, Successors,
+};
 use serde_json::{Map, Value, json};
 
 use super::queue::{Entry, PENDING_RETRY, plan_evaluate};

@@ -18,19 +18,19 @@ use mintswarm_core::runner_link::{
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
-use mintswarm_domain::assignment::capacity_key;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, WorkItemKind};
+use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, Kind, WorkItemKind};
 use mintswarm_domain::plane::{
     AttemptPhase, Fence, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
     RunnerState, Work,
 };
-use mintswarm_domain::queue::{
-    AssignSettings, DEFAULT_ASSIGNMENT_TIMEOUT, JobQueue, Kind, MoveReason, NewJob, NewJobScope,
-    NewWorkItem, Retries, RetrySettings,
-};
+use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_domain::work::{Limit, StepKind};
+use mintswarm_proto::job::assignment::capacity_key;
+use mintswarm_proto::job::queue::{
+    AssignSettings, JobQueue, MoveReason, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+};
 use serde_json::{Value, json};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
 
@@ -194,7 +194,7 @@ async fn insert(queue: &PgJobQueue, issue: u64) -> JobId {
         .remove(0)
 }
 
-async fn assign(queue: &PgJobQueue) -> mintswarm_domain::queue::Assigned {
+async fn assign(queue: &PgJobQueue) -> mintswarm_proto::job::queue::Assigned {
     queue
         .assign(assign_settings())
         .await

@@ -9,20 +9,23 @@ publish = false
 [features]
 # The fakes of the protocol's services, such as the fake plane in `src/fakes/plane.rs`;
 # their dependencies stay out of a plain library build.
-fakes = ["dep:jsonwebtoken", "dep:sha2", "dep:tokio", "serde/derive"]
+fakes = ["dep:jsonwebtoken", "dep:sha2", "dep:tokio"]
 # Exports test fixtures, such as the golden journal lines, to other crates' tests; see
 # `test_fixtures` in `src/lib.rs`.
 test-fixtures = []
 
 [dependencies]
 # `otlp` encodes and decodes `domain::facts::Fact`; the receive checks call
-# `BranchName::is_valid`, the branch-name rule; also serves `tests/job_v1.rs`,
+# `BranchName::is_valid`, the branch-name rule; the hand-written `job` module builds
+# the queue model, the assigner rules and the kind projection on the domain's ids,
+# job vocabulary, plane types and retry rule; also serves `tests/job_v1.rs`,
 # the temporary parity test against `domain::job`, and `tests/artefact_kind.rs`,
 # the drift test of the generated `ArtefactKind`.
 mintswarm-domain = { path = "../domain" }
 prost = { workspace = true }
 prost-reflect = { workspace = true, features = ["serde"] }
-serde = { workspace = true }
+# `derive` for the assigner rules' serialisable runner facts in `job::assignment`.
+serde = { workspace = true, features = ["derive"] }
 # For the generated JSON Schemas in `schema` and the OTLP/JSON lines of `otlp`;
 # `float_roundtrip` reads a 17-digit double back exactly.
 serde_json = { workspace = true, features = ["float_roundtrip"] }

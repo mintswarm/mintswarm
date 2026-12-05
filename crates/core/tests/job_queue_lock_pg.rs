@@ -17,11 +17,11 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::{JOB_QUEUE_LOCK_KEY, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId};
-use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor, JobKind, WorkItemKind};
-use mintswarm_domain::queue::{
-    AssignSettings, AttemptRecord, DEFAULT_ASSIGNMENT_TIMEOUT, Edge, Holder, JobQueue, Kind,
-    LoggedOutcome, NewJob, NewJobScope, NewWorkItem, Retries, RetrySettings, ServiceScope,
-    Successors, TakeFilter, Taken,
+use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor, JobKind, Kind, WorkItemKind};
+use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
+use mintswarm_proto::job::queue::{
+    AssignSettings, AttemptRecord, Edge, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope,
+    NewWorkItem, RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};

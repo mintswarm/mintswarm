@@ -32,14 +32,14 @@ use std::time::{Duration, SystemTime};
 use mintswarm_config::PLAN_APPROVED;
 use mintswarm_domain::field::{FieldSource, LabelPattern};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
-use mintswarm_domain::job::{Executor, JobKind};
-use mintswarm_domain::queue::{
-    AttemptFailure, Carry, Coalesced, Job, JobQueue, JobScope, Kind, NewJob, NewJobScope,
-    ServiceScope, Successors,
-};
+use mintswarm_domain::job::{Executor, JobKind, Kind};
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, Collaborators, CommentEdits, Comments, Direction, Fields, Issues,
     Links, Login, Reactions, Statuses,
+};
+use mintswarm_proto::job::queue::{
+    AttemptFailure, Carry, Coalesced, Job, JobQueue, JobScope, NewJob, NewJobScope, ServiceScope,
+    Successors,
 };
 use mintswarm_proto::watch::v1::WatchEvent;
 use serde_json::{Map, Value, json};

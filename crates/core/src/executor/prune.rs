@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use mintswarm_domain::queue::{AttemptFailure, Job, Successors};
+use mintswarm_proto::job::queue::{AttemptFailure, Job, Successors};
 use serde_json::json;
 
 use super::{Done, HandlerFuture, PlaneJobHandler};

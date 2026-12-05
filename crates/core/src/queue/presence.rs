@@ -11,8 +11,8 @@ use mintswarm_domain::ids::{JobId, ProjectId, RunnerId};
 use mintswarm_domain::plane::{
     HarnessInfo, Heartbeat, ProbeSummary, RunnerInfo, RunnerMode, RunnerState,
 };
-use mintswarm_domain::queue::Holder;
 use mintswarm_domain::work::StepKind;
+use mintswarm_proto::job::queue::Holder;
 use serde_json::Value;
 
 use super::postgres::{PgJobQueue, PgJobQueueError, pg, seconds};

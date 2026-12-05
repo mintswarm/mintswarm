@@ -9,10 +9,10 @@ use mintswarm_domain::job::planner::{
 };
 use mintswarm_domain::job::{
     ATTEMPT_CAP, ActionClass, BlockReason, CounterWrite, EscalationCause, Event, Executor, Facts,
-    GATE_ROUND_CAP, Guard, InteractionKind, JobCounterWrite, JobCounters, JobKind, JobState,
+    GATE_ROUND_CAP, Guard, InteractionKind, JobCounterWrite, JobCounters, JobKind, JobState, Kind,
     Lifecycle, PlanError, ReleaseWrite, Row, Target, WorkItem, WorkItemKind, rows_for, table,
 };
-use mintswarm_domain::queue::{Kind, Retries};
+use mintswarm_domain::queue::Retries;
 use mintswarm_domain::records::Mode;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};

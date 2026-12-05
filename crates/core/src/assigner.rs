@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mintswarm_domain::queue::{AssignSettings, Assigned, JobQueue};
+use mintswarm_proto::job::queue::{AssignSettings, Assigned, JobQueue};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_postgres::Config;

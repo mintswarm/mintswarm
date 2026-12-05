@@ -29,15 +29,15 @@ use mintswarm_core::runner_link::{HelloOutcome, LinkSettings, RunnerLink, Runner
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RunnerId};
-use mintswarm_domain::job::{Executor, JobKind, WorkItemKind};
+use mintswarm_domain::job::{Executor, JobKind, Kind, WorkItemKind};
 use mintswarm_domain::plane::{
     AttemptPhase, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
     RunnerState,
 };
-use mintswarm_domain::queue::{
-    Holder, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, RetrySettings, TakeFilter,
-};
 use mintswarm_domain::work::StepKind;
+use mintswarm_proto::job::queue::{
+    Holder, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings, TakeFilter,
+};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;

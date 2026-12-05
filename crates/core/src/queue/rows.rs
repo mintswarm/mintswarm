@@ -4,13 +4,13 @@
 
 use std::time::SystemTime;
 
-use mintswarm_domain::assignment::{RunnerPresence, RunnerStats};
 use mintswarm_domain::ids::WorkItemId;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use mintswarm_domain::job::{Executor, JobStatus};
+use mintswarm_domain::job::{Executor, JobStatus, Kind};
 use mintswarm_domain::plane::{HarnessInfo, ProbeSummary, RunnerInfo, RunnerMode, RunnerState};
-use mintswarm_domain::queue::{Holder, Job, JobScope, Kind, Lease, ServiceScope};
 use mintswarm_domain::work::StepKind;
+use mintswarm_proto::job::assignment::{RunnerPresence, RunnerStats};
+use mintswarm_proto::job::queue::{Holder, Job, JobScope, Lease, ServiceScope};
 use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
@@ -261,7 +261,7 @@ pub(super) fn stats(row: &Row) -> Result<((RunnerId, Kind), RunnerStats), PgJobQ
 mod tests {
     use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId, WorkItemId};
     use mintswarm_domain::job::{Executor, JobStatus};
-    use mintswarm_domain::queue::{Holder, JobScope, ServiceScope};
+    use mintswarm_proto::job::queue::{Holder, JobScope, ServiceScope};
 
     use super::{
         PgJobQueueError, executor, from_bigint, holder, holder_text, job_key, kind, scope, status,

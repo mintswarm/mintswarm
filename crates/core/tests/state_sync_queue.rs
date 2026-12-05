@@ -25,12 +25,12 @@ use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite}
 use mintswarm_core::watch::WEBHOOK_KIND;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
-use mintswarm_domain::queue::Carry;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits,
     Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead, IssueType, Issues, Link,
     LinkKind, Links, Login, ParentIssue, Reactions, RepoRole, Statuses, SubItem, TrackerBase,
 };
+use mintswarm_proto::job::queue::Carry;
 use mintswarm_proto::watch::v1::{
     GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
 };

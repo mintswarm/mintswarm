@@ -1,5 +1,5 @@
-//! Parity between `PgJobQueue`'s SQL and the domain's pure rules: each fixture runs through the
-//! store and through `Job::ready`, `Job::grant`, `Job::expire`, `Retries::decide_failure` and
+//! Parity between `PgJobQueue`'s SQL and the queue model's pure rules: each fixture runs through the
+//! store and through `Job::ready`, `Job::grant`, `Job::expire`, `AttemptFailure::decide` and
 //! `Carry::payload`, and the assigner's probe and candidates through `Job::ready`, `Job::stale`,
 //! `seen_within` and `misfit`, and the results must agree. Rows are read with a reader local to
 //! this file, so the store gains no read method.
@@ -16,18 +16,19 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::{PgJobQueue, StoredPresence};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
-use mintswarm_domain::assignment::{Requirements, RunnerPresence, misfit, seen_within};
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
 use mintswarm_domain::job::{
-    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
+    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, Kind, WorkItemKind,
 };
 use mintswarm_domain::plane::{Heartbeat, RunnerInfo, RunnerMode, RunnerState};
-use mintswarm_domain::queue::{
+use mintswarm_domain::queue::{Retries, RetryDecision};
+use mintswarm_proto::job::assignment::{Requirements, RunnerPresence, misfit, seen_within};
+use mintswarm_proto::job::queue::{
     AssignSettings, AttemptFailure, Carry, EdgeEnd, Expiry, Fenced, Holder, Job, JobQueue,
-    JobScope, Kind, Lease, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, Retries,
-    RetryDecision, RetrySettings, ServiceScope, Successors, TakeFilter,
+    JobScope, Lease, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+    ServiceScope, Successors, TakeFilter,
 };
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -468,7 +469,7 @@ async fn fail_matches_retries_decide() {
             .fail(taken.fence, failure, serde_json::Value::Null, DEFAULT)
             .await
             .unwrap();
-        let expected = DEFAULT.decide_failure(attempts as u32 + 1, failure);
+        let expected = failure.decide(DEFAULT, attempts as u32 + 1);
         assert_eq!(decision, Fenced::Accepted(expected));
         let after = read(&admin, &id).await.job;
         let ended: SystemTime = admin

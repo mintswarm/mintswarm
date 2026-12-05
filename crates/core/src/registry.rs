@@ -34,7 +34,7 @@ use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::{Host, RemoteRepository};
 use mintswarm_domain::ids::{ProjectId, RunnerId};
-use mintswarm_domain::queue::Holder;
+use mintswarm_proto::job::queue::Holder;
 use serde_json::{Value, json};
 use tokio_postgres::{IsolationLevel, Transaction};
 

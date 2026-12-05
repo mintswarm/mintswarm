@@ -13,13 +13,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
+use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
+use mintswarm_domain::job::Kind;
+use mintswarm_domain::plane::{Fence, HarnessInfo, ProbeSummary, RunnerMode, RunnerState, Work};
+use mintswarm_domain::work::StepKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::ids::{IssueNumber, JobId, ProjectId, RunnerId};
-use crate::plane::{Fence, HarnessInfo, ProbeSummary, RunnerMode, RunnerState, Work};
-use crate::queue::{AssignedJob, Holder, Job, Kind, MoveReason};
-use crate::work::StepKind;
+use crate::job::queue::{AssignedJob, Holder, Job, MoveReason};
 
 /// The work a runner job asks for, by kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

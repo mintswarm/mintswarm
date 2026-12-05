@@ -27,7 +27,8 @@ use std::time::Duration;
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::job::AttemptOutcome;
 use mintswarm_domain::project::ProjectRecord;
-use mintswarm_domain::queue::{AttemptFailure, Job, JobScope, RetryClass};
+use mintswarm_domain::queue::RetryClass;
+use mintswarm_proto::job::queue::{AttemptFailure, Job, JobScope};
 use serde_json::{Value, json};
 
 use super::{Done, HandlerFuture, PlaneJobHandler};

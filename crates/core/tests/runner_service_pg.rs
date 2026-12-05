@@ -27,8 +27,8 @@ use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, ProjectId, RunnerId, Seq};
 use mintswarm_domain::plane::{HarnessInfo, Record, RecordKind, RunnerInfo, RunnerMode};
-use mintswarm_domain::queue::RetrySettings;
 use mintswarm_domain::work::StepKind;
+use mintswarm_proto::job::queue::RetrySettings;
 use tokio_postgres::{Client, NoTls};
 
 const PROJECT: &str = "p";

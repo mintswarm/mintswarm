@@ -230,7 +230,7 @@ pub enum ReplanCause {
 }
 
 /// The payload key of a `reconcile` or `replan` job that names the repository of its number:
-/// the job's [`ServiceScope`](crate::queue::ServiceScope) holds only the project and the
+/// the job's `mintswarm_proto::job::queue::ServiceScope` holds only the project and the
 /// number.
 const REPOSITORY: &str = "repository";
 

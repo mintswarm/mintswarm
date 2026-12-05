@@ -34,14 +34,15 @@ use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError};
 use mintswarm_core::watch::WEBHOOK_KIND;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
-use mintswarm_domain::job::JobKind;
-use mintswarm_domain::queue::{Coalesced, Kind, Retries, RetrySettings};
+use mintswarm_domain::job::{JobKind, Kind};
+use mintswarm_domain::queue::Retries;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, Collaborators, Comment, CommentEdits,
     Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead, IssueType, Issues, Link,
     Links, Login, ParentIssue, Reactions, RepoRole, Statuses, SubItem, TrackerBase,
 };
 use mintswarm_github::{IssueList, IssueQuery};
+use mintswarm_proto::job::queue::{Coalesced, RetrySettings};
 use mintswarm_proto::watch::v1::{
     GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
 };

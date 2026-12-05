@@ -117,7 +117,7 @@ use mintswarm_domain::field::{
     FieldMap, FieldMapError, FieldMapSpec, FieldSource, LabelPattern, OptionSpec, SourceSpec,
 };
 use mintswarm_domain::project::AppRole;
-use mintswarm_domain::queue::{Retries, RetrySettings};
+use mintswarm_domain::queue::Retries;
 use mintswarm_domain::role::{Role, RoleDescriptor, roles};
 use mintswarm_domain::tenets::{Conventions, Profile, Settings, Source};
 use mintswarm_domain::tracker::{IssueType, Kinds, Login};
@@ -598,15 +598,6 @@ impl RepoConfig {
     /// [`DEFAULT_DEADMISSION_GRACE`] when absent.
     pub fn deadmission_grace(&self) -> Duration {
         self.deadmission_grace
-    }
-
-    /// The retry settings of every job kind: [`RepoConfig::retries`] as the default, with no
-    /// per-kind overrides.
-    pub fn retry_settings(&self) -> RetrySettings {
-        RetrySettings {
-            default: self.retries,
-            ..RetrySettings::default()
-        }
     }
 
     /// `pipeline.clear`, `major` when absent.

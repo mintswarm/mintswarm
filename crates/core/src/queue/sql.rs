@@ -797,7 +797,7 @@ pub(super) const ALL: &[&str] = &[
 mod tests {
     use mintswarm_domain::job::AttemptOutcome;
 
-    use mintswarm_domain::queue::LoggedOutcome;
+    use mintswarm_proto::job::queue::LoggedOutcome;
 
     use super::{
         ALL, ANY_EXPIRED, ANY_TO_ASSIGN, CLOCK, EXPIRE, LOG_REASSIGNED, PLANE_TIME,

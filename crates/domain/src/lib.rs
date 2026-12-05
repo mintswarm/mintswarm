@@ -3,7 +3,6 @@
 
 pub mod approval;
 pub mod artefact;
-pub mod assignment;
 pub mod auth;
 pub mod codeowners;
 pub mod cost;

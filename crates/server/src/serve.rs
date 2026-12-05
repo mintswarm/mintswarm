@@ -64,14 +64,14 @@ use mintswarm_core::watch::{
 };
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::ProjectId;
-use mintswarm_domain::job::JobKind;
+use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::project::ProjectRecord;
-use mintswarm_domain::queue::{AssignSettings, Kind, RetrySettings};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
     ClientError, Clock, GITHUB_API, KeyStoreEnv, KeyStoreError, TokenClient, Tools,
 };
+use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
@@ -1609,7 +1609,8 @@ mod tests {
         use mintswarm_core::executor::{ExecutorReport, Step};
         use mintswarm_domain::ids::{JobId, RunnerId};
         use mintswarm_domain::job::AttemptOutcome;
-        use mintswarm_domain::queue::{Assigned, AssignedJob, MoveReason, RetryDecision};
+        use mintswarm_domain::queue::RetryDecision;
+        use mintswarm_proto::job::queue::{Assigned, AssignedJob, MoveReason};
 
         let job = JobId("7".to_owned());
         let cases = [

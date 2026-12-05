@@ -25,10 +25,11 @@ use mintswarm_core::plane;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
-use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, WorkItemKind};
-use mintswarm_domain::queue::{
-    AttemptFailure, Holder, Job, JobQueue, JobScope, Kind, NewJob, NewJobScope, NewWorkItem,
-    Retries, RetryClass, RetrySettings, ServiceScope, TakeFilter,
+use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, Kind, WorkItemKind};
+use mintswarm_domain::queue::{Retries, RetryClass};
+use mintswarm_proto::job::queue::{
+    AttemptFailure, Holder, Job, JobQueue, JobScope, NewJob, NewJobScope, NewWorkItem,
+    RetrySettings, ServiceScope, TakeFilter,
 };
 use serde_json::json;
 use tokio::sync::oneshot;

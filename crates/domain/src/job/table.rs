@@ -6,9 +6,9 @@
 
 use super::{
     AssignReason, EscalationCause, Event, Facts, GATE_ROUND_CAP, InteractionKind, JobCounters,
-    JobKind, Step, WorkItem, WorkItemKind, named_enum,
+    JobKind, Kind, Step, WorkItem, WorkItemKind, named_enum,
 };
-use crate::queue::{Kind, Retries};
+use crate::queue::Retries;
 use crate::records::Mode;
 use std::fmt;
 use std::sync::LazyLock;
@@ -1583,10 +1583,10 @@ fn build() -> Vec<Row> {
 mod tests {
     use super::{Action, ActionClass, Guard, GuardInput, Row, Target, rows_for, table};
     use crate::job::{
-        EscalationCause, Event, Facts, InteractionKind, ItemCounters, JobCounters, JobKind, Step,
-        WorkItem, WorkItemKind,
+        EscalationCause, Event, Facts, InteractionKind, ItemCounters, JobCounters, JobKind, Kind,
+        Step, WorkItem, WorkItemKind,
     };
-    use crate::queue::{Kind, Retries};
+    use crate::queue::Retries;
     use crate::records::Mode;
 
     /// A small deterministic generator, so the overlap check samples the same inputs every run.

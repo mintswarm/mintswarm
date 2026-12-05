@@ -20,12 +20,12 @@
 use super::table::{escalate, matched};
 use super::{
     Action, ActionClass, CounterWrite, EscalationCause, Event, Executor, Facts, InteractionKind,
-    JobCounterWrite, JobCounters, JobKind, Lifecycle, PlanError, ReleaseWrite, Row, Target,
+    JobCounterWrite, JobCounters, JobKind, Kind, Lifecycle, PlanError, ReleaseWrite, Row, Target,
     WorkItem, WorkItemKind,
 };
 use super::{BlockReason, GuardInput};
 use crate::ids::IssueNumber;
-use crate::queue::{Kind, Retries};
+use crate::queue::Retries;
 use serde_json::{Map, Value, json};
 
 /// The payload of an `escalation` interaction job: why it was raised and the kind that `steer`
@@ -753,10 +753,10 @@ fn plan_children(planned: &mut Planned, children: &[FiledChild]) -> Result<(), P
 mod tests {
     use super::{PlanEnd, PlanInput, Planned, exhausted, plan};
     use crate::job::{
-        BlockReason, Event, Facts, Guard, InteractionKind, JobCounters, JobKind, Target, WorkItem,
-        WorkItemKind, table,
+        BlockReason, Event, Facts, Guard, InteractionKind, JobCounters, JobKind, Kind, Target,
+        WorkItem, WorkItemKind, table,
     };
-    use crate::queue::{Kind, Retries};
+    use crate::queue::Retries;
     use crate::records::Mode;
 
     /// Plans `row` under facts that make its guard hold, with the blocked job remaining.

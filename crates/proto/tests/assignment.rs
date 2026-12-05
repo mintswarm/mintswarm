@@ -6,17 +6,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::assignment::{
+use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId};
+use mintswarm_domain::job::{Executor, JobKind, JobStatus, Kind};
+use mintswarm_domain::plane::{Fence, HarnessInfo, ProbeSummary, RunnerMode, RunnerState, Work};
+use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
+use mintswarm_domain::work::StepKind;
+use mintswarm_proto::job::assignment::{
     Candidate, Misfit, Requirements, RunnerPresence, RunnerStats, WorkPayloadError, capacity_key,
     decide, fits, misfit, score, seen_within, work_from_payload,
 };
-use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId};
-use mintswarm_domain::job::{Executor, JobKind, JobStatus};
-use mintswarm_domain::plane::{Fence, HarnessInfo, ProbeSummary, RunnerMode, RunnerState, Work};
-use mintswarm_domain::queue::{
-    AssignedJob, DEFAULT_ASSIGNMENT_TIMEOUT, Holder, Job, JobScope, Kind, MoveReason, Retries,
-};
-use mintswarm_domain::work::StepKind;
+use mintswarm_proto::job::queue::{AssignedJob, Holder, Job, JobScope, MoveReason};
 use serde_json::{Value, json};
 
 fn t0() -> SystemTime {
@@ -361,7 +360,7 @@ fn assigned(to: &str, stale: bool) -> Candidate {
 fn each_move_reason_moves_to_another_fitting_runner() {
     let none = BTreeMap::new();
     let stats = HashMap::new();
-    let moved = |decision: mintswarm_domain::assignment::Decision| {
+    let moved = |decision: mintswarm_proto::job::assignment::Decision| {
         decision
             .assign
             .into_iter()

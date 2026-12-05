@@ -28,7 +28,7 @@
 //!   `last_seen` with `statement_timestamp()`, and notify `msw_jobs` only when an input of `fits`
 //!   changed or the runner was not live before.
 //!
-//! [`JobQueue`]: mintswarm_domain::queue::JobQueue
+//! [`JobQueue`]: mintswarm_proto::job::queue::JobQueue
 
 mod locked;
 mod postgres;

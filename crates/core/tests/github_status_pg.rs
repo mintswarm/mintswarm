@@ -23,13 +23,14 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
-use mintswarm_domain::job::{Executor, JobKind, WorkItemKind};
-use mintswarm_domain::queue::{
-    AttemptFailure, Holder, Job, JobQueue, Kind, NewJob, NewJobScope, NewWorkItem, Retries,
-    RetrySettings, TakeFilter,
-};
+use mintswarm_domain::job::{Executor, JobKind, Kind, WorkItemKind};
+use mintswarm_domain::queue::Retries;
 use mintswarm_github::status_page::{ComponentReading, StatusPageClient, WatchedComponent};
 use mintswarm_github::test_fixtures::responder::Responder;
+use mintswarm_proto::job::queue::{
+    AttemptFailure, Holder, Job, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+    TakeFilter,
+};
 use serde_json::json;
 use tokio::time::Instant;
 use tokio_postgres::{Client, NoTls};

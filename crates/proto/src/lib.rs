@@ -12,6 +12,10 @@
 //! is committed. The messages carry prost's binary encoding; their proto3 JSON
 //! mapping goes through [`json`]. The well-known types, such as
 //! `google.protobuf.Timestamp`, are at [`prost_types`].
+//!
+//! Beside the generated code, the hand-written [`job`] module holds the job
+//! queue's model, the assigner pass's rules and the kind projection, next to
+//! the generated `job::v1` vocabulary.
 
 /// The well-known types, such as `Timestamp` and `Duration`, that the
 /// generated messages use: `prost-reflect`'s re-export of `prost-types`, so
@@ -106,7 +110,9 @@ mod mintswarm {
     }
 }
 
-pub use mintswarm::{auth, common, job, runner, watch};
+pub use mintswarm::{auth, common, runner, watch};
+
+pub mod job;
 
 /// The vendored OTLP packages, `opentelemetry.proto.*`, mounted at their package path so the
 /// generated cross-package paths resolve. `runner::v1` holds their export requests in `Facts`

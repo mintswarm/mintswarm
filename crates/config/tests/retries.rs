@@ -4,8 +4,8 @@
 #![cfg(test)]
 
 use mintswarm_config::{RepoConfig, load_repo_config};
-use mintswarm_domain::job::{ATTEMPT_CAP, InteractionKind, JobKind};
-use mintswarm_domain::queue::{Kind, Retries};
+use mintswarm_domain::job::ATTEMPT_CAP;
+use mintswarm_domain::queue::Retries;
 use serde_json::{Value, json};
 
 const REPO_JSON: &str = include_str!("conformance/repo-config.json");
@@ -36,15 +36,6 @@ fn refused_at(config: Value, path: &str) {
     assert_eq!(error.path(), path, "{error}");
 }
 
-/// Every job and interaction kind.
-fn every_kind() -> impl Iterator<Item = Kind> {
-    JobKind::ALL.iter().map(|kind| Kind::Job(*kind)).chain(
-        InteractionKind::ALL
-            .iter()
-            .map(|kind| Kind::Interaction(*kind)),
-    )
-}
-
 #[test]
 fn absent_retries_give_three_attempts_and_thirty_seconds() {
     let config = real();
@@ -68,7 +59,7 @@ fn absent_retries_give_three_attempts_and_thirty_seconds() {
 }
 
 #[test]
-fn configured_retries_apply_to_every_kind() {
+fn configured_retries_are_read() {
     let config = load(with_retries(
         json!({"max_attempts": 5, "backoff_seconds": 7}),
     ))
@@ -78,21 +69,6 @@ fn configured_retries_apply_to_every_kind() {
         backoff_seconds: 7,
     };
     assert_eq!(config.retries(), configured);
-    let settings = config.retry_settings();
-    assert!(settings.by_kind.is_empty());
-    for kind in every_kind() {
-        assert_eq!(settings.for_kind(kind), configured, "{kind}");
-    }
-}
-
-#[test]
-fn the_default_settings_apply_to_every_kind() {
-    let settings = load(real())
-        .unwrap_or_else(|error| panic!("{error}"))
-        .retry_settings();
-    for kind in every_kind() {
-        assert_eq!(settings.for_kind(kind), Retries::default(), "{kind}");
-    }
 }
 
 #[test]

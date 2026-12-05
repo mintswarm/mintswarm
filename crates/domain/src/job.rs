@@ -12,12 +12,11 @@
 //! [`JobState`] is the `job/v1` vocabulary the table's base rows were written in, where one value
 //! says where a whole work item stands. The job DAG's vocabulary is [`JobKind`],
 //! [`InteractionKind`], [`Executor`], [`JobStatus`] and [`BlockReason`]; the model of a queued job
-//! and its rules are in [`crate::queue`].
+//! and its rules are in `mintswarm_proto::job::queue`.
 
 pub mod planner;
 mod table;
 
-use crate::queue::Kind;
 use crate::records::Mode;
 use serde::{Deserialize, Serialize};
 
@@ -92,7 +91,7 @@ named_enum! {
     ///
     /// It replaces the stage and step values of [`JobState`], which name where a whole work item
     /// stands in the old loop; a job kind names one unit of work, and a work item has many jobs
-    /// at once. The model of a queued job is in `crate::queue`.
+    /// at once. The model of a queued job is in `mintswarm_proto::job::queue`.
     pub enum JobKind {
         /// The plane step that pins a work item's commits and reads its definitions and
         /// settings at them; a work item's entry job, ahead of `prepare`.
@@ -258,6 +257,82 @@ named_enum! {
         Cancelled => "cancelled",
         /// No runner fits a runner job; cleared when one does, or by a person.
         Capacity => "capacity",
+    }
+}
+
+/// A job's kind as its one stored `kind` column holds it: a [`JobKind`] or, for an interaction
+/// job, an [`InteractionKind`]. The two name sets are disjoint, so the name alone says which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    /// A job the plane, a runner or an observed fact carries out.
+    Job(JobKind),
+    /// A job that waits for a person.
+    Interaction(InteractionKind),
+}
+
+impl Kind {
+    /// The kind's stable snake_case name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Job(kind) => kind.as_str(),
+            Self::Interaction(kind) => kind.as_str(),
+        }
+    }
+
+    /// Whether a job of this kind may have no work item: true for the service jobs only, the
+    /// `evaluate`, `sweep`, `sweep_commit`, `reconcile` and `replan` jobs, whose `JobScope` is
+    /// a `ServiceScope` instead, and the plane-wide ones ([`Kind::plane_wide`]), whose scope is
+    /// `JobScope::Plane`.
+    pub const fn may_lack_work_item(self) -> bool {
+        matches!(
+            self,
+            Self::Job(
+                JobKind::Evaluate
+                    | JobKind::Sweep
+                    | JobKind::SweepCommit
+                    | JobKind::Reconcile
+                    | JobKind::Replan
+                    | JobKind::PruneAttempts
+                    | JobKind::GithubStatusPoll
+                    | JobKind::PruneJobLog
+                    | JobKind::PruneRunners
+            )
+        )
+    }
+
+    /// Whether a job of this kind is a plane-wide service job, with neither a work item nor a
+    /// project: true for `prune_attempts`, `github_status_poll`, `prune_job_log` and
+    /// `prune_runners` alone. Its scope is always `JobScope::Plane`.
+    pub const fn plane_wide(self) -> bool {
+        matches!(
+            self,
+            Self::Job(
+                JobKind::PruneAttempts
+                    | JobKind::GithubStatusPoll
+                    | JobKind::PruneJobLog
+                    | JobKind::PruneRunners
+            )
+        )
+    }
+
+    /// The kind named `name`, or `None` when no job or interaction kind has that name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        JobKind::ALL
+            .iter()
+            .find(|kind| kind.as_str() == name)
+            .map(|kind| Self::Job(*kind))
+            .or_else(|| {
+                InteractionKind::ALL
+                    .iter()
+                    .find(|kind| kind.as_str() == name)
+                    .map(|kind| Self::Interaction(*kind))
+            })
+    }
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

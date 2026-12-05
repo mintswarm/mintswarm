@@ -11,15 +11,18 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Pool, PoolError};
-use mintswarm_domain::assignment::{self, Candidate, StatsTable, capacity_key};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::ItemKey;
-use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor, InteractionKind, JobStatus};
+use mintswarm_domain::job::{
+    AttemptOutcome, BlockReason, Executor, InteractionKind, JobStatus, Kind,
+};
 use mintswarm_domain::plane::Fence;
-use mintswarm_domain::queue::{
+use mintswarm_domain::queue::{Retries, RetryDecision};
+use mintswarm_proto::job::assignment::{self, Candidate, StatsTable, capacity_key};
+use mintswarm_proto::job::queue::{
     AssignSettings, Assigned, AttemptFailure, AttemptRecord, Coalesced, Edge, EdgeEnd, Expired,
-    Expiry, Fenced, Holder, JobQueue, JobScope, Kind, LoggedOutcome, NewEdge, NewJob, NewJobScope,
-    Retries, RetryDecision, RetrySettings, Successors, TakeFilter, Taken,
+    Expiry, Fenced, Holder, JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope,
+    RetrySettings, Successors, TakeFilter, Taken,
 };
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
@@ -1068,7 +1071,7 @@ impl JobQueue for PgJobQueue {
             let Some(job) = fenced_in(tx, &fence).await? else {
                 return Ok(Fenced::Stale);
             };
-            let decision = retries.decide_failure(job.attempts.saturating_add(1), failure);
+            let decision = failure.decide(retries, job.attempts.saturating_add(1));
             match decision {
                 RetryDecision::Retry { delay } => {
                     tx.execute(sql::FAIL_RETRY, &[&job.key, &seconds(delay)])

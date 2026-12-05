@@ -31,12 +31,12 @@ use mintswarm_domain::field::{
 use mintswarm_domain::ids::{
     IssueNumber, JobId, MappingName, ProjectId, RevId, TrackerKey, WorkItemId,
 };
-use mintswarm_domain::job::{Executor, JobKind, WorkItemKind};
+use mintswarm_domain::job::{Executor, JobKind, Kind, WorkItemKind};
 use mintswarm_domain::project::ProjectRecord;
-use mintswarm_domain::queue::{JobQueue, Kind, NewJob, NewJobScope, NewWorkItem};
 use mintswarm_domain::role::{Preset, ReadPoint, Role, SizeRole};
 use mintswarm_domain::scale::Size;
 use mintswarm_domain::tracker::{Fields, Issue, IssueType, Login};
+use mintswarm_proto::job::queue::{JobQueue, NewJob, NewJobScope, NewWorkItem};
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 
