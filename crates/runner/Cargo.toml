@@ -9,6 +9,7 @@ default-run = "mintswarm-runner"
 [dependencies]
 base64 = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
+fastembed = { workspace = true }
 flate2 = { workspace = true }
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
