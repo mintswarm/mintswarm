@@ -14,11 +14,11 @@ use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::job::Event;
 use mintswarm_domain::records::Decision;
 use mintswarm_domain::records::Json;
 use mintswarm_domain::tracker::{Artifact, Comment, Issue, IssueType, Login, RepoRole};
 use mintswarm_github::AssignedEvent;
+use mintswarm_proto::job::v1;
 use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::render::commands;
@@ -433,7 +433,7 @@ async fn every_reject_sets_none() {
             "`none` sets no status: {writes:?}"
         );
         assert_eq!(line["outcome"], "judged", "{line}");
-        assert_eq!(line["event"], Event::Reject.as_str());
+        assert_eq!(line["event"], v1::Event::Reject.as_str_name());
     }
 }
 
@@ -543,7 +543,7 @@ async fn a_record_without_its_field_is_completed() {
         Some(&Json::String(comment_url(12, 12)))
     );
     assert_eq!(line["outcome"], "judged");
-    assert_eq!(line["event"], Event::Approved.as_str());
+    assert_eq!(line["event"], v1::Event::Approved.as_str_name());
 
     // A later stage's value is outside the window: nothing is read or written. The decision
     // artefact is removed, so a read of it would fail the line.
@@ -687,14 +687,14 @@ async fn each_decision_logs_its_event() {
     let fake = issue(18, AWAITING_APPROVAL, PackageKind::Plan);
     command(&fake, 18, COMMAND, MAINTAINER, 5, "approve");
     let line = run(&fake, 18).await;
-    assert_eq!(line["event"], Event::Approved.as_str());
+    assert_eq!(line["event"], v1::Event::Approved.as_str_name());
     assert_eq!(line["approval_matches"], true);
     assert_eq!(line["evaluator"], "approvals");
 
     let fake = issue(19, AWAITING_APPROVAL, PackageKind::Design);
     command(&fake, 19, COMMAND, MAINTAINER, 5, "reject");
     let line = run(&fake, 19).await;
-    assert_eq!(line["event"], Event::Reject.as_str());
+    assert_eq!(line["event"], v1::Event::Reject.as_str_name());
     assert_eq!(line["approval_matches"], true);
 
     // At the target with every step done: the release is called, and no event is logged.

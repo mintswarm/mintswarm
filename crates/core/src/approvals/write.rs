@@ -33,11 +33,11 @@ use mintswarm_config::AWAITING_APPROVAL;
 use mintswarm_config::{NONE, PLAN_APPROVED, PLANNING, StateSettings};
 use mintswarm_domain::field::{FieldError, FieldRead};
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::job::Event;
 use mintswarm_domain::records::{Decision, MaintainerDecision};
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, Comment, CommentEdits, Comments, Fields, Login, Reactions, Statuses,
 };
+use mintswarm_proto::job::v1;
 use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::render::approval::{decision_link, judged_decision, shadow_record_link};
 use mintswarm_rules::render::decision::{
@@ -57,7 +57,7 @@ pub(crate) struct Effects {
     pub(crate) release_called: bool,
     /// The decision's event, once its record, value, status, shadow line or artefact was
     /// written.
-    pub(crate) event: Option<Event>,
+    pub(crate) event: Option<v1::Event>,
     /// The steps that could not be done and did not stop the sequence, each with its detail.
     pub(crate) failures: Vec<String>,
     /// Why the sequence was deferred: the value moved out of the window before its write.
@@ -75,10 +75,10 @@ impl Effects {
 }
 
 /// The job event of a decision.
-fn event_of(ruling: Ruling) -> Event {
+fn event_of(ruling: Ruling) -> v1::Event {
     match ruling {
-        Ruling::Approved => Event::Approved,
-        Ruling::Rejected => Event::Reject,
+        Ruling::Approved => v1::Event::Approved,
+        Ruling::Rejected => v1::Event::Reject,
     }
 }
 

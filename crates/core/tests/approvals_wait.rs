@@ -14,12 +14,12 @@ use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::job::Event;
 use mintswarm_domain::records::Json;
 use mintswarm_domain::tracker::{
     Artifact, AssignmentReason, Comment, Issue, IssueType, Login, RepoRole,
 };
 use mintswarm_github::AssignedEvent;
+use mintswarm_proto::job::v1;
 use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::render::decision::{self, Marker, PENDING_DECISION, Record, Ruling};
@@ -682,7 +682,7 @@ async fn field_mode_judges_an_approve_after_a_hand_set_value() {
         fake.field(&IssueNumber(33), &source).as_deref(),
         Some(PLAN_APPROVED)
     );
-    assert_eq!(line["event"], Event::Approved.as_str(), "{line}");
+    assert_eq!(line["event"], v1::Event::Approved.as_str_name(), "{line}");
     assert_eq!(line["outcome"], "judged", "{line}");
 }
 
@@ -754,7 +754,7 @@ async fn labels_mode_records_the_owners_label() {
         Some(&Json::String(MAINTAINER.to_owned()))
     );
     assert_eq!(key(maintainer, "time"), Some(&Json::String(time(5))));
-    assert_eq!(line["event"], Event::Approved.as_str(), "{line}");
+    assert_eq!(line["event"], v1::Event::Approved.as_str_name(), "{line}");
     assert_eq!(line["outcome"], "judged", "{line}");
 }
 
@@ -916,7 +916,7 @@ async fn labels_mode_judges_a_command_after_a_refused_label() {
         ],
         "{line}"
     );
-    assert_eq!(line["event"], Event::Reject.as_str(), "{line}");
+    assert_eq!(line["event"], v1::Event::Reject.as_str_name(), "{line}");
 }
 
 #[tokio::test]
@@ -944,7 +944,7 @@ async fn labels_mode_an_earlier_reject_wins_over_the_owners_label() {
         ],
         "{line}"
     );
-    assert_eq!(line["event"], Event::Reject.as_str(), "{line}");
+    assert_eq!(line["event"], v1::Event::Reject.as_str_name(), "{line}");
 }
 
 #[tokio::test]
@@ -975,7 +975,7 @@ async fn labels_mode_a_later_approve_is_already_decided() {
         fake.field(&IssueNumber(50), &source).as_deref(),
         Some(PLAN_APPROVED)
     );
-    assert_eq!(line["event"], Event::Approved.as_str(), "{line}");
+    assert_eq!(line["event"], v1::Event::Approved.as_str_name(), "{line}");
 }
 
 #[tokio::test]
@@ -1000,7 +1000,7 @@ async fn labels_mode_an_earlier_colleagues_approve_does_not_hold_the_label_back(
         Some(PLAN_APPROVED)
     );
     assert_eq!(line["judged"][0]["verdict"], "refused", "{line}");
-    assert_eq!(line["event"], Event::Approved.as_str(), "{line}");
+    assert_eq!(line["event"], v1::Event::Approved.as_str_name(), "{line}");
 }
 
 #[tokio::test]

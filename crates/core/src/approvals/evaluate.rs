@@ -73,9 +73,11 @@ const COMMAND_FIRST: &str =
 ///   `assign` for an assignment called, whether or not it added anyone);
 /// - `release_called`: whether the plane's assignments were released; it does not mean anyone
 ///   was removed;
-/// - `event`: the decision's `job::Event` (`approved` or `reject`) once its record, value,
-///   status, shadow line or artefact was written, else `null`, and `approval_matches`, `true`
-///   with an event, else `null`; opening the wait and a set-back log no event;
+/// - `event`: the decision's `job/v1` `Event` by its generated name (`EVENT_APPROVED` or
+///   `EVENT_REJECT`) once its record, value, status, shadow line or artefact was written, else
+///   `null`, and `approval_matches`, `true` with an event, else `null`; opening the wait and a
+///   set-back log no event; lines logged before the generated names keep `approved` or `reject`
+///   as written;
 /// - `outcome`: `judged`; `deferred` when the value left the window before its write, logged
 ///   and not tried again; or `failed`, when a read or write failed or a step could not be done,
 ///   such as an opening with no owner to assign; with a `detail` on a deferral or failure.
@@ -127,7 +129,7 @@ where
     line["wrote"] = effects.wrote.clone().into();
     line["release_called"] = effects.release_called.into();
     if let Some(event) = effects.event {
-        line["event"] = event.as_str().into();
+        line["event"] = event.as_str_name().into();
         line["approval_matches"] = true.into();
     }
     let mut failures = effects.failures;
