@@ -10,9 +10,9 @@
 //! kinds, interaction kinds, executors, statuses and edge reasons) is the generated [`v1`] enums,
 //! with their rules and a job's stored [`Kind`] in [`crate::job::kind`], and the retry rule,
 //! [`Retries`], is in [`mintswarm_domain::queue`].
+//! `docs/architecture/job-queue.md` describes the model as a whole.
 //!
 //! [`v1`]: crate::job::v1
-//! `docs/architecture/job-queue.md` describes the model as a whole.
 
 use std::collections::BTreeMap;
 use std::fmt;
