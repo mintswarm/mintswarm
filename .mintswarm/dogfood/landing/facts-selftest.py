@@ -416,6 +416,10 @@ pass
 """
 
 
+FRONTMATTER_REVIEW = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\n---\n'
+FRONTMATTER_ADDRESS = '---\nstatus: complete\nartefact: address\nquestions: []\nreason: ""\n---\n'
+
+
 def keep(sb: Sandbox, *args: str, cwd: Optional[Path] = None, head=DEFAULT, rounds=DEFAULT):
     """keep-round.py with --head (the sandbox's head) and --rounds (its runner state); None leaves one out."""
     argv = list(args)
@@ -542,6 +546,24 @@ def keep_tests(sb: Sandbox) -> None:
         proc.returncode == 2 and not (sb.rounds / "review-3").exists(),
         detail(proc),
     )
+
+    fronted = sb.runner_state / "jobs" / "fronted" / "rounds"
+    files = {
+        "review.md": write(sb.outputs / "review.md", FRONTMATTER_REVIEW + REVIEW_1.replace("round 1", "round 3", 1)),
+        "address.md": write(sb.outputs / "address.md", FRONTMATTER_ADDRESS + ADDRESS_1.replace("round 1", "round 3", 1)),
+    }
+    proc = keep(sb, "review", "3", rounds=fronted)
+    T.check("keep: review and address titles after a frontmatter are kept", proc.returncode == 0, detail(proc))
+    check_round("keep: the fronted review-3 holds byte-identical copies", sb, "review", 3, files, rounds=fronted)
+    write(sb.outputs / "review.md", FRONTMATTER_REVIEW + "# Review round 2: x\n# Review round 4: x\n")
+    proc = keep(sb, "review", "4", "--no-address", rounds=fronted)
+    T.check(
+        "keep: only the first line after the frontmatter is the title",
+        proc.returncode == 2 and not (fronted / "review-4").exists(),
+        detail(proc),
+    )
+    write(sb.outputs / "address.md", ADDRESS_1)
+    (sb.outputs / "review.md").unlink()
 
     write(gates_json, gates_input, T0 + 1000)
     write(sb.outputs / "gates.ctrf.json", ctrf(GATE_ROUNDS[2]), T0 + 1010)
@@ -1908,6 +1930,22 @@ def assemble_tests(sb: Sandbox, short: Path, stale_rounds: Path) -> None:
         if entry["name"] == "review.md":
             entry["sha256"] = sha(text)
     write(verdict / "review-1" / "round.json", json.dumps(record, indent=2) + "\n")
+    fronted = copy_rounds(sb, "rounds-fronted")
+    text = (FRONTMATTER_REVIEW + REVIEW_1).encode("utf-8")
+    write(fronted / "review-1" / "review.md", text)
+    record = json.loads((fronted / "review-1" / "round.json").read_text(encoding="utf-8"))
+    for entry in record["files"]:
+        if entry["name"] == "review.md":
+            entry["sha256"] = sha(text)
+    write(fronted / "review-1" / "round.json", json.dumps(record, indent=2) + "\n")
+    proc, facts = assemble(sb, None, {"--rounds": str(fronted)})
+    T.check(
+        "assemble: a review round titled after its frontmatter reads as without one",
+        written(proc, facts)
+        and [(r["round"], r["verdict"], r["findings"]) for r in facts["review_rounds"]]
+        == [(r["round"], r["verdict"], r["findings"]) for r in baseline["review_rounds"]],
+        detail(proc),
+    )
     stray = copy_rounds(sb, "rounds-stray")
     write(stray / "gates-1" / "notes.txt", "extra\n")
     moved = sb.tmp / "responses-moved-head"

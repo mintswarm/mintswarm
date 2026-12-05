@@ -897,13 +897,29 @@ def yq_json(text: str, where: str):
     return strict_json(proc.stdout, f"{where}: yq's output")
 
 
+def after_frontmatter(text: str) -> str:
+    """The text after a leading frontmatter block, or all of it: line 1 is exactly `---` and the
+    block ends at the next line that is exactly `---`."""
+    if not text.startswith("---\n"):
+        return text
+    offset = 4
+    while True:
+        end = text.find("\n", offset)
+        line = text[offset:] if end < 0 else text[offset:end]
+        if line == "---":
+            return "" if end < 0 else text[end + 1 :]
+        if end < 0:
+            return text
+        offset = end + 1
+
+
 def review_round(number: int, kept: dict, where: str, head: str) -> dict:
     try:
         text = kept["data"]["review.md"].decode("utf-8")
     except UnicodeDecodeError as exc:
         raise InputError(f"{where} is not UTF-8") from exc
     lines = text.replace("\r\n", "\n").split("\n")
-    if not lines[0].startswith(f"# Review round {number}:"):
+    if not after_frontmatter("\n".join(lines)).startswith(f"# Review round {number}:"):
         raise InputError(f"{where} is not titled '# Review round {number}:'")
     outside, blocks = scan_fences(lines)
     headings = [index for index, line in outside if line.strip() == "## Verdict"]

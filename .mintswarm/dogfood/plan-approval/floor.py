@@ -81,8 +81,8 @@ run exit 2, which counts as a human decision.
   exist: the file beside the PATH given to --analysis, and the one beside
   the plan's PATH, each named as .mintswarm/dogfood/save-output.py names
   it (`<name>.md` becomes `<name>.result.json`, any other name gets
-  `.result.json` appended). A document without one is read from its
-  Markdown alone, the transition for documents written before the records.
+  `.result.json` appended). A document without one has its questions read
+  from its frontmatter header.
   The records are not bound in the verdict: decision.py reads them again
   from the same place and recomputes the rules.
 
@@ -176,21 +176,16 @@ new dependency's `manifest`.
   tests-none                 pipeline.gates.tests is `none` and a declared
                              path is outside the `docs` component's paths
   overridden-assumptions     overridden_assumptions is not empty
-  blocking-questions         for the analysis and for the plan: the
-                             `## Questions` section, which runs to the next
-                             `## ` heading, has a `# ` heading or a line
-                             at column 0 that does not start with a marker
-                             (below); with a usable result record (below),
-                             each of its questions whose kind is
-                             `must_decide` or `recommended` (the question
-                             named), and bullets whose counts disagree with
-                             the record's, a line with no known marker
-                             counted as unknown (below, both sets of counts
-                             named); with an unusable one, its fixed cause;
-                             without one, each line starting with a
-                             blocking marker after any spaces or tabs (the
-                             question named); other indented lines are
-                             skipped; no --analysis
+  blocking-questions         for the analysis and for the plan: with a
+                             usable result record (below), each of its
+                             questions whose kind is `must_decide` or
+                             `recommended` (the question named); with an
+                             unusable one, its fixed cause; without one,
+                             each such question of the document's
+                             frontmatter header (below), or `no result
+                             record and no frontmatter`, or `the
+                             frontmatter is not usable`; prose is never
+                             read; no --analysis
   acceptance-criteria        the criteria the first cells of the plan's
                              `## Verification` table quote are not the
                              issue's `## Acceptance criteria`, compared as
@@ -209,23 +204,12 @@ new dependency's `manifest`.
                              `!`, then `: `, SCOPE split on `,` and each
                              name compared exactly; no --issue-document
 
-The markers of `## Questions` entries are `- **Must decide:**`,
-`- **Recommended:**` and `- **Assumption:**`, and for the transition the old
-`- **Blocking:**` and `- **Non-blocking (assumed):**`. The blocking markers
-are Must decide, Recommended and Blocking; they count at any indentation,
-the other two at column 0 only. With a usable record the bullets are counted:
-M Must decide, R Recommended, B Blocking, A Assumption plus Non-blocking and
-U column-0 lines with no known marker, against the record's m `must_decide`,
-r `recommended` and a `assumption` questions. They agree when U is 0, A is a,
-M is at most m, R is at most r and (m - M) + (r - R) is B, so an old Blocking
-bullet stands for either blocking kind; no bullet is a hit of its own, and
-assumptions never are.
-
 A usable result record is strict JSON, an object whose `questions` is a list
 of objects, each with a string `question` and a `kind` of `must_decide`,
-`recommended` or `assumption`; no other field is read. With an unusable
-one, the section-level rules still run, but the bullets are neither hits
-nor counted.
+`recommended` or `assumption`; no other field is read. A document's
+frontmatter is the lines between a first line that is exactly `---` and the
+next line that is exactly `---`; it is usable when yq reads it as a mapping
+whose `questions`, when present and not null, is such a list.
 
 The limits of the limit-* rules are NAMES': per key, the largest
 limits_by_component override among NAMES, and the flat limit where none
@@ -406,20 +390,6 @@ USAGE = (
 )
 FENCE = re.compile(r"^[ \t]*(?:`{3,}|~{3,})json", re.IGNORECASE)
 REASON_LIMIT = 200
-MUST_DECIDE = "- **Must decide:**"
-RECOMMENDED = "- **Recommended:**"
-ASSUMPTION = "- **Assumption:**"
-BLOCKING = "- **Blocking:**"  # the old marker, read as either blocking kind
-NON_BLOCKING = "- **Non-blocking (assumed):**"  # the old marker, read as an assumption
-# The `## Questions` markers and what each counts as: a question kind, or `blocking` for either blocking kind.
-MARKERS = (
-    (MUST_DECIDE, "must_decide"),
-    (RECOMMENDED, "recommended"),
-    (BLOCKING, "blocking"),
-    (ASSUMPTION, "assumption"),
-    (NON_BLOCKING, "assumption"),
-)
-BLOCKING_MARKERS = (MUST_DECIDE, RECOMMENDED, BLOCKING)
 QUESTION_KINDS = ("must_decide", "recommended", "assumption")
 KIND = "- **Kind:**"
 COMPONENTS = "- **Components:**"
@@ -1485,63 +1455,59 @@ def record_questions(text: str) -> list:
     return pairs
 
 
+def frontmatter_block(text: str):
+    """The frontmatter block of a document, the lines between its `---` lines, or None when line 1 is not
+    exactly `---`; raises RecordError when the block is never closed."""
+    if not text.startswith("---\n"):
+        return None
+    offset = 4
+    while True:
+        end = text.find("\n", offset)
+        line = text[offset:] if end < 0 else text[offset:end]
+        if line == "---":
+            return text[4:offset]
+        if end < 0:
+            raise RecordError("the frontmatter is never closed")
+        offset = end + 1
+
+
+def frontmatter_questions(block: str) -> list:
+    """The (kind, question) pairs of a frontmatter block, read with yq; raises RecordError when it is not usable."""
+    try:
+        converted = subprocess.run(["yq", "-p=yaml", "-o=json", "."], input=block.encode("utf-8"), capture_output=True)
+    except OSError as exc:
+        raise cannot_run("yq", exc) from exc
+    if converted.returncode != 0:
+        raise RecordError("it is not YAML")
+    try:
+        frontmatter = strict_json(converted.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise RecordError("it is not YAML") from exc
+    if not isinstance(frontmatter, dict):
+        raise RecordError("it is not a mapping")
+    questions = frontmatter.get("questions")
+    return record_questions(json.dumps({"questions": [] if questions is None else questions}))
+
+
 def question_reasons(text: str, what: str, record=None) -> list:
-    """The blocking-questions reasons of one document; record is the text of its result record, or None."""
-    reasons = []
-    questions = None  # the record's (kind, question) pairs when it is usable
+    """The blocking-questions reasons of one document; record is the text of its result record, or None.
+
+    The questions come from the record when there is one, and otherwise from the document's frontmatter
+    header; prose is never read. Each must_decide or recommended question is one reason."""
     if record is not None:
         try:
             questions = record_questions(record)
         except RecordError as error:
-            # The section-level rules still run; the bullets are neither hits nor compared.
-            reasons.append(f"{what}: the result record is not usable: {error}")
-        else:
-            for kind, question in questions:
-                if kind != "assumption":
-                    reasons.append(f"{what}: blocking question ({kind}): {flat(question)}")
-    lines = document_lines(text)
-    try:
-        # Questions runs to the next `## ` heading, so a `# ` heading cannot end it early.
-        start, body = section(lines, "Questions", what, ends=(2,))
-    except DocumentError as error:
-        return reasons + [str(error)]
-    bullets = {"must_decide": 0, "recommended": 0, "blocking": 0, "assumption": 0, "unknown": 0}
-    for offset, line in enumerate(body):
-        number = start + offset + 1
-        entry = line.lstrip(" \t")
-        if not entry:
-            continue
-        indented = line[0] in " \t"
-        marker = next(((m, kind) for m, kind in MARKERS if entry.startswith(m)), None)
-        if marker is not None and (marker[0] in BLOCKING_MARKERS or not indented):
-            # A blocking marker counts at column 0, indented, nested or after a tab; an assumption at column 0.
-            if record is None and marker[0] in BLOCKING_MARKERS:  # the transition: Markdown alone
-                reasons.append(f"{what}: blocking question: {flat(entry[len(marker[0]):])}")
-            bullets[marker[1]] += 1
-        elif indented:
-            continue  # a continuation or a sub-bullet
-        elif line.startswith("# "):
-            reasons.append(f"{what}: line {number} of '## Questions' is a '# ' heading inside the section")
-        else:
-            reasons.append(f"{what}: line {number} of '## Questions' is not an entry with a known marker")
-            bullets["unknown"] += 1  # with a usable record, also a disagreement in the counts
-    if questions is not None:
-        kinds = [kind for kind, _ in questions]
-        m, r, a = (kinds.count(kind) for kind in QUESTION_KINDS)
-        if not (
-            bullets["unknown"] == 0
-            and bullets["assumption"] == a
-            and bullets["must_decide"] <= m
-            and bullets["recommended"] <= r
-            and (m - bullets["must_decide"]) + (r - bullets["recommended"]) == bullets["blocking"]
-        ):
-            reasons.append(
-                f"{what}: the '## Questions' bullets (must decide {bullets['must_decide']}, "
-                f"recommended {bullets['recommended']}, blocking {bullets['blocking']}, "
-                f"assumption {bullets['assumption']}, unknown {bullets['unknown']}) disagree with the "
-                f"result record (must decide {m}, recommended {r}, assumption {a})"
-            )
-    return reasons
+            return [f"{what}: the result record is not usable: {error}"]
+    else:
+        try:
+            block = frontmatter_block(text)
+            if block is None:
+                return [f"{what}: no result record and no frontmatter"]
+            questions = frontmatter_questions(block)
+        except RecordError:
+            return [f"{what}: the frontmatter is not usable"]
+    return [f"{what}: blocking question ({kind}): {flat(question)}" for kind, question in questions if kind != "assumption"]
 
 
 def issue_criteria(text: str) -> list:

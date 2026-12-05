@@ -16,6 +16,8 @@ It checks, with no network and no credential:
 - the own-helpers runs: a copy of the skills in a temporary repository A, run by absolute path
   from a decoy directory B whose helpers print a marker, refuses with A's code and never runs B's;
 - the coverage of the session procedures and the scripts the skills replace;
+- `post-review.sh`'s round check and `fmt-review.py`'s summary, each on a review with and
+  without a leading frontmatter;
 - the facts the skills record, through the real `msw_fact` and a stubbed `msw_tool` that logs
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
   `pr-ready.sh`, `record-approval.sh` (with the watcher's exit 3 and 1 through the real
@@ -822,6 +824,31 @@ def test_save_output(tmp: Path):
               f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
 
 
+def test_post_review(tmp: Path):
+    """post-review.sh's round check and fmt-review.py's summary, with and without a frontmatter."""
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-post-review" / "post-review.sh"
+    fronted = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\n---\n'
+    review = "# Review round 2: x\n\nPass, no findings.\n\n## Verdict\n\npass\n"
+    for name, text, round_, mismatch in (
+        ("a plain review of another round refuses", review, "1", True),
+        ("a fronted review of another round refuses", fronted + review, "1", True),
+        ("a plain review of the round passes the check", review, "2", False),
+        ("a fronted review of the round passes the check", fronted + review, "2", False),
+        ("an unclosed frontmatter refuses", "---\n" + review, "2", True),
+    ):
+        (job / "outputs" / "review.md").write_text(text)
+        done, _ = stub_run(f'bash "{script}" 1 x {round_}', stub, tmp)
+        refused = "refused: round-mismatch" in done.stderr
+        check(f"post-review {name}", refused == mismatch, f"exit {done.returncode}, {done.stderr.strip()[:200]}")
+    if "yaml" not in sys.modules and importlib.util.find_spec("yaml") is None:
+        sys.modules["yaml"] = type(sys)("yaml")
+    fmt = load("msw_fmt_review", SKILLS / "msw-post-review" / "fmt-review.py")
+    for name, text in (("plain", review), ("fronted", fronted + review)):
+        body = fmt.payload(text, "1", "2", "https://example.invalid/review")["body"]
+        check(f"fmt-review summary of a {name} review", "Pass, no findings." in body, body[:300])
+
+
 def test_record_approval(tmp: Path):
     repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
@@ -1380,6 +1407,7 @@ def main() -> int:
         for test in (
             test_split_read,
             test_save_output,
+            test_post_review,
             test_record_approval,
             test_record_approval_facts,
             test_package_request,

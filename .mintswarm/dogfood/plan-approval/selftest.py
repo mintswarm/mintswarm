@@ -80,28 +80,17 @@ Checks:
   the expected 16 results and reasons, plan-10.md a `require-human-paths`
   hit naming AGENTS.md; at `nodocs`, plan-20.md and plan-10.md are also
   `first-of-kind` hits;
-- blocking-questions: a blocking question in the analysis or the plan, at
-  column 0, indented, tab-indented or nested, or after a `# ` heading
-  inside Questions, with continuation lines named once, a variant marker,
-  prose, a missing or repeated Questions section and no --analysis are
-  hits; non-blocking entries only, and a Questions heading inside a fence,
-  are clean; without a result record, the new Must decide and Recommended
-  markers, at column 0 or indented and in the analysis or the plan, are
-  hits naming the question, and Assumption entries only are clean; with a
-  result record beside the analysis or the plan, each `must_decide` or
-  `recommended` object is one hit naming it and an `assumption` none, with
-  the new and with the old markers (an old Blocking bullet counting for
-  either blocking kind), and the shared `needs-input` fixture gives its
-  `q1`, `q3` and `q4`; records of assumptions only, matched by Assumption
-  or by Non-blocking bullets, and an empty record with no bullets are
-  clean; a missing bullet, an extra bullet, a swapped kind, a Blocking or
-  indented Must decide bullet against no blocking object give the reason
-  naming both sets of counts, an unknown column-0 marker the known-marker
-  reason, and a missing Questions section its own reason besides the
-  object hits; a record that is not strict JSON (truncated, a duplicate
-  key, NaN), not an object, without a `questions` list, with a string
-  question, an unknown kind or a question that is not a string is a hit
-  naming its fixed cause, the section rules still applied;
+- blocking-questions: every case gets a result record without questions
+  unless it gives its own; with a record beside the analysis or the plan,
+  each `must_decide` or `recommended` object is one hit naming it, cut to
+  200 characters, and an `assumption` none, whatever the prose's
+  `## Questions` bullets say; without a record, the frontmatter header's
+  questions are read the same way, in the analysis and the plan; a document
+  with neither is a hit, and so is an unclosed, list, empty or
+  unknown-kind frontmatter; a record that is not strict JSON (truncated, a
+  duplicate key, NaN), not an object, without a `questions` list, with a
+  string question, an unknown kind or a question that is not a string is a
+  hit naming its fixed cause; no --analysis is a hit;
 - acceptance-criteria: a dropped, added, reworded or repeated criterion, a
   criterion's indented later paragraph left out, no criteria, no criteria
   section, two Verification sections, a table without its `---` row and no
@@ -217,7 +206,7 @@ Checks:
   doubts, `safe` with a doubt, `likely-safe` without one, a `Risk:` line, a
   summary confidence that differs from the envelope's, a summary in the old
   risk form, without a reason or missing, and no title; trailing spaces on
-  the fence lines and CRLF still give `auto`;
+  the fence lines, CRLF and a leading frontmatter still give `auto`;
 - decision under `judged`: a floor hit, a missing or unparsable verdict, a
   verdict edited to break each
   binding (the documents' sha256 too), a verdict made without the documents
@@ -918,12 +907,13 @@ class Runner:
         issue=DEFAULT,
         analysis=DEFAULT,
         screen=None,
-        analysis_record=None,
-        plan_record=None,
+        analysis_record=DEFAULT,
+        plan_record=DEFAULT,
     ):
         """issue and analysis: DEFAULT (generated, clean), None (not given), or the content to give; screen:
-        None (not given) or the content of the screen record to give; analysis_record and plan_record: None (no
-        record) or the content of the result record written beside the analysis or the plan."""
+        None (not given) or the content of the screen record to give; analysis_record and plan_record: DEFAULT
+        (a record without questions), None (no record) or the content of the result record written beside the
+        analysis or the plan."""
         mode = mode or EXPECTED_APPROVAL["mode"]
         plan = self.sb.write_plan(name, content)
         ref = ref or self.commits[config]
@@ -940,7 +930,8 @@ class Runner:
             documents[key] = self.sb.write_plan(f"{name} {key}", generated() if value is DEFAULT else value)
             args += [flag, documents[key]]
         for path, record in ((documents["analysis"], analysis_record), (plan, plan_record)):
-            if record is not None:
+            record = result_record([]) if record is DEFAULT else record
+            if path is not None and record is not None:
                 write_record(self.sb.repo / path, record)
         documents["screen"] = None
         if screen is not None:
@@ -1777,8 +1768,8 @@ def footprint_json_reasons() -> dict:
 
 
 def check_unusable_footprints(r: Runner) -> None:
-    # An unclosed fence runs to the end of the plan, so Verification and Questions are inside it.
-    fenced = {"no closing fence": {"blocking-questions", "acceptance-criteria"}}
+    # An unclosed fence runs to the end of the plan, so Verification is inside it.
+    fenced = {"no closing fence": {"acceptance-criteria"}}
     reasons = footprint_json_reasons()
     for name, text in unusable_footprints():
         proc, verdict = r.run(name, text)
@@ -1875,343 +1866,118 @@ def check_historic(r: Runner) -> None:
             )
 
 
+def frontmatter(kind: str, questions: list) -> str:
+    """A frontmatter that opens a `kind` document, with one question per (kind, question) pair."""
+    status = "complete" if all(k == "assumption" for k, _ in questions) else "needs_input"
+    lines = ["---", f"status: {status}", f"artefact: {kind}", "questions:" if questions else "questions: []"]
+    for i, (k, question) in enumerate(questions, 1):
+        lines += [f"  - id: q{i}", f"    kind: {k}", f"    question: {json.dumps(question)}"]
+        lines += ["    why: A generated case.", "    shape: yes_no"]
+        if k != "must_decide":
+            lines += ["    recommendation: {choice: [yes], reason: A generated case.}"]
+    return "\n".join(lines + ['reason: ""', "---", ""])
+
+
 def check_blocking_questions(r: Runner) -> None:
-    rule = "blocking-questions"
-    question = "Must the floor read   tracker\thistory?"
-    assumed = "- **Non-blocking (assumed):** Is the order free? → Yes.\n"
-    expect_hit(
-        r,
-        "blocking question in the analysis",
-        base(),
-        rule,
-        only=True,
-        reasons=["analysis: blocking question: Must the floor read tracker history?"],
-        analysis=analysis_document(assumed + f"- **Blocking:** {question}\n"),
-    )
-    expect_hit(
-        r,
-        "blocking question in the plan",
-        base(),
-        rule,
-        only=True,
-        reasons=["plan: blocking question: Which component owns it?"],
-        tail=plan_tail(questions=f"{assumed}- **Blocking:** Which component owns it?\n"),
-    )
-    expect_hit(
-        r,
-        "blocking question with continuation lines",
-        base(),
-        rule,
-        only=True,
-        reasons=["analysis: blocking question: Which component owns it?"],
-        analysis=analysis_document(
-            "- **Blocking:** Which component owns it?\n  It could be agents.\n"
-            "  - or docs, as a sub-bullet\n\n" + assumed
-        ),
-    )
-    for label, entry in (
-        ("indented", " - **Blocking:** Which component owns it?\n"),
-        ("tab-indented", "\t- **Blocking:** Which component owns it?\n"),
-        ("nested", assumed + "  - **Blocking:** Which component owns it?\n"),
-    ):
-        expect_hit(
-            r,
-            f"{label} blocking question",
-            base(),
-            rule,
-            only=True,
-            reasons=["analysis: blocking question: Which component owns it?"],
-            analysis=analysis_document(entry),
-        )
-    expect_hit(
-        r,
-        "blocking question after a '# ' heading in Questions",
-        base(),
-        rule,
-        only=True,
-        reasons=[
-            "analysis: line 13 of '## Questions' is a '# ' heading inside the section",
-            "analysis: blocking question: Which component owns it?",
-        ],
-        analysis=analysis_document(assumed + "\n# Note\n\n- **Blocking:** Which component owns it?\n"),
-    )
-    expect_hit(
-        r,
-        "variant Blocking marker",
-        base(),
-        rule,
-        only=True,
-        reason="analysis: line 11 of '## Questions'",
-        analysis=analysis_document("- **Blocking**: Which component owns it?\n"),
-    )
-    expect_hit(
-        r,
-        "prose in Questions",
-        base(),
-        rule,
-        only=True,
-        reason="analysis: line 11 of '## Questions' is not an entry with a known marker",
-        analysis=analysis_document("None.\n"),
-    )
-    expect_hit(
-        r,
-        "blocking question past a long text",
-        base(),
-        rule,
-        reasons=["analysis: blocking question: " + "x" * 200],
-        analysis=analysis_document("- **Blocking:** " + "x" * 300 + "\n"),
-    )
-    expect_hit(
-        r,
-        "analysis without Questions",
-        base(),
-        rule,
-        only=True,
-        reason="analysis: no '## Questions' section",
-        analysis=analysis_document(heading="## Remarks"),
-    )
-    expect_hit(
-        r,
-        "analysis with two Questions sections",
-        base(),
-        rule,
-        only=True,
-        reason="analysis: 2 '## Questions' sections",
-        analysis=analysis_document(assumed + "\n## Questions\n\n" + assumed),
-    )
-    expect_hit(
-        r,
-        "plan without Questions",
-        base(),
-        rule,
-        only=True,
-        reason="plan: no '## Questions' section",
-        tail=plan_tail().replace("## Questions", "## Notes"),
-    )
-    expect_hit(r, "no --analysis", base(), rule, only=True, reasons=["no analysis given (--analysis)"], analysis=None)
-    expect_clean(
-        r,
-        "non-blocking questions only",
-        base(),
-        [rule],
-        tail=plan_tail(questions=assumed),
-        analysis=analysis_document(assumed + "  with a continuation\n" + assumed),
-    )
-    expect_clean(
-        r,
-        "Questions heading in a fence",
-        base(),
-        [rule],
-        analysis=analysis_document(
-            assumed + "\n## Next\n\n- **Blocking:** after the section\n",
-            heading="```\n## Questions\n- **Blocking:** in a fence\n```\n\n" "## Questions",
-        ),
-    )
-    check_question_markers(r)
-    check_question_records(r)
-
-
-SHARED_RECORD = ROOT / "crates/domain/tests/fixtures/result-blocks/needs-input/result.json"
-
-
-def count_reason(what: str, bullets: tuple, record: tuple) -> str:
-    """The blocking-questions reason for bullets (must decide, recommended, blocking, assumption and,
-    optionally, unknown) that disagree with a record's (must decide, recommended, assumption) counts."""
-    unknown = bullets[4] if len(bullets) > 4 else 0
-    return (
-        f"{what}: the '## Questions' bullets (must decide {bullets[0]}, recommended {bullets[1]}, "
-        f"blocking {bullets[2]}, assumption {bullets[3]}, unknown {unknown}) disagree with the result record "
-        f"(must decide {record[0]}, recommended {record[1]}, assumption {record[2]})"
-    )
-
-
-def check_question_markers(r: Runner) -> None:
-    """The new markers in documents without a result record: the Markdown alone, as for the old markers."""
-    rule = "blocking-questions"
-    for label, marker in (("Must decide", "- **Must decide:**"), ("Recommended", "- **Recommended:**")):
-        for where, entry in (("column 0", marker), ("indented", "  " + marker)):
-            expect_hit(
-                r,
-                f"{label} question at {where} without a record",
-                base(),
-                rule,
-                only=True,
-                reasons=["analysis: blocking question: Which component owns it?"],
-                analysis=analysis_document(
-                    f"- **Assumption:** Is the order free? → Yes.\n{entry} Which component owns it?\n"
-                ),
-            )
-    expect_hit(
-        r,
-        "Must decide question in the plan without a record",
-        base(),
-        rule,
-        only=True,
-        reasons=["plan: blocking question: Which component owns it?"],
-        tail=plan_tail(questions="- **Must decide:** Which component owns it?\n"),
-    )
-    expect_clean(
-        r,
-        "assumptions only without a record",
-        base(),
-        [rule],
-        tail=plan_tail(questions="- **Assumption:** Is the order free? → Yes.\n"),
-        analysis=analysis_document(
-            "- **Assumption:** Is the order free? → Yes.\n  with a continuation\n"
-            "- **Non-blocking (assumed):** Is the name free? → Yes.\n"
-        ),
-    )
-
-
-def check_question_records(r: Runner) -> None:
-    """Documents with a result record: the question objects decide, the bullets are counted against them."""
+    """The questions come from the result record, or else the frontmatter header; prose is never read."""
     rule = "blocking-questions"
     each_kind = [("must_decide", "Which component owns it?"), ("recommended", "Is one PR enough?")]
     each_kind.append(("assumption", "Is the order free?"))
-    new_bullets = (
-        "- **Must decide:** Which component owns it?\n- **Recommended:** Is one PR enough? → Yes.\n"
-        "- **Assumption:** Is the order free? → Yes.\n"
-    )
-    old_bullets = (
-        "- **Blocking:** Which component owns it?\n- **Blocking:** Is one PR enough? → Yes.\n"
-        "- **Non-blocking (assumed):** Is the order free? → Yes.\n"
-    )
     hits = [
         "blocking question (must_decide): Which component owns it?",
         "blocking question (recommended): Is one PR enough?",
     ]
-    for label, bullets in (("new", new_bullets), ("old", old_bullets)):
-        expect_hit(
-            r,
-            f"record with each kind, {label} markers, in the analysis",
-            base(),
-            rule,
-            only=True,
-            reasons=[f"analysis: {hit}" for hit in hits],
-            analysis=analysis_document(bullets),
-            analysis_record=result_record(each_kind),
-        )
-        expect_hit(
-            r,
-            f"record with each kind, {label} markers, in the plan",
-            base(),
-            rule,
-            only=True,
-            reasons=[f"plan: {hit}" for hit in hits],
-            tail=plan_tail(questions=bullets),
-            plan_record=result_record(each_kind),
-        )
-    assumptions = result_record([("assumption", "Is the order free?"), ("assumption", "Is the name free?")])
-    for label, marker in (("Assumption", "- **Assumption:**"), ("Non-blocking", "- **Non-blocking (assumed):**")):
-        bullets = f"{marker} Is the order free? → Yes.\n  with a continuation\n{marker} Is the name free? → Yes.\n"
-        expect_clean(
-            r,
-            f"record of assumptions only, {label} markers",
-            base(),
-            [rule],
-            tail=plan_tail(questions=bullets),
-            analysis=analysis_document(bullets),
-            analysis_record=assumptions,
-            plan_record=assumptions,
-        )
-    expect_clean(
-        r,
-        "record with no questions and no bullets",
-        base(),
-        [rule],
-        analysis=analysis_document(""),
-        analysis_record=result_record([]),
-        plan_record=result_record([]),
-    )
+    prose = "- **Must decide:** Which component owns it?\n- **Recommended:** Is one PR enough? → Yes.\n"
     expect_hit(
         r,
-        "shared needs-input record",
+        "record with each kind in the analysis",
         base(),
         rule,
         only=True,
-        reasons=[
-            "analysis: blocking question (must_decide): Which component owns the parser?",
-            "analysis: blocking question (recommended): Which harnesses record replies?",
-            "analysis: blocking question (must_decide): What is the parser's module called?",
-        ],
-        analysis=analysis_document(
-            "- **Must decide:** Which component owns the parser?\n"
-            "- **Assumption:** Are trailing comments allowed? → Yes.\n"
-            "- **Recommended:** Which harnesses record replies? → Claude Code and Codex.\n"
-            "- **Must decide:** What is the parser's module called? → result_block.\n"
-        ),
-        analysis_record=SHARED_RECORD.read_text(encoding="utf-8"),
+        reasons=[f"analysis: {hit}" for hit in hits],
+        analysis=analysis_document(),
+        analysis_record=result_record(each_kind),
     )
-    must = "analysis: blocking question (must_decide): Which component owns it?"
-    one_must = result_record([("must_decide", "Which component owns it?"), ("assumption", "Is the order free?")])
-    assumed = "- **Assumption:** Is the order free? → Yes.\n"
-    for label, bullets, record, reasons in (
+    expect_hit(
+        r,
+        "record with each kind in the plan",
+        base(),
+        rule,
+        only=True,
+        reasons=[f"plan: {hit}" for hit in hits],
+        plan_record=result_record(each_kind),
+    )
+    expect_hit(
+        r,
+        "record question past a long text",
+        base(),
+        rule,
+        only=True,
+        reasons=["analysis: blocking question (must_decide): " + "x" * 200],
+        analysis_record=result_record([("must_decide", "x" * 300)]),
+    )
+    assumptions = result_record([("assumption", "Is the order free?"), ("assumption", "Is the name free?")])
+    expect_clean(r, "record of assumptions only", base(), [rule], analysis_record=assumptions, plan_record=assumptions)
+    expect_clean(
+        r,
+        "a record decides, whatever the prose holds",
+        base(),
+        [rule],
+        tail=plan_tail(questions=prose),
+        analysis=analysis_document(prose),
+    )
+    fronted = frontmatter("analysis", each_kind) + analysis_document(prose)
+    expect_hit(
+        r,
+        "frontmatter with each kind in the analysis, no record",
+        base(),
+        rule,
+        only=True,
+        reasons=[f"analysis: {hit}" for hit in hits],
+        analysis=fronted,
+        analysis_record=None,
+    )
+    proc, verdict = r.run(
+        "frontmatter with each kind in the plan, no record",
+        frontmatter("plan", each_kind) + plan_text(),
+        plan_record=None,
+    )
+    T.check(
+        "frontmatter with each kind in the plan, no record: the plan's questions are the hits",
+        reasons_of(verdict, rule) == [f"plan: {hit}" for hit in hits],
+        str(reasons_of(verdict, rule)),
+    )
+    expect_clean(
+        r,
+        "frontmatter of assumptions only, no record",
+        base(),
+        [rule],
+        analysis=frontmatter("analysis", [("assumption", "Is the order free?")]) + analysis_document(prose),
+        analysis_record=None,
+    )
+    for label, document, reason in (
+        ("no frontmatter", analysis_document(prose), "analysis: no result record and no frontmatter"),
+        ("an unclosed frontmatter", "---\nstatus: complete\n" + analysis_document(), "analysis: the frontmatter is not usable"),
+        ("a frontmatter that is a list", "---\n- a\n---\n" + analysis_document(), "analysis: the frontmatter is not usable"),
+        ("an empty frontmatter", "---\n---\n" + analysis_document(), "analysis: the frontmatter is not usable"),
         (
-            "a missing bullet",
-            assumed,
-            one_must,
-            [must, count_reason("analysis", (0, 0, 0, 1), (1, 0, 1))],
-        ),
-        (
-            "an extra bullet",
-            assumed + "- **Assumption:** Is the name free? → Yes.\n",
-            result_record([("assumption", "Is the order free?")]),
-            [count_reason("analysis", (0, 0, 0, 2), (0, 0, 1))],
-        ),
-        (
-            "a swapped kind",
-            "- **Recommended:** Which component owns it? → agents.\n" + assumed,
-            one_must,
-            [must, count_reason("analysis", (0, 1, 0, 1), (1, 0, 1))],
-        ),
-        (
-            "a Blocking bullet and no blocking object",
-            "- **Blocking:** Which component owns it?\n" + assumed,
-            result_record([("assumption", "Is the order free?")]),
-            [count_reason("analysis", (0, 0, 1, 1), (0, 0, 1))],
-        ),
-        (
-            "an indented blocking bullet",
-            assumed + "  - **Must decide:** Which component owns it?\n",
-            result_record([("assumption", "Is the order free?")]),
-            [count_reason("analysis", (1, 0, 0, 1), (0, 0, 1))],
-        ),
-        (
-            "an unknown marker",
-            assumed + "- **Question:** Which component owns it?\n",
-            result_record([("assumption", "Is the order free?")]),
-            [
-                "analysis: line 12 of '## Questions' is not an entry with a known marker",
-                count_reason("analysis", (0, 0, 0, 1, 1), (0, 0, 1)),
-            ],
-        ),
-        (
-            "no Questions section",
-            None,
-            one_must,
-            [must, "analysis: no '## Questions' section"],
+            "a question of an unknown kind",
+            frontmatter("analysis", [("assumption", "Is it?")]).replace("kind: assumption", "kind: blocking")
+            + analysis_document(),
+            "analysis: the frontmatter is not usable",
         ),
     ):
         expect_hit(
             r,
-            f"record against {label}",
+            f"{label}, no record",
             base(),
             rule,
             only=True,
-            reasons=reasons,
-            analysis=analysis_document(heading="## Remarks") if bullets is None else analysis_document(bullets),
-            analysis_record=record,
+            reasons=[reason],
+            analysis=document,
+            analysis_record=None,
         )
-    expect_hit(
-        r,
-        "record against a missing bullet in the plan",
-        base(),
-        rule,
-        only=True,
-        reasons=[must.replace("analysis", "plan", 1), count_reason("plan", (0, 0, 0, 1), (1, 0, 1))],
-        tail=plan_tail(questions=assumed),
-        plan_record=one_must,
-    )
+    expect_hit(r, "no --analysis", base(), rule, only=True, reasons=["no analysis given (--analysis)"], analysis=None)
     question = {"id": "q1", "kind": "assumption", "question": "Is the order free?"}
     for cause, record in (
         ("it is not strict JSON", '{"questions": ['),
@@ -2234,22 +2000,8 @@ def check_question_records(r: Runner) -> None:
             rule,
             only=True,
             reasons=[f"analysis: the result record is not usable: {cause}"],
-            analysis=analysis_document(assumed),
             analysis_record=record,
         )
-    expect_hit(
-        r,
-        "unusable record with a '# ' heading in Questions",
-        base(),
-        rule,
-        only=True,
-        reasons=[
-            "analysis: the result record is not usable: it is not a JSON object",
-            "analysis: line 13 of '## Questions' is a '# ' heading inside the section",
-        ],
-        analysis=analysis_document(assumed + "\n# Note\n"),
-        analysis_record="null",
-    )
 
 
 def check_acceptance_criteria(r: Runner) -> None:
@@ -2674,6 +2426,8 @@ def check_verdict_errors(sb: Sandbox, commits: dict) -> None:
         "--analysis",
         sb.write_plan("verdict errors analysis", analysis_document()),
     ]
+    for document in (good, args[-1]):
+        write_record(sb.repo / document, result_record([]))
     verdict = sb.repo / VERDICT
     outputs = verdict.parent
 
@@ -2816,6 +2570,8 @@ def envelope(band: str = "safe", confidence: int = None, triggers: list = None, 
 
 
 SAFE = envelope("safe", 95)
+# The frontmatter that opens an assessment saved from a frontmatter reply.
+ASSESSMENT_FRONTMATTER = '---\nstatus: complete\nartefact: assessment\nquestions: []\nreason: ""\n---\n'
 
 
 def assessment_text(
@@ -2886,7 +2642,7 @@ HOSTILE_PACKAGE = "evil`pkg @someone https://example.invalid/x"
 DECIDER_PLANS = {
     "clean": (plan_text(), issue_document(), analysis_document(), 0),
     "hit": (plan_text(footprint=base(files=["CLAUDE.md"])), issue_document(), analysis_document(), 1),
-    "blocking": (plan_text(), issue_document(), analysis_document("- **Blocking:** Which component owns it?\n"), 1),
+    "blocking": (plan_text(), issue_document(), analysis_document(), 1),
     "no footprint": (
         plan_text(section="", opener="Nothing here.", block="", closer="\n"),
         issue_document(),
@@ -2936,8 +2692,10 @@ DECIDER_PLANS = {
 }
 # The --components value Decider gives floor.py, and decision.py by default, for a plan; "docs" when not listed.
 DECIDER_COMPONENTS = {"two components": "docs,web"}
-# The result records Decider writes beside the analysis and the plan: (analysis's, plan's).
+# The result records Decider writes beside the analysis and the plan: (analysis's, plan's); records
+# without questions when not listed.
 DECIDER_RECORDS = {
+    "blocking": (result_record([("must_decide", "Which component owns it?")]), result_record([])),
     "recorded": (
         result_record([("must_decide", "Which component owns it?")]),
         result_record([("assumption", "Is the order free?")]),
@@ -3008,9 +2766,9 @@ class Decider:
             }
             if plan in DECIDER_SCREENS:
                 ctx["screen"] = self.sb.write_plan(f"decision {config} {plan} screen", DECIDER_SCREENS[plan])
-            if plan in DECIDER_RECORDS:
-                for document, record in zip(("analysis", "plan"), DECIDER_RECORDS[plan]):
-                    ctx[f"{document}_record"] = write_record(self.sb.repo / ctx[document], record)
+            records = DECIDER_RECORDS.get(plan, (result_record([]), result_record([])))
+            for document, record in zip(("analysis", "plan"), records):
+                ctx[f"{document}_record"] = write_record(self.sb.repo / ctx[document], record)
             proc = self.sb.exec(
                 [
                     "--plan",
@@ -3646,6 +3404,7 @@ def check_decision_judged(d: Decider) -> None:
     for label, content in (
         ("trailing space", assessment_text(fence="```json \t", close="``` ")),
         ("CRLF", assessment_text(eol="\r\n")),
+        ("after a frontmatter", ASSESSMENT_FRONTMATTER + assessment_text()),
     ):
         proc, record = d.run(f"judged {label}", assessment=content)
         expect_decision(f"judged {label}", (proc, record), "auto", "auto", "usable", "usable")
