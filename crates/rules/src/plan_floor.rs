@@ -7,15 +7,11 @@
 //! error is the floor's own wording, never the parser's. It reads nothing itself: extracting the
 //! bundle from git and writing the verdict belong to the caller.
 //!
-//! - [`footprint`]: the footprint parser and the `footprint` rule's reasons;
+//! - [`footprint`]: the footprint, read from the plan's frontmatter, and the `footprint` rule's
+//!   two reasons;
 //! - [`config`]: the floor's view of the config at the base, with the gate words;
 //! - [`rules`]: the rules that read the footprint, with the dependency screen;
 //! - [`documents`]: the three document rules.
-//!
-//! A footprint that is not strict JSON is reported from [`crate::json`]'s structured error, the
-//! same reason `floor.py` computes from the decoder's position, its own hooks and its own scan
-//! for the first container nested deeper than [`crate::json::MAX_DEPTH`], before which alone it
-//! decodes, so both report the first error in the text.
 
 pub mod config;
 pub mod documents;
@@ -320,7 +316,7 @@ pub(crate) struct Evaluation {
     pub rules: Vec<RuleResult>,
     /// The rules not evaluated, in [`RULES`] order.
     pub not_evaluated: Vec<String>,
-    /// The footprint, when it parses.
+    /// The footprint, when the plan's frontmatter holds one.
     pub footprint: Option<footprint::Footprint>,
 }
 
@@ -353,7 +349,7 @@ pub(crate) fn evaluate(bundle: &Bundle) -> Result<Evaluation, Unusable> {
     let subjects = bundle.subjects.decode();
     let subjects: Vec<&str> = subjects.iter().map(String::as_str).collect();
 
-    let (mut results, footprint) = match footprint::parse(plan) {
+    let (mut results, footprint) = match footprint::read(plan) {
         Err(error) => (
             vec![rule("footprint", vec![error.message().to_owned()])],
             None,

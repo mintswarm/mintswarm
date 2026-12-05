@@ -1,3 +1,45 @@
+---
+status: "complete"
+artefact: "plan"
+questions: []
+reason: ""
+footprint:
+  files:
+    - ".mintswarm/dogfood/github/common.sh"
+    - ".mintswarm/dogfood/github/mint-token.sh"
+    - ".mintswarm/dogfood/github/create-app.html"
+    - ".mintswarm/dogfood/github/store-credentials.sh"
+    - ".mintswarm/dogfood/github/bot-identity.sh"
+    - ".mintswarm/dogfood/github/push.sh"
+    - ".mintswarm/dogfood/github/bot-gh.sh"
+    - ".mintswarm/dogfood/github/request-review.py"
+    - ".mintswarm/config.yaml"
+    - ".mintswarm/dogfood/github/selftest.sh"
+    - ".mintswarm/dogfood/github/README.md"
+  new_files:
+    - ".mintswarm/dogfood/github/common.sh"
+    - ".mintswarm/dogfood/github/mint-token.sh"
+    - ".mintswarm/dogfood/github/create-app.html"
+    - ".mintswarm/dogfood/github/store-credentials.sh"
+    - ".mintswarm/dogfood/github/bot-identity.sh"
+    - ".mintswarm/dogfood/github/push.sh"
+    - ".mintswarm/dogfood/github/bot-gh.sh"
+    - ".mintswarm/dogfood/github/request-review.py"
+    - ".mintswarm/dogfood/github/selftest.sh"
+    - ".mintswarm/dogfood/github/README.md"
+  estimated_lines: 1504
+  production_lines: 1504
+  new_dependencies: []
+  external_steps:
+    - "Before implement, the maintainer installs the bot identity include (bot-identity.gitconfig and the includeIf onbranch:mintswarm/ entry)."
+    - "The maintainer checks security -i once against the real Keychain with a dummy item; the result decides how store-credentials.sh passes the key."
+  gate_changes: []
+  overridden_assumptions: []
+size:
+  value: "2XL"
+  reasons:
+    - "Historic plan, sized at its lines floor."
+---
 # Plan: Bot identity tooling for the dogfooding session
 
 Fixture modelled on the plan of #14 (component `agents`), for selftest.py.
@@ -18,44 +60,3 @@ Derived from the approved plan of #14, merged as f6b3313, component `agents`. `f
 8. **Offline self-test** — files: `.mintswarm/dogfood/github/selftest.sh` (new).
 9. **README** — files: `.mintswarm/dogfood/github/README.md` (new).
 
-## Footprint
-
-```json
-{
-  "footprint": {
-    "files": [
-      ".mintswarm/dogfood/github/common.sh",
-      ".mintswarm/dogfood/github/mint-token.sh",
-      ".mintswarm/dogfood/github/create-app.html",
-      ".mintswarm/dogfood/github/store-credentials.sh",
-      ".mintswarm/dogfood/github/bot-identity.sh",
-      ".mintswarm/dogfood/github/push.sh",
-      ".mintswarm/dogfood/github/bot-gh.sh",
-      ".mintswarm/dogfood/github/request-review.py",
-      ".mintswarm/config.yaml",
-      ".mintswarm/dogfood/github/selftest.sh",
-      ".mintswarm/dogfood/github/README.md"
-    ],
-    "new_files": [
-      ".mintswarm/dogfood/github/common.sh",
-      ".mintswarm/dogfood/github/mint-token.sh",
-      ".mintswarm/dogfood/github/create-app.html",
-      ".mintswarm/dogfood/github/store-credentials.sh",
-      ".mintswarm/dogfood/github/bot-identity.sh",
-      ".mintswarm/dogfood/github/push.sh",
-      ".mintswarm/dogfood/github/bot-gh.sh",
-      ".mintswarm/dogfood/github/request-review.py",
-      ".mintswarm/dogfood/github/selftest.sh",
-      ".mintswarm/dogfood/github/README.md"
-    ],
-    "estimated_lines": 1504,
-    "new_dependencies": [],
-    "external_steps": [
-      "Before implement, the maintainer installs the bot identity include (bot-identity.gitconfig and the includeIf onbranch:mintswarm/ entry).",
-      "The maintainer checks security -i once against the real Keychain with a dummy item; the result decides how store-credentials.sh passes the key."
-    ],
-    "gate_changes": [],
-    "overridden_assumptions": []
-  }
-}
-```

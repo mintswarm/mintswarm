@@ -17,7 +17,7 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 
-/// A plan with one assumption.
+/// A plan with one assumption, a footprint and a size.
 const PLAN: &str = "---
 status: complete
 artefact: plan
@@ -32,6 +32,18 @@ questions:
     recommendation:
       choice: [yes]
       reason: Savers write none.
+footprint:
+  files: [crates/rules/src/frontmatter.rs, crates/rules/src/lib.rs]
+  new_files: [crates/rules/src/frontmatter.rs]
+  estimated_lines: 300
+  production_lines: 180
+  new_dependencies: []
+  external_steps: []
+  gate_changes: []
+  overridden_assumptions: []
+size:
+  value: M
+  reasons: [One reader and its tests.]
 ---
 # Plan
 
@@ -104,6 +116,32 @@ fn show_prints_the_frontmatter_as_json() {
 }
 
 #[test]
+fn show_prints_a_plans_footprint_and_size() {
+    let dir = Dir::new();
+    dir.write("plan.md", PLAN.as_bytes());
+    let output = dir.run(&["show", "plan.md"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let shown: Value = serde_json::from_str(&stdout(&output)).expect("stdout is JSON");
+    assert_eq!(
+        shown["footprint"]["files"],
+        serde_json::json!(["crates/rules/src/frontmatter.rs", "crates/rules/src/lib.rs"])
+    );
+    assert_eq!(shown["footprint"]["production_lines"], 180);
+    assert_eq!(shown["size"]["value"], "M");
+}
+
+#[test]
+fn show_refuses_a_complete_plan_without_a_footprint() {
+    let dir = Dir::new();
+    dir.write(
+        "plan.md",
+        b"---\nstatus: complete\nartefact: plan\nreason: ''\n\
+          size: { value: S, reasons: [One file.] }\n---\n# Plan\n",
+    );
+    assert_refused(&dir.run(&["show", "plan.md"]), "no footprint");
+}
+
+#[test]
 fn an_invalid_document_prints_nothing_and_exits_2() {
     let cases: [(&str, &[u8]); 8] = [
         ("no block", b"# Plan\n"),
@@ -160,7 +198,11 @@ fn an_unknown_key_is_refused() {
 
 /// A plan with `related` set to `list`, a YAML flow or block value.
 fn related_plan(list: &str) -> String {
-    format!("---\nstatus: complete\nartefact: plan\nreason: ''\nrelated: {list}\n---\n# Plan\n")
+    format!(
+        "---\nstatus: complete\nartefact: plan\nreason: ''\nrelated: {list}\n\
+         footprint: {{ files: [a.rs], estimated_lines: 1, production_lines: 1 }}\n\
+         size: {{ value: XS, reasons: [One line.] }}\n---\n# Plan\n"
+    )
 }
 
 #[test]

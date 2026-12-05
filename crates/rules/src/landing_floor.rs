@@ -16,7 +16,7 @@
 //! - [`policy`]: the plan approval, the coverage of an approved footprint and the require-human
 //!   and protected rules.
 //!
-//! The footprint parser, the glob matching and the config checks are the plan floor's
+//! The footprint reader, the glob matching and the config checks are the plan floor's
 //! ([`crate::plan_floor`]), never copied.
 
 pub mod comments;
@@ -626,7 +626,7 @@ pub fn floor(bundle: &Bundle) -> Result<Floor, Unusable> {
     check_diff(bundle, &view.non_production)?;
 
     let factor = rules::Factor::of(&config);
-    let (mut results, parsed, evidence) = match footprint::parse(plan) {
+    let (mut results, parsed, evidence) = match footprint::read(plan) {
         Err(error) => (
             vec![rule("footprint", vec![error.message().to_owned()])],
             None,

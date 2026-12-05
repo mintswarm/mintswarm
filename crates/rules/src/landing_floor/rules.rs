@@ -207,7 +207,7 @@ fn evidence(
                 production.saturating_add(count.saturating_sub(comment_lines(entry, bundle)));
         }
     }
-    let limit = factor.limit(footprint.estimated_lines);
+    let limit = factor.limit(u64::from(footprint.estimated_lines));
     if total > limit {
         evidence.push(format!(
             "the diff counts {total} lines, over the limit of {limit} \
@@ -216,7 +216,7 @@ fn evidence(
             factor.text()
         ));
     }
-    let limit = factor.limit(footprint.production_lines);
+    let limit = factor.limit(u64::from(footprint.production_lines));
     // With production_lines equal to estimated_lines the total check covers it.
     if footprint.production_lines < footprint.estimated_lines && production > limit {
         evidence.push(format!(

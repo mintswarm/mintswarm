@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{BaseRef, Verdict as RuleVerdict};
 use mintswarm_rules::exit::{self, Outcome};
+use mintswarm_rules::frontmatter;
 use mintswarm_rules::plan_floor::{self, Bundle, Item, Subjects, footprint};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The config's source path in the capture: the in-tree definitions directory's `config.yaml`.
 fn config_path() -> String {
@@ -187,7 +188,7 @@ fn malformed_footprints_have_the_footprint_rule() {
             continue;
         }
         let plan = std::str::from_utf8(&run.bundle.plan.bytes).expect("a UTF-8 plan");
-        footprint::parse(plan).expect_err(&run.name);
+        footprint::read(plan).expect_err(&run.name);
         let floor = plan_floor::floor(&run.bundle).expect(&run.name);
         let first = &floor.record().rules[0];
         assert_eq!(
@@ -220,27 +221,38 @@ fn given<'r>(runs: &'r [Run], names: &[&str]) -> Vec<&'r Run> {
         .collect()
 }
 
-/// `bundle` with its plan's footprint replaced by one that declares only `docs/guide.md`, with
-/// `estimated_lines` and `production_lines`.
-fn with_lines(bundle: &Bundle, estimated: u64, production: u64) -> Bundle {
+/// `bundle` with its plan's frontmatter `footprint` replaced by `footprint`, the frontmatter
+/// written back as one JSON line, which YAML reads as written.
+fn with_footprint(bundle: &Bundle, footprint: Value) -> Bundle {
     let text = String::from_utf8(bundle.plan.bytes.clone()).expect("a UTF-8 plan");
-    let (head, rest) = text.split_once("```json\n").expect("a footprint block");
-    let (_, tail) = rest
-        .split_once("\n```\n")
-        .expect("a closed footprint block");
-    let footprint = format!(
-        "{{\n  \"footprint\": {{\n    \"files\": [\"docs/guide.md\"],\n    \"new_files\": [],\n    \
-         \"estimated_lines\": {estimated},\n    \"production_lines\": {production},\n    \
-         \"new_dependencies\": [],\n    \"external_steps\": [],\n    \"gate_changes\": [],\n    \
-         \"overridden_assumptions\": []\n  }}\n}}"
-    );
+    let (block, body) = frontmatter::split(&text).expect("a frontmatter block");
+    let mut value = mintswarm_config::parse_yaml(block).expect("the frontmatter is YAML");
+    value["footprint"] = footprint;
     Bundle {
         plan: Item::new(
             &bundle.plan.path,
-            format!("{head}```json\n{footprint}\n```\n{tail}").into_bytes(),
+            format!("---\n{value}\n---\n{body}").into_bytes(),
         ),
         ..bundle.clone()
     }
+}
+
+/// `bundle` with its plan's footprint replaced by one that declares only `docs/guide.md`, with
+/// `estimated_lines` and `production_lines`.
+fn with_lines(bundle: &Bundle, estimated: u64, production: u64) -> Bundle {
+    with_footprint(
+        bundle,
+        json!({
+            "files": ["docs/guide.md"],
+            "new_files": [],
+            "estimated_lines": estimated,
+            "production_lines": production,
+            "new_dependencies": [],
+            "external_steps": [],
+            "gate_changes": [],
+            "overridden_assumptions": []
+        }),
+    )
 }
 
 #[test]
@@ -460,25 +472,19 @@ fn a_mismatched_binding_is_unusable() {
 
 /// `bundle` with its plan's footprint replaced by one that declares only `files`.
 fn declaring(bundle: &Bundle, files: &[&str]) -> Bundle {
-    let text = String::from_utf8(bundle.plan.bytes.clone()).expect("a UTF-8 plan");
-    let (head, rest) = text.split_once("```json\n").expect("a footprint block");
-    let (_, tail) = rest
-        .split_once("\n```\n")
-        .expect("a closed footprint block");
-    let files = serde_json::to_string(files).expect("the files as JSON");
-    let footprint = format!(
-        "{{\n  \"footprint\": {{\n    \"files\": {files},\n    \"new_files\": [],\n    \
-         \"estimated_lines\": 10,\n    \"production_lines\": 10,\n    \
-         \"new_dependencies\": [],\n    \"external_steps\": [],\n    \"gate_changes\": [],\n    \
-         \"overridden_assumptions\": []\n  }}\n}}"
-    );
-    Bundle {
-        plan: Item::new(
-            &bundle.plan.path,
-            format!("{head}```json\n{footprint}\n```\n{tail}").into_bytes(),
-        ),
-        ..bundle.clone()
-    }
+    with_footprint(
+        bundle,
+        json!({
+            "files": files,
+            "new_files": [],
+            "estimated_lines": 10,
+            "production_lines": 10,
+            "new_dependencies": [],
+            "external_steps": [],
+            "gate_changes": [],
+            "overridden_assumptions": []
+        }),
+    )
 }
 
 /// The `gate-changes` reasons on `bundle` that name the config as the gate definitions.

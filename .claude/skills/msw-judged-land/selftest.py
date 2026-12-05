@@ -39,8 +39,9 @@ temporary MINTSWARM_JOURNAL seeded with real `stage_run_started` and `confidence
 then reads each line's eventName and attribute keys; `root` and `append --issue`, which read the
 tracker, stay logged only. `file-children.py` reads the frontmatter through that binary's
 `tool frontmatter show`; without MSW_IMPL=rust, the fake runner answers it from a JSON file, and a
-fake `frontmatter show` answers the band and decomposition-precondition cases from the document's
-JSON frontmatter, refusing one without an envelope on a complete reply or with an unknown band.
+fake `frontmatter show` answers the band, decomposition-precondition and plan-precondition cases from
+the document's JSON frontmatter, refusing one without an envelope on a complete assessment or landing,
+with an unknown band, or a complete plan without a footprint.
 
 Prints one `ok` or `FAIL` line per check, and exits 1 when any check fails.
 """
@@ -258,14 +259,25 @@ def test_landing(tmp: Path):
     expect("landing usage", ["landing", "--record"], "usage")
 
 
-def plan_text() -> str:
-    footprint = {"footprint": {"files": ["crates/runner/src/lib.rs"], "new_files": []}}
-    head = '---\nstatus: complete\nartefact: plan\nquestions: []\nreason: ""\n---\n'
-    return f"{head}# Plan: x\n\n## Footprint\n\n```json\n{json.dumps(footprint)}\n```\n"
+def plan_text(files=("crates/runner/src/lib.rs",), questions=()) -> str:
+    """A plan whose frontmatter, written as one JSON object, which is YAML, holds its questions, a footprint of
+    `files` and a size."""
+    footprint = {"files": list(files), "new_files": [], "estimated_lines": 1, "production_lines": 1}
+    frontmatter = {
+        "status": "needs_input" if questions else "complete",
+        "artefact": "plan",
+        "questions": list(questions),
+        "reason": "",
+        "footprint": footprint,
+        "size": {"value": "XS", "reasons": ["A generated case."]},
+    }
+    return f"---\n{json.dumps(frontmatter)}\n---\n# Plan: x\n"
 
 
 def test_plan(tmp: Path):
     import hashlib
+
+    binary = show_binary(tmp)
 
     question = "Which store keeps the keys?"
     long_ = "Which store keeps the keys " + "and which of the rotation schedules applies to each of them " * 4 + "?"
@@ -303,7 +315,15 @@ def test_plan(tmp: Path):
         }
         argv = ["plan", "--record", write(tmp, "decision.json", rec), "--plan", plan, "--analysis", analysis]
         argv += ["--base", base, "--qa", write(tmp, "qa.json", [list(comments)]), "--keeper", keeper]
-        expect(f"plan {name}", argv + ["--bee", bee, "--cutover", cutover], refusal)
+        saved = os.environ.get("MSW_RUST_BIN")
+        os.environ["MSW_RUST_BIN"] = binary
+        try:
+            expect(f"plan {name}", argv + ["--bee", bee, "--cutover", cutover], refusal)
+        finally:
+            if saved is None:
+                os.environ.pop("MSW_RUST_BIN")
+            else:
+                os.environ["MSW_RUST_BIN"] = saved
 
     def qa(author, body, created="2026-12-02T10:00:00Z"):
         return {"user": {"login": author}, "body": body, "created_at": created}
@@ -378,23 +398,17 @@ def test_plan(tmp: Path):
         reasons={"blocking-questions": ["plan: blocking question (recommended): Which store keeps the keys?"]},
         comments=[qa(keeper, record)],
     )
-    if os.environ.get("MSW_RUST_BIN"):
-        fronted = (
-            plan_text()
-            .replace(
-                "questions: []\n",
-                "questions:\n  - {id: q1, kind: must_decide, question: " + question + ", why: x, shape: open}\n",
-            )
-            .replace("status: complete", "status: needs_input")
-        )
-        case(
-            "without a record the question comes from the frontmatter",
-            hits=blocking,
-            text=fronted,
-            reasons=asked,
-            comments=[qa(keeper, record)],
-            records=None,
-        )
+    fronted = plan_text(
+        questions=[{"id": "q1", "kind": "must_decide", "question": question, "why": "x", "shape": "open"}]
+    )
+    case(
+        "without a record the question comes from the frontmatter",
+        hits=blocking,
+        text=fronted,
+        reasons=asked,
+        comments=[qa(keeper, record)],
+        records=None,
+    )
     unusable = {"blocking-questions": ["plan: the frontmatter is not usable"]}
     case(
         "an unusable frontmatter reason refuses",
@@ -406,8 +420,9 @@ def test_plan(tmp: Path):
     case("another plan's digest refuses", "digest-mismatch", sha="0" * 64)
     case("another base refuses", "base-mismatch", base="c" * 40)
     case("confidence 79 refuses", "low-confidence", confidence=79)
-    protected_plan = plan_text().replace("crates/runner/src/lib.rs", ".claude/skills/msw-land/land.sh")
-    case("a protected footprint file refuses", "protected-path", text=protected_plan)
+    case("a protected footprint file refuses", "protected-path", text=plan_text([".claude/skills/msw-land/land.sh"]))
+    no_footprint = plan_text().replace('"footprint"', '"unused"')
+    case("a plan the tool refuses", "unreadable-input", text=no_footprint)
 
 
 def test_approval(tmp: Path):
@@ -484,7 +499,8 @@ def test_approval(tmp: Path):
 
 FAKE_SHOW = r"""#!/usr/bin/env bash
 # tool frontmatter show PATH: the document's frontmatter, written as one JSON object, refused (exit 2)
-# when it is not one, when a complete reply has no envelope, or when the envelope's band is unknown.
+# when it is not one, when a complete assessment or landing has no envelope, when the envelope's band is
+# unknown, or when a complete plan has no footprint.
 exec python3 -I -c '
 import json, sys
 lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
@@ -495,7 +511,12 @@ try:
 except ValueError:
     sys.exit(2)
 envelope = shown.get("envelope") if isinstance(shown, dict) else None
-if not isinstance(shown, dict) or (shown.get("status") == "complete" and envelope is None):
+if not isinstance(shown, dict):
+    sys.exit(2)
+complete = shown.get("status") == "complete"
+if complete and shown.get("artefact") in ("assessment", "landing") and envelope is None:
+    sys.exit(2)
+if complete and shown.get("artefact") == "plan" and not isinstance(shown.get("footprint"), dict):
     sys.exit(2)
 bands = ("blocked", "uncertain", "needs-review", "likely-safe", "safe")
 if envelope is not None and envelope.get("band") not in bands:
@@ -1553,7 +1574,9 @@ def test_judged_plan_facts(tmp: Path):
     repo, _, stub, assessment = plan_job(tmp)
     script = repo / ".claude" / "skills" / "msw-judged-plan" / "judged-plan.sh"
     for fail, name in (("0", "records the delegated decision at the record's created_at"), ("1", "a failed call")):
-        done, log = stub_run(f'bash "{script}" 1 x "{assessment}"', stub, tmp, MSW_STUB_FACT_FAIL=fail)
+        done, log = stub_run(
+            f'bash "{script}" 1 x "{assessment}"', stub, tmp, MSW_STUB_FACT_FAIL=fail, MSW_RUST_BIN=show_binary(tmp)
+        )
         want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "plan_approval", "--stage", "plan"]
         want += ["--url", "https://example.invalid/record", "--time", "2026-12-03T11:00:00Z"]
         want += ["--actor-kind", "delegated", "--actor", "keeper", "--verdict", "approved"]

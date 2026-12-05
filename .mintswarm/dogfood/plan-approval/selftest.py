@@ -65,20 +65,21 @@ Checks:
   component, both in domain; with two components a path in either is clean
   on `component-scope` and a path outside both is a hit naming both, and
   `agents` among two components is one `require-human-components` reason;
-- footprint unusable: missing, misplaced, malformed and badly shaped
-  footprints, and each bad path form, are `footprint` hits with the
-  footprint rules not evaluated and the document rules evaluated; each
-  footprint that is not strict JSON (invalid, a trailing comma, reported at
-  the comma, a duplicate key, NaN, extra data, a control character, a
-  double comma, nesting deeper than 512, a syntax error before such
-  nesting, which is the one reported, one after it, where the nesting is
-  reported, a number right before the deep container, a syntax error at
-  it, a `\\u` escape with a non-hex digit, at its `u`, an integer
-  outside u64 and one of 5000 digits) has its exact reason;
+- footprint unusable: a plan without frontmatter, with an unclosed one or
+  another kind's, a failed plan without a footprint or with a bad path in
+  it, a complete or needs_input plan without a footprint or a size, a bad
+  size, and footprints the domain reader refuses (an unknown key, a line
+  count that is `true`, negative, past u32 or missing, a repeated value, a
+  new file outside `files`, an empty `files`, an unknown dependency key and
+  each bad path form) are `footprint` hits with their fixed reason, the
+  plan's frontmatter not usable or holding no footprint, the footprint
+  rules not evaluated and the document rules evaluated; a failed plan with
+  a valid footprint is clean on every rule;
 - base ref: with a worktree config and a HEAD commit that drop a
   require_human path, `--base` at the earlier commit still gives the hit;
-- historic fixtures: fixtures/plan-{9,12,14,19,20,10}.md, with a
-  Verification table and Questions appended, against the real config give
+- historic fixtures: fixtures/plan-{9,12,14,19,20,10}.md, their footprint
+  and size in the frontmatter, with a Verification table and Questions
+  appended, against the real config give
   the expected 16 results and reasons, plan-10.md a `require-human-paths`
   hit naming AGENTS.md; at `nodocs`, plan-20.md and plan-10.md are also
   `first-of-kind` hits;
@@ -114,7 +115,7 @@ Checks:
   names production_lines when they are below estimated_lines or a file is
   non-production, and lines when they equal estimated_lines without one;
   production_lines above estimated_lines, negative or `true` is a
-  `footprint` hit;
+  `footprint` hit, the plan's frontmatter not usable;
 - dependency screen, with records shaped as dependencies/screen.py writes
   them: no packages with no record or with an empty one, and a package
   screened without a disqualifier but with alarming evidence (a large size,
@@ -293,24 +294,21 @@ Checks:
   (`exit code N` or `no exit code`, as the runner words it), with no git
   error output after it;
 - sizes, of size.py: the lines floor at every boundary of design §5's
-  bands; in `plan` mode, a plan judged S with production_lines 300 prints
-  `size: L` and the raised-size line, one judged XL or L only its size, a
-  seven-key footprint's estimated_lines raises the same, and a missing or
-  malformed `## Size` (no section, two, one only inside a fence, the wrong
-  position, `size: l`, `Size: L`, `size: XXL`, trailing text, a leading
-  space, no or four reasons, an empty bullet, prose, a continuation line,
-  a nested bullet, a fence) prints the lines floor and the no-usable-size
-  line; blank lines between reasons, CRLF, one or three reasons, trailing
-  spaces and tabs on the heading, size line and reasons, and a section
-  ended right by the next heading are usable; in `analysis` mode the size
+  bands; in `plan` mode, a plan whose frontmatter size is S with
+  production_lines 300 prints `size: L` and the raised-size line, one
+  judged XL or L only its size, one measured by production_lines below
+  estimated_lines its own size, every size name prints, and a `## Size` in
+  the prose is ignored; in `analysis` mode the size
   is the frontmatter's, every size name prints, a `## Size` in the prose is
   ignored, and a frontmatter without `size`, with a lower-case or unknown
   value, no, four or a blank reason, a CRLF document, a prose-only
   `## Size` with no frontmatter, a plan given as an analysis and a failed
   analysis without `size` exit 1 with one line; bad arguments, an unknown
-  mode, a missing or non-UTF-8 file in either mode, an unusable footprint
-  and a json fence in a plan's Size exit 2 with nothing on stdout; and the clean base with a
-  `## Size` section after the footprint is clean on every floor rule;
+  mode, a missing or non-UTF-8 file in either mode, and in `plan` mode a
+  plan without frontmatter or with only a prose `## Size`, without a size
+  or a footprint (failed too), with a lower-case or unknown size or four
+  reasons, and an analysis exit 2 with nothing on stdout; and the clean
+  base sized 4XL in its frontmatter is clean on every floor rule;
 - standard library: every import of floor.py, decision.py, size.py and
   selftest.py is in the standard library.
 - source: floor.py's source has no `{exc}`, `{exc!`, `exc.msg`,
@@ -498,6 +496,7 @@ CLEAN_BASE = {
     "files": ["CONTRIBUTING.md", "docs/architecture/repository-layout.md"],
     "new_files": [],
     "estimated_lines": 6,
+    "production_lines": 6,
     "new_dependencies": [],
     "external_steps": [],
     "gate_changes": [],
@@ -707,8 +706,31 @@ def as_json(config: dict) -> bytes:
 # --- plans ----------------------------------------------------------------
 
 
-def footprint_block(footprint: dict) -> str:
-    return json.dumps({"footprint": footprint}, indent=2)
+# The size a generated plan's frontmatter holds unless a case says otherwise.
+PLAN_SIZE = {"value": "XS", "reasons": ["A generated case."]}
+OMIT = object()  # plan_frontmatter: leave the key out
+
+
+def plan_frontmatter(
+    footprint=None, size=None, questions: list = (), status: str = "complete", kind: str = "plan", extra: str = ""
+) -> str:
+    """The frontmatter that opens a generated plan: its header, with one question per (kind, question) pair, then
+    `footprint` (the clean base when None) and `size` (PLAN_SIZE when None), each as one JSON line, which YAML reads
+    as written, or left out when OMIT; `extra` is YAML lines added after them."""
+    if status == "complete" and any(k != "assumption" for k, _ in questions):
+        status = "needs_input"
+    reason = "An input is missing." if status == "failed" else ""
+    lines = ["---", f"status: {status}", f"artefact: {kind}", "questions:" if questions else "questions: []"]
+    for i, (k, question) in enumerate(questions, 1):
+        lines += [f"  - id: q{i}", f"    kind: {k}", f"    question: {json.dumps(question)}"]
+        lines += ["    why: A generated case.", "    shape: yes_no"]
+        if k != "must_decide":
+            lines += ["    recommendation: {choice: [yes], reason: A generated case.}"]
+    lines.append(f"reason: {json.dumps(reason)}")
+    for key, value, default in (("footprint", footprint, CLEAN_BASE), ("size", size, PLAN_SIZE)):
+        if value is not OMIT:
+            lines.append(f"{key}: {json.dumps(default if value is None else value, ensure_ascii=False)}")
+    return "\n".join(lines) + "\n" + extra + "---\n"
 
 
 def plan_tail(rows: list = None, questions: str = "", extra: str = "") -> str:
@@ -722,24 +744,24 @@ def plan_tail(rows: list = None, questions: str = "", extra: str = "") -> str:
 
 
 def plan_text(
-    block: str = None,
-    footprint: dict = None,
-    approach: str = "",
-    between: str = "",
-    section: str = "## Footprint\n\n",
-    opener: str = "```json",
-    closer: str = "```\n",
+    footprint=None,
+    size=None,
+    questions: list = (),
+    status: str = "complete",
+    frontmatter: str = None,
     after: str = "",
     tail: str = None,
     tldr: str = "",
 ) -> str:
-    if block is None:
-        block = footprint_block(footprint if footprint is not None else CLEAN_BASE)
+    """A generated plan: plan_frontmatter's, or `frontmatter` as given, then the prose, with `after` after its
+    Steps."""
+    if frontmatter is None:
+        frontmatter = plan_frontmatter(footprint, size, questions, status)
     return (
-        "# Plan: selftest case\n\nGenerated by selftest.py.\n\n"
-        f"{tldr}## Approach\n\nA generated case.\n{approach}\n"
-        "## Steps\n\n1. **Change** — files: as declared.\n\n"
-        f"{between}{section}{opener}\n{block}\n{closer}{after}"
+        f"{frontmatter}# Plan: selftest case\n\nGenerated by selftest.py.\n\n"
+        f"{tldr}## Approach\n\nA generated case.\n\n"
+        "## Steps\n\n1. **Change** — files: as declared.\n"
+        f"{after}"
         f"{plan_tail() if tail is None else tail}"
     )
 
@@ -822,15 +844,12 @@ def historic(fixture: str) -> bytes:
 
 
 def base(**changes) -> dict:
+    """The clean base with changes; its production_lines follow a changed estimated_lines unless changes set them."""
     footprint = copy.deepcopy(CLEAN_BASE)
+    if "estimated_lines" in changes and "production_lines" not in changes:
+        footprint["production_lines"] = changes["estimated_lines"]
     footprint.update(changes)
     return footprint
-
-
-def replaced(text: str, old: str, new: str) -> str:
-    if old not in text:
-        raise RuntimeError(f"selftest bug: {old!r} not in the generated block")
-    return text.replace(old, new, 1)
 
 
 # --- verdict checks -------------------------------------------------------
@@ -1263,14 +1282,8 @@ def check_single_rules(r: Runner, limits: dict) -> None:
 
 
 def eight_keys(production_lines: int, **changes) -> dict:
-    """A footprint from the clean base with production_lines right after estimated_lines."""
-    footprint = base(**changes)
-    result = {}
-    for key, value in footprint.items():
-        result[key] = value
-        if key == "estimated_lines":
-            result["production_lines"] = production_lines
-    return result
+    """A footprint from the clean base with these production_lines."""
+    return base(production_lines=production_lines, **changes)
 
 
 def check_production_lines(r: Runner, limits: dict) -> None:
@@ -1313,7 +1326,7 @@ def check_production_lines(r: Runner, limits: dict) -> None:
             f"production_lines {label}: footprint hit",
             proc.returncode == 1
             and results_of(verdict).get("footprint") == "hit"
-            and any("production_lines" in x for x in reasons_of(verdict, "footprint")),
+            and reasons_of(verdict, "footprint") == [NOT_USABLE],
             proc.stdout,
         )
 
@@ -1545,7 +1558,7 @@ def check_dependency_screen(r: Runner, sb: Sandbox, commits: dict) -> None:
 
     proc, verdict = r.run(
         "a footprint hit with a screen record",
-        plan_text(section="", opener="Nothing here.", block="", closer="\n"),
+        plan_text(footprint=OMIT, status="failed"),
         screen=screen_record([screened_package("pkg", disqualifiers=["advisory"])]),
     )
     T.check(
@@ -1644,60 +1657,47 @@ def check_component_limits(r: Runner, limits: dict) -> None:
         )
 
 
+# The footprint rule's two fixed reasons, as floor.py and rules::plan_floor::footprint word them.
+NOT_USABLE = "the plan's frontmatter is not usable"
+NO_FOOTPRINT = "the plan's frontmatter holds no footprint"
+
+
 def unusable_footprints() -> list:
-    block = footprint_block(CLEAN_BASE)
-    second = "\n```json\n{}\n```\n"
+    """(name, plan, reason) of plans with no usable footprint."""
     cases = [
-        ("no footprint section", plan_text(section="", opener="Nothing here.", block="", closer="\n")),
-        ("two footprint sections", plan_text(after="\n## Footprint\n\nAgain.\n")),
-        ("footprint after notes", plan_text(between="## Notes\n\nA note.\n\n")),
-        ("prose in the section", plan_text(section="## Footprint\n\nSome prose.\n\n")),
-        ("no closing fence", plan_text(closer="")),
-        ("second json fence", plan_text(approach=second)),
-        ("opener with trailing text", plan_text(opener="```json footprint")),
-        ("text after the block", plan_text(after="\nTrailing prose.\n")),
-        ("invalid json", plan_text(block="{ not json")),
+        ("no frontmatter", plan_text(frontmatter=""), NOT_USABLE),
+        ("an unclosed frontmatter", plan_text(frontmatter="---\nstatus: complete\n"), NOT_USABLE),
+        ("another kind", plan_text(frontmatter=plan_frontmatter(kind="design", footprint=OMIT, size=OMIT)), NOT_USABLE),
+        ("a failed plan with no footprint", plan_text(footprint=OMIT, status="failed"), NO_FOOTPRINT),
         (
-            "trailing comma",
-            plan_text(block=replaced(block, '"overridden_assumptions": []', '"overridden_assumptions": [],')),
+            "a failed plan with a bad path",
+            plan_text(footprint=base(files=["/abs.md"]), status="failed"),
+            NOT_USABLE,
         ),
+        ("a complete plan with no footprint", plan_text(footprint=OMIT), NOT_USABLE),
+        ("a complete plan with no size", plan_text(size=OMIT), NOT_USABLE),
+        ("a needs_input plan with no footprint", plan_text(footprint=OMIT, status="needs_input"), NOT_USABLE),
+        ("a size of four reasons", plan_text(size={"value": "XS", "reasons": ["a", "b", "c", "d"]}), NOT_USABLE),
+        ("a lower-case size", plan_text(size={"value": "xs", "reasons": ["a"]}), NOT_USABLE),
+        ("extra key", plan_text(footprint=base(notes=[])), NOT_USABLE),
+        ("estimated_lines true", plan_text(footprint=base(estimated_lines=True)), NOT_USABLE),
+        ("estimated_lines -1", plan_text(footprint=base(estimated_lines=-1)), NOT_USABLE),
+        ("integer out of range", plan_text(footprint=base(estimated_lines=10**25)), NOT_USABLE),
         (
-            "duplicate key",
-            plan_text(
-                block=replaced(block, '"estimated_lines": 6,', '"estimated_lines": 6,\n    "estimated_lines": 6,')
-            ),
+            "missing production_lines",
+            plan_text(footprint={k: v for k, v in CLEAN_BASE.items() if k != "production_lines"}),
+            NOT_USABLE,
         ),
-        ("NaN", plan_text(block=replaced(block, '"estimated_lines": 6', '"estimated_lines": NaN'))),
-        ("extra data", plan_text(block=block + "\n[]")),
-        ("control character", plan_text(block=replaced(block, '"files"', '"fi\tles"'))),
-        ("double comma", plan_text(block=replaced(block, '"external_steps": []', '"external_steps": ["x",,]'))),
-        ("nested too deep", plan_text(block=replaced(block, '"external_steps": []', f'"external_steps": {DEEP}'))),
-        ("fault before deep nesting", plan_text(block=replaced(block, '"external_steps": []', BEFORE_DEEP))),
-        ("fault after deep nesting", plan_text(block=replaced(block, '"external_steps": []', AFTER_DEEP))),
-        ("number before deep nesting", plan_text(block=replaced(block, '"external_steps": []', DIGIT_DEEP))),
-        ("bad unicode escape", plan_text(block=replaced(block, '"files"', BAD_ESCAPE))),
-        ("integer out of range", plan_text(footprint=base(estimated_lines=10**25))),
-        ("integer past the digit limit", plan_text(block=replaced(block, '"estimated_lines": 6', LONG_INTEGER))),
-    ]
-    reordered = {"new_files": CLEAN_BASE["new_files"], **{k: v for k, v in CLEAN_BASE.items() if k != "new_files"}}
-    missing = {k: v for k, v in CLEAN_BASE.items() if k != "gate_changes"}
-    cases += [
-        ("keys out of order", plan_text(footprint=reordered)),
-        ("missing key", plan_text(footprint=missing)),
-        ("extra key", plan_text(footprint=base(notes=[]))),
-        ("null field", plan_text(footprint=base(external_steps=None))),
-        ("estimated_lines true", plan_text(footprint=base(estimated_lines=True))),
-        ("estimated_lines -1", plan_text(footprint=base(estimated_lines=-1))),
-        ("repeated value", plan_text(footprint=base(files=["CONTRIBUTING.md", "CONTRIBUTING.md"]))),
-        ("new file not in files", plan_text(footprint=base(new_files=["docs/new.md"]))),
-        ("files empty", plan_text(footprint=base(files=[], estimated_lines=250))),
+        ("repeated value", plan_text(footprint=base(files=["CONTRIBUTING.md", "CONTRIBUTING.md"])), NOT_USABLE),
+        ("new file not in files", plan_text(footprint=base(new_files=["docs/new.md"])), NOT_USABLE),
+        ("files empty", plan_text(footprint=base(files=[], estimated_lines=250)), NOT_USABLE),
         (
             "dependency extra key",
             plan_text(
                 footprint=base(new_dependencies=[{"name": "x", "manifest": "docs/requirements.txt", "version": "1"}])
             ),
+            NOT_USABLE,
         ),
-        ("top level extra key", plan_text(block=json.dumps({"footprint": CLEAN_BASE, "more": 1}, indent=2))),
     ]
     for path in [
         "./a.md",
@@ -1710,93 +1710,41 @@ def unusable_footprints() -> list:
         ".mintswarm/job/x.md",
         ".MintSwarm/Job/x.md",
     ]:
-        cases.append((f"path {path}", plan_text(footprint=base(files=[path]))))
+        cases.append((f"path {path}", plan_text(footprint=base(files=[path])), NOT_USABLE))
     cases.append(
         (
             "manifest ../x",
             plan_text(footprint=base(new_dependencies=[{"name": "x", "manifest": "../requirements.txt"}])),
+            NOT_USABLE,
         )
     )
     return cases
 
 
-# Nested deeper than 512 inside the footprint's two objects: the 511th `[` is the 513th container.
-DEEP = "[" * 600 + "]" * 600
-# A syntax error before the deep part: the first error is the one reported.
-BEFORE_DEEP = f'"external_steps": [x, {DEEP}]'
-# A syntax error after the deep part: rules::json stops at the deep part first.
-AFTER_DEEP = f'"external_steps": [{DEEP}, x]'
-# A number right before the 513th container, which stands where no value may: a syntax error at it.
-DIGIT_DEEP = '"external_steps": ' + "[" * 510 + "1" + "[" * 10 + "]" * 10 + "]" * 510
-# A \u escape with a non-hex digit, reported at its `u`.
-BAD_ESCAPE = '"fi\\u12xles"'
-# More digits than Python's int() reads by default.
-LONG_INTEGER = '"estimated_lines": ' + "9" * 5000
-
-
-def position(text: str, needle: str, offset: int = 0) -> str:
-    """`line L column C` of the character offset characters into the first needle in text, both 1-based."""
-    at = text.index(needle) + offset
-    return f"line {text.count(chr(10), 0, at) + 1} column {at - (text.rfind(chr(10), 0, at) + 1) + 1}"
-
-
-def footprint_json_reasons() -> dict:
-    """The exact `footprint` reason of each footprint case that is not strict JSON, by case name."""
-    block = footprint_block(CLEAN_BASE)
-    trailing = replaced(block, '"overridden_assumptions": []', '"overridden_assumptions": [],')
-    control = replaced(block, '"files"', '"fi\tles"')
-    double = replaced(block, '"external_steps": []', '"external_steps": ["x",,]')
-    deep = replaced(block, '"external_steps": []', f'"external_steps": {DEEP}')
-    prefix = "the footprint is not strict JSON: "
-    return {
-        "invalid json": prefix + "not valid JSON: line 1 column 3",
-        "trailing comma": prefix + "not valid JSON: " + position(trailing, '"overridden_assumptions": [],', 28),
-        "duplicate key": prefix + "duplicate key 'estimated_lines'",
-        "NaN": prefix + "NaN is not allowed",
-        "extra data": prefix + f"not valid JSON: line {block.count(chr(10)) + 2} column 1",
-        "control character": prefix + "not valid JSON: " + position(control, "\t"),
-        "double comma": prefix + "not valid JSON: " + position(double, '["x",,]', 5),
-        "nested too deep": prefix + "nested deeper than 512: " + position(deep, '"external_steps": [', 18 + 510),
-        "fault before deep nesting": prefix
-        + "not valid JSON: "
-        + position(replaced(block, '"external_steps": []', BEFORE_DEEP), '"external_steps": [x', 19),
-        "fault after deep nesting": prefix
-        + "nested deeper than 512: "
-        + position(replaced(block, '"external_steps": []', AFTER_DEEP), '"external_steps": [', 19 + 509),
-        "number before deep nesting": prefix
-        + "not valid JSON: "
-        + position(replaced(block, '"external_steps": []', DIGIT_DEEP), '"external_steps": ', 18 + 510 + 1),
-        "bad unicode escape": prefix
-        + "not valid JSON: "
-        + position(replaced(block, '"files"', BAD_ESCAPE), BAD_ESCAPE, 4),
-        "integer out of range": prefix + "an integer is out of range",
-        "integer past the digit limit": prefix + "an integer is out of range",
-    }
-
-
 def check_unusable_footprints(r: Runner) -> None:
-    # An unclosed fence runs to the end of the plan, so Verification is inside it.
-    fenced = {"no closing fence": {"acceptance-criteria"}}
-    reasons = footprint_json_reasons()
-    for name, text in unusable_footprints():
+    for name, text, reason in unusable_footprints():
         proc, verdict = r.run(name, text)
-        hits = fenced.get(name, set())
-        expected = {"footprint": "hit", **{rule: "hit" if rule in hits else "clean" for rule in DOCUMENT_RULES}}
+        expected = {"footprint": "hit", **{rule: "clean" for rule in DOCUMENT_RULES}}
         ok = (
             proc.returncode == 1 and results_of(verdict) == expected and verdict.get("not_evaluated") == FOOTPRINT_RULES
         )
-        label = ", ".join(sorted(hits)) + " hit" if hits else "clean"
         T.check(
-            f"{name}: footprint hit, footprint rules not evaluated, document rules {label}",
+            f"{name}: footprint hit, footprint rules not evaluated, document rules clean",
             ok,
             f"exit {proc.returncode}: {proc.stdout.strip()} {proc.stderr.strip()}",
         )
-        if name in reasons:
-            T.check(
-                f"{name}: the reason",
-                reasons_of(verdict, "footprint") == [reasons[name]],
-                str(reasons_of(verdict, "footprint")),
-            )
+        T.check(
+            f"{name}: the reason", reasons_of(verdict, "footprint") == [reason], str(reasons_of(verdict, "footprint"))
+        )
+    # A failed plan's valid footprint is read as any other: the floor evaluates its rules.
+    proc, verdict = r.run("a failed plan with a valid footprint", plan_text(status="failed"))
+    T.check(
+        "a failed plan with a valid footprint: every rule evaluated and clean",
+        proc.returncode == 0
+        and set(results_of(verdict).values()) == {"clean"}
+        and len(results_of(verdict)) == len(RULES),
+        f"exit {proc.returncode}: {proc.stdout.strip()}",
+    )
 
 
 def check_base_ref(r: Runner, sb: Sandbox) -> None:
@@ -1956,7 +1904,7 @@ def check_blocking_questions(r: Runner) -> None:
     )
     proc, verdict = r.run(
         "frontmatter with each kind in the plan, no record",
-        frontmatter("plan", each_kind) + plan_text(),
+        plan_text(questions=each_kind),
         plan_record=None,
     )
     T.check(
@@ -2443,9 +2391,7 @@ def check_unusable_input(sb: Sandbox, commits: dict) -> None:
 
 def check_verdict_errors(sb: Sandbox, commits: dict) -> None:
     good = sb.write_plan("verdict errors good", plan_text())
-    nofootprint = sb.write_plan(
-        "verdict errors no footprint", plan_text(section="", opener="Nothing here.", block="", closer="\n")
-    )
+    nofootprint = sb.write_plan("verdict errors no footprint", plan_text(footprint=OMIT, status="failed"))
     args = [
         "--components",
         "docs",
@@ -2671,7 +2617,7 @@ DECIDER_PLANS = {
     "hit": (plan_text(footprint=base(files=["CLAUDE.md"])), issue_document(), analysis_document(), 1),
     "blocking": (plan_text(), issue_document(), analysis_document(), 1),
     "no footprint": (
-        plan_text(section="", opener="Nothing here.", block="", closer="\n"),
+        plan_text(footprint=OMIT, status="failed"),
         issue_document(),
         analysis_document(),
         1,
@@ -4654,14 +4600,14 @@ def check_no_exception_text_in_source() -> None:
 # --- sizes ----------------------------------------------------------------
 
 
-SIZE_SECTION = "## Size\n\nsize: S\n- the change is one small script\n"
 SIZE_ANALYSIS_SIZE = "size:\n  value: M\n  reasons: [one reason]\n"
 
 
-def size_plan(section: str = SIZE_SECTION, footprint: dict = None) -> str:
-    """A plan whose `## Size` section, when given, comes right after the footprint fence."""
+def size_plan(value: str = "S", footprint=None, **kwargs) -> str:
+    """A plan whose frontmatter size is `value` with one reason, and whose footprint has 300 production lines unless
+    given."""
     footprint = eight_keys(300, estimated_lines=400) if footprint is None else footprint
-    return plan_text(footprint=footprint, after=f"\n{section}" if section else "")
+    return plan_text(footprint=footprint, size={"value": value, "reasons": ["A generated case."]}, **kwargs)
 
 
 def size_analysis(size: str = SIZE_ANALYSIS_SIZE, status: str = "complete", prose: str = "") -> str:
@@ -4746,56 +4692,34 @@ def expect_size(sb: Sandbox, name: str, mode: str, content, code: int, out: list
     )
 
 
-def malformed_sizes() -> list:
-    """(name, `## Size` section, or None for none) of sections that are not usable."""
-    good = "size: L\n- a reason\n"
+def unusable_plan_sizes() -> list:
+    """(name, plan) of plans whose frontmatter holds no usable size or footprint for size.py."""
     return [
-        ("no section", None),
-        ("two sections", f"## Size\n\n{good}\n## Size\n\n{good}"),
-        ("only inside a fence", f"## Notes\n\n~~~\n## Size\n\n{good}~~~\n"),
-        ("wrong position", f"## Notes\n\nA note.\n\n## Size\n\n{good}"),
-        ("lower-case value", "## Size\n\nsize: l\n- a reason\n"),
-        ("capitalised key", "## Size\n\nSize: L\n- a reason\n"),
-        ("unknown value", "## Size\n\nsize: XXL\n- a reason\n"),
-        ("trailing text", "## Size\n\nsize: L (large)\n- a reason\n"),
-        ("leading space", "## Size\n\n size: L\n- a reason\n"),
-        ("no reasons", "## Size\n\nsize: L\n"),
-        ("four reasons", "## Size\n\nsize: L\n- one\n- two\n- three\n- four\n"),
-        ("empty bullet", "## Size\n\nsize: L\n- \n"),
-        ("prose line", "## Size\n\nsize: L\n- a reason\nSome prose.\n"),
-        ("continuation line", "## Size\n\nsize: L\n- a reason\n  continued\n"),
-        ("nested bullet", "## Size\n\nsize: L\n- a reason\n  - nested\n"),
-        ("fence", "## Size\n\nsize: L\n- a reason\n```text\nL\n```\n"),
-    ]
-
-
-def valid_sizes() -> list:
-    """(name, `## Size` section, the size it states) of usable sections."""
-    return [
-        ("blank lines between reasons", "## Size\n\nsize: XL\n\n- one\n\n- two\n", "XL"),
-        ("one reason", "## Size\n\nsize: XL\n- one\n", "XL"),
-        ("three reasons", "## Size\n\nsize: XL\n- one\n- two\n- three\n", "XL"),
-        ("ended by the next heading", "## Size\n\nsize: 2XL\n- one", "2XL"),
-        ("trailing spaces and tabs", "## Size \n\nsize: XL \t\n- one\t\n- two \n", "XL"),
+        ("no frontmatter", plan_text(frontmatter="")),
+        ("a prose-only Size", plan_text(frontmatter="", after="\n## Size\n\nsize: L\n- a reason\n")),
+        ("no size", plan_text(size=OMIT)),
+        ("no footprint", plan_text(footprint=OMIT)),
+        ("a failed plan without size", plan_text(size=OMIT, status="failed")),
+        ("a failed plan without footprint", plan_text(footprint=OMIT, status="failed")),
+        ("lower-case value", size_plan("s")),
+        ("unknown value", size_plan("XXL")),
+        ("four reasons", plan_text(size={"value": "L", "reasons": ["one", "two", "three", "four"]})),
+        ("an analysis is not a plan", size_analysis()),
     ]
 
 
 def check_size_cli(sb: Sandbox) -> None:
     raised = ["size: L", "size raised from S to L by planned lines"]
-    no_size = ["size: L", "the plan states no usable size; the size shown is the lines floor"]
     expect_size(sb, "judged S, 300 production lines", "plan", size_plan(), 0, raised)
-    expect_size(
-        sb, "judged XL, 300 production lines", "plan", size_plan("## Size\n\nsize: XL\n- big\n"), 0, ["size: XL"]
-    )
-    expect_size(sb, "judged L, 300 production lines", "plan", size_plan("## Size\n\nsize: L\n- one\n"), 0, ["size: L"])
-    expect_size(sb, "seven-key footprint", "plan", size_plan(footprint=base(estimated_lines=300)), 0, raised)
+    expect_size(sb, "judged XL, 300 production lines", "plan", size_plan("XL"), 0, ["size: XL"])
+    expect_size(sb, "judged L, 300 production lines", "plan", size_plan("L"), 0, ["size: L"])
     by_production = size_plan(footprint=eight_keys(50, estimated_lines=400))
     expect_size(sb, "measured by production_lines", "plan", by_production, 0, ["size: S"])
-    expect_size(sb, "CRLF", "plan", size_plan().replace("\n", "\r\n"), 0, raised)
-    for name, section in malformed_sizes():
-        expect_size(sb, name, "plan", size_plan(section), 0, no_size)
-    for name, section, value in valid_sizes():
-        expect_size(sb, name, "plan", size_plan(section), 0, [f"size: {value}"])
+    prose = size_plan(after="\n## Size\n\nsize: 4XL\n- in the prose\n")
+    expect_size(sb, "a prose Size is ignored in a plan", "plan", prose, 0, raised)
+    for value in ("XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL"):
+        content = size_plan(value, footprint=eight_keys(0, estimated_lines=10))
+        expect_size(sb, f"plan size {value}", "plan", content, 0, [f"size: {value}"])
     for name, analysis in malformed_analysis_sizes():
         expect_size(sb, name, "analysis", analysis, 1)
     expect_size(sb, "valid analysis", "analysis", size_analysis(), 0, ["size: M"])
@@ -4804,7 +4728,6 @@ def check_size_cli(sb: Sandbox) -> None:
         expect_size(sb, f"size {value}", "analysis", content, 0, [f"size: {value}"])
     prose = "## Size\n\nsize: 4XL\n- in the prose\n\n"
     expect_size(sb, "a prose Size is ignored", "analysis", size_analysis(prose=prose), 0, ["size: M"])
-    json_fence = '## Size\n\nsize: L\n- a reason\n```json\n{"size": "L"}\n```\n'
     unusable = [
         ("no arguments", []),
         ("mode only", ["plan"]),
@@ -4814,8 +4737,9 @@ def check_size_cli(sb: Sandbox) -> None:
         ("not UTF-8", ["plan", sb.write_plan("size not utf-8", b"\xff\xfe## Size\n")]),
         ("analysis not UTF-8", ["analysis", sb.write_plan("size analysis not utf-8", b"\xff\xfe## Size\n")]),
         ("analysis missing file", ["analysis", "cases/no-such-analysis.md"]),
-        ("unusable footprint", ["plan", sb.write_plan("size no footprint", size_analysis())]),
-        ("json fence in a plan's Size", ["plan", sb.write_plan("size json fence", size_plan(json_fence))]),
+    ]
+    unusable += [
+        (f"plan {name}", ["plan", sb.write_plan(f"size {name}", plan)]) for name, plan in unusable_plan_sizes()
     ]
     for name, args in unusable:
         proc = run_size(sb, name, args)
@@ -4827,9 +4751,10 @@ def check_size_cli(sb: Sandbox) -> None:
 
 
 def check_size_floor(r: Runner) -> None:
-    proc, verdict = r.run("plan with a Size section", plan_text(after=f"\n{SIZE_SECTION}"))
+    """Size is no floor rule: a judged size above the lines floor changes no result."""
+    proc, verdict = r.run("plan sized 4XL", plan_text(size={"value": "4XL", "reasons": ["A generated case."]}))
     T.check(
-        "plan with a Size section: exit 0, every rule clean",
+        "plan sized 4XL: exit 0, every rule clean",
         proc.returncode == 0
         and set(results_of(verdict).values()) == {"clean"}
         and len(results_of(verdict)) == len(RULES),

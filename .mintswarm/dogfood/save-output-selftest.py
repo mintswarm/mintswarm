@@ -54,6 +54,13 @@ Checks:
   empty and a four-item reasons list, a one-word short title and a
   `needs_input` reply without `size`, each refused by rule 5 with nothing
   written; a failed analysis without the three keys, saved;
+- plan replies, built from the plan worked example: one without
+  `footprint`, one without `size`, a `needs_input` reply without
+  `footprint`, one with an empty `files`, one with a path under
+  `.mintswarm/job/`, one with `production_lines` above `estimated_lines`,
+  size `xl`, four reasons and a failed reply whose footprint has a bad
+  path, each refused by rule 5 with nothing written; a failed plan without
+  either key, saved;
 - every stage definition in .mintswarm/stages/ (README.md excepted) lists
   the `outputs` fragment in its includes and ends with a worked example,
   its last `markdown` fence, which the saver accepts; no stage definition
@@ -724,6 +731,55 @@ class Analyses(Harness):
             "No analysis: an input is missing.\n"
         )
         path = self.reply_file("````markdown\n" + document + "````\n", "analyse.txt")
+        proc = self.run_script("--text", str(path), str(self.out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.saved(), document)
+
+
+PLAN_FOOTPRINT = (
+    "footprint:\n  files: [crates/cli/src/main.rs]\n  new_files: []\n  estimated_lines: 40\n  production_lines: 30\n"
+    "  new_dependencies: []\n  external_steps: []\n  gate_changes: []\n  overridden_assumptions: []\n"
+)
+PLAN_SIZE = "size:\n  value: S\n  reasons: [One command line flag and its tests.]\n"
+PLAN_QUESTION = (
+    "questions:\n  - id: q1\n    kind: recommended\n    question: Is one PR enough?\n    why: A generated case.\n"
+    "    shape: yes_no\n    recommendation: {choice: [yes], reason: A generated case.}\n"
+)
+
+
+class Plans(Harness):
+    def test_bad_plans_are_refused(self):
+        example = stage_example("plan")
+        files = "files: [crates/cli/src/main.rs]"
+        reasons = "reasons: [One command line flag and its tests.]"
+        needs_input = broken(
+            broken(example, "status: complete\n", "status: needs_input\n"), "questions: []\n", PLAN_QUESTION
+        )
+        failed = broken(broken(example, "status: complete\n", "status: failed\n"), 'reason: ""', 'reason: "Gone."')
+        cases = [
+            ("no footprint", broken(example, PLAN_FOOTPRINT, "")),
+            ("no size", broken(example, PLAN_SIZE, "")),
+            ("needs_input without footprint", broken(needs_input, PLAN_FOOTPRINT, "")),
+            ("empty files", broken(example, files, "files: []")),
+            ("a path under .mintswarm/job/", broken(example, files, "files: [.mintswarm/job/notes.md]")),
+            ("production_lines above estimated_lines", broken(example, "production_lines: 30", "production_lines: 41")),
+            ("size xl", broken(example, "  value: S\n", "  value: xl\n")),
+            ("four reasons", broken(example, reasons, "reasons: [a, b, c, d]")),
+            ("a failed plan whose footprint has a bad path", broken(failed, files, "files: [/abs/main.rs]")),
+        ]
+        for name, reply in cases:
+            with self.subTest(case=name):
+                self.assertNotEqual(reply, example)
+                path = self.reply_file(reply, "plan.txt")
+                self.assert_rejected(self.run_script("--text", str(path), str(self.out)), "rule 5")
+
+    def test_a_failed_plan_without_the_keys_is_saved(self):
+        document = (
+            "---\nstatus: failed\nartefact: plan\nquestions: []\n"
+            'reason: "analysis.md is missing"\n---\n# Plan: Export reports\n\n'
+            "No plan: an input is missing.\n"
+        )
+        path = self.reply_file("````markdown\n" + document + "````\n", "plan.txt")
         proc = self.run_script("--text", str(path), str(self.out))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.saved(), document)

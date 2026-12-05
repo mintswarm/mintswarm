@@ -23,6 +23,7 @@ pub mod item_graph;
 pub mod markup;
 pub mod names;
 pub mod ownership;
+pub mod plan;
 pub mod plane;
 pub mod priority;
 pub mod probe;
@@ -49,6 +50,7 @@ pub use artefact::ArtefactKind;
 pub use assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
 pub use frontmatter::{Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_kind};
+pub use plan::{Assumption, Dependency, Footprint, PlanData};
 pub use question::{
     Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
     Reference, ReferenceKind,

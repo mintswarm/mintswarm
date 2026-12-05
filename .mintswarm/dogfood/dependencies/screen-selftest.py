@@ -3,7 +3,9 @@
 
     screen-selftest.py
 
-Needs `yq` on PATH; nothing else, and no network. It loads screen.py and
+Needs `yq` on PATH and MSW_RUST_BIN set to a built mintswarm-runner, or
+else runner-at-base.sh, for screen.py's `tool frontmatter show`; nothing
+else, and no network. It loads screen.py and
 advisories.py with importlib, makes every socket connection and name lookup
 raise, replaces screen.py's `request` with recorded crates.io, npm and OSV
 responses held inline, pins the screen date, and calls the module in-process
@@ -35,7 +37,8 @@ and flagged; no `packages.json`, a stale `screen.json` removed, a malformed
 and none to a registry host);
 Python 3.9 syntax, standard-library imports, and AST rules that `request`
 is the only function in screen.py that opens a URL, that every
-`subprocess.run` in it has a literal list argv starting with "yq", that
+`subprocess.run` in it has a literal list argv starting with "yq" or
+frontmatter_command's (the runner's `tool frontmatter show`), that
 `getattr`, `__import__` and `importlib` appear only in `load`, and that
 advisories.py opens none.
 
@@ -50,6 +53,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -915,26 +919,19 @@ def transport():
 # --- the command line -------------------------------------------------------
 
 
-PLAN = """# Plan: x
+PLAN = """---
+status: complete
+artefact: plan
+questions: []
+reason: ""
+footprint: {{"files": ["Cargo.toml"], "new_files": [], "estimated_lines": 1, "production_lines": 1, \
+"new_dependencies": {deps}, "external_steps": [], "gate_changes": [], "overridden_assumptions": []}}
+size: {{value: XS, reasons: [A generated case.]}}
+---
+# Plan: x
 
 ## Steps
 1. Something.
-
-## Footprint
-
-```json
-{{
-  "footprint": {{
-    "files": ["Cargo.toml"],
-    "new_files": [],
-    "estimated_lines": 1,
-    "new_dependencies": {deps},
-    "external_steps": [],
-    "gate_changes": [],
-    "overridden_assumptions": []
-  }}
-}}
-```
 
 ## Verification
 """
@@ -977,10 +974,16 @@ def cli(fx: Fixture, tmp: Path):
         T.check(
             "cli: no declared packages, exit 0 and empty", code == 0 and json.loads(out.read_text())["packages"] == []
         )
+        failed = PLAN.format(deps="[]").replace("status: complete", "status: failed")
         for label, text in (
-            ("no footprint", "# Plan\n"),
-            ("not JSON", "## Footprint\n\n```json\n{\n```\n"),
-            ("unclosed fence", "## Footprint\n\n```json\n{}\n"),
+            ("no frontmatter", "# Plan\n"),
+            ("an unclosed frontmatter", "---\nstatus: complete\n# Plan\n"),
+            ("another kind", PLAN.format(deps="[]").replace("artefact: plan", "artefact: design")),
+            ("a complete plan with no footprint", re.sub(r"footprint: .*?\n(?=size)", "", PLAN, flags=re.S)),
+            (
+                "a failed plan with no footprint",
+                re.sub(r"footprint: .*?\n(?=size)", "", failed, flags=re.S).replace('reason: ""', "reason: Gone."),
+            ),
             ("an entry with a version", PLAN.format(deps=json.dumps([dict(cargo("x"), version="1")]))),
         ):
             plan.write_text(text, encoding="utf-8")
@@ -1484,10 +1487,16 @@ def network_names(tree: ast.AST) -> list:
 
 
 def yq_argv(node: ast.AST) -> bool:
-    """Whether node is a subprocess.run call whose argv is a literal list starting with "yq"."""
-    if not node.args or not isinstance(node.args[0], ast.List) or not node.args[0].elts:
+    """Whether node is a subprocess.run call whose argv is a literal list starting with "yq", or a call of
+    frontmatter_command, the runner's `tool frontmatter show`."""
+    if not node.args:
         return False
-    first = node.args[0].elts[0]
+    argv = node.args[0]
+    if isinstance(argv, ast.Call) and isinstance(argv.func, ast.Name) and argv.func.id == "frontmatter_command":
+        return True
+    if not isinstance(argv, ast.List) or not argv.elts:
+        return False
+    first = argv.elts[0]
     return isinstance(first, ast.Constant) and first.value == "yq"
 
 
@@ -1515,7 +1524,11 @@ def side_doors(tree: ast.AST, owner: dict):
     T.check("ast: subprocess is used only for run and SubprocessError", not stray, str(stray))
     T.check("ast: screen.py runs a subprocess", bool(runs))
     bad = [f"{owner[n] or '<module>'}:{n.lineno}" for n in runs if not yq_argv(n)]
-    T.check('ast: every subprocess.run has a literal list argv starting with "yq"', not bad, str(bad))
+    T.check(
+        'ast: every subprocess.run has a literal list argv starting with "yq", or frontmatter_command\'s',
+        not bad,
+        str(bad),
+    )
     dynamic = sorted(
         f"{owner[n] or '<module>'}:{n.lineno}"
         for n in ast.walk(tree)

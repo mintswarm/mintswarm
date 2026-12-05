@@ -1,6 +1,7 @@
-//! The data keys of an analysis, a design or a plan's frontmatter: the related list, each row an
-//! existing tracker item, one relation and one line of evidence. A decomposition carries the same
-//! list beside its children ([`crate::decomposition::DecompositionData`]). The proto
+//! The data keys of a design's frontmatter: the related list, each row an existing tracker item,
+//! one relation and one line of evidence. An analysis, a plan and a decomposition embed the same
+//! list beside their own keys ([`crate::analysis::AnalysisData`], [`crate::plan::PlanData`] and
+//! [`crate::decomposition::DecompositionData`]). The proto
 //! `RelatedData` is the source of the generated schema; these types read the same keys, and
 //! `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::question::null_as_default;
 
-/// The data keys of an analysis, a design or a plan.
+/// The data keys of a design; an analysis, a plan and a decomposition embed its `related`.
 ///
 /// `related` may be absent or `null`, which reads as an empty list.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

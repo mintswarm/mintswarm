@@ -2,11 +2,13 @@
 //! `span` (captured in `tests/fixtures/plan_decision.jsonl`) and `check_span`, the TL;DR check,
 //! and the TL;DR comment, shadow record and approval package of session jobs, against the bodies
 //! the session posted (`tests/fixtures/plan_session.jsonl`), and the readers of a package's links
-//! and `judged_decision`.
+//! and `judged_decision`. The session plans are held in the frontmatter form, so a package's
+//! `Plan sha256:` line names their digest, not the one the session posted.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::records::{Decision, DecisionRecord, FloorRecord, LayerStatus, Mode};
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::plan_floor::footprint;
@@ -107,7 +109,7 @@ fn session_bodies(job: &Value) -> (String, String) {
         serde_json::from_str(text(job, "decision")).expect("a decision record");
     let floor: FloorRecord = serde_json::from_str(text(job, "floor")).expect("a floor record");
     let plan = text(job, "plan");
-    let footprint = footprint::parse(plan).ok();
+    let footprint = footprint::read(plan).ok();
     let packages = package_rows(None, footprint.as_ref());
     let comment = shadow_comment(&record, footprint.as_ref(), &packages);
     let shadow = shadow_record(
@@ -152,9 +154,19 @@ fn session_bodies_match_the_posted_ones() {
         );
         let (shadow, package) = session_bodies(job);
         assert_eq!(shadow, text(job, "shadow_record"), "#{issue} shadow record");
+        let (marker, rest) = package.split_once('\n').expect("a marker line");
+        let (digest, rest) = rest.split_once('\n').expect("a digest line");
         assert_eq!(
-            package,
-            text(job, "approval_package"),
+            digest,
+            format!("Plan sha256: {}", sha256_hex(plan.as_bytes())),
+            "#{issue} digest line"
+        );
+        let posted = text(job, "approval_package");
+        let (posted_marker, posted_rest) = posted.split_once('\n').expect("a marker line");
+        let (_, posted_rest) = posted_rest.split_once('\n').expect("a digest line");
+        assert_eq!(
+            (marker, rest),
+            (posted_marker, posted_rest),
             "#{issue} approval package"
         );
     }
