@@ -1,17 +1,45 @@
 //! The stored names of all ten `job/v1` enums, `Executor`, `JobStatus`, `BlockReason`,
 //! `WorkItemKind`, `JobKind`, `InteractionKind`, `EscalationCause`, `JobState`, `Event` and
-//! `AssignReason`: every value of each, read from the embedded
-//! descriptor set through `mintswarm_proto::descriptor_pool`, round-trips through `as_str_name()`
-//! and `from_str_name()`, `Display` writes the same name, and `job::specified` walks exactly the
-//! values other than `*_UNSPECIFIED`, in number order. A job's stored `Kind` reads back every
-//! job and interaction kind name, and no other.
+//! `AssignReason`: every value of each, read from the embedded descriptor set through
+//! `mintswarm_proto::descriptor_pool`, round-trips through `as_str_name()` and `from_str_name()`,
+//! `Display` writes the same name, and `job::specified` walks exactly the values other than
+//! `*_UNSPECIFIED`, in number order. A job's stored `Kind` reads back every job and interaction
+//! kind name, and no other. `job.proto` holds exactly these ten enums and no message.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1;
 use mintswarm_proto::job::v1::{InteractionKind, JobKind};
+use mintswarm_proto::prost_types::EnumDescriptorProto;
+
+/// The vocabulary file, its name in the descriptor set.
+const JOB_PROTO: &str = "mintswarm/job/v1/job.proto";
+
+/// The ten enums the package holds.
+const VOCABULARY: [&str; 10] = [
+    "WorkItemKind",
+    "JobState",
+    "Event",
+    "EscalationCause",
+    "AssignReason",
+    "JobKind",
+    "InteractionKind",
+    "Executor",
+    "JobStatus",
+    "BlockReason",
+];
+
+/// `job.proto`'s message count and enum descriptors, from the embedded descriptor set.
+fn job_file() -> (usize, Vec<EnumDescriptorProto>) {
+    let file = mintswarm_proto::descriptor_pool()
+        .expect("the embedded descriptor set decodes")
+        .get_file_by_name(JOB_PROTO)
+        .expect("the descriptor set holds job.proto");
+    let file = file.file_descriptor_proto();
+    (file.message_type.len(), file.enum_type.clone())
+}
 
 /// A test that every value of `mintswarm_proto::job::v1::$name` in the descriptor pool
 /// round-trips through its names and is walked by `specified`.
@@ -86,4 +114,17 @@ fn kind_reads_back_every_stored_name() {
     ] {
         assert_eq!(Kind::from_str_name(refused), None, "{refused}");
     }
+}
+
+#[test]
+fn package_holds_only_the_vocabulary() {
+    let (messages, enums) = job_file();
+    assert_eq!(messages, 0, "job.proto defines no messages");
+
+    let names: BTreeSet<&str> = enums.iter().map(EnumDescriptorProto::name).collect();
+    assert_eq!(names, BTreeSet::from(VOCABULARY));
+    assert!(
+        names.iter().all(|name| !name.contains("AttemptOutcome")),
+        "the attempt outcome is runner.v1's AttemptOutcomeKind"
+    );
 }
