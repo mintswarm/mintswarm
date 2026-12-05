@@ -184,16 +184,23 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
     let mut report = Report::default();
     quoted_rules(&stages, &stages_path, &mut report);
     let given = stage_dir.strip_prefix(cwd).unwrap_or(&stage_dir);
-    rendering(&stage_dir, given, &agents_dir, &mut report)?;
     let stage_files: Vec<String> = markdown_files(&stage_dir, false)
         .map_err(|error| cannot_read(&stage_dir, &error))?
         .into_iter()
         .filter(|file| file != STAGE_README)
         .collect();
-    data_fences(&stage_dir, given, &stage_files, &mut report)?;
     let fragments_dir = stage_dir.join(FRAGMENTS);
     let fragments = markdown_files(&fragments_dir, true)
         .map_err(|error| cannot_read(&fragments_dir, &error))?;
+    rendering(
+        &stage_dir,
+        given,
+        &stage_files,
+        &fragments,
+        &agents_dir,
+        &mut report,
+    )?;
+    data_fences(&stage_dir, given, &stage_files, &mut report)?;
     data_fences(
         &fragments_dir,
         &given.join(FRAGMENTS),
@@ -245,19 +252,17 @@ fn cannot_read(path: &Path, error: &std::io::Error) -> Unusable {
     Unusable::new(format!("cannot read {}: {error}", path.display()))
 }
 
-/// The `stages:` and `agents:` findings of the stages in `stage_dir`, given as `given`, against
-/// the agents in `agents_dir`, and the `agents generator` line.
+/// The `stages:` and `agents:` findings of the `stage_files` in `stage_dir`, given as `given`,
+/// and the `fragments` in its fragments directory, against the agents in `agents_dir`, and the
+/// `agents generator` line.
 fn rendering(
     stage_dir: &Path,
     given: &Path,
+    stage_files: &[String],
+    fragments: &[String],
     agents_dir: &Path,
     report: &mut Report,
 ) -> Result<(), Unusable> {
-    let stage_files: Vec<String> = markdown_files(stage_dir, false)
-        .map_err(|error| cannot_read(stage_dir, &error))?
-        .into_iter()
-        .filter(|file| file != STAGE_README)
-        .collect();
     if stage_files.is_empty() {
         report
             .stages
@@ -266,7 +271,7 @@ fn rendering(
     let fragments_dir = stage_dir.join(FRAGMENTS);
     let mut included: BTreeSet<String> = BTreeSet::new();
     let mut rendered: Vec<(String, Option<(Frontmatter, String)>)> = Vec::new();
-    for file in &stage_files {
+    for file in stage_files {
         let stage = file.strip_suffix(".md").unwrap_or(file).to_owned();
         let path = stage_dir.join(file);
         let bytes = read(&path)?;
@@ -286,14 +291,12 @@ fn rendering(
             }
         }
     }
-    for file in
-        markdown_files(&fragments_dir, true).map_err(|error| cannot_read(&fragments_dir, &error))?
-    {
-        let name = file.strip_suffix(".md").unwrap_or(&file);
+    for file in fragments {
+        let name = file.strip_suffix(".md").unwrap_or(file);
         if !included.contains(name) {
             report.stages.push(format!(
                 "stages: {}: fragment `{name}` is included by no stage",
-                fragments_dir.join(&file).display()
+                fragments_dir.join(file).display()
             ));
         }
     }
