@@ -12,7 +12,7 @@ use crate::ids::{IssueNumber, TrackerKey};
 use crate::names::named_enum;
 use crate::project::TrackerRole;
 use crate::time::parse_utc_seconds;
-use crate::tracker::Login;
+use crate::tracker::{IssueType, Login};
 
 use super::{BEE_CUTOVER, KNOWN_MARKERS};
 
@@ -49,10 +49,11 @@ pub struct DocumentKey {
 }
 
 named_enum! {
-    /// An item's type, as the corpus filters by it: the kind of an issue, or a pull request. The
-    /// source maps a tracker's issue type or label to a kind through that tracker's kinds
-    /// mapping, so the domain holds no project's type names; an issue whose type maps to no kind
-    /// has no type.
+    /// An item's type, as the corpus filters by it; an item with none has no type. Design, plan
+    /// and implementation come from the tracker's `tracker.kinds` mapping as an [`IssueType`],
+    /// through [`From`]. Idea and decision are not kinds of `tracker.kinds` yet, so the source
+    /// decides them from the tracker's own type (the decision kind is planned by #764). `pr` is a
+    /// pull request.
     pub enum ItemType {
         /// A design issue.
         Design => "design",
@@ -66,6 +67,16 @@ named_enum! {
         Decision => "decision",
         /// A pull request.
         PullRequest => "pr",
+    }
+}
+
+impl From<IssueType> for ItemType {
+    fn from(kind: IssueType) -> Self {
+        match kind {
+            IssueType::Design => Self::Design,
+            IssueType::Plan => Self::Plan,
+            IssueType::Implementation => Self::Implementation,
+        }
     }
 }
 

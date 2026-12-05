@@ -13,7 +13,7 @@ use mintswarm_domain::facts::catalogue::Stage;
 use mintswarm_domain::ids::{IssueNumber, TrackerKey};
 use mintswarm_domain::project::TrackerRole;
 use mintswarm_domain::time::parse_utc_seconds;
-use mintswarm_domain::tracker::{Login, RepoRole};
+use mintswarm_domain::tracker::{IssueType, Login, RepoRole};
 
 const STEER: &str = "<!-- mintswarm: steer -->";
 const KEEPER: &str = "mintswarm-dev-keeper[bot]";
@@ -570,4 +570,15 @@ fn a_heading_in_an_unsettled_group_still_splits() {
             "#42 Corpus model\nNext\n\nc",
         ]
     );
+}
+
+#[test]
+fn a_kind_gives_the_item_type_of_the_same_name() {
+    for (kind, item_type) in [
+        (IssueType::Design, ItemType::Design),
+        (IssueType::Plan, ItemType::Plan),
+        (IssueType::Implementation, ItemType::Implementation),
+    ] {
+        assert_eq!(ItemType::from(kind), item_type, "{kind:?}");
+    }
 }
