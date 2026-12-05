@@ -1585,8 +1585,8 @@ fn build() -> Vec<Row> {
 mod tests {
     use super::{Action, ActionClass, Guard, GuardInput, Row, Target, rows_for, table};
     use crate::job::counters::{Facts, ItemCounters, JobCounters, WorkItem};
-    use crate::job::specified;
     use crate::job::kind::{Kind, Step};
+    use crate::job::specified;
     use crate::job::v1::{EscalationCause, InteractionKind, JobKind, WorkItemKind};
     use mintswarm_domain::job::Event;
     use mintswarm_domain::queue::Retries;

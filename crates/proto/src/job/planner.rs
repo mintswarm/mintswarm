@@ -22,7 +22,9 @@ use super::table::{
     Action, ActionClass, GuardInput, Lifecycle, PlanError, Row, Target, escalate, matched,
 };
 use crate::job::kind::Kind;
-use crate::job::v1::{BlockReason, EscalationCause, Executor, InteractionKind, JobKind, WorkItemKind};
+use crate::job::v1::{
+    BlockReason, EscalationCause, Executor, InteractionKind, JobKind, WorkItemKind,
+};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::job::Event;
 use mintswarm_domain::queue::Retries;
@@ -752,8 +754,8 @@ fn plan_children(planned: &mut Planned, children: &[FiledChild]) -> Result<(), P
 mod tests {
     use super::{PlanEnd, PlanInput, Planned, exhausted, plan};
     use crate::job::counters::{Facts, JobCounters, WorkItem};
-    use crate::job::table::{Guard, Target, table};
     use crate::job::kind::Kind;
+    use crate::job::table::{Guard, Target, table};
     use crate::job::v1::{BlockReason, InteractionKind, JobKind, WorkItemKind};
     use mintswarm_domain::job::Event;
     use mintswarm_domain::queue::Retries;

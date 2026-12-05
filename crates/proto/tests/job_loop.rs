@@ -55,15 +55,27 @@ const KEY_OF: &[(&str, &str, bool)] = &[
     ("awaiting_children", "JOB_KIND_RELEASE", false),
     ("merging", "JOB_KIND_AWAIT_MERGED", false),
     ("awaiting_input", "INTERACTION_KIND_ANSWER", false),
-    ("awaiting_design_approval", "INTERACTION_KIND_APPROVE_DESIGN", false),
+    (
+        "awaiting_design_approval",
+        "INTERACTION_KIND_APPROVE_DESIGN",
+        false,
+    ),
     (
         "awaiting_decomposition_approval",
         "INTERACTION_KIND_APPROVE_DECOMPOSITION",
         false,
     ),
-    ("awaiting_plan_approval", "INTERACTION_KIND_APPROVE_PLAN", false),
+    (
+        "awaiting_plan_approval",
+        "INTERACTION_KIND_APPROVE_PLAN",
+        false,
+    ),
     ("ready", "INTERACTION_KIND_REVIEW_PR", false),
-    ("awaiting_external_steps", "INTERACTION_KIND_EXTERNAL_STEPS", false),
+    (
+        "awaiting_external_steps",
+        "INTERACTION_KIND_EXTERNAL_STEPS",
+        false,
+    ),
     ("escalated", "INTERACTION_KIND_ESCALATION", false),
 ];
 
