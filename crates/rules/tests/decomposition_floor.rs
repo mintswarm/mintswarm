@@ -7,7 +7,9 @@
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{BaseRef, Json};
 use mintswarm_rules::binding::digest;
-use mintswarm_rules::decomposition_floor::{self, Bundle, CHILD_RULES, RULES, UNPARSABLE};
+use mintswarm_rules::decomposition_floor::{
+    self, Bundle, CHILD_RULES, NO_CHILDREN, NOT_A_DECOMPOSITION, RULES,
+};
 use mintswarm_rules::exit::{self, Verdict};
 use mintswarm_rules::plan_floor::Item;
 use serde_json::{Value, json};
@@ -33,17 +35,12 @@ const CHILDREN: &str = r#"children:
     title: "Decomposition floor"
     components: [agents]
     depends_on: []
-    problem: |
-      A floor is needed.
-    acceptance_criteria:
-      - "the floor writes floor.json"
+    external_waits: [859]
   - key: decision
     kind: implementation
     title: "Decision"
     components: [web, docs]
     depends_on: [floor]
-    problem: |
-      A decision is needed.
   - key: rollout
     kind: plan
     title: "Rollout"
@@ -51,6 +48,8 @@ const CHILDREN: &str = r#"children:
       - floor
       - decision
 "#;
+
+const KEYS: [&str; 3] = ["floor", "decision", "rollout"];
 
 const COVERAGE: [&str; 3] = [
     "| 1. The floor writes a verdict | `floor` |",
@@ -65,6 +64,7 @@ fn child(key: &str) -> Child {
     vec![
         ("key", Some(json!(key))),
         ("kind", Some(json!("implementation"))),
+        ("title", Some(json!(format!("Child {key}")))),
         ("components", Some(json!(["agents"]))),
         ("depends_on", Some(json!([]))),
     ]
@@ -78,11 +78,7 @@ fn with(mut child: Child, name: &'static str, value: Option<Value>) -> Child {
     child
 }
 
-fn keyless() -> Child {
-    with(child("x"), "key", None)
-}
-
-/// A children block from the children, values in flow form.
+/// A `children` key from the children, values in flow form.
 fn child_yaml(children: &[Child]) -> String {
     let mut out = vec!["children:".to_owned()];
     for child in children {
@@ -97,25 +93,54 @@ fn child_yaml(children: &[Child]) -> String {
     format!("{}\n", out.join("\n"))
 }
 
-fn decomposition_with(children: &str, coverage: &[&str], block: Option<&str>) -> String {
-    let block = block.map_or_else(
-        || format!("## Children\n\n```yaml\n{children}```\n"),
-        str::to_owned,
-    );
-    let rows: String = coverage.iter().map(|row| format!("{row}\n")).collect();
+/// The body section of the child `key`, with every subsection.
+fn body(key: &str) -> String {
     format!(
-        "# Decomposition: An example\n\nThree children.\n\n## Approach\n\nSplit it.\n\n{block}\
-         \n## Coverage\n\n| Acceptance criterion of the issue | Covered by |\n| --- | --- |\n\
-         {rows}\n## Order\n\nfloor, then decision, then rollout.\n\n## Questions\n"
+        "### {key}\n\n#### Problem\n\nIt is needed.\n\n#### Suggested approach\n\n- Do it.\n\n\
+         #### Non-goals\n\n- Nothing else.\n\n#### Acceptance criteria\n\n1. It is done.\n\
+         2. It is checked.\n\n"
     )
 }
 
-fn decomposition(children: &str) -> String {
-    decomposition_with(children, &COVERAGE, None)
+/// The body sections of `keys`, in order.
+fn bodies(keys: &[&str]) -> String {
+    keys.iter().map(|key| body(key)).collect()
 }
 
-fn with_block(block: &str) -> String {
-    decomposition_with(CHILDREN, &COVERAGE, Some(block))
+/// A decomposition with the frontmatter data `children`, the `## Children` section body
+/// `sections` and the coverage rows.
+fn document(children: &str, sections: &str, coverage: &[&str]) -> String {
+    let rows: String = coverage.iter().map(|row| format!("{row}\n")).collect();
+    format!(
+        "---\nstatus: complete\nartefact: decomposition\nquestions: []\nreason: \"\"\n{children}---\n\
+         # Decomposition: An example\n\nThree children.\n\n## Approach\n\nSplit it.\n\n\
+         ## Children\n\n{sections}## Coverage\n\n| Acceptance criterion of the issue | Covered by |\n\
+         | --- | --- |\n{rows}\n## Order\n\nfloor, then decision, then rollout.\n"
+    )
+}
+
+/// The base decomposition.
+fn base() -> String {
+    document(CHILDREN, &bodies(&KEYS), &COVERAGE)
+}
+
+/// A decomposition of `children`, each with its body section.
+fn decomposition(children: &[Child]) -> String {
+    let keys: Vec<&str> = children
+        .iter()
+        .filter_map(|child| {
+            child
+                .iter()
+                .find(|(name, _)| *name == "key")
+                .and_then(|(_, value)| value.as_ref()?.as_str())
+        })
+        .collect();
+    document(&child_yaml(children), &bodies(&keys), &COVERAGE)
+}
+
+/// The base decomposition with the `## Children` section body `sections`.
+fn with_sections(sections: &str) -> String {
+    document(CHILDREN, sections, &COVERAGE)
 }
 
 const CRITERIA: &str = "1. The floor writes a verdict.\n2. The decision reads it,\n   wrapped onto a second line.\n3. It rolls out.\n";
@@ -237,7 +262,7 @@ fn run(decomposition: &str, issue: &str) -> Run {
     wanted_keys.sort_unstable();
     assert_eq!(sorted_keys, wanted_keys);
     assert_eq!(record["tool"], "mintswarm-decomposition-floor");
-    assert_eq!(record["version"], 1);
+    assert_eq!(record["version"], 2);
     assert_eq!(
         record["decomposition"],
         json!({"path": "cases/decomposition.md", "sha256": digest(decomposition.as_bytes())})
@@ -351,21 +376,20 @@ fn contains(run: &Run, text: &str) {
 
 #[test]
 fn clean_base() {
-    clean(&decomposition(CHILDREN));
+    clean(&base());
 }
 
 #[test]
 fn clean_flow_form_children() {
-    clean(&decomposition(&child_yaml(&[
+    clean(&decomposition(&[
         child("a"),
         with(child("b"), "depends_on", Some(json!(["a"]))),
-    ])));
+    ]));
 }
 
 #[test]
 fn verdict_text_keeps_the_key_order() {
-    let floor =
-        decomposition_floor::floor(&bundle(&decomposition(CHILDREN), &issue())).expect("a verdict");
+    let floor = decomposition_floor::floor(&bundle(&base(), &issue())).expect("a verdict");
     let text = floor.text();
     let order = [
         "\"tool\"",
@@ -388,124 +412,111 @@ fn verdict_text_keeps_the_key_order() {
     assert_eq!(floor.outcome(), Ok(Verdict::Clean));
 }
 
+#[test]
+fn deeper_headings_and_fenced_headings_are_clean() {
+    let floor = body("floor").replace(
+        "- Do it.\n",
+        "- Do it.\n\n##### Detail\n\n```text\n### decoy\n#### Problem\n```\n",
+    );
+    clean(&with_sections(&format!(
+        "{floor}{}",
+        bodies(&["decision", "rollout"])
+    )));
+}
+
+#[test]
+fn text_before_the_first_child_section_is_ignored() {
+    clean(&with_sections(&format!(
+        "Three children follow.\n\n{}",
+        bodies(&KEYS)
+    )));
+}
+
 // --- children-block -----------------------------------------------------------
 
 #[test]
-fn no_children_section() {
-    block_hit(&with_block(&format!("## Kids\n\n```yaml\n{CHILDREN}```\n")));
+fn no_frontmatter() {
+    let text = base();
+    let (_, rest) = text[4..].split_once("---\n").expect("a frontmatter");
+    let run = block_hit(rest);
+    assert_eq!(run.reasons("children-block"), [NOT_A_DECOMPOSITION]);
 }
 
 #[test]
-fn no_fence() {
-    block_hit(&with_block(&format!("## Children\n\n{CHILDREN}")));
+fn another_kind() {
+    let run = block_hit(&base().replace("artefact: decomposition", "artefact: plan"));
+    assert_eq!(run.reasons("children-block"), [NOT_A_DECOMPOSITION]);
 }
 
 #[test]
-fn tilde_fence() {
-    block_hit(&with_block(&format!(
-        "## Children\n\n~~~yaml\n{CHILDREN}~~~\n"
-    )));
-}
-
-#[test]
-fn bare_yaml_opener() {
-    block_hit(&with_block(&format!("## Children\n\nyaml\n{CHILDREN}")));
-}
-
-#[test]
-fn unclosed_fence_swallows_coverage() {
-    let run = case(
-        &with_block(&format!("## Children\n\n```yaml\n{CHILDREN}")),
-        &issue(),
-        &["children-block", "coverage"],
-        true,
-    );
-    contains(&run, "not closed");
-}
-
-#[test]
-fn fence_lines_with_trailing_whitespace() {
-    clean(&with_block(&format!(
-        "## Children\n\n```yaml  \n{CHILDREN}```\t\n"
-    )));
-}
-
-#[test]
-fn unparsable_yaml_has_the_fixed_reason() {
-    let run = block_hit(&decomposition("children: [\n  - key: a\n"));
-    assert_eq!(run.reasons("children-block"), [UNPARSABLE]);
-}
-
-#[test]
-fn multi_document_yaml() {
-    block_hit(&decomposition(&format!("{CHILDREN}---\n{CHILDREN}")));
-}
-
-#[test]
-fn empty_children_block() {
-    block_hit(&decomposition(""));
-}
-
-#[test]
-fn merge_key_is_a_hit() {
-    block_hit(&decomposition(
-        "base: &b\n  kind: plan\nchildren:\n  - <<: *b\n    key: a\n    depends_on: []\n",
-    ));
+fn children_missing() {
+    let run = block_hit(&document("", &bodies(&KEYS), &COVERAGE));
+    assert_eq!(run.reasons("children-block"), [NOT_A_DECOMPOSITION]);
 }
 
 #[test]
 fn children_empty() {
-    block_hit(&decomposition("children: []\n"));
+    let run = block_hit(&document("children: []\n", &bodies(&KEYS), &COVERAGE));
+    assert_eq!(run.reasons("children-block"), [NO_CHILDREN]);
 }
 
 #[test]
-fn children_not_a_list() {
-    block_hit(&decomposition("children:\n  key: a\n"));
+fn the_reader_refusals_are_block_hits() {
+    let cases = [
+        with(child("a"), "problem", Some(json!("A body"))),
+        with(child("a"), "external_waits", Some(json!(["x"]))),
+        with(child("a"), "external_waits", Some(json!([1.5]))),
+        with(child("a"), "kind", Some(json!("design"))),
+        with(child("a"), "kind", None),
+        with(child("a"), "key", None),
+        with(child("a"), "component", Some(json!("agents"))),
+        with(child("a"), "depends_on", Some(json!([1]))),
+    ];
+    for case in cases {
+        let run = block_hit(&decomposition(&[case]));
+        assert_eq!(run.reasons("children-block"), [NOT_A_DECOMPOSITION]);
+    }
 }
 
 #[test]
-fn no_children_key() {
-    block_hit(&decomposition("kids: []\n"));
+fn a_multi_line_title_is_a_block_hit() {
+    let run = block_hit(&decomposition(&[with(
+        child("a"),
+        "title",
+        Some(json!("one\ntwo")),
+    )]));
+    assert_eq!(run.reasons("children-block"), [NOT_A_DECOMPOSITION]);
 }
 
-#[test]
-fn child_not_a_mapping() {
-    block_hit(&decomposition("children:\n  - floor\n"));
-}
+// --- unique-keys ----------------------------------------------------------------
 
 #[test]
 fn duplicate_key() {
-    let run = block_hit(&decomposition(&child_yaml(&[child("a"), child("a")])));
-    contains(&run, "'a'");
+    let run = hits(
+        &decomposition(&[child("a"), child("a"), child("a")]),
+        &["unique-keys", "child-sections"],
+    );
+    assert_eq!(
+        run.reasons("unique-keys"),
+        ["the key 'a' is used by more than one child"]
+    );
+    assert_eq!(
+        run.reasons("child-sections"),
+        ["child 'a': 3 '### a' sections under '## Children'"]
+    );
 }
 
 #[test]
-fn duplicate_yaml_key() {
-    block_hit(&decomposition(
-        "children:\n  - key: a\n    key: b\n    depends_on: []\n",
-    ));
-}
-
-#[test]
-fn missing_key() {
-    block_hit(&decomposition(&child_yaml(&[child("a"), keyless()])));
-}
-
-#[test]
-fn missing_depends_on() {
-    block_hit(&decomposition(&child_yaml(&[with(
-        child("a"),
-        "depends_on",
-        None,
-    )])));
-}
-
-#[test]
-fn depends_on_not_strings() {
-    block_hit(&decomposition(&child_yaml(&[
-        child("a"),
-        with(child("b"), "depends_on", Some(json!([1]))),
-    ])));
+fn empty_key() {
+    let run = hits(
+        &document(
+            &child_yaml(&[child("a"), child("")]),
+            &bodies(&["a"]),
+            &COVERAGE,
+        ),
+        &["unique-keys", "child-sections"],
+    );
+    assert_eq!(run.reasons("unique-keys"), ["child 2: the key is empty"]);
 }
 
 // --- child rules ----------------------------------------------------------------
@@ -515,63 +526,19 @@ const NEEDS: &str =
 
 #[test]
 fn plan_child() {
-    clean(&decomposition(&child_yaml(&[
+    clean(&decomposition(&[
         child("a"),
         with(
             with(child("b"), "kind", Some(json!("plan"))),
             "components",
             None,
         ),
-    ])));
-}
-
-#[test]
-fn kind_design() {
-    let run = hits(
-        &decomposition(&child_yaml(&[with(
-            child("a"),
-            "kind",
-            Some(json!("design")),
-        )])),
-        &["child-kind"],
-    );
-    assert_eq!(
-        run.reasons("child-kind"),
-        ["child 'a': kind 'design' is not 'implementation' or 'plan'"]
-    );
-}
-
-#[test]
-fn kind_missing() {
-    let run = hits(
-        &decomposition(&child_yaml(&[with(child("a"), "kind", None)])),
-        &["child-kind"],
-    );
-    assert_eq!(
-        run.reasons("child-kind"),
-        ["child 'a': kind None is not 'implementation' or 'plan'"]
-    );
-}
-
-#[test]
-fn kind_not_a_string_is_written_as_python_does() {
-    let run = hits(
-        &decomposition(&child_yaml(&[with(
-            child("a"),
-            "kind",
-            Some(json!(["x", 1, true])),
-        )])),
-        &["child-kind"],
-    );
-    assert_eq!(
-        run.reasons("child-kind"),
-        ["child 'a': kind ['x', 1, True] is not 'implementation' or 'plan'"]
-    );
+    ]));
 }
 
 fn component_case(components: Option<Value>, rules: &[&str]) -> Run {
     hits(
-        &decomposition(&child_yaml(&[with(child("a"), "components", components)])),
+        &decomposition(&[with(child("a"), "components", components)]),
         rules,
     )
 }
@@ -583,14 +550,14 @@ fn components_missing() {
 }
 
 #[test]
-fn components_empty() {
-    let run = component_case(Some(json!([])), &["child-component"]);
+fn components_null() {
+    let run = component_case(Some(Value::Null), &["child-component"]);
     assert_eq!(run.reasons("child-component"), [NEEDS]);
 }
 
 #[test]
-fn components_a_string() {
-    let run = component_case(Some(json!("agents")), &["child-component"]);
+fn components_empty() {
+    let run = component_case(Some(json!([])), &["child-component"]);
     assert_eq!(run.reasons("child-component"), [NEEDS]);
 }
 
@@ -604,24 +571,6 @@ fn components_holding_an_empty_name() {
     assert_eq!(
         run.reasons("known-components"),
         ["child 'a': component '' is not in the base config"]
-    );
-}
-
-#[test]
-fn a_component_key() {
-    let run = hits(
-        &decomposition(&child_yaml(&[with(
-            with(child("a"), "components", None),
-            "component",
-            Some(json!("agents")),
-        )])),
-        &["child-component"],
-    );
-    assert_eq!(
-        run.reasons("child-component"),
-        [
-            "child 'a': has a 'component' key; an implementation child names its components in a 'components' list"
-        ]
     );
 }
 
@@ -677,11 +626,11 @@ fn an_unknown_name_twice_is_reported_once() {
 #[test]
 fn plan_child_with_unknown_component() {
     hits(
-        &decomposition(&child_yaml(&[with(
+        &decomposition(&[with(
             with(child("a"), "kind", Some(json!("plan"))),
             "components",
             Some(json!(["nope"])),
-        )])),
+        )]),
         &["known-components"],
     );
 }
@@ -694,17 +643,25 @@ fn depends(key: &str, deps: Value) -> Child {
 
 #[test]
 fn diamond_dependencies() {
-    clean(&decomposition(&child_yaml(&[
+    clean(&decomposition(&[
         child("a"),
         depends("b", json!(["a"])),
         depends("c", json!(["a", "b"])),
-    ])));
+    ]));
+}
+
+#[test]
+fn depends_on_absent_or_null() {
+    clean(&decomposition(&[
+        with(child("a"), "depends_on", None),
+        with(child("b"), "depends_on", Some(Value::Null)),
+    ]));
 }
 
 #[test]
 fn non_sibling_depends_on() {
     let run = hits(
-        &decomposition(&child_yaml(&[child("a"), depends("b", json!(["zzz"]))])),
+        &decomposition(&[child("a"), depends("b", json!(["zzz"]))]),
         &["depends-on-siblings"],
     );
     assert_eq!(
@@ -716,10 +673,7 @@ fn non_sibling_depends_on() {
 #[test]
 fn two_child_cycle() {
     let run = hits(
-        &decomposition(&child_yaml(&[
-            depends("a", json!(["b"])),
-            depends("b", json!(["a"])),
-        ])),
+        &decomposition(&[depends("a", json!(["b"])), depends("b", json!(["a"]))]),
         &["no-cycles"],
     );
     assert_eq!(
@@ -731,7 +685,7 @@ fn two_child_cycle() {
 #[test]
 fn self_dependency() {
     let run = hits(
-        &decomposition(&child_yaml(&[child("a"), depends("b", json!(["b"]))])),
+        &decomposition(&[child("a"), depends("b", json!(["b"]))]),
         &["no-cycles"],
     );
     assert_eq!(
@@ -743,7 +697,7 @@ fn self_dependency() {
 #[test]
 fn duplicate_edges_are_kept() {
     let run = hits(
-        &decomposition(&child_yaml(&[depends("a", json!(["a", "a"]))])),
+        &decomposition(&[depends("a", json!(["a", "a"]))]),
         &["no-cycles"],
     );
     assert_eq!(
@@ -758,11 +712,11 @@ fn duplicate_edges_are_kept() {
 #[test]
 fn cycles_follow_document_order() {
     let run = hits(
-        &decomposition(&child_yaml(&[
+        &decomposition(&[
             depends("a", json!(["b"])),
             depends("b", json!(["c"])),
             depends("c", json!(["a", "b"])),
-        ])),
+        ]),
         &["no-cycles"],
     );
     assert_eq!(
@@ -772,6 +726,162 @@ fn cycles_follow_document_order() {
             "the dependencies form a cycle: b, c, b"
         ]
     );
+}
+
+// --- external-waits ---------------------------------------------------------------
+
+#[test]
+fn positive_waits_are_clean() {
+    clean(&decomposition(&[with(
+        child("a"),
+        "external_waits",
+        Some(json!([1, 859])),
+    )]));
+}
+
+#[test]
+fn a_zero_wait() {
+    let run = hits(
+        &decomposition(&[with(child("a"), "external_waits", Some(json!([859, 0])))]),
+        &["external-waits"],
+    );
+    assert_eq!(
+        run.reasons("external-waits"),
+        ["child 'a': external wait 0 is not a positive issue number"]
+    );
+}
+
+// --- child-sections ---------------------------------------------------------------
+
+#[test]
+fn a_child_without_a_section() {
+    let run = hits(
+        &with_sections(&bodies(&["floor", "rollout"])),
+        &["child-sections"],
+    );
+    assert_eq!(
+        run.reasons("child-sections"),
+        ["child 'decision': no '### decision' section under '## Children'"]
+    );
+}
+
+#[test]
+fn a_section_for_an_unknown_key() {
+    let run = hits(
+        &with_sections(&bodies(&["floor", "decision", "rollout", "extra"])),
+        &["child-sections"],
+    );
+    assert_eq!(
+        run.reasons("child-sections"),
+        ["the decomposition: '### extra' under '## Children' names no child"]
+    );
+}
+
+#[test]
+fn a_child_with_two_sections() {
+    let run = hits(
+        &with_sections(&bodies(&["floor", "decision", "floor", "rollout"])),
+        &["child-sections"],
+    );
+    assert_eq!(
+        run.reasons("child-sections"),
+        ["child 'floor': 2 '### floor' sections under '## Children'"]
+    );
+}
+
+#[test]
+fn a_fenced_section_heading_is_not_a_section() {
+    let run = hits(
+        &with_sections(&format!(
+            "{}```markdown\n{}```\n\n",
+            bodies(&["floor", "decision"]),
+            body("rollout")
+        )),
+        &["child-sections"],
+    );
+    assert_eq!(
+        run.reasons("child-sections"),
+        ["child 'rollout': no '### rollout' section under '## Children'"]
+    );
+}
+
+#[test]
+fn no_children_section() {
+    let run = hits(
+        &base().replace("## Children\n", "## Kids\n"),
+        &["child-sections"],
+    );
+    assert_eq!(
+        run.reasons("child-sections"),
+        ["the decomposition: no '## Children' section"]
+    );
+}
+
+// --- section-layout ---------------------------------------------------------------
+
+const ALL: &str = "['Problem', 'Suggested approach', 'Non-goals', 'Acceptance criteria']";
+
+fn layout_case(floor: &str) -> Run {
+    hits(
+        &with_sections(&format!("{floor}{}", bodies(&["decision", "rollout"]))),
+        &["section-layout"],
+    )
+}
+
+#[test]
+fn a_missing_subsection() {
+    let run = layout_case(&body("floor").replace("#### Non-goals\n\n- Nothing else.\n\n", ""));
+    assert_eq!(
+        run.reasons("section-layout"),
+        [format!(
+            "child 'floor': its '####' subsections are ['Problem', 'Suggested approach', \
+             'Acceptance criteria'], not {ALL}"
+        )]
+    );
+}
+
+#[test]
+fn subsections_out_of_order() {
+    let floor = "### floor\n\n#### Suggested approach\n\n- Do it.\n\n#### Problem\n\nIt is needed.\n\n\
+                 #### Non-goals\n\n- None.\n\n#### Acceptance criteria\n\n1. It is done.\n\n";
+    let run = layout_case(floor);
+    assert_eq!(
+        run.reasons("section-layout"),
+        [format!(
+            "child 'floor': its '####' subsections are ['Suggested approach', 'Problem', \
+             'Non-goals', 'Acceptance criteria'], not {ALL}"
+        )]
+    );
+}
+
+#[test]
+fn an_empty_criteria_list() {
+    let run = layout_case(
+        &body("floor").replace("1. It is done.\n2. It is checked.\n", "- It is done.\n"),
+    );
+    assert_eq!(
+        run.reasons("section-layout"),
+        ["child 'floor': '#### Acceptance criteria' holds no numbered item"]
+    );
+}
+
+#[test]
+fn text_before_problem() {
+    let run =
+        layout_case(&body("floor").replace("### floor\n\n", "### floor\n\nA stray line.\n\n"));
+    assert_eq!(
+        run.reasons("section-layout"),
+        ["child 'floor': text before '#### Problem'"]
+    );
+}
+
+#[test]
+fn an_unknown_section_is_not_laid_out() {
+    let run = hits(
+        &with_sections(&format!("{}### extra\n\nAnything.\n\n", bodies(&KEYS))),
+        &["child-sections"],
+    );
+    assert!(run.reasons("section-layout").is_empty());
 }
 
 // --- coverage -------------------------------------------------------------------------
@@ -784,7 +894,7 @@ fn coverage_case(decomposition: &str, issue: &str, hit: bool) -> Run {
 #[test]
 fn missing_coverage_row() {
     let run = coverage_case(
-        &decomposition_with(CHILDREN, &COVERAGE[..2], None),
+        &document(CHILDREN, &bodies(&KEYS), &COVERAGE[..2]),
         &issue(),
         true,
     );
@@ -797,7 +907,7 @@ fn missing_coverage_row() {
 #[test]
 fn empty_covered_by_cell() {
     let rows = [COVERAGE[0], COVERAGE[1], "| 3. It rolls out |  |"];
-    let run = coverage_case(&decomposition_with(CHILDREN, &rows, None), &issue(), true);
+    let run = coverage_case(&document(CHILDREN, &bodies(&KEYS), &rows), &issue(), true);
     contains(&run, "criterion 3");
 }
 
@@ -808,7 +918,7 @@ fn reworded_rows() {
         "| 2) Read by the decision | `decision` |",
         COVERAGE[2],
     ];
-    coverage_case(&decomposition_with(CHILDREN, &rows, None), &issue(), false);
+    coverage_case(&document(CHILDREN, &bodies(&KEYS), &rows), &issue(), false);
 }
 
 #[test]
@@ -818,7 +928,7 @@ fn criteria_in_paren_form() {
         .replace("2.", "2)")
         .replace("3.", "3)");
     coverage_case(
-        &decomposition(CHILDREN),
+        &base(),
         &issue_with(&paren, "## Acceptance criteria"),
         false,
     );
@@ -827,7 +937,7 @@ fn criteria_in_paren_form() {
 #[test]
 fn bullet_criteria() {
     let run = coverage_case(
-        &decomposition(CHILDREN),
+        &base(),
         &issue_with("- one\n- two\n", "## Acceptance criteria"),
         true,
     );
@@ -839,7 +949,7 @@ fn bullet_criteria() {
 
 #[test]
 fn no_criteria_section() {
-    let run = coverage_case(&decomposition(CHILDREN), &issue_with("", ""), true);
+    let run = coverage_case(&base(), &issue_with("", ""), true);
     assert_eq!(
         run.reasons("coverage"),
         ["the issue document: no '## Acceptance criteria' section"]
@@ -849,12 +959,12 @@ fn no_criteria_section() {
 #[test]
 fn row_10_does_not_cover_1() {
     let rows = ["| 10. x | a |", COVERAGE[1], COVERAGE[2]];
-    coverage_case(&decomposition_with(CHILDREN, &rows, None), &issue(), true);
+    coverage_case(&document(CHILDREN, &bodies(&KEYS), &rows), &issue(), true);
 }
 
 #[test]
 fn no_coverage_table_header() {
-    let text = decomposition(CHILDREN).replace(
+    let text = base().replace(
         "| Acceptance criterion of the issue | Covered by |\n| --- | --- |\n",
         "",
     );
@@ -867,7 +977,7 @@ fn no_coverage_table_header() {
 
 #[test]
 fn no_coverage_section() {
-    let text = decomposition(CHILDREN).replace("## Coverage\n", "## Mapping\n");
+    let text = base().replace("## Coverage\n", "## Mapping\n");
     let run = coverage_case(&text, &issue(), true);
     assert_eq!(
         run.reasons("coverage"),
@@ -884,11 +994,7 @@ fn unusable(bundle: &Bundle) -> String {
 }
 
 fn with_config(config: &[u8]) -> Bundle {
-    bundle_of(
-        decomposition(CHILDREN).into_bytes(),
-        issue().into_bytes(),
-        config.to_vec(),
-    )
+    bundle_of(base().into_bytes(), issue().into_bytes(), config.to_vec())
 }
 
 #[test]
@@ -941,7 +1047,7 @@ fn decomposition_not_utf8() {
 #[test]
 fn issue_document_not_utf8() {
     let bundle = bundle_of(
-        decomposition(CHILDREN).into_bytes(),
+        base().into_bytes(),
         b"# Issue\n\xff".to_vec(),
         config_yaml(&BASE_COMPONENTS),
     );
@@ -953,7 +1059,7 @@ fn issue_document_not_utf8() {
 
 #[test]
 fn a_broken_binding_is_unusable() {
-    let mut bundle = bundle(&decomposition(CHILDREN), &issue());
+    let mut bundle = bundle(&base(), &issue());
     bundle.decomposition.bytes.push(b'x');
     let message = unusable(&bundle);
     assert!(
