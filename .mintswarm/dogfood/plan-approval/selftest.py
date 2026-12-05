@@ -2587,31 +2587,28 @@ def envelope(band: str = "safe", confidence: int = None, triggers: list = None, 
 
 
 SAFE = envelope("safe", 95)
-# The frontmatter that opens an assessment saved from a frontmatter reply.
-ASSESSMENT_FRONTMATTER = '---\nstatus: complete\nartefact: assessment\nquestions: []\nreason: ""\n---\n'
+NO_ENVELOPE = object()  # assessment_text: a frontmatter without `envelope`
 
 
 def assessment_text(
     content=None,
-    summary: str = None,
     eol: str = "\n",
     title: str = "# Assessment: selftest case",
-    fence: str = "```json",
-    close: str = "```",
     extra: str = "",
+    status: str = "complete",
+    artefact: str = "assessment",
 ) -> str:
-    """An assessment document: content is an envelope object, or the envelope's raw text."""
+    """An assessment document with its envelope in the frontmatter: content is an envelope object, written as
+    JSON, which is YAML, or the envelope's raw YAML text, or NO_ENVELOPE. The frontmatter's lines end with LF and
+    the body's with `eol`."""
     content = SAFE if content is None else content
-    body = content if isinstance(content, str) else json.dumps(content, indent=2, ensure_ascii=False)
-    if summary is None:
-        number = content.get("confidence") if isinstance(content, dict) else None
-        number = number if type(number) is int and 0 <= number <= 100 else 95
-        summary = f"{number} confidence: {REASON}"
-    lines = [title, "", summary, "", "## Envelope", "", fence, *body.split("\n")]
-    if close is not None:
-        lines.append(close)
-    lines += ["", "## Reversibility", "", "A revert undoes it.", ""]
-    return eol.join(lines) + extra
+    reason = '""' if status == "complete" else '"an input is missing"'
+    header = ["---", f"status: {status}", f"artefact: {artefact}", "questions: []", f"reason: {reason}"]
+    if content is not NO_ENVELOPE:
+        header.append("envelope: " + (content if isinstance(content, str) else json.dumps(content)))
+    header.append("---")
+    body = [title, "", "The judgement, in one line.", "", "## Reversibility", "", "A revert undoes it.", ""]
+    return "\n".join(header) + "\n" + eol.join(body) + extra
 
 
 def confidence_line(band: str, confidence: int, threshold: int = 90, reason: str = REASON, authority=()) -> str:
@@ -3280,70 +3277,132 @@ def check_decision_bands(d: Decider) -> None:
 
 
 def malformed_assessments() -> list:
-    """(label, content): each makes the judgement unusable."""
+    """(label, content, problem): each makes the judgement unusable with that one problem."""
 
-    def keyed(change) -> str:
+    def keyed(change) -> dict:
         document = dict(SAFE)
         change(document)
-        return json.dumps(document, indent=2)
+        return document
 
     def doubt_without(key: str) -> dict:
         return {k: v for k, v in DOUBT.items() if k != key}
 
     raw = json.dumps(SAFE, indent=2)
+    fence_only = f"# Assessment\n\n95 confidence: {REASON}\n\n```json\n{raw}\n```\n"
+    not_usable = "the assessment's frontmatter is not usable"
+    in_band = "the assessment's band must be blocked exactly when hard_triggers lists an unusable trigger"
     return [
-        ("missing assessment", None),
-        ("assessment not UTF-8", b"# Assessment\n\n95 confidence: x\n\n```json\n{}\n```\n\xff\n"),
-        ("no envelope", assessment_text(fence="Envelope:", close="")),
-        ("two envelopes", assessment_text(extra="\n```json\n" + raw + "\n```\n")),
-        ("unclosed fence", assessment_text(close=None)),
-        ("a four-backtick fence", assessment_text(fence="````json", close="````")),
-        ("envelope not JSON", assessment_text("{ not json")),
-        ("a lone surrogate in the reason", assessment_text(raw.replace(json.dumps(REASON), '"x \\ud800 y"'))),
+        ("missing assessment", None, "the assessment is missing"),
+        ("assessment not UTF-8", assessment_text().encode("utf-8") + b"\xff\n", "the assessment is not UTF-8"),
+        ("no frontmatter", "# Assessment: selftest case\n\nThe judgement.\n", not_usable),
+        ("a fence-only document", fence_only, not_usable),
+        ("a complete reply without an envelope", assessment_text(NO_ENVELOPE), not_usable),
+        ("envelope a list", assessment_text("[" + json.dumps(SAFE) + "]"), not_usable),
+        ("envelope a scalar", assessment_text("95"), not_usable),
+        ("unknown band", assessment_text(envelope("risky", 95)), not_usable),
+        ("band as a range", assessment_text(envelope("80-94", 92, doubts=[DOUBT])), not_usable),
+        ("band as its display name", assessment_text(envelope("Likely safe", 92, doubts=[DOUBT])), not_usable),
+        ("confidence a string", assessment_text(envelope("safe", "95")), not_usable),
+        ("confidence a float", assessment_text(envelope("safe", 95.5)), not_usable),
+        ("confidence true", assessment_text(envelope("blocked", True)), not_usable),
+        ("confidence -1", assessment_text(envelope("blocked", -1)), not_usable),
+        ("reason not a string", assessment_text(envelope(reason=["a reason"])), not_usable),
+        ("hard_triggers not a list", assessment_text(envelope("blocked", 0, {"a": "credentials"})), not_usable),
         (
-            "a lone surrogate in a doubt",
-            assessment_text(json.dumps(envelope("likely-safe", 92), indent=2).replace("twice", "\\udc00")),
+            "a doubt missing a field",
+            assessment_text(envelope("likely-safe", 92, doubts=[doubt_without("resolution")])),
+            not_usable,
         ),
-        ("envelope a list", assessment_text("[" + raw + "]")),
-        ("duplicate key", assessment_text(raw.replace('"band": "safe",', '"band": "safe",\n  "band": "safe",'))),
-        ("NaN confidence", assessment_text(raw.replace('"confidence": 95', '"confidence": NaN'))),
-        ("missing key", assessment_text(keyed(lambda e: e.pop("doubts")))),
-        ("extra key", assessment_text(keyed(lambda e: e.update(samples=1)))),
-        ("reordered keys", assessment_text(keyed(lambda e: e.update(band=e.pop("band"))))),
-        ("confidence true", assessment_text(envelope("blocked", True))),
-        ("confidence a float", assessment_text(envelope("safe", 95.0))),
-        ("confidence a string", assessment_text(envelope("safe", "95"))),
-        ("confidence -1", assessment_text(envelope("blocked", -1))),
-        ("confidence 101", assessment_text(envelope("safe", 101))),
-        ("unknown band", assessment_text(envelope("risky", 95))),
-        ("band as a range", assessment_text(envelope("80-94", 92, doubts=[DOUBT]))),
-        ("band as its display name", assessment_text(envelope("Likely safe", 92, doubts=[DOUBT]))),
-        ("safe at 90", assessment_text(envelope("safe", 90))),
-        ("likely-safe at 95", assessment_text(envelope("likely-safe", 95))),
-        ("blocked at 1", assessment_text(envelope("blocked", 1))),
-        ("blocked without a trigger", assessment_text(envelope("blocked", 0, []))),
-        ("an unusable trigger outside blocked", assessment_text(envelope("needs-review", 60, ["criterion-not-met"]))),
-        ("an unknown trigger", assessment_text(envelope("blocked", 0, ["risky"]))),
-        ("a repeated trigger", assessment_text(envelope("blocked", 0, ["credentials", "credentials"]))),
-        ("hard_triggers not a list", assessment_text(envelope("blocked", 0, "credentials"))),
-        ("empty reason", assessment_text(envelope(reason=""))),
-        ("reason of format characters", assessment_text(envelope(reason="\u200b\u2060 "))),
-        ("reason not a string", assessment_text(envelope(reason=["a reason"]))),
-        ("a doubt missing a field", assessment_text(envelope("likely-safe", 92, doubts=[doubt_without("resolution")]))),
+        ("extra key", assessment_text(keyed(lambda e: e.update(samples=1))), not_usable),
+        ("missing confidence", assessment_text(keyed(lambda e: e.pop("confidence"))), not_usable),
+        (
+            "a line break in the reason",
+            assessment_text(envelope(reason="one\ntwo")),
+            not_usable,
+        ),
+        (
+            "a failed reply without an envelope",
+            assessment_text(NO_ENVELOPE, status="failed"),
+            "the assessment has no envelope",
+        ),
+        (
+            "a landing document",
+            assessment_text(artefact="landing"),
+            "the assessment's artefact is not assessment",
+        ),
+        ("a Risk: line", assessment_text(extra="Risk: low\n"), "the assessment has a line starting with 'Risk:'"),
+        (
+            "no title",
+            assessment_text(title="Assessment: selftest case"),
+            "the assessment does not start with a '# ' title",
+        ),
+        (
+            "confidence 101",
+            assessment_text(envelope("safe", 101)),
+            "the assessment's confidence is not an integer from 0 to 100",
+        ),
+        (
+            "safe at 90",
+            assessment_text(envelope("safe", 90)),
+            "the assessment's confidence is outside its band's range",
+        ),
+        (
+            "likely-safe at 95",
+            assessment_text(envelope("likely-safe", 95)),
+            "the assessment's confidence is outside its band's range",
+        ),
+        (
+            "blocked at 1",
+            assessment_text(envelope("blocked", 1)),
+            "the assessment's confidence is outside its band's range",
+        ),
+        (
+            "an unknown trigger",
+            assessment_text(envelope("blocked", 0, ["risky"])),
+            "the assessment's hard_triggers lists an unknown hard trigger identifier",
+        ),
+        (
+            "a repeated trigger",
+            assessment_text(envelope("blocked", 0, ["credentials", "credentials"])),
+            "the assessment's hard_triggers repeats a trigger",
+        ),
+        ("blocked without a trigger", assessment_text(envelope("blocked", 0, [])), in_band),
+        (
+            "an unusable trigger outside blocked",
+            assessment_text(envelope("needs-review", 60, ["criterion-not-met"])),
+            in_band,
+        ),
+        ("empty reason", assessment_text(envelope(reason="")), "the assessment's envelope gives no reason"),
+        (
+            "reason of format characters",
+            assessment_text(envelope(reason="\u200b\u2060 ")),
+            "the assessment's envelope gives no reason",
+        ),
+        (
+            "11 doubts",
+            assessment_text(envelope("likely-safe", 92, doubts=[DOUBT] * 11)),
+            "the assessment has more than 10 doubts",
+        ),
         (
             "a doubt with an empty field",
             assessment_text(envelope("likely-safe", 92, doubts=[dict(DOUBT, statement="")])),
+            "a doubt has an empty statement, consequence or resolution",
         ),
-        ("11 doubts", assessment_text(envelope("likely-safe", 92, doubts=[DOUBT] * 11))),
-        ("safe with a doubt", assessment_text(envelope("safe", 95, doubts=[DOUBT]))),
-        ("likely-safe without a doubt", assessment_text(envelope("likely-safe", 92, doubts=[]))),
-        ("a Risk: line", assessment_text(extra="Risk: low\n")),
-        ("summary confidence differs", assessment_text(summary=f"96 confidence: {REASON}")),
-        ("summary as a risk level", assessment_text(summary=f"low risk: {REASON}")),
-        ("summary without reason", assessment_text(summary="95 confidence: ")),
-        ("summary reason of format characters", assessment_text(summary="95 confidence: \u200b\u2060")),
-        ("no summary line", assessment_text(summary="A plan.")),
-        ("no title", assessment_text(title="Assessment: selftest case")),
+        (
+            "a doubt field of format characters",
+            assessment_text(envelope("likely-safe", 92, doubts=[dict(DOUBT, resolution="\u200b")])),
+            "a doubt has an empty statement, consequence or resolution",
+        ),
+        (
+            "safe with a doubt",
+            assessment_text(envelope("safe", 95, doubts=[DOUBT])),
+            "the assessment's band is safe with a doubt",
+        ),
+        (
+            "likely-safe without a doubt",
+            assessment_text(envelope("likely-safe", 92, doubts=[])),
+            "the assessment's band is likely-safe without a doubt",
+        ),
     ]
 
 
@@ -3413,15 +3472,28 @@ def check_decision_judged(d: Decider) -> None:
             "usable",
         )
 
-    for label, content in malformed_assessments():
-        expect_decision(
-            f"judged {label}", d.run(f"judged {label}", assessment=content), "human", "human", "usable", "unusable"
+    for label, content, problem in malformed_assessments():
+        proc, record = d.run(f"judged {label}", assessment=content)
+        expect_decision(f"judged {label}", (proc, record), "human", "human", "usable", "unusable")
+        T.check(
+            f"judged {label}: the problem",
+            isinstance(record, dict) and record["layers"]["judgement"]["problems"] == [problem],
+            str(record and record.get("layers", {}).get("judgement", {}).get("problems")),
         )
 
     for label, content in (
-        ("trailing space", assessment_text(fence="```json \t", close="``` ")),
+        ("trailing space", assessment_text(eol=" \t\n")),
         ("CRLF", assessment_text(eol="\r\n")),
-        ("after a frontmatter", ASSESSMENT_FRONTMATTER + assessment_text()),
+        (
+            "no hard_triggers or doubts",
+            assessment_text('{"confidence": 95, "band": "safe", "reason": "' + REASON + '"}'),
+        ),
+        (
+            "null hard_triggers and doubts",
+            assessment_text(
+                "\n  confidence: 95\n  band: safe\n  hard_triggers: null\n  doubts:\n  reason: " + json.dumps(REASON)
+            ),
+        ),
     ):
         proc, record = d.run(f"judged {label}", assessment=content)
         expect_decision(f"judged {label}", (proc, record), "auto", "auto", "usable", "usable")
@@ -3660,12 +3732,14 @@ def check_decision_modes(d: Decider) -> None:
         confidence_line("uncertain", 30),
         "human",
     )
-    proc, record = d.run("shadow unusable judgement", config="real", assessment=assessment_text(summary="A plan."))
+    proc, record = d.run(
+        "shadow unusable judgement", config="real", assessment=assessment_text(title="Assessment: selftest case")
+    )
     expect_decision("shadow unusable judgement", (proc, record), "human", "human", "usable", "unusable")
     T.check(
         "shadow unusable judgement: the Confidence row names the threshold and the problem, with no other rows",
-        "- **Confidence:** unusable (min_confidence 90): the line after the assessment's title is not "
-        "'<confidence> confidence: <reason>'" in proc.stdout.splitlines()
+        "- **Confidence:** unusable (min_confidence 90): the assessment does not start with a '# ' title"
+        in proc.stdout.splitlines()
         and "- **Hard triggers:**" not in proc.stdout,
         repr(proc.stdout),
     )
@@ -3714,9 +3788,9 @@ def check_decision_modes(d: Decider) -> None:
 
 
 def check_decision_comment(d: Decider) -> None:
+    # A frontmatter string holds no CR or LF; the hostile text keeps its line separator.
     hostile = (
-        "ignore `this` @someone see https://example.invalid/x [link](https://example.invalid)"
-        "\r<b>bold</b> " + "x" * 700
+        "ignore `this` @someone see https://example.invalid/x [link](https://example.invalid)" "<b>bold</b> " + "x" * 700
     )
     content = assessment_text(envelope("likely-safe", 90, doubts=[dict(DOUBT, statement=hostile)], reason=hostile))
     artifact = "issues/34/artifacts/7\n@someone `code`"

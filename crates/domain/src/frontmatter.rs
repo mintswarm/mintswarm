@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::artefact::ArtefactKind;
+use crate::assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 use crate::decomposition::DecompositionData;
 use crate::question::{Question, QuestionOption, Recommendation, Reference, null_as_default};
 use crate::work::OutcomeStatus;
@@ -194,6 +195,10 @@ pub enum KindFrontmatter {
     Plain(Frontmatter<NoData>),
     /// A decomposition, with its children.
     Decomposition(Frontmatter<DecompositionData>),
+    /// An assessment, with its envelope.
+    Assessment(Frontmatter<AssessmentData>),
+    /// A landing document, with its envelope.
+    Landing(Frontmatter<LandingData>),
 }
 
 impl KindFrontmatter {
@@ -202,6 +207,17 @@ impl KindFrontmatter {
         match self {
             Self::Plain(frontmatter) => &frontmatter.header,
             Self::Decomposition(frontmatter) => &frontmatter.header,
+            Self::Assessment(frontmatter) => &frontmatter.header,
+            Self::Landing(frontmatter) => &frontmatter.header,
+        }
+    }
+
+    /// The assessment envelope of an assessment or a landing document, when it has one.
+    pub fn envelope(&self) -> Option<&AssessmentEnvelope> {
+        match self {
+            Self::Assessment(frontmatter) => frontmatter.data.envelope.as_ref(),
+            Self::Landing(frontmatter) => frontmatter.data.envelope.as_ref(),
+            Self::Plain(_) | Self::Decomposition(_) => None,
         }
     }
 }
@@ -211,7 +227,8 @@ impl KindFrontmatter {
 /// # Errors
 ///
 /// [`FrontmatterError::NoDataType`] for a kind whose [`ArtefactKind::data_message`] is set but
-/// that no arm here reads, and otherwise what [`Frontmatter::from_value`] refuses, such as
+/// that no arm here reads, [`FrontmatterError::Data`] for a `complete` assessment or landing
+/// document without an envelope, and otherwise what [`Frontmatter::from_value`] refuses, such as
 /// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter.
 pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, FrontmatterError> {
     match kind {
@@ -220,9 +237,32 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
         ArtefactKind::Decomposition => {
             Frontmatter::from_value(kind, value).map(KindFrontmatter::Decomposition)
         }
+        ArtefactKind::Assessment => {
+            let read: Frontmatter<AssessmentData> = Frontmatter::from_value(kind, value)?;
+            envelope_present(&read.header, read.data.envelope.as_ref())?;
+            Ok(KindFrontmatter::Assessment(read))
+        }
+        ArtefactKind::Landing => {
+            let read: Frontmatter<LandingData> = Frontmatter::from_value(kind, value)?;
+            envelope_present(&read.header, read.data.envelope.as_ref())?;
+            Ok(KindFrontmatter::Landing(read))
+        }
         _ if kind.data_message().is_some() => Err(FrontmatterError::NoDataType { kind }),
         _ => Frontmatter::from_value(kind, value).map(KindFrontmatter::Plain),
     }
+}
+
+/// Refuses a `complete` reply whose envelope is absent or `null`; the schema cannot require it.
+fn envelope_present(
+    header: &Header,
+    envelope: Option<&AssessmentEnvelope>,
+) -> Result<(), FrontmatterError> {
+    if header.status == OutcomeStatus::Complete && envelope.is_none() {
+        return Err(FrontmatterError::Data(
+            "a complete reply needs an envelope".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses the first key of the object `value`, at path `at`, that is not in `fields`. A value
@@ -344,6 +384,7 @@ mod tests {
     };
     use crate::artefact::ArtefactKind;
     use crate::decomposition::ChildKind;
+    use crate::records::{Band, Doubt};
     use crate::work::OutcomeStatus;
 
     fn minimal() -> Value {
@@ -575,12 +616,26 @@ mod tests {
         assert_eq!(struct_fields::<String>(), None);
     }
 
-    /// The minimal sample for `kind`, with one child for a decomposition.
+    /// The minimal sample for `kind`, with one child for a decomposition and an envelope for an
+    /// assessment or a landing document.
     fn minimal_of(kind: ArtefactKind) -> Value {
         let mut value = minimal();
         value["artefact"] = json!(kind.as_str());
         if kind == ArtefactKind::Decomposition {
             value["children"] = json!([{ "key": "a", "kind": "implementation", "title": "A" }]);
+        }
+        if matches!(kind, ArtefactKind::Assessment | ArtefactKind::Landing) {
+            value["envelope"] = json!({
+                "confidence": 72,
+                "band": "needs-review",
+                "hard_triggers": ["config"],
+                "reason": "It changes the config.",
+                "doubts": [{
+                    "statement": "The gate may miss it.",
+                    "consequence": "A broken gate lands.",
+                    "resolution": "Run the gate."
+                }]
+            });
         }
         value
     }
@@ -596,6 +651,16 @@ mod tests {
                     assert!(
                         matches!(&frontmatter, KindFrontmatter::Decomposition(read)
                             if read.data.children.len() == 1),
+                        "{kind:?}"
+                    );
+                } else if kind == ArtefactKind::Assessment {
+                    assert!(
+                        matches!(frontmatter, KindFrontmatter::Assessment(_)),
+                        "{kind:?}"
+                    );
+                } else if kind == ArtefactKind::Landing {
+                    assert!(
+                        matches!(frontmatter, KindFrontmatter::Landing(_)),
                         "{kind:?}"
                     );
                 } else {
@@ -697,6 +762,131 @@ mod tests {
                 matches!(read, Err(FrontmatterError::Data(_))),
                 "{name}: {read:?}"
             );
+        }
+    }
+
+    /// Reads the minimal `kind` sample after `change`.
+    fn judged(
+        kind: ArtefactKind,
+        change: impl FnOnce(&mut Value),
+    ) -> Result<KindFrontmatter, FrontmatterError> {
+        let mut value = minimal_of(kind);
+        change(&mut value);
+        read_kind(kind, value)
+    }
+
+    const JUDGED: [ArtefactKind; 2] = [ArtefactKind::Assessment, ArtefactKind::Landing];
+
+    #[test]
+    fn an_envelope_reads() {
+        for kind in JUDGED {
+            let read = judged(kind, |_| {}).expect("the envelope reads");
+            let envelope = read.envelope().expect("an envelope");
+            assert_eq!(envelope.confidence, 72, "{kind:?}");
+            assert_eq!(envelope.band, Band::NeedsReview, "{kind:?}");
+            assert_eq!(envelope.hard_triggers, ["config"], "{kind:?}");
+            assert_eq!(envelope.reason, "It changes the config.", "{kind:?}");
+            assert_eq!(
+                envelope.doubts,
+                [Doubt {
+                    statement: "The gate may miss it.".to_owned(),
+                    consequence: "A broken gate lands.".to_owned(),
+                    resolution: "Run the gate.".to_owned(),
+                }],
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn absent_or_null_envelope_lists_read_as_empty() {
+        for kind in JUDGED {
+            let absent = judged(kind, |value| {
+                let envelope = value["envelope"].as_object_mut().expect("an object");
+                envelope.remove("hard_triggers");
+                envelope.remove("doubts");
+            })
+            .expect("absent lists read");
+            let envelope = absent.envelope().expect("an envelope");
+            assert!(envelope.hard_triggers.is_empty() && envelope.doubts.is_empty());
+
+            let null = judged(kind, |value| {
+                value["envelope"]["hard_triggers"] = Value::Null;
+                value["envelope"]["doubts"] = Value::Null;
+            })
+            .expect("null lists read");
+            let envelope = null.envelope().expect("an envelope");
+            assert!(envelope.hard_triggers.is_empty() && envelope.doubts.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_complete_reply_without_an_envelope_is_refused() {
+        for kind in JUDGED {
+            let missing = judged(kind, |value| {
+                value.as_object_mut().expect("an object").remove("envelope");
+            });
+            assert!(
+                matches!(missing, Err(FrontmatterError::Data(_))),
+                "{kind:?}: {missing:?}"
+            );
+            let null = judged(kind, |value| value["envelope"] = Value::Null);
+            assert!(
+                matches!(null, Err(FrontmatterError::Data(_))),
+                "{kind:?}: {null:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_reply_without_an_envelope_reads() {
+        for kind in JUDGED {
+            let read = judged(kind, |value| {
+                value["status"] = json!("failed");
+                value["reason"] = json!("An input is missing.");
+                value.as_object_mut().expect("an object").remove("envelope");
+            })
+            .expect("a failed reply reads without an envelope");
+            assert_eq!(read.envelope(), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_envelope_is_refused() {
+        let cases: [(&str, Mutation); 7] = [
+            ("an unknown band", |value| {
+                value["envelope"]["band"] = json!("likely_safe");
+            }),
+            ("an unknown envelope key", |value| {
+                value["envelope"]["extra"] = json!(1);
+            }),
+            ("an unknown doubt key", |value| {
+                value["envelope"]["doubts"][0]["extra"] = json!(1);
+            }),
+            ("a string confidence", |value| {
+                value["envelope"]["confidence"] = json!("72");
+            }),
+            ("a fractional confidence", |value| {
+                value["envelope"]["confidence"] = json!(72.5);
+            }),
+            ("a negative confidence", |value| {
+                value["envelope"]["confidence"] = json!(-1);
+            }),
+            ("a doubt without a resolution", |value| {
+                value["envelope"]["doubts"][0]
+                    .as_object_mut()
+                    .expect("an object")
+                    .remove("resolution");
+            }),
+        ];
+        for kind in JUDGED {
+            for (name, mutate) in cases {
+                let read = judged(kind, mutate);
+                assert!(
+                    matches!(read, Err(FrontmatterError::Data(_))),
+                    "{kind:?} {name}: {read:?}"
+                );
+            }
         }
     }
 
