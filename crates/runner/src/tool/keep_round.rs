@@ -22,9 +22,9 @@
 //! A review round copies `.mintswarm/job/outputs/review.md`, which is required and must be UTF-8
 //! with a title starting `# Review round N:`, and `.mintswarm/job/outputs/address.md` when it
 //! exists, whose title must start `# Address round N:`. A document's title is its first line
-//! after a leading frontmatter block, or line 1 when it has none. With `--no-address` the address document is
-//! ignored entirely. Each job file is read without following a symbolic link: a link or a file
-//! that is not regular is refused.
+//! after a leading frontmatter block, or line 1 when it has none. With `--no-address` the address
+//! document is ignored entirely. Each job file is read without following a symbolic link: a link
+//! or a file that is not regular is refused.
 //!
 //! Where rounds are kept. DIR must be absolute and not a symbolic link (a trailing `/` does not
 //! hide one). DIR is resolved as `os.path.realpath` resolves it, and neither the result nor any

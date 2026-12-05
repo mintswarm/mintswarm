@@ -7,7 +7,8 @@
 //! - an error carries only where decoding stopped, in characters. It carries no message: callers
 //!   give their own.
 //!
-//! A number keeps its literal text, from which [`Value::as_u64`] reads a token count. Nesting deeper than [`MAX_DEPTH`] is an error at the opening bracket.
+//! A number keeps its literal text, from which [`Value::as_u64`] reads a token count. Nesting
+//! deeper than [`MAX_DEPTH`] is an error at the opening bracket.
 
 /// The deepest nesting of arrays and objects decoded.
 pub const MAX_DEPTH: usize = 512;

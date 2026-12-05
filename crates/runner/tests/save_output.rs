@@ -1,9 +1,9 @@
 //! `mintswarm-runner tool save-output` run as the built binary, each case in a temporary
 //! directory of its own, against the exit code, stdout, stderr and directory contents written in
 //! the test: a frontmatter reply is saved with its record, a transcript names the message it saved
-//! from, a rejected reply prints the fault and the broken rule and leaves no file, and a usage error, a missing or bad
-//! `--round`, an unreadable input or an unwritable output is refused with exit 2 and leaves the
-//! directory as it was.
+//! from, a rejected reply prints the fault and the broken rule and leaves no file, and a usage
+//! error, a missing or bad `--round`, an unreadable input or an unwritable output is refused with
+//! exit 2 and leaves the directory as it was.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
