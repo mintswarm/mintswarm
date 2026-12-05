@@ -58,5 +58,5 @@ reason: ""
 - web-lint: no path of the change matches the gate.
 
 ## From cache
-- rust-format: head `0123456`, recorded at 2026-12-01T10:00:00Z.
+- rust-format: head `<head>`, recorded at `<recorded_at>`.
 ````

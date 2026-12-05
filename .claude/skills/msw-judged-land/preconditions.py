@@ -19,7 +19,7 @@ message.
 The policy is the maintainer's standing judged-80 policy: threshold 80, the `credentials` hard
 trigger waived, and the floor rules `require-human-paths` and `require-human-components` waived;
 for plans, a `blocking-questions` hit counts as answered when a Q&A record holds the exact text
-of every `Must decide` and `Recommended` question. No waiver covers a change to a PROTECTED path:
+of every `must_decide` and `recommended` question the hit's reasons name. No waiver covers a change to a PROTECTED path:
 those are the files the judged paths run or trust, and every change to them goes to the
 maintainer.
 
@@ -128,7 +128,7 @@ PLAN_TOOL = "mintswarm-approval-decision"
 PLAN_VERSIONS = (4,)
 STEER = "<!-- mintswarm: steer -->"
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-QUESTION = re.compile(r"^- \*\*(Must decide|Recommended):\*\* (.+?)(?: → .*)?$")
+QUESTION = re.compile(r"(?:analysis|plan): blocking question \((?:must_decide|recommended)\): (.+)")
 
 
 class Refusal(Exception):
@@ -233,14 +233,25 @@ def landing(args: dict) -> str:
     return ""
 
 
-def plan_questions(document: str) -> list:
-    """The text of every `Must decide` and `Recommended` question in a document's Questions section."""
-    section = re.search(r"^## Questions\s*\n(.*?)(?=^## |\Z)", document, re.M | re.S)
+def plan_questions(layer) -> list:
+    """The text of every blocking question in the `blocking-questions` rule of a usable floor layer.
+
+    Each reason of the rule is `<what>: blocking question (<kind>): <text>`, the questions the
+    floor read from the analysis's and the plan's frontmatter or result records; any other reason
+    refuses `unanswered-question`, so a document the floor could not read is never taken as answered.
+    """
     found = []
-    for line in section.group(1).splitlines() if section else []:
-        match = QUESTION.match(line.rstrip())
-        if match:
-            found.append(match.group(2).strip())
+    for rule in layer["rules"]:
+        if rule.get("rule") != "blocking-questions":
+            continue
+        reasons = rule.get("reasons")
+        if not isinstance(reasons, list):
+            refuse("unanswered-question", "the blocking-questions rule has no reasons")
+        for reason in reasons:
+            match = QUESTION.fullmatch(reason) if isinstance(reason, str) else None
+            if not match:
+                refuse("unanswered-question", f"a blocking-questions reason is not a question: {reason!r}")
+            found.append(match.group(1))
     return found
 
 
@@ -280,7 +291,7 @@ def footprint_files(plan: str) -> list:
 def plan(args: dict) -> str:
     rec = record(args["--record"], PLAN_TOOL, PLAN_VERSIONS)
     data = Path(args["--plan"]).read_bytes()
-    analysis = Path(args["--analysis"]).read_bytes().decode("utf-8")
+    Path(args["--analysis"]).read_bytes()
     if rec["subject"]["plan"]["sha256"] != hashlib.sha256(data).hexdigest():
         refuse("digest-mismatch", "the decision record was made for another plan")
     if rec["subject"]["base"]["commit"] != args["--base"]:
@@ -293,7 +304,7 @@ def plan(args: dict) -> str:
             continue
         if hit != "blocking-questions":
             refuse("floor-hit", f"plan floor hit outside the waived rules: {hit}")
-        questions = plan_questions(analysis) + plan_questions(text)
+        questions = plan_questions(rec["layers"]["floor"])
         records = qa_records(comments(args["--qa"]), args["--keeper"], args["--bee"], args["--cutover"])
         open_ = [q for q in questions if not any(q in body for body in records)]
         if not questions or open_:

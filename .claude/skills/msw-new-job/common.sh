@@ -323,11 +323,18 @@ msw_ancestors() {
             --responses .mintswarm/job/ancestors/responses --issue "$1" --base "$base")
 }
 
-# msw_save_document DOCUMENT OUTPUT [ROUND]: copies a saved stage document whose first byte is
-# `#`, or saves a transcript with tool save-output; refuses document-invalid otherwise.
+# msw_saved_document FILE: true when FILE is a saved stage document, its first bytes `#`, or `---`
+# followed by LF, the opening line of its frontmatter.
+msw_saved_document() {
+    [ -f "$1" ] || return 1
+    [ "$(head -c1 "$1")" = "#" ] || [ "$(head -c4 "$1" | tr '\n' '|')" = "---|" ]
+}
+
+# msw_save_document DOCUMENT OUTPUT [ROUND]: copies a saved stage document (msw_saved_document),
+# or saves a transcript with tool save-output; refuses document-invalid otherwise.
 msw_save_document() {
     mkdir -p "$(dirname "$2")"
-    if [ -f "$1" ] && [ "$(head -c1 "$1")" = "#" ]; then
+    if msw_saved_document "$1"; then
         cp "$1" "$2"
     elif [ -f "$1" ] && (cd "$MSW_ROOT" && msw_tool --head "origin/$(msw_work_branch)" save-output --round "${3:-1}" "$1" "$2" >/dev/null); then
         :

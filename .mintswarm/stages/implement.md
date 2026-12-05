@@ -61,7 +61,7 @@ questions:
     shape: yes_no
     recommendation: {choice: ["yes"], reason: Old rounds stay readable and nothing else changes.}
 reason: ""
-commit: 0123456789abcdef0123456789abcdef01234567
+commit: "<the last commit>"
 pr_title: "feat(runner): keep-round reads a title after the frontmatter"
 ---
 # Handoff: <issue title>
