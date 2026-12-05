@@ -22,15 +22,19 @@ It checks, with no network and no credential:
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
   `pr-ready.sh`, `record-approval.sh` (with the watcher's exit 3 and 1 through the real
   `preconditions.py`), `land.sh` (with `land.py`'s exit 3 and 1 through the real `finish.sh`) and
-  `file-children.py` through the seam;
+  `file-children.py` through the seam, on a decomposition whose children are in its frontmatter,
+  with a sibling dependency and an external wait, its issue bodies holding the keyed sections
+  with their headings shifted up two levels;
 - `.claude/settings.json`'s allow list;
 - a scan of every tracked file under `.claude/` but this one for home and scratch paths, personal
   tokens, digit runs, GitHub node ids and CODEOWNERS logins.
 
-With MSW_IMPL=rust and MSW_RUST_BIN a mintswarm-runner binary, it runs only the fact cases, and
-passes `fact request` and `fact decision` to that binary on a temporary MINTSWARM_JOURNAL seeded
-with real `stage_run_started` and `confidence_scored` lines, then reads each line's eventName and
-attribute keys; `root` and `append --issue`, which read the tracker, stay logged only.
+With MSW_IMPL=rust and MSW_RUST_BIN a mintswarm-runner binary, it runs only the fact cases and
+the `file-children.py` cases. It passes `fact request` and `fact decision` to that binary on a
+temporary MINTSWARM_JOURNAL seeded with real `stage_run_started` and `confidence_scored` lines,
+then reads each line's eventName and attribute keys; `root` and `append --issue`, which read the
+tracker, stay logged only. `file-children.py` reads the frontmatter through that binary's
+`tool frontmatter show`; without MSW_IMPL=rust, the fake runner answers it from a JSON file.
 
 Prints one `ok` or `FAIL` line per check, and exits 1 when any check fails.
 """
@@ -1148,6 +1152,7 @@ state="$(dirname "$0")/bot-gh.count"
 case "$*" in
 *"repos/{owner}/{repo}/issues -f"*)
     n=$(( $(cat "$state" 2>/dev/null || echo 10) + 1 )); echo "$n" > "$state"
+    printf '%s\n' "$*" >> "$(dirname "$0")/bot-gh.created"
     [ "${MSW_STUB_CREATE_FAIL:-}" != "$n" ] || { echo "create fails" >&2; exit 1; }
     printf '{"number": %s, "id": %s0, "created_at": "2026-12-03T10:0%s:00Z"}
 ' "$n" "$n" "$(( n - 10 ))" ;;
@@ -1158,6 +1163,12 @@ case "$*" in
 esac
 """
 FAKE_RUNNER = r"""#!/usr/bin/env bash
+# tool frontmatter show: the real binary's answer with $MSW_STUB_REAL, else $MSW_STUB/frontmatter.json
+if [ "${2:-}" = frontmatter ]; then
+    if [ -n "${MSW_STUB_REAL:-}" ]; then exec "$MSW_STUB_REAL" "$@"; fi
+    cat "${MSW_STUB:?}/frontmatter.json"
+    exit 0
+fi
 log="${MSW_STUB:?}/facts.jsonl"
 python3 -I -c 'import json, os, sys; print(json.dumps({"argv": sys.argv[3:], "token": os.environ.get("MSW_TOKEN", "")}))' "$@" >>"$log"
 [ "${MSW_STUB_FACT_FAIL:-0}" != "$(( $(wc -l <"$log") ))" ] || exit 2
@@ -1179,13 +1190,27 @@ def test_file_children(tmp: Path):
     git(repo, "-c", "user.name=selftest", "-c", "user.email=selftest", "commit", "-q", "-m", "config")
     base = git(repo, "rev-parse", "HEAD").strip()
     children = [
-        {"key": "a", "title": "A", "kind": "implementation", "components": ["agents"], "problem": "p"},
-        {"key": "b", "title": "B", "kind": "implementation", "depends_on": ["a"], "problem": "p"},
+        {"key": "a", "kind": "implementation", "title": "A", "components": ["agents"], "external_waits": [7]},
+        {"key": "b", "kind": "implementation", "title": "B", "components": ["agents"], "depends_on": ["a"]},
     ]
-    import yaml  # noqa: PLC0415 - file-children.py needs it too
-
-    text = "# Decomposition\n\n```yaml\n" + yaml.safe_dump({"children": children}) + "```\n"
+    frontmatter = {"status": "complete", "artefact": "decomposition", "reason": "", "children": children}
+    (stub / "frontmatter.json").write_text(json.dumps(frontmatter) + "\n")
+    section = (
+        "#### Problem\n\nIt is needed.\n\n#### Suggested approach\n\n- Do it.\n\n##### Detail\n\n"
+        "```text\n#### fenced\n```\n\n#### Non-goals\n\n- None.\n\n#### Acceptance criteria\n\n1. It is done.\n\n"
+    )
+    head = "".join(f"  - {json.dumps(child)}\n" for child in children)
+    text = (
+        '---\nstatus: complete\nartefact: decomposition\nreason: ""\nchildren:\n'
+        + head
+        + "---\n# Decomposition\n\n## Children\n\n### a\n\n"
+        + section
+        + "### b\n\n"
+        + section
+        + "## Coverage\n"
+    )
     decomposition = write(tmp, "decomposition.md", text)
+    real = {"MSW_STUB_REAL": REAL["MSW_STUB_REAL"]} if REAL else {}
     script = repo / ".claude" / "skills" / "msw-judged-decomposition" / "file-children.py"
     for fail, already, name in (
         ("0", "", "records a sub_issue per child and a blocked_by per dependency"),
@@ -1197,7 +1222,8 @@ def test_file_children(tmp: Path):
         mapfile.unlink(missing_ok=True)
         (stub / "facts.jsonl").write_text("")
         env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
-                   MSW_TOKEN="stub-token", MSW_STUB_FACT_FAIL=fail, MSW_STUB_ALREADY=already)  # fmt: skip
+                   MSW_TOKEN="stub-token", MSW_STUB_FACT_FAIL=fail, MSW_STUB_ALREADY=already, **real)  # fmt: skip
+        (github / "bot-gh.created").unlink(missing_ok=True)
         done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
                               capture_output=True, text=True, env=env)  # fmt: skip
         calls = [json.loads(line) for line in (stub / "facts.jsonl").read_text().splitlines()]
@@ -1205,16 +1231,29 @@ def test_file_children(tmp: Path):
                 json.loads(c["argv"][8])["attributes"]["mintswarm.link.target"]) for c in calls]  # fmt: skip
         want = [("1", "sub_issue", "github.com/example/repo#11"), ("1", "sub_issue", "github.com/example/repo#12")]
         if not already:
+            want.append(("11", "blocked_by", "github.com/example/repo#7"))
             want.append(("12", "blocked_by", "github.com/example/repo#11"))
         ok = got == want and all(c["token"] == "stub-token" and c["argv"][6] == base for c in calls)
         ok = ok and done.returncode == (3 if fail == "1" else 0)
         check(f"file-children {name}", ok, f"exit {done.returncode}, calls {got}, {done.stderr.strip()[-600:]}")
+    created = (github / "bot-gh.created").read_text()
+    check(
+        "file-children bodies: the Child of line, then the keyed section with its headings shifted up two levels",
+        "body=Child of #1, key `a`, after: none." in created
+        and "body=Child of #1, key `b`, after: `a`." in created
+        and "\n\n## Problem\n\nIt is needed." in created
+        and "\n### Detail\n" in created
+        and "\n#### fenced\n" in created
+        and "\n## Acceptance criteria\n\n1. It is done." in created
+        and "### a" not in created,
+        created[-600:],
+    )
     # A call failing partway: the sub-issue already filed is still recorded, and it exits 1.
     (github / "bot-gh.count").unlink(missing_ok=True)
     (tmp / "map.json").unlink(missing_ok=True)
     (stub / "facts.jsonl").write_text("")
     env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
-               MSW_TOKEN="stub-token", MSW_STUB_CREATE_FAIL="12")  # fmt: skip
+               MSW_TOKEN="stub-token", MSW_STUB_CREATE_FAIL="12", **real)  # fmt: skip
     done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(tmp / "map.json"), "L", "A", base],
                           capture_output=True, text=True, env=env)  # fmt: skip
     calls = [json.loads(line) for line in (stub / "facts.jsonl").read_text().splitlines()]
@@ -1516,7 +1555,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         if REAL:
-            for test in (test_real_facts,):
+            for test in (test_real_facts, test_file_children):
                 sub = tmp / test.__name__
                 sub.mkdir()
                 test(sub)
