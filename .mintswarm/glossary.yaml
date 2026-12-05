@@ -49,9 +49,9 @@ terms:
     definition: >-
       One unit of work on the control plane's job queue, run by an executor: a stage run, a gate
       run, a landing step, a plane task such as a replan, or a wait for a person. It belongs to
-      one work item, except a reconcile, replan or sweep service job, which has none. A stage
-      job has its inputs under .mintswarm/job/inputs and its outputs under
-      .mintswarm/job/outputs.
+      one work item, except a service job that carries a project instead and a plane-wide
+      service job, which has neither. A stage job has its inputs under .mintswarm/job/inputs and
+      its outputs under .mintswarm/job/outputs.
     kind: "project"
     see: ["stage", "work item", "job DAG", "job queue", "executor", "service job"]
     symbols: ["Job", "JobKind", "JobStatus", "JobScope"]
@@ -536,11 +536,13 @@ terms:
   - term: "service job"
     definition: >-
       A job the control plane runs for its own upkeep rather than as a stage or step of a work
-      item: an evaluation, an effect, an interpretation, a sweep, a sweep commit, a reconcile or
-      a replan. Only a reconcile, replan or sweep service job has no work item.
+      item: an evaluation, an effect, an interpretation, a sweep, a sweep commit, a reconcile, a
+      replan, or a plane-wide prune or GitHub status poll. An evaluate, sweep, sweep commit,
+      reconcile or replan job may carry a project instead of a work item, and a plane-wide one
+      has neither.
     kind: "project"
     see: ["job", "replan", "sweep"]
-    refs: ["crates/domain/src/job.rs"]
+    refs: ["crates/proto/src/job/kind.rs"]
     symbols: ["ServiceScope"]
 
   - term: "attempt log"
