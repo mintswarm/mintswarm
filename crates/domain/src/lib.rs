@@ -3,6 +3,7 @@
 
 pub mod approval;
 pub mod artefact;
+pub mod assessment;
 pub mod auth;
 pub mod codeowners;
 pub mod cost;
@@ -42,6 +43,7 @@ pub mod vcs;
 pub mod work;
 
 pub use artefact::ArtefactKind;
+pub use assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
 pub use frontmatter::{Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_kind};
 pub use question::{
