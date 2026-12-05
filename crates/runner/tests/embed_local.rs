@@ -10,11 +10,9 @@ use mintswarm_domain::digest::sha256_hex;
 use mintswarm_runner::corpus::embed::local::{LocalEmbedder, ModelPin, PinnedFile};
 use mintswarm_runner::corpus::embed::{EmbedError, Embedder};
 
-const PINS: &str = "tests/fixtures/bge-small-en-v1.5.tsv";
-
 /// The pin the fixture records.
 fn pin() -> ModelPin {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(PINS);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bge-small-en-v1.5.tsv");
     let text = fs::read_to_string(&path).expect("the pins fixture is readable");
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("file\turl\tsha256"));
@@ -49,8 +47,8 @@ fn bge_small_embeds_unit_vectors_and_names_its_model() {
     let mut embedder = match LocalEmbedder::open(dir, &pin) {
         Ok(embedder) => embedder,
         Err(EmbedError::MissingFile { path }) => panic!(
-            "{path} is missing: run `cargo xtask model-fetch --pins crates/runner/{PINS} \
-             --dir build` once in this checkout"
+            "{path} is missing: run `cargo xtask model-fetch --pins \
+             crates/runner/tests/fixtures/bge-small-en-v1.5.tsv --dir build` once in this checkout"
         ),
         Err(error) => panic!("cannot open the model: {error}"),
     };
