@@ -21,7 +21,8 @@
 //! renamed into place. A file of the same name from an earlier run is kept as a hard link until
 //! every rename has succeeded, so a rename that fails puts the earlier files back and removes the
 //! new ones that replaced nothing. A file of the same name is replaced only by a run that
-//! succeeds; nothing else is removed.
+//! succeeds; nothing else is removed. Should putting a file back fail too, its earlier copy is
+//! kept beside it, and stderr names the target that holds the new bytes and where that copy is.
 //!
 //! The tool writes only the named files directly under `inputs/artefacts/`. It never writes under
 //! `inputs/parent/`, `inputs/rounds/` or `inputs/artefacts/parent/`, nor `issue.md` or
@@ -195,39 +196,55 @@ fn back_up(path: &Path) -> std::io::Result<Option<tempfile::NamedTempFile<()>>> 
 /// place. A file a target held is kept as a hard link until every rename has succeeded; when a
 /// rename fails, the targets already replaced get their earlier files back and those that held
 /// none are removed.
-fn write_all(writes: &[(PathBuf, &[u8])]) -> std::io::Result<()> {
+///
+/// On an error it gives the error and one line for each target it could not put back: which
+/// target holds the new bytes, and where its earlier file was kept.
+fn write_all(writes: &[(PathBuf, &[u8])]) -> Result<(), (std::io::Error, Vec<String>)> {
     // a staged temporary or a backup is removed when it is dropped, so an early return leaves
     // none behind
     let staged = writes
         .iter()
         .map(|(path, bytes)| atomic_write::stage(path, bytes))
-        .collect::<std::io::Result<Vec<_>>>()?;
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|error| (error, Vec::new()))?;
     let backups = writes
         .iter()
         .map(|(path, _)| back_up(path))
-        .collect::<std::io::Result<Vec<_>>>()?;
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|error| (error, Vec::new()))?;
     let mut done = Vec::with_capacity(writes.len());
     for (((path, _), staged), backup) in writes.iter().zip(staged).zip(backups) {
         if let Err(error) = staged.persist() {
-            for (placed, backup) in done.into_iter().rev() {
-                restore(placed, backup);
-            }
-            return Err(error);
+            let unrestored = done
+                .into_iter()
+                .rev()
+                .filter_map(|(placed, backup)| restore(placed, backup))
+                .collect();
+            return Err((error, unrestored));
         }
         done.push((path.as_path(), backup));
     }
     Ok(())
 }
 
-/// Puts back the file `placed` held before this run, or removes `placed` when it held none.
-fn restore(placed: &Path, backup: Option<tempfile::NamedTempFile<()>>) {
+/// Puts back the file `placed` held before this run, or removes `placed` when it held none. When
+/// that fails, the backup is kept and the line saying so is given.
+fn restore(placed: &Path, backup: Option<tempfile::NamedTempFile<()>>) -> Option<String> {
+    let shown = placed.to_string_lossy();
     match backup {
         Some(backup) => {
-            let _ = backup.persist(placed);
+            let failed = backup.persist(placed).err()?;
+            Some(match failed.file.into_temp_path().keep() {
+                Ok(kept) => format!(
+                    "{shown} holds the new bytes; its earlier copy is kept at {}",
+                    kept.to_string_lossy()
+                ),
+                Err(_) => format!("{shown} holds the new bytes; its earlier copy is lost"),
+            })
         }
-        None => {
-            let _ = fs::remove_file(placed);
-        }
+        None => fs::remove_file(placed)
+            .err()
+            .map(|_| format!("{shown} holds the new bytes and held nothing before; remove it")),
     }
 }
 
@@ -280,7 +297,10 @@ pub fn run(
         .flat_map(|hand_over| [&hand_over.document, &hand_over.record])
         .map(|(name, bytes)| (artefacts.join(name), bytes.as_slice()))
         .collect();
-    if let Err(error) = write_all(&writes) {
+    if let Err((error, unrestored)) = write_all(&writes) {
+        for line in &unrestored {
+            let _ = writeln!(stderr, "job-inputs: {line}");
+        }
         return unusable(
             stderr,
             &format!(
@@ -309,6 +329,72 @@ fn unusable(stderr: &mut impl Write, message: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A target `a.md` that held `old` and now holds `new`, with its backup, in a directory made
+    /// read-only so that neither a restore nor a removal can succeed there.
+    fn unrestorable(dir: &Path) -> (PathBuf, tempfile::NamedTempFile<()>) {
+        use std::os::unix::fs::PermissionsExt;
+        let placed = dir.join("a.md");
+        fs::write(&placed, "old\n").expect("the earlier file");
+        let backup = back_up(&placed)
+            .expect("the backup is made")
+            .expect("a file is backed up");
+        atomic_write::write(&placed, b"new\n").expect("the new bytes are placed");
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).expect("read-only");
+        (placed, backup)
+    }
+
+    /// Makes `dir` writable again, so the temporary directory can be removed.
+    fn writable(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).expect("writable");
+    }
+
+    #[test]
+    fn a_restore_that_fails_keeps_the_backup_and_says_where() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let sub = dir.path().join("artefacts");
+        fs::create_dir(&sub).expect("a directory");
+        let (placed, backup) = unrestorable(&sub);
+        let kept = backup.path().to_owned();
+        let line = restore(&placed, Some(backup));
+        writable(&sub);
+        let line = line.expect("the failed restore is reported");
+        assert!(line.contains("holds the new bytes"), "{line}");
+        assert!(line.contains(&*kept.to_string_lossy()), "{line}");
+        assert_eq!(
+            fs::read_to_string(&kept).expect("the backup is kept"),
+            "old\n"
+        );
+        assert_eq!(fs::read_to_string(&placed).expect("the target"), "new\n");
+    }
+
+    #[test]
+    fn a_removal_that_fails_is_reported() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let sub = dir.path().join("artefacts");
+        fs::create_dir(&sub).expect("a directory");
+        let (placed, backup) = unrestorable(&sub);
+        drop(backup);
+        let line = restore(&placed, None);
+        writable(&sub);
+        assert!(
+            line.expect("the failed removal is reported")
+                .contains("held nothing before")
+        );
+    }
+
+    #[test]
+    fn a_restore_puts_the_earlier_file_back() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let placed = dir.path().join("a.md");
+        fs::write(&placed, "old\n").expect("the earlier file");
+        let backup = back_up(&placed).expect("the backup is made");
+        atomic_write::write(&placed, b"new\n").expect("the new bytes are placed");
+        assert_eq!(restore(&placed, backup), None);
+        assert_eq!(fs::read_to_string(&placed).expect("the target"), "old\n");
+        assert_eq!(fs::read_dir(dir.path()).expect("the directory").count(), 1);
+    }
 
     #[test]
     fn operands_are_one_or_more_records() {
