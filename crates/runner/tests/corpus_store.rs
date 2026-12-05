@@ -1378,3 +1378,25 @@ fn search_caps_the_limit_at_fifty() {
         10
     );
 }
+
+#[test]
+fn wrong_length_query_vector_is_the_search_query_error() {
+    let (tmp, _writer) = writer();
+    let err = vectors::semantic(&raw(tmp.path()), &[0.0; 3], &Filters::default()).unwrap_err();
+    match err {
+        CorpusError::Embed { context, source } => {
+            assert_eq!(context, "cannot embed the search query");
+            assert!(
+                matches!(
+                    source,
+                    EmbedError::WrongDimension {
+                        expected: DIMS,
+                        actual: 3
+                    }
+                ),
+                "{source:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}

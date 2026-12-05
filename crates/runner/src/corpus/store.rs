@@ -6,7 +6,6 @@
 //! committed change. The file records its source kind and schema version in `meta`; a writer
 //! asked for another kind or finding another version rebuilds the file empty, never merges.
 //!
-//!
 //! Besides the items, documents and chunks, the schema holds each chunk's vector in the
 //! sqlite-vec table `chunk_vectors`, the `embeddings` cache of vectors by model and text hash,
 //! and `meta.model`, the model of every vector in the file (§6.2, §6.4). A writer keeps chunks

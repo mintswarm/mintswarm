@@ -49,6 +49,12 @@ pub fn register() -> Result<(), CorpusError> {
     // sqlite3_api_routines *) -> int`; the crate only declares it without arguments. SQLite calls
     // it with those arguments on each connection it opens, and the symbol lives for the whole
     // process, as `sqlite3_auto_extension` requires.
+    //
+    // It meets the three preconditions `register_auto_extension` documents: it only registers
+    // functions and modules on the connection it is given, so it opens no database, closes none,
+    // and never touches the auto-extension list. sqlite-vec is built with `SQLITE_CORE`, so it
+    // ignores `pApi` and calls the `sqlite3_*` symbols it links against directly; that is sound
+    // because the process links one SQLite, the bundled one rusqlite also calls.
     let result = unsafe {
         register_auto_extension(std::mem::transmute::<
             unsafe extern "C" fn(),
@@ -243,7 +249,7 @@ fn insert_vectors(
                 ))));
             }
             for (chunk, vector) in batch.iter().zip(embedded) {
-                let bytes = to_bytes(&vector)?;
+                let bytes = to_bytes(&vector).map_err(embed)?;
                 cache
                     .execute((model, chunk.text_sha256.as_str(), &bytes))
                     .map_err(sql("cannot write the embeddings cache"))?;
@@ -288,13 +294,14 @@ fn embed(source: EmbedError) -> CorpusError {
     }
 }
 
-/// `vector` as vec0 stores it, [`DIMS`] little-endian `f32` values; another length is refused.
-pub(crate) fn to_bytes(vector: &[f32]) -> Result<Vec<u8>, CorpusError> {
+/// `vector` as vec0 stores it, [`DIMS`] little-endian `f32` values; another length is refused,
+/// and the caller says whose vector it was.
+pub(crate) fn to_bytes(vector: &[f32]) -> Result<Vec<u8>, EmbedError> {
     if vector.len() != DIMS {
-        return Err(embed(EmbedError::WrongDimension {
+        return Err(EmbedError::WrongDimension {
             expected: DIMS,
             actual: vector.len(),
-        }));
+        });
     }
     Ok(vector
         .iter()
@@ -323,7 +330,10 @@ pub fn semantic(
     query: &[f32],
     filters: &Filters,
 ) -> Result<Vec<SemanticHit>, CorpusError> {
-    let bytes = to_bytes(query)?;
+    let bytes = to_bytes(query).map_err(|source| CorpusError::Embed {
+        context: "cannot embed the search query".to_owned(),
+        source,
+    })?;
     let (clause, params) = filter_sql(filters, "");
     let statement = format!(
         "SELECT chunk_id, tracker_key, number, distance FROM chunk_vectors \
