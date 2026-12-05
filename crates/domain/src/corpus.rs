@@ -1,4 +1,4 @@
-//! The tracker corpus model, design #848 §4, §5 and §6.3: the pure rules both corpus sources
+//! The tracker corpus model, design #848 §4, §5, §6.3 and §10: the pure rules both corpus sources
 //! share, so the runner's GitHub source and the plane's ingest turn the same tracker facts into
 //! the same documents.
 //!
@@ -6,18 +6,23 @@
 //! - [`document`]: the corpus documents of one item, keyed by tracker, number and part, with
 //!   their text, filter fields and marks (§5.1), and the comment selection of §5.2;
 //! - [`chunk`]: the chunks a document is searched by (§6.3);
+//! - [`seed`]: the tracker seed's row selection and table (§10);
 //! - [`KNOWN_MARKERS`], [`BEE_CUTOVER`] and [`consumes_tracker_corpus`].
 //!
 //! Nothing here reads a tracker, a store or the clock.
 
 pub mod chunk;
 pub mod document;
+pub mod seed;
 pub mod trust;
 
 pub use chunk::CAP;
 pub use document::{
     CommentFacts, DecisionState, Document, DocumentKey, FactoryLogins, Fields, ItemFacts,
     ItemState, ItemType, Marks, MergedNotPullRequest, Part, Status, comment_indexed, documents,
+};
+pub use seed::{
+    ItemKey, Row, RowFacts, SEED_ROWS, Seed, SeedError, SeedInput, Target, render_seed, select_seed,
 };
 pub use trust::{AuthorAssociation, Evidence, is_trusted};
 
