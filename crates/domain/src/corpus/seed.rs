@@ -9,7 +9,8 @@
 //! 1. references, in any state: the parent, the sub-issues, the blocked-by items and the
 //!    blocking items, each by number, then the mentions [`references`] finds in the title, the
 //!    body when its author is trusted, and each comment [`comment_indexed`] admits, in order of
-//!    first appearance;
+//!    first appearance (a mention in text whose code-span status GitHub's pairing leaves open
+//!    counts; only known code and HTML comments are skipped);
 //! 2. structural neighbours, open only: the parent's other children, then the milestone's items,
 //!    each by number;
 //! 3. search hits, open only, in the order given.

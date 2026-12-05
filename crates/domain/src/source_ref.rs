@@ -19,7 +19,10 @@
 //!
 //! The same scanner also serves [`references`], the reference finder the tracker seed reads
 //! mentions with (design #848 §10): it reports the forms above to every GitHub repository, with
-//! bare numbers on the text's home repository, and skips code and HTML comments.
+//! bare numbers on the text's home repository, and skips code and HTML comments. Unlike the
+//! neutraliser, it reads a reference in [`Class::Unsettled`] text, whose code-span status
+//! GitHub's pairing leaves open, as a mention: only text the classifier knows to be code or a
+//! comment is skipped.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -280,14 +283,18 @@ pub struct Reference {
     pub range: Range<usize>,
     /// The item it names.
     pub item: Item,
-    /// The class of the text at the reference's start: [`Class::Text`] or [`Class::Unsettled`].
+    /// The class of the text at the reference's start: [`Class::Text`], or [`Class::Unsettled`]
+    /// when the classifier cannot say whether GitHub renders it as text or as a code span. The
+    /// finder reports both; a caller that wants only settled text filters on this.
     pub class: Class,
 }
 
 /// Every reference in `text`, read as Markdown, in text order: `#N` and `GH-N` as items of
 /// `home`, `owner/repo#N`, and GitHub issue and pull URLs, bare, autolinked or as link
 /// destinations, to any repository. A link gives its destination's item, then the references in
-/// its link text. References in code and in HTML comments are left out.
+/// its link text. References in code and in HTML comments are left out. A reference in
+/// [`Class::Unsettled`] text, which GitHub may render as text or as a code span, is reported,
+/// with that class in [`Reference::class`]: only what is known to be code is skipped.
 pub fn references(text: &str, home: &RepoLocator) -> Vec<Reference> {
     // The finder has no finding kinds: a bare number is given the neutraliser's
     // `SourceReference` only so that the scanner matches it.
