@@ -3297,6 +3297,8 @@ def malformed_assessments() -> list:
         ("no frontmatter", "# Assessment: selftest case\n\nThe judgement.\n", not_usable),
         ("a fence-only document", fence_only, not_usable),
         ("a complete reply without an envelope", assessment_text(NO_ENVELOPE), not_usable),
+        ("envelope a list", assessment_text("[" + json.dumps(SAFE) + "]"), not_usable),
+        ("envelope a scalar", assessment_text("95"), not_usable),
         ("unknown band", assessment_text(envelope("risky", 95)), not_usable),
         ("band as a range", assessment_text(envelope("80-94", 92, doubts=[DOUBT])), not_usable),
         ("band as its display name", assessment_text(envelope("Likely safe", 92, doubts=[DOUBT])), not_usable),
