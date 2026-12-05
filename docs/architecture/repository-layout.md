@@ -126,6 +126,7 @@ mintswarm/
 │   └── guides/             # user-facing setup and usage guides
 │
 └── .github/
+    ├── actions/            # shared composite CI steps
     ├── workflows/          # GitHub Actions CI workflows
     ├── CODEOWNERS
     └── pull_request_template.md
@@ -174,7 +175,7 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
 - **Commercial BFF:** implements the same proto services, so the UI never gets more than the console MCP.
 - **Versioning:** a breaking change to any contract gets a new version directory (`v2/`) beside the old one until the old version is retired.
 - **Migrations are append-only.** A merged migration is never edited; fix forward.
-- **Build tree:** all build output goes only under the git-ignored `build/` at the repository root, never next to sources: Cargo's under `build/target` (set in `.cargo/config.toml`), Vite's build and cache under `build/web/ui` and `build/cache/vite` (set in `web/apps/ui/vite.config.ts`). Dependency installs such as `node_modules/` are not build output.
+- **Build tree:** all build output goes only under the git-ignored `build/` at the repository root, never next to sources: Cargo's under `build/target` (set in `.cargo/config.toml`), Vite's build and cache under `build/web/ui` and `build/cache/vite` (set in `web/apps/ui/vite.config.ts`). The pinned inputs a runner build and its tests read also live there, fetched once per checkout and never by a build: the static onnxruntime under `build/ort` (`cargo xtask ort-fetch`, which `ORT_LIB_LOCATION` in `.cargo/config.toml` points at) and the embedding model files under `build/models` (`cargo xtask model-fetch`). Dependency installs such as `node_modules/` are not build output.
 - **Docker:** every image builds from the repo root as context; `.dockerignore` keeps `build/` and `node_modules/` out. Runner images, when they come, go in `docker/runner/`.
 - **`defaults/` is data.** Prompts carry a template version that ends up in each `StageJob`.
 - **Spikes never land.** Experimental code lives on `exp/*` branches; its findings go to the spike's issue, and what they settle goes into these documents.

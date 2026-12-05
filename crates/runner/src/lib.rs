@@ -15,7 +15,8 @@
 //! reads, records to and evicts, is [`gate_cache`]. The fact journal's one writer, which
 //! `tool fact append`, `end`, `request`, `decision` and `root`, `tool field state set` and `tool
 //! pr open` (and `tool ship` through it) write through, and its reader, which `tool fact end`,
-//! `request` and `decision` read with, are [`journal`].
+//! `request` and `decision` read with, are [`journal`]. The tracker corpus's runner side starts
+//! with [`corpus::embed`], the embedding facade, and its local bge-small backend.
 
 /// What stays on the runner whoever owns the job loop.
 pub mod exec {
@@ -26,6 +27,8 @@ pub mod exec {
 }
 
 pub mod activity;
+
+pub mod corpus;
 
 pub mod gate_cache;
 

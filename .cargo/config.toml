@@ -5,3 +5,12 @@ target-dir = "build/target"
 # `cargo xtask <task>` runs the repository tasks in xtask/.
 [alias]
 xtask = "run --locked --package mintswarm-xtask --"
+
+[env]
+# ort-sys links onnxruntime statically from the archive `cargo xtask ort-fetch` unpacks here; the
+# fetch task refuses any other value.
+ORT_LIB_LOCATION = { value = "build/ort/1.28.0", relative = true, force = true }
+# Static linking: the runner binary needs no onnxruntime shared library.
+ORT_PREFER_DYNAMIC_LINK = { value = "false", force = true }
+# The directory whose `models/` the runner's model test reads, filled by `cargo xtask model-fetch`.
+MINTSWARM_EMBED_DIR = { value = "build", relative = true, force = true }
