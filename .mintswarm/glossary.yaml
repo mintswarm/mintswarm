@@ -814,3 +814,20 @@ terms:
     kind: "project"
     see: ["runner", "project", "tracker corpus"]
     refs: ["crates/runner/src/runner_dir.rs"]
+
+  - term: "assessment envelope"
+    definition: >-
+      The judgement an assessment or a landing document carries under `envelope` in its
+      frontmatter: its confidence, band, hard triggers, decisive reason and doubts.
+    kind: "project"
+    see: ["assessment", "band", "hard trigger", "doubt"]
+    refs: [".mintswarm/stages/assess.md"]
+
+  - term: "doubt"
+    definition: >-
+      An entry in an assessment envelope naming something the judge could not rule out, with
+      what follows if it is wrong and what would settle it; a likely-safe envelope has at least
+      one and a safe envelope none.
+    kind: "project"
+    see: ["assessment envelope", "band"]
+    refs: [".mintswarm/stages/assess.md"]
