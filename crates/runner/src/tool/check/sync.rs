@@ -42,7 +42,17 @@
 //! Then come the resolved lines:
 //!
 //! - `agents generator <generator>`, once, when every agent names the same one;
+//! - `data fence <path> <info string>`, one per fenced block whose info string's first word is
+//!   `json` or `yaml`, in a stage (`README.md` aside), then a fragment, then an `msw-*.md` agent,
+//!   each tree in name order and each file in document order. A block inside a fence whose first
+//!   word is `markdown` counts too; a block inside any other fence does not. `<path>` is the
+//!   directory argument as given (the working directory stripped when it lies under it) joined
+//!   with the file, and `<info string>` is the opening line after its indent and fence run,
+//!   trimmed;
 //! - `dockerignore includes <path>`, one per `!` line in file order, its trailing `/` removed.
+//!
+//! Each `data fence` line has a diagnostic on stderr, `<path>:<line>: data fence <info string>`,
+//! with the 1-based line of the opening fence, written on exit 0 and exit 1 alike.
 //!
 //! It exits 1 with any finding and 0 with none. A missing, repeated or unknown argument, or a
 //! file or directory it cannot read, is one `check sync: ` line on stderr, exit 2 and nothing on
@@ -57,6 +67,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
+use mintswarm_rules::markdown::{document_lines, scan_fences};
 use mintswarm_rules::output::{CONTENT_RULE, EXPECTED_RULE, RULES};
 
 use super::{file_flags, read};
@@ -82,6 +93,12 @@ const FLAGS: [&str; 7] = [
     "--dockerignore",
 ];
 
+/// The first words of the info strings of the data fences.
+const DATA_TAGS: [&str; 2] = ["json", "yaml"];
+
+/// The first word of the info string of the fences whose content is scanned for data fences too.
+const NESTED_TAG: &str = "markdown";
+
 /// Each tracker trait the runner never implements, and its implementation phrase, built from
 /// two halves so that this file does not hold it.
 const NEEDLES: [(&str, &str); 3] = [
@@ -100,6 +117,8 @@ struct Report {
     manifest: Vec<String>,
     allowlist: Vec<String>,
     resolved: Vec<String>,
+    /// The stderr lines, written whether or not there are findings.
+    diagnostics: Vec<String>,
 }
 
 impl Report {
@@ -134,6 +153,10 @@ pub fn run(
                 let _ = writeln!(stdout, "{line}");
             }
             let _ = stdout.flush();
+            for line in &report.diagnostics {
+                let _ = writeln!(stderr, "{line}");
+            }
+            let _ = stderr.flush();
             Ok(if clean { Verdict::Clean } else { Verdict::Hit })
         }
         Err(unusable) => {
@@ -161,7 +184,36 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
     let mut report = Report::default();
     quoted_rules(&stages, &stages_path, &mut report);
     let given = stage_dir.strip_prefix(cwd).unwrap_or(&stage_dir);
-    rendering(&stage_dir, given, &agents_dir, &mut report)?;
+    let stage_files: Vec<String> = markdown_files(&stage_dir, false)
+        .map_err(|error| cannot_read(&stage_dir, &error))?
+        .into_iter()
+        .filter(|file| file != STAGE_README)
+        .collect();
+    let fragments_dir = stage_dir.join(FRAGMENTS);
+    let fragments = markdown_files(&fragments_dir, true)
+        .map_err(|error| cannot_read(&fragments_dir, &error))?;
+    rendering(
+        &stage_dir,
+        given,
+        &stage_files,
+        &fragments,
+        &agents_dir,
+        &mut report,
+    )?;
+    data_fences(&stage_dir, given, &stage_files, &mut report)?;
+    data_fences(
+        &fragments_dir,
+        &given.join(FRAGMENTS),
+        &fragments,
+        &mut report,
+    )?;
+    let agents: Vec<String> = markdown_files(&agents_dir, false)
+        .map_err(|error| cannot_read(&agents_dir, &error))?
+        .into_iter()
+        .filter(|file| file.starts_with(AGENT_PREFIX))
+        .collect();
+    let agents_given = agents_dir.strip_prefix(cwd).unwrap_or(&agents_dir);
+    data_fences(&agents_dir, agents_given, &agents, &mut report)?;
     runner_sources(&sources_dir, &mut report)?;
     let members = manifests(
         &cargo,
@@ -200,19 +252,17 @@ fn cannot_read(path: &Path, error: &std::io::Error) -> Unusable {
     Unusable::new(format!("cannot read {}: {error}", path.display()))
 }
 
-/// The `stages:` and `agents:` findings of the stages in `stage_dir`, given as `given`, against
-/// the agents in `agents_dir`, and the `agents generator` line.
+/// The `stages:` and `agents:` findings of the `stage_files` in `stage_dir`, given as `given`,
+/// and the `fragments` in its fragments directory, against the agents in `agents_dir`, and the
+/// `agents generator` line.
 fn rendering(
     stage_dir: &Path,
     given: &Path,
+    stage_files: &[String],
+    fragments: &[String],
     agents_dir: &Path,
     report: &mut Report,
 ) -> Result<(), Unusable> {
-    let stage_files: Vec<String> = markdown_files(stage_dir, false)
-        .map_err(|error| cannot_read(stage_dir, &error))?
-        .into_iter()
-        .filter(|file| file != STAGE_README)
-        .collect();
     if stage_files.is_empty() {
         report
             .stages
@@ -221,7 +271,7 @@ fn rendering(
     let fragments_dir = stage_dir.join(FRAGMENTS);
     let mut included: BTreeSet<String> = BTreeSet::new();
     let mut rendered: Vec<(String, Option<(Frontmatter, String)>)> = Vec::new();
-    for file in &stage_files {
+    for file in stage_files {
         let stage = file.strip_suffix(".md").unwrap_or(file).to_owned();
         let path = stage_dir.join(file);
         let bytes = read(&path)?;
@@ -241,14 +291,12 @@ fn rendering(
             }
         }
     }
-    for file in
-        markdown_files(&fragments_dir, true).map_err(|error| cannot_read(&fragments_dir, &error))?
-    {
-        let name = file.strip_suffix(".md").unwrap_or(&file);
+    for file in fragments {
+        let name = file.strip_suffix(".md").unwrap_or(file);
         if !included.contains(name) {
             report.stages.push(format!(
                 "stages: {}: fragment `{name}` is included by no stage",
-                fragments_dir.join(&file).display()
+                fragments_dir.join(file).display()
             ));
         }
     }
@@ -320,6 +368,55 @@ fn rendering(
         )),
     }
     Ok(())
+}
+
+/// The `data fence` lines and their diagnostics of the `files` in `dir`, shown under `shown`.
+fn data_fences(
+    dir: &Path,
+    shown: &Path,
+    files: &[String],
+    report: &mut Report,
+) -> Result<(), Unusable> {
+    for file in files {
+        let text = String::from_utf8_lossy(&read(&dir.join(file))?).into_owned();
+        let lines = document_lines(&text);
+        let path = shown.join(file);
+        let mut found = Vec::new();
+        fences_in(&lines, 0, &mut found);
+        for (line, info) in found {
+            report
+                .resolved
+                .push(format!("data fence {} {info}", path.display()));
+            report.diagnostics.push(format!(
+                "{}:{}: data fence {info}",
+                path.display(),
+                line + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The index, offset by `offset`, and the info string of each data fence in `lines`, in
+/// document order, those inside `markdown` fences included.
+fn fences_in(lines: &[&str], offset: usize, found: &mut Vec<(usize, String)>) {
+    for block in scan_fences(lines).blocks {
+        if DATA_TAGS.contains(&block.info) {
+            found.push((offset + block.line, info_string(lines[block.line])));
+        } else if block.info == NESTED_TAG {
+            fences_in(&block.content, offset + block.line + 1, found);
+        }
+    }
+}
+
+/// The info string of the opening fence `line`: the line after its indent and fence run, trimmed.
+fn info_string(line: &str) -> String {
+    let rest = line.trim_start_matches(' ');
+    let rest = match rest.chars().next() {
+        Some(run @ ('`' | '~')) => rest.trim_start_matches(run),
+        _ => rest,
+    };
+    rest.trim().to_owned()
 }
 
 /// Every file under `dir`, at any depth, appended to `out`.

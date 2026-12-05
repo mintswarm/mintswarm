@@ -293,6 +293,154 @@ fn a_first_rule_other_than_star_is_a_dockerignore_finding() {
     assert_finding(&tree.check(), "dockerignore", "the first rule is");
 }
 
+/// A worked example: a `markdown` fence holding a `json` and a `yaml` fence, then a top-level
+/// `json` fence.
+const EXAMPLE: &str = "\n\
+                       ````markdown\n\
+                       ```json\n\
+                       {\"a\": 1}\n\
+                       ```\n\
+                       \n\
+                       ```yaml\n\
+                       a: 1\n\
+                       ```\n\
+                       ````\n\
+                       \n\
+                       ```json\n\
+                       {}\n\
+                       ```\n";
+
+/// The resolved lines of the tree with [`EXAMPLE`] in its stage and agent.
+const EXAMPLE_RESOLVED: &str = "agents generator gen.py\n\
+                                data fence stages/plan.md json\n\
+                                data fence stages/plan.md yaml\n\
+                                data fence stages/plan.md json\n\
+                                data fence agents/msw-plan.md json\n\
+                                data fence agents/msw-plan.md yaml\n\
+                                data fence agents/msw-plan.md json\n\
+                                dockerignore includes Cargo.toml\n\
+                                dockerignore includes crates\n\
+                                dockerignore includes tools\n";
+
+/// The stderr diagnostics of the tree with [`EXAMPLE`] in its stage and agent.
+const EXAMPLE_DIAGNOSTICS: &str = "stages/plan.md:13: data fence json\n\
+                                   stages/plan.md:17: data fence yaml\n\
+                                   stages/plan.md:22: data fence json\n\
+                                   agents/msw-plan.md:13: data fence json\n\
+                                   agents/msw-plan.md:17: data fence yaml\n\
+                                   agents/msw-plan.md:22: data fence json\n";
+
+/// The line in the stage and in its agent after which [`EXAMPLE`] goes.
+const ANCHOR: &str = "You plan one issue.\n";
+
+/// The tree with `text` after [`ANCHOR`] in both the stage and its agent.
+fn with_example(text: &str) -> Tree {
+    let tree = Tree::new();
+    for path in ["stages/plan.md", "agents/msw-plan.md"] {
+        tree.edit(path, ANCHOR, &format!("{ANCHOR}{text}"));
+    }
+    tree
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
+}
+
+/// The path and line number of each `data fence` diagnostic on stderr.
+fn diagnostics(output: &Output) -> Vec<(String, usize)> {
+    stderr(output)
+        .lines()
+        .map(|line| {
+            let (place, rest) = line.split_once(": ").expect("a diagnostic");
+            assert!(rest.starts_with("data fence "), "{line}");
+            let (path, number) = place.rsplit_once(':').expect("a line number");
+            (path.to_owned(), number.parse().expect("a number"))
+        })
+        .collect()
+}
+
+#[test]
+fn data_fences_are_resolved_lines() {
+    let output = with_example(EXAMPLE).check();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(stdout(&output), EXAMPLE_RESOLVED);
+    assert_eq!(stderr(&output), EXAMPLE_DIAGNOSTICS);
+}
+
+#[test]
+fn data_fence_diagnostics_go_to_stderr_with_a_finding() {
+    let tree = with_example(EXAMPLE);
+    tree.edit(
+        "agents/msw-plan.md",
+        "You plan one issue.",
+        "You plan two issues.",
+    );
+    let output = tree.check();
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let out = stdout(&output);
+    let (finding, resolved) = out.split_once('\n').expect("a finding line");
+    assert!(
+        finding.starts_with("agents: ") && finding.contains("line 10 differs"),
+        "{out}"
+    );
+    assert_eq!(resolved, EXAMPLE_RESOLVED);
+    assert_eq!(stderr(&output), EXAMPLE_DIAGNOSTICS);
+}
+
+#[test]
+fn a_data_fence_in_a_fragment_is_reported_under_its_path() {
+    let tree = Tree::new();
+    let fence = "\n```yaml\na: 1\n```\n";
+    tree.edit(
+        "stages/fragments/shared.md",
+        "Every stage follows these rules.\n",
+        &format!("Every stage follows these rules.\n{fence}"),
+    );
+    tree.edit(
+        "agents/msw-plan.md",
+        "Every stage follows these rules.\n",
+        &format!("Every stage follows these rules.\n{fence}"),
+    );
+    let output = tree.check();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let lines: Vec<String> = stdout(&output)
+        .lines()
+        .filter(|line| line.starts_with("data fence "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "data fence stages/fragments/shared.md yaml",
+            "data fence agents/msw-plan.md yaml",
+        ]
+    );
+}
+
+#[test]
+fn lines_inserted_above_a_fence_leave_stdout_unchanged() {
+    let before = with_example(EXAMPLE).check();
+    let after = with_example(&format!("\nMore prose.\n\n{EXAMPLE}")).check();
+    assert_eq!(after.status.code(), Some(0), "{}", stdout(&after));
+    assert_eq!(stdout(&after), stdout(&before));
+    let before = diagnostics(&before);
+    let after = diagnostics(&after);
+    assert_eq!(before.len(), 6);
+    let shifted: Vec<(String, usize)> = before
+        .into_iter()
+        .map(|(path, line)| (path, line + 3))
+        .collect();
+    assert_eq!(after, shifted);
+}
+
+#[test]
+fn fences_inside_other_code_fences_are_not_reported() {
+    let output = with_example("\n````text\n```json\n{}\n```\n````\n").check();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(stdout(&output), RESOLVED);
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+}
+
 #[test]
 fn argument_refusals_are_unusable() {
     let tree = Tree::new();
