@@ -104,7 +104,8 @@ Checks:
   `acts`, `inputs` and `agents` added;
 - the checkout: `pipeline.landing.mode` is `shadow`, and pipeline.gates.run runs this
   self-test as `landing-decision-selftest`, after
-  `landing-judgement-selftest`;
+  `landing-judgement-selftest`, with the runner built first and its path in
+  MSW_RUST_BIN;
 - hygiene: no object store is left in TMPDIR, no __pycache__ next to the
   scripts, and decision.py and this file import only the standard library.
 
@@ -1360,7 +1361,9 @@ def check_checkout(real: dict) -> None:
         "landing-decision-selftest" in gates
         and "landing-judgement-selftest" in gates
         and gates.index("landing-decision-selftest") == gates.index("landing-judgement-selftest") + 1
-        and commands["landing-decision-selftest"] == "python3 .mintswarm/dogfood/landing/decision-selftest.py"
+        and commands["landing-decision-selftest"]
+        == "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner "
+        "python3 .mintswarm/dogfood/landing/decision-selftest.py"
     )
     T.check("checkout: pipeline.gates.run runs this self-test after landing-judgement-selftest", ok, json.dumps(gates))
 
