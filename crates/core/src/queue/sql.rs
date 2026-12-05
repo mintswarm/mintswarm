@@ -717,14 +717,15 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261203221632_runner_registry`, `20261203231555_pins`, `20261204014144_runner_service`,
 /// `20261204153634_field_maps`, `20261205014607_job_v1_names`,
 /// `20261205103737_attempt_outcome_names`, `20261205104047_job_kind_names` and
-/// `20261205134030_assign_reason_names` migrations create it, is in place: the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job
-/// log, the `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and
-/// `JOB_KIND_SWEEP_COMMIT` by their generated `job/v1` names, the runners' `mode` column, the
-/// jobs' `refused_at` column, the registration tokens table, the pins' `job_config` table, the
-/// runners' `revoked_at` column, the records table, the `field_maps` table, the
-/// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's
-/// rows of `20261205103737_attempt_outcome_names` and `20261205134030_assign_reason_names`,
-/// which change data only. False until the leader has migrated.
+/// `20261205134030_assign_reason_names` migrations create it, is in place: the plane-wide jobs'
+/// `jobs_scope` constraint, the GitHub status table, the job log, the `jobs_service_kind`
+/// constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by their generated `job/v1`
+/// names, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
+/// the pins' `job_config` table, the runners' `revoked_at` column, the records table, the
+/// `field_maps` table, the `jobs_status_check` constraint over the generated `job/v1` names, and
+/// the migrations ledger's rows of `20261205103737_attempt_outcome_names` and
+/// `20261205134030_assign_reason_names`, which change data only. False until the leader has
+/// migrated.
 ///
 /// The ledger is read through `query_to_xml` only once `to_regclass` finds it, because a plain
 /// query of a missing table fails when the statement is parsed: a missing ledger reads as false.
