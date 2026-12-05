@@ -231,12 +231,13 @@ pipeline:
         command: "bash .mintswarm/dogfood/shell-lint.sh"
         paths: ["**/*.sh", ".shellcheckrc", ".mintswarm/dogfood/**"]
       - name: save-output-selftest
-        command: "python3 .mintswarm/dogfood/save-output-selftest.py"
-        paths: [".mintswarm/dogfood/save-output-selftest.py", ".mintswarm/dogfood/save-output.py", ".mintswarm/dogfood/errors.py", ".mintswarm/stages.md", ".mintswarm/stages/**", "crates/domain/tests/fixtures/result-blocks/**", "api/proto/mintswarm/runner/v1/artefact.proto"]
+        command: "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/save-output-selftest.py"
+        crates: [mintswarm-runner]
+        paths: [".mintswarm/dogfood/save-output-selftest.py", ".mintswarm/dogfood/save-output.py", ".mintswarm/dogfood/errors.py", ".mintswarm/stages.md", ".mintswarm/stages/**", "api/proto/mintswarm/runner/v1/artefact.proto"]
       - name: save-output-selftest-rust
         command: "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/save-output-selftest.py"
         crates: [mintswarm-runner]
-        paths: [".mintswarm/dogfood/save-output-selftest.py", ".mintswarm/dogfood/save-output.py", ".mintswarm/dogfood/errors.py", ".mintswarm/stages.md", ".mintswarm/stages/**", "crates/domain/tests/fixtures/result-blocks/**", "api/proto/mintswarm/runner/v1/artefact.proto"]
+        paths: [".mintswarm/dogfood/save-output-selftest.py", ".mintswarm/dogfood/save-output.py", ".mintswarm/dogfood/errors.py", ".mintswarm/stages.md", ".mintswarm/stages/**", "api/proto/mintswarm/runner/v1/artefact.proto"]
       - name: msw-vcs-selftest
         command: "python3 .mintswarm/dogfood/msw-vcs-selftest.py"
         paths: [".mintswarm/dogfood/msw-vcs-selftest.py", ".mintswarm/dogfood/msw-vcs", ".mintswarm/dogfood/landing/floor.py", ".mintswarm/dogfood/plan-approval/floor.py", ".mintswarm/dogfood/errors.py"]
@@ -246,11 +247,11 @@ pipeline:
         paths: [".mintswarm/dogfood/msw-vcs-selftest.py", ".mintswarm/dogfood/msw-vcs", ".mintswarm/dogfood/landing/floor.py", ".mintswarm/dogfood/plan-approval/floor.py", ".mintswarm/dogfood/errors.py"]
       - name: plan-approval-selftest
         command: "python3 .mintswarm/dogfood/plan-approval/selftest.py"
-        paths: [".mintswarm/dogfood/plan-approval/**", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml", "crates/domain/tests/fixtures/result-blocks/needs-input/result.json"]
+        paths: [".mintswarm/dogfood/plan-approval/**", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml"]
       - name: plan-approval-selftest-rust
         command: "cargo build --locked -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/plan-approval/selftest.py"
         crates: [mintswarm-runner]
-        paths: [".mintswarm/dogfood/plan-approval/**", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml", "crates/domain/tests/fixtures/result-blocks/needs-input/result.json"]
+        paths: [".mintswarm/dogfood/plan-approval/**", ".mintswarm/dogfood/errors.py", ".mintswarm/config.yaml"]
       - name: decomposition-approval-selftest
         command: "python3 .mintswarm/dogfood/decomposition-approval/selftest.py"
         paths: [".mintswarm/dogfood/decomposition-approval/**", ".mintswarm/dogfood/plan-approval/**", ".mintswarm/dogfood/errors.py"]

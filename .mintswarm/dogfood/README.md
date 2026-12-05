@@ -63,6 +63,8 @@ Ported tools:
 | `guideline-pack` | `packs/pack.py check`, `packs/pack.py render` | `mintswarm-runner tool guideline-pack check`, `mintswarm-runner tool guideline-pack render` | `rust-test` |
 | `fact` | none | `mintswarm-runner tool fact append`, `mintswarm-runner tool fact end`, `mintswarm-runner tool fact request`, `mintswarm-runner tool fact decision`, `mintswarm-runner tool fact root` | `rust-test` |
 
+`save-output.py` keeps its operands but holds no rules of its own: it runs `$MSW_RUST_BIN tool save-output`, or `runner-at-base.sh save-output` beside it when `MSW_RUST_BIN` is unset, and passes stdout, stderr and the exit code through. Its self-test therefore needs `MSW_RUST_BIN` under both settings of `MSW_IMPL`.
+
 ## Plane-side scripts
 
 The table maps every entry under `github/` to the subcommand that replaces it, with the issue that brings it, or to the issue or condition that retires it, or says why it is not a stand-in for the plane. Switched is `yes` when the session procedures (`github/README.md`, `landing/README.md`, `plan-approval/README.md`) call the replacement for every use, `no` otherwise, and `—` for an entry that is not a stand-in. Whichever change ports, switches or retires an entry under `github/` updates its row in the same PR, and a change that adds or ports a runner tool updates both this table and "Ported tools".
@@ -128,7 +130,7 @@ The fact subcommands write the fact journal (`docs/architecture/metrics.md`, "Wh
 mintswarm-runner tool ship --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]
 ```
 
-- Each flag is given at most once. `--handoff` is a saved stage document, copied when its first byte is `#`, or a harness transcript, saved with `save-output --round N` (`--round` is 1 when absent). `--rounds DIR` goes with `--local-gates`, and only with it.
+- Each flag is given at most once. `--handoff` is a saved stage document, copied when its first bytes are `#`, or `---` followed by LF, or a harness transcript, saved with `save-output --round N` (`--round` is 1 when absent). `--rounds DIR` goes with `--local-gates`, and only with it.
 - Ship writes the closing line, `Closes #N`, or `Refs #N` with `--refs`, after the body in the commit message and the PR body, so a body file that already holds a `Closes`, `Fixes` or `Resolves #N` line is refused.
 - Before any step it checks the arguments, the token, that HEAD is the symbolic ref `refs/heads/<branch>`, and the body file.
 
@@ -169,7 +171,7 @@ Dependency inputs are a session step after `tool ship` finishes: ship neither pr
 mintswarm-runner tool address N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --address PATH [--local-gates --rounds DIR] [--force-with-lease=SHA] [--workflows-write]
 ```
 
-- N, the round, is a positive integer. Each flag is given at most once. `--address` is a saved address document, copied when its first byte is `#`, or a harness transcript, saved with `save-output --round N`. `--rounds DIR` goes with `--local-gates`, and only with it. `--force-with-lease` takes its commit only as `--force-with-lease=SHA`; a bare flag, an empty SHA or a repeat is a usage error.
+- N, the round, is a positive integer. Each flag is given at most once. `--address` is a saved address document, copied when its first bytes are `#`, or `---` followed by LF, or a harness transcript, saved with `save-output --round N`. `--rounds DIR` goes with `--local-gates`, and only with it. `--force-with-lease` takes its commit only as `--force-with-lease=SHA`; a bare flag, an empty SHA or a repeat is a usage error.
 - The commit message is the title, a blank line and `Refs #<issue>`.
 - Before any step it checks the arguments, the token, and that HEAD is the symbolic ref `refs/heads/<branch>`.
 
