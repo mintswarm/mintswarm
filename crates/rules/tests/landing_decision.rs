@@ -170,11 +170,18 @@ fn landing_doc(confidence: u32, band: &str, triggers: &[&str], reason: &str) -> 
         ""
     };
     let reason_json = serde_json::to_string(reason).expect("the reason serialises");
-    format!(
-        "# Landing: x\n\n{confidence} confidence: the decisive reason\n\n```json\n{{\"confidence\": \
-         {confidence}, \"band\": \"{band}\", \"hard_triggers\": [{}], \"reason\": {reason_json}, \
-         \"doubts\": [{doubts}]}}\n```\n",
+    landing_text(&format!(
+        "{{\"confidence\": {confidence}, \"band\": \"{band}\", \"hard_triggers\": [{}], \
+         \"reason\": {reason_json}, \"doubts\": [{doubts}]}}",
         triggers.join(", ")
+    ))
+}
+
+/// A complete landing document whose frontmatter holds `envelope`, a JSON object.
+fn landing_text(envelope: &str) -> String {
+    format!(
+        "---\nstatus: complete\nartefact: landing\nquestions: []\nreason: \"\"\nenvelope: \
+         {envelope}\n---\n# Landing: x\n\nThe judgement.\n"
     )
 }
 
@@ -1426,11 +1433,14 @@ fn planted_text_never_leaves_a_span() {
     case.verdict_set("evidence", strings(&[MARKER]));
     case.model = Some(MARKER.to_owned());
     let doubt = serde_json::to_string(MARKER).expect("serialises");
-    let text = format!(
-        "# Landing: x\n\n85 confidence: the decisive reason\n\n```json\n{{\"confidence\": 85, \
-         \"band\": \"likely-safe\", \"hard_triggers\": [], \"reason\": {doubt}, \"doubts\": \
-         [{{\"statement\": {doubt}, \"consequence\": {doubt}, \"resolution\": {doubt}}}]}}\n```\n"
-    );
+    // A frontmatter string holds no line break, so the envelope carries the marker on one line.
+    let one_line = MARKER.replace('\n', " ");
+    let envelope_doubt = serde_json::to_string(&one_line).expect("serialises");
+    let text = landing_text(&format!(
+        "{{\"confidence\": 85, \"band\": \"likely-safe\", \"hard_triggers\": [], \"reason\": \
+         {envelope_doubt}, \"doubts\": [{{\"statement\": {envelope_doubt}, \"consequence\": \
+         {envelope_doubt}, \"resolution\": {envelope_doubt}}}]}}"
+    ));
     case.landing(text);
     let decided = case.run().expect("usable input");
     let record = decided.record();
@@ -1438,12 +1448,14 @@ fn planted_text_never_leaves_a_span() {
     assert_eq!(record.layers.judgement.status, LayerStatus::Usable);
     let comment = decided.comment();
     let spanned = span(MARKER);
+    let spanned_doubt = span(&one_line);
     assert!(comment.contains(&spanned));
+    assert!(comment.contains(&spanned_doubt));
     let inert = &spanned[1..spanned.len() - 1];
     for line in comment.lines() {
         assert!(!line.starts_with(STEER), "{line}");
         assert!(!line.starts_with("MARK"), "{line}");
-        let outside = line.replace(&spanned, "");
+        let outside = line.replace(&spanned, "").replace(&spanned_doubt, "");
         assert!(!outside.contains("MARK"), "{line}");
         assert!(!outside.contains(inert), "{line}");
         assert!(!outside.contains(STEER), "{line}");

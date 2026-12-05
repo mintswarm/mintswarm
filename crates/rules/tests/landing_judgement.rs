@@ -1,9 +1,11 @@
-//! The landing judgement layer: the landing sets, the unusable documents, the band boundaries,
+//! The landing judgement layer, read from the landing document's frontmatter envelope: the
+//! landing sets, the unusable documents, the band boundaries,
 //! the blocked rule, the judged decision and the agreement of the sets with the landing stage.
 //!
 //! `judged_decision` takes `min_confidence` as a `u64`, so the non-integer and boolean thresholds
 //! `judgement.py` refuses at run time cannot be written; only out-of-range values are tested.
 
+use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::records::{Band, Decision, Doubt, LayerStatus, Verdict};
 use mintswarm_rules::landing_judgement::{
     AUTHORITY_TRIGGERS, HARD_TRIGGERS, LandingJudgement, NOUN, RULES, STAGE, judged_decision,
@@ -24,19 +26,27 @@ fn envelope(confidence: u32, band: &str, triggers: &[&str], doubt: bool) -> Stri
     )
 }
 
-/// A landing document: a title, the summary line stating `stated`, and `body`.
-fn document(stated: u32, body: &str) -> String {
-    format!("# Landing: x\n\n{stated} confidence: the decisive reason\n\n{body}\n")
+/// A landing document whose frontmatter has `status` and, when given, `envelope`, then a title
+/// and `body`.
+fn document(status: &str, envelope: Option<&str>, body: &str) -> String {
+    let envelope = envelope.map_or(String::new(), |e| format!("envelope: {e}\n"));
+    let reason = if status == "failed" {
+        "an input is missing"
+    } else {
+        ""
+    };
+    format!(
+        "---\nstatus: {status}\nartefact: landing\nquestions: []\nreason: \"{reason}\"\n\
+         {envelope}---\n# Landing: x\n\n{body}\n"
+    )
 }
 
-/// A landing document with one fenced envelope.
+/// A complete landing document with `envelope` in its frontmatter.
 fn landing(confidence: u32, band: &str, triggers: &[&str], doubt: bool) -> String {
     document(
-        confidence,
-        &format!(
-            "```json\n{}\n```",
-            envelope(confidence, band, triggers, doubt)
-        ),
+        "complete",
+        Some(&envelope(confidence, band, triggers, doubt)),
+        "The judgement.",
     )
 }
 
@@ -71,13 +81,14 @@ fn landing_sets() {
         assert!(HARD_TRIGGERS.contains(&trigger), "{trigger}");
     }
     assert_eq!(NOUN, "landing document");
+    assert_eq!(RULES.kind, ArtefactKind::Landing);
     assert_eq!(RULES.noun, NOUN);
     assert_eq!(RULES.hard, HARD_TRIGGERS);
     assert_eq!(RULES.authority, AUTHORITY_TRIGGERS);
 
     assert_unusable(
         &judge(&landing(0, "blocked", &["outside-scope"], false)),
-        "the landing document's hard_triggers is not a list of known hard trigger identifiers",
+        "the landing document's hard_triggers lists an unknown hard trigger identifier",
     );
     let layer = judge(&landing(0, "blocked", &["outside-footprint"], false));
     assert_usable(&layer, 0, Band::Blocked);
@@ -87,35 +98,48 @@ fn landing_sets() {
 #[test]
 fn unusable_documents() {
     let valid = envelope(95, "safe", &[], false);
+    let not_usable = "the landing document's frontmatter is not usable";
     let cases: Vec<(Vec<u8>, &str)> = vec![
         (
-            document(95, "no envelope here").into_bytes(),
-            "the landing document has no envelope",
+            format!("# Landing: x\n\n```json\n{valid}\n```\n").into_bytes(),
+            not_usable,
         ),
         (
             document(
-                95,
-                &format!("```json\n{valid}\n```\n\n```json\n{valid}\n```"),
+                "complete",
+                Some(&valid.replace("\"safe\"", "\"likely_safe\"")),
+                "",
             )
             .into_bytes(),
-            "the landing document has more than one envelope",
+            not_usable,
         ),
         (
-            document(95, &format!("```json\n{valid}")).into_bytes(),
-            "the landing document's envelope is not closed",
+            document("complete", Some(&valid.replace("95", "\"95\"")), "").into_bytes(),
+            not_usable,
         ),
         (
-            document(95, "```json\n{\"confidence\": 95,}\n```").into_bytes(),
-            "the landing document's envelope is not strict JSON",
+            document("complete", None, "The judgement.").into_bytes(),
+            not_usable,
         ),
         (
-            document(95, "```json\n{\"confidence\": 95, \"band\": \"safe\"}\n```").into_bytes(),
-            "the landing document's envelope is not an object with exactly confidence, band, \
-             hard_triggers, reason, doubts, in order",
+            document("complete", Some(&valid.replace("}", ", \"extra\": 1}")), "").into_bytes(),
+            not_usable,
         ),
         (
-            document(96, &format!("```json\n{valid}\n```")).into_bytes(),
-            "the landing document's summary confidence differs from its envelope",
+            document("failed", None, "The judgement.").into_bytes(),
+            "the landing document has no envelope",
+        ),
+        (
+            landing(95, "safe", &[], false)
+                .replace("artefact: landing", "artefact: assessment")
+                .into_bytes(),
+            "the landing document's artefact is not landing",
+        ),
+        (
+            document("complete", Some(&valid), "")
+                .replace("# Landing: x\n", "Landing\n")
+                .into_bytes(),
+            "the landing document does not start with a '# ' title",
         ),
         (
             (landing(95, "safe", &[], false) + "Risk: low\n").into_bytes(),
@@ -129,10 +153,73 @@ fn unusable_documents() {
             },
             "the landing document is not UTF-8",
         ),
+        (
+            document("complete", Some(&valid.replace("95", "101")), "").into_bytes(),
+            "the landing document's confidence is not an integer from 0 to 100",
+        ),
+        (
+            document(
+                "complete",
+                Some(&valid.replace("the decisive reason", " ")),
+                "The judgement.",
+            )
+            .into_bytes(),
+            "the landing document's envelope gives no reason",
+        ),
+        (
+            landing(
+                0,
+                "blocked",
+                &["outside-footprint", "outside-footprint"],
+                false,
+            )
+            .into_bytes(),
+            "the landing document's hard_triggers repeats a trigger",
+        ),
+        (
+            document(
+                "complete",
+                Some(&envelope(90, "likely-safe", &[], true).replace(
+                    &format!("[{DOUBT}]"),
+                    &format!("[{}]", [DOUBT; 11].join(", ")),
+                )),
+                "The judgement.",
+            )
+            .into_bytes(),
+            "the landing document has more than 10 doubts",
+        ),
+        (
+            document(
+                "complete",
+                Some(&envelope(90, "likely-safe", &[], true).replace("read it", "")),
+                "The judgement.",
+            )
+            .into_bytes(),
+            "a doubt has an empty statement, consequence or resolution",
+        ),
     ];
     for (bytes, problem) in cases {
-        assert_unusable(&judgement(&bytes), problem);
+        let layer = judgement(&bytes);
+        assert_eq!(layer.status, LayerStatus::Unusable, "{problem}");
+        assert_eq!(layer.problems, vec![problem.to_owned()]);
+        assert_eq!(layer.confidence, None, "{problem}");
+        assert_eq!(layer.band, None, "{problem}");
+        assert!(layer.hard_triggers.is_empty(), "{problem}");
+        assert!(layer.doubts.is_empty(), "{problem}");
+        assert!(layer.reasons.is_empty(), "{problem}");
     }
+}
+
+#[test]
+fn absent_lists_read_as_empty() {
+    let layer = judge(&document(
+        "complete",
+        Some(r#"{"confidence": 95, "band": "safe", "reason": "the decisive reason"}"#),
+        "The judgement.",
+    ));
+    assert_usable(&layer, 95, Band::Safe);
+    assert!(layer.hard_triggers.is_empty());
+    assert!(layer.doubts.is_empty());
 }
 
 #[test]

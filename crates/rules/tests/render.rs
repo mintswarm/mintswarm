@@ -281,15 +281,32 @@ fn the_tldr_follows_a_leading_frontmatter() {
 }
 
 #[test]
-fn the_envelope_follows_a_leading_frontmatter() {
-    let landing = "# Landing: x\n\n60 confidence: the decisive reason\n\n```json\n{\"confidence\": 60, \
-                   \"band\": \"needs-review\", \"hard_triggers\": [], \"reason\": \"the decisive reason\", \
-                   \"doubts\": []}\n```\n";
-    let plain = mintswarm_rules::landing_judgement::judgement(landing.as_bytes());
-    let fronted = format!("{}{landing}", FRONTMATTER.replace("plan", "landing"));
+fn the_envelope_is_read_from_the_frontmatter() {
+    let envelope = "{\"confidence\": 60, \"band\": \"needs-review\", \"hard_triggers\": [], \
+                    \"reason\": \"the decisive reason\", \"doubts\": []}";
+    let fronted = format!(
+        "{}# Landing: x\n\nThe judgement.\n",
+        FRONTMATTER.replace("plan", "landing").replace(
+            "reason: \"\"\n",
+            &format!("reason: \"\"\nenvelope: {envelope}\n")
+        )
+    );
     let read = mintswarm_rules::landing_judgement::judgement(fronted.as_bytes());
     assert!(read.problems.is_empty(), "{:?}", read.problems);
-    assert_eq!(read, plain);
+    assert_eq!(read.status, LayerStatus::Usable);
+    assert_eq!(read.confidence, Some(60));
+    assert_eq!(read.reasons, ["the decisive reason"]);
+
+    // the same envelope fenced in the prose is not read
+    let fenced = format!(
+        "{}# Landing: x\n\n```json\n{envelope}\n```\n",
+        FRONTMATTER
+            .replace("plan", "landing")
+            .replace("complete", "failed")
+    );
+    let read = mintswarm_rules::landing_judgement::judgement(fenced.as_bytes());
+    assert_eq!(read.status, LayerStatus::Unusable);
+    assert_eq!(read.problems, ["the landing document has no envelope"]);
 }
 
 #[test]

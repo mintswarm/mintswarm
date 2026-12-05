@@ -47,9 +47,12 @@ findings:
 changes_required
 ";
 
-const ENVELOPE: &str = "```json\n{\"confidence\": 88, \"band\": \"likely-safe\", \"hard_triggers\": [], \
-                        \"reason\": \"y\", \"doubts\": [{\"statement\": \"s\", \"consequence\": \"c\", \
-                        \"resolution\": \"r\"}]}\n```\n";
+/// An assessment with its envelope in its frontmatter.
+const ASSESSMENT: &str = "---\nstatus: complete\nartefact: assessment\nquestions: []\n\
+                          reason: \"\"\nenvelope: {\"confidence\": 88, \"band\": \"likely-safe\", \
+                          \"hard_triggers\": [], \"reason\": \"y\", \"doubts\": [{\"statement\": \
+                          \"s\", \"consequence\": \"c\", \"resolution\": \"r\"}]}\n---\n\
+                          # Assessment: x\n\nThe judgement.\n";
 
 /// What a run gave.
 #[derive(Debug)]
@@ -400,11 +403,7 @@ fn the_approval_variants_exit_0() {
         "{\"tool\": \"mintswarm-plan-floor\", \"verdict\": \"clean\"}\n",
     )
     .expect("the floor");
-    fs::write(
-        records.join("assessment.md"),
-        format!("# Assessment: x\n\n88 confidence: y\n\n{ENVELOPE}"),
-    )
-    .expect("the assessment");
+    fs::write(records.join("assessment.md"), ASSESSMENT).expect("the assessment");
     let path = |name: &str| records.join(name).to_str().expect("UTF-8").to_owned();
     let (decision, floor, assessment) = (
         path("decision.json"),
@@ -747,11 +746,7 @@ fn only_git_runs() {
         path.push(rest);
     }
     let assessment = fixture.outside.path().join("assessment.md");
-    fs::write(
-        &assessment,
-        format!("# Assessment: x\n\n88 confidence: y\n\n{ENVELOPE}"),
-    )
-    .expect("the assessment");
+    fs::write(&assessment, ASSESSMENT).expect("the assessment");
     let args = fixture.args(&[], &["--assessment", assessment.to_str().expect("UTF-8")]);
     let ran = fixture.run_with(fixture.path(), &args, &fixture.keeper_path(), Some(&path));
     assert_eq!(ran.code, Some(0), "{ran:?}");
@@ -771,11 +766,7 @@ fn it_works_without_a_dogfood_directory() {
     let fixture = Fixture::new();
     assert!(!fixture.path().join(".mintswarm/dogfood").exists());
     let assessment = fixture.outside.path().join("assessment.md");
-    fs::write(
-        &assessment,
-        format!("# Assessment: x\n\n88 confidence: y\n\n{ENVELOPE}"),
-    )
-    .expect("the assessment");
+    fs::write(&assessment, ASSESSMENT).expect("the assessment");
     let facts =
         fixture.facts(&fixture.args(&[], &["--assessment", assessment.to_str().expect("UTF-8")]));
     let assessed = facts.approval.assessment.expect("the assessment");
