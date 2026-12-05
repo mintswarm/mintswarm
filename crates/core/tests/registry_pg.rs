@@ -29,7 +29,7 @@ use mintswarm_core::runner_link::{HelloOutcome, LinkSettings, RunnerLink, Runner
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RunnerId};
-use mintswarm_domain::job::{Executor, JobKind, Kind, WorkItemKind};
+use mintswarm_domain::job::{JobKind, Kind};
 use mintswarm_domain::plane::{
     AttemptPhase, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
     RunnerState,
@@ -38,6 +38,7 @@ use mintswarm_domain::work::StepKind;
 use mintswarm_proto::job::queue::{
     Holder, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings, TakeFilter,
 };
+use mintswarm_proto::job::v1::{Executor, JobStatus, WorkItemKind};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -740,7 +741,7 @@ async fn the_prune_runners_job_runs_and_repeats() {
         .unwrap();
     assert_eq!(jobs.len(), 1, "exactly one prune_runners job stays queued");
     assert_eq!(jobs[0].get::<_, String>(0), PRUNE_RUNNERS_KEY);
-    assert_eq!(jobs[0].get::<_, String>(1), "open");
+    assert_eq!(jobs[0].get::<_, String>(1), JobStatus::Open.as_str_name());
     assert!(jobs[0].get::<_, bool>(2), "it repeats a day later");
     drop(executor);
 }
@@ -927,7 +928,7 @@ async fn a_revocation_racing_a_claim_or_a_heartbeat_takes_and_renews_nothing() {
     let expires = || async {
         scalar::<SystemTime>(
             &admin,
-            "SELECT lease_expires_at FROM mintswarm.jobs WHERE status = 'leased'",
+            "SELECT lease_expires_at FROM mintswarm.jobs WHERE status = 'JOB_STATUS_LEASED'",
         )
         .await
     };

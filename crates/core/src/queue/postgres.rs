@@ -13,9 +13,7 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::item_dag::ItemKey;
-use mintswarm_domain::job::{
-    AttemptOutcome, BlockReason, Executor, InteractionKind, JobStatus, Kind,
-};
+use mintswarm_domain::job::{AttemptOutcome, InteractionKind, Kind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{self, Candidate, StatsTable, capacity_key};
@@ -24,6 +22,7 @@ use mintswarm_proto::job::queue::{
     Expiry, Fenced, Holder, JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope,
     RetrySettings, Successors, TakeFilter, Taken,
 };
+use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus};
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 
@@ -206,12 +205,13 @@ impl PgJobQueue {
 
     /// Succeeds once the database holds the queue's schema as the `20261203193607_plane`,
     /// `20261203193837_refused_jobs`, `20261203221632_runner_registry`, `20261203231555_pins`,
-    /// `20261204014144_runner_service` and `20261204153634_field_maps` migrations create it: the
-    /// plane-wide jobs' `jobs_scope` constraint, the GitHub status and job log tables, the
-    /// `evaluate` and `sweep_commit` service kinds, the runners' `mode` column,
-    /// `jobs.refused_at`, the registration tokens table, the pins' `job_config` table,
-    /// `runners.revoked_at`, the records table and the `field_maps` table. Fails with
-    /// [`PgJobQueueError::NotMigrated`] before that.
+    /// `20261204014144_runner_service`, `20261204153634_field_maps` and
+    /// `20261205014607_job_v1_names` migrations create it: the plane-wide jobs' `jobs_scope`
+    /// constraint, the GitHub status and job log tables, the `evaluate` and `sweep_commit`
+    /// service kinds, the runners' `mode` column, `jobs.refused_at`, the registration tokens
+    /// table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
+    /// `field_maps` table and the jobs' statuses stored by their generated `job/v1` names. Fails
+    /// with [`PgJobQueueError::NotMigrated`] before that.
     pub async fn schema_ready(&self) -> Result<(), PgJobQueueError> {
         let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
         let row = object.query_one(sql::SCHEMA_READY, &[]).await.map_err(pg)?;
@@ -378,8 +378,14 @@ impl PgJobQueue {
                     "runner jobs without a runner".to_owned(),
                 ));
             }
-            _ => {}
+            (Executor::Unspecified, _) => {
+                return Err(PgJobQueueError::Filter(
+                    "jobs of an unspecified executor".to_owned(),
+                ));
+            }
+            (Executor::Plane, _) | (Executor::Runner, Some(_)) => {}
         }
+        let executor = rows::executor_name(filter.executor)?;
         let holder = rows::holder_text(&holder)?;
         let runner = filter.runner.as_ref().map(|runner| runner.0.clone());
         let (kinds, maxima, default) = overrides(&filter.retries);
@@ -400,14 +406,7 @@ impl PgJobQueue {
                 tx.query(
                     sql::TAKE,
                     &[
-                        &filter.executor.as_str(),
-                        &runner,
-                        &default,
-                        &kinds,
-                        &maxima,
-                        &limit,
-                        &holder,
-                        &lease,
+                        &executor, &runner, &default, &kinds, &maxima, &limit, &holder, &lease,
                         &selected,
                     ],
                 )
@@ -548,7 +547,12 @@ async fn scope_columns(
             let row = tx
                 .query_one(
                     sql::UPSERT_WORK_ITEM,
-                    &[&item.project.0, &issue, &item.kind.as_str(), &parent],
+                    &[
+                        &item.project.0,
+                        &issue,
+                        &rows::work_item_kind_name(item.kind)?,
+                        &parent,
+                    ],
                 )
                 .await?;
             Ok((Some(get(&row, 0)?), None, None))
@@ -595,7 +599,7 @@ async fn insert_in(
                     &project,
                     &issue,
                     &job.kind.as_str(),
-                    &job.executor.as_str(),
+                    &rows::executor_name(job.executor)?,
                     &requirements,
                     &payload,
                     &job.priority,
@@ -658,7 +662,8 @@ async fn link_in(
             blocker: job_id(blocker),
         });
     }
-    tx.execute(sql::INSERT_EDGE, &[&blocked, &blocker, &reason.as_str()])
+    let reason = rows::block_reason_name(reason)?;
+    tx.execute(sql::INSERT_EDGE, &[&blocked, &blocker, &reason])
         .await
         .map_err(|error| match error.refusal() {
             Some((&SqlState::FOREIGN_KEY_VIOLATION, constraint)) => {
@@ -903,7 +908,7 @@ async fn assign_in(tx: &LockedTx, params: &AssignParams) -> Result<Assigned, PgJ
                             &None::<String>,
                             &None::<i64>,
                             &kind.as_str(),
-                            &Executor::Interactive.as_str(),
+                            &rows::executor_name(Executor::Interactive)?,
                             &json_text(&serde_json::json!({})),
                             &json_text(&need.payload),
                             &blocked.job.priority,

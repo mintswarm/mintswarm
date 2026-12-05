@@ -33,13 +33,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::ids::{JobId, RunnerId};
-use mintswarm_domain::job::{AttemptOutcome, Executor};
+use mintswarm_domain::job::AttemptOutcome;
 use mintswarm_domain::plane::{
     Assignment, Fence, Heartbeat, Lease, RunnerInfo, RunnerMode, RunnerState,
 };
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_proto::job::assignment::work_from_payload;
 use mintswarm_proto::job::queue::{Fenced, Holder, JobQueue, RetrySettings, TakeFilter};
+use mintswarm_proto::job::v1::Executor;
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;

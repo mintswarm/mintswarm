@@ -9,9 +9,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
-use mintswarm_domain::job::{
-    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, Kind,
-};
+use mintswarm_domain::job::{AttemptOutcome, InteractionKind, JobKind, Kind};
 use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use mintswarm_proto::job::queue::{
@@ -19,6 +17,7 @@ use mintswarm_proto::job::queue::{
     Expired, Expiry, Fenced, Holder, Job, JobQueue, JobScope, LoggedOutcome, MoveReason, NewEdge,
     NewJob, NewJobScope, RetrySettings, RuleError, ServiceScope, Successors, TakeFilter, Taken,
 };
+use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus};
 use serde_json::{Value, json};
 
 const RETRIES: Retries = Retries {

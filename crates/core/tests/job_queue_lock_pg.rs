@@ -17,12 +17,13 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::{JOB_QUEUE_LOCK_KEY, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId};
-use mintswarm_domain::job::{AttemptOutcome, BlockReason, Executor, JobKind, Kind, WorkItemKind};
+use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_proto::job::queue::{
     AssignSettings, AttemptRecord, Edge, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope,
     NewWorkItem, RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
+use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -526,7 +527,7 @@ async fn expire_keeps_a_lease_renewed_while_it_waits_for_the_row() {
         )
         .await
         .unwrap();
-    assert_eq!(row.get::<_, String>(0), "leased");
+    assert_eq!(row.get::<_, String>(0), JobStatus::Leased.as_str_name());
     assert_eq!(
         row.get::<_, Option<String>>(1),
         Some(taken.fence.attempt.0.clone())

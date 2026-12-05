@@ -1,7 +1,8 @@
 //! The counters a work item's guards read, the counters a job carries itself, the writes a row
 //! makes to them, and the work item and facts the pipeline table's guards are evaluated on.
 
-use mintswarm_domain::job::{JobKind, Step, WorkItemKind};
+use crate::job::v1::WorkItemKind;
+use mintswarm_domain::job::{JobKind, Step};
 use mintswarm_domain::records::Mode;
 use serde::{Deserialize, Serialize};
 

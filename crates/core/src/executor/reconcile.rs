@@ -35,7 +35,7 @@ use mintswarm_domain::item_dag::{
     self, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemState, Observed, ObservedIssue,
     ReplanCause, RowWrite, Surface, diff,
 };
-use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, Kind};
+use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::tracker::{
     Collaborators, Dependency, Direction, Issue, Issues, Links, Login, ParentIssue,
@@ -43,6 +43,7 @@ use mintswarm_domain::tracker::{
 use mintswarm_proto::job::queue::{
     AttemptFailure, Job, JobScope, NewJob, NewJobScope, ServiceScope,
 };
+use mintswarm_proto::job::v1::Executor;
 use mintswarm_proto::watch::v1::ActorClass;
 use mintswarm_rules::approver::item_owner;
 use serde_json::{Value, json};

@@ -19,7 +19,7 @@ use mintswarm_core::runner_link::{
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use mintswarm_domain::job::{AttemptOutcome, Executor, JobKind, Kind, WorkItemKind};
+use mintswarm_domain::job::{AttemptOutcome, JobKind, Kind};
 use mintswarm_domain::plane::{
     AttemptPhase, Fence, HarnessInfo, Heartbeat, HeldAttempt, ProbeSummary, RunnerInfo, RunnerMode,
     RunnerState, Work,
@@ -31,6 +31,7 @@ use mintswarm_proto::job::assignment::capacity_key;
 use mintswarm_proto::job::queue::{
     AssignSettings, JobQueue, MoveReason, NewJob, NewJobScope, NewWorkItem, RetrySettings,
 };
+use mintswarm_proto::job::v1::{Executor, JobStatus, WorkItemKind};
 use serde_json::{Value, json};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
 
@@ -281,7 +282,7 @@ async fn capacity_of(admin: &Client, job: &JobId) -> Vec<(i64, Option<String>)> 
         .query(
             "SELECT c.id, c.coalesce_key FROM mintswarm.job_blocks b \
              JOIN mintswarm.jobs c ON c.id = b.blocker_id \
-             WHERE b.blocked_id = $1 AND b.reason = 'capacity' AND c.kind = 'capacity'",
+             WHERE b.blocked_id = $1 AND b.reason = 'BLOCK_REASON_CAPACITY' AND c.kind = 'capacity'",
             &[&key(job)],
         )
         .await
@@ -618,7 +619,7 @@ async fn claim_takes_only_own_assignments_up_to_slots() {
             )
             .await
             .unwrap();
-        assert_eq!(row.get::<_, String>(0), "leased");
+        assert_eq!(row.get::<_, String>(0), JobStatus::Leased.as_str_name());
         assert_eq!(row.get::<_, String>(1), "a");
         assert_eq!(
             assignment.lease.epoch,
@@ -641,7 +642,7 @@ async fn claim_takes_only_own_assignments_up_to_slots() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(status, "open");
+    assert_eq!(status, JobStatus::Open.as_str_name());
 }
 
 #[tokio::test]
@@ -736,7 +737,7 @@ async fn a_refused_assignment_is_not_claimable() {
     let refuse = async |job: &JobId| {
         admin
             .execute(
-                "UPDATE mintswarm.jobs SET status = 'failed', attempts = 1, refused_at = now() \
+                "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED', attempts = 1, refused_at = now() \
                  WHERE id = $1",
                 &[&key(job)],
             )

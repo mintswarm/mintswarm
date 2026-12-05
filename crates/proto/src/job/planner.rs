@@ -21,10 +21,9 @@ use super::counters::{CounterWrite, Facts, JobCounterWrite, JobCounters, Release
 use super::table::{
     Action, ActionClass, GuardInput, Lifecycle, PlanError, Row, Target, escalate, matched,
 };
+use crate::job::v1::{BlockReason, Executor, WorkItemKind};
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::job::{
-    BlockReason, EscalationCause, Event, Executor, InteractionKind, JobKind, Kind, WorkItemKind,
-};
+use mintswarm_domain::job::{EscalationCause, Event, InteractionKind, JobKind, Kind};
 use mintswarm_domain::queue::Retries;
 use serde_json::{Map, Value, json};
 
@@ -754,7 +753,8 @@ mod tests {
     use super::{PlanEnd, PlanInput, Planned, exhausted, plan};
     use crate::job::counters::{Facts, JobCounters, WorkItem};
     use crate::job::table::{Guard, Target, table};
-    use mintswarm_domain::job::{BlockReason, Event, InteractionKind, JobKind, Kind, WorkItemKind};
+    use crate::job::v1::{BlockReason, WorkItemKind};
+    use mintswarm_domain::job::{Event, InteractionKind, JobKind, Kind};
     use mintswarm_domain::queue::Retries;
     use mintswarm_domain::records::Mode;
 

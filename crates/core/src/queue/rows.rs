@@ -1,16 +1,18 @@
 //! Checked conversions between the job queue's rows and the domain's values: decimal ids to and
 //! from `bigint`, `u64` epochs and numbers, kind, status and executor names, and holder text.
-//! A value out of range is an error, never a panic.
+//! Executors, statuses, block reasons and work item kinds are stored by their generated `job/v1`
+//! value names; `*_UNSPECIFIED` is never stored. A value out of range is an error, never a panic.
 
 use std::time::SystemTime;
 
 use mintswarm_domain::ids::WorkItemId;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use mintswarm_domain::job::{Executor, JobStatus, Kind};
+use mintswarm_domain::job::Kind;
 use mintswarm_domain::plane::{HarnessInfo, ProbeSummary, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::work::StepKind;
 use mintswarm_proto::job::assignment::{RunnerPresence, RunnerStats};
 use mintswarm_proto::job::queue::{Holder, Job, JobScope, Lease, ServiceScope};
+use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
 use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
@@ -75,22 +77,52 @@ pub(super) fn kind(name: &str) -> Result<Kind, PgJobQueueError> {
     Kind::from_name(name).ok_or_else(|| out_of_range(format!("kind {name:?}")))
 }
 
-/// An executor from its stored name.
+/// An executor from its stored name; `EXECUTOR_UNSPECIFIED` is out of range.
 pub(super) fn executor(name: &str) -> Result<Executor, PgJobQueueError> {
-    Executor::ALL
-        .iter()
-        .copied()
-        .find(|executor| executor.as_str() == name)
+    Executor::from_str_name(name)
+        .filter(|executor| *executor != Executor::Unspecified)
         .ok_or_else(|| out_of_range(format!("executor {name:?}")))
 }
 
-/// A status from its stored name.
+/// A status from its stored name; `JOB_STATUS_UNSPECIFIED` is out of range.
 pub(super) fn status(name: &str) -> Result<JobStatus, PgJobQueueError> {
-    JobStatus::ALL
-        .iter()
-        .copied()
-        .find(|status| status.as_str() == name)
+    JobStatus::from_str_name(name)
+        .filter(|status| *status != JobStatus::Unspecified)
         .ok_or_else(|| out_of_range(format!("status {name:?}")))
+}
+
+/// An executor's stored name; `Unspecified` is out of range and never stored.
+pub(super) fn executor_name(executor: Executor) -> Result<&'static str, PgJobQueueError> {
+    match executor {
+        Executor::Unspecified => Err(out_of_range("executor EXECUTOR_UNSPECIFIED")),
+        Executor::Plane | Executor::Runner | Executor::Interactive | Executor::External => {
+            Ok(executor.as_str_name())
+        }
+    }
+}
+
+/// A work item kind's stored name; `Unspecified` is out of range and never stored.
+pub(super) fn work_item_kind_name(kind: WorkItemKind) -> Result<&'static str, PgJobQueueError> {
+    match kind {
+        WorkItemKind::Unspecified => Err(out_of_range("work item kind WORK_ITEM_KIND_UNSPECIFIED")),
+        WorkItemKind::Design
+        | WorkItemKind::Plan
+        | WorkItemKind::Implementation
+        | WorkItemKind::External => Ok(kind.as_str_name()),
+    }
+}
+
+/// A block reason's stored name; `Unspecified` is out of range and never stored.
+pub(super) fn block_reason_name(reason: BlockReason) -> Result<&'static str, PgJobQueueError> {
+    match reason {
+        BlockReason::Unspecified => Err(out_of_range("block reason BLOCK_REASON_UNSPECIFIED")),
+        BlockReason::Pipeline
+        | BlockReason::BlockedBy
+        | BlockReason::Children
+        | BlockReason::LandingOrder
+        | BlockReason::Interaction
+        | BlockReason::Capacity => Ok(reason.as_str_name()),
+    }
 }
 
 /// A JSON value as text, for a `::text::jsonb` parameter.
@@ -260,12 +292,13 @@ pub(super) fn stats(row: &Row) -> Result<((RunnerId, Kind), RunnerStats), PgJobQ
 #[cfg(test)]
 mod tests {
     use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId, WorkItemId};
-    use mintswarm_domain::job::{Executor, JobStatus};
     use mintswarm_proto::job::queue::{Holder, JobScope, ServiceScope};
+    use mintswarm_proto::job::specified;
+    use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
 
     use super::{
-        PgJobQueueError, executor, from_bigint, holder, holder_text, job_key, kind, scope, status,
-        to_bigint,
+        PgJobQueueError, block_reason_name, executor, executor_name, from_bigint, holder,
+        holder_text, job_key, kind, scope, status, to_bigint, work_item_kind_name,
     };
 
     #[test]
@@ -302,14 +335,27 @@ mod tests {
 
     #[test]
     fn names_are_checked() {
-        for value in Executor::ALL {
-            assert_eq!(executor(value.as_str()).unwrap(), *value);
+        for value in specified::<Executor>() {
+            assert_eq!(executor(executor_name(value).unwrap()).unwrap(), value);
         }
-        for value in JobStatus::ALL {
-            assert_eq!(status(value.as_str()).unwrap(), *value);
+        for value in specified::<JobStatus>() {
+            assert_eq!(status(value.as_str_name()).unwrap(), value);
+        }
+        for value in specified::<WorkItemKind>() {
+            assert_eq!(work_item_kind_name(value).unwrap(), value.as_str_name());
+        }
+        for value in specified::<BlockReason>() {
+            assert_eq!(block_reason_name(value).unwrap(), value.as_str_name());
         }
         assert!(executor("nobody").is_err());
         assert!(status("done").is_err());
+        assert!(executor("EXECUTOR_UNSPECIFIED").is_err());
+        assert!(status("JOB_STATUS_UNSPECIFIED").is_err());
+        assert!(executor("plane").is_err());
+        assert!(status("open").is_err());
+        assert!(executor_name(Executor::Unspecified).is_err());
+        assert!(work_item_kind_name(WorkItemKind::Unspecified).is_err());
+        assert!(block_reason_name(BlockReason::Unspecified).is_err());
         assert!(kind("no_such_kind").is_err());
     }
 

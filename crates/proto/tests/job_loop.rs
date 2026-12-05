@@ -4,8 +4,7 @@
 
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::job::{
-    ATTEMPT_CAP, BlockReason, EscalationCause, Event, Executor, InteractionKind, JobKind, JobState,
-    Kind, WorkItemKind,
+    ATTEMPT_CAP, EscalationCause, Event, InteractionKind, JobKind, JobState, Kind,
 };
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::records::Mode;
@@ -19,6 +18,7 @@ use mintswarm_proto::job::planner::{
 use mintswarm_proto::job::table::{
     ActionClass, Guard, Lifecycle, PlanError, Row, Target, rows_for, table,
 };
+use mintswarm_proto::job::v1::{BlockReason, Executor, WorkItemKind};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 

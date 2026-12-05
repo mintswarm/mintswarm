@@ -15,17 +15,17 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
-use mintswarm_domain::job::{
-    AttemptOutcome, BlockReason, Executor, InteractionKind, JobKind, JobStatus, Kind, WorkItemKind,
-};
+use mintswarm_domain::job::{AttemptOutcome, InteractionKind, JobKind, Kind};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::queue::{
-    AttemptFailure, Carry, Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder, JobQueue, JobScope,
-    LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, RetrySettings, ServiceScope,
-    Successors, TakeFilter, Taken,
+    AssignSettings, AttemptFailure, Carry, Coalesced, Edge, EdgeEnd, Expiry, Fenced, Holder,
+    JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+    ServiceScope, Successors, TakeFilter, Taken,
 };
+use mintswarm_proto::job::specified;
+use mintswarm_proto::job::v1::{BlockReason, Executor, JobStatus, WorkItemKind};
 use serde_json::{Value, json};
-use tokio_postgres::error::SqlState;
+use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::{Client, NoTls};
 
 const PROJECT: &str = "p";
@@ -305,7 +305,11 @@ async fn complete_swaps_the_job_for_its_successors() {
     );
     assert_eq!(
         edges(&admin).await,
-        [(key(&r), key(&s), "pipeline".to_owned())]
+        [(
+            key(&r),
+            key(&s),
+            BlockReason::Pipeline.as_str_name().to_owned()
+        )]
     );
     let taken = take(&queue, 10, LEASE).await;
     assert_eq!(
@@ -363,7 +367,7 @@ async fn complete_with_a_cycle_in_its_successors_changes_nothing() {
         matches!(refused, Err(PgJobQueueError::Cycle { .. })),
         "{refused:?}"
     );
-    assert_eq!(status(&admin, &a).await, "leased");
+    assert_eq!(status(&admin, &a).await, JobStatus::Leased.as_str_name());
     assert_eq!(
         count(&admin, "SELECT count(*) FROM mintswarm.jobs", &[]).await,
         1
@@ -420,7 +424,7 @@ async fn failed_and_cancelled_blockers_keep_blocking() {
 
     admin
         .execute(
-            "UPDATE mintswarm.jobs SET status = 'cancelled', lease_holder = NULL, \
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_CANCELLED', lease_holder = NULL, \
              lease_attempt = NULL, lease_granted_at = NULL, lease_expires_at = NULL \
              WHERE id = $1",
             &[&key(&a)],
@@ -657,7 +661,11 @@ async fn delete_rolls_back_as_one_transaction() {
     );
     assert_eq!(
         edges(&admin).await,
-        [(key(&d), key(&j), "pipeline".to_owned())]
+        [(
+            key(&d),
+            key(&j),
+            BlockReason::Pipeline.as_str_name().to_owned()
+        )]
     );
 }
 
@@ -688,7 +696,7 @@ async fn complete_rolls_back_as_one_transaction() {
         matches!(failed, Err(PgJobQueueError::Postgres(_))),
         "{failed:?}"
     );
-    assert_eq!(status(&admin, &j).await, "leased");
+    assert_eq!(status(&admin, &j).await, JobStatus::Leased.as_str_name());
     assert_eq!(
         count(&admin, "SELECT count(*) FROM mintswarm.jobs", &[]).await,
         1,
@@ -973,12 +981,17 @@ async fn only_service_kinds_may_lack_a_work_item() {
     {
         let raw = admin
             .execute(
-                "INSERT INTO mintswarm.jobs (project_id, kind, executor) VALUES ($1, $2, 'plane')",
+                "INSERT INTO mintswarm.jobs (project_id, kind, executor) VALUES ($1, $2, 'EXECUTOR_PLANE')",
                 &[&PROJECT, &kind.as_str()],
             )
             .await
             .expect_err("a job of this kind needs a work item");
         assert_eq!(raw.code(), Some(&SqlState::CHECK_VIOLATION), "{kind}");
+        assert_eq!(
+            raw.as_db_error().and_then(DbError::constraint),
+            Some("jobs_service_kind"),
+            "{kind}"
+        );
     }
 }
 
@@ -1178,7 +1191,7 @@ async fn coalesce_onto_a_leased_job_sets_rerun_and_completion_reopens_it_once() 
         .await
         .unwrap();
     assert_eq!(first, Fenced::Accepted(vec![]));
-    assert_eq!(status(&admin, &id).await, "open");
+    assert_eq!(status(&admin, &id).await, JobStatus::Open.as_str_name());
     assert!(!payload(&admin, &id).await.1);
 
     let again = take(&queue, 1, LEASE).await.remove(0);
@@ -1223,7 +1236,7 @@ async fn coalesce_merges_into_a_failed_job_and_leaves_a_cancelled_one() {
         .clone();
     admin
         .execute(
-            "UPDATE mintswarm.jobs SET status = 'cancelled' WHERE id = $1",
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_CANCELLED' WHERE id = $1",
             &[&key(&cancelled)],
         )
         .await
@@ -1295,7 +1308,7 @@ async fn repeat_after_reopens_the_job_with_a_delayed_not_before() {
         .await
         .unwrap();
     let after = queue.plane_time().await.unwrap();
-    assert_eq!(status(&admin, &id).await, "open");
+    assert_eq!(status(&admin, &id).await, JobStatus::Open.as_str_name());
     let row = admin
         .query_one(
             "SELECT not_before, rerun, lease_holder, attempts FROM mintswarm.jobs \
@@ -1348,7 +1361,7 @@ async fn repeat_exhausted_reopens_only_an_exhausted_failure() {
         .fail(taken.fence, AttemptOutcome::Failed, Value::Null, twice)
         .await
         .unwrap();
-    assert_eq!(status(&admin, &id).await, "failed");
+    assert_eq!(status(&admin, &id).await, JobStatus::Failed.as_str_name());
     assert_eq!(
         queue.repeat_exhausted("k", twice, after).await.unwrap(),
         None,
@@ -1381,7 +1394,7 @@ async fn repeat_exhausted_reopens_only_an_exhausted_failure() {
         )
         .await
         .unwrap();
-    assert_eq!(row.get::<_, String>(0), "open");
+    assert_eq!(row.get::<_, String>(0), JobStatus::Open.as_str_name());
     assert_eq!(row.get::<_, i32>(1), 0);
     let not_before: SystemTime = row.get(2);
     assert!(not_before >= before + after && not_before <= now + after);
@@ -1434,7 +1447,7 @@ async fn repeat_exhausted_reopens_a_job_an_expiry_exhausted() {
         )
         .await
         .unwrap();
-    assert_eq!(row.get::<_, String>(0), "open");
+    assert_eq!(row.get::<_, String>(0), JobStatus::Open.as_str_name());
     assert_eq!(row.get::<_, i32>(1), 1);
 
     let before = queue.plane_time().await.unwrap();
@@ -1450,7 +1463,7 @@ async fn repeat_exhausted_reopens_a_job_an_expiry_exhausted() {
         )
         .await
         .unwrap();
-    assert_eq!(row.get::<_, String>(0), "open");
+    assert_eq!(row.get::<_, String>(0), JobStatus::Open.as_str_name());
     assert_eq!(row.get::<_, i32>(1), 0);
     let not_before: SystemTime = row.get(2);
     assert!(not_before >= before + after && not_before <= now + after);
@@ -1561,21 +1574,29 @@ async fn a_plane_wide_job_has_no_project_and_logs_its_attempt_without_one() {
     );
     let raw = admin
         .execute(
-            "INSERT INTO mintswarm.jobs (kind, executor) VALUES ('evaluate', 'plane')",
+            "INSERT INTO mintswarm.jobs (kind, executor) VALUES ('evaluate', 'EXECUTOR_PLANE')",
             &[],
         )
         .await
         .expect_err("only a plane-wide kind may have neither a work item nor a project");
     assert_eq!(raw.code(), Some(&SqlState::CHECK_VIOLATION));
+    assert_eq!(
+        raw.as_db_error().and_then(DbError::constraint),
+        Some("jobs_scope")
+    );
     let raw = admin
         .execute(
             "INSERT INTO mintswarm.jobs (project_id, kind, executor) \
-             VALUES ($1, 'prune_attempts', 'plane')",
+             VALUES ($1, 'prune_attempts', 'EXECUTOR_PLANE')",
             &[&PROJECT],
         )
         .await
         .expect_err("a plane-wide job has no project");
     assert_eq!(raw.code(), Some(&SqlState::CHECK_VIOLATION));
+    assert_eq!(
+        raw.as_db_error().and_then(DbError::constraint),
+        Some("jobs_scope")
+    );
 }
 
 /// An `evaluate` or `sweep_commit` service job of project [`PROJECT`].
@@ -1903,7 +1924,11 @@ async fn a_live_edge_end_on_a_deleted_job_is_skipped() {
         .remove(0);
     assert_eq!(
         edges(&admin).await,
-        [(key(&commit), key(&live), "pipeline".to_owned())]
+        [(
+            key(&commit),
+            key(&live),
+            BlockReason::Pipeline.as_str_name().to_owned()
+        )]
     );
 
     let refused = queue
@@ -1996,7 +2021,7 @@ async fn repeat_exhausted_kind_reopens_every_exhausted_job_of_the_kind() {
     }
     admin
         .execute(
-            "UPDATE mintswarm.jobs SET status = 'cancelled' WHERE id = $1",
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_CANCELLED' WHERE id = $1",
             &[&key(&jobs[3])],
         )
         .await
@@ -2008,10 +2033,23 @@ async fn repeat_exhausted_kind_reopens_every_exhausted_job_of_the_kind() {
         .unwrap();
     reopened.sort_by_key(key);
     assert_eq!(reopened, [jobs[0].clone(), jobs[1].clone()]);
-    assert_eq!(status(&admin, &jobs[0]).await, "open");
-    assert_eq!(status(&admin, &jobs[2]).await, "leased");
-    assert_eq!(status(&admin, &jobs[3]).await, "cancelled");
-    assert_eq!(status(&admin, &other).await, "failed", "another kind");
+    assert_eq!(
+        status(&admin, &jobs[0]).await,
+        JobStatus::Open.as_str_name()
+    );
+    assert_eq!(
+        status(&admin, &jobs[2]).await,
+        JobStatus::Leased.as_str_name()
+    );
+    assert_eq!(
+        status(&admin, &jobs[3]).await,
+        JobStatus::Cancelled.as_str_name()
+    );
+    assert_eq!(
+        status(&admin, &other).await,
+        JobStatus::Failed.as_str_name(),
+        "another kind"
+    );
 }
 
 const PLANE_UP: &str =
@@ -2033,6 +2071,13 @@ const FIELD_MAPS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261204153634_field_maps.up.sql");
 const FIELD_MAPS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261204153634_field_maps.down.sql");
+/// The migration that renames the stored executors, statuses, block reasons and work item
+/// kinds to their generated `job/v1` names, by its file stem.
+const JOB_V1_NAMES: &str = "20261205014607_job_v1_names";
+const JOB_V1_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261205014607_job_v1_names.up.sql");
+const JOB_V1_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261205014607_job_v1_names.down.sql");
 
 /// Runs migration text `sql` on `admin` in one transaction, in the `mintswarm` schema.
 async fn run_migration(admin: &Client, sql: &str, what: &str) {
@@ -2102,6 +2147,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, JOB_V1_DOWN, "the job/v1 names' down migration").await;
     run_migration(&admin, FIELD_MAPS_DOWN, "the field maps' down migration").await;
     run_migration(&admin, SERVICE_DOWN, "the runner service's down migration").await;
     run_migration(&admin, PINS_DOWN, "the pins' down migration").await;
@@ -2131,8 +2177,354 @@ async fn the_plane_migration_reverts_and_applies_again() {
     run_migration(&admin, PINS_UP, "the pins' up migration").await;
     run_migration(&admin, SERVICE_UP, "the runner service's up migration").await;
     run_migration(&admin, FIELD_MAPS_UP, "the field maps' up migration").await;
+    run_migration(&admin, JOB_V1_UP, "the job/v1 names' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
+}
+
+/// The name a generated value was stored under before the `job/v1` names: the generated name
+/// without its type's `prefix`, in lower case.
+fn old_name(generated: &str, prefix: &str) -> String {
+    generated
+        .strip_prefix(prefix)
+        .unwrap_or_else(|| panic!("{generated} starts with {prefix}"))
+        .to_lowercase()
+}
+
+/// The prefix of the generated names stored in each column [`stored_names`] reads.
+fn prefix_of(column: &str) -> &'static str {
+    match column {
+        "jobs.executor" => "EXECUTOR_",
+        "jobs.status" => "JOB_STATUS_",
+        "job_blocks.reason" => "BLOCK_REASON_",
+        "work_items.kind" => "WORK_ITEM_KIND_",
+        other => panic!("no prefix for {other}"),
+    }
+}
+
+/// Every stored executor, status, block reason and work item kind, as its column, the row's key
+/// and the stored name, sorted.
+async fn stored_names(admin: &Client) -> Vec<(String, String, String)> {
+    admin
+        .query(
+            "SELECT 'jobs.executor', id::text, executor FROM mintswarm.jobs \
+             UNION ALL SELECT 'jobs.status', id::text, status FROM mintswarm.jobs \
+             UNION ALL SELECT 'job_blocks.reason', blocked_id || '>' || blocker_id, reason \
+             FROM mintswarm.job_blocks \
+             UNION ALL SELECT 'work_items.kind', id::text, kind FROM mintswarm.work_items \
+             ORDER BY 1, 2",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+/// The executors of the attempt log, sorted.
+async fn attempt_executors(admin: &Client) -> Vec<String> {
+    admin
+        .query(
+            "SELECT executor FROM mintswarm.job_attempts ORDER BY executor",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn old_job_names_migrate_to_the_generated_names() {
+    let is_job_v1 = |path: &str| path.contains(JOB_V1_NAMES);
+    let earlier: Vec<(&str, &[u8])> = migrations::embedded()
+        .iter()
+        .copied()
+        .filter(|(path, _)| !is_job_v1(path))
+        .collect();
+    assert_eq!(earlier.len() + 2, migrations::embedded().len());
+    let (db, _) = pg::migrated_database(&earlier)
+        .await
+        .expect("the test database is migrated up to the job/v1 names");
+    let admin = admin(&db).await;
+    let queue = PgJobQueue::new(pool_on(&db));
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    let unmigrated = catalog(&admin).await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+
+    let mut item = None;
+    for (issue, kind) in specified::<WorkItemKind>().enumerate() {
+        let issue = i64::try_from(issue).expect("a small number");
+        let row = admin
+            .query_one(
+                "INSERT INTO mintswarm.work_items (project_id, issue, kind) \
+                 VALUES ($1, $2, $3) RETURNING id",
+                &[
+                    &PROJECT,
+                    &issue,
+                    &old_name(kind.as_str_name(), "WORK_ITEM_KIND_"),
+                ],
+            )
+            .await
+            .expect("an old work item kind is stored");
+        if kind == WorkItemKind::Implementation {
+            item = Some(row.get::<_, i64>(0));
+        }
+    }
+    let item = item.expect("an implementation work item");
+    let lapsed = SystemTime::now() - Duration::from_secs(3600);
+    let mut seeded = BTreeMap::new();
+    for (executor, status, kind) in [
+        (Executor::Plane, JobStatus::Open, JobKind::Implement),
+        (Executor::Plane, JobStatus::Leased, JobKind::Implement),
+        (Executor::Runner, JobStatus::Failed, JobKind::Gates),
+        (
+            Executor::Interactive,
+            JobStatus::Cancelled,
+            JobKind::Implement,
+        ),
+        (Executor::External, JobStatus::Open, JobKind::AwaitClosed),
+    ] {
+        let leased = status == JobStatus::Leased;
+        let row = admin
+            .query_one(
+                "INSERT INTO mintswarm.jobs (work_item_id, kind, executor, status, attempts, \
+                 lease_holder, lease_attempt, lease_granted_at, lease_expires_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+                &[
+                    &item,
+                    &kind.as_str(),
+                    &old_name(executor.as_str_name(), "EXECUTOR_"),
+                    &old_name(status.as_str_name(), "JOB_STATUS_"),
+                    &i32::from(status == JobStatus::Failed),
+                    &leased.then_some("plane:i-0"),
+                    &leased.then_some("lapsed"),
+                    &leased.then_some(lapsed - LEASE),
+                    &leased.then_some(lapsed),
+                ],
+            )
+            .await
+            .expect("an old executor and status are stored");
+        seeded.insert((executor, status), row.get::<_, i64>(0));
+    }
+    let job = |executor, status| seeded[&(executor, status)];
+    let open = job(Executor::Plane, JobStatus::Open);
+    let leased = job(Executor::Plane, JobStatus::Leased);
+    let failed = job(Executor::Runner, JobStatus::Failed);
+    let cancelled = job(Executor::Interactive, JobStatus::Cancelled);
+    let external = job(Executor::External, JobStatus::Open);
+    let pairs = [
+        (cancelled, open),
+        (cancelled, failed),
+        (cancelled, external),
+        (external, open),
+        (external, failed),
+        (leased, open),
+    ];
+    let reasons: Vec<BlockReason> = specified::<BlockReason>().collect();
+    assert_eq!(reasons.len(), pairs.len(), "an edge of each reason");
+    for ((blocked, blocker), reason) in pairs.into_iter().zip(&reasons) {
+        admin
+            .execute(
+                "INSERT INTO mintswarm.job_blocks (blocked_id, blocker_id, reason) \
+                 VALUES ($1, $2, $3)",
+                &[
+                    &blocked,
+                    &blocker,
+                    &old_name(reason.as_str_name(), "BLOCK_REASON_"),
+                ],
+            )
+            .await
+            .expect("an old block reason is stored");
+    }
+    admin
+        .batch_execute(
+            "INSERT INTO mintswarm.job_attempts (job_id, project_id, issue, kind, attempt, \
+             lease_epoch, executor, started_at, ended_at, outcome) VALUES \
+             (1, 'p', 1, 'gates', 'a1', 1, 'r1', now(), now(), 'succeeded'), \
+             (2, 'p', 1, 'implement', 'a2', 1, 'plane:x', now(), now(), 'succeeded');",
+        )
+        .await
+        .expect("the attempt log is stored");
+    let old = stored_names(&admin).await;
+
+    migrations::apply(db.config(), migrations::embedded())
+        .await
+        .expect("the job/v1 names migration applies");
+    queue.schema_ready().await.expect("the schema is ready");
+    let migrated = catalog(&admin).await;
+    let renamed = stored_names(&admin).await;
+    assert_eq!(renamed.len(), old.len());
+    for ((column, key, before), (column_after, key_after, after)) in old.iter().zip(&renamed) {
+        assert_eq!((column, key), (column_after, key_after));
+        let prefix = prefix_of(column);
+        assert_eq!(&old_name(after, prefix), before, "{column} {key}");
+        let parsed = match prefix {
+            "EXECUTOR_" => Executor::from_str_name(after).map(|v| v.as_str_name()),
+            "JOB_STATUS_" => JobStatus::from_str_name(after).map(|v| v.as_str_name()),
+            "BLOCK_REASON_" => BlockReason::from_str_name(after).map(|v| v.as_str_name()),
+            _ => WorkItemKind::from_str_name(after).map(|v| v.as_str_name()),
+        };
+        assert_eq!(parsed, Some(after.as_str()), "{column} {key}");
+        assert!(!after.ends_with("_UNSPECIFIED"), "{column} {key}");
+    }
+    assert_eq!(attempt_executors(&admin).await, ["plane:x", "r1"]);
+
+    let taken = take(&queue, 10, LEASE).await;
+    assert_eq!(ids(&taken), [JobId(open.to_string())]);
+    let expired = queue.expire(settings()).await.expect("the queue answers");
+    assert_eq!(
+        expired.iter().map(|e| e.job.clone()).collect::<Vec<_>>(),
+        [JobId(leased.to_string())]
+    );
+    let candidates = queue
+        .assign_candidates(&AssignSettings {
+            assignment_timeout: Duration::from_secs(600),
+            liveness: LEASE,
+            retries: settings(),
+        })
+        .await
+        .expect("the queue answers");
+    assert_eq!(
+        candidates
+            .into_iter()
+            .map(|(job, _)| job)
+            .collect::<Vec<_>>(),
+        [JobId(failed.to_string())]
+    );
+
+    let generated = stored_names(&admin).await;
+    run_migration(&admin, JOB_V1_DOWN, "the job/v1 names' down migration").await;
+    let reverted = stored_names(&admin).await;
+    assert_eq!(reverted.len(), generated.len());
+    for ((column, key, name), (_, _, back)) in generated.iter().zip(&reverted) {
+        assert_eq!(back, &old_name(name, prefix_of(column)), "{column} {key}");
+    }
+    assert_eq!(catalog(&admin).await, unmigrated);
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, JOB_V1_UP, "the job/v1 names' up migration").await;
+    assert_eq!(catalog(&admin).await, migrated);
+    queue.schema_ready().await.expect("the schema is ready");
+}
+
+#[tokio::test]
+async fn job_names_constraints_refuse_old_names() {
+    let (_db, _queue, admin) = setup().await;
+    let definition = |name: &'static str| {
+        let admin = &admin;
+        async move {
+            admin
+                .query_one(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+                     WHERE conname = $1 AND conrelid = to_regclass('mintswarm.jobs')",
+                    &[&name],
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{name} is there: {error:?}"))
+                .get::<_, String>(0)
+        }
+    };
+    let quoted = |name: &str| format!("'{name}'");
+    let executors = definition("jobs_executor_check").await;
+    for value in specified::<Executor>() {
+        let name = value.as_str_name();
+        assert!(executors.contains(&quoted(name)), "{executors}");
+        assert!(
+            !executors.contains(&quoted(&old_name(name, "EXECUTOR_"))),
+            "{executors}"
+        );
+    }
+    let statuses = definition("jobs_status_check").await;
+    for value in specified::<JobStatus>() {
+        let name = value.as_str_name();
+        assert!(statuses.contains(&quoted(name)), "{statuses}");
+        assert!(
+            !statuses.contains(&quoted(&old_name(name, "JOB_STATUS_"))),
+            "{statuses}"
+        );
+    }
+    let leased = JobStatus::Leased.as_str_name();
+    let open = JobStatus::Open.as_str_name();
+    let failed = JobStatus::Failed.as_str_name();
+    let lease = definition("jobs_lease").await;
+    assert!(lease.contains(&quoted(leased)), "{lease}");
+    assert!(!lease.contains("'leased'"), "{lease}");
+
+    let default: String = admin
+        .query_one(
+            "SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d \
+             JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum \
+             WHERE d.adrelid = to_regclass('mintswarm.jobs') AND a.attname = 'status'",
+            &[],
+        )
+        .await
+        .expect("the status has a default")
+        .get(0);
+    assert!(default.contains(&quoted(open)), "{default}");
+    for (index, names) in [
+        ("jobs_open", vec![open, failed]),
+        ("jobs_leased", vec![leased]),
+    ] {
+        let definition: String = admin
+            .query_one(
+                "SELECT indexdef FROM pg_indexes \
+                 WHERE schemaname = 'mintswarm' AND indexname = $1",
+                &[&index],
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{index} is there: {error:?}"))
+            .get(0);
+        for name in names {
+            assert!(definition.contains(&quoted(name)), "{definition}");
+            assert!(
+                !definition.contains(&quoted(&old_name(name, "JOB_STATUS_"))),
+                "{definition}"
+            );
+        }
+    }
+
+    let item: i64 = admin
+        .query_one(
+            "INSERT INTO mintswarm.work_items (project_id, issue, kind) \
+             VALUES ($1, 1, $2) RETURNING id",
+            &[&PROJECT, &WorkItemKind::Implementation.as_str_name()],
+        )
+        .await
+        .expect("a work item is stored")
+        .get(0);
+    let insert = "INSERT INTO mintswarm.jobs (work_item_id, kind, executor, status) \
+                  VALUES ($1, 'implement', $2, $3)";
+    let plane = Executor::Plane.as_str_name();
+    admin
+        .execute(insert, &[&item, &plane, &open])
+        .await
+        .expect("the generated names are stored");
+    for (executor, status) in [(plane, "open"), ("plane", open)] {
+        let refused = admin
+            .execute(insert, &[&item, &executor, &status])
+            .await
+            .expect_err("an old name is refused");
+        assert_eq!(
+            refused.code(),
+            Some(&SqlState::CHECK_VIOLATION),
+            "{executor} {status}"
+        );
+    }
 }
 
 /// Job `id`'s status, attempts and `refused_at`.
@@ -2178,7 +2570,7 @@ async fn a_never_retry_failure_refuses_the_job_after_one_attempt() {
     let before = not_before(&admin, &id).await;
     assert_eq!(refuse_next(&queue, five).await, id);
     let (status, attempts, refused_at) = refusal(&admin, &id).await;
-    assert_eq!(status, "failed");
+    assert_eq!(status, JobStatus::Failed.as_str_name());
     assert_eq!(attempts, 1);
     assert!(refused_at.is_some());
     assert_eq!(not_before(&admin, &id).await, before, "no backoff is set");
@@ -2227,7 +2619,7 @@ async fn a_refused_job_is_never_taken() {
         take(&queue, 10, LEASE).await.is_empty(),
         "nor on a later pass"
     );
-    assert_eq!(status(&admin, &id).await, "failed");
+    assert_eq!(status(&admin, &id).await, JobStatus::Failed.as_str_name());
 }
 
 #[tokio::test]
@@ -2247,7 +2639,7 @@ async fn coalescing_onto_a_refused_job_leaves_it_refused() {
         .unwrap();
     assert_eq!(coalesced, Coalesced::Unchanged(id.clone()));
     assert_eq!(refusal(&admin, &id).await, before);
-    assert_eq!(before.0, "failed");
+    assert_eq!(before.0, JobStatus::Failed.as_str_name());
     assert_eq!(before.1, 1);
     assert!(before.2.is_some());
     assert_eq!(payload(&admin, &id).await, (json!({"a": 1}), false));
@@ -2333,12 +2725,15 @@ async fn a_refused_job_is_never_reopened() {
         .await
         .unwrap();
     assert_eq!(reopened, [jobs[2].clone()], "the control is reopened");
-    assert_eq!(refusal(&admin, &jobs[2]).await.0, "open");
+    assert_eq!(
+        refusal(&admin, &jobs[2]).await.0,
+        JobStatus::Open.as_str_name()
+    );
 
     // A later pass, with the control exhausted again.
     admin
         .execute(
-            "UPDATE mintswarm.jobs SET status = 'failed', attempts = 2 WHERE id = $1",
+            "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED', attempts = 2 WHERE id = $1",
             &[&key(&jobs[2])],
         )
         .await
@@ -2402,7 +2797,13 @@ async fn the_refused_jobs_migration_reverts_and_applies_again() {
     ];
     let mut sorted = statuses.clone();
     sorted.sort();
-    assert_eq!(sorted, ["failed", "open"]);
+    assert_eq!(
+        sorted,
+        [
+            JobStatus::Failed.as_str_name(),
+            JobStatus::Open.as_str_name()
+        ]
+    );
 
     for round in 0..2 {
         admin
