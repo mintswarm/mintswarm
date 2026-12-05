@@ -310,6 +310,26 @@ const EXAMPLE: &str = "\n\
                        {}\n\
                        ```\n";
 
+/// The resolved lines of the tree with [`EXAMPLE`] in its stage and agent.
+const EXAMPLE_RESOLVED: &str = "agents generator gen.py\n\
+                                data fence stages/plan.md json\n\
+                                data fence stages/plan.md yaml\n\
+                                data fence stages/plan.md json\n\
+                                data fence agents/msw-plan.md json\n\
+                                data fence agents/msw-plan.md yaml\n\
+                                data fence agents/msw-plan.md json\n\
+                                dockerignore includes Cargo.toml\n\
+                                dockerignore includes crates\n\
+                                dockerignore includes tools\n";
+
+/// The stderr diagnostics of the tree with [`EXAMPLE`] in its stage and agent.
+const EXAMPLE_DIAGNOSTICS: &str = "stages/plan.md:13: data fence json\n\
+                                   stages/plan.md:17: data fence yaml\n\
+                                   stages/plan.md:22: data fence json\n\
+                                   agents/msw-plan.md:13: data fence json\n\
+                                   agents/msw-plan.md:17: data fence yaml\n\
+                                   agents/msw-plan.md:22: data fence json\n";
+
 /// The line in the stage and in its agent after which [`EXAMPLE`] goes.
 const ANCHOR: &str = "You plan one issue.\n";
 
@@ -343,28 +363,28 @@ fn diagnostics(output: &Output) -> Vec<(String, usize)> {
 fn data_fences_are_resolved_lines() {
     let output = with_example(EXAMPLE).check();
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
-    assert_eq!(
-        stdout(&output),
-        "agents generator gen.py\n\
-         data fence stages/plan.md json\n\
-         data fence stages/plan.md yaml\n\
-         data fence stages/plan.md json\n\
-         data fence agents/msw-plan.md json\n\
-         data fence agents/msw-plan.md yaml\n\
-         data fence agents/msw-plan.md json\n\
-         dockerignore includes Cargo.toml\n\
-         dockerignore includes crates\n\
-         dockerignore includes tools\n"
+    assert_eq!(stdout(&output), EXAMPLE_RESOLVED);
+    assert_eq!(stderr(&output), EXAMPLE_DIAGNOSTICS);
+}
+
+#[test]
+fn data_fence_diagnostics_go_to_stderr_with_a_finding() {
+    let tree = with_example(EXAMPLE);
+    tree.edit(
+        "agents/msw-plan.md",
+        "You plan one issue.",
+        "You plan two issues.",
     );
-    assert_eq!(
-        stderr(&output),
-        "stages/plan.md:13: data fence json\n\
-         stages/plan.md:17: data fence yaml\n\
-         stages/plan.md:22: data fence json\n\
-         agents/msw-plan.md:13: data fence json\n\
-         agents/msw-plan.md:17: data fence yaml\n\
-         agents/msw-plan.md:22: data fence json\n"
+    let output = tree.check();
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let out = stdout(&output);
+    let (finding, resolved) = out.split_once('\n').expect("a finding line");
+    assert!(
+        finding.starts_with("agents: ") && finding.contains("line 10 differs"),
+        "{out}"
     );
+    assert_eq!(resolved, EXAMPLE_RESOLVED);
+    assert_eq!(stderr(&output), EXAMPLE_DIAGNOSTICS);
 }
 
 #[test]
