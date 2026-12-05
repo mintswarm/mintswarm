@@ -276,10 +276,10 @@ pub fn select_seed(
 /// leading `Tracker` column when the project has more than one tracker, one line per row, a
 /// blank line and the closing line with [`Seed::left_out`].
 ///
-/// A row the corpus holds shows its number, its type (or `none`) followed by its marks, its
-/// state and its title; a row outside the project's trackers shows `owner/repo#N`. A row the
-/// corpus does not hold shows `-` as its type, `not in the corpus` as its state and no title.
-/// Titles are escaped by `escape_cell`.
+/// A row the corpus holds shows its number, its type (or `none`) with a Decision's state and
+/// followed by its other marks, its state and its title; a row outside the project's trackers
+/// shows `owner/repo#N`. A row the corpus does not hold shows `-` as its type, `not in the
+/// corpus` as its state and no title. Titles are escaped by `escape_cell`.
 pub fn render_seed(seed: &Seed) -> String {
     let mut out = String::new();
     if seed.multi_tracker {
@@ -315,24 +315,24 @@ pub fn render_seed(seed: &Seed) -> String {
         out.push_str(&format!("| {number} | {item_type} | {state} | {title} |\n"));
     }
     out.push_str(&format!(
-        "\n{} more rows were left out; run msw-tracker search or msw-tracker view N to see them.\n",
+        "\nRows left out: {}; run msw-tracker search or msw-tracker view N to see them.\n",
         seed.left_out
     ));
     out
 }
 
-/// The type cell: the type name or `none`, then each mark after a comma.
+/// The type cell: the type name or `none`, a Decision's state in brackets when readable, then
+/// each other mark after a comma. The decision mark is set exactly on a Decision, so it shows as
+/// the state next to the type rather than as the type a second time.
 fn type_cell(facts: &RowFacts) -> String {
     let mut cell = facts
         .item_type
         .map_or_else(|| "none".to_owned(), |item_type| item_type.to_string());
+    if let Some(Some(state)) = facts.marks.decision {
+        cell.push_str(&format!(" ({state})"));
+    }
     if facts.marks.ungroomed {
         cell.push_str(", ungroomed");
-    }
-    match facts.marks.decision {
-        Some(Some(state)) => cell.push_str(&format!(", decision ({state})")),
-        Some(None) => cell.push_str(", decision"),
-        None => {}
     }
     if facts.marks.source {
         cell.push_str(", source");

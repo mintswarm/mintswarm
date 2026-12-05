@@ -504,7 +504,7 @@ fn search_overflow_is_not_counted() {
 // Rendering.
 
 const CLOSING_0: &str =
-    "0 more rows were left out; run msw-tracker search or msw-tracker view N to see them.\n";
+    "Rows left out: 0; run msw-tracker search or msw-tracker view N to see them.\n";
 
 fn corpus_row(tracker: &str, number: u64, row_facts: RowFacts) -> Row {
     Row {
@@ -559,7 +559,7 @@ fn single_tracker_table() {
         render_seed(&single(rows, 3)),
         "| # | Type | State | Title |\n| --- | --- | --- | --- |\n\
          | 7 | implementation | open | First |\n\
-         \n3 more rows were left out; run msw-tracker search or msw-tracker view N to see them.\n"
+         \nRows left out: 3; run msw-tracker search or msw-tracker view N to see them.\n"
     );
 }
 
@@ -656,8 +656,8 @@ fn type_and_marks() {
         vec![
             "none",
             "idea, ungroomed",
-            "decision, decision (superseded), source",
-            "decision, decision",
+            "decision (superseded), source",
+            "decision",
         ]
     );
 }
@@ -693,6 +693,6 @@ fn rendered_count_matches_the_seed() {
     case.sub_issues = (1..=27).map(main).collect();
     let seed = case.seed(&Corpus::default().open(1..=27));
     assert!(render_seed(&seed).ends_with(
-        "\n7 more rows were left out; run msw-tracker search or msw-tracker view N to see them.\n"
+        "\nRows left out: 7; run msw-tracker search or msw-tracker view N to see them.\n"
     ));
 }
