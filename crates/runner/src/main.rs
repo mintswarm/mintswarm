@@ -24,10 +24,10 @@ use mintswarm_runner::tool::landing_facts;
 use mintswarm_runner::tool::landing_floor;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
-    address, artefact, check, commit, corpus, decomposition_floor, fact, frontmatter, gate_launch,
-    gate_paths, gate_select, glossary, guideline_pack, job_inputs, msw_tracker, msw_vcs,
-    plan_decision, plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates,
-    save_output, ship, size,
+    address, artefact, artefact_name, check, commit, corpus, decomposition_floor, fact,
+    frontmatter, gate_launch, gate_paths, gate_select, glossary, guideline_pack, job_inputs,
+    msw_tracker, msw_vcs, plan_decision, plan_floor, pr, pr_labels, push, readiness, related,
+    render_agents, run_gates, save_output, ship, size,
 };
 
 /// The mintswarm runner
@@ -307,14 +307,25 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Publish a file as the artefact of that name on an issue, creating or updating it, and
-    /// print its URL
+    /// Publish a saved output under its rendered name, check it reads back with the bound
+    /// sha256 and print its binding line; or update the pipeline state
     #[command(
         name = "artefact",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool artefact publish --repo OWNER/NAME --issue N --name NAME --file PATH"
+        override_usage = "mintswarm-runner tool artefact publish --repo OWNER/NAME --issue N (--result PATH | --kind KIND --file PATH)\n       mintswarm-runner tool artefact state --repo OWNER/NAME --issue N --file PATH"
     )]
     Artefact {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print the name an artefact of a kind carries on an issue at a round
+    #[command(
+        name = "artefact-name",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool artefact-name --kind KIND --issue N --round R"
+    )]
+    ArtefactName {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -824,6 +835,10 @@ fn main() -> ExitCode {
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
+        }
+        Command::Tool(Tool::ArtefactName { .. }) => {
+            let (argv, _) = operands_and_cwd();
+            artefact_name::run(&argv, &mut io::stdout().lock(), &mut io::stderr().lock())
         }
         Command::Tool(Tool::Pr { .. }) => {
             let (argv, cwd) = operands_and_cwd();

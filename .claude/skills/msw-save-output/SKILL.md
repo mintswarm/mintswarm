@@ -14,7 +14,7 @@ bash .claude/skills/msw-save-output/save-output.sh analysis|plan|design|decompos
 
 DOCUMENT is the stage's saved markdown document, whose first bytes are `---` and a line feed, the opening line of its frontmatter, or the harness transcript; `tool save-output --round N` saves either, the saved document with `--text`. The document goes to `outputs/<kind>.md` with its result record `outputs/<kind>.result.json` beside it, and `tool job-inputs` lays both out in `inputs/artefacts/`.
 
-- **analysis:** publishes the `Analysis` artefact, writes the short title with `tool field short-title set` when the analysis has one, sets the Pipeline state to Planning and the state to `planning` (`.mintswarm/dogfood/plan-approval/README.md`, "Sizes").
+- **analysis:** publishes the analysis artefact from its result record through the publish helper (`.mintswarm/dogfood/github/publish.sh`), writes the short title with `tool field short-title set` when the analysis has one, sets the pipeline state to Planning and the state to `planning` (`.mintswarm/dogfood/plan-approval/README.md`, "Sizes").
 - **plan:** runs the dependency screen (`screen.py plan`) and `tool plan-floor` once, keeps the floor as `outputs/floor-run1.json`, and sets `planning`.
 - **design**, **decomposition:** saved and laid out only.
 
