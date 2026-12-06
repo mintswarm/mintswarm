@@ -1083,3 +1083,230 @@ impl Planned {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use mintswarm_domain::hosting::Host;
+    use mintswarm_domain::ids::{InstallationId, MappingName, TrackerKey};
+    use mintswarm_domain::vcs::BranchName;
+    use mintswarm_github::test_fixtures::responder::Responder;
+    use serde_json::json;
+
+    use super::*;
+    use crate::corpus::source::EmptyCorpus;
+
+    const ASSOCIATIONS: [&str; 6] = ["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "NONE", ""];
+
+    fn tracker(key: &str, role: TrackerRole, installation: Option<i64>) -> Tracker {
+        Tracker {
+            tracker_key: TrackerKey::new(key).unwrap(),
+            kind: Host::Github,
+            locator: "acme-up/widgets".to_owned(),
+            field_account: None,
+            installation_id: installation.map(InstallationId),
+            role,
+            mapping: MappingName::new("default").unwrap(),
+            target: None,
+        }
+    }
+
+    fn login(name: &str) -> Login {
+        Login(name.to_owned())
+    }
+
+    fn writers(names: &[&str]) -> HashMap<String, bool> {
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), true))
+            .collect()
+    }
+
+    #[test]
+    fn a_listed_login_is_trusted_on_a_tracking_tracker_without_permission() {
+        let listed = [login("Owner")];
+        let judge = Judge::new(
+            &tracker("widgets", TrackerRole::Tracking, None),
+            &listed,
+            HashMap::new(),
+        );
+        let none = AuthorAssociation::parse("NONE");
+        assert!(judge.trusted(&login("owner"), &none));
+        assert!(!judge.trusted(&login("outsider"), &none));
+    }
+
+    #[test]
+    fn a_source_with_an_installation_trusts_writers_only() {
+        let listed = [login("owner")];
+        let source = tracker("upstream", TrackerRole::Source, Some(7));
+        assert!(Judge::reads_permission(&source));
+        let judge = Judge::new(&source, &listed, writers(&["writer"]));
+        for association in ASSOCIATIONS {
+            let association = AuthorAssociation::parse(association);
+            assert!(!judge.trusted(&login("owner"), &association));
+            assert!(judge.trusted(&login("Writer"), &association));
+        }
+    }
+
+    #[test]
+    fn a_source_without_an_installation_trusts_by_author_association() {
+        let listed = [login("owner")];
+        let judge = Judge::new(
+            &tracker("upstream", TrackerRole::Source, None),
+            &listed,
+            writers(&["owner", "writer"]),
+        );
+        for (association, trusted) in ASSOCIATIONS
+            .into_iter()
+            .zip([true, true, true, false, false, false])
+        {
+            for name in ["owner", "writer", "outsider"] {
+                assert_eq!(
+                    judge.trusted(&login(name), &AuthorAssociation::parse(association)),
+                    trusted,
+                    "{name} {association:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_without_an_installation_never_consults_a_permission() {
+        let source = tracker("upstream", TrackerRole::Source, None);
+        assert!(!Judge::reads_permission(&source));
+        assert!(matches!(
+            Judge::new(&source, &[], writers(&["writer"])),
+            Judge::SourceWithoutInstallation
+        ));
+        assert!(Judge::reads_permission(&tracker(
+            "widgets",
+            TrackerRole::Tracking,
+            None
+        )));
+    }
+
+    const CONFIG: &str = "tracker:
+  kinds:
+    source: issue_types
+    implementation: { issue_type: Task }
+  ingest:
+    trusted:
+      authors: [owner]
+components:
+  widgets: { paths: [\"src/**\"] }
+pipeline:
+  plan:
+    approval:
+      mode: human
+      limits: { files: 10, lines: 500, new_files: 3 }
+  landing:
+    mode: human
+    footprint: { lines_factor: 1.5 }
+";
+
+    /// The recorded items #185, #186 and #170 of the sync tests, moved to `acme-up/widgets`.
+    fn items() -> Value {
+        let text = include_str!("../../../tests/fixtures/corpus-sync/items.json")
+            .replace("acme/widgets", "acme-up/widgets");
+        let mut items: Value = serde_json::from_str(&text).unwrap();
+        items
+            .as_array_mut()
+            .unwrap()
+            .retain(|item| item["number"] != 180);
+        items
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_with_an_installation_is_judged_by_permission_on_its_repository() {
+        let github = Responder::start().await;
+        let date = "Mon, 01 Jan 2001 00:00:00 GMT";
+        github.reply(
+            200,
+            json!({ "name": "main", "commit": { "sha": "0123456789abcdef0123456789abcdef01234567" } })
+                .to_string(),
+        );
+        github.reply(
+            200,
+            json!({
+                "type": "file",
+                "encoding": "base64",
+                "size": CONFIG.len(),
+                "content": base64::engine::general_purpose::STANDARD.encode(CONFIG),
+            })
+            .to_string(),
+        );
+        github.reply_with(200, &[("Date", date)], items().to_string());
+        github.reply_with(200, &[("Date", date)], "[]".to_owned());
+        // outsider (CONTRIBUTOR) can write; owner (OWNER, listed) and passer-by (NONE) cannot.
+        for level in ["write", "read", "read"] {
+            github.reply(
+                200,
+                json!({ "permission": level, "role_name": level }).to_string(),
+            );
+        }
+        let upstream = tracker("upstream", TrackerRole::Source, Some(7));
+        let settings = Location {
+            host: Host::Github,
+            repository: "acme/widgets".to_owned(),
+            git_ref: BranchName("main".to_owned()),
+            path: ".mintswarm".to_owned(),
+            installation_id: None,
+        };
+        let mut source = GitHubSource::new(
+            &github.base,
+            Token::new("ghs_t0ken".to_owned(), 0),
+            &[upstream],
+            &settings,
+            FactoryLogins::default(),
+        )
+        .unwrap();
+        let pass = tokio::task::spawn_blocking(move || source.changes(0, &EmptyCorpus))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let trusted: BTreeMap<u64, bool> = pass
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Item { item, .. } => {
+                    assert_eq!(item.tracker_key.as_str(), "upstream");
+                    Some((item.number.0, item.author_trusted))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            trusted,
+            BTreeMap::from([(170, false), (185, false), (186, true)])
+        );
+        let permissions: Vec<String> = github
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .filter(|path| path.contains("/collaborators/"))
+            .collect();
+        assert_eq!(
+            permissions,
+            [
+                "/repos/acme-up/widgets/collaborators/outsider/permission",
+                "/repos/acme-up/widgets/collaborators/owner/permission",
+                "/repos/acme-up/widgets/collaborators/passer-by/permission",
+            ]
+        );
+        let authors: Vec<(&str, &str, bool)> = pass
+            .head
+            .authors
+            .iter()
+            .map(|(key, row)| (key.as_str(), row.login.as_str(), row.trusted))
+            .collect();
+        assert_eq!(
+            authors,
+            [
+                ("upstream", "outsider", true),
+                ("upstream", "owner", false),
+                ("upstream", "passer-by", false),
+            ]
+        );
+    }
+}
