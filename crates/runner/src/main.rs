@@ -456,14 +456,16 @@ enum Tool {
         operands: Vec<OsString>,
     },
     /// Check a stage artefact's related list: each duplicate or contradicts row needs a
-    /// must_decide question naming its item
+    /// must_decide question naming its item; or write an approved artefact's relations as
+    /// tracker links
     #[command(
         name = "related",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool related check --artefact PATH"
+        override_usage = "mintswarm-runner tool related check --artefact PATH | mintswarm-runner tool related write --artefact PATH --repo OWNER/NAME --issue N --project-setup FILE --config-commit COMMIT"
     )]
     Related {
-        /// `check --artefact PATH`, checked by the tool itself
+        /// `check --artefact PATH | write --artefact PATH --repo OWNER/NAME --issue N
+        /// --project-setup FILE --config-commit COMMIT`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -941,11 +943,14 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::Related { .. }) => {
-            // 0 clean, 1 a row no must_decide question names, 2 unusable input
+            // 0 clean or every link written, 1 a row no must_decide question names, 2 unusable
+            // input or a failed read, write or fact
             let (argv, cwd) = operands_and_cwd();
             related::run(
                 &argv,
                 &cwd,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )
