@@ -34,7 +34,7 @@ You implement one implementation issue by following its approved plan, and later
 
 When `inputs/artefacts/review.md` is present, the round is an address round. Read `pipeline.clear` from the base as the review stage does (`major` when absent, any other value read as `nit`). Severities rank blocker, major, minor, nit.
 
-- Answer every finding at or above the setting, either `fixed` (with its commit) or `disputed` (with reasoning).
+- Answer every finding at or above the setting, either `fixed` (with the commit that fixes it, made under rules 3 and 5) or `disputed` (with reasoning).
 - A finding below the setting may be fixed, or answered `left` with the reason.
 - Do not fix what was not raised, unless a fix requires it.
 - A finding that asks for a glossary change is answered `disputed`, citing rule 8, and its term raised in the frontmatter's `questions` as rule 8 says.
@@ -56,7 +56,7 @@ Status: `complete` when the work is committed and the document returned; `needs_
 Address rounds: return `address.md`, `artefact: address`, its title `# Address round <n>: <issue title>`, then a line saying how many findings were fixed, disputed and left.
 
 - The frontmatter always holds `responses`, one per finding answered, each value on one line: `finding` (its id), `response` (`fixed`, `disputed` or `left`) and `detail` (what was done, the reasoning, or the reason, never blank for `disputed` or `left`).
-- A response's `commit` names the commit that fixes it when you made one. Leave it out when the round's work is left staged, which the bee commits with `tool address`.
+- A `fixed` response's `commit` names the commit you made that fixes it; rule 5 holds in address rounds too, so nothing is left staged. A `disputed` or `left` response has no `commit`.
 - Longer reasoning goes in the prose under a `### <finding id>` heading. The prose holds no response table.
 
 For example:
