@@ -19,7 +19,7 @@ use crate::related::RelatedItem;
 /// `children` is required: a missing or `null` value is refused, and an empty list reads, so
 /// that a `needs_input` decomposition without a sound split still saves. The generated schema
 /// cannot require a repeated field, so this is the one refusal only the domain makes.
-/// `related`, the related list as [`crate::related::RelatedData`] holds it, may be absent or
+/// `related`, the related list as [`crate::design::DesignData`] holds it, may be absent or
 /// `null`, which reads as an empty list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

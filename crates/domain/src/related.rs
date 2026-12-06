@@ -1,26 +1,13 @@
-//! The data keys of a design's frontmatter: the related list, each row an existing tracker item,
-//! one relation and one line of evidence. An analysis, a plan and a decomposition embed the same
-//! list beside their own keys ([`crate::analysis::AnalysisData`], [`crate::plan::PlanData`] and
-//! [`crate::decomposition::DecompositionData`]). The proto
-//! `RelatedData` is the source of the generated schema; these types read the same keys, and
+//! The related list: each row an existing tracker item, one relation and one line of evidence. A
+//! design holds it ([`crate::design::DesignData`]), and an analysis, a plan and a decomposition
+//! embed the same list beside their own keys ([`crate::analysis::AnalysisData`],
+//! [`crate::plan::PlanData`] and [`crate::decomposition::DecompositionData`]). The proto
+//! `RelatedItem` is the source of the generated schema; these types read the same keys, and
 //! `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
 //! `item` is read as written, `#N` or `owner/repo#N`; nothing here parses it.
 
 use serde::{Deserialize, Serialize};
-
-use crate::question::null_as_default;
-
-/// The data keys of a design; an analysis, a plan and a decomposition embed its `related`.
-///
-/// `related` may be absent or `null`, which reads as an empty list.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RelatedData {
-    /// The tracker items the work relates to, in the order the artefact lists them.
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub related: Vec<RelatedItem>,
-}
 
 /// One row of a related list; every field is required.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,7 +67,7 @@ impl Relation {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{RelatedData, RelatedItem, Relation};
+    use super::{RelatedItem, Relation};
 
     #[test]
     fn each_serde_name_is_its_str() {
@@ -108,14 +95,6 @@ mod tests {
         assert_eq!(row.relation, Relation::DependsOn);
         assert_eq!(row.item, "#12");
         assert_eq!(row.evidence, "It needs the store.");
-    }
-
-    #[test]
-    fn absent_or_null_related_reads_as_empty() {
-        for value in [json!({}), json!({ "related": null })] {
-            let data: RelatedData = serde_json::from_value(value).expect("the data reads");
-            assert!(data.related.is_empty());
-        }
     }
 
     #[test]

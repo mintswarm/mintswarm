@@ -4,14 +4,16 @@
 //! The header is the proto `StageResult` without the two fields the saver fills, `outputs` and
 //! `round`: [`Header`]. A kind's data keys are the fields of the message its `artefact_data`
 //! option names, [`ArtefactKind::data_message`]; a kind without that option has the header keys
-//! only, read here with [`NoData`]. A design reads [`RelatedData`] into
-//! [`KindFrontmatter::Related`]; an analysis reads [`AnalysisData`], its related list beside its
-//! split, size and short title, into [`KindFrontmatter::Analysis`]; a plan reads [`PlanData`], its
-//! related list beside its footprint and size, into [`KindFrontmatter::Plan`]; a review reads
+//! only, read here with [`NoData`]. A design reads [`DesignData`], its related list and its
+//! glossary changes, into [`KindFrontmatter::Design`]; an analysis reads [`AnalysisData`], its
+//! related list beside its split, size, short title and glossary changes, into
+//! [`KindFrontmatter::Analysis`]; a plan reads [`PlanData`], its related list beside its
+//! footprint, size and glossary changes, into [`KindFrontmatter::Plan`]; a review reads
 //! [`ReviewData`], its findings, into [`KindFrontmatter::Review`]; an address document reads
 //! [`AddressData`], its responses, into [`KindFrontmatter::Address`]; a handoff reads
 //! [`HandoffData`], its verification rows, into [`KindFrontmatter::Handoff`];
-//! [`KindFrontmatter::related`] gives the related list of those and of a decomposition. A kind
+//! [`KindFrontmatter::related`] gives the related list of those and of a decomposition, and
+//! [`KindFrontmatter::glossary`] the glossary changes of an analysis, a design or a plan. A kind
 //! whose [`ArtefactKind::has_frontmatter`] is false has no frontmatter.
 //! `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema per kind under
 //! `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a kind's
@@ -34,10 +36,12 @@ use crate::analysis::AnalysisData;
 use crate::artefact::ArtefactKind;
 use crate::assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 use crate::decomposition::DecompositionData;
+use crate::design::DesignData;
+use crate::glossary::Changes;
 use crate::handoff::{HandoffData, VerificationRow};
 use crate::plan::PlanData;
 use crate::question::{Question, QuestionOption, Recommendation, Reference, null_as_default};
-use crate::related::{RelatedData, RelatedItem};
+use crate::related::RelatedItem;
 use crate::review::{AddressData, Finding, FindingResponse, ReviewData};
 use crate::work::OutcomeStatus;
 
@@ -206,11 +210,11 @@ impl<D: DeserializeOwned> Frontmatter<D> {
 pub enum KindFrontmatter {
     /// A kind with the header keys only.
     Plain(Frontmatter<NoData>),
-    /// An analysis, with its related list, split, size and short title.
+    /// An analysis, with its related list, split, size, short title and glossary changes.
     Analysis(Frontmatter<AnalysisData>),
-    /// A design, with its related list.
-    Related(Frontmatter<RelatedData>),
-    /// A plan, with its related list, footprint and size.
+    /// A design, with its related list and glossary changes.
+    Design(Frontmatter<DesignData>),
+    /// A plan, with its related list, footprint, size and glossary changes.
     Plan(Frontmatter<PlanData>),
     /// A decomposition, with its children and its related list.
     Decomposition(Frontmatter<DecompositionData>),
@@ -232,7 +236,7 @@ impl KindFrontmatter {
         match self {
             Self::Plain(frontmatter) => &frontmatter.header,
             Self::Analysis(frontmatter) => &frontmatter.header,
-            Self::Related(frontmatter) => &frontmatter.header,
+            Self::Design(frontmatter) => &frontmatter.header,
             Self::Plan(frontmatter) => &frontmatter.header,
             Self::Decomposition(frontmatter) => &frontmatter.header,
             Self::Assessment(frontmatter) => &frontmatter.header,
@@ -250,7 +254,7 @@ impl KindFrontmatter {
             Self::Landing(frontmatter) => frontmatter.data.envelope.as_ref(),
             Self::Plain(_)
             | Self::Analysis(_)
-            | Self::Related(_)
+            | Self::Design(_)
             | Self::Plan(_)
             | Self::Decomposition(_)
             | Self::Review(_)
@@ -264,10 +268,27 @@ impl KindFrontmatter {
     pub fn related(&self) -> Option<&[RelatedItem]> {
         match self {
             Self::Analysis(frontmatter) => Some(&frontmatter.data.related),
-            Self::Related(frontmatter) => Some(&frontmatter.data.related),
+            Self::Design(frontmatter) => Some(&frontmatter.data.related),
             Self::Plan(frontmatter) => Some(&frontmatter.data.related),
             Self::Decomposition(frontmatter) => Some(&frontmatter.data.related),
             Self::Plain(_)
+            | Self::Assessment(_)
+            | Self::Landing(_)
+            | Self::Review(_)
+            | Self::Address(_)
+            | Self::Handoff(_) => None,
+        }
+    }
+
+    /// The glossary changes of an analysis, a design or a plan, `None` when the key is absent or
+    /// `null`, as it may be on a failed reply, or for a kind that carries no glossary changes.
+    pub fn glossary(&self) -> Option<&Changes> {
+        match self {
+            Self::Analysis(frontmatter) => frontmatter.data.glossary.as_ref(),
+            Self::Design(frontmatter) => frontmatter.data.glossary.as_ref(),
+            Self::Plan(frontmatter) => frontmatter.data.glossary.as_ref(),
+            Self::Plain(_)
+            | Self::Decomposition(_)
             | Self::Assessment(_)
             | Self::Landing(_)
             | Self::Review(_)
@@ -331,7 +352,8 @@ impl KindFrontmatter {
 /// [`FrontmatterError::NoDataType`] for a kind whose [`ArtefactKind::data_message`] is set but
 /// that no arm here reads, [`FrontmatterError::Data`] for a `complete` assessment or landing
 /// document without an envelope, for analysis data that [`AnalysisData::problem`] refuses, for
-/// plan data that [`PlanData::problem`] refuses, for review, address and handoff data that
+/// design data that [`DesignData::problem`] refuses, for plan data that [`PlanData::problem`]
+/// refuses, for review, address and handoff data that
 /// [`ReviewData::problem`], [`AddressData::problem`] and [`HandoffData::problem`] refuse, and
 /// otherwise what [`Frontmatter::from_value`] refuses, such as
 /// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter.
@@ -364,7 +386,11 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
             data_problem(&read.header, |failed| read.data.problem(failed))?;
             Ok(KindFrontmatter::Handoff(read))
         }
-        ArtefactKind::Design => Frontmatter::from_value(kind, value).map(KindFrontmatter::Related),
+        ArtefactKind::Design => {
+            let read: Frontmatter<DesignData> = Frontmatter::from_value(kind, value)?;
+            data_problem(&read.header, |failed| read.data.problem(failed))?;
+            Ok(KindFrontmatter::Design(read))
+        }
         ArtefactKind::Decomposition => {
             Frontmatter::from_value(kind, value).map(KindFrontmatter::Decomposition)
         }
@@ -549,6 +575,7 @@ mod tests {
     use crate::analysis::SplitReason;
     use crate::artefact::ArtefactKind;
     use crate::decomposition::ChildKind;
+    use crate::glossary::{Changes, TermKind};
     use crate::records::{Band, Doubt};
     use crate::related::{RelatedItem, Relation};
     use crate::review::{Response, Severity};
@@ -786,8 +813,8 @@ mod tests {
 
     /// The minimal sample for `kind`, with one child for a decomposition, an envelope for an
     /// assessment or a landing document, a split, a size and a short title for an analysis, a
-    /// footprint and a size for a plan, and an empty list for a review, an address round and a
-    /// handoff.
+    /// footprint and a size for a plan, empty glossary changes for an analysis, a design and a
+    /// plan, and an empty list for a review, an address round and a handoff.
     fn minimal_of(kind: ArtefactKind) -> Value {
         let mut value = minimal();
         value["artefact"] = json!(kind.as_str());
@@ -813,6 +840,9 @@ mod tests {
                 "overridden_assumptions": []
             });
             value["size"] = json!({ "value": "S", "reasons": ["One module."] });
+        }
+        if GLOSSARY.contains(&kind) {
+            value["glossary"] = json!({ "terms": [], "remove": [] });
         }
         if kind == ArtefactKind::Decomposition {
             value["children"] = json!([{ "key": "a", "kind": "implementation", "title": "A" }]);
@@ -880,8 +910,9 @@ mod tests {
                     assert_eq!(frontmatter.verification(), Some(&[][..]), "{kind:?}");
                 } else if kind == ArtefactKind::Design {
                     assert!(
-                        matches!(&frontmatter, KindFrontmatter::Related(read)
-                            if read.data.related.is_empty()),
+                        matches!(&frontmatter, KindFrontmatter::Design(read)
+                            if read.data.related.is_empty()
+                                && read.data.glossary == Some(Changes::default())),
                         "{kind:?}"
                     );
                 } else {
@@ -1135,6 +1166,121 @@ mod tests {
         }
     }
 
+    /// The kinds that carry glossary changes.
+    const GLOSSARY: [ArtefactKind; 3] = [
+        ArtefactKind::Analysis,
+        ArtefactKind::Design,
+        ArtefactKind::Plan,
+    ];
+
+    #[test]
+    fn each_glossary_kind_reads_its_changes() {
+        for kind in GLOSSARY {
+            let mut value = minimal_of(kind);
+            value["glossary"] = json!({
+                "terms": [{
+                    "term": "bee",
+                    "aliases": ["the bee"],
+                    "definition": "The customer's App.",
+                    "kind": "project",
+                    "see": ["keeper"],
+                    "refs": ["docs/architecture/runner-protocol.md"],
+                    "symbols": ["Bee"]
+                }],
+                "remove": ["steward"]
+            });
+            let read = read_kind(kind, value).expect("the changes read");
+            let changes = read.glossary().expect("glossary changes");
+            assert_eq!(changes.terms.len(), 1, "{kind:?}");
+            assert_eq!(changes.terms[0].kind, TermKind::Project, "{kind:?}");
+            assert_eq!(changes.remove[0].as_str(), "steward", "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_glossary_kind_without_glossary_is_refused_unless_failed() {
+        for kind in GLOSSARY {
+            for status in ["complete", "needs_input", "failed"] {
+                let mut value = minimal_of(kind);
+                value["status"] = json!(status);
+                value["reason"] = json!("An input is missing.");
+                value.as_object_mut().expect("an object").remove("glossary");
+                if status == "failed" {
+                    let object = value.as_object_mut().expect("an object");
+                    for key in ["split", "size", "short_title", "footprint"] {
+                        object.remove(key);
+                    }
+                }
+                let read = read_kind(kind, value);
+                if status == "failed" {
+                    assert_eq!(read.expect("a failed reply reads").glossary(), None);
+                } else {
+                    assert!(
+                        matches!(&read, Err(FrontmatterError::Data(problem))
+                            if problem.ends_with("needs glossary")),
+                        "{kind:?} {status}: {read:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_glossary_changes_are_refused() {
+        let cases: [(&str, Mutation); 6] = [
+            ("an unknown key", |g| g["add"] = json!([])),
+            ("an unknown entry key", |g| {
+                g["terms"][0]["note"] = json!("x")
+            }),
+            ("a missing definition", |g| {
+                g["terms"][0]
+                    .as_object_mut()
+                    .expect("an object")
+                    .remove("definition");
+            }),
+            ("an unknown term kind", |g| {
+                g["terms"][0]["kind"] = json!("system")
+            }),
+            ("an empty term", |g| g["terms"][0]["term"] = json!("")),
+            ("an empty definition", |g| {
+                g["terms"][0]["definition"] = json!("")
+            }),
+        ];
+        for kind in GLOSSARY {
+            for (name, mutate) in cases {
+                let mut value = minimal_of(kind);
+                value["glossary"]["terms"] =
+                    json!([{ "term": "bee", "definition": "An App.", "kind": "project" }]);
+                mutate(&mut value["glossary"]);
+                let read = read_kind(kind, value);
+                assert!(
+                    matches!(read, Err(FrontmatterError::Data(_))),
+                    "{kind:?} {name}: {read:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_kinds_carry_no_glossary() {
+        for kind in ArtefactKind::ALL {
+            if GLOSSARY.contains(&kind) || !kind.has_frontmatter() {
+                continue;
+            }
+            let read = read_kind(kind, minimal_of(kind)).expect("a minimal sample reads");
+            assert_eq!(read.glossary(), None, "{kind:?}");
+            let mut value = minimal_of(kind);
+            value["glossary"] = json!({ "terms": [], "remove": [] });
+            assert_eq!(
+                read_kind(kind, value),
+                Err(FrontmatterError::UnknownKey {
+                    key: "glossary".to_owned()
+                }),
+                "{kind:?}"
+            );
+        }
+    }
+
     /// The kinds that carry a related list; the decomposition last.
     const RELATED: [ArtefactKind; 4] = [
         ArtefactKind::Analysis,
@@ -1268,7 +1414,7 @@ mod tests {
     #[test]
     fn a_complete_or_needs_input_analysis_without_a_key_is_refused() {
         for status in ["complete", "needs_input"] {
-            for key in ["split", "size", "short_title"] {
+            for key in ["split", "size", "short_title", "glossary"] {
                 let missing = analysis(|value| {
                     value["status"] = json!(status);
                     value.as_object_mut().expect("an object").remove(key);
@@ -1295,7 +1441,7 @@ mod tests {
             value["status"] = json!("failed");
             value["reason"] = json!("An input is missing.");
             let object = value.as_object_mut().expect("an object");
-            for key in ["split", "size", "short_title"] {
+            for key in ["split", "size", "short_title", "glossary"] {
                 object.remove(key);
             }
         })
@@ -1417,7 +1563,7 @@ mod tests {
     #[test]
     fn a_complete_or_needs_input_plan_without_a_key_is_refused() {
         for status in ["complete", "needs_input"] {
-            for key in ["footprint", "size"] {
+            for key in ["footprint", "size", "glossary"] {
                 let missing = plan(|value| {
                     value["status"] = json!(status);
                     value.as_object_mut().expect("an object").remove(key);
@@ -1438,6 +1584,7 @@ mod tests {
             let object = value.as_object_mut().expect("an object");
             object.remove("footprint");
             object.remove("size");
+            object.remove("glossary");
         })
         .expect("a failed plan reads without the keys");
         let data = read.plan().expect("plan data");

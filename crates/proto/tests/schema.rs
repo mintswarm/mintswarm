@@ -539,7 +539,11 @@ const EXTERNAL_SCHEMA_OPTION: u32 = 50120;
 fn external_message(message: &DescriptorProto, reference: &str) -> Vec<u8> {
     use prost::encoding::{WireType, encode_key, encode_varint};
     let mut options = Vec::new();
-    encode_key(EXTERNAL_SCHEMA_OPTION, WireType::LengthDelimited, &mut options);
+    encode_key(
+        EXTERNAL_SCHEMA_OPTION,
+        WireType::LengthDelimited,
+        &mut options,
+    );
     encode_varint(reference.len() as u64, &mut options);
     options.extend_from_slice(reference.as_bytes());
     let mut bytes = prost::Message::encode_to_vec(message);
@@ -619,7 +623,11 @@ fn a_repeated_field_of_an_external_message_is_a_reference() {
 #[test]
 fn an_external_message_used_otherwise_is_refused() {
     let refused = [
-        ("Singular", "test.v1.Singular.a", ExternalSchemaProblem::Singular),
+        (
+            "Singular",
+            "test.v1.Singular.a",
+            ExternalSchemaProblem::Singular,
+        ),
         (
             "WithFields",
             "test.v1.RefWithFields",

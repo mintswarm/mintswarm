@@ -1,10 +1,11 @@
-//! The data keys of a plan's frontmatter: its related list, its footprint and its judged size.
+//! The data keys of a plan's frontmatter: its related list, its footprint, its judged size and
+//! the glossary changes it commits on approval.
 //! The proto `PlanData` is the source of the generated schema; these types read the same keys,
 //! and `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
 //! The domain refuses what the schema cannot express, in [`PlanData::problem`], which
-//! `read_kind` calls. On a reply that is not `failed`, a missing or `null` `footprint` or `size`
-//! is refused; whenever either is present, whatever the status, it is checked:
+//! `read_kind` calls. On a reply that is not `failed`, a missing or `null` `footprint`, `size` or
+//! `glossary` is refused; whenever one is present, whatever the status, it is checked:
 //!
 //! - the footprint's `files` is not empty;
 //! - every path in `files`, `new_files` and each new dependency's `manifest` is not empty, has no
@@ -14,12 +15,15 @@
 //! - no list of the footprint holds a value twice;
 //! - every entry of `new_files` is in `files`;
 //! - `production_lines` is at most `estimated_lines`;
-//! - the size passes [`SizeJudgement::problem`].
+//! - the size passes [`SizeJudgement::problem`];
+//! - no glossary entry has an empty definition.
 //!
 //! The footprint's lists may be absent or `null`, which reads as empty, as the schema allows.
 
 use serde::{Deserialize, Serialize};
 
+use crate::design::glossary_problem;
+use crate::glossary::Changes;
 use crate::question::null_as_default;
 use crate::related::RelatedItem;
 use crate::scale::SizeJudgement;
@@ -29,9 +33,9 @@ const JOB_DIR: &str = ".mintswarm/job";
 
 /// A plan's data keys.
 ///
-/// `related` may be absent or `null`, which reads as an empty list. `footprint` and `size` read
-/// as `None` when absent or `null`; [`PlanData::problem`] refuses that on a reply that is not
-/// `failed`.
+/// `related` may be absent or `null`, which reads as an empty list. `footprint`, `size` and
+/// `glossary` read as `None` when absent or `null`; [`PlanData::problem`] refuses that on a reply
+/// that is not `failed`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanData {
@@ -44,6 +48,9 @@ pub struct PlanData {
     /// The judged size of the change.
     #[serde(default)]
     pub size: Option<SizeJudgement>,
+    /// The glossary changes the plan commits on approval.
+    #[serde(default)]
+    pub glossary: Option<Changes>,
 }
 
 impl PlanData {
@@ -61,7 +68,10 @@ impl PlanData {
         if let Some(problem) = self.footprint.as_ref().and_then(Footprint::problem) {
             return Some(problem);
         }
-        self.size.as_ref().and_then(SizeJudgement::problem)
+        if let Some(problem) = self.size.as_ref().and_then(SizeJudgement::problem) {
+            return Some(problem);
+        }
+        glossary_problem("a plan", self.glossary.as_ref(), failed)
     }
 }
 
@@ -246,7 +256,8 @@ mod tests {
     fn full() -> Value {
         json!({
             "footprint": footprint(),
-            "size": { "value": "M", "reasons": ["One reader moves."] }
+            "size": { "value": "M", "reasons": ["One reader moves."] },
+            "glossary": { "terms": [], "remove": [] }
         })
     }
 
@@ -271,7 +282,7 @@ mod tests {
 
     #[test]
     fn each_key_is_needed_unless_failed() {
-        for key in ["footprint", "size"] {
+        for key in ["footprint", "size", "glossary"] {
             for null in [false, true] {
                 let mut value = full();
                 if null {
@@ -289,6 +300,15 @@ mod tests {
     #[test]
     fn a_failed_plan_without_either_key_is_usable() {
         assert_eq!(data(json!({})).problem(true), None);
+    }
+
+    #[test]
+    fn a_plan_with_an_empty_definition_is_refused_whatever_the_status() {
+        let mut value = full();
+        value["glossary"]["terms"] = json!([{ "term": "bee", "definition": "", "kind": "domain" }]);
+        let read = data(value);
+        assert!(read.problem(false).is_some());
+        assert!(read.problem(true).is_some());
     }
 
     #[test]
