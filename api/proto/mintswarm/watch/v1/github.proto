@@ -25,7 +25,7 @@ import "mintswarm/watch/v1/common.proto";
 // - `head_sha`, for a `push` that deletes no branch and for a `check_suite`:
 //   40 lower-case hexadecimal characters;
 // - `pull_requests`, for a completed `check_suite`: decimal numbers joined
-//   by `,`;
+//   by `,`, at most 64 of them; with more, the key is absent;
 // - `review_state`, for a submitted `pull_request_review`: `approved`,
 //   `changes_requested`, `commented`, `dismissed` or `other`.
 message GitHubWebhook {
@@ -38,7 +38,8 @@ message GitHubWebhook {
   // The comment, review or issue body; at most 64 KiB, otherwise truncated.
   UntrustedText body = 4;
   // Further GitHub-written values, keyed by name: review state, merged,
-  // label, check conclusion and similar. They are unvalidated and untrusted.
+  // label, check conclusion and similar. They are untrusted: none is checked
+  // against a closed set.
   // `head_branch`, for a `check_suite`, and `ref`, the `<name>` of a push to
   // `refs/heads/<name>`, are branch names that are only form-checked (1 to
   // 255 characters of `[A-Za-z0-9._/-]`, no leading `-` or `/`, no `..`)

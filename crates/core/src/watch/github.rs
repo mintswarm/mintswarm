@@ -12,9 +12,10 @@
 //! against a closed set or a fixed form, each set only when its value passes: `conclusion`,
 //! `head_sha`, `pull_requests` and `review_state`. The rest of the GitHub-written text stays in
 //! `detail` as untrusted text, the branch names `head_branch` and `ref` included, which are only
-//! form-checked. [`Senders`] says who the sender is,
-//! and [`ProjectSenders`] says it per project, resolving the event's repository to its project
-//! through the [`ProjectRoutes`].
+//! form-checked.
+//!
+//! [`Senders`] says who the sender is, and [`ProjectSenders`] says it per project, resolving the
+//! event's repository to its project through the [`ProjectRoutes`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -475,17 +476,12 @@ fn detail(
         );
     }
     if event == "check_suite" && action == "completed" {
-        let numbers: Vec<String> = payload
-            .get("check_suite")
-            .and_then(|suite| suite.get("pull_requests")?.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|pr| pr.get("number")?.as_u64())
-            .map(|number| number.to_string())
-            .collect();
-        if !numbers.is_empty() {
-            set("pull_requests", Some(&numbers.join(",")));
-        }
+        set(
+            "pull_requests",
+            pull_request_numbers(payload)
+                .as_ref()
+                .map(|(joined, _)| joined.as_str()),
+        );
     }
     if event == "check_suite" {
         set(
@@ -505,6 +501,24 @@ fn detail(
         );
     }
     detail
+}
+
+/// The most pull request numbers the `pull_requests` attribute carries; with more, the attribute
+/// is left out.
+const PULL_REQUESTS_LIMIT: usize = 64;
+
+/// The decimal numbers of `check_suite.pull_requests[].number` that are unsigned integers,
+/// joined by `,`, with how many there are; `None` when there is none.
+fn pull_request_numbers(payload: &Map<String, Value>) -> Option<(String, usize)> {
+    let numbers: Vec<String> = payload
+        .get("check_suite")
+        .and_then(|suite| suite.get("pull_requests")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|pr| pr.get("number")?.as_u64())
+        .map(|number| number.to_string())
+        .collect();
+    (!numbers.is_empty()).then(|| (numbers.join(","), numbers.len()))
 }
 
 /// GitHub's closed set of check conclusions.
@@ -555,7 +569,7 @@ fn branch_form(name: &str) -> Option<&str> {
 ///   `after`): its `after`, and for any `check_suite`: its `head_sha`, both through [`sha40`];
 /// - `pull_requests`, for a completed `check_suite`: the decimal numbers of
 ///   `check_suite.pull_requests[].number` that are unsigned integers, joined by `,`, when there
-///   is one;
+///   is one and at most [`PULL_REQUESTS_LIMIT`];
 /// - `review_state`, for a submitted `pull_request_review`: its `review.state` through
 ///   [`closed_set`] with [`REVIEW_STATES`], when it is a string.
 fn facts(event: &str, action: &str, payload: &Map<String, Value>) -> HashMap<String, String> {
@@ -589,16 +603,13 @@ fn facts(event: &str, action: &str, payload: &Map<String, Value>) -> HashMap<Str
                 .and_then(sha40),
         );
         if completed {
-            let numbers: Vec<String> = suite
-                .and_then(|s| s.get("pull_requests")?.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|pr| pr.get("number")?.as_u64())
-                .map(|number| number.to_string())
-                .collect();
-            if !numbers.is_empty() {
-                set("pull_requests", Some(&numbers.join(",")));
-            }
+            set(
+                "pull_requests",
+                pull_request_numbers(payload)
+                    .as_ref()
+                    .filter(|(_, count)| *count <= PULL_REQUESTS_LIMIT)
+                    .map(|(joined, _)| joined.as_str()),
+            );
         }
     }
     if event == "pull_request_review" && action == "submitted" {

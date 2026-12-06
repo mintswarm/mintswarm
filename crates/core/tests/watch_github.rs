@@ -966,6 +966,29 @@ fn pull_requests_skip_non_integers() {
 }
 
 #[test]
+fn pull_requests_over_the_limit_give_no_attribute() {
+    let numbers =
+        |count: u64| -> Vec<Value> { (1..=count).map(|n| json!({"number": n})).collect() };
+    let out = check(
+        "check_suite",
+        "completed",
+        json!({"pull_requests": numbers(64)}),
+    );
+    let joined: Vec<String> = (1..=64).map(|n: u64| n.to_string()).collect();
+    assert_eq!(
+        attribute(&out, "pull_requests"),
+        Some(joined.join(",").as_str())
+    );
+    let out = check(
+        "check_suite",
+        "completed",
+        json!({"pull_requests": numbers(65)}),
+    );
+    assert_eq!(attribute(&out, "pull_requests"), None);
+    assert!(detail(&out, "pull_requests").is_some());
+}
+
+#[test]
 fn review_state_only_for_submitted() {
     for state in ["approved", "changes_requested", "commented", "dismissed"] {
         let out = review("submitted", Some(json!(state)));

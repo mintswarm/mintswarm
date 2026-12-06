@@ -398,6 +398,7 @@ fn github_webhook_facts_are_documented() {
         "`review_state`",
         "validated",
         "safe to show",
+        "at most 64",
     ] {
         assert_says(&message, phrase);
     }
