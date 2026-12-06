@@ -131,7 +131,7 @@ The fact subcommands write the fact journal (`docs/architecture/metrics.md`, "Wh
 mintswarm-runner tool ship --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]
 ```
 
-- Each flag is given at most once. `--handoff` is a saved stage document, copied when its first bytes are `#`, or `---` followed by LF, or a harness transcript, saved with `save-output --round N` (`--round` is 1 when absent). `--rounds DIR` goes with `--local-gates`, and only with it.
+- Each flag is given at most once. `--handoff` is a saved stage document, whose first bytes are `---` followed by LF, or a harness transcript, whose reply is captured as `save-output --round N` captures it (`--round` is 1 when absent). `--rounds DIR` goes with `--local-gates`, and only with it.
 - Ship writes the closing line, `Closes #N`, or `Refs #N` with `--refs`, after the body in the commit message and the PR body, so a body file that already holds a `Closes`, `Fixes` or `Resolves #N` line is refused.
 - Before any step it checks the arguments, the token, that HEAD is the symbolic ref `refs/heads/<branch>`, and the body file.
 
@@ -141,7 +141,7 @@ The steps, in order, with the names the record and the `step <name>: ` lines on 
 2. `commit`: commits the staged work as the bot with `tool commit`, the title, the body and the closing line; with nothing staged it does nothing.
 3. `fetch`: fetches the work branch and sets `refs/remotes/origin/<work branch>` to it. Ship never rebases; a real conflict with the work branch goes to a separate rebase round.
 4. `vcs-json`: writes `inputs/vcs.json` with the merge base of HEAD and `origin/<work branch>`.
-5. `handoff`: saves the handoff to `outputs/handoff.md`.
+5. `handoff`: saves the handoff to `outputs/handoff.md`, a transcript's with its result record, only once it reads as a handoff with its `verification` list; otherwise the run stops and nothing is written there.
 6. `base-config`: writes the project config's source document at `origin/<work branch>` to `inputs/base-config.yaml`, and the config's `pipeline.gates.run` to `inputs/gates.json`.
 7. `gates`: `report-gates --clean`, `run-gates`, the verdict, and `report-gates --config` with the base config.
 8. `keep-gates`: writes `outputs/gates.md` from the CTRF report and keeps the round under `--rounds` as the next `gates-K` at HEAD.
@@ -172,7 +172,7 @@ Dependency inputs are a session step after `tool ship` finishes: ship neither pr
 mintswarm-runner tool address N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --address PATH [--local-gates --rounds DIR] [--force-with-lease=SHA] [--workflows-write]
 ```
 
-- N, the round, is a positive integer. Each flag is given at most once. `--address` is a saved address document, copied when its first bytes are `#`, or `---` followed by LF, or a harness transcript, saved with `save-output --round N`. `--rounds DIR` goes with `--local-gates`, and only with it. `--force-with-lease` takes its commit only as `--force-with-lease=SHA`; a bare flag, an empty SHA or a repeat is a usage error.
+- N, the round, is a positive integer. Each flag is given at most once. `--address` is a saved address document, whose first bytes are `---` followed by LF, or a harness transcript, whose reply is captured as `save-output --round N` captures it. `--rounds DIR` goes with `--local-gates`, and only with it. `--force-with-lease` takes its commit only as `--force-with-lease=SHA`; a bare flag, an empty SHA or a repeat is a usage error.
 - The commit message is the title, a blank line and `Refs #<issue>`.
 - Before any step it checks the arguments, the token, and that HEAD is the symbolic ref `refs/heads/<branch>`.
 
@@ -180,7 +180,7 @@ The steps, in order, with the names the record and the `step <name>: ` lines on 
 
 1. `worktree`: the same refusal as ship's.
 2. `commit`: commits the staged work as the bot with `tool commit`, the title and the Refs line; with nothing staged it does nothing.
-3. `address`: saves the address document to `outputs/address.md`.
+3. `address`: saves the address document to `outputs/address.md`, a transcript's with its result record, only once it reads as an address document with its `responses` list; otherwise the run stops and nothing is written there.
 4. `base-config`: writes the project config's source document at `origin/<work branch>` to `inputs/base-config.yaml`, and the config's `pipeline.gates.run` to `inputs/gates.json`.
 5. `gates`: `report-gates --clean`, `run-gates`, the verdict, and `report-gates --config` with the base config.
 6. `keep-gates`: writes `outputs/gates.md` from the CTRF report and keeps the round under `--rounds` as the next `gates-K` at HEAD.

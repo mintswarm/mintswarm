@@ -28,8 +28,12 @@
 //! 2. `commit`: when something is staged, `tool commit` with the title and `Refs #<issue>`, which
 //!    formats the staged files with the configured `pipeline.gates.format` commands and commits
 //!    them as the bot; nothing staged is nothing to do.
-//! 3. `address`: copies an `--address` file whose first bytes are `#`, or `---` and LF, to
-//!    `.mintswarm/job/outputs/address.md`, or saves it there with `save-output --round N`.
+//! 3. `address`: copies an `--address` file whose first bytes are `---` and LF to
+//!    `.mintswarm/job/outputs/address.md` once it reads as an address document with its
+//!    `responses`, or captures the reply of a transcript at round N, checks it as `save-output`
+//!    does and as an address document with its `responses`, and only then writes it there with its
+//!    result record; a document that does not read as an address document stops the run with
+//!    nothing written there.
 //! 4. `base-config`: writes the project config's source document at `origin/<work branch>` to
 //!    `.mintswarm/job/inputs/base-config.yaml`, and the config's `pipeline.gates.run` to
 //!    `.mintswarm/job/inputs/gates.json`.
@@ -88,6 +92,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::SystemTime;
 
+use mintswarm_domain::ArtefactKind;
 use mintswarm_rules::exit::Outcome;
 
 use super::composite::{self, Composite, FlagSpec, Settings, StepResult, StepWork, Stop, positive};
@@ -295,7 +300,13 @@ impl Address<'_> {
     /// Step 3: saves the address document.
     fn save(&mut self) -> StepResult {
         let source = self.document.clone();
-        composite::save_document(&mut self.core, &source, ADDRESS, self.round.get())
+        composite::save_document(
+            &mut self.core,
+            &source,
+            ADDRESS,
+            ArtefactKind::Address,
+            self.round.get(),
+        )
     }
 
     /// Step 9: publishes the address document as `Address round N`.

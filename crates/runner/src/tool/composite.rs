@@ -15,11 +15,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use mintswarm_config::IN_REVIEW;
+use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::ctrf::{REPORT_PATH, Report, Status};
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::records::RoundKind;
 use mintswarm_domain::vcs::{BranchName, RepoPath, Vcs};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
+use mintswarm_rules::frontmatter;
+use mintswarm_rules::output::{Fault, capture_transcript, check_expected};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
@@ -552,41 +555,67 @@ pub(crate) fn vcs_json(core: &mut Composite<'_>) -> StepResult {
     Ok(format!("base {}", base.0))
 }
 
-/// Whether `bytes` are a saved stage document: they start with `#`, or with `---` followed by LF,
-/// a document's frontmatter.
+/// Whether `bytes` are a saved stage document: they start with `---` followed by LF, a document's
+/// frontmatter. A document without frontmatter cannot carry its kind's data, so it is not one.
 pub(crate) fn is_saved_document(bytes: &[u8]) -> bool {
-    bytes.first() == Some(&b'#') || bytes.starts_with(b"---\n")
+    bytes.starts_with(b"---\n")
 }
 
-/// The document step: copies `source` to `destination` (relative to the top) when it is a saved
-/// document ([`is_saved_document`]), or saves it there with `save-output --round <round>`.
+/// The document step: saves `source` as the `kind` document at `destination`, relative to the
+/// top, only once it reads as that kind, its required list included; on a refusal it writes
+/// nothing at the destination.
+///
+/// A saved document ([`is_saved_document`]) is read with [`frontmatter::read`] and copied when it
+/// is a `kind` document. Anything else is a transcript: its reply is captured in process through
+/// [`capture_transcript`] with `destination` as the output path, so the result record names it,
+/// checked with [`check_expected`] against `kind`, and only then written with its record, all or
+/// none.
 pub(crate) fn save_document(
     core: &mut Composite<'_>,
     source: &Path,
     destination: &str,
+    kind: ArtefactKind,
     round: u32,
 ) -> StepResult {
     let shown = source.display().to_string();
     let bytes =
         fs::read(source).map_err(|error| Stop::Failed(format!("cannot read {shown}: {error}")))?;
-    if is_saved_document(&bytes) {
-        core.write(destination, &bytes)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Stop::Failed(format!("cannot read {shown}: it is not UTF-8")))?;
+    if is_saved_document(text.as_bytes()) {
+        let document =
+            frontmatter::read(&text).map_err(|error| Stop::Failed(format!("{shown}: {error}")))?;
+        let found = document.frontmatter.header().artefact;
+        if found != kind {
+            return failed(format!(
+                "{shown} is a {} document, not a {} document",
+                found.as_str(),
+                kind.as_str()
+            ));
+        }
+        core.write(destination, text.as_bytes())?;
         return Ok(format!("copied {shown}"));
     }
-    let destination = core.path(destination);
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            Stop::Failed(format!("cannot create {}: {error}", parent.display()))
-        })?;
-    }
-    let operands: Vec<OsString> = vec![
-        "--round".into(),
-        round.to_string().into(),
-        source.into(),
-        destination.into(),
-    ];
-    let outcome = save_output::run(&operands, &mut core.out, &mut core.err);
-    tool_outcome("save-output", outcome)?;
+    let found = capture_transcript(&text, round, destination);
+    let refused = |fault: Fault| {
+        let message = found
+            .message
+            .as_ref()
+            .map(|message| format!("{}: ", message.describe()))
+            .unwrap_or_default();
+        Stop::Failed(format!("save-output: {message}{}", fault.explain()))
+    };
+    let captured = match found.result {
+        Ok(captured) => captured,
+        Err(fault) => return Err(refused(fault)),
+    };
+    check_expected(&captured.outcome, kind).map_err(refused)?;
+    let path = core.path(destination);
+    let Some(record) = save_output::record_path(&path) else {
+        return failed(format!("cannot write {destination}: it names no file"));
+    };
+    save_output::write_both(&[(path, &captured.document), (record, &captured.record)])
+        .map_err(|error| Stop::Failed(format!("cannot write {destination}: {error}")))?;
     Ok(format!("saved from {shown}"))
 }
 
