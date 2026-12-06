@@ -19,8 +19,12 @@ It checks, with no network and no credential:
 - the own-helpers runs: a copy of the skills in a temporary repository A, run by absolute path
   from a decoy directory B whose helpers print a marker, refuses with A's code and never runs B's;
 - the coverage of the session procedures and the scripts the skills replace;
-- `post-review.sh`'s round check and `fmt-review.py`'s summary, each on a review with and
-  without a leading frontmatter;
+- `post-review.sh`'s round check and its `no-result-record` refusal, and `fmt-review.py`'s
+  summary, findings section and inline comments, which come from the frontmatter's findings
+  alone, a fenced findings list in the prose never posted;
+- `resolve-threads.sh fixed`, which resolves a thread whose finding an address round's frontmatter
+  `responses` marks fixed, leaves the others open, and leaves every thread of a round whose
+  frontmatter does not read open while it carries on with the other rounds;
 - the facts the skills record, through the real `msw_fact` and a stubbed `msw_tool` that logs
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
   `pr-ready.sh`, `record-approval.sh` (with the watcher's exit 3 and 1 through the real
@@ -912,7 +916,9 @@ msw_stub_save() {
     printf '{"outputs": [{"path": "%s"}]}\n' "$2" >"${2%.md}.result.json"
 }
 # msw_tool --head REF save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name,
-# then exits $MSW_STUB_JOB_INPUTS (0 when unset);
+# then exits $MSW_STUB_JOB_INPUTS (0 when unset); frontmatter show PATH: $MSW_STUB/frontmatter/<the
+# path's name without .md>.json, or exit 2 when the case has none, as for a frontmatter that does
+# not read;
 # fact ARGS...: one JSON line in $MSW_STUB/facts.jsonl; the call numbered $MSW_STUB_FACT_FAIL exits
 # 2; with $MSW_STUB_REAL, request and decision run on that binary too.
 msw_tool() {
@@ -927,6 +933,12 @@ msw_tool() {
     if [ "${1:-}" = job-inputs ]; then
         msw_stub_log "job-inputs $(basename "$2")"
         return "${MSW_STUB_JOB_INPUTS:-0}"
+    fi
+    if [ "${1:-}" = frontmatter ] && [ "${2:-}" = show ]; then
+        local shown
+        shown="$MSW_STUB/frontmatter/$(basename "$3" .md).json"
+        if [ -f "$shown" ]; then cat "$shown"; else return 2; fi
+        return
     fi
     [ "${1:-}" = fact ] || msw_fail "unstubbed msw_tool $*"
     shift
@@ -958,6 +970,19 @@ msw_gh() {
     "pr list"*) echo 5 ;;
     "pr ready"*) msw_stub_log "ready $3" ;;
     "pr checks"*) echo '[{"bucket": "pass", "name": "gates"}]' ;;
+    *"/artifacts?"*) cat "$MSW_STUB/artifacts" 2>/dev/null || true ;;
+    *"/artifacts/"*)
+        local number="${*##*/artifacts/}"
+        cat "$MSW_STUB/artifact-${number%% *}.md" 2>/dev/null || true
+        ;;
+    *resolveReviewThread*)
+        local arg
+        for arg in "$@"; do
+            case "$arg" in t=*) msw_stub_log "resolve ${arg#t=}" ;; esac
+        done
+        echo true
+        ;;
+    *reviewThreads*) cat "$MSW_STUB/threads" 2>/dev/null || true ;;
     *artifacts* | *graphql*) ;;
     *--slurp*) cat "$MSW_STUB/comments.json" ;;
     *collaborators*) echo admin ;;
@@ -1087,11 +1112,14 @@ def test_save_output(tmp: Path):
 
 
 def test_post_review(tmp: Path):
-    """post-review.sh's round check and fmt-review.py's summary, with and without a frontmatter."""
+    """post-review.sh's round check and result-record refusal, and fmt-review.py's payload from the
+    frontmatter's findings, with and without a leading frontmatter."""
     repo, job, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-post-review" / "post-review.sh"
-    fronted = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\n---\n'
+    fronted = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\nfindings: []\n---\n'
     review = "# Review round 2: x\n\nPass, no findings.\n\n## Verdict\n\npass\n"
+    record = job / "outputs" / "review.result.json"
+    record.write_text('{"outputs": [{"path": "review.md"}]}\n')
     for name, text, round_, mismatch in (
         ("a plain review of another round refuses", review, "1", True),
         ("a fronted review of another round refuses", fronted + review, "1", True),
@@ -1103,12 +1131,75 @@ def test_post_review(tmp: Path):
         done, _ = stub_run(f'bash "{script}" 1 x {round_}', stub, tmp)
         refused = "refused: round-mismatch" in done.stderr
         check(f"post-review {name}", refused == mismatch, f"exit {done.returncode}, {done.stderr.strip()[:200]}")
-    if "yaml" not in sys.modules and importlib.util.find_spec("yaml") is None:
-        sys.modules["yaml"] = type(sys)("yaml")
+    (job / "outputs" / "review.md").write_text(fronted + review)
+    done, log = stub_run(f'bash "{script}" 1 x 2', stub, tmp)
+    check("post-review lays the review out with tool job-inputs before publishing",
+          "job-inputs review.result.json" in log and "refused:" not in done.stderr,
+          f"log {log[-200:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+    record.unlink()
+    done, log = stub_run(f'bash "{script}" 1 x 2', stub, tmp)
+    check("post-review of a review without its result record refuses no-result-record",
+          done.returncode == 1 and "refused: no-result-record" in done.stderr and "publish" not in log,
+          f"exit {done.returncode}, {done.stderr.strip()[:200]}")  # fmt: skip
     fmt = load("msw_fmt_review", SKILLS / "msw-post-review" / "fmt-review.py")
+    none = "## Findings\n\nNone.\n"
     for name, text in (("plain", review), ("fronted", fronted + review)):
-        body = fmt.payload(text, "1", "2", "https://example.invalid/review")["body"]
-        check(f"fmt-review summary of a {name} review", "Pass, no findings." in body, body[:300])
+        body = fmt.payload(text, none, [], "1", "2", "https://example.invalid/review")["body"]
+        check(f"fmt-review summary of a {name} review", "Pass, no findings." in body and none.strip() in body,
+              body[:300])  # fmt: skip
+    finding = {"id": "F1", "severity": "major", "location": "crates/a.rs:12", "claim": "It breaks."}
+    finding |= {"evidence": "A test fails.", "suggested_fix": "Fix it."}
+    rendered = "## Findings\n\n- **F1** · `major` · `crates/a.rs:12`: It breaks.\n"
+    fenced = (
+        fronted
+        + "# Review round 2: x\n\nOne finding.\n\n## Findings\n\n"
+        + "```yaml\nfindings:\n  - id: F9\n    severity: blocker\n    location: crates/b.rs:3\n```\n\n"
+        + "### F1\n\nA longer note.\n\n## Verdict\n\nchanges_required\n"
+    )
+    posted = fmt.payload(fenced, rendered, [finding], "1", "2", "https://example.invalid/review")
+    bodies = [comment["body"] for comment in posted["comments"]]
+    check("fmt-review posts the rendered findings and folds the id notes",
+          rendered.strip() in posted["body"] and "A longer note." in posted["body"], posted["body"][:400])  # fmt: skip
+    check("fmt-review posts no fenced findings list from the prose",
+          "F9" not in posted["body"] and len(bodies) == 1 and "F9" not in bodies[0], posted["body"][:400])  # fmt: skip
+    check("fmt-review's inline comment keeps the form resolve-threads.sh matches",
+          bodies[0].startswith("🟠 **F1 · major** (round 2): It breaks.")
+          and posted["comments"][0]["path"] == "crates/a.rs" and posted["comments"][0]["line"] == 12,
+          str(posted["comments"])[:300])  # fmt: skip
+
+
+def test_resolve_threads(tmp: Path):
+    """resolve-threads.sh fixed reads each address round's responses from its frontmatter."""
+    repo, _, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-land" / "resolve-threads.sh"
+    (stub / "artifacts").write_text("11 1\n12 2\n")
+    for number in (11, 12):
+        (stub / f"artifact-{number}.md").write_text(f"# Address round {number - 10}: x\n")
+    (stub / "frontmatter").mkdir()
+    responses = [
+        {"finding": "F1", "response": "fixed", "commit": "abc1234", "detail": "Fixed."},
+        {"finding": "F2", "response": "disputed", "detail": "It holds."},
+    ]
+    write(stub / "frontmatter", "address-1.json", {"artefact": "address", "responses": responses})
+    threads = ["T1\tF1\t1", "T2\tF2\t1", "T3\tF3\t1"]
+    (stub / "threads").write_text("\n".join(threads) + "\n")
+    done, log = stub_run(f'bash "{script}" fixed 1 5 abcdef0', stub, tmp)
+    resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
+    check("resolve-threads resolves only the fixed finding's thread",
+          done.returncode == 0 and resolved == ["resolve T1"]
+          and "F2 (round 1) left open (disputed)" in done.stdout and "F3 (round 1) left open (no response)" in done.stdout,
+          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
+    # Round 1's frontmatter does not read; round 2's marks F4 fixed.
+    (stub / "frontmatter" / "address-1.json").unlink()
+    write(stub / "frontmatter", "address-2.json",
+          {"artefact": "address", "responses": [{"finding": "F4", "response": "fixed", "detail": "Fixed."}]})  # fmt: skip
+    (stub / "threads").write_text("\n".join(threads + ["T4\tF4\t2"]) + "\n")
+    done, log = stub_run(f'bash "{script}" fixed 1 5 abcdef0', stub, tmp)
+    resolved = [line for line in log.splitlines() if line.startswith("resolve ")]
+    left = [f"F{n} (round 1) left open (no response)" for n in (1, 2, 3)]
+    check("resolve-threads leaves an unreadable round's threads open and resolves the other rounds",
+          done.returncode == 0 and resolved == ["resolve T4"] and all(line in done.stdout for line in left),
+          f"exit {done.returncode}, log {log!r}, {done.stdout.strip()[:300]}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
 def test_record_approval(tmp: Path):
@@ -1746,6 +1837,7 @@ def main() -> int:
             test_split_read,
             test_save_output,
             test_post_review,
+            test_resolve_threads,
             test_record_approval,
             test_record_approval_facts,
             test_package_request,
