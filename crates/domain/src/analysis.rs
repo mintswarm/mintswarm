@@ -1,7 +1,7 @@
 //! The data keys of an analysis's frontmatter: its related list, whether its issue should be
-//! split, its judged size, its short title and the glossary changes it proposes. The proto `AnalysisData` is the source of the
-//! generated schema; these types read the same keys, and `crates/proto/tests/frontmatter.rs`
-//! keeps the two in agreement.
+//! split, its judged size, its short title and the glossary changes it proposes. The proto
+//! `AnalysisData` is the source of the generated schema; these types read the same keys, and
+//! `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
 //! The domain refuses what the schema cannot express, in [`AnalysisData::problem`], which
 //! `read_kind` calls:
