@@ -569,7 +569,7 @@ fn branch_form(name: &str) -> Option<&str> {
 ///   `after`): its `after`, and for any `check_suite`: its `head_sha`, both through [`sha40`];
 /// - `pull_requests`, for a completed `check_suite`: the decimal numbers of
 ///   `check_suite.pull_requests[].number` that are unsigned integers, joined by `,`, when there
-///   is one and at most [`PULL_REQUESTS_LIMIT`];
+///   are from one to [`PULL_REQUESTS_LIMIT`] of them;
 /// - `review_state`, for a submitted `pull_request_review`: its `review.state` through
 ///   [`closed_set`] with [`REVIEW_STATES`], when it is a string.
 fn facts(event: &str, action: &str, payload: &Map<String, Value>) -> HashMap<String, String> {
