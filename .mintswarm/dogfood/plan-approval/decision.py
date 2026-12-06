@@ -174,8 +174,9 @@ or `unusable` with the problems), and for a usable judgement `Hard triggers`
 
 The glossary part lists what the approval commits to the glossary, as
 "Glossary changes in a package" in README.md defines it: the plan's
-`## Glossary` section, read as `mintswarm-runner tool glossary propose
---changes-from` reads it (section_changes, changes_of), against the
+frontmatter `glossary` key, read through `mintswarm-runner tool frontmatter
+show` (shown_frontmatter), the reader `tool glossary propose --changes-from`
+commits from, against the
 glossary at the base commit, .mintswarm/glossary.yaml or the *.yaml files
 right under .mintswarm/glossary/, read from the same object store. It is
 GLOSSARY_HEADING, a blank line and one `Adds` row per entry of `terms` no
@@ -184,10 +185,10 @@ and its definition), one `Changes` row per other entry (the term, its kind,
 its new definition, the definition it replaces, its old kind when that
 differs, and the aliases, `see`, `not` and `replaces` it gains or loses),
 and one `Removes` row per term of `remove` (with the definition the
-glossary has for it, or that it has none). A section that is `None.`,
-empty or missing, or a block that lists nothing, gives NO_GLOSSARY_CHANGES;
-a section or block `propose` would refuse gives UNUSABLE_GLOSSARY_SECTION,
-listing none of it; a glossary at the base that git cannot read, that is
+glossary has for it, or that it has none). A key that lists nothing, or
+that a failed plan leaves out, gives NO_GLOSSARY_CHANGES; a plan whose
+frontmatter does not read gives UNUSABLE_GLOSSARY_PLAN, listing none of its
+changes; a glossary at the base that git cannot read, that is
 both the file and the directory, or with a file that is not a glossary
 gives UNUSABLE_GLOSSARY.
 
@@ -883,10 +884,10 @@ def package_rows(screen, footprint) -> list:
 
 GLOSSARY_FILE = ".mintswarm/glossary.yaml"
 GLOSSARY_DIR = ".mintswarm/glossary"
-GLOSSARY_SECTION = "## Glossary"
 NO_GLOSSARY_CHANGES = "No glossary changes."
-UNUSABLE_GLOSSARY_SECTION = (
-    "The plan's `## Glossary` section is unusable, so `propose` would refuse it; none of it is listed here."
+UNUSABLE_GLOSSARY_PLAN = (
+    "The plan's frontmatter does not read, so `propose` would refuse it; none of its glossary changes are listed"
+    " here."
 )
 UNUSABLE_GLOSSARY = "The glossary at the base commit is unusable, so the plan's glossary changes are not listed here."
 GLOSSARY_HEADING = "Glossary changes this approval commits, against the glossary at the base commit:"
@@ -898,81 +899,7 @@ REGULAR_MODES = ("100644", "100755")
 
 
 class GlossaryError(Exception):
-    """A glossary section, changes block or glossary file that is not usable."""
-
-
-def rust_space(c: str) -> bool:
-    """Whether c is whitespace as Rust's char::is_whitespace has it: Python's, without U+001C to U+001F."""
-    return c.isspace() and c not in "\x1c\x1d\x1e\x1f"
-
-
-def rust_strip(text: str, start: bool = True, end: bool = True) -> str:
-    """text without leading and trailing whitespace, as Rust's trim, trim_start and trim_end take it."""
-    i, j = 0, len(text)
-    while start and i < j and rust_space(text[i]):
-        i += 1
-    while end and j > i and rust_space(text[j - 1]):
-        j -= 1
-    return text[i:j]
-
-
-def rust_lines(text: str) -> list:
-    """text split as Rust's str::lines splits it: at LF, a CR right before an LF dropped, no last empty line."""
-    pieces = text.split("\n")
-    last = pieces.pop()
-    lines = [piece[:-1] if piece.endswith("\r") else piece for piece in pieces]
-    return lines + [last] if last else lines
-
-
-def section_changes(markdown: str):
-    """The text of the plan's `## Glossary` section's one ```yaml block, or None when the section is
-    `None.`, empty or absent; GlossaryError otherwise. mintswarm_glossary::changes::section_changes."""
-    lines = rust_lines(markdown)
-    fence = None
-    headings = []
-    for i, line in enumerate(lines):
-        trimmed = rust_strip(line, end=False)
-        mark = trimmed[:1] if trimmed[:1] in ("`", "~") else None
-        run = len(trimmed) - len(trimmed.lstrip(mark)) if mark else 0
-        if fence is not None:
-            if mark == fence[0] and run >= fence[1] and rust_strip(trimmed[run:]) == "":
-                fence = None
-        elif mark is not None and run >= 3:
-            fence = (mark, run)
-        elif line.startswith("# ") or line.startswith("## "):
-            headings.append(i)
-    sections = [i for i in headings if rust_strip(lines[i], start=False) == GLOSSARY_SECTION]
-    if not sections:
-        return None
-    if len(sections) > 1:
-        raise GlossaryError("more than one section")
-    start = sections[0]
-    end = next((i for i in headings if i > start), len(lines))
-    body = lines[start + 1 : end]
-    blocks = []
-    nones = 0
-    at = 0
-    while at < len(body):
-        line = rust_strip(body[at], start=False)
-        at += 1
-        if rust_strip(line) == "":
-            continue
-        if line == "None.":
-            nones += 1
-            continue
-        if line == "```yaml":
-            close = next((k for k in range(at, len(body)) if rust_strip(body[k], start=False) == "```"), None)
-            if close is None:
-                raise GlossaryError("the block is not closed")
-            blocks.append("".join(f"{l}\n" for l in body[at:close]))
-            at = close + 1
-            continue
-        raise GlossaryError("neither None. nor a block")
-    if not blocks and nones <= 1:
-        return None
-    if len(blocks) == 1 and nones == 0:
-        return blocks[0]
-    raise GlossaryError("more than one block or None.")
+    """A glossary entry or glossary file that is not usable."""
 
 
 def yaml_value(text: str):
@@ -1004,17 +931,6 @@ def entry_of(value) -> dict:
             raise GlossaryError("not an entry")
         entry[key] = items
     return entry
-
-
-def changes_of(text: str) -> tuple:
-    """A changes block as (terms, remove), as mintswarm_glossary::changes::parse_changes reads it."""
-    value = yaml_value(text)
-    if not isinstance(value, dict) or any(key not in ("terms", "remove") for key in value):
-        raise GlossaryError("not a changes block")
-    terms, remove = value.get("terms", []), value.get("remove", [])
-    if not isinstance(terms, list) or not isinstance(remove, list) or not all(is_line(t) for t in remove):
-        raise GlossaryError("not a changes block")
-    return [entry_of(entry) for entry in terms], remove
 
 
 def is_glossary_path(path: str) -> bool:
@@ -1092,12 +1008,17 @@ def glossary_part(plan: bytes, files) -> list:
     """The glossary part of the auto-approval comment for the plan, against the glossary files at the base
     commit (None when they could not be read): rules::render::glossary::glossary_part."""
     try:
-        block = section_changes(plan.decode("utf-8"))
-        if block is None:
-            return [NO_GLOSSARY_CHANGES]
-        terms, remove = changes_of(block)
-    except (UnicodeDecodeError, GlossaryError):
-        return [UNUSABLE_GLOSSARY_SECTION]
+        frontmatter = shown_frontmatter(plan.decode("utf-8"))
+    except UnicodeDecodeError:
+        frontmatter = None
+    if frontmatter is None:
+        return [UNUSABLE_GLOSSARY_PLAN]
+    glossary = frontmatter.get("glossary") or {}
+    try:
+        terms = [entry_of(entry) for entry in glossary.get("terms") or []]
+    except GlossaryError:
+        return [UNUSABLE_GLOSSARY_PLAN]
+    remove = glossary.get("remove") or []
     if not terms and not remove:
         return [NO_GLOSSARY_CHANGES]
     try:

@@ -927,6 +927,7 @@ reason: ""
 footprint: {{"files": ["Cargo.toml"], "new_files": [], "estimated_lines": 1, "production_lines": 1, \
 "new_dependencies": {deps}, "external_steps": [], "gate_changes": [], "overridden_assumptions": []}}
 size: {{value: XS, reasons: [A generated case.]}}
+glossary: {{terms: [], remove: []}}
 ---
 # Plan: x
 

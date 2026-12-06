@@ -144,7 +144,7 @@ def plan_text(files: list, new_files: list, lines: int) -> str:
     return (
         '---\nstatus: complete\nartefact: plan\nquestions: []\nreason: ""\n'
         f"footprint: {json.dumps(footprint)}\n"
-        "size: {value: S, reasons: [One widget.]}\n---\n"
+        "size: {value: S, reasons: [One widget.]}\nglossary: {terms: [], remove: []}\n---\n"
         "# Plan: a second widget\n\nAdd a widget.\n\n"
         "## Approach\n\nWrite it.\n\n"
         "## Steps\n\n1. **Widget** — files: as declared.\n\n"

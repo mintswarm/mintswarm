@@ -247,14 +247,14 @@ Checks:
   doubt among it, only inside code spans of at most 600 characters, a long
   doubt's and reason's marked `… (truncated)`;
 - decision and the glossary: under `judged`, with a glossary at the base,
-  a plan whose `## Glossary` block adds, changes and removes terms gives
+  a plan whose frontmatter `glossary` adds, changes and removes terms gives
   `auto` and an auto-approval comment listing them between the Assessment
   row and the veto paragraph: an Adds row with the term, kind and
   definition, a Changes row with the new and old definitions, the old kind
   and the aliases, `see` and `replaces` gained and lost, and Removes rows
-  with the old definition or none, its hostile text only in code spans; a
-  section of `None.`, no section, an unusable section and an unusable
-  glossary at the base each give their one line; with no glossary at the
+  with the old definition or none, its hostile text only in code spans;
+  empty change lists and an unusable glossary at the base each give their
+  one line; with no glossary at the
   base every term is an add; the shadow record lists no glossary changes;
 - decision unusable input: bad arguments (an empty, a repeated and an
   undefined name in --components among them), plans, refs and configs, a
@@ -719,15 +719,23 @@ def as_json(config: dict) -> bytes:
 
 # The size a generated plan's frontmatter holds unless a case says otherwise.
 PLAN_SIZE = {"value": "XS", "reasons": ["A generated case."]}
+# The glossary changes a generated plan's frontmatter holds unless a case says otherwise.
+NO_CHANGES = {"terms": [], "remove": []}
 OMIT = object()  # plan_frontmatter: leave the key out
 
 
 def plan_frontmatter(
-    footprint=None, size=None, questions: list = (), status: str = "complete", kind: str = "plan", extra: str = ""
+    footprint=None,
+    size=None,
+    questions: list = (),
+    status: str = "complete",
+    kind: str = "plan",
+    extra: str = "",
+    glossary=None,
 ) -> str:
     """The frontmatter that opens a generated plan: its header, with one question per (kind, question) pair, then
-    `footprint` (the clean base when None) and `size` (PLAN_SIZE when None), each as one JSON line, which YAML reads
-    as written, or left out when OMIT; `extra` is YAML lines added after them."""
+    `footprint` (the clean base when None), `size` (PLAN_SIZE when None) and `glossary` (NO_CHANGES when None), each
+    as one JSON line, which YAML reads as written, or left out when OMIT; `extra` is YAML lines added after them."""
     if status == "complete" and any(k != "assumption" for k, _ in questions):
         status = "needs_input"
     reason = "An input is missing." if status == "failed" else ""
@@ -738,7 +746,11 @@ def plan_frontmatter(
         if k != "must_decide":
             lines += ["    recommendation: {choice: [yes], reason: A generated case.}"]
     lines.append(f"reason: {json.dumps(reason)}")
-    for key, value, default in (("footprint", footprint, CLEAN_BASE), ("size", size, PLAN_SIZE)):
+    for key, value, default in (
+        ("footprint", footprint, CLEAN_BASE),
+        ("size", size, PLAN_SIZE),
+        ("glossary", glossary, NO_CHANGES),
+    ):
         if value is not OMIT:
             lines.append(f"{key}: {json.dumps(default if value is None else value, ensure_ascii=False)}")
     return "\n".join(lines) + "\n" + extra + "---\n"
@@ -1837,6 +1849,7 @@ ANALYSIS_DATA = [
     'split: {proposed: false, reason: none, components: [docs], finding: ""}',
     "size: {value: M, reasons: [A generated case.]}",
     "short_title: Selftest case",
+    "glossary: {terms: [], remove: []}",
 ]
 
 
@@ -2702,20 +2715,26 @@ def outside_spans(text: str) -> str:
     return re.sub(r"`[^`\n]*`", "", text)
 
 
-# The glossary at the `judged-glossary` base commit, and the plan section that changes it.
+# The glossary at the `judged-glossary` base commit, and the plan frontmatter changes to it.
 BASE_GLOSSARY = (
     "# The vocabulary.\nterms:\n"
     '  - term: "bee"\n    definition: >-\n      Pushes.\n    kind: "project"\n\n'
     '  - term: "keeper"\n    aliases: ["merger"]\n    definition: >-\n      Merges.\n    kind: "project"\n'
     '    replaces: ["steward"]\n'
 )
-GLOSSARY_SECTION = (
-    "\n## Glossary\n\n```yaml\nterms:\n"
-    '  - { term: "decision", definition: "A standing choice @someone https://example.invalid/x", kind: "domain" }\n'
-    '  - { term: "Keeper", definition: "Merges at the approved head.", kind: "domain", aliases: ["lander"],'
-    ' see: ["bee"] }\n'
-    'remove: ["BEE", "nobody"]\n```\n'
-)
+GLOSSARY_CHANGES = {
+    "terms": [
+        {"term": "decision", "definition": "A standing choice @someone https://example.invalid/x", "kind": "domain"},
+        {
+            "term": "Keeper",
+            "definition": "Merges at the approved head.",
+            "kind": "domain",
+            "aliases": ["lander"],
+            "see": ["bee"],
+        },
+    ],
+    "remove": ["BEE", "nobody"],
+}
 GLOSSARY_ROWS = [
     "Glossary changes this approval commits, against the glossary at the base commit:",
     "",
@@ -2784,9 +2803,18 @@ DECIDER_PLANS = {
         analysis_document(),
         1,
     ),
-    "glossary": (plan_text(after=GLOSSARY_SECTION), issue_document(), analysis_document(), 0),
-    "glossary none": (plan_text(after="\n## Glossary\n\nNone.\n"), issue_document(), analysis_document(), 0),
-    "glossary unusable": (plan_text(after="\n## Glossary\n\nSome prose.\n"), issue_document(), analysis_document(), 0),
+    "glossary": (
+        plan_text(frontmatter=plan_frontmatter(glossary=GLOSSARY_CHANGES)),
+        issue_document(),
+        analysis_document(),
+        0,
+    ),
+    "glossary none": (
+        plan_text(frontmatter=plan_frontmatter(glossary={"terms": [], "remove": []})),
+        issue_document(),
+        analysis_document(),
+        0,
+    ),
 }
 # The --components value Decider gives floor.py, and decision.py by default, for a plan; "docs" when not listed.
 DECIDER_COMPONENTS = {"two components": "docs,web"}
@@ -4160,13 +4188,6 @@ def check_decision_glossary(d: Decider) -> None:
     )
     for name, config, plan, line in (
         ("judged glossary none", "judged-glossary", "glossary none", "No glossary changes."),
-        ("judged glossary no section", "judged-glossary", "clean", "No glossary changes."),
-        (
-            "judged glossary unusable section",
-            "judged-glossary",
-            "glossary unusable",
-            "The plan's `## Glossary` section is unusable, so `propose` would refuse it; none of it is listed here.",
-        ),
         (
             "judged glossary unusable base",
             "judged-broken-glossary",
@@ -4792,7 +4813,7 @@ def size_analysis(size: str = SIZE_ANALYSIS_SIZE, status: str = "complete", pros
     return (
         f"---\nstatus: {status}\nartefact: analysis\nreason: {reason}\n"
         'split: {proposed: false, reason: none, components: [docs], finding: ""}\n'
-        f"{size}short_title: Selftest case\n---\n"
+        f"{size}short_title: Selftest case\nglossary: {{terms: [], remove: []}}\n---\n"
         "# Analysis: selftest case\n\nGenerated by selftest.py.\n\n"
         f"## What is asked\n\nA generated case.\n\n{prose}## Approaches\n\n## Questions\n\n"
     )

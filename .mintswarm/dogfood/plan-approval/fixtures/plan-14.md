@@ -39,6 +39,9 @@ size:
   value: "2XL"
   reasons:
     - "Historic plan, sized at its lines floor."
+glossary:
+  terms: []
+  remove: []
 ---
 # Plan: Bot identity tooling for the dogfooding session
 

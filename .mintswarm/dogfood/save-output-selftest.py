@@ -61,6 +61,10 @@ Checks:
   size `xl`, four reasons and a failed reply whose footprint has a bad
   path, each refused by rule 5 with nothing written; a failed plan without
   either key, saved;
+- analysis, design and plan replies, built from their worked examples,
+  each holding `glossary: {terms: [], remove: []}`: one without
+  `glossary` and one whose entry has an unknown key, each refused by
+  rule 5 with nothing written;
 - review replies, built from the review worked example: severity
   `critical`, a finding without `id`, two findings with one id, no
   `findings` key and a findings list given only as a fence in the prose,
@@ -813,6 +817,27 @@ class Plans(Harness):
         proc = self.run_script("--text", str(path), str(self.out))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.saved(), document)
+
+
+GLOSSARY = "glossary: {terms: [], remove: []}\n"
+GLOSSARY_UNKNOWN_KEY = (
+    "glossary:\n  terms:\n    - {term: report, definition: An export., kind: project, note: x}\n  remove: []\n"
+)
+
+
+class Glossaries(Harness):
+    def test_bad_glossary_changes_are_refused(self):
+        for stage in ("analyse", "design", "plan"):
+            example = stage_example(stage)
+            self.assertIn(GLOSSARY, example)
+            cases = [
+                ("no glossary", broken(example, GLOSSARY, "")),
+                ("an entry with an unknown key", broken(example, GLOSSARY, GLOSSARY_UNKNOWN_KEY)),
+            ]
+            for name, reply in cases:
+                with self.subTest(stage=stage, case=name):
+                    path = self.reply_file(reply, f"{stage}.txt")
+                    self.assert_rejected(self.run_script("--text", str(path), str(self.out)), "rule 5")
 
 
 REVIEW_FINDING = (

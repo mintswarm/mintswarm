@@ -114,7 +114,7 @@ pub struct ProposeRequest {
 pub enum ChangesFrom {
     /// `--changes`: a changes file.
     File(String),
-    /// `--changes-from`: the `## Glossary` section of a stage artefact.
+    /// `--changes-from`: the `glossary` frontmatter key of a stage artefact.
     Artefact(String),
 }
 

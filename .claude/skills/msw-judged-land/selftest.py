@@ -278,7 +278,7 @@ def related_rows(*rows) -> list:
 
 def plan_text(files=("crates/runner/src/lib.rs",), questions=(), related=None) -> str:
     """A plan whose frontmatter, written as one JSON object, which is YAML, holds its questions, a footprint of
-    `files`, a size and, when given, the related rows."""
+    `files`, a size, empty glossary changes and, when given, the related rows."""
     footprint = {"files": list(files), "new_files": [], "estimated_lines": 1, "production_lines": 1}
     frontmatter = {
         "status": "needs_input" if questions else "complete",
@@ -287,6 +287,7 @@ def plan_text(files=("crates/runner/src/lib.rs",), questions=(), related=None) -
         "reason": "",
         "footprint": footprint,
         "size": {"value": "XS", "reasons": ["A generated case."]},
+        "glossary": {"terms": [], "remove": []},
     }
     if related is not None:
         frontmatter["related"] = related
@@ -1159,6 +1160,7 @@ def analysis(short: str) -> str:
     """An analysis whose frontmatter holds the short title `short`, or none, with no data section in the prose."""
     data = 'split: {proposed: false, reason: none, components: [], finding: ""}\nsize: {value: S, reasons: [One.]}\n'
     data += f"short_title: {short}\n" if short else ""
+    data += "glossary: {terms: [], remove: []}\n"
     return '---\nstatus: complete\nartefact: analysis\nquestions: []\nreason: ""\n' + data + "---\n# Analysis: x\n"
 
 
