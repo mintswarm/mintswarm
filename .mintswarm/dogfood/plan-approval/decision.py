@@ -270,6 +270,7 @@ BANDS = {
 HARD_TRIGGERS = (
     "criterion-not-met",
     "outside-scope",
+    "missed-duplicate",
     "not-revertible",
     "credentials",
     "weakens-safeguard",
