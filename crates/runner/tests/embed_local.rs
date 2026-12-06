@@ -5,10 +5,14 @@
 //! runner directory's `runner.yaml` key `embedding_model_dir`.
 //!
 //! `msw-tracker` runs through the built binary on a corpus the real model embedded, under OS
-//! network isolation: `unshare --user --map-root-user --net` on Linux, `sandbox-exec` with every
-//! network operation denied on macOS. A host that cannot isolate fails the test; it never skips.
+//! network isolation: on Linux a new network namespace, made with passwordless `sudo` and
+//! dropped straight back to the test's user, or else with `unshare --user --map-root-user --net`;
+//! on macOS `sandbox-exec` with every network operation denied. A wrapper counts only when a
+//! connection to a listener the test holds on loopback fails under it. A host that cannot
+//! isolate fails the test; it never skips.
 
 use std::fs;
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -138,21 +142,97 @@ fn a_runner_yaml_key_opens_the_model_and_names_it() {
     }
 }
 
-/// `program` with `args` under the host's network isolation.
-fn isolated(program: &str, args: &[&str]) -> Command {
-    let mut command = if cfg!(target_os = "linux") {
-        let mut command = Command::new("unshare");
-        command.args(["--user", "--map-root-user", "--net", program]);
-        command
+/// The command prefixes that may run a program without network on this host, in the order
+/// they are tried.
+fn wrappers() -> Vec<Vec<String>> {
+    let owned = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    if cfg!(target_os = "linux") {
+        // Hosted CI runners (Ubuntu 24.04) refuse unprivileged user namespaces through AppArmor,
+        // so `unshare --user` fails there; they do allow passwordless sudo. sudo makes only the
+        // network namespace, and `setpriv` drops straight back to the invoking user and groups
+        // before the program runs, so what it writes stays owned by the test's user.
+        let id = |flag: &str| {
+            let output = Command::new("id").arg(flag).output().expect("`id` runs");
+            assert!(output.status.success(), "id {flag}: {}", ran(&output));
+            String::from_utf8(output.stdout)
+                .expect("`id` prints UTF-8")
+                .trim()
+                .to_owned()
+        };
+        let (uid, gid) = (id("-u"), id("-g"));
+        vec![
+            owned(&[
+                "sudo",
+                "-n",
+                "unshare",
+                "--net",
+                "--",
+                "setpriv",
+                &format!("--reuid={uid}"),
+                &format!("--regid={gid}"),
+                "--init-groups",
+            ]),
+            owned(&["unshare", "--user", "--map-root-user", "--net", "--"]),
+        ]
     } else if cfg!(target_os = "macos") {
-        let mut command = Command::new("sandbox-exec");
-        command.args(["-p", "(version 1)(allow default)(deny network*)", program]);
-        command
+        vec![owned(&[
+            "sandbox-exec",
+            "-p",
+            "(version 1)(allow default)(deny network*)",
+        ])]
     } else {
         panic!("no network isolation is known for this host");
-    };
-    command.args(args);
+    }
+}
+
+/// `program` with `args` under `wrapper`.
+fn isolated(wrapper: &[String], program: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(&wrapper[0]);
+    command.args(&wrapper[1..]).arg(program).args(args);
     command
+}
+
+/// The first wrapper under which a program runs and cannot reach a listener on loopback; a
+/// panic listing every attempt when none does.
+fn isolation() -> Vec<String> {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener binds");
+    let port = listener
+        .local_addr()
+        .expect("the listener has an address")
+        .port();
+    let connect = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+    // the probe is meaningful: without isolation it connects
+    let open = Command::new("bash")
+        .args(["-c", &connect])
+        .output()
+        .expect("bash runs");
+    assert!(
+        open.status.success(),
+        "the probe cannot connect without isolation: {}",
+        ran(&open)
+    );
+    let mut tried = Vec::new();
+    for wrapper in wrappers() {
+        let runs = isolated(&wrapper, "true", &[])
+            .output()
+            .expect("the isolation wrapper starts");
+        if !runs.status.success() {
+            tried.push(format!("{}: cannot run: {}", wrapper.join(" "), ran(&runs)));
+            continue;
+        }
+        let probe = isolated(&wrapper, "bash", &["-c", &connect])
+            .output()
+            .expect("the isolation wrapper starts");
+        if probe.status.success() {
+            tried.push(format!("{}: still connects", wrapper.join(" ")));
+            continue;
+        }
+        return wrapper;
+    }
+    panic!(
+        "this host cannot run a process without network:\n{}",
+        tried.join("\n")
+    );
 }
 
 fn ran(output: &Output) -> String {
@@ -166,14 +246,7 @@ fn ran(output: &Output) -> String {
 
 #[test]
 fn msw_tracker_needs_no_network() {
-    let probe = isolated("true", &[])
-        .output()
-        .expect("the isolation wrapper runs");
-    assert!(
-        probe.status.success(),
-        "this host cannot run a process without network: {}",
-        ran(&probe)
-    );
+    let wrapper = isolation();
 
     let models = Path::new(env!("MINTSWARM_EMBED_DIR"))
         .join("models")
@@ -273,7 +346,7 @@ fn msw_tracker_needs_no_network() {
     let run = |args: &[&str]| {
         let mut argv = vec!["tool", "msw-tracker"];
         argv.extend_from_slice(args);
-        isolated(env!("CARGO_BIN_EXE_mintswarm-runner"), &argv)
+        isolated(&wrapper, env!("CARGO_BIN_EXE_mintswarm-runner"), &argv)
             .current_dir(worktree.path())
             .output()
             .expect("the runner runs isolated")
