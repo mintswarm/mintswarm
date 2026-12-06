@@ -253,8 +253,9 @@ enum Verdict {
 // `VERDICT_DROP` only with `include_dropped`.
 message WatchFilter {
   // Required in a present filter: exact kind names, or prefixes such as
-  // `github.*`. A client receives a kind it did not name exactly only through
-  // a prefix.
+  // `github.*`. With a present filter, a client receives a kind it did not
+  // name exactly only through a prefix; the watch feed carries every kind the
+  // server reports, new ones included.
   repeated string kinds = 1;
   // Repositories, `owner/name`.
   repeated string repositories = 2;
