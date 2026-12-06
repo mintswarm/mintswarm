@@ -302,7 +302,7 @@ msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --
   --body-file <file> --handoff <saved document or transcript> [--round N] [--refs]
 ```
 
-The body file is written as step 2 says: the PR description followed by the handoff's verification rows. When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`; with external steps (step 8), add `--refs`. Then run the dependency-inputs step, which ship neither produces nor reads. Steps 1, 2 and 12 stay the forms for pushes, PRs and state writes outside ship and address. A ship that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
+The body file is written as step 2 says: the session saves the implement reply first, renders the handoff's verification rows from that saved handoff onto the PR description, and passes the same saved handoff to `--handoff`. When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`; with external steps (step 8), add `--refs`. Then run the dependency-inputs step, which ship neither produces nor reads. Steps 1, 2 and 12 stay the forms for pushes, PRs and state writes outside ship and address. A ship that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
 
 **Address round (address):** each address round's commit, review inputs, push, `Address round N` artefact and `in review` state are one `tool address N` run (`.mintswarm/dogfood/README.md`, "Address"). After `git fetch origin <work branch>`, with the job worktree as the working directory and the round's staged work in its index, run it through the work-branch checkout's runner-at-base.sh, with one token:
 
@@ -346,13 +346,14 @@ For each record it copies the one document the record lists, checked against the
 
    `<components>` is the issue's components, comma-separated in the issue's order with no spaces, for example `feat(domain,agents): …`.
 
-   The body file is the PR description followed by the `## Verification` section the saved handoff's frontmatter renders to:
+   `<file>` is the PR description followed by the `## Verification` section the saved handoff's frontmatter renders to. When the implement stage's reply is still a transcript, the session saves it first, with the job worktree as the working directory, and renders from that saved handoff:
 
    ```
-   bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <saved handoff> --key verification >>"$body"
+   bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh save-output --round 1 <transcript> .mintswarm/job/outputs/handoff.md
+   bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render .mintswarm/job/outputs/handoff.md --key verification >><file>
    ```
 
-   The handoff's prose holds no verification table, so the rows reach people only through this section.
+   The handoff's prose holds no verification table, so the rows reach people only through this section. The same saved handoff is the file passed to `tool ship --handoff` (First push).
 
    The tool prints the PR's number. A rerun for a branch that already has an open PR opens no second one: it labels that PR and prints its number. It records `pr_opened` for the issue, its item read with the repository config at `--config-commit`, through `project-setup.yaml`; exit 2 after the number names a PR that is open with the fact not recorded, which the session reports, opening nothing again.
 3. **Request review:** `request-review.py <number> --branch mintswarm/<id>-<slug> --base <base commit>`. The reviewers are the code owners it chooses: one user code owner for each approval group of the paths the PR changes, as few as cover them all, from CODEOWNERS at the base. GitHub requests team code owners itself.
