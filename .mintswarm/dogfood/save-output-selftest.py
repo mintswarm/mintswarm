@@ -72,7 +72,8 @@ Checks:
   and a `fixed` response with and without a commit, saved;
 - every stage definition in .mintswarm/stages/ (README.md excepted) lists
   the `outputs` fragment in its includes and ends with a worked example,
-  its last `markdown` fence, which the saver accepts; no stage definition
+  its last `markdown` fence; the saver accepts every top-level `markdown`
+  fence of a stage, implement.md's address example included; no stage definition
   and no rendered agent in .claude/agents/ has a fence around a `markdown`
   opener;
 - a missing or bad --round, refused with the usage and exit 2;
@@ -560,17 +561,27 @@ def includes(text):
     return [name.strip() for name in found.group(1).split(",") if name.strip()] if found else []
 
 
+def worked_examples(lines):
+    """Every `markdown` fence of lines outside another one, fences included, as reply text, in order."""
+    found, k = [], 0
+    while k < len(lines):
+        opener = OPENER.fullmatch(lines[k])
+        if not opener:
+            k += 1
+            continue
+        close = re.escape(opener.group(1)) + r"[ \t]*"
+        end = next((e for e in range(k + 1, len(lines)) if re.fullmatch(close, lines[e])), None)
+        if end is None:
+            break
+        found.append("\n".join(lines[k : end + 1]) + "\n")
+        k = end + 1
+    return found
+
+
 def worked_example(lines):
     """The last `markdown` fence of lines, fences included, as reply text; None when there is none."""
-    openers = [k for k, line in enumerate(lines) if OPENER.fullmatch(line)]
-    if not openers:
-        return None
-    start = openers[-1]
-    fence = OPENER.fullmatch(lines[start]).group(1)
-    for end in range(start + 1, len(lines)):
-        if re.fullmatch(re.escape(fence) + r"[ \t]*", lines[end]):
-            return "\n".join(lines[start : end + 1]) + "\n"
-    return None
+    examples = worked_examples(lines)
+    return examples[-1] if examples else None
 
 
 def wrapped_openers(lines):
@@ -599,13 +610,25 @@ class WorkedExamples(Harness):
                 self.assertIn("outputs", includes(path.read_text(encoding="utf-8")))
 
     def test_each_worked_example_is_saved(self):
+        """Every worked example a stage holds is saved, implement.md's address example included."""
         for path in stage_files():
-            with self.subTest(stage=path.stem):
-                example = worked_example(path.read_text(encoding="utf-8").split("\n"))
-                self.assertIsNotNone(example, f"{path.name} has no worked example")
-                out = self.dir / path.stem / "document.md"
-                proc = self.run_script("--text", str(self.reply_file(example, f"{path.stem}.txt")), str(out))
-                self.assertEqual(proc.returncode, 0, f"{path.name}: {proc.stderr}")
+            examples = worked_examples(path.read_text(encoding="utf-8").split("\n"))
+            self.assertNotEqual(examples, [], f"{path.name} has no worked example")
+            for n, example in enumerate(examples):
+                with self.subTest(stage=path.stem, example=n):
+                    out = self.dir / f"{path.stem}-{n}" / "document.md"
+                    reply = self.reply_file(example, f"{path.stem}-{n}.txt")
+                    proc = self.run_script("--text", str(reply), str(out))
+                    self.assertEqual(proc.returncode, 0, f"{path.name} example {n}: {proc.stderr}")
+
+    def test_the_address_example_is_saved(self):
+        examples = worked_examples((STAGE_DIR / "implement.md").read_text(encoding="utf-8").split("\n"))
+        address = [e for e in examples if "\nartefact: address\n" in e]
+        self.assertEqual(len(address), 1)
+        out = self.dir / "address" / "address.md"
+        proc = self.run_script("--text", str(self.reply_file(address[0], "address.txt")), str(out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("responses:", out.read_text(encoding="utf-8"))
 
     def test_no_wrapper_fence(self):
         files = stage_files() + sorted(AGENT_DIR.glob("msw-*.md"))
