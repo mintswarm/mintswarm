@@ -22,7 +22,7 @@ One comment on the design issue, holding:
 1. the design artifact's full URL and its sha256, which an `approve` must cite;
 2. the design's summary line and its goals;
 3. the decisions it takes, binding and adopted from the analysis;
-4. the glossary changes the approval commits, from the design's `## Glossary` section: the terms added, changed and removed, each with its definition, or "No glossary changes.", as "Glossary changes in a package" in `.mintswarm/dogfood/plan-approval/README.md` describes;
+4. the glossary changes the approval commits, from the `glossary` key of the design's frontmatter: the terms added, changed and removed, each with its definition, or "No glossary changes.", as "Glossary changes in a package" in `.mintswarm/dogfood/plan-approval/README.md` describes;
 5. its open questions, each with its recommendation, rendered from the design's frontmatter with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <design path> --key questions`;
 6. its related list, each overlaps, depends_on, blocks, supersedes, duplicate and contradicts row with its evidence, or `None.`, rendered from the design's frontmatter with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <design path> --key related`;
 7. for a revision, what changed and the change request it answers;
