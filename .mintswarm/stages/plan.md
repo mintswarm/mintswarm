@@ -47,12 +47,12 @@ You plan one implementation issue so that the implement stage can carry it out w
 12. Give the size under `size` in the frontmatter, as "Frontmatter data" below describes. It refines the `size` in the analysis's frontmatter and gives the expected cost of the issue's phase 2: implement, the gates, review and address rounds, and landing; it states no wall-clock time.
     - **Lines floor:** the footprint's `production_lines` gives the smallest size the plan can have: `XS` up to 25 lines, `S` up to 75, `M` up to 200, `L` up to 500, `XL` up to 1200, `2XL` up to 3000, `3XL` up to 7000 and `4XL` above. A judged size below that floor is raised to it in the approval package, which says so.
     - **Savers:** both savers refuse a plan that is not `failed` and has no `size`.
-13. Add a `## Glossary` section as the plan's last section, as "Glossary section" below describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the plan and the glossary, plus any term the plan itself coins; a proposed change the plan drops is left out, and `## Risks` says why. It is the issue's final word on its terms: the plan approval approves it, the session then proposes it as a glossary PR, and implement changes no term.
+13. Give the glossary changes under `glossary` in the frontmatter, as "Glossary changes" below describes. It carries forward the changes the analysis's `glossary` key proposes, refined against the plan and the glossary, plus any term the plan itself coins; a proposed change the plan drops is left out, and `## Risks` says why. It is the issue's final word on its terms: the plan approval approves it, the session then proposes it as a glossary PR, and implement changes no term.
 14. Search the tracker corpus for work that already exists or relates to the plan, and fill `related` in the frontmatter, as "Tracker corpus" below describes.
 
 ## Frontmatter data
 
-The frontmatter carries two data keys beside the header, as the worked example below shows. The plan-approval floor and the conformance check read them without a model. The prose holds no footprint or size section.
+The frontmatter carries three data keys beside the header, as the worked example below shows. The plan-approval floor and the conformance check read the first two without a model. The prose holds no footprint, size or glossary section.
 
 - `footprint` declares what the change will touch: an object with the eight keys in the table below and no others.
   - **Structure:** each object in `new_dependencies` and `overridden_assumptions` has exactly the two keys shown in the table, with string values, and no others. No list holds the same value twice, and every path in `new_files` is also in `files`, which is never empty.
@@ -62,8 +62,9 @@ The frontmatter carries two data keys beside the header, as the worked example b
     - No leading `./`, no globs, no directories.
     - Generated files count. Nothing under `.mintswarm/job/` is ever listed.
 - `size`: `value` is one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case), and `reasons` lists one to three reasons, each one non-blank line.
+- `glossary`: the glossary changes the plan's approval commits, as "Glossary changes" below describes.
 
-Both savers refuse a plan that is not `failed` and lacks either key. A `failed` plan may leave them out, but either key it holds is checked by these rules, as in any other plan.
+Both savers refuse a plan that is not `failed` and lacks any of the three keys. A `failed` plan may leave them out, but any key it holds is checked by these rules, as in any other plan.
 
 | Key | Type | Holds |
 | --- | --- | --- |
@@ -109,6 +110,7 @@ size:
   value: S
   reasons: [One command line flag and its tests.]
 related: []
+glossary: {terms: [], remove: []}
 ---
 # Plan: <issue title>
 
@@ -130,6 +132,4 @@ related: []
 <only under rule 10: the tool and version, its configuration file and change, the check, what it proves, the pass condition, the coverage>
 ## Gates
 ## Risks
-## Glossary
-None.
 ````

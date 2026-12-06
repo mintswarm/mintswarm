@@ -30,7 +30,7 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 6. Name the item under `short_title` in the frontmatter: two or three words of ASCII letters and digits in natural case, separated by single spaces, at most 24 characters, for example `Factory metrics`, short enough for displays with little room. The tooling writes it to the issue's short-title field when that is empty; you change nothing.
 7. Outline the approaches worth considering, with their main trade-off each. Do not choose for the plan stage unless one is clearly forced.
 8. List risks and unknowns.
-9. Propose glossary changes in `## Glossary`, as "Glossary section" below describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. On a plan issue, whose decomposition coins no terms, the section is always `None.`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
+9. Propose glossary changes under `glossary` in the frontmatter, as "Glossary changes" below describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. On a plan issue, whose decomposition coins no terms, the key is always `{terms: [], remove: []}`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
 10. List questions in the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes. A question the next stage cannot proceed sensibly without is `must_decide`, or `recommended` when you have a recommendation; everything else is an `assumption`, which the next stage works on. The status is `needs_input` exactly when a `must_decide` or `recommended` question is present, and otherwise `complete` (or `failed`).
 
 <!-- fragment: glossary -->
@@ -41,13 +41,14 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 
 ## Output
 
-The frontmatter carries three data keys beside the header, as the worked example below shows, and also `related`, as "Tracker corpus" above describes:
+The frontmatter carries four data keys beside the header, as the worked example below shows, and also `related`, as "Tracker corpus" above describes:
 
 - `split`: `proposed` is a boolean, `reason` is `components`, `other` or `none`, `components` is a list of component names and `finding` is one line. A proposed split has a reason other than `none` and a non-empty finding.
 - `size`: `value` is one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case), and `reasons` lists one to three reasons, each one non-blank line.
 - `short_title`: two or three words of ASCII letters and digits separated by single spaces, at most 24 characters.
+- `glossary`: the proposed glossary changes, as "Glossary changes" above describes.
 
-The prose holds no split, size or short-title section. Both savers refuse an analysis that is not `failed` and lacks any of the three keys or breaks these rules; a `failed` analysis may leave them out.
+The prose holds no split, size, short-title or glossary section. Both savers refuse an analysis that is not `failed` and lacks any of the four keys or breaks these rules; a `failed` analysis may leave them out.
 
 Status: `needs_input` exactly when the frontmatter holds a `must_decide` or `recommended` question, otherwise `complete`.
 
@@ -74,6 +75,7 @@ size:
   reasons: [Every caller of the command line keeps its form.]
 short_title: Command line
 related: []
+glossary: {terms: [], remove: []}
 ---
 # Analysis: <issue title>
 
@@ -85,6 +87,4 @@ related: []
 ## Components
 ## Approaches
 ## Risks
-## Glossary
-None.
 ````

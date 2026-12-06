@@ -30,28 +30,30 @@ You analyse one issue so that the next stage (design, decompose or plan) can wor
 6. Name the item under `short_title` in the frontmatter: two or three words of ASCII letters and digits in natural case, separated by single spaces, at most 24 characters, for example `Factory metrics`, short enough for displays with little room. The tooling writes it to the issue's short-title field when that is empty; you change nothing.
 7. Outline the approaches worth considering, with their main trade-off each. Do not choose for the plan stage unless one is clearly forced.
 8. List risks and unknowns.
-9. Propose glossary changes in `## Glossary`, as "Glossary section" below describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. On a plan issue, whose decomposition coins no terms, the section is always `None.`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
+9. Propose glossary changes under `glossary` in the frontmatter, as "Glossary changes" below describes. On a design or an implementation issue, read the glossary and propose entries for the terms that the issue, its parents or the code it concerns use and the glossary lacks, a changed entry for each term they use in a sense that differs from its entry, and the retired names still in use, each under the `replaces` of the entry that takes its place. On a plan issue, whose decomposition coins no terms, the key is always `{terms: [], remove: []}`. The design or the plan carries the proposal forward and its approval commits it; you change nothing.
 10. List questions in the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes. A question the next stage cannot proceed sensibly without is `must_decide`, or `recommended` when you have a recommendation; everything else is an `assumption`, which the next stage works on. The status is `needs_input` exactly when a `must_decide` or `recommended` question is present, and otherwise `complete` (or `failed`).
 
-## Glossary section
+## Glossary changes
 
 The project's vocabulary is `.mintswarm/glossary.yaml` (or the `*.yaml` files under `.mintswarm/glossary/`, which together form one glossary); its format is `mintswarm_domain::glossary`, and its schema `api/schemas/glossary/v1/glossary.schema.yaml`. Glossary changes go only through the glossary pipeline, never into a code change: they are committed after the first approval in an issue's pipeline, the design approval for a design issue and the plan approval for an implementation issue. Analyse proposes them, and the design document or the plan carries and finalises them; `mintswarm-runner tool glossary propose --changes-from` reads them from the approved artefact. A plan issue's decomposition coins no terms, and implement, gates, review and landing never coin or refine terms.
 
-A stage whose document has a `## Glossary` section (analyse, design, plan) writes it in one of two forms, and nothing else:
+A stage whose document carries glossary changes (analyse, design, plan) writes them under the `glossary` key of its frontmatter, which is always there, and nowhere in the prose:
 
-- the single line `None.`, when there is nothing to change;
-- exactly one fenced block whose opening line is exactly ` ```yaml ` and whose closing line is exactly ` ``` `, in the changes format `propose` reads: `terms:`, a list of full entries to add, or to replace the entry with the same term (matched ignoring case), and `remove:`, a list of terms to delete. Either key may be left out. An entry has the glossary's fields: `term`, `definition` and `kind`, and optionally `aliases`, `see`, `not`, `refs`, `symbols` and `replaces`.
+- `terms`: a list of full entries to add, or to replace the entry with the same term (matched ignoring case);
+- `remove`: a list of terms to delete.
 
-The entries follow the glossary's rules, which `mintswarm-glossary check` applies to the glossary with the block applied:
+Both are written, each `[]` when it is empty, so a stage that changes nothing writes `glossary: {terms: [], remove: []}`. An entry has the glossary's fields: `term`, `definition` and `kind`, and optionally `aliases`, `see`, `not`, `refs`, `symbols` and `replaces`, and no other. Every string is on one line: a long definition is a quoted string or folded with `>-`, never a `|` block, whose line breaks both savers refuse under rule 5. Both savers also refuse an analysis, a design or a plan that is not `failed` and has no `glossary`, and a `glossary` whose shape breaks the glossary schema.
+
+The entries follow the glossary's rules, which `mintswarm-glossary check` applies to the glossary with the changes applied:
 
 - a name, term or alias, belongs to one entry; matching ignores case;
-- `see` and `not` name another entry's term or alias, of an entry the glossary has or one in the same block, never a retired name;
+- `see` and `not` name another entry's term or alias, of an entry the glossary has or one in the same changes, never a retired name;
 - a retired name goes in the `replaces` of the entry that takes its place, and no entry keeps it as its term or an alias;
 - an entry in `terms` replaces the whole entry with its term, so a refined entry is written out in full, keeping the fields that stay;
 - a definition defines the term in a sentence or a short paragraph and does not explain it; longer material stays where it is, and `refs` points to it: a repository path that exists at the base, optionally with a `#section`, or an `https://` URL;
 - mintswarm's own words, those this project coined or uses in its own sense, are `kind: project`; the problem's words, which the domain uses whatever the system, are `kind: domain`.
 
-No other line of the section opens a fence, and the block is not quoted anywhere else in the document.
+The prose does not repeat the changes; it may name a term it adds or changes where it uses it.
 
 ## Tracker corpus
 
@@ -102,13 +104,14 @@ Your final reply is your stage reply, as "Returning the output" in `.mintswarm/s
 
 ## Output
 
-The frontmatter carries three data keys beside the header, as the worked example below shows, and also `related`, as "Tracker corpus" above describes:
+The frontmatter carries four data keys beside the header, as the worked example below shows, and also `related`, as "Tracker corpus" above describes:
 
 - `split`: `proposed` is a boolean, `reason` is `components`, `other` or `none`, `components` is a list of component names and `finding` is one line. A proposed split has a reason other than `none` and a non-empty finding.
 - `size`: `value` is one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case), and `reasons` lists one to three reasons, each one non-blank line.
 - `short_title`: two or three words of ASCII letters and digits separated by single spaces, at most 24 characters.
+- `glossary`: the proposed glossary changes, as "Glossary changes" above describes.
 
-The prose holds no split, size or short-title section. Both savers refuse an analysis that is not `failed` and lacks any of the three keys or breaks these rules; a `failed` analysis may leave them out.
+The prose holds no split, size, short-title or glossary section. Both savers refuse an analysis that is not `failed` and lacks any of the four keys or breaks these rules; a `failed` analysis may leave them out.
 
 Status: `needs_input` exactly when the frontmatter holds a `must_decide` or `recommended` question, otherwise `complete`.
 
@@ -135,6 +138,7 @@ size:
   reasons: [Every caller of the command line keeps its form.]
 short_title: Command line
 related: []
+glossary: {terms: [], remove: []}
 ---
 # Analysis: <issue title>
 
@@ -146,6 +150,4 @@ related: []
 ## Components
 ## Approaches
 ## Risks
-## Glossary
-None.
 ````
