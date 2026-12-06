@@ -1185,6 +1185,12 @@ impl World {
         self.clock.store(now, Ordering::SeqCst);
     }
 
+    /// A 404, as for an item that no longer exists.
+    fn not_found(&self) {
+        self.github
+            .reply(404, json!({ "message": "Not Found" }).to_string());
+    }
+
     /// `meta.full_pass_at`.
     fn full_pass_at(&self) -> Option<String> {
         self.db()
@@ -1248,6 +1254,14 @@ fn items_without(number: u64) -> Value {
     items
 }
 
+/// The recorded comments on item `number`, keeping those `keep` accepts.
+fn comments_on(number: u64, keep: impl Fn(&Value) -> bool) -> Value {
+    let suffix = format!("/issues/{number}");
+    comments_where(|comment| {
+        comment["issue_url"].as_str().unwrap().ends_with(&suffix) && keep(comment)
+    })
+}
+
 /// The recorded comments, keeping those `keep` accepts.
 fn comments_where(keep: impl Fn(&Value) -> bool) -> Value {
     let mut comments = recorded_comments();
@@ -1269,10 +1283,22 @@ async fn a_full_pass_tombstones_what_the_listings_no_longer_return() {
         &items_without(186),
         &comments_where(|comment| comment["id"] != 9001),
     );
+    world.ok(&item_of(180));
+    world.ok(&comments_on(180, |comment| comment["id"] != 9001));
+    world.not_found();
     let ran = world.sync(&["--full"]).await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let listings = world.listings(first);
     assert_eq!(listings.len(), 2, "{listings:?}");
+    let confirmed: Vec<String> = world.paths()[first..]
+        .iter()
+        .filter(|path| path.ends_with("/issues/180") || path.ends_with("/issues/186"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        confirmed,
+        [format!("{REPO}/issues/180"), format!("{REPO}/issues/186")]
+    );
     assert!(listings.iter().all(|path| !path.contains("since=")));
     assert_eq!(world.seq(), seq + 2);
     let seqs: HashMap<(i64, String), i64> = world
@@ -1313,6 +1339,7 @@ async fn a_full_pass_tombstones_every_document_of_a_gone_item_and_drops_edges_to
         &comments_where(|comment| !comment["issue_url"].as_str().unwrap().ends_with("/180")),
         LATER,
     );
+    world.not_found();
     let ran = world.sync(&["--full"]).await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(world.seq(), seq + 3);
@@ -1501,4 +1528,60 @@ async fn a_full_pass_advances_meta_seq_only_by_the_changed_documents() {
         )
         .unwrap();
     assert_eq!(deleted, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_keeps_an_unlisted_item_that_a_direct_read_still_returns() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let (seq, before) = (world.seq(), world.dump());
+
+    world.later_pass(&items_without(186), &recorded_comments());
+    world.ok(&item_of(186));
+    world.ok(&json!([]));
+    let ran = world.sync(&["--full"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq);
+    assert!(!world.document_deleted("widgets", 186, "item"));
+    assert_eq!(world.dump()[2..], before[2..], "only meta.trackers moves");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_keeps_an_unlisted_comment_that_a_direct_read_still_returns() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let (seq, before) = (world.seq(), world.dump());
+
+    world.later_pass(
+        &recorded_items(),
+        &comments_where(|comment| comment["id"] != 9001),
+    );
+    world.ok(&item_of(180));
+    world.ok(&comments_on(180, |_| true));
+    let ran = world.sync(&["--full"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq);
+    assert!(!world.document_deleted("widgets", 180, "comment:9001"));
+    assert_eq!(world.dump()[2..], before[2..], "only meta.trackers moves");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_tombstones_an_unlisted_item_that_reads_back_in_another_repository() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let seq = world.seq();
+
+    world.later_pass(&items_without(186), &recorded_comments());
+    let mut moved = item_of(186);
+    moved["html_url"] = json!(format!("https://github.com/{OTHER}/pull/7"));
+    moved["number"] = json!(7);
+    world.ok(&moved);
+    world.ok(&json!([]));
+    let ran = world.sync(&["--full"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq + 1);
+    assert!(world.document_deleted("widgets", 186, "item"));
 }

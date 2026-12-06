@@ -21,13 +21,13 @@
 //! `--full` is given, when `meta.full_pass_at` is missing, unreadable or more than 24 hours before
 //! the local clock, or when `meta.trackers`, compared by key, locator (ASCII case-insensitively)
 //! and role, is not the synced tracker list; otherwise it is incremental. An empty corpus has
-//! neither, so its pass is a full one. Only then does it open the
-//! writer (rebuilding the file with `--rebuild`), check that `meta.seq` is still the number the
-//! pass counted from, apply each change in its own transaction and end the pass, writing the
-//! `authors` cache, `meta.trackers` and, after a full pass, `meta.full_pass_at`. It prints one
-//! line with the tracker, the pass, the number of changes and the new `meta.seq`, exit 0. Every refusal and failure is one `corpus sync: ` line
-//! on stderr and exit 2; a failed GitHub read leaves the corpus as it was, and a failed change
-//! leaves the changes before it applied, which a rerun does not apply again.
+//! neither, so its pass is a full one. Only then does it open the writer (rebuilding the file with
+//! `--rebuild`), check that `meta.seq` is still the number the pass counted from, apply each
+//! change in its own transaction and end the pass, writing the `authors` cache, `meta.trackers`
+//! and, after a full pass, `meta.full_pass_at`. It prints one line with the tracker, the pass, the
+//! number of changes and the new `meta.seq`, exit 0. Every refusal and failure is one
+//! `corpus sync: ` line on stderr and exit 2; a failed GitHub read leaves the corpus as it was,
+//! and a failed change leaves the changes before it applied, which a rerun does not apply again.
 
 use std::ffi::OsString;
 use std::io::Write;

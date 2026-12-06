@@ -145,18 +145,19 @@ Then the domain model builds each item's documents and the pass compares them wi
 `GitHubSource::full_pass` turns a source into one that makes a full pass, which finds what an incremental pass cannot: a deleted comment, a deleted or transferred issue, and the items of a tracker no longer synced. It differs from the incremental pass in these ways:
 
 - **The listings** are made without `since`, whatever `meta.trackers` holds, so they return every item and comment of the tracker.
-- **No rereads.** Steps 4 and 5 are skipped, since the listings already hold every item and every comment. A listed comment whose item the item listing lacks is dropped from the pass.
-- **Parents.** A listed item's `parent` comes only from what the pass read: a listed parent that lists it, or its own parent read. It never falls back to a stored edge, because a parent the full listing lacks no longer exists.
+- **Confirming reads.** The listings page by offset, so an item or comment deleted while they page shifts the later pages and can push a live one out of them. After step 3, each item of this tracker with a live document that the item listing lacks, and each listed item with a live comment document that the comment listing lacks, is read directly with all its comments, by number. An item that reads back in this repository under its number is kept as read, with its parent, sub-issue and blocked-by reads as in step 3, and the comments that read back are kept. A 404, a 410, or a reply naming another repository or number, as a transferred issue's does, keeps nothing, so what the listings lack stays gone.
+- **No rereads.** Steps 4 and 5 are skipped, since the listings and the confirming reads already hold every item and every comment. A listed comment whose item is still missing is dropped from the pass.
+- **Parents.** A kept item's `parent` comes only from what the pass read: a listed parent that lists it, or its own parent read. It never falls back to a stored edge, because a parent the full listing lacks no longer exists.
 - **Tombstones,** found by comparing the listings with every live document the corpus holds:
-  - every live document of an item of this tracker that the item listing lacks, its item document first, which marks the `items` row deleted;
-  - every live comment document of a listed item that the comment listing lacks;
+  - every live document of an item of this tracker that the item listing lacks and the confirming read did not keep, its item document first, which marks the `items` row deleted;
+  - every live comment document of a kept item that neither the comment listing nor the confirming read returned;
   - every live document of a tracker other than the synced one, which is no longer synced, whatever `meta.trackers` names, so leftovers of an interrupted pass go too.
 
   Artefact documents of listed items are left alone. A stored child that is gone gets no `Item` change.
 - **Numbering.** The tombstones of an item of this tracker follow that item's other changes, in the item-number order of the incremental pass. The tombstones of trackers no longer synced follow every change of the synced tracker, by tracker key, number and part.
 - **`meta.full_pass_at`.** The head records the item listing's `Date`, which `finish_pass` writes after every change has applied.
 
-A full pass compares only against live rows, so no tombstone is issued twice: a full pass that finds nothing gone writes no tombstone, and advances `meta.seq` only by the documents and items that changed. A pass that stops part-way leaves `meta.full_pass_at` and `meta.trackers` as they were, so its trigger stays in place and the rerun finds the applied tombstones already deleted. When the synced tracker keeps its key but moves to another locator, the full pass runs under the same key: the items the new repository lacks are tombstoned, and those it shares are overwritten.
+A full pass compares only against live rows, so no tombstone is issued twice: a full pass that finds nothing gone writes no tombstone, and advances `meta.seq` only by the documents and items that changed. A pass that stops part-way leaves `meta.full_pass_at` and `meta.trackers` as they were, so the 24-hour and tracker-list triggers stay in place and the rerun finds the applied tombstones already deleted. `--full` is not recorded, so a `--full` run that stops part-way must be rerun with `--full`. When the synced tracker keeps its key but moves to another locator, the full pass runs under the same key: the items the new repository lacks are tombstoned, and those it shares are overwritten.
 
 ## `tool corpus sync`
 

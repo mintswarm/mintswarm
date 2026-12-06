@@ -30,15 +30,22 @@
 //!
 //! A source made with [`GitHubSource::full_pass`] makes a full pass instead, design #848 §7.1.
 //! It lists in step 2 without `since`, whatever `meta.trackers` holds, so the listings hold every
-//! item and comment of the tracker; it skips steps 4 and 5, and drops every listed comment whose
-//! item the item listing lacks. Against [`StoredView::live_documents`] it then tombstones what is
-//! gone: every live document of an item the item listing lacks, its item document first, and
-//! every live comment document of a listed item that the comment listing lacks, each after that
-//! item's other changes. A stored child that is gone gets no `Item` change, and a listed item's
-//! parent is only what the pass read, never a stored edge. Every live document of a tracker other
-//! than this one, which is no longer synced, is tombstoned too, numbered after all of this
-//! tracker's changes. The head records the item listing's `Date` as `meta.full_pass_at`.
+//! item and comment of the tracker. Since the listings page by offset, an entry deleted while
+//! they page can push a live one out of them, so after step 3 it reads directly, with all its
+//! comments, each item of this tracker with a live document that the item listing lacks, and each
+//! listed item with a live comment document that the comment listing lacks, by number. An item
+//! that reads back in this repository under its number is kept as read, with its step 3 reads;
+//! comments that read back are kept; a 404, a 410 or a reply naming another repository keeps
+//! nothing. It skips steps 4 and 5, and drops every listed comment whose item is still missing.
+//! Against [`StoredView::live_documents`] it then tombstones what is gone: every live document of
+//! an item still missing, its item document first, and every live comment document of a kept item
+//! still missing, each after that item's other changes. A stored child that is gone gets no `Item`
+//! change, and a kept item's parent is only what the pass read, never a stored edge. Every live
+//! document of a tracker other than this one, which is no longer synced, is tombstoned too,
+//! numbered after all of this tracker's changes. The head records the item listing's `Date` as
+//! `meta.full_pass_at`.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mintswarm_config::{CONFIG_FILE, RepoConfig, load_repo_config};
@@ -147,6 +154,14 @@ fn failed<E: std::error::Error + Send + Sync + 'static>(
 
 /// Values by item number.
 type ByItem<T> = BTreeMap<u64, Vec<T>>;
+
+/// The edges read in one pass, as [`Reads`] holds them.
+#[derive(Default)]
+struct Edges {
+    own_parent: BTreeMap<u64, Option<u64>>,
+    subs: BTreeMap<u64, Vec<u64>>,
+    blocked: BTreeMap<u64, Vec<u64>>,
+}
 
 /// What one pass read from GitHub.
 struct Reads {
@@ -258,8 +273,8 @@ impl GitHubSource {
     }
 
     /// Steps 2 to 5 of the pass: the listings, the edges, the items of orphan comments and the
-    /// comments of retitled items. A full pass skips steps 4 and 5 and drops every comment whose
-    /// item the listing lacks.
+    /// comments of retitled items. A full pass confirms what the listings lack instead of steps 4
+    /// and 5, and drops every comment whose item is still missing.
     async fn read_items(
         &self,
         reads: &GitHubReads,
@@ -287,35 +302,19 @@ impl GitHubSource {
                 .or_default()
                 .insert(comment.id, comment);
         }
-        let (mut own_parent, mut subs, mut blocked) =
-            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-        for (&number, item) in &items {
-            if item.sub_issues > 0 {
-                let (parent, children) = self.read_links(reads, number).await?;
-                own_parent.insert(number, parent);
-                subs.insert(number, children);
-            } else {
-                subs.insert(number, Vec::new());
-            }
-            if item.blocked_by > 0 {
-                let dependencies = reads
-                    .read_dependencies(token, IssueNumber(number), Direction::BlockedBy)
-                    .await
-                    .map_err(failed(format!("the blocked-by links of #{number}")))?;
-                let same_repo = dependencies
-                    .iter()
-                    .filter(|dependency| {
-                        dependency
-                            .repository
-                            .eq_ignore_ascii_case(&self.tracker.locator)
-                    })
-                    .map(|dependency| dependency.number.0)
-                    .collect();
-                blocked.insert(number, same_repo);
-            } else {
-                blocked.insert(number, Vec::new());
-            }
+        let mut edges = Edges::default();
+        for item in items.values() {
+            self.read_edges(reads, item, &mut edges).await?;
         }
+        if self.full {
+            self.confirm_gone(reads, stored, &mut items, &mut comments, &mut edges)
+                .await?;
+        }
+        let Edges {
+            own_parent,
+            subs,
+            mut blocked,
+        } = edges;
         let orphans: Vec<u64> = comments
             .keys()
             .copied()
@@ -383,6 +382,118 @@ impl GitHubSource {
             blocked,
             date: listed.date,
         })
+    }
+
+    /// Step 3 of the pass for `item`: its parent and sub-issues when its summary reports
+    /// sub-issues, and its blocked-by links when it reports any, into `edges`; none of either
+    /// otherwise.
+    async fn read_edges(
+        &self,
+        reads: &GitHubReads,
+        item: &CorpusItem,
+        edges: &mut Edges,
+    ) -> Result<(), SourceError> {
+        let number = item.number.0;
+        if item.sub_issues > 0 {
+            let (parent, children) = self.read_links(reads, number).await?;
+            edges.own_parent.insert(number, parent);
+            edges.subs.insert(number, children);
+        } else {
+            edges.subs.insert(number, Vec::new());
+        }
+        if item.blocked_by > 0 {
+            let dependencies = reads
+                .read_dependencies(&self.token, IssueNumber(number), Direction::BlockedBy)
+                .await
+                .map_err(failed(format!("the blocked-by links of #{number}")))?;
+            let same_repo = dependencies
+                .iter()
+                .filter(|dependency| {
+                    dependency
+                        .repository
+                        .eq_ignore_ascii_case(&self.tracker.locator)
+                })
+                .map(|dependency| dependency.number.0)
+                .collect();
+            edges.blocked.insert(number, same_repo);
+        } else {
+            edges.blocked.insert(number, Vec::new());
+        }
+        Ok(())
+    }
+
+    /// In a full pass, the direct reads that confirm what the listings lack, since a listing
+    /// that pages by offset can skip a live entry when another is deleted during it. By item
+    /// number, each item of this tracker with a live document that the item listing lacks, and
+    /// each listed item with a live comment document that the comment listing lacks, is read with
+    /// all its comments. A missing item that reads back in this repository under its number is
+    /// kept as read, with its edges read as a listed item's are; a listed item's comments that
+    /// read back are kept. A 404 or 410, or a reply naming another repository or number, confirms
+    /// nothing, so what the listings lack stays gone.
+    async fn confirm_gone(
+        &self,
+        reads: &GitHubReads,
+        stored: &dyn StoredView,
+        items: &mut BTreeMap<u64, CorpusItem>,
+        comments: &mut BTreeMap<u64, BTreeMap<u64, CorpusComment>>,
+        edges: &mut Edges,
+    ) -> Result<(), SourceError> {
+        let mut unconfirmed = BTreeSet::new();
+        for document in stored.live_documents()? {
+            if document.tracker_key != self.tracker.tracker_key {
+                continue;
+            }
+            let number = document.number.0;
+            let lacking = match document.part {
+                _ if !items.contains_key(&number) => true,
+                Part::Comment(id) => comments
+                    .get(&number)
+                    .is_none_or(|listed| !listed.contains_key(&id)),
+                _ => false,
+            };
+            if lacking {
+                unconfirmed.insert(number);
+            }
+        }
+        for number in unconfirmed {
+            let read = match reads
+                .read_corpus_item(&self.token, IssueNumber(number), None)
+                .await
+            {
+                Ok(read) if self.lives_here(&read.item, number) => read,
+                Ok(_)
+                | Err(ReadError::NotFound { .. })
+                | Err(ReadError::Status { status: 410, .. }) => continue,
+                Err(error) => return Err(failed(format!("item #{number}"))(error)),
+            };
+            if let Entry::Vacant(missing) = items.entry(number) {
+                self.read_edges(reads, &read.item, edges).await?;
+                missing.insert(read.item);
+            }
+            let merged = comments.entry(number).or_default();
+            for comment in read.comments {
+                merged.entry(comment.id).or_insert(comment);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `item`, read as item `number`, is still that item of this tracker's repository:
+    /// the same number, and an `html_url` naming this repository, ASCII case-insensitively. A
+    /// transferred issue reads back under another repository.
+    fn lives_here(&self, item: &CorpusItem, number: u64) -> bool {
+        let repository = item
+            .url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .and_then(|(_, path)| {
+                let mut segments = path.split('/');
+                Some((segments.next()?, segments.next()?))
+            });
+        item.number.0 == number
+            && repository.is_some_and(|(owner, name)| {
+                owner.eq_ignore_ascii_case(&self.owner) && name.eq_ignore_ascii_case(&self.name)
+            })
     }
 
     /// Item `number`'s parent and sub-issues in this repository, from the raw replies: a link
