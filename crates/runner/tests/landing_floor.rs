@@ -74,7 +74,7 @@ fn plan(files: &[&str], new_files: &[&str]) -> String {
          footprint: {{\"files\": {}, \"new_files\": {}, \"estimated_lines\": 100, \
          \"production_lines\": 80, \"new_dependencies\": [], \"external_steps\": [], \
          \"gate_changes\": [], \"overridden_assumptions\": []}}\n\
-         size: {{value: M, reasons: [One change.]}}\n---\n# Plan\n\n## Steps\n1. Change it.\n",
+         size: {{value: M, reasons: [One change.]}}\nglossary: {{terms: [], remove: []}}\n---\n# Plan\n\n## Steps\n1. Change it.\n",
         list(files),
         list(new_files)
     )

@@ -90,7 +90,7 @@ fn plan(changes: Value) -> String {
         .collect();
     format!(
         "---\nstatus: complete\nartefact: plan\nquestions: []\nreason: \"\"\n\
-         footprint: {{{}}}\nsize: {{value: M, reasons: [One file.]}}\n---\n\
+         footprint: {{{}}}\nsize: {{value: M, reasons: [One file.]}}\nglossary: {{terms: [], remove: []}}\n---\n\
          # Plan\n\n## Steps\n1. Change it.\n",
         body.join(", ")
     )

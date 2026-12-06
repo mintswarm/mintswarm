@@ -13,13 +13,13 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 
-/// An analysis whose frontmatter holds `size`, the YAML of its `size` key or nothing, and whose
-/// prose holds no data section.
+/// An analysis whose frontmatter holds `size`, the YAML of its `size` key or nothing, beside
+/// empty glossary changes, and whose prose holds no data section.
 fn analysis_with(status: &str, size: &str) -> String {
     format!(
         "---\nstatus: {status}\nartefact: analysis\nreason: \"\"\n\
          split: {{ proposed: false, reason: none, components: [], finding: \"\" }}\n\
-         {size}short_title: Command line\n---\n# Analysis: a change\n\n## Approaches\nOne.\n"
+         {size}short_title: Command line\nglossary: {{ terms: [], remove: [] }}\n---\n# Analysis: a change\n\n## Approaches\nOne.\n"
     )
 }
 
@@ -53,7 +53,7 @@ fn footprint(estimated: u64, production: u64) -> String {
 }
 
 /// A plan whose frontmatter has `status` and the data keys `data`, the YAML of its `footprint` and
-/// `size` keys or less, and whose prose holds no data section.
+/// `size` keys or less, beside empty glossary changes, and whose prose holds no data section.
 fn plan_with(status: &str, data: &str) -> String {
     let reason = if status == "failed" {
         "An input is missing."
@@ -61,7 +61,8 @@ fn plan_with(status: &str, data: &str) -> String {
         ""
     };
     format!(
-        "---\nstatus: {status}\nartefact: plan\nreason: \"{reason}\"\n{data}---\n\
+        "---\nstatus: {status}\nartefact: plan\nreason: \"{reason}\"\n{data}\
+         glossary: {{ terms: [], remove: [] }}\n---\n\
          # Plan: a change\n\n## Steps\n1. Change it.\n\n## Verification\nIt works.\n"
     )
 }

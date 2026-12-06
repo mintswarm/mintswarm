@@ -557,7 +557,8 @@ fn plan_frontmatter(questions: &[(&str, &str)], related: &str) -> String {
 }
 
 /// `bundle` with its plan's frontmatter replaced by `frontmatter`, which, when it closes, takes
-/// the `footprint` and `size` lines of the plan's own, and its plan record replaced by `record`.
+/// the `footprint`, `size` and `glossary` lines of the plan's own, and its plan record replaced
+/// by `record`.
 fn fronted(bundle: &Bundle, frontmatter: &str, record: Option<&str>) -> Bundle {
     let text = std::str::from_utf8(&bundle.plan.bytes).expect("a UTF-8 plan");
     let (head, body) = text
@@ -566,7 +567,11 @@ fn fronted(bundle: &Bundle, frontmatter: &str, record: Option<&str>) -> Bundle {
         .expect("a plan with a frontmatter");
     let carried: String = head
         .lines()
-        .filter(|line| line.starts_with("footprint:") || line.starts_with("size:"))
+        .filter(|line| {
+            ["footprint:", "size:", "glossary:"]
+                .iter()
+                .any(|key| line.starts_with(key))
+        })
         .map(|line| format!("{line}\n"))
         .collect();
     let frontmatter = match frontmatter.strip_suffix("---\n") {

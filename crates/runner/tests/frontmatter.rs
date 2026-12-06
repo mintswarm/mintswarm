@@ -18,7 +18,7 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 
-/// A plan with one assumption, a footprint and a size.
+/// A plan with one assumption, a footprint, a size and one glossary change.
 const PLAN: &str = "---
 status: complete
 artefact: plan
@@ -45,6 +45,14 @@ footprint:
 size:
   value: M
   reasons: [One reader and its tests.]
+glossary:
+  terms:
+    - term: frontmatter reader
+      definition: >-
+        The one reader of a stage
+        artefact's frontmatter.
+      kind: project
+  remove: [front matter]
 ---
 # Plan
 
@@ -117,7 +125,7 @@ fn show_prints_the_frontmatter_as_json() {
 }
 
 #[test]
-fn show_prints_a_plans_footprint_and_size() {
+fn show_prints_a_plans_footprint_size_and_glossary() {
     let dir = Dir::new();
     dir.write("plan.md", PLAN.as_bytes());
     let output = dir.run(&["show", "plan.md"]);
@@ -129,6 +137,17 @@ fn show_prints_a_plans_footprint_and_size() {
     );
     assert_eq!(shown["footprint"]["production_lines"], 180);
     assert_eq!(shown["size"]["value"], "M");
+    assert_eq!(
+        shown["glossary"],
+        serde_json::json!({
+            "terms": [{
+                "term": "frontmatter reader",
+                "definition": "The one reader of a stage artefact's frontmatter.",
+                "kind": "project"
+            }],
+            "remove": ["front matter"]
+        })
+    );
 }
 
 #[test]
@@ -209,7 +228,7 @@ fn related_plan(list: &str) -> String {
     format!(
         "---\nstatus: complete\nartefact: plan\nreason: ''\nrelated: {list}\n\
          footprint: {{ files: [a.rs], estimated_lines: 1, production_lines: 1 }}\n\
-         size: {{ value: XS, reasons: [One line.] }}\n---\n# Plan\n"
+         size: {{ value: XS, reasons: [One line.] }}\nglossary: {{ terms: [], remove: [] }}\n---\n# Plan\n"
     )
 }
 

@@ -99,6 +99,7 @@
 //! status: needs_input
 //! artefact: design
 //! reason: ''
+//! glossary: { terms: [], remove: [] }
 //! questions:
 //!   - id: q1
 //!     kind: recommended
