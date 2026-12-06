@@ -26,7 +26,8 @@ use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
     address, artefact, check, commit, corpus, decomposition_floor, fact, frontmatter, gate_launch,
     gate_paths, gate_select, glossary, guideline_pack, job_inputs, msw_vcs, plan_decision,
-    plan_floor, pr, pr_labels, push, readiness, render_agents, run_gates, save_output, ship, size,
+    plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates, save_output,
+    ship, size,
 };
 
 /// The mintswarm runner
@@ -438,6 +439,18 @@ enum Tool {
     )]
     Frontmatter {
         /// `show PATH | render PATH --key KEY`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Check a stage artefact's related list: each duplicate or contradicts row needs a
+    /// must_decide question naming its item
+    #[command(
+        name = "related",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool related check --artefact PATH"
+    )]
+    Related {
+        /// `check --artefact PATH`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -881,6 +894,16 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Frontmatter { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             frontmatter::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Related { .. }) => {
+            // 0 clean, 1 a row no must_decide question names, 2 unusable input
+            let (argv, cwd) = operands_and_cwd();
+            related::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),

@@ -223,7 +223,7 @@ fn a_clean_run_reads_the_config_at_the_base() {
         "clean   children-block\nclean   unique-keys\nclean   child-component\n\
          clean   known-components\nclean   depends-on-siblings\nclean   no-cycles\n\
          clean   external-waits\nclean   child-sections\nclean   section-layout\n\
-         clean   coverage\nfloor: clean\n"
+         clean   coverage\nclean   related-questions\nfloor: clean\n"
     );
     assert!(output.stderr.is_empty());
     let record = sandbox.record();

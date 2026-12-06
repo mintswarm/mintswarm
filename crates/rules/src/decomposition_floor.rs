@@ -4,8 +4,9 @@
 //! [`floor`] takes a [`Bundle`], the decomposition and the parent issue's document, each held to
 //! its sha256, the base and the raw config at the base, and gives the `floor.json` record with
 //! the verdict and each rule's outcome, or [`Unusable`] where `floor.py` exits 2. The children
-//! are read from the decomposition's frontmatter through [`frontmatter::read`], and each child's
-//! body is its `### <key>` section under `## Children`. It checks structure only:
+//! are read from the decomposition's frontmatter through [`frontmatter::read`], once, and each
+//! child's body is its `### <key>` section under `## Children`. It checks structure, and the
+//! related list against the questions:
 //!
 //! - `children-block`: the frontmatter reads as a decomposition's, and its `children` list is
 //!   not empty;
@@ -20,7 +21,11 @@
 //! - `section-layout`: each child's section holds nothing before `#### Problem`, its `####`
 //!   subsections are exactly [`LAYOUT`] in that order, and `#### Acceptance criteria` holds a
 //!   numbered item;
-//! - `coverage`: each numbered criterion of the issue has a row in `## Coverage`.
+//! - `coverage`: each numbered criterion of the issue has a row in `## Coverage`;
+//! - `related-questions`: each `duplicate` or `contradicts` row of the frontmatter's `related`
+//!   list has a `must_decide` question of its header naming its item, by the relation stop rule
+//!   of [`crate::related`]; clean when the frontmatter does not read as a decomposition's, which
+//!   `children-block` holds.
 //!
 //! Headings are found outside fenced blocks only. After a `children-block` hit the child rules
 //! ([`CHILD_RULES`]) are not evaluated. Its reasons are the floor's own fixed wording, never the
@@ -28,8 +33,11 @@
 //! belong to the caller.
 
 use mintswarm_config::parse_yaml;
+use mintswarm_domain::question::QuestionKind;
 use mintswarm_domain::records::{BaseRef, Json, RuleResult, Verdict as RuleVerdict};
-use mintswarm_domain::{ChildKind, DecompositionChild, KindFrontmatter};
+use mintswarm_domain::{
+    ChildKind, DecompositionChild, DecompositionData, Frontmatter, KindFrontmatter,
+};
 use serde_json::Value;
 
 use crate::binding::digest;
@@ -40,15 +48,16 @@ use crate::markdown::{document_lines, headings_to, issue_body, py_strip, section
 use crate::plan_floor::documents::{is_separator, table_cells};
 use crate::plan_floor::{Item, rule, verdict_name};
 use crate::py::repr_str;
+use crate::related;
 
 /// The tool's name, as the verdict records it.
 pub const TOOL: &str = "mintswarm-decomposition-floor";
 
 /// The verdict's version.
-pub const VERSION: i64 = 2;
+pub const VERSION: i64 = 3;
 
 /// The rules, in the order they are evaluated and reported.
-pub const RULES: [&str; 10] = [
+pub const RULES: [&str; 11] = [
     "children-block",
     "unique-keys",
     "child-component",
@@ -59,6 +68,7 @@ pub const RULES: [&str; 10] = [
     "child-sections",
     "section-layout",
     "coverage",
+    "related-questions",
 ];
 
 /// The rules that read the children, not evaluated after a `children-block` hit.
@@ -280,7 +290,14 @@ fn conclude(
 ) -> (Vec<RuleResult>, Vec<String>) {
     let mut results = Vec::new();
     let mut skipped = Vec::new();
-    match read_children(decomposition) {
+    let document = frontmatter::read(decomposition).ok();
+    let read = document
+        .as_ref()
+        .and_then(|document| match &document.frontmatter {
+            KindFrontmatter::Decomposition(read) => Some(read),
+            _ => None,
+        });
+    match read_children(read) {
         Err(reason) => {
             results.push(rule("children-block", vec![reason.to_owned()]));
             skipped = CHILD_RULES.iter().map(|r| (*r).to_owned()).collect();
@@ -309,20 +326,38 @@ fn conclude(
         }
     }
     results.push(rule("coverage", coverage_reasons(issue, decomposition)));
+    results.push(rule("related-questions", related_reasons(read)));
     (results, skipped)
+}
+
+/// The `related-questions` reasons: one `the decomposition: <relation> <item>: no must_decide
+/// question names it` per `duplicate` or `contradicts` row no `must_decide` question of the
+/// header names; none when the frontmatter does not read as a decomposition's.
+fn related_reasons(read: Option<&Frontmatter<DecompositionData>>) -> Vec<String> {
+    let Some(read) = read else {
+        return Vec::new();
+    };
+    let must_decide: Vec<&str> = read
+        .header
+        .questions
+        .iter()
+        .filter(|question| question.kind == QuestionKind::MustDecide)
+        .map(|question| question.question.as_str())
+        .collect();
+    related::unquestioned(&read.data.related, &must_decide)
+        .into_iter()
+        .map(|reason| format!("the decomposition: {reason}"))
+        .collect()
 }
 
 // --- the children -----------------------------------------------------------
 
-/// The children of the decomposition's frontmatter, or the `children-block` reason.
-fn read_children(text: &str) -> Result<Vec<DecompositionChild>, &'static str> {
-    let children = match frontmatter::read(text) {
-        Ok(document) => match document.frontmatter {
-            KindFrontmatter::Decomposition(read) => read.data.children,
-            _ => return Err(NOT_A_DECOMPOSITION),
-        },
-        Err(_) => return Err(NOT_A_DECOMPOSITION),
-    };
+/// The children of the decomposition's frontmatter, `read` when it reads as a decomposition's,
+/// or the `children-block` reason.
+fn read_children(
+    read: Option<&Frontmatter<DecompositionData>>,
+) -> Result<Vec<DecompositionChild>, &'static str> {
+    let children = read.ok_or(NOT_A_DECOMPOSITION)?.data.children.clone();
     if children.is_empty() {
         return Err(NO_CHILDREN);
     }

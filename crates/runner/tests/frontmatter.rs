@@ -1,9 +1,9 @@
 //! `mintswarm-runner tool frontmatter`, run as the built binary on documents written to a
 //! temporary directory, with that directory as its working directory: `show` against the YAML
 //! parsed independently, the refusals that exit 2 with one stderr line and an empty stdout,
-//! `render --key questions`, `render --key related` with rows and with an empty list, `related` on
-//! a kind that carries none, an unknown key and the usage; and, in process, a renderer added to
-//! the table reached through the tool's arguments.
+//! `render --key questions`, `render --key related` with rows, with each relation a package lists
+//! and with an empty list, `related` on a kind that carries none, an unknown key and the usage;
+//! and, in process, a renderer added to the table reached through the tool's arguments.
 
 use std::ffi::OsString;
 use std::fs;
@@ -226,6 +226,35 @@ fn render_related_prints_the_table() {
          | --- | --- | --- |\n\
          | #12 | depends_on | It needs the store. |\n\
          | acme/tools#3 | supersedes | It replaces the reader. |\n"
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn render_related_lists_each_package_relation_with_its_evidence() {
+    let dir = Dir::new();
+    dir.write(
+        "plan.md",
+        related_plan(
+            "\n  - { item: '#3', relation: overlaps, evidence: Both edit the floor. }\n  \
+             - { item: '#4', relation: depends_on, evidence: It needs the list. }\n  \
+             - { item: 'acme/tools#5', relation: blocks, evidence: It waits for this. }\n  \
+             - { item: '#6', relation: supersedes, evidence: It replaces the reader. }",
+        )
+        .as_bytes(),
+    );
+    let output = dir.run(&["render", "plan.md", "--key", "related"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "## Related\n\
+         \n\
+         | Item | Relation | Evidence |\n\
+         | --- | --- | --- |\n\
+         | #3 | overlaps | Both edit the floor. |\n\
+         | #4 | depends_on | It needs the list. |\n\
+         | acme/tools#5 | blocks | It waits for this. |\n\
+         | #6 | supersedes | It replaces the reader. |\n"
     );
     assert!(output.stderr.is_empty());
 }
