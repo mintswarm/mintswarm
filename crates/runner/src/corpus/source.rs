@@ -2,8 +2,8 @@
 //!
 //! A [`CorpusSource`] compares what its tracker holds with what the corpus holds, seen through
 //! a [`StoredView`], and gives the differences as numbered [`Change`]s in a [`Pass`], with the
-//! head the writer records once every change has applied. [`github::GitHubSource`] reads one
-//! GitHub tracker; the plane feed is the second source (planned), and only it serves
+//! head the writer records once every change has applied. [`github::GitHubSource`] reads the
+//! project's GitHub trackers; the plane feed is the second source (planned), and only it serves
 //! [`CorpusSource::snapshot`].
 
 pub mod github;
