@@ -30,7 +30,6 @@ pub(crate) const TOKEN: &str = "ghs_sh1pFixtureT0ken";
 pub(crate) const BRANCH: &str = "mintswarm/1-job";
 /// The PR's title.
 pub(crate) const TITLE: &str = "feat(runner): the job";
-/// The fixed clock, 2026-12-02 in UTC.
 /// The saved handoff of the fixture job: its frontmatter with an empty `verification` list.
 pub(crate) const HANDOFF: &str = "---\nstatus: complete\nartefact: handoff\nreason: \"\"\n\
                                   verification: []\n---\n# Handoff: the job\n\nDone.\n";
@@ -50,6 +49,7 @@ pub(crate) fn transcript(document: &str) -> String {
     )
 }
 
+/// The fixed clock, 2026-12-02 in UTC.
 pub(crate) const NOW: u64 = 1_796_220_000;
 
 /// Someone who writes commits.
