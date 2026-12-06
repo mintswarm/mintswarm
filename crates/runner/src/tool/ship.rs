@@ -36,8 +36,11 @@
 //!    branch goes to a separate rebase round.
 //! 4. `vcs-json`: writes `.mintswarm/job/inputs/vcs.json` with the one merge base of HEAD and
 //!    `origin/<work branch>`.
-//! 5. `handoff`: copies a `--handoff` file whose first bytes are `#`, or `---` and LF, to
-//!    `.mintswarm/job/outputs/handoff.md`, or saves it there with `save-output --round N`.
+//! 5. `handoff`: copies a `--handoff` file whose first bytes are `---` and LF to
+//!    `.mintswarm/job/outputs/handoff.md` once it reads as a handoff with its `verification`, or
+//!    captures the reply of a transcript at round N, checks it as `save-output` does and as a
+//!    handoff with its `verification`, and only then writes it there with its result record; a
+//!    document that does not read as a handoff stops the run with nothing written there.
 //! 6. `base-config`: writes the project config's source document at `origin/<work branch>` to
 //!    `.mintswarm/job/inputs/base-config.yaml`, and the config's `pipeline.gates.run` to
 //!    `.mintswarm/job/inputs/gates.json`.
@@ -86,6 +89,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::plane::Credential;
 use mintswarm_domain::time::format_utc_seconds;
@@ -399,7 +403,13 @@ impl Ship<'_> {
     /// Step 5: saves the handoff document.
     fn handoff(&mut self) -> StepResult {
         let source = self.handoff.clone();
-        composite::save_document(&mut self.core, &source, HANDOFF, self.round)
+        composite::save_document(
+            &mut self.core,
+            &source,
+            HANDOFF,
+            ArtefactKind::Handoff,
+            self.round,
+        )
     }
 
     /// Step 10: opens the draft PR, or finds the branch's open one, and records it.

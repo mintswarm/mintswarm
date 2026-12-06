@@ -13,8 +13,8 @@
 //! - the checks are the latest check run per app id and name, and the commit statuses, sorted by
 //!   source, name, app and conclusion;
 //! - the kept rounds are checked and judged by [`rounds`]: gate rounds by
-//!   [`mintswarm_domain::ctrf::kept_verdict`], review rounds by their verdict and `findings:`
-//!   block;
+//!   [`mintswarm_domain::ctrf::kept_verdict`], review rounds by their verdict and the `findings`
+//!   of their frontmatter, with a kept address document read through its frontmatter;
 //! - the steers are the comments and reviews after the approval, or edited after it, by a person
 //!   or by the keeper with the steer marker on a line of its own, sorted by time, kind and URL;
 //! - the review requests are the requested reviewers who already gave an approving or

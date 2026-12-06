@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use super::{closing_line, pipeline_state, run_with, steps};
 use crate::tool::composite::tests::{
-    ADA, BOT, BRANCH, Job, NOW, Ran, TITLE, artefacts, assert_exit, body, config, issue,
-    methods_and_paths,
+    ADA, BOT, BRANCH, HANDOFF, Job, NOW, REVIEW, Ran, TITLE, artefacts, assert_exit, body, config,
+    issue, methods_and_paths, transcript,
 };
 
 const LOOKUP_PATH: &str =
@@ -198,10 +198,7 @@ async fn a_full_run_with_local_gates_takes_the_fourteen_steps_in_order() {
         job.read(".mintswarm/job/inputs/vcs.json"),
         format!("{{\"base\": \"{}\"}}\n", job.fork)
     );
-    assert_eq!(
-        job.read(".mintswarm/job/outputs/handoff.md"),
-        "# Handoff: the job\n\nDone.\n"
-    );
+    assert_eq!(job.read(".mintswarm/job/outputs/handoff.md"), HANDOFF);
     assert_eq!(
         job.read(".mintswarm/job/inputs/base-config.yaml"),
         config("true")
@@ -571,4 +568,54 @@ fn closing_lines_are_found_in_any_case() {
     for line in ["Refs #12", "closes #x", " Closes #1", "Closes 12"] {
         assert!(!closing_line(line), "{line}");
     }
+}
+
+/// The saved handoff and the handoff a run writes, with its record.
+const SAVED_HANDOFF: &str = ".mintswarm/job/saved/handoff.md";
+const OUT_HANDOFF: &str = ".mintswarm/job/outputs/handoff.md";
+const OUT_RECORD: &str = ".mintswarm/job/outputs/handoff.result.json";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handoff_that_does_not_read_as_one_stops_with_nothing_written() {
+    let without_list = HANDOFF.replace("verification: []\n", "");
+    let cases = [
+        (
+            "a copied handoff without verification",
+            without_list.clone(),
+        ),
+        (
+            "a titled handoff without frontmatter",
+            "# Handoff: the job\n\nDone.\n".to_owned(),
+        ),
+        ("a copied review document", REVIEW.to_owned()),
+        ("a transcript of a review", transcript(REVIEW)),
+        (
+            "a transcript of a handoff without verification",
+            transcript(&without_list),
+        ),
+    ];
+    for (name, saved) in cases {
+        let job = Job::new("true");
+        job.write(SAVED_HANDOFF, &saved);
+        job.write(OUT_HANDOFF, "earlier\n");
+        job.write(OUT_RECORD, "{}\n");
+        let ran = job.ship("http://127.0.0.1:9", &[]).await;
+        assert_stopped(&ran, "handoff", 2);
+        assert_eq!(job.read(OUT_HANDOFF), "earlier\n", "{name}");
+        assert_eq!(job.read(OUT_RECORD), "{}\n", "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handoff_transcript_is_saved_with_its_record_naming_the_relative_path() {
+    let job = Job::new("true");
+    job.write(SAVED_HANDOFF, &transcript(HANDOFF));
+    let responder = Responder::start().await;
+    script_from_pr(&responder, true);
+    let ran = job.ship(&responder.base, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(job.read(OUT_HANDOFF), HANDOFF);
+    let record: Value = serde_json::from_str(&job.read(OUT_RECORD)).expect("the record is JSON");
+    assert_eq!(record["outputs"][0]["path"], OUT_HANDOFF);
+    assert_eq!(record["artefact"], "handoff");
 }

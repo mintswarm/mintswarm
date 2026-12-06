@@ -2,8 +2,10 @@
 # post-review.sh ISSUE SLUG ROUND [--no-address] : publishes the saved review round as the
 #   `Review round N` artefact, posts it on the PR as a bee review once (skipped when a review
 #   already names the round), posts its PATH:LINE findings inline, and keeps the round.
-#   Pass --no-address for the last round before landing.
-# Refuses round-mismatch unless outputs/review.md is that round; no-job-dir; pr-not-found.
+#   Pass --no-address for the last round before landing. Before publishing, lays the review and its
+#   result record out under inputs/artefacts with tool job-inputs, for the next address round.
+# Refuses round-mismatch unless outputs/review.md is that round; no-result-record without
+#   outputs/review.result.json; no-job-dir; pr-not-found.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -17,16 +19,20 @@ if [ "$#" -eq 4 ]; then
 fi
 job="$(msw_job_dir "$issue" "$slug")"
 review="$job/outputs/review.md"
-# The title is the first line after a leading frontmatter block (line 1 `---` up to the next
-# line that is exactly `---`), or line 1 when there is none.
+# The title is the first line after the frontmatter block (line 1 `---` up to the next line that
+# is exactly `---`); fmt-review.py refuses a review whose frontmatter does not read.
 first="$(awk 'NR == 1 && $0 == "---" { fm = 1; next } fm == 1 { if ($0 == "---") fm = 2; next } { print; exit }' "$review" 2>/dev/null || true)"
 case "$first" in
 "# Review round $round:"*) ;;
 *) msw_refuse round-mismatch "$review is not review round $round (${first:0:60})" ;;
 esac
+[ -f "$job/outputs/review.result.json" ] ||
+    msw_refuse no-result-record "$job/outputs/review.result.json is missing; save the review with tool save-output"
 pr="$(msw_pr "$issue" "$slug")"
 [ -n "$pr" ] || msw_refuse pr-not-found "no PR has the head branch mintswarm/$issue-$slug"
 msw_fetch
+(cd "$(msw_worktree "$issue" "$slug")" && msw_tool --head "origin/$(msw_work_branch)" job-inputs "$job/outputs/review.result.json") ||
+    msw_fail "tool job-inputs could not lay out $review and its record in inputs/artefacts"
 url="$(msw_publish "$issue" "Review round $round" "$review")"
 echo "artefact $url"
 posted="$(msw_gh api --paginate "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" \

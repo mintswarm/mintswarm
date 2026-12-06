@@ -180,6 +180,46 @@
       "pattern": "^[^\r\n]*$",
       "type": "string"
     },
+    "responses": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "commit": {
+            "pattern": "^[^\r\n]*$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "finding": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "response": {
+            "enum": [
+              "fixed",
+              "disputed",
+              "left"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail",
+          "finding",
+          "response"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "status": {
       "enum": [
         "complete",

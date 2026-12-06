@@ -138,9 +138,12 @@ ensure_ascii off):
                  either; verdict the first non-blank line after the one `## Verdict`
                  line outside code fences, "pass" or "changes_required";
                  findings the counts {blocker, major, minor, nit}, always
-                 all four, from the one fenced yaml block whose first line
-                 starts with `findings:`, parsed with yq -p=yaml -o=json;
-                 the title must be `# Review round <n>:`
+                 all four, from the `findings` of review.md's frontmatter,
+                 read through `tool frontmatter show` ($MSW_RUST_BIN, else
+                 runner-at-base.sh), which must name the review artefact;
+                 a fenced list in the prose is not data; the title, after
+                 the frontmatter, must be `# Review round <n>:`; a kept
+                 address.md must read the same way as an address document
   steers         sorted by time, kind and url, {kind, author, time,
                  edited_at, url, via}; see below
   review_requests
@@ -199,8 +202,8 @@ is a steer when:
 Other bot items, the bee's included, are not steers. Steers given only in
 the session chat, or relayed to GitHub without the marker, are not seen.
 
-Standard library only, apart from running bot-gh.sh (fetch), git and yq
-(assemble).
+Standard library only, apart from running bot-gh.sh (fetch), git and the
+runner's `tool frontmatter show` (assemble).
 """
 
 import functools
@@ -887,15 +890,20 @@ def scan_fences(lines: list) -> tuple:
     return outside, blocks
 
 
-def yq_json(text: str, where: str):
+def kept_frontmatter(data: bytes, where: str, kind: str, key: str) -> dict:
+    """The frontmatter of a kept document, read through `tool frontmatter show`; it must name the artefact kind,
+    whose required list is key."""
     try:
-        proc = subprocess.run(["yq", "-p=yaml", "-o=json", "."], input=text.encode("utf-8"), capture_output=True)
-    except OSError as exc:
-        raise InputError(f"cannot run yq: {exc}") from exc
-    if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise InputError(f"{where}: yq cannot read the findings block: {detail}")
-    return strict_json(proc.stdout, f"{where}: yq's output")
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise InputError(f"{where} is not UTF-8") from exc
+    frontmatter = load_decision().shown_frontmatter(text.replace("\r\n", "\n"))
+    if frontmatter is None:
+        raise InputError(f"{where}: the frontmatter does not read")
+    if frontmatter.get("artefact") != kind or not isinstance(frontmatter.get(key), list):
+        article = "an" if kind[0] in "aeiou" else "a"
+        raise InputError(f"{where} is not {article} {kind} document")
+    return frontmatter
 
 
 def after_frontmatter(text: str) -> str:
@@ -915,37 +923,24 @@ def after_frontmatter(text: str) -> str:
 
 
 def review_round(number: int, kept: dict, where: str, head: str) -> dict:
-    try:
-        text = kept["data"]["review.md"].decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise InputError(f"{where} is not UTF-8") from exc
-    lines = text.replace("\r\n", "\n").split("\n")
+    frontmatter = kept_frontmatter(kept["data"]["review.md"], where, "review", "findings")
+    lines = kept["data"]["review.md"].decode("utf-8").replace("\r\n", "\n").split("\n")
     if not after_frontmatter("\n".join(lines)).startswith(f"# Review round {number}:"):
         raise InputError(f"{where} is not titled '# Review round {number}:'")
-    outside, blocks = scan_fences(lines)
+    outside, _ = scan_fences(lines)
     headings = [index for index, line in outside if line.strip() == "## Verdict"]
     if len(headings) != 1:
         raise InputError(f"{where} has {len(headings)} '## Verdict' lines outside code fences, not one")
     verdict = next((line.strip() for line in lines[headings[0] + 1 :] if line.strip()), None)
     if verdict not in REVIEW_VERDICTS:
         raise InputError(f"{where}: the verdict {verdict!r} is not pass or changes_required")
-    found = [
-        content for info, content in blocks if info.lower() == "yaml" and content and content[0].startswith("findings:")
-    ]
-    if len(found) != 1:
-        raise InputError(f"{where} has {len(found)} yaml blocks starting with 'findings:', not one")
-    parsed = yq_json("\n".join(found[0]) + "\n", where)
-    findings = parsed.get("findings") if isinstance(parsed, dict) else None
-    if findings is None and isinstance(parsed, dict) and "findings" in parsed:
-        findings = []
-    if not isinstance(findings, list):
-        raise InputError(f"{where}: findings is not a list")
+    if "address.md" in kept["data"]:
+        address = where[: -len("review.md")] + "address.md" if where.endswith("review.md") else where
+        kept_frontmatter(kept["data"]["address.md"], address, "address", "responses")
+    findings = frontmatter["findings"]
     counts = {severity: 0 for severity in SEVERITIES}
     for finding in findings:
-        severity = finding.get("severity") if isinstance(finding, dict) else None
-        if severity not in counts:
-            raise InputError(f"{where}: a finding with severity {severity!r}")
-        counts[severity] += 1
+        counts[finding["severity"]] += 1
     return {
         "round": number,
         "commit": kept["head"],

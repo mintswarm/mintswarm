@@ -97,8 +97,11 @@ Checks:
   slug, a head
   mismatch, a bad fetched_at, a tampered kept
   file, a version 1 round.json, a gates round without its input, a gap in
-  round numbers, an unreadable review verdict, a bad --approved-at or
-  --approver, and a decision or kickoff floor of the wrong tool;
+  round numbers, an unreadable review verdict, a review round without
+  frontmatter, a bad --approved-at or --approver, and a decision or
+  kickoff floor of the wrong tool; a review's findings are counted from
+  its frontmatter through `tool frontmatter show`, and a fenced findings
+  list in its prose is not counted;
 - reading rounds from runner state: assemble without --rounds, with a
   relative one, a symbolic link, one inside the worktree, a case variant of
   one (on a case-insensitive file system) and one inside the main checkout
@@ -347,7 +350,18 @@ EXPECTED_GATES = [
     ("passed", [], None),
 ]
 
-REVIEW_1 = """# Review round 1: Keep rounds
+REVIEW_1 = """---
+status: complete
+artefact: review
+questions: []
+reason: ""
+findings:
+  - {id: F1, severity: major, location: "a.py:1", claim: "a claim: with a colon", evidence: "…", suggested_fix: "…"}
+  - {id: F2, severity: minor, location: "a.py:2", claim: x, evidence: y, suggested_fix: z}
+  - {id: F3, severity: "minor", location: "a.py:3", claim: x, evidence: y, suggested_fix: z}
+  - {id: F4, severity: nit, location: "a.py:4", claim: x, evidence: y, suggested_fix: z}
+---
+# Review round 1: Keep rounds
 
 Changes required: 1 major, 2 minor, 1 nit.
 
@@ -358,33 +372,9 @@ Changes required: 1 major, 2 minor, 1 nit.
 
 ## Findings
 
-```yaml
-findings:
-  - id: F1
-    severity: major           # blocker | major | minor | nit
-    location: a.py:1
-    claim: "a claim: with a colon"
-    evidence: "…"
-    suggested_fix: "…"
-  - id: F2
-    severity: minor
-    location: a.py:2
-    claim: "x"
-    evidence: "y"
-    suggested_fix: "z"
-  - id: F3
-    severity: "minor"
-    location: a.py:3
-    claim: "x"
-    evidence: "y"
-    suggested_fix: "z"
-  - id: F4
-    severity: nit
-    location: a.py:4
-    claim: "x"
-    evidence: "y"
-    suggested_fix: "z"
-```
+### F1
+
+The claim needs a longer note.
 
 A quoted template is not the verdict:
 
@@ -397,31 +387,38 @@ pass
 
 changes_required
 """
-ADDRESS_1 = """# Address round 1: Keep rounds
+ADDRESS_1 = """---
+status: complete
+artefact: address
+questions: []
+reason: ""
+responses:
+  - {finding: F1, response: fixed, commit: abc1234, detail: Fixed.}
+  - {finding: F2, response: fixed, detail: Fixed in the staged work.}
+  - {finding: F3, response: disputed, detail: It holds as written.}
+  - {finding: F4, response: left, detail: Below the setting.}
+---
+# Address round 1: Keep rounds
 
-2 fixed, 2 disputed.
-
-| Finding | Response | Detail |
-| --- | --- | --- |
-| F1 | fixed | commit `abc1234` |
+2 fixed, 1 disputed, 1 left.
 """
-REVIEW_2 = """# Review round 2: Keep rounds
+REVIEW_2 = """---
+status: complete
+artefact: review
+questions: []
+reason: ""
+findings: []
+---
+# Review round 2: Keep rounds
 
 Pass, no findings.
-
-## Findings
-
-```yaml
-findings: []
-```
 
 ## Verdict
 pass
 """
 
 
-FRONTMATTER_REVIEW = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\n---\n'
-FRONTMATTER_ADDRESS = '---\nstatus: complete\nartefact: address\nquestions: []\nreason: ""\n---\n'
+FRONTMATTER_REVIEW = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\nfindings: []\n---\n'
 
 
 def keep(sb: Sandbox, *args: str, cwd: Optional[Path] = None, head=DEFAULT, rounds=DEFAULT):
@@ -553,10 +550,8 @@ def keep_tests(sb: Sandbox) -> None:
 
     fronted = sb.runner_state / "jobs" / "fronted" / "rounds"
     files = {
-        "review.md": write(sb.outputs / "review.md", FRONTMATTER_REVIEW + REVIEW_1.replace("round 1", "round 3", 1)),
-        "address.md": write(
-            sb.outputs / "address.md", FRONTMATTER_ADDRESS + ADDRESS_1.replace("round 1", "round 3", 1)
-        ),
+        "review.md": write(sb.outputs / "review.md", REVIEW_1.replace("round 1", "round 3", 1)),
+        "address.md": write(sb.outputs / "address.md", ADDRESS_1.replace("round 1", "round 3", 1)),
     }
     proc = keep(sb, "review", "3", rounds=fronted)
     T.check("keep: review and address titles after a frontmatter are kept", proc.returncode == 0, detail(proc))
@@ -1940,20 +1935,35 @@ def assemble_tests(sb: Sandbox, short: Path, stale_rounds: Path) -> None:
         if entry["name"] == "review.md":
             entry["sha256"] = sha(text)
     write(verdict / "review-1" / "round.json", json.dumps(record, indent=2) + "\n")
-    fronted = copy_rounds(sb, "rounds-fronted")
-    text = (FRONTMATTER_REVIEW + REVIEW_1).encode("utf-8")
-    write(fronted / "review-1" / "review.md", text)
-    record = json.loads((fronted / "review-1" / "round.json").read_text(encoding="utf-8"))
-    for entry in record["files"]:
-        if entry["name"] == "review.md":
-            entry["sha256"] = sha(text)
-    write(fronted / "review-1" / "round.json", json.dumps(record, indent=2) + "\n")
-    proc, facts = assemble(sb, None, {"--rounds": str(fronted)})
+
+    def replaced_review(name: str, text: bytes) -> Path:
+        """A copy of the rounds whose review-1/review.md is text, with its sha256 in round.json."""
+        rounds = copy_rounds(sb, name)
+        write(rounds / "review-1" / "review.md", text)
+        record = json.loads((rounds / "review-1" / "round.json").read_text(encoding="utf-8"))
+        for entry in record["files"]:
+            if entry["name"] == "review.md":
+                entry["sha256"] = sha(text)
+        write(rounds / "review-1" / "round.json", json.dumps(record, indent=2) + "\n")
+        return rounds
+
+    bare = replaced_review("rounds-bare", REVIEW_1.split("---\n", 2)[2].encode("utf-8"))
+    proc, facts = assemble(sb, None, {"--rounds": str(bare)})
     T.check(
-        "assemble: a review round titled after its frontmatter reads as without one",
+        "assemble: a review round without frontmatter is refused",
+        proc.returncode == 2 and facts is None,
+        detail(proc),
+    )
+    fenced_list = "```yaml\nfindings:\n  - id: F9\n    severity: blocker\n```\n\n"
+    fenced = replaced_review(
+        "rounds-fenced",
+        REVIEW_2.replace("round 2", "round 1").replace("## Verdict", fenced_list + "## Verdict").encode("utf-8"),
+    )
+    proc, facts = assemble(sb, None, {"--rounds": str(fenced)})
+    T.check(
+        "assemble: a fenced findings list in a review's prose is not counted",
         written(proc, facts)
-        and [(r["round"], r["verdict"], r["findings"]) for r in facts["review_rounds"]]
-        == [(r["round"], r["verdict"], r["findings"]) for r in baseline["review_rounds"]],
+        and facts["review_rounds"][0]["findings"] == {"blocker": 0, "major": 0, "minor": 0, "nit": 0},
         detail(proc),
     )
     stray = copy_rounds(sb, "rounds-stray")

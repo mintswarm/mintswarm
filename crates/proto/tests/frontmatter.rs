@@ -11,7 +11,11 @@
 //! analysis that is not failed without `split`, `size` or `short_title`, or whose size value, size
 //! reasons, proposed split or short title break the rules the schema cannot express, and a plan
 //! that is not failed without `footprint` or `size`, or whose footprint or size breaks the rules
-//! the schema cannot express, a failed plan's footprint included.
+//! the schema cannot express, a failed plan's footprint included. A review's findings, an
+//! address round's responses and a handoff's verification rows read the same way in both, every
+//! severity and response included; the domain alone refuses such a list absent or `null` on a
+//! reply that is not failed, a finding id given twice, a blank `detail` on a `disputed` or `left`
+//! response and a blank verification criterion.
 
 #![cfg(test)]
 
@@ -126,9 +130,20 @@ const PLAN: &str = "footprint:\n\
     \x20 value: M\n\
     \x20 reasons: [One reader moves.]\n";
 
+/// The required list of the review loop's kinds: `findings`, `responses` or `verification`.
+fn loop_list(kind: ArtefactKind) -> Option<&'static str> {
+    match kind {
+        ArtefactKind::Review => Some("findings"),
+        ArtefactKind::Address => Some("responses"),
+        ArtefactKind::Handoff => Some("verification"),
+        _ => None,
+    }
+}
+
 /// The minimal sample for `kind`: no `questions` key, `commit` null, one child for a
 /// decomposition, an envelope for an assessment or a landing document, a split, a size and a
-/// short title for an analysis, and a footprint and a size for a plan.
+/// short title for an analysis, a footprint and a size for a plan, and an empty list for a
+/// review, an address round and a handoff.
 fn minimal(kind: ArtefactKind) -> String {
     let sample = format!(
         "status: complete\nartefact: {}\nreason: \"\"\npr_title: \"feat(api): a title\"\ncommit: null\n",
@@ -145,13 +160,16 @@ fn minimal(kind: ArtefactKind) -> String {
         sample + ANALYSIS
     } else if kind == ArtefactKind::Plan {
         sample + PLAN
+    } else if let Some(key) = loop_list(kind) {
+        format!("{sample}{key}: []\n")
     } else {
         sample
     }
 }
 
 /// The minimal sample for `kind`, failed and without an envelope, for an analysis without a
-/// split, a size or a short title, or for a plan without a footprint or a size.
+/// split, a size or a short title, for a plan without a footprint or a size, or for a review, an
+/// address round or a handoff without its list.
 fn failed_without_envelope(kind: ArtefactKind) -> String {
     format!(
         "status: failed\nartefact: {}\nreason: An input is missing.\n",
@@ -310,7 +328,10 @@ fn both_readers_accept_the_samples() {
             assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
             domain(kind, &value).unwrap_or_else(|error| panic!("{sample}: {error}"));
         }
-        if judged(kind) || matches!(kind, ArtefactKind::Analysis | ArtefactKind::Plan) {
+        if judged(kind)
+            || loop_list(kind).is_some()
+            || matches!(kind, ArtefactKind::Analysis | ArtefactKind::Plan)
+        {
             let sample = failed_without_envelope(kind);
             let value = yaml(&sample);
             assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
@@ -1044,6 +1065,214 @@ fn only_the_domain_refuses_the_plan_divergences() {
                 domain(ArtefactKind::Plan, &value),
                 Err(FrontmatterError::Data(_))
             ),
+            "{name}"
+        );
+    }
+}
+
+/// A named change to a review loop kind's sample.
+type LoopMutation = (ArtefactKind, &'static str, fn(&mut Value));
+
+/// A review sample with one finding per severity.
+const FINDINGS: &str = "findings:\n\
+    \x20 - { id: F1, severity: blocker, location: \"crates/a.rs:1\", claim: It breaks., \
+    evidence: A test fails., suggested_fix: Fix it. }\n\
+    \x20 - { id: F2, severity: major, location: crates/b.rs, claim: It is wrong., \
+    evidence: \"A read: `x`.\", suggested_fix: Change it. }\n\
+    \x20 - { id: F3, severity: minor, location: docs/a.md, claim: It is stale., \
+    evidence: The text., suggested_fix: Update it. }\n\
+    \x20 - { id: F4, severity: nit, location: docs/b.md, claim: A typo., evidence: The word., \
+    suggested_fix: Spell it. }\n";
+
+/// An address sample with every response, a fixed one with and one without a commit.
+const RESPONSES: &str = "responses:\n\
+    \x20 - { finding: F1, response: fixed, commit: abc1234, detail: Fixed. }\n\
+    \x20 - { finding: F2, response: fixed, detail: Fixed in the staged work. }\n\
+    \x20 - { finding: F3, response: disputed, detail: It holds as written. }\n\
+    \x20 - { finding: F4, response: left, detail: Below the setting. }\n";
+
+/// A handoff sample with one verification row.
+const VERIFICATION: &str = "verification:\n\
+    \x20 - { criterion: The schema holds the list., evidence: \"`check` passes.\" }\n";
+
+/// The kind's sample with its list filled, and the kind's parsed schema.
+fn looped(kind: ArtefactKind) -> (Value, Value) {
+    let (_, schema) = kinds()
+        .into_iter()
+        .find(|(other, _)| *other == kind)
+        .expect("the kind has a schema");
+    let key = loop_list(kind).expect("a loop kind");
+    let list = match kind {
+        ArtefactKind::Review => FINDINGS,
+        ArtefactKind::Address => RESPONSES,
+        _ => VERIFICATION,
+    };
+    let sample = minimal(kind).replace(&format!("{key}: []\n"), list);
+    (yaml(&sample), schema)
+}
+
+#[test]
+fn both_readers_accept_every_severity_response_and_row() {
+    let (value, schema) = looped(ArtefactKind::Review);
+    assert_eq!(problems(&value, &schema), Vec::<String>::new());
+    let read = domain(ArtefactKind::Review, &value).expect("the review reads");
+    let severities: Vec<&str> = read
+        .findings()
+        .expect("findings")
+        .iter()
+        .map(|finding| finding.severity.as_str())
+        .collect();
+    assert_eq!(severities, ["blocker", "major", "minor", "nit"]);
+
+    let (value, schema) = looped(ArtefactKind::Address);
+    assert_eq!(problems(&value, &schema), Vec::<String>::new());
+    let read = domain(ArtefactKind::Address, &value).expect("the address round reads");
+    let responses = read.responses().expect("responses");
+    let kinds: Vec<&str> = responses
+        .iter()
+        .map(|answer| answer.response.as_str())
+        .collect();
+    assert_eq!(kinds, ["fixed", "fixed", "disputed", "left"]);
+    assert_eq!(responses[0].commit.as_deref(), Some("abc1234"));
+    assert_eq!(responses[1].commit, None);
+
+    let (value, schema) = looped(ArtefactKind::Handoff);
+    assert_eq!(problems(&value, &schema), Vec::<String>::new());
+    let read = domain(ArtefactKind::Handoff, &value).expect("the handoff reads");
+    assert_eq!(read.verification().map(<[_]>::len), Some(1));
+}
+
+#[test]
+fn both_readers_refuse_the_loop_mutations() {
+    let mutations: [LoopMutation; 7] = [
+        (ArtefactKind::Review, "an unknown severity", |value| {
+            value["findings"][0]["severity"] = Value::from("critical");
+        }),
+        (ArtefactKind::Review, "a finding without claim", |value| {
+            value["findings"][0]
+                .as_object_mut()
+                .expect("a finding")
+                .remove("claim");
+        }),
+        (
+            ArtefactKind::Review,
+            "an unknown key in a finding",
+            |value| {
+                value["findings"][0]["extra"] = Value::Bool(true);
+            },
+        ),
+        (ArtefactKind::Review, "a line break in a finding", |value| {
+            value["findings"][0]["claim"] = Value::from("one\ntwo");
+        }),
+        (ArtefactKind::Address, "an unknown response", |value| {
+            value["responses"][0]["response"] = Value::from("maybe");
+        }),
+        (
+            ArtefactKind::Address,
+            "a response without detail",
+            |value| {
+                value["responses"][0]
+                    .as_object_mut()
+                    .expect("a response")
+                    .remove("detail");
+            },
+        ),
+        (ArtefactKind::Handoff, "a row without evidence", |value| {
+            value["verification"][0]
+                .as_object_mut()
+                .expect("a row")
+                .remove("evidence");
+        }),
+    ];
+    for (kind, name, mutate) in mutations {
+        let (mut value, schema) = looped(kind);
+        mutate(&mut value);
+        assert!(
+            !problems(&value, &schema).is_empty(),
+            "the schema accepts {name}"
+        );
+        let error = domain(kind, &value).expect_err(name);
+        let expected = if name.contains("line break") {
+            matches!(error, FrontmatterError::LineBreak { .. })
+        } else {
+            matches!(error, FrontmatterError::Data(_))
+        };
+        assert!(expected, "{name} gave {error:?}");
+    }
+}
+
+/// The divergences of the review loop: the generated schema cannot require a repeated field,
+/// keep ids unique or tie `detail` to the response, so the domain alone refuses an absent or
+/// `null` list on a reply that is not failed, a finding id given twice, a blank `detail` on a
+/// `disputed` response and a blank verification criterion.
+#[test]
+fn only_the_domain_refuses_the_loop_divergences() {
+    let mutations: [LoopMutation; 9] = [
+        (
+            ArtefactKind::Review,
+            "a complete review without findings",
+            |value| {
+                value.as_object_mut().expect("a mapping").remove("findings");
+            },
+        ),
+        (
+            ArtefactKind::Review,
+            "a needs_input review with null findings",
+            |value| {
+                value["status"] = Value::from("needs_input");
+                value["findings"] = Value::Null;
+            },
+        ),
+        (
+            ArtefactKind::Address,
+            "a complete address round without responses",
+            |value| {
+                value
+                    .as_object_mut()
+                    .expect("a mapping")
+                    .remove("responses");
+            },
+        ),
+        (ArtefactKind::Address, "null responses", |value| {
+            value["responses"] = Value::Null;
+        }),
+        (
+            ArtefactKind::Handoff,
+            "a complete handoff without verification",
+            |value| {
+                value
+                    .as_object_mut()
+                    .expect("a mapping")
+                    .remove("verification");
+            },
+        ),
+        (ArtefactKind::Handoff, "null verification", |value| {
+            value["verification"] = Value::Null;
+        }),
+        (ArtefactKind::Review, "a repeated finding id", |value| {
+            value["findings"][1]["id"] = Value::from("F1");
+        }),
+        (
+            ArtefactKind::Address,
+            "a blank detail on disputed",
+            |value| {
+                value["responses"][2]["detail"] = Value::from("");
+            },
+        ),
+        (
+            ArtefactKind::Handoff,
+            "a blank verification criterion",
+            |value| {
+                value["verification"][0]["criterion"] = Value::from(" ");
+            },
+        ),
+    ];
+    for (kind, name, mutate) in mutations {
+        let (mut value, schema) = looped(kind);
+        mutate(&mut value);
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        assert!(
+            matches!(domain(kind, &value), Err(FrontmatterError::Data(_))),
             "{name}"
         );
     }
