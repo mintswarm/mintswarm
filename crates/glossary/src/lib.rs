@@ -7,7 +7,7 @@
 //! not an error, so every file's problems are reported in one run. It is a library linked by
 //! `mintswarm-glossary`, by `mintswarm-runner` and by `mintswarm-rules`.
 //!
-//! - [`changes`]: the changes a stage artefact's `## Glossary` section proposes.
+//! - [`changes`]: the changes file `tool glossary propose --changes` reads.
 
 pub mod changes;
 

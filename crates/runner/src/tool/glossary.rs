@@ -23,13 +23,14 @@
 //! and `remove`, the terms to delete. The file is edited entry by entry, so its comments and
 //! the other entries' text stay as they are, and a PR's diff shows only what changed.
 //!
-//! `--changes-from` takes the changes from an approved stage artefact instead (a design document
-//! or a plan): its `## Glossary` section, as `.mintswarm/stages/fragments/glossary.md` defines
-//! it, holds either the line `None.` or one fenced `yaml` block in the changes file's format. The
-//! section is read before anything else, token included: `None.`, an empty section or none at all
-//! prints that there is nothing to propose and exits 0, committing and pushing nothing; more than
-//! one block, or text that is neither, is a usage error naming the problem. The section's reader
-//! is `mintswarm_glossary::changes`, which `tool plan-decision` shares to list a plan's changes.
+//! `--changes-from` takes the changes from an approved stage artefact instead (an analysis, a
+//! design document or a plan): its frontmatter's `glossary` key, as
+//! `.mintswarm/stages/fragments/glossary.md` defines it, holds the changes in the changes file's
+//! format. The frontmatter is read through `mintswarm_rules::frontmatter::read`, which `tool
+//! plan-decision` shares to list a plan's changes, before anything else, token included. Empty
+//! `terms` and `remove` print that there is nothing to propose and exit 0, committing and pushing
+//! nothing. A frontmatter the reader refuses, a kind that carries no `glossary` key, and a
+//! document without the key, as a failed reply may be, are usage errors naming the problem.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -37,14 +38,15 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use mintswarm_domain::glossary::{self, Entry, FILE, Glossary, key};
+use mintswarm_domain::glossary::{self, Changes, Entry, FILE, Glossary, key};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::plane::Credential;
 use mintswarm_domain::tenets::Line;
 use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, Remote, RemoteHead, RepoPath, Vcs};
 use mintswarm_github::{Clock, ContentLimiter, GITHUB_API, PullWrites};
-use mintswarm_glossary::changes::{Changes, SECTION, parse_changes, section_changes};
+use mintswarm_glossary::changes::parse_changes;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
+use mintswarm_rules::frontmatter;
 
 use super::tracker;
 use crate::exec::git::{FileChange, GitStore};
@@ -343,21 +345,15 @@ fn propose(
     let from_artefact = match &request.changes {
         ChangesFrom::File(_) => None,
         ChangesFrom::Artefact(path) => {
-            let text =
-                std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-            match section_changes(&text).map_err(|e| format!("{path}: {e}"))? {
-                None => {
-                    let _ = writeln!(
-                        stdout,
-                        "{path}: `{SECTION}` proposes no changes, so there is nothing to propose"
-                    );
-                    return Ok(Verdict::Clean);
-                }
-                Some(yaml) => Some(parse_changes(
-                    &yaml,
-                    &format!("the `{SECTION}` block of {path}"),
-                )?),
+            let changes = artefact_changes(path)?;
+            if changes.is_empty() {
+                let _ = writeln!(
+                    stdout,
+                    "{path}: `glossary` proposes no changes, so there is nothing to propose"
+                );
+                return Ok(Verdict::Clean);
             }
+            Some(changes)
         }
     };
     let token = tracker::read_token(&|name| std::env::var_os(name))?;
@@ -476,6 +472,30 @@ fn propose(
     Ok(Verdict::Clean)
 }
 
+/// The glossary changes of the artefact at `path`, from its frontmatter's `glossary` key.
+fn artefact_changes(path: &str) -> Result<Changes, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let document = frontmatter::read(&text).map_err(|e| format!("{path}: {e}"))?;
+    let kind = document.frontmatter.header().artefact;
+    let carries = matches!(
+        document.frontmatter,
+        mintswarm_domain::KindFrontmatter::Analysis(_)
+            | mintswarm_domain::KindFrontmatter::Design(_)
+            | mintswarm_domain::KindFrontmatter::Plan(_)
+    );
+    if !carries {
+        return Err(format!(
+            "{path}: a {} carries no glossary key; only an analysis, a design or a plan does",
+            kind.as_str()
+        ));
+    }
+    document
+        .frontmatter
+        .glossary()
+        .cloned()
+        .ok_or_else(|| format!("{path}: the frontmatter has no glossary key"))
+}
+
 /// The commit identity: the checkout's configured `user.name` and `user.email`, which is the
 /// runner App's identity in a job's checkout.
 fn identity(top: &Path) -> Result<Identity, String> {
@@ -590,17 +610,25 @@ mod tests {
         assert!(text.contains("Source: https://github.com/acme/w/issues/7#issuecomment-1"));
     }
 
-    const PLAN: &str = "# Plan: x\n\nOne line.\n\n## Steps\n1. **Do** — files: none;\n";
+    /// A plan whose frontmatter holds `glossary`, or no `glossary` key when it is `None`.
+    fn plan(status: &str, glossary: Option<&str>) -> String {
+        let key = glossary.map_or(String::new(), |g| format!("glossary: {g}\n"));
+        format!(
+            "---\nstatus: {status}\nartefact: plan\nquestions: []\nreason: \"An input is missing.\"\n\
+             footprint: {{files: [a.md], estimated_lines: 1, production_lines: 1}}\n\
+             size: {{value: XS, reasons: [One line.]}}\n{key}---\n# Plan: x\n\nOne line.\n"
+        )
+    }
 
-    #[test]
-    fn changes_from_an_artefact_without_changes_exits_0_with_nothing_sent() {
+    /// `propose --changes-from` on `text`, written to a file, with every other argument given.
+    fn propose_from(text: &str) -> (Outcome, String, String) {
         let dir = tempfile::tempdir().expect("a directory");
-        let plan = dir.path().join("plan.md");
-        std::fs::write(&plan, format!("{PLAN}\n## Glossary\n\nNone.\n")).expect("written");
+        let path = dir.path().join("artefact.md");
+        std::fs::write(&path, text).expect("written");
         let argv: Vec<OsString> = [
             "propose",
             "--changes-from",
-            plan.to_str().expect("UTF-8"),
+            path.to_str().expect("UTF-8"),
             "--base",
             "abc",
             "--into",
@@ -616,15 +644,49 @@ mod tests {
         .map(OsString::from)
         .collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run(&argv, dir.path(), &mut out, &mut err),
-            Ok(Verdict::Clean)
-        );
-        assert!(String::from_utf8_lossy(&out).contains("nothing to propose"));
-        std::fs::write(&plan, format!("{PLAN}\n## Glossary\n\nProse.\n")).expect("written");
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert!(run(&argv, dir.path(), &mut out, &mut err).is_err());
-        assert!(String::from_utf8_lossy(&err).contains("neither"));
+        let outcome = run(&argv, dir.path(), &mut out, &mut err);
+        (
+            outcome,
+            String::from_utf8(out).expect("UTF-8"),
+            String::from_utf8(err).expect("UTF-8"),
+        )
+    }
+
+    #[test]
+    fn changes_from_an_artefact_without_changes_exits_0_with_nothing_sent() {
+        for glossary in ["{terms: [], remove: []}", "{}"] {
+            let (outcome, out, _) = propose_from(&plan("complete", Some(glossary)));
+            assert_eq!(outcome, Ok(Verdict::Clean), "{glossary}");
+            assert!(out.contains("nothing to propose"), "{out}");
+        }
+    }
+
+    #[test]
+    fn changes_from_an_artefact_read_its_frontmatter_first() {
+        for (text, says) in [
+            (
+                "# Plan: x\n\n## Glossary\n\nNone.\n".to_owned(),
+                "does not open with a --- line",
+            ),
+            (
+                plan("complete", Some("{terms: [{term: x}]}")),
+                "the frontmatter does not read",
+            ),
+            (plan("complete", None), "needs glossary"),
+            (plan("failed", None), "the frontmatter has no glossary key"),
+            (
+                "---\nstatus: complete\nartefact: decomposition\nreason: \"\"\n\
+                 children: [{key: a, kind: implementation, title: A}]\n---\n"
+                    .to_owned(),
+                "a decomposition carries no glossary key",
+            ),
+        ] {
+            let (outcome, _, err) = propose_from(&text);
+            assert!(outcome.is_err(), "{text}");
+            assert!(err.starts_with("glossary: "), "{err}");
+            assert!(err.contains(says), "{says}: {err}");
+            assert!(!err.contains("MSW_TOKEN"), "{err}");
+        }
     }
 
     #[test]
