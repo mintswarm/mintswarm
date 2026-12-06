@@ -2,8 +2,9 @@
 """The pre-commit hook: format the staged files before git commits them.
 
 Install it with `git config core.hooksPath .mintswarm/dogfood/hooks`. It runs
-`mintswarm-runner tool commit --hook` through .mintswarm/dogfood/runner-at-base.sh,
-found from its own resolved location, so the tool is the one built at the
+`mintswarm-runner tool commit --worktree . --hook` through
+.mintswarm/dogfood/runner-at-base.sh, found from its own resolved location, in
+the directory git runs it in, the commit's worktree, so the tool is the one built at the
 merge base with the work branch, never at HEAD. The tool refuses partially
 staged and unmerged paths, runs the formatters of `pipeline.gates.format`
 whose paths match a staged path, re-stages the staged paths and puts back any
@@ -18,4 +19,4 @@ from pathlib import Path
 HELPER = Path(__file__).resolve().parent.parent / "runner-at-base.sh"
 
 if __name__ == "__main__":
-    os.execvp("bash", ["bash", str(HELPER), "commit", "--hook"])
+    os.execvp("bash", ["bash", str(HELPER), "commit", "--worktree", ".", "--hook"])
