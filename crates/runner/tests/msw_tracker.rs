@@ -897,9 +897,9 @@ fn the_view_entry_decompresses_to_the_stdout() {
 
 // --- criterion 6: under the runner --------------------------------------------------------------
 
-#[test]
-fn the_tracker_client_on_path_is_answered_and_logged() {
-    let world = World::with(&fixture());
+/// An attempt's tool directory serving `world`'s corpus to `log`, and the directory of its
+/// store.
+fn tool_dir(world: &World, log: TrackerLog, attempt: &str) -> (ToolDir, TempDir) {
     let state = TempDir::new().unwrap();
     let path = store_path(state.path(), &RepoKey::new("repo").unwrap());
     let probe = ProbeResult {
@@ -909,10 +909,8 @@ fn the_tracker_client_on_path_is_answered_and_logged() {
     };
     let store = GitStore::create(&path, &probe).unwrap();
     let missing = RevId("0".repeat(40));
-    let log = TrackerLog::new(world.worktree.path(), "plan", 2, clock);
-    let attempt = format!("tracker{}", std::process::id());
     let tools = ToolDir::create(
-        &attempt,
+        attempt,
         Path::new(CLIENT).parent().unwrap(),
         Arc::new(store),
         missing.clone(),
@@ -924,16 +922,28 @@ fn the_tracker_client_on_path_is_answered_and_logged() {
         Arc::new(log) as Arc<dyn RequestSink>,
     )
     .unwrap();
+    (tools, state)
+}
+
+/// `msw-tracker args`, found on a `PATH` of only the tool directory, run from elsewhere.
+fn run_client(tools: &ToolDir, args: &[&str]) -> std::process::Output {
     let elsewhere = TempDir::new().unwrap();
-    let run = |args: &[&str]| {
-        Command::new("msw-tracker")
-            .env_clear()
-            .env("PATH", tools.path())
-            .current_dir(elsewhere.path())
-            .args(args)
-            .output()
-            .expect("msw-tracker runs from PATH")
-    };
+    Command::new("msw-tracker")
+        .env_clear()
+        .env("PATH", tools.path())
+        .current_dir(elsewhere.path())
+        .args(args)
+        .output()
+        .expect("msw-tracker runs from PATH")
+}
+
+#[test]
+fn the_tracker_client_on_path_is_answered_and_logged() {
+    let world = World::with(&fixture());
+    let log = TrackerLog::new(world.worktree.path(), "plan", 2, clock);
+    let attempt = format!("tracker{}", std::process::id());
+    let (tools, _state) = tool_dir(&world, log, &attempt);
+    let run = |args: &[&str]| run_client(&tools, args);
     let search = run(&["search", "apples"]);
     assert_eq!(String::from_utf8_lossy(&search.stderr), "");
     assert_eq!(search.status.code(), Some(0));
@@ -954,5 +964,25 @@ fn the_tracker_client_on_path_is_answered_and_logged() {
     }
     assert_eq!(served(&lines[2]), view.stdout);
     assert_eq!(lines[3]["exit"], 3);
+    tools.close().unwrap();
+}
+
+#[test]
+fn under_the_runner_an_unwritten_log_withholds_the_output() {
+    let world = World::with(&fixture());
+    // a file where the records directory goes: no line can be appended
+    let records = world.worktree.path().join(".mintswarm/job/records");
+    fs::write(&records, "").unwrap();
+    let log = TrackerLog::new(world.worktree.path(), "plan", 2, clock);
+    let attempt = format!("unlogged{}", std::process::id());
+    let (tools, _state) = tool_dir(&world, log, &attempt);
+    for args in [&["view", "1"][..], &["search", "apples"]] {
+        let ran = run_client(&tools, args);
+        assert_eq!(ran.status.code(), Some(5), "{args:?}");
+        assert!(ran.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8(ran.stderr).unwrap();
+        assert!(stderr.starts_with("msw-tracker: "), "{stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
     tools.close().unwrap();
 }

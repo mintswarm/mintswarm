@@ -5,13 +5,14 @@
 //! The keys, in this order: `v` (1), `at` (`YYYY-MM-DDTHH:MM:SSZ`), `stage`, `round`, `attempt`
 //! (omitted outside an attempt), `argv` (the arguments after `msw-tracker`, lossily UTF-8),
 //! `exit`, `corpus` (`{source, seq}`, or null when the corpus was not opened), `rows` (tracker,
-//! number, type, state, `first_seq`, score, null for a view, and title) and, on every `view`
-//! call, `served`: the exact stdout, gzip-compressed with a default header (mtime 0) and
-//! base64-encoded with the standard alphabet and padding.
+//! number, type, state, `first_seq`, score, null for a view, and title) and, on every call that
+//! parses as a `view`, `served`: the exact stdout, gzip-compressed with a default header (mtime
+//! 0) and base64-encoded with the standard alphabet and padding.
 //!
 //! Under the runner, [`TrackerLog`] is the [`RequestSink`] of the attempt's tool directory and
-//! writes each tracker request with the attempt's id; a write that fails there is logged through
-//! `tracing`, since the reply is already decided.
+//! writes each tracker request with the attempt's id, before the reply is written. A write that
+//! fails there turns the reply into exit 5 with an empty stdout and one `msw-tracker:` line, as
+//! in the CLI, so a stage never sees output the log does not hold.
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -86,6 +87,14 @@ impl TrackerLog {
         &self.path
     }
 
+    /// The message of a failed append: the log's path and `error`.
+    pub fn unwritten(&self, error: &io::Error) -> String {
+        format!(
+            "cannot write the served-results log {}: {error}",
+            self.path.display()
+        )
+    }
+
     /// Append the line of `call`, made with `argv` in `attempt`.
     pub fn append(&self, attempt: Option<&str>, argv: &[Vec<u8>], call: &Call) -> io::Result<()> {
         self.append_parts(attempt, argv, call.exit, &call.facts, &call.stdout)
@@ -138,24 +147,23 @@ impl TrackerLog {
 }
 
 impl RequestSink for TrackerLog {
-    fn record(&self, request: &RequestRecord) {
+    fn record(&self, request: &RequestRecord) -> Result<(), String> {
         if request.tool != Tool::Tracker {
-            return;
+            return Ok(());
         }
         let facts = request.tracker.clone().unwrap_or_default();
         let stdout = request.stdout.as_deref().unwrap_or_default();
-        if let Err(error) = self.append_parts(
+        self.append_parts(
             Some(&request.attempt),
             &request.argv,
             request.exit,
             &facts,
             stdout,
-        ) {
-            tracing::warn!(
-                error = %error,
-                path = %self.path.display(),
-                "the served-results log was not written"
-            );
-        }
+        )
+        .map_err(|error| {
+            let message = self.unwritten(&error);
+            tracing::warn!(error = %message, "the served-results log was not written");
+            message
+        })
     }
 }

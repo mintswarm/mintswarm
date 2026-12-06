@@ -22,12 +22,12 @@
 //! It then builds each item's documents with the domain model and compares them with the corpus:
 //! an item record (fields, trust and edges) that differs gives an `Item` change, and a document
 //! that is missing, deleted, or differs in its text hash or its chunk hashes gives an `Upsert`, a
-//! comment's with its author's login and its `created_at`. A
-//! listed comment whose live document is no longer admitted gives a `Tombstone`. A stored child
-//! that a parent read in the pass no longer lists, or a child it newly lists, gets an `Item`
-//! change from its stored record. The changes go by item number, each item's `Item` change first,
-//! then its item document, then its comments by id, numbered from `meta.seq + 1`. The next
-//! cursor is the item listing's `Date`, never the local clock.
+//! comment's with its author's login and its `created_at`. A listed comment whose live document is
+//! no longer admitted gives a `Tombstone`. A stored child that a parent read in the pass no longer
+//! lists, or a child it newly lists, gets an `Item` change from its stored record. The changes go
+//! by item number, each item's `Item` change first, then its item document, then its comments by
+//! id, numbered from `meta.seq + 1`. The next cursor is the item listing's `Date`, never the local
+//! clock.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

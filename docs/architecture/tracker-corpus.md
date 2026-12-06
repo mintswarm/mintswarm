@@ -228,13 +228,13 @@ Every call is appended to `.mintswarm/job/records/tracker-<stage>-r<round>.jsonl
 - `exit`;
 - `corpus`: `{source, seq}`, `meta.source` and `meta.seq` in the call's snapshot, or null when the corpus was not opened;
 - `rows`: each row served, with `tracker`, `number`, `type`, `state`, `first_seq`, `score` (null for a view) and `title`;
-- `served`, on every `view` call: the exact stdout, gzip-compressed (`flate2`, default header, mtime 0) and base64-encoded with the standard alphabet and padding, so it decompresses to the bytes printed, the cut note included.
+- `served`, on every call that parses as a `view`: the exact stdout, gzip-compressed (`flate2`, default header, mtime 0) and base64-encoded with the standard alphabet and padding, so it decompresses to the bytes printed, the cut note included.
 
 The CLI appends the line before it writes any output, and a call whose line cannot be written exits 5 and prints nothing else. A CLI call that finds no readable `corpus.json` has no stage or round to name the file, so it is not logged; it exits 4, or 2 for a usage error.
 
 ### Serving
 
-- **Under the runner:** the attempt's tool directory (`exec/tools.rs`) holds both clients of `CLIENTS`, `msw-vcs` and `msw-tracker`, copied from the directory of the runner's binaries, and one server thread answers both on its socket. A request frame's first element names the tool (`wire::Tool`). A tracker request runs `msw_tracker::call` over the `TrackerJob`'s corpus directory, and the server passes its `RequestRecord`, with the call's facts and, for a view, its stdout, to the `RequestSink`. `TrackerLog` is the sink that writes the log, with the attempt; a write that fails there is logged through `tracing`, since the reply is already decided.
+- **Under the runner:** the attempt's tool directory (`exec/tools.rs`) holds both clients of `CLIENTS`, `msw-vcs` and `msw-tracker`, copied from the directory of the runner's binaries, and one server thread answers both on its socket. A request frame's first element names the tool (`wire::Tool`). A tracker request runs `msw_tracker::call` over the `TrackerJob`'s corpus directory, and the server passes its `RequestRecord`, with the call's facts and, for a view, its stdout, to the `RequestSink`. The sink records the request before its reply is written. `TrackerLog` is the sink that writes the log, with the attempt; a write that fails there turns the reply into exit 5 with an empty stdout and one `msw-tracker:` line, as in the CLI, so a stage never sees output the log does not hold.
 - **Under the dogfood session:** the shim `.mintswarm/dogfood/msw-tracker` walks up from the working directory to the first `.mintswarm/job/corpus.json`, takes the binary's path from its `runner` value and execs `<runner> tool msw-tracker` with the arguments as given. `mintswarm-runner tool msw-tracker` walks up the same way and reads `corpus_dir`, `stage` and `round` from the file, so it serves whichever corpus directory the seed was given. A missing file, an unreadable `runner` value or a runner that is not executable is exit 4 from the shim.
 
 ## Planned

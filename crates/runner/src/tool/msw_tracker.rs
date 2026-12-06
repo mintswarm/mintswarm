@@ -82,6 +82,12 @@ impl Fail {
         Fail::new(4, message)
     }
 
+    /// Exit 5: the call's served-results log line, `message` says why, was not written, so its
+    /// output is withheld.
+    pub fn unrecorded(message: &str) -> Fail {
+        Fail::new(5, message)
+    }
+
     /// The whole line written to stderr: `msw-tracker: <message>` and a newline.
     pub fn line(&self) -> Vec<u8> {
         format!("msw-tracker: {}\n", self.message).into_bytes()
@@ -500,13 +506,7 @@ pub fn run(
     let call = call(&argv, &job.corpus_dir, &mut embedder);
     let log = TrackerLog::new(&job.top, &job.stage, job.round, context.clock);
     if let Err(error) = log.append(None, &argv, &call) {
-        let fail = Fail::new(
-            5,
-            format!(
-                "cannot write the served-results log {}: {error}",
-                log.path().display()
-            ),
-        );
+        let fail = Fail::unrecorded(&log.unwritten(&error));
         let _ = stderr.write_all(&fail.line());
         return fail.exit;
     }

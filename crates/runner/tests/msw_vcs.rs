@@ -338,7 +338,9 @@ fn a_missing_or_invalid_job_input_exits_4() {
 struct Discard;
 
 impl RequestSink for Discard {
-    fn record(&self, _request: &RequestRecord) {}
+    fn record(&self, _request: &RequestRecord) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[test]

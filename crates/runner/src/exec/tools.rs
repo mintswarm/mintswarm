@@ -9,10 +9,15 @@
 //! `mintswarm-runner tool msw-vcs` ([`crate::tool::msw_vcs`]) over the job's base and head; an
 //! `msw-tracker` request runs [`crate::tool::msw_tracker::call`] over the corpus of the
 //! [`TrackerJob`], with one embedder opened on the first search and kept for the attempt. Every
-//! request goes to a [`RequestSink`], a tracker request with the facts its served-results log
-//! line needs; [`crate::tool::msw_tracker::log::TrackerLog`] is the sink that writes that log. [`ToolDir`] holds an exclusive `flock` on the directory while it lives and
-//! removes the directory when it is closed or dropped; [`sweep`] removes those whose lock no
-//! process holds, the ones a killed runner left behind.
+//! request goes to a [`RequestSink`] before its reply is written, a tracker request with the
+//! facts its served-results log line needs; [`crate::tool::msw_tracker::log::TrackerLog`] is the
+//! sink that writes that log. A tracker request the sink fails to record is answered with exit 5,
+//! an empty stdout and one `msw-tracker:` line, so a stage never sees results no record holds; a
+//! failed `msw-vcs` record is traced and its reply stands.
+//!
+//! [`ToolDir`] holds an exclusive `flock` on the directory while it lives and removes the
+//! directory when it is closed or dropped; [`sweep`] removes those whose lock no process holds,
+//! the ones a killed runner left behind.
 
 #[cfg(test)]
 mod tests;
@@ -90,21 +95,23 @@ pub struct RequestRecord {
     pub stdout: Option<Vec<u8>>,
 }
 
-/// Opens the embedder of a corpus directory, or says why it cannot.
-pub type OpenEmbedder = dyn Fn(&Path) -> Result<Box<dyn Embedder>, String> + Send + Sync;
+/// Opens the embedder of a corpus directory, or says why it cannot; shared with the server
+/// thread.
+pub type SharedOpenEmbedder = dyn Fn(&Path) -> Result<Box<dyn Embedder>, String> + Send + Sync;
 
 /// The corpus an attempt's `msw-tracker` serves.
 pub struct TrackerJob {
     /// The corpus directory: the runner directory, or the session's corpus directory.
     pub corpus_dir: PathBuf,
     /// Opens its embedder: `corpus::embed::model_dir::open` in the runner.
-    pub embedder: Box<OpenEmbedder>,
+    pub embedder: Box<SharedOpenEmbedder>,
 }
 
 /// Where the server passes every request, refused and failed ones included.
 pub trait RequestSink: Send + Sync {
-    /// Record one answered request.
-    fn record(&self, request: &RequestRecord);
+    /// Record one answered request, before its reply is written. An error says why the record
+    /// was not kept; the server then refuses a tracker request's reply.
+    fn record(&self, request: &RequestRecord) -> Result<(), String>;
 }
 
 /// What went wrong with a tool directory.
@@ -392,7 +399,7 @@ fn serve<V>(
         let Ok((tool, argv)) = wire::read_request(&mut stream) else {
             continue;
         };
-        let (reply, facts) = match tool {
+        let (mut reply, facts) = match tool {
             Tool::Vcs => (answer(&argv, shared, vcs), None),
             Tool::Tracker => {
                 let call = msw_tracker::call(&argv, &tracker.corpus_dir, &mut embedder);
@@ -408,7 +415,7 @@ fn serve<V>(
             .as_ref()
             .filter(|facts| facts.view)
             .map(|_| reply.stdout.clone());
-        sink.record(&RequestRecord {
+        let recorded = sink.record(&RequestRecord {
             attempt: shared.attempt.clone(),
             tool,
             argv,
@@ -416,6 +423,22 @@ fn serve<V>(
             tracker: facts,
             stdout,
         });
+        if let Err(error) = recorded {
+            match tool {
+                // A stage never sees tracker results that no record holds.
+                Tool::Tracker => {
+                    let fail = msw_tracker::Fail::unrecorded(&error);
+                    reply = Reply {
+                        exit: fail.exit,
+                        stdout: Vec::new(),
+                        stderr: fail.line(),
+                    };
+                }
+                Tool::Vcs => {
+                    tracing::warn!(error = %error, "an msw-vcs request was not recorded");
+                }
+            }
+        }
         let _ = wire::write_reply(&mut stream, &reply);
     }
 }

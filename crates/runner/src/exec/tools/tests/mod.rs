@@ -145,8 +145,18 @@ fn unique(name: &str) -> String {
 struct Memory(Mutex<Vec<RequestRecord>>);
 
 impl RequestSink for Memory {
-    fn record(&self, request: &RequestRecord) {
+    fn record(&self, request: &RequestRecord) -> Result<(), String> {
         self.0.lock().unwrap().push(request.clone());
+        Ok(())
+    }
+}
+
+/// A sink that keeps nothing: every record fails.
+struct Failing;
+
+impl RequestSink for Failing {
+    fn record(&self, _request: &RequestRecord) -> Result<(), String> {
+        Err("the disk is full\nand more".to_owned())
     }
 }
 
@@ -444,6 +454,24 @@ fn a_tracker_request_is_answered_and_reaches_the_sink() {
     assert!(!usage.view);
     assert_eq!(records[1].stdout, None);
     assert_eq!(records[2].tracker, None);
+}
+
+#[test]
+fn a_tracker_request_the_sink_fails_to_record_is_refused() {
+    let job = Job::new();
+    let tools = job.tools("unrecorded", Arc::new(Failing));
+    for args in [&["view", "7"][..], &["search"]] {
+        let reply = call_tool(&tools, Tool::Tracker, args);
+        assert_eq!(reply.exit, 5, "{args:?}");
+        assert!(reply.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8(reply.stderr).unwrap();
+        assert!(stderr.starts_with("msw-tracker: "), "{stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
+    // an msw-vcs reply stands
+    let log = call(&tools, &["log"]);
+    assert_eq!(log.exit, 0);
+    assert!(!log.stdout.is_empty());
 }
 
 #[test]
