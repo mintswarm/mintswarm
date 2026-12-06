@@ -18,8 +18,8 @@ use mintswarm_proto::watch::v1::watch_event::Body;
 use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
 use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
 use mintswarm_proto::watch::v1::{
-    GapReason, GetServerInfoRequest, GitHubWebhook, ListWatchEventsRequest,
-    ListWatchEventsResponse, Mark, MarkKind, StartAt, SubscribeRequest, SubscribeResponse,
+    Forwarding, GapReason, GetServerInfoRequest, GitHubWebhook, ListWatchEventsRequest,
+    ListWatchEventsResponse, Mark, MarkKind, StartAt, SubscribeRequest, SubscribeResponse, Verdict,
     WatchEvent, WatchFilter, subscribe_request, subscribe_response,
 };
 use tokio::sync::{mpsc, watch};
@@ -488,20 +488,138 @@ async fn empty_kinds_is_invalid_argument() {
     assert_eq!(status.code(), Code::InvalidArgument);
 }
 
-#[tokio::test]
-async fn missing_filter_is_invalid_argument() {
-    let store = Arc::new(MemoryWatchLog::new());
-    let mut client = client(WatchService::new(store, retention(), no_head())).await;
-    let request = ListWatchEventsRequest {
+/// The kinds `GetServerInfo` reports.
+async fn reported_kinds(client: &mut WatchServiceClient<Channel>) -> Vec<String> {
+    client
+        .get_server_info(GetServerInfoRequest {})
+        .await
+        .expect("get_server_info")
+        .into_inner()
+        .kinds
+}
+
+/// Appends one event of each of `kinds`, then a `plane.job` event, which `kinds` must not
+/// hold; returns the ids of the events of `kinds`, in order.
+async fn append_feed_and_other<S: WatchLog>(store: &S, kinds: &[String]) -> Vec<Uuid> {
+    assert!(!kinds.iter().any(|kind| kind == "plane.job"));
+    let mut ids = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        let event = WatchEvent {
+            kind: kind.clone(),
+            summary: kind.clone(),
+            ..WatchEvent::default()
+        };
+        ids.push(append(store, event).await);
+    }
+    append(store, plane_event()).await;
+    ids
+}
+
+/// The ids of every page of a filterless `ListWatchEvents`, one event a page, following
+/// `next_cursor` until a page comes back empty.
+async fn list_feed(client: &mut WatchServiceClient<Channel>) -> Vec<Uuid> {
+    let mut all = Vec::new();
+    let mut after = String::new();
+    loop {
+        let request = ListWatchEventsRequest {
+            filter: None,
+            ..list(&after, 1)
+        };
+        let page = list_ok(client, request).await;
+        if page.events.is_empty() {
+            return all;
+        }
+        all.extend(ids(&page));
+        after = page.next_cursor;
+    }
+}
+
+/// The ids a filterless stream started at the oldest event sends before `CAUGHT_UP`.
+async fn subscribe_feed(client: &mut WatchServiceClient<Channel>) -> Vec<Uuid> {
+    let request = SubscribeRequest {
         filter: None,
+        ..starting(StartAt::Oldest)
+    };
+    let mut stream = subscribe_ok(client, request).await;
+    let mut all = Vec::new();
+    loop {
+        match next(&mut stream).await {
+            subscribe_response::Message::Event(event) => {
+                all.push(Uuid::parse_str(&event.id).expect("a UUID id"));
+            }
+            message => {
+                mark_of(MarkKind::CaughtUp, message);
+                return all;
+            }
+        }
+    }
+}
+
+/// A webhook whose forwarding verdict is `verdict`, with the opt-in `opt_in`.
+fn webhook_with(verdict: Verdict, opt_in: &str) -> WatchEvent {
+    WatchEvent {
+        forwarding: Some(Forwarding {
+            verdict: verdict.into(),
+            rule: "rule".to_owned(),
+            opt_in: opt_in.to_owned(),
+        }),
+        ..webhook()
+    }
+}
+
+#[tokio::test]
+async fn list_without_filter_pages_through_the_feed() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let mut client = client(WatchService::new(
+        Arc::clone(&store),
+        retention(),
+        no_head(),
+    ))
+    .await;
+    let kinds = reported_kinds(&mut client).await;
+    let feed = append_feed_and_other(&*store, &kinds).await;
+
+    assert_eq!(list_feed(&mut client).await, feed);
+}
+
+#[tokio::test]
+async fn subscribe_without_filter_streams_the_feed() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let mut info = client(WatchService::new(
+        Arc::clone(&store),
+        retention(),
+        no_head(),
+    ))
+    .await;
+    let kinds = reported_kinds(&mut info).await;
+    let feed = append_feed_and_other(&*store, &kinds).await;
+    let (mut client, _head) = subscribed(&store).await;
+
+    assert_eq!(subscribe_feed(&mut client).await, feed);
+}
+
+#[tokio::test]
+async fn feed_never_carries_dropped_or_opt_in_events() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let dropped = append(&*store, webhook_with(Verdict::Drop, "")).await;
+    let opt_in = append(&*store, webhook_with(Verdict::OptIn, "bots")).await;
+    let passed = append(&*store, webhook_with(Verdict::Pass, "")).await;
+    let unset = append(&*store, webhook()).await;
+    let (mut client, _head) = subscribed(&store).await;
+
+    assert_eq!(list_feed(&mut client).await, [passed, unset]);
+    assert_eq!(subscribe_feed(&mut client).await, [passed, unset]);
+
+    let everything = ListWatchEventsRequest {
+        filter: Some(WatchFilter {
+            include_dropped: true,
+            include_opt_in: vec!["bots".to_owned()],
+            ..webhooks()
+        }),
         ..list("", 0)
     };
-
-    let status = client
-        .list_watch_events(request)
-        .await
-        .expect_err("refused");
-    assert_eq!(status.code(), Code::InvalidArgument);
+    let page = list_ok(&mut client, everything).await;
+    assert_eq!(ids(&page), [dropped, opt_in, passed, unset]);
 }
 
 #[tokio::test]

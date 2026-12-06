@@ -13,7 +13,7 @@ use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
 use mintswarm_proto::watch::v1::{
     self, GapReason, GetServerInfoRequest, GetServerInfoResponse, ListWatchEventsRequest,
     ListWatchEventsResponse, Mark, MarkKind, StartAt, SubscribeRequest, SubscribeResponse,
-    WatchEvent, subscribe_request,
+    WatchEvent, WatchFilter, subscribe_request,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -44,8 +44,12 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 pub const GRPC_KEEPALIVE: Duration = Duration::from_secs(20);
 
 /// The protocol's minor version within `v1`, raised by each minor change: a kind, field, enum
-/// value, attribute, party role or mark kind added (watch.proto, the minor-version rule).
-pub const PROTOCOL_MINOR: u32 = 1;
+/// value, attribute, party role or mark kind added, or a new meaning given to an absent message
+/// or value (watch.proto, the minor-version rule).
+pub const PROTOCOL_MINOR: u32 = 2;
+
+/// The kinds the plane produces: `GetServerInfo` reports them, and the watch feed carries them.
+const PRODUCED_KINDS: &[&str] = &[WEBHOOK_KIND];
 
 /// The watch service's RPCs, `Subscribe`, `ListWatchEvents` and `GetServerInfo`, over the store
 /// `S` with the retention bounds it reports. At most [`SUBSCRIBE_STREAMS_MAX`] `Subscribe`
@@ -122,6 +126,15 @@ pub(super) fn gap_mark(gap: Gap) -> Mark {
     }
 }
 
+/// The filter a request reads with: the watch feed for an absent `filter`, and a present one
+/// validated as the client sent it.
+fn requested_filter(filter: Option<WatchFilter>) -> Result<Filter, Status> {
+    match filter {
+        None => Ok(Filter::feed(PRODUCED_KINDS)),
+        Some(filter) => Ok(Filter::new(filter)?),
+    }
+}
+
 /// The page size `limit` asks for: the default for zero, and at most [`LIST_LIMIT_MAX`].
 fn page_size(limit: u32) -> usize {
     let limit = if limit == 0 {
@@ -142,7 +155,7 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
         let oldest = oldest.map(|cursor| cursor.to_string()).unwrap_or_default();
         Ok(Response::new(GetServerInfoResponse {
             store_epoch: self.store.epoch().to_string(),
-            kinds: vec![WEBHOOK_KIND.to_owned()],
+            kinds: PRODUCED_KINDS.iter().map(|k| (*k).to_owned()).collect(),
             retention: Some(self.retention.to_proto(oldest)),
             protocol_minor: PROTOCOL_MINOR,
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -156,7 +169,7 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let request = request.into_inner();
-        let filter = Filter::new(request.filter.unwrap_or_default())?;
+        let filter = requested_filter(request.filter)?;
         // An empty `after` and an unknown `start_at` read as unset, which is `START_AT_NOW`.
         let start = match request.start {
             Some(subscribe_request::Start::After(after)) if !after.is_empty() => {
@@ -195,7 +208,7 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
         request: Request<ListWatchEventsRequest>,
     ) -> Result<Response<ListWatchEventsResponse>, Status> {
         let request = request.into_inner();
-        let filter = Filter::new(request.filter.unwrap_or_default())?;
+        let filter = requested_filter(request.filter)?;
         let after = if request.after.is_empty() {
             None
         } else {
