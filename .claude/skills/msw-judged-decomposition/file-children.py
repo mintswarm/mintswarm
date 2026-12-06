@@ -13,8 +13,11 @@ blocks shifted up two levels (`####` to `##`). Before each child it runs
 created with the `mintswarm` label and one `component:<name>` label per component, its issue
 type set by name from `tracker.kinds.<kind>.issue_type` in `.mintswarm/config.yaml` at BASE,
 added as a sub-issue of its parent, and recorded in MAP_JSON (key to number), so a rerun files
-only the children still missing. Then the blocked-by dependencies are added: each child is
-blocked by the siblings its `depends_on` names and by the issues its `external_waits` number.
+only the children still missing. A child whose `existing` names an issue is not filed: it gets
+no check-parent and no sub-issue link, and its number is recorded in MAP_JSON under its key, so
+its blocked-by links, its own and those of the siblings that name it, are made on that issue.
+Then the blocked-by dependencies are added: each child is blocked by the siblings its
+`depends_on` names and by the issues its `external_waits` number.
 Every GitHub call
 goes through bot-gh.sh, and every script runs from the checkout this file sits in.
 
@@ -197,6 +200,11 @@ def file_all(children, bodies, numbers, types, parent, mapfile, link, approval, 
     for child in children:
         key = child["key"]
         if key in numbers:
+            continue
+        if child.get("existing"):
+            numbers[key] = str(child["existing"])
+            Path(mapfile).write_text(json.dumps(numbers))
+            print(key, child["existing"], flush=True)
             continue
         check = [sys.executable, "-I", str(GITHUB / "reclassify.py"), "check-parent", parent, "--base", base]
         if subprocess.run(check, cwd=ROOT).returncode != 0:

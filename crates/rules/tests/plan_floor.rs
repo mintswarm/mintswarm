@@ -519,3 +519,174 @@ fn the_source_path_is_recorded_and_protected() {
         Vec::<String>::new()
     );
 }
+
+/// A plan frontmatter with `questions`, each `(kind, question)`, and the `related` lines given.
+fn plan_frontmatter(questions: &[(&str, &str)], related: &str) -> String {
+    let status = if questions.iter().all(|(kind, _)| *kind == "assumption") {
+        "complete"
+    } else {
+        "needs_input"
+    };
+    let mut lines = vec![
+        "---".to_owned(),
+        format!("status: {status}"),
+        "artefact: plan".to_owned(),
+    ];
+    lines.push(
+        if questions.is_empty() {
+            "questions: []"
+        } else {
+            "questions:"
+        }
+        .to_owned(),
+    );
+    for (i, (kind, question)) in questions.iter().enumerate() {
+        lines.push(format!("  - id: q{}", i + 1));
+        lines.push(format!("    kind: {kind}"));
+        lines.push(format!("    question: {question:?}"));
+        lines.push("    why: A generated case.".to_owned());
+        lines.push("    shape: yes_no".to_owned());
+        if *kind != "must_decide" {
+            lines.push("    recommendation: {choice: [yes], reason: A generated case.}".to_owned());
+        }
+    }
+    lines.push("reason: \"\"".to_owned());
+    lines.push(related.to_owned());
+    lines.push("---".to_owned());
+    format!("{}\n", lines.join("\n"))
+}
+
+/// `bundle` with its plan's frontmatter replaced by `frontmatter`, which, when it closes, takes
+/// the `footprint` and `size` lines of the plan's own, and its plan record replaced by `record`.
+fn fronted(bundle: &Bundle, frontmatter: &str, record: Option<&str>) -> Bundle {
+    let text = std::str::from_utf8(&bundle.plan.bytes).expect("a UTF-8 plan");
+    let (head, body) = text
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .expect("a plan with a frontmatter");
+    let carried: String = head
+        .lines()
+        .filter(|line| line.starts_with("footprint:") || line.starts_with("size:"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let frontmatter = match frontmatter.strip_suffix("---\n") {
+        Some(open) => format!("{open}{carried}---\n"),
+        None => frontmatter.to_owned(),
+    };
+    let plan = format!("{frontmatter}{body}");
+    Bundle {
+        plan: Item::new(&bundle.plan.path, plan.into_bytes()),
+        plan_record: record.map(|record| {
+            let path = bundle.plan.path.replace(".md", ".result.json");
+            Item::new(path, record.as_bytes().to_vec())
+        }),
+        ..bundle.clone()
+    }
+}
+
+/// A result record holding one `must_decide` question.
+fn must_decide_record(question: &str) -> String {
+    serde_json::json!({
+        "status": "needs_input",
+        "artefact": "plan",
+        "questions": [{"id": "q1", "kind": "must_decide", "question": question}],
+    })
+    .to_string()
+}
+
+const RECORD: &str = "{\"questions\": []}";
+
+#[test]
+fn a_duplicate_row_without_its_question_is_a_blocking_questions_reason() {
+    let runs = runs();
+    let clean = runs
+        .iter()
+        .find(|run| run.exit == 0 && run.bundle.components == ["docs"])
+        .expect("a captured clean docs run");
+    let duplicate =
+        "related:\n  - {item: \"#12\", relation: duplicate, evidence: Both ask for it.}";
+    let unnamed = "plan: duplicate #12: no must_decide question names it";
+    for record in [None, Some(RECORD)] {
+        assert_eq!(
+            reasons(
+                &fronted(&clean.bundle, &plan_frontmatter(&[], duplicate), record),
+                "blocking-questions"
+            ),
+            [unnamed],
+            "record {record:?}"
+        );
+        assert_eq!(
+            reasons(
+                &fronted(
+                    &clean.bundle,
+                    &plan_frontmatter(&[("assumption", "Is #12 the same change?")], duplicate),
+                    record
+                ),
+                "blocking-questions"
+            ),
+            [unnamed],
+            "an assumption names it, record {record:?}"
+        );
+    }
+    assert_eq!(
+        reasons(
+            &fronted(
+                &clean.bundle,
+                &plan_frontmatter(&[("must_decide", "Is #123 the same change?")], duplicate),
+                None
+            ),
+            "blocking-questions"
+        ),
+        [
+            "plan: blocking question (must_decide): Is #123 the same change?",
+            unnamed
+        ]
+    );
+    let contradicts =
+        "related:\n  - {item: \"#12\", relation: contradicts, evidence: It undoes it.}";
+    assert_eq!(
+        reasons(
+            &fronted(
+                &clean.bundle,
+                &plan_frontmatter(&[], contradicts),
+                Some(&must_decide_record("Does this replace (#12)?"))
+            ),
+            "blocking-questions"
+        ),
+        ["plan: blocking question (must_decide): Does this replace (#12)?"]
+    );
+    assert_eq!(
+        reasons(
+            &fronted(&clean.bundle, "---\nstatus: complete\n", Some(RECORD)),
+            "blocking-questions"
+        ),
+        Vec::<String>::new(),
+        "the footprint rule says the frontmatter is not usable"
+    );
+}
+
+#[test]
+fn an_empty_related_list_changes_nothing() {
+    let runs = runs();
+    let clean = runs
+        .iter()
+        .find(|run| run.exit == 0 && run.bundle.components == ["docs"])
+        .expect("a captured clean docs run");
+    let base = plan_floor::floor(&clean.bundle).expect("a usable bundle");
+    for related in [
+        "related: []",
+        "related: null",
+        "related:\n  - {item: \"#3\", relation: overlaps, evidence: E.}\n  - {item: \"#4\", relation: depends_on, evidence: E.}\n  - {item: \"#5\", relation: blocks, evidence: E.}\n  - {item: \"#6\", relation: supersedes, evidence: E.}",
+    ] {
+        for record in [None, Some(RECORD)] {
+            let floor = plan_floor::floor(&fronted(
+                &clean.bundle,
+                &plan_frontmatter(&[], related),
+                record,
+            ))
+            .expect("a usable bundle");
+            assert_eq!(floor.outcome(), base.outcome(), "{related}");
+            assert_eq!(floor.record().rules, base.record().rules, "{related}");
+        }
+    }
+}

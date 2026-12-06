@@ -6,8 +6,9 @@
 Dogfooding stand-in for the control plane's decomposition floor, with the
 same rules, reasons and order as `mintswarm-runner tool decomposition-floor`.
 The children are read from the decomposition's frontmatter with
-`tool frontmatter show`, and each child's body is its `### <key>` section
-under `## Children`. It checks structure only:
+`tool frontmatter show`, once, and each child's body is its `### <key>`
+section under `## Children`. It checks structure, and the related list
+against the questions:
 
 - children-block: the frontmatter reads as a decomposition's, and its
   `children` list is not empty;
@@ -26,7 +27,12 @@ under `## Children`. It checks structure only:
   and Acceptance criteria in that order, and `#### Acceptance criteria`
   holds a numbered item;
 - coverage: each numbered item under the parent issue's
-  `## Acceptance criteria` has a row in `## Coverage`.
+  `## Acceptance criteria` has a row in `## Coverage`;
+- related-questions: each `duplicate` or `contradicts` row of the
+  frontmatter's `related` list has a `must_decide` question of its header
+  naming its item, as the plan floor's `related_reasons` matches it; clean
+  when the frontmatter does not read as a decomposition's, which
+  children-block holds.
 
 Headings are found outside fenced blocks only. Paths are relative to the
 working directory, the worktree root. All three arguments are required,
@@ -34,7 +40,7 @@ each given once as `--name value`; REF must not start with `-`.
 
 The plan floor, .mintswarm/dogfood/plan-approval/floor.py, is loaded by path
 and its object store, base-config loading, section, table, frontmatter
-command and verdict helpers are reused: the config is .mintswarm/config.yaml
+command, related-list and verdict helpers are reused: the config is .mintswarm/config.yaml
 at the commit REF resolves to, read from an object store made for this run,
 never the worktree's. The frontmatter is shown by $MSW_RUST_BIN, or by
 runner-at-base.sh when it is unset.
@@ -61,7 +67,7 @@ HERE = Path(__file__).resolve().parent
 PLAN_FLOOR = HERE / ".." / "plan-approval" / "floor.py"
 VERDICT = Path(".mintswarm/job/outputs/floor.json")
 TOOL = "mintswarm-decomposition-floor"
-VERSION = 2
+VERSION = 3
 RULES = (
     "children-block",
     "unique-keys",
@@ -73,6 +79,7 @@ RULES = (
     "child-sections",
     "section-layout",
     "coverage",
+    "related-questions",
 )
 CHILD_RULES = RULES[1:9]
 NOT_A_DECOMPOSITION = "the decomposition: its frontmatter does not read as a decomposition"
@@ -147,8 +154,9 @@ def parse_args(argv: list) -> dict:
 # --- the children ----------------------------------------------------------
 
 
-def read_children(text: str) -> list:
-    """The children of the decomposition's frontmatter, read with `tool frontmatter show`; raises BlockError."""
+def read_frontmatter(text: str):
+    """The decomposition's frontmatter, read with `tool frontmatter show`, or None when it does not read as a
+    decomposition's."""
     with tempfile.TemporaryDirectory(prefix="msw-decomposition-frontmatter-") as tmp:
         path = os.path.join(tmp, "decomposition.md")
         with open(path, "w", encoding="utf-8", newline="") as handle:
@@ -159,16 +167,23 @@ def read_children(text: str) -> list:
         except OSError as exc:
             raise P.cannot_run("mintswarm-runner", exc) from exc
     if shown.returncode != 0:
-        raise BlockError(NOT_A_DECOMPOSITION)
+        return None
     try:
         frontmatter = P.strict_json(shown.stdout.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-        raise BlockError(NOT_A_DECOMPOSITION) from exc
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
     if not isinstance(frontmatter, dict) or frontmatter.get("artefact") != "decomposition":
+        return None
+    if not isinstance(frontmatter.get("children"), list):
+        return None
+    return frontmatter
+
+
+def read_children(frontmatter) -> list:
+    """The children of the frontmatter read_frontmatter gave; raises BlockError."""
+    if frontmatter is None:
         raise BlockError(NOT_A_DECOMPOSITION)
-    children = frontmatter.get("children")
-    if not isinstance(children, list):
-        raise BlockError(NOT_A_DECOMPOSITION)
+    children = frontmatter["children"]
     if not children:
         raise BlockError(NO_CHILDREN)
     return [
@@ -380,6 +395,23 @@ def coverage_reasons(issue: str, decomposition: str) -> list:
     return reasons
 
 
+# --- related list ----------------------------------------------------------
+
+
+def related_reasons(frontmatter) -> list:
+    """The related-questions reasons: each duplicate or contradicts row no must_decide question of the header
+    names; none when the frontmatter does not read as a decomposition's."""
+    if frontmatter is None:
+        return []
+    try:
+        questions = P.frontmatter_questions(frontmatter)
+    except P.RecordError:
+        questions = []
+    must_decide = [question for kind, question in questions if kind == "must_decide"]
+    rows = frontmatter.get("related") or []
+    return [f"the decomposition: {reason}" for reason in P.related_reasons(rows, must_decide)]
+
+
 # --- verdict ---------------------------------------------------------------
 
 
@@ -390,8 +422,9 @@ def conclude(text: str, issue: str, components: list) -> tuple:
     def record(rule: str, reasons: list) -> None:
         results.append({"rule": rule, "result": "hit" if reasons else "clean", "reasons": reasons})
 
+    frontmatter = read_frontmatter(text)
     try:
-        children = read_children(text)
+        children = read_children(frontmatter)
     except BlockError as exc:
         record("children-block", [str(exc)])
         skipped = list(CHILD_RULES)
@@ -412,6 +445,7 @@ def conclude(text: str, issue: str, components: list) -> tuple:
             record("child-sections", section_reasons(children, sections))
             record("section-layout", layout_reasons(children, sections))
     record("coverage", coverage_reasons(issue, text))
+    record("related-questions", related_reasons(frontmatter))
     return results, skipped
 
 

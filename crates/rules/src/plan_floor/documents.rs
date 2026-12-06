@@ -1,5 +1,7 @@
 //! The three document rules: `blocking-questions`, `acceptance-criteria` and `first-of-kind`,
 //! `evaluate_documents` and the functions it calls in `.mintswarm/dogfood/plan-approval/floor.py`.
+//! `blocking-questions` also holds the plan's `duplicate` and `contradicts` rows that no
+//! `must_decide` question names, by the relation stop rule of [`crate::related`].
 
 use std::collections::BTreeSet;
 
@@ -11,6 +13,7 @@ use crate::frontmatter::{self, ReadError};
 use crate::json;
 use crate::markdown::{document_lines, headings, is_py_space, issue_body, py_strip, section};
 use crate::py::{flat, repr_str};
+use crate::related;
 
 const KIND: &str = "- **Kind:**";
 const COMPONENTS: &str = "- **Components:**";
@@ -66,6 +69,57 @@ fn record_questions(text: &str) -> Result<Vec<(Kind, String)>, &'static str> {
     Ok(pairs)
 }
 
+/// The `(kind, question)` pairs of a document's frontmatter header.
+fn header_questions(document: &frontmatter::Document) -> Vec<(Kind, String)> {
+    document
+        .frontmatter
+        .header()
+        .questions
+        .iter()
+        .map(|question| {
+            let kind = match question.kind {
+                QuestionKind::MustDecide => Kind::MustDecide,
+                QuestionKind::Recommended => Kind::Recommended,
+                QuestionKind::Assumption => Kind::Assumption,
+            };
+            (kind, question.question.clone())
+        })
+        .collect()
+}
+
+/// The plan's related reasons under `blocking-questions`, as `plan_related_reasons` gives them:
+/// one `plan: <relation> <item>: no must_decide question names it` per `duplicate` or
+/// `contradicts` row of the plan's own frontmatter that no `must_decide` question names, by
+/// [`crate::related::unquestioned`].
+///
+/// A plan whose first line is not exactly `---`, or whose frontmatter does not read, has no
+/// related list: the footprint rule already says so. The questions come from the record when
+/// there is one, none when it is not usable, and otherwise from the frontmatter.
+fn plan_related_reasons(text: &str, record: Option<&str>) -> Vec<String> {
+    if text.split('\n').next() != Some("---") {
+        return Vec::new();
+    }
+    let Ok(document) = frontmatter::read(text) else {
+        return Vec::new();
+    };
+    let Some(rows) = document.frontmatter.related() else {
+        return Vec::new();
+    };
+    let questions = match record {
+        Some(record) => record_questions(record).unwrap_or_default(),
+        None => header_questions(&document),
+    };
+    let must_decide: Vec<&str> = questions
+        .iter()
+        .filter(|(kind, _)| *kind == Kind::MustDecide)
+        .map(|(_, question)| question.as_str())
+        .collect();
+    related::unquestioned(rows, &must_decide)
+        .into_iter()
+        .map(|reason| format!("plan: {reason}"))
+        .collect()
+}
+
 /// The `blocking-questions` reasons of one document, as `question_reasons` gives them; `record`
 /// is the text of its result record, or `None` when it has none.
 ///
@@ -79,20 +133,7 @@ fn question_reasons(text: &str, what: &str, record: Option<&str>) -> Vec<String>
             Err(cause) => return vec![format!("{what}: the result record is not usable: {cause}")],
         },
         None => match frontmatter::read(text) {
-            Ok(document) => document
-                .frontmatter
-                .header()
-                .questions
-                .iter()
-                .map(|question| {
-                    let kind = match question.kind {
-                        QuestionKind::MustDecide => Kind::MustDecide,
-                        QuestionKind::Recommended => Kind::Recommended,
-                        QuestionKind::Assumption => Kind::Assumption,
-                    };
-                    (kind, question.question.clone())
-                })
-                .collect(),
+            Ok(document) => header_questions(&document),
             Err(ReadError::NoBlock) => {
                 return vec![format!("{what}: no result record and no frontmatter")];
             }
@@ -397,6 +438,7 @@ pub fn evaluate(
         "plan",
         documents.plan_record,
     ));
+    reasons.extend(plan_related_reasons(documents.plan, documents.plan_record));
     let no_issue = || vec!["no issue document given (--issue-document)".to_owned()];
     vec![
         rule("blocking-questions", reasons),

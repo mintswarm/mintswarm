@@ -78,6 +78,12 @@
 //! responses on an issue's ancestors with `MSW_TOKEN`, and `assemble` writes the decisions they
 //! record. It is checked by `rust-test` rather than a self-test.
 //!
+//! [`corpus`] has no Python counterpart: `corpus sync` fills the runner directory's tracker corpus
+//! from one GitHub tracker with `MSW_TOKEN`, through the GitHub corpus source's incremental pass,
+//! and `corpus seed` writes an issue's tracker seed, built from that corpus alone in one read
+//! snapshot, into the job's inputs with the `corpus.json` the job's tracker tools read. It is
+//! checked by `rust-test` rather than a self-test.
+//!
 //! [`render_agents`] is the port of `render-agents.py`: it writes the Claude agents from the
 //! stages, or reports their drift, in the format `check sync` checks. [`size`] is the port of
 //! `plan-approval/size.py`: it reads an analysis's or a plan's size from its frontmatter, and
@@ -106,6 +112,11 @@
 //! both over [`mintswarm_rules::frontmatter`], whose renderer table it passes the key to. It is
 //! checked by `rust-test` rather than a self-test.
 //!
+//! [`related`] has no Python counterpart: `check --artefact` applies the relation stop rule of
+//! [`mintswarm_rules::related`], the one the plan and decomposition floors apply, to a design
+//! before its approval package is posted, exiting 1 on each `duplicate` or `contradicts` row that
+//! no `must_decide` question names. It is checked by `rust-test` rather than a self-test.
+//!
 //! [`job_inputs`] has no Python counterpart: it hands upstream stages' saved documents to a new
 //! job, copying the one document each given result record lists, sha256-checked, into the job's
 //! `inputs/artefacts/` with the record beside it, all or none. It is checked by `rust-test` rather
@@ -124,6 +135,7 @@ pub mod changed;
 pub mod check;
 pub mod commit;
 pub(crate) mod composite;
+pub mod corpus;
 pub mod decomposition_floor;
 pub mod dependencies;
 pub mod fact;
@@ -147,6 +159,7 @@ pub mod pr_labels;
 pub(crate) mod project_setup;
 pub mod push;
 pub mod readiness;
+pub mod related;
 pub mod render_agents;
 pub mod report_gates;
 pub mod run_gates;

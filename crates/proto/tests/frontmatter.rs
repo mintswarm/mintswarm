@@ -1,6 +1,7 @@
 //! The frontmatter schemas `schema::frontmatter_schemas` generates and the domain `Frontmatter`
 //! agree: for every kind with frontmatter, both accept the same YAML samples and refuse the same
-//! mutations, unknown keys inside a question and its options included, the schema holds the
+//! mutations, unknown keys inside a question and its options included, and a decomposition
+//! child's `existing` that is 0, negative, a string or a fraction among them, the schema holds the
 //! header keys with their serde names and the kind's data keys, and the domain `Header` has the
 //! fields of `StageResult` but the saver-filled ones. The related list of an analysis, a design,
 //! a plan and a decomposition reads the same way in both, every relation included, and both
@@ -490,7 +491,7 @@ fn both_readers_refuse_the_decomposition_mutations() {
         .into_iter()
         .find(|(kind, _)| *kind == ArtefactKind::Decomposition)
         .expect("the decomposition has a schema");
-    let mutations: [ChildMutation; 4] = [
+    let mutations: [ChildMutation; 8] = [
         ("a body field", |child| {
             child["problem"] = Value::from("A body")
         }),
@@ -501,6 +502,18 @@ fn both_readers_refuse_the_decomposition_mutations() {
             child["external_waits"] = serde_json::json!([-1]);
         }),
         ("kind design", |child| child["kind"] = Value::from("design")),
+        ("a zero existing", |child| {
+            child["existing"] = Value::from(0)
+        }),
+        ("a negative existing", |child| {
+            child["existing"] = Value::from(-1)
+        }),
+        ("a string existing", |child| {
+            child["existing"] = Value::from("x")
+        }),
+        ("a fractional existing", |child| {
+            child["existing"] = Value::from(1.5);
+        }),
     ];
     for (name, mutate) in mutations {
         let mut value = yaml(&minimal(ArtefactKind::Decomposition));
@@ -514,6 +527,32 @@ fn both_readers_refuse_the_decomposition_mutations() {
             matches!(error, FrontmatterError::Data(_)),
             "{name} gave {error:?}"
         );
+    }
+}
+
+#[test]
+fn both_readers_accept_a_child_existing_issue() {
+    let (_, schema) = kinds()
+        .into_iter()
+        .find(|(kind, _)| *kind == ArtefactKind::Decomposition)
+        .expect("the decomposition has a schema");
+    assert_eq!(
+        schema["properties"]["children"]["items"]["properties"]["existing"]["minimum"],
+        1
+    );
+    for (name, existing, read) in [
+        ("1299", Value::from(1299), std::num::NonZeroU32::new(1299)),
+        ("null", Value::Null, None),
+    ] {
+        let mut value = yaml(&minimal(ArtefactKind::Decomposition));
+        value["children"][0]["existing"] = existing;
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        let frontmatter = domain(ArtefactKind::Decomposition, &value)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let KindFrontmatter::Decomposition(decomposition) = frontmatter else {
+            panic!("{name}: not a decomposition");
+        };
+        assert_eq!(decomposition.data.children[0].existing, read, "{name}");
     }
 }
 

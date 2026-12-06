@@ -621,6 +621,7 @@ class Sandbox:
         setup.parent.mkdir(parents=True)
         setup.write_text(SETUP, encoding="utf-8")
         self.counter = 0
+        self.series = ""
 
     def git(self, *args: str) -> str:
         proc = subprocess.run(["git", *args], cwd=self.repo, env=self.env, capture_output=True, text=True)
@@ -658,13 +659,23 @@ class Sandbox:
         self.git("reset", "-q", "--hard", head)
         return commit
 
+    def in_series(self, series: str, check, *args) -> None:
+        """Run check(*args) with the cases it writes numbered in a series of their own, `cases/<series>NNN-…`, so
+        the cases written after it keep the numbers the captured parity fixtures hold."""
+        kept = self.counter, self.series
+        self.counter, self.series = 0, series
+        try:
+            check(*args)
+        finally:
+            self.counter, self.series = kept
+
     def commit_empty(self, message: str) -> str:
         self.git("commit", "-q", "--allow-empty", "-m", message)
         return self.git("rev-parse", "HEAD")
 
     def write_plan(self, name: str, content) -> str:
         self.counter += 1
-        rel = f"cases/{self.counter:03d}-{name.replace(' ', '-').replace('/', '_')[:40]}.md"
+        rel = f"cases/{self.series}{self.counter:03d}-{name.replace(' ', '-').replace('/', '_')[:40]}.md"
         data = content.encode("utf-8") if isinstance(content, str) else content
         (self.repo / rel).write_bytes(data)
         return rel
@@ -1829,6 +1840,18 @@ ANALYSIS_DATA = [
 ]
 
 
+def related_lines(rows) -> list:
+    """The `related` key of a frontmatter, one row per (item, relation) pair; None leaves the key out."""
+    if rows is None:
+        return []
+    if not rows:
+        return ["related: []"]
+    return ["related:"] + [
+        f"  - {{item: {json.dumps(item)}, relation: {relation}, evidence: A generated case.}}"
+        for item, relation in rows
+    ]
+
+
 def frontmatter(kind: str, questions: list) -> str:
     """A frontmatter that opens a `kind` document, with one question per (kind, question) pair, and for an analysis
     its split, size and short title."""
@@ -1979,6 +2002,99 @@ def check_blocking_questions(r: Runner) -> None:
             only=True,
             reasons=[f"analysis: the result record is not usable: {cause}"],
             analysis_record=record,
+        )
+    r.sb.in_series("related-", check_related_questions, r)
+
+
+def related_plan(questions: list, related) -> str:
+    """A plan with a frontmatter holding questions, the clean footprint and size, and related rows, as
+    check_related_questions runs it."""
+    extra = "".join(f"{line}\n" for line in related_lines(related))
+    return plan_text(frontmatter=plan_frontmatter(questions=questions, extra=extra))
+
+
+def check_related_questions(r: Runner) -> None:
+    """A duplicate or contradicts row of the plan's related list that no must_decide question names is a
+    blocking-questions reason; the questions come from the record, or else the frontmatter."""
+    rule = "blocking-questions"
+    unnamed = "plan: duplicate #12: no must_decide question names it"
+    for label, questions, related, record, reasons in (
+        ("a duplicate row without a question, no record", [], [("#12", "duplicate")], None, [unnamed]),
+        ("a duplicate row without a question, with a record", [], [("#12", "duplicate")], DEFAULT, [unnamed]),
+        (
+            "a contradicts row its record's must_decide question names",
+            [],
+            [("#3", "overlaps"), ("#12", "contradicts")],
+            result_record([("must_decide", "Does this replace #12?")]),
+            ["plan: blocking question (must_decide): Does this replace #12?"],
+        ),
+        (
+            "a duplicate row its frontmatter's must_decide question names",
+            [("must_decide", "Is (#12) the same change?")],
+            [("#12", "duplicate")],
+            None,
+            ["plan: blocking question (must_decide): Is (#12) the same change?"],
+        ),
+        (
+            "a duplicate row named only as #123",
+            [("must_decide", "Is #123 the same change?")],
+            [("#12", "duplicate"), ("owner/repo#7", "contradicts")],
+            None,
+            [
+                "plan: blocking question (must_decide): Is #123 the same change?",
+                unnamed,
+                "plan: contradicts owner/repo#7: no must_decide question names it",
+            ],
+        ),
+        (
+            "a duplicate row an assumption names",
+            [("assumption", "Is #12 the same change?")],
+            [("#12", "duplicate")],
+            None,
+            [unnamed],
+        ),
+        (
+            "a duplicate row a recommended question names",
+            [("recommended", "Is #12 the same change?")],
+            [("#12", "duplicate")],
+            None,
+            ["plan: blocking question (recommended): Is #12 the same change?", unnamed],
+        ),
+        (
+            "rows that do not stop",
+            [],
+            [("#3", "overlaps"), ("#4", "depends_on"), ("#5", "blocks"), ("#6", "supersedes")],
+            None,
+            [],
+        ),
+    ):
+        proc, verdict = r.run(label, related_plan(questions, related), plan_record=record)
+        others = [k for k, v in results_of(verdict).items() if v == "hit" and k != rule]
+        T.check(
+            f"{label}: the {rule} reasons",
+            proc.returncode == (1 if reasons else 0) and reasons_of(verdict, rule) == reasons and not others,
+            f"exit {proc.returncode}, other hits {others}: {reasons_of(verdict, rule)}",
+        )
+    proc, verdict = r.run(
+        "an unclosed plan frontmatter, with a record",
+        plan_text(frontmatter="---\nstatus: complete\n"),
+        plan_record=DEFAULT,
+    )
+    T.check(
+        "an unclosed plan frontmatter, with a record: no related reason, the footprint rule says it",
+        reasons_of(verdict, rule) == [] and reasons_of(verdict, "footprint") == [NOT_USABLE],
+        f"{reasons_of(verdict, 'footprint')} {reasons_of(verdict, rule)}",
+    )
+    _, clean = r.run("clean base for the related list", plan_text())
+    for label, related in (("related: [] in the plan", []), ("no related key in the plan", None)):
+        proc, verdict = r.run(label, related_plan([], related), plan_record=DEFAULT)
+        T.check(
+            f"{label}: exit 0 and the clean base's rules",
+            proc.returncode == 0
+            and isinstance(verdict, dict)
+            and isinstance(clean, dict)
+            and verdict.get("rules") == clean.get("rules"),
+            f"exit {proc.returncode}: {proc.stdout}",
         )
 
 
@@ -2659,6 +2775,15 @@ DECIDER_PLANS = {
         analysis_document("- **Non-blocking (assumed):** Is the name free? → Yes.\n"),
         0,
     ),
+    "related": (
+        related_plan(
+            [("must_decide", "Is #12 the same change?"), ("must_decide", "Does #13 still stand?")],
+            [("#12", "duplicate"), ("#13", "contradicts")],
+        ),
+        issue_document(),
+        analysis_document(),
+        1,
+    ),
     "glossary": (plan_text(after=GLOSSARY_SECTION), issue_document(), analysis_document(), 0),
     "glossary none": (plan_text(after="\n## Glossary\n\nNone.\n"), issue_document(), analysis_document(), 0),
     "glossary unusable": (plan_text(after="\n## Glossary\n\nSome prose.\n"), issue_document(), analysis_document(), 0),
@@ -2676,6 +2801,10 @@ DECIDER_RECORDS = {
     "assumed": (
         result_record([("assumption", "Is the name free?")]),
         result_record([("assumption", "Is the order free?")]),
+    ),
+    "related": (
+        result_record([]),
+        result_record([("must_decide", "Is #12 the same change?"), ("must_decide", "Does #13 still stand?")]),
     ),
 }
 # The screen records Decider gives floor.py, and decision.py by default, for a plan.
@@ -3526,6 +3655,50 @@ def floor_problems(record) -> list:
     return record.get("layers", {}).get("floor", {}).get("problems")
 
 
+def check_decision_related_judged(d: Decider) -> None:
+    """A plan with a duplicate and a contradicts row, each with its must_decide question, decides human."""
+    proc, record = d.run("judged duplicate and contradicts rows with their questions", plan="related")
+    expect_decision(
+        "judged duplicate and contradicts rows with their questions", (proc, record), "human", "human", "usable"
+    )
+    floor_ = record.get("layers", {}).get("floor", {}) if isinstance(record, dict) else {}
+    T.check(
+        "judged duplicate and contradicts rows with their questions: the floor layer holds the questions",
+        [(r["rule"], r["reasons"]) for r in floor_.get("rules", []) if r["result"] == "hit"]
+        == [
+            (
+                "blocking-questions",
+                [
+                    "plan: blocking question (must_decide): Is #12 the same change?",
+                    "plan: blocking question (must_decide): Does #13 still stand?",
+                ],
+            )
+        ],
+        str(floor_.get("rules")),
+    )
+
+
+def check_decision_related_modes(d: Decider) -> None:
+    """A duplicate or contradicts row with its question goes to a person in every mode."""
+    proc = d.run_unusable("human related rows", "human", plan="related")
+    T.check(
+        "human related rows: the reason",
+        proc.stderr.strip() == f"{DECISION_PREFIX}{HUMAN_REFUSED}",
+        proc.stderr.strip(),
+    )
+    expect_decision(
+        "shadow related rows", d.run("shadow related rows", config="real", plan="related"), "human", "human"
+    )
+    expect_decision(
+        "dangerously-auto related rows",
+        d.run_floor_only("dangerously-auto related rows", plan="related"),
+        "human",
+        "human",
+        "usable",
+        "not-run",
+    )
+
+
 def check_decision_documents(d: Decider) -> None:
     proc, record = d.run("judged blocking question", plan="blocking")
     expect_decision("judged blocking question", (proc, record), "human", "human", "usable", "usable")
@@ -3544,6 +3717,7 @@ def check_decision_documents(d: Decider) -> None:
         == [("blocking-questions", ["analysis: blocking question (must_decide): Which component owns it?"])],
         str(floor_.get("rules")),
     )
+    d.sb.in_series("related-judged-", check_decision_related_judged, d)
     proc, record = d.run("judged recorded assumptions", plan="assumed")
     expect_decision("judged recorded assumptions", (proc, record), "auto", "auto", "usable", "usable")
     assumed = d.prepare("judged", "assumed")
@@ -3710,6 +3884,7 @@ def check_decision_modes(d: Decider) -> None:
         "unusable",
         "unusable",
     )
+    d.sb.in_series("related-modes-", check_decision_related_modes, d)
     proc = d.run_unusable("shadow without an assessment", "real")
     T.check(
         "shadow without an assessment: the reason",

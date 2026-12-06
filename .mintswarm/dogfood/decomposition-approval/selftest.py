@@ -21,7 +21,7 @@ and a TMPDIR inside the sandbox.
 Checks:
 
 - verdict shape, on every run that exits 0 or 1: the keys in order,
-  version 2, the ten rules in order across `rules` and `not_evaluated`,
+  version 3, the eleven rules in order across `rules` and `not_evaluated`,
   which is empty or the eight child rules after a `children-block` hit, the
   sha256 of both documents, `base.commit`, the base config's components,
   `verdict` against the rules and the exit code, and the printed lines;
@@ -42,7 +42,12 @@ Checks:
   order, an empty criteria list, text before `#### Problem`) and coverage
   (a missing row, an empty `Covered by` cell, bullet-only criteria, no
   criteria section, no Coverage table; a reworded row, `N)` criteria and a
-  decoy section under `## Comments` are clean);
+  decoy section under `## Comments` are clean) and related-questions (a
+  duplicate row with no question, or named only by an assumption, a
+  recommended question or as `#123`, each unquestioned row named in order,
+  and the rule read beside an empty children list; a contradicts row its
+  must_decide question names, `related: []`, rows that do not stop and a
+  frontmatter that does not read are clean);
 - unusable input exits 2 and leaves no verdict, even a stale one: bad
   arguments, a missing, unreadable or non-UTF-8 document, a base ref that
   does not resolve, no config at the base, `components` not a mapping and
@@ -75,6 +80,7 @@ RULES = [
     "child-sections",
     "section-layout",
     "coverage",
+    "related-questions",
 ]
 CHILD_RULES = RULES[1:9]
 NOT_A_DECOMPOSITION = "the decomposition: its frontmatter does not read as a decomposition"
@@ -311,7 +317,7 @@ def check_shape(sb: Sandbox, name: str, proc, verdict, dec: str, issue: str, ref
         return T.check(f"{name}: verdict shape", False, f"no verdict (exit {proc.returncode}): {proc.stderr.strip()}")
     if list(verdict) != VERDICT_KEYS:
         problems.append(f"keys {list(verdict)}")
-    if verdict.get("tool") != "mintswarm-decomposition-floor" or verdict.get("version") != 2:
+    if verdict.get("tool") != "mintswarm-decomposition-floor" or verdict.get("version") != 3:
         problems.append("tool or version")
     if verdict.get("decomposition") != {"path": dec, "sha256": sha256(sb, dec)}:
         problems.append("decomposition binding")
@@ -587,6 +593,97 @@ def check_coverage(sb: Sandbox) -> None:
     case(sb, "no coverage section", no_section, hit)
 
 
+def related_document(questions: list, related: str, children: str = CHILDREN) -> str:
+    """A decomposition whose header holds questions, each a (kind, question) pair, and the related lines."""
+    header = "questions: []\n" if not questions else "questions:\n"
+    for i, (kind, question) in enumerate(questions, 1):
+        header += f"  - id: q{i}\n    kind: {kind}\n    question: {json.dumps(question)}\n"
+        header += "    why: A case.\n    shape: yes_no\n"
+        if kind != "must_decide":
+            header += "    recommendation: {choice: [yes], reason: A case.}\n"
+    status = "complete" if all(kind == "assumption" for kind, _ in questions) else "needs_input"
+    return (
+        document(children=children + related + "\n")
+        .replace("status: complete\n", f"status: {status}\n", 1)
+        .replace("questions: []\n", header, 1)
+    )
+
+
+DUPLICATE = 'related:\n  - {item: "#12", relation: duplicate, evidence: Both ask for it.}'
+
+
+def check_related(sb: Sandbox) -> None:
+    hit = ["related-questions"]
+    unnamed = ["the decomposition: duplicate #12: no must_decide question names it"]
+    for label, questions in (
+        ("no question", []),
+        ("an assumption", [("assumption", "Is #12 the same change?")]),
+        ("a recommended question", [("recommended", "Is #12 the same change?")]),
+        ("a question naming #123", [("must_decide", "Is #123 the same change?")]),
+    ):
+        case(
+            sb,
+            f"duplicate row with {label}",
+            related_document(questions, DUPLICATE),
+            hit,
+            exact={"related-questions": unnamed},
+        )
+    case(
+        sb,
+        "contradicts row with its question",
+        related_document(
+            [("must_decide", "Does this undo (#12)?")],
+            'related:\n  - {item: "#12", relation: contradicts, evidence: It undoes it.}',
+        ),
+    )
+    case(
+        sb,
+        "unquestioned rows in order",
+        related_document(
+            [("must_decide", "Is #13 still wanted?")],
+            'related:\n  - {item: "owner/repo#4", relation: contradicts, evidence: E.}\n'
+            '  - {item: "#5", relation: overlaps, evidence: E.}\n'
+            '  - {item: "#13", relation: duplicate, evidence: E.}\n'
+            '  - {item: "#12", relation: duplicate, evidence: E.}',
+        ),
+        hit,
+        exact={
+            "related-questions": [
+                "the decomposition: contradicts owner/repo#4: no must_decide question names it",
+                "the decomposition: duplicate #12: no must_decide question names it",
+            ]
+        },
+    )
+    case(sb, "related empty", related_document([], "related: []"))
+    case(
+        sb,
+        "related rows that do not stop",
+        related_document(
+            [],
+            'related:\n  - {item: "#3", relation: overlaps, evidence: E.}\n'
+            '  - {item: "#4", relation: depends_on, evidence: E.}\n'
+            '  - {item: "#5", relation: blocks, evidence: E.}\n'
+            '  - {item: "#6", relation: supersedes, evidence: E.}',
+        ),
+    )
+    case(
+        sb,
+        "duplicate row beside empty children",
+        related_document([], DUPLICATE, children="children: []\n"),
+        ["children-block", "related-questions"],
+        skipped=True,
+        exact={"children-block": [NO_CHILDREN], "related-questions": unnamed},
+    )
+    case(
+        sb,
+        "duplicate row in a frontmatter that does not read",
+        related_document([], DUPLICATE).replace('reason: ""\n', 'reason: ""\nunknown: 1\n', 1),
+        ["children-block"],
+        skipped=True,
+        exact={"children-block": [NOT_A_DECOMPOSITION], "related-questions": []},
+    )
+
+
 def check_base_ref(sb: Sandbox) -> None:
     worktree = (sb.repo / CONFIG_PATH).read_text(encoding="utf-8")
     T.check("base ref: worktree and HEAD configs have extra, not web", "extra" in worktree and "web" not in worktree)
@@ -666,6 +763,7 @@ def main() -> int:
         check_sections(sb)
         check_layout(sb)
         check_coverage(sb)
+        check_related(sb)
         check_base_ref(sb)
         check_unusable(sb)
     check_no_bytecode()

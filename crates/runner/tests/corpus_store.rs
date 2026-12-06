@@ -1,6 +1,7 @@
 //! The runner's corpus store: its lock, apply in one transaction, tombstones, the rebuild on
 //! another source kind or schema version, the lexical query and the lock-free reader; the chunk
-//! vectors, the embeddings cache, the model change and the fused search.
+//! vectors, the embeddings cache, the model change and the fused search; `meta.trackers`, the
+//! authors cache, the rebuild on request and the stored-state reads a source compares against.
 
 #![cfg(test)]
 
@@ -17,7 +18,12 @@ use mintswarm_runner::corpus::lexical::{
     Filters, LEXICAL_TOP, LexicalHit, StateFilter, match_expression,
 };
 use mintswarm_runner::corpus::search::SearchHit;
-use mintswarm_runner::corpus::store::{CorpusError, CorpusReader, CorpusWriter, SourceKind};
+use mintswarm_runner::corpus::source::StoredView;
+use mintswarm_runner::corpus::store::{
+    CorpusError, CorpusReader, CorpusWriter, SourceKind, stored_source,
+};
+use mintswarm_runner::corpus::stored::{AuthorRow, sha256_hex, sort_edges};
+use mintswarm_runner::corpus::trackers::SyncedTracker;
 use mintswarm_runner::corpus::vectors::{self, DIMS};
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -1399,4 +1405,188 @@ fn wrong_length_query_vector_is_the_search_query_error() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+// --- meta.trackers, the authors cache and the stored-state reads --------------------------------
+
+fn synced(key: &str, since: Option<&str>) -> SyncedTracker {
+    SyncedTracker {
+        tracker_key: tracker(key),
+        locator: "acme/widgets".to_owned(),
+        role: TrackerRole::Tracking,
+        since: since.map(str::to_owned),
+    }
+}
+
+fn author(login: &str, trusted: bool) -> AuthorRow {
+    AuthorRow {
+        login: login.to_owned(),
+        trusted,
+        read_at: "2001-01-01T00:00:00Z".to_owned(),
+    }
+}
+
+#[test]
+fn trackers_round_trip_through_finish_pass_without_touching_seq() {
+    let tmp = filled();
+    let mut writer = CorpusWriter::open(tmp.path(), SourceKind::GitHub).unwrap();
+    assert!(writer.trackers().unwrap().is_empty(), "NULL is no trackers");
+    let trackers = vec![
+        synced(TRACKER, Some("2001-01-01T00:00:00Z")),
+        synced("other", None),
+    ];
+    writer
+        .finish_pass(
+            &trackers,
+            &[
+                (tracker(TRACKER), author("carol", true)),
+                (tracker(TRACKER), author("dave", false)),
+            ],
+        )
+        .unwrap();
+    assert_eq!(writer.seq().unwrap(), 2);
+    assert_eq!(writer.trackers().unwrap(), trackers);
+    let reader = CorpusReader::open(tmp.path()).unwrap();
+    assert_eq!(reader.trackers().unwrap(), trackers);
+    assert_eq!(
+        StoredView::authors(&reader, &tracker(TRACKER)).unwrap(),
+        [author("carol", true), author("dave", false)]
+    );
+    assert!(
+        StoredView::authors(&reader, &tracker("other"))
+            .unwrap()
+            .is_empty()
+    );
+    drop(reader);
+    writer
+        .finish_pass(&trackers, &[(tracker(TRACKER), author("dave", true))])
+        .unwrap();
+    assert_eq!(
+        StoredView::authors(&writer, &tracker(TRACKER)).unwrap(),
+        [author("carol", true), author("dave", true)]
+    );
+}
+
+#[test]
+fn a_malformed_trackers_value_is_refused() {
+    let tmp = filled();
+    for value in [
+        "{}",
+        "[{\"tracker_key\": \"main\"}]",
+        "[{\"tracker_key\": \"main\", \"locator\": \"a/b\", \"role\": \"boss\", \"since\": null}]",
+    ] {
+        raw(tmp.path())
+            .execute("UPDATE meta SET trackers = ?1", [value])
+            .unwrap();
+        let err = CorpusReader::open(tmp.path())
+            .unwrap()
+            .trackers()
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CorpusError::Value {
+                    column: "meta.trackers",
+                    ..
+                }
+            ),
+            "{value}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn open_rebuilt_empties_the_corpus() {
+    let tmp = filled();
+    let writer = CorpusWriter::open_rebuilt(tmp.path(), SourceKind::GitHub).unwrap();
+    assert_empty(tmp.path(), &writer, "github");
+}
+
+#[test]
+fn stored_source_reads_meta_whatever_the_version() {
+    let tmp = TempDir::new().unwrap();
+    assert_eq!(stored_source(tmp.path()).unwrap(), None);
+    drop(CorpusWriter::open(tmp.path(), SourceKind::Plane).unwrap());
+    raw(tmp.path())
+        .execute("UPDATE meta SET schema_version = 0", [])
+        .unwrap();
+    assert_eq!(stored_source(tmp.path()).unwrap().as_deref(), Some("plane"));
+    let empty = TempDir::new().unwrap();
+    std::fs::write(empty.path().join("corpus.sqlite"), b"").unwrap();
+    assert_eq!(stored_source(empty.path()).unwrap(), None);
+}
+
+#[test]
+fn stored_reads_give_back_what_apply_wrote() {
+    let (tmp, mut writer) = writer();
+    let mut record = match item(1, TRACKER, 7, open_fields("Seven")) {
+        Change::Item { item, .. } => item,
+        _ => unreachable!(),
+    };
+    record.fields.labels = vec!["z".to_owned(), "a".to_owned()];
+    record.fields.milestone = Some("M1".to_owned());
+    record.edges.push(Edge {
+        kind: EdgeKind::BlockedBy,
+        target_tracker: tracker(TRACKER),
+        target_number: IssueNumber(3),
+    });
+    sort_edges(&mut record.edges);
+    writer
+        .apply(&Change::Item {
+            seq: 1,
+            item: record.clone(),
+        })
+        .unwrap();
+    let document = match upsert_item(2, TRACKER, 7, record.fields.clone(), "apples") {
+        Change::Upsert { document, .. } => document,
+        _ => unreachable!(),
+    };
+    writer
+        .apply(&Change::Upsert {
+            seq: 2,
+            document: document.clone(),
+        })
+        .unwrap();
+    writer
+        .apply(&tombstone(3, TRACKER, 7, Part::Comment(5)))
+        .unwrap();
+    drop(writer);
+
+    let reader = CorpusReader::open(tmp.path()).unwrap();
+    let stored = StoredView::item(&reader, &tracker(TRACKER), &IssueNumber(7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.record, record);
+    assert!(!stored.deleted);
+    assert_eq!(
+        StoredView::item(&reader, &tracker(TRACKER), &IssueNumber(8)).unwrap(),
+        None
+    );
+    let held = StoredView::document(&reader, &document.key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.text_sha256, sha256_hex(&document.text));
+    assert_eq!(
+        held.chunk_sha256,
+        document
+            .chunks()
+            .iter()
+            .map(|chunk| sha256_hex(chunk))
+            .collect::<Vec<_>>()
+    );
+    assert!(!held.deleted);
+    let comment = DocumentKey {
+        part: Part::Comment(5),
+        ..document.key.clone()
+    };
+    assert_eq!(StoredView::document(&reader, &comment).unwrap(), None);
+    assert_eq!(
+        StoredView::children(&reader, &tracker(TRACKER), &IssueNumber(1000)).unwrap(),
+        [IssueNumber(7)]
+    );
+    assert!(
+        StoredView::children(&reader, &tracker(TRACKER), &IssueNumber(3))
+            .unwrap()
+            .is_empty()
+    );
 }

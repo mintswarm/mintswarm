@@ -1,0 +1,1167 @@
+//! `mintswarm-runner tool corpus sync` against a scripted local GitHub: `corpus::dispatch` runs on
+//! a blocking thread with an environment closure, a throwaway runner directory, a fake embedder
+//! and the responder's address, so neither the caller's `MSW_TOKEN` nor a model plays any part.
+//! The responder answers in order, so each test queues the exact replies the pass asks for, in
+//! the read order `corpus::source::github` documents. The items and comments are the recorded
+//! pages under `fixtures/corpus-sync/`: #180 a Task with two sub-issues and a blocked-by link,
+//! #185 a merged pull request, #186 an open one and #170 a closed Design, with three comments.
+//! Failures are checked by exit class, the stderr prefix and the rows, never by wording.
+
+// Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
+#![cfg(test)]
+
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use base64::Engine as _;
+use mintswarm_github::test_fixtures::responder::Responder;
+use mintswarm_runner::corpus::embed::{EmbedError, Embedder, ModelId, normalise};
+use mintswarm_runner::corpus::store::{CorpusWriter, SourceKind};
+use mintswarm_runner::corpus::vectors::DIMS;
+use mintswarm_runner::tool::corpus;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const TOKEN: &str = "ghs_c0rpusSyncT0ken";
+const REPO: &str = "/repos/acme/widgets";
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const ITEMS: &str = include_str!("fixtures/corpus-sync/items.json");
+const COMMENTS: &str = include_str!("fixtures/corpus-sync/comments.json");
+
+/// The first listing's `Date`, and the cursor it gives.
+const DATE: &str = "Mon, 01 Jan 2001 00:00:00 GMT";
+const SINCE: &str = "2001-01-01T00:00:00Z";
+/// A later listing's `Date`, within the authors cache's 24 hours.
+const LATER: &str = "Mon, 01 Jan 2001 01:00:00 GMT";
+/// A listing's `Date` two days on, when every cached permission has expired.
+const EXPIRED: &str = "Wed, 03 Jan 2001 00:00:00 GMT";
+
+const SETUP: &str = "project: acme
+repositories:
+  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: main }
+trackers:
+  - { tracker_key: widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: main, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: main, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: widgets
+";
+
+const CONFIG: &str = "tracker:
+  kinds:
+    source: issue_types
+    design: { issue_type: Design }
+    plan: { issue_type: Plan }
+    implementation: { issue_type: Task }
+  ingest:
+    trusted:
+      authors: [owner]
+components:
+  widgets: { paths: [\"src/**\"] }
+pipeline:
+  plan:
+    approval:
+      mode: human
+      limits: { files: 10, lines: 500, new_files: 3 }
+  landing:
+    mode: human
+    footprint: { lines_factor: 1.5 }
+";
+
+/// The logins of the recorded items and comments, sorted, with whether each can write.
+const LOGINS: [(&str, bool); 6] = [
+    ("helper", true),
+    ("maintainer", true),
+    ("newcomer", false),
+    ("outsider", false),
+    ("owner", false),
+    ("passer-by", false),
+];
+
+// --- the fake embedder --------------------------------------------------------------------------
+
+/// What the fake embedders of one test share: the texts embedded by calls that succeeded, the
+/// calls made, and the 1-based call that fails.
+#[derive(Clone, Default)]
+struct Embeds {
+    texts: Arc<Mutex<Vec<String>>>,
+    calls: Arc<Mutex<usize>>,
+    fail_on: Arc<Mutex<Option<usize>>>,
+}
+
+impl Embeds {
+    fn texts(&self) -> Vec<String> {
+        self.texts.lock().unwrap().clone()
+    }
+
+    fn clear(&self) {
+        self.texts.lock().unwrap().clear();
+    }
+
+    fn fail_on(&self, call: Option<usize>) {
+        *self.calls.lock().unwrap() = 0;
+        *self.fail_on.lock().unwrap() = call;
+    }
+}
+
+struct FakeEmbedder {
+    model: ModelId,
+    embeds: Embeds,
+}
+
+impl FakeEmbedder {
+    fn vector(text: &str) -> Vec<f32> {
+        let mut vector = vec![0.01_f32; DIMS];
+        for (i, byte) in text.bytes().enumerate() {
+            vector[(i * 31 + usize::from(byte)) % DIMS] += 1.0;
+        }
+        normalise(vector).unwrap()
+    }
+}
+
+impl Embedder for FakeEmbedder {
+    fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    fn dims(&self) -> usize {
+        DIMS
+    }
+
+    fn embed_documents(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let call = {
+            let mut calls = self.embeds.calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        if *self.embeds.fail_on.lock().unwrap() == Some(call) {
+            return Err(EmbedError::Backend("scripted failure".to_owned()));
+        }
+        self.embeds
+            .texts
+            .lock()
+            .unwrap()
+            .extend(texts.iter().map(|text| (*text).to_owned()));
+        Ok(texts
+            .iter()
+            .map(|text| FakeEmbedder::vector(text))
+            .collect())
+    }
+
+    fn embed_query(&mut self, text: &str) -> Result<Vec<f32>, EmbedError> {
+        Ok(FakeEmbedder::vector(text))
+    }
+}
+
+// --- the world ----------------------------------------------------------------------------------
+
+/// A runner directory, the session's files beside it and a scripted GitHub.
+struct World {
+    runner: TempDir,
+    session: TempDir,
+    github: Responder,
+    embeds: Embeds,
+    /// Whether the embedder opens.
+    model: bool,
+}
+
+/// One run's exit code, stdout and stderr.
+struct Ran {
+    code: u8,
+    stdout: String,
+    stderr: String,
+}
+
+fn app_config(slug: &str) -> String {
+    json!({
+        "app_id": 1,
+        "slug": slug,
+        "client_id": "Iv1.fixture",
+        "keychain_service": "mintswarm-fixture",
+    })
+    .to_string()
+}
+
+impl World {
+    async fn new() -> World {
+        let session = TempDir::new().unwrap();
+        fs::write(session.path().join("project-setup.yaml"), SETUP).unwrap();
+        fs::write(
+            session.path().join("keeper-app.json"),
+            app_config("acme-keeper"),
+        )
+        .unwrap();
+        fs::write(session.path().join("bee-app.json"), app_config("acme-bee")).unwrap();
+        World {
+            runner: TempDir::new().unwrap(),
+            session,
+            github: Responder::start().await,
+            embeds: Embeds::default(),
+            model: true,
+        }
+    }
+
+    fn dir(&self) -> &Path {
+        self.runner.path()
+    }
+
+    async fn sync(&self, extra: &[&str]) -> Ran {
+        let mut argv: Vec<OsString> = vec![
+            "sync".into(),
+            "--runner-dir".into(),
+            self.dir().into(),
+            "--project-setup".into(),
+            self.session.path().join("project-setup.yaml").into(),
+        ];
+        argv.extend(extra.iter().map(OsString::from));
+        let env: HashMap<&'static str, OsString> = HashMap::from([
+            ("MSW_TOKEN", OsString::from(TOKEN)),
+            (
+                "MSW_KEEPER_CONFIG",
+                self.session.path().join("keeper-app.json").into(),
+            ),
+            (
+                "MSW_APP_CONFIG",
+                self.session.path().join("bee-app.json").into(),
+            ),
+        ]);
+        let (api, embeds, model) = (self.github.base.clone(), self.embeds.clone(), self.model);
+        let cwd = self.session.path().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let open = move |_: &Path| -> Result<Box<dyn Embedder>, String> {
+                if !model {
+                    return Err("no model".to_owned());
+                }
+                Ok(Box::new(FakeEmbedder {
+                    model: ModelId {
+                        name: "fake".to_owned(),
+                        sha256: "00".to_owned(),
+                    },
+                    embeds: embeds.clone(),
+                }))
+            };
+            let context = corpus::Context {
+                cwd,
+                runner_binary: "/usr/local/bin/mintswarm-runner".into(),
+                env: &|name| env.get(name).cloned(),
+                api_base: &api,
+                embedder: &open,
+            };
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let code = corpus::dispatch(&argv, &context, &mut stdout, &mut stderr);
+            Ran {
+                code,
+                stdout: String::from_utf8(stdout).unwrap(),
+                stderr: String::from_utf8(stderr).unwrap(),
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    // --- replies ---------------------------------------------------------------------------------
+
+    fn ok(&self, body: &Value) {
+        self.github.reply(200, body.to_string());
+    }
+
+    fn refuse(&self) {
+        self.github
+            .reply(422, json!({ "message": "refused" }).to_string());
+    }
+
+    /// The branch head and `config.yaml` at it.
+    fn config(&self) {
+        self.ok(&json!({ "name": "main", "commit": { "sha": HEAD } }));
+        let content = base64::engine::general_purpose::STANDARD.encode(CONFIG);
+        self.ok(&json!({
+            "type": "file",
+            "encoding": "base64",
+            "size": CONFIG.len(),
+            "content": content,
+        }));
+    }
+
+    fn items(&self, items: &Value, date: &str) {
+        self.github
+            .reply_with(200, &[("Date", date)], items.to_string());
+    }
+
+    fn comments(&self, comments: &Value, date: &str) {
+        self.github
+            .reply_with(200, &[("Date", date)], comments.to_string());
+    }
+
+    /// #180's edge reads: its parent #100, its sub-issues #181 and #182, and its blocked-by
+    /// links, #175 here and #42 in another repository.
+    fn edges_180(&self) {
+        self.links_180(&issue(100, OWN), &[issue(181, OWN), issue(182, OWN)]);
+        self.blocked_180();
+    }
+
+    /// #180's parent and sub-issues reads, answering `parent` and the page `subs`.
+    fn links_180(&self, parent: &Value, subs: &[Value]) {
+        self.ok(parent);
+        self.ok(&json!(subs));
+    }
+
+    /// #180's blocked-by read: #175 here and #42 in another repository.
+    fn blocked_180(&self) {
+        self.ok(&json!([
+            {
+                "number": 175,
+                "state": "closed",
+                "repository_url": "https://api.github.com/repos/acme/widgets",
+            },
+            {
+                "number": 42,
+                "state": "open",
+                "repository_url": "https://api.github.com/repos/acme-tools/gadgets",
+            },
+        ]));
+    }
+
+    fn permission(&self, can_write: bool) {
+        let level = if can_write { "write" } else { "read" };
+        self.ok(&json!({ "permission": level, "role_name": level }));
+    }
+
+    fn permissions(&self) {
+        for (_, can_write) in LOGINS {
+            self.permission(can_write);
+        }
+    }
+
+    /// Every reply of a first sync over the recorded pages, listed at `date`.
+    fn first_pass(&self, date: &str) {
+        self.config();
+        self.items(&recorded_items(), date);
+        self.comments(&recorded_comments(), date);
+        self.edges_180();
+        self.permissions();
+    }
+
+    /// The replies of a later pass within the cache's 24 hours, listing `items` and `comments`.
+    fn later_pass(&self, items: &Value, comments: &Value) {
+        self.config();
+        self.items(items, LATER);
+        self.comments(comments, LATER);
+        let lists_180 = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["number"] == 180);
+        if lists_180 {
+            self.edges_180();
+        }
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.github
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .collect()
+    }
+
+    /// The corpus, read-only.
+    fn db(&self) -> Connection {
+        Connection::open_with_flags(
+            self.dir().join("corpus.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+    }
+
+    fn seq(&self) -> i64 {
+        self.db()
+            .query_row("SELECT seq FROM meta", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// Every row of the tables a sync writes, as text, for comparison.
+    fn dump(&self) -> Vec<String> {
+        let db = self.db();
+        let mut rows = Vec::new();
+        for query in [
+            "SELECT source, seq, trackers, model FROM meta",
+            "SELECT tracker_key, number, role, type, state, title, milestone, labels, \
+             author_trusted, url, first_seq, seq, deleted FROM items ORDER BY number",
+            "SELECT * FROM edges ORDER BY number, kind, target_number",
+            "SELECT * FROM documents ORDER BY number, part",
+            "SELECT chunk_id, number, part, ordinal, text FROM chunks ORDER BY chunk_id",
+            "SELECT * FROM authors ORDER BY login",
+        ] {
+            let mut statement = db.prepare(query).unwrap();
+            let columns = statement.column_count();
+            let table = statement
+                .query_map([], |row| {
+                    let mut text = String::new();
+                    for i in 0..columns {
+                        let value: rusqlite::types::Value = row.get(i)?;
+                        text.push_str(&format!("{value:?}|"));
+                    }
+                    Ok(text)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows.push(format!("-- {query}"));
+            rows.extend(table);
+        }
+        rows
+    }
+
+    /// Each document's part and seq, by item.
+    fn document_seqs(&self) -> Vec<(i64, String, i64, String)> {
+        let db = self.db();
+        let mut statement = db
+            .prepare("SELECT number, part, seq, text_sha256 FROM documents ORDER BY number, part")
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// Every edge row as its item, kind and target, ordered.
+    fn edges(&self) -> Vec<(i64, String, i64)> {
+        let db = self.db();
+        let mut statement = db
+            .prepare("SELECT number, kind, target_number FROM edges ORDER BY number, kind, target_number")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// Runs a sync over the replies `script` queues, expecting exit 0 and `changes` changes.
+    async fn sync_changing(&self, changes: i64, script: impl Fn(&World)) {
+        let seq = self.seq();
+        script(self);
+        let ran = self.sync(&[]).await;
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert_eq!(self.seq(), seq + changes);
+    }
+
+    /// Runs the pass `script` queues once more and checks that it changes nothing at all.
+    async fn sync_unchanged(&self, script: impl Fn(&World)) {
+        let before = self.dump();
+        self.sync_changing(0, script).await;
+        assert_eq!(self.dump(), before);
+    }
+
+    /// Each chunk's id with its document, ascending.
+    fn chunk_ids(&self) -> Vec<(i64, i64, String)> {
+        let db = self.db();
+        let mut statement = db
+            .prepare("SELECT chunk_id, number, part FROM chunks ORDER BY chunk_id")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// The names of the corpus entries in the runner directory.
+    fn corpus_entries(&self) -> Vec<String> {
+        fs::read_dir(self.dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("corpus"))
+            .collect()
+    }
+}
+
+fn recorded_items() -> Value {
+    serde_json::from_str(ITEMS).unwrap()
+}
+
+fn recorded_comments() -> Value {
+    serde_json::from_str(COMMENTS).unwrap()
+}
+
+/// This tracker's repository and another one.
+const OWN: &str = "acme/widgets";
+const OTHER: &str = "acme-tools/gadgets";
+
+/// Issue `number` of `repository` as a parent or sub-issue reply names it.
+fn issue(number: u64, repository: &str) -> Value {
+    json!({
+        "number": number,
+        "repository_url": format!("https://api.github.com/repos/{repository}"),
+    })
+}
+
+fn item_of(number: u64) -> Value {
+    recorded_items()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["number"] == number)
+        .unwrap()
+        .clone()
+}
+
+fn assert_failed(ran: &Ran) {
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stderr.starts_with("corpus sync: "), "{}", ran.stderr);
+}
+
+/// `path` with `%3A` decoded.
+fn decoded(path: &str) -> String {
+    path.replace("%3A", ":").replace("%3a", ":")
+}
+
+// --- criterion 1 ----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_stores_the_recorded_items_and_prs() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(!ran.stdout.is_empty());
+
+    let db = world.db();
+    let item = |number: i64| -> (Option<String>, String, bool) {
+        db.query_row(
+            "SELECT type, state, author_trusted FROM items WHERE number = ?1",
+            [number],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    };
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM items", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 4);
+    assert_eq!(item(185), (Some("pr".into()), "merged".into(), true));
+    assert_eq!(item(186), (Some("pr".into()), "open".into(), false));
+    assert_eq!(
+        item(180),
+        (Some("implementation".into()), "open".into(), true)
+    );
+    assert_eq!(item(170), (Some("design".into()), "closed".into(), false));
+
+    let mut edges = db
+        .prepare("SELECT number, kind, target_number FROM edges ORDER BY number, kind")
+        .unwrap();
+    let edges: Vec<(i64, String, i64)> = edges
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        edges,
+        [
+            (180, "blocked_by".to_owned(), 175),
+            (180, "parent".to_owned(), 100),
+        ]
+    );
+
+    let parts: Vec<(i64, String)> = world
+        .document_seqs()
+        .into_iter()
+        .map(|(number, part, _, _)| (number, part))
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            (170, "item".to_owned()),
+            (180, "comment:9001".to_owned()),
+            (180, "item".to_owned()),
+            (185, "item".to_owned()),
+            (186, "item".to_owned()),
+        ]
+    );
+    let trackers: String = db
+        .query_row("SELECT trackers FROM meta", [], |row| row.get(0))
+        .unwrap();
+    let trackers: Value = serde_json::from_str(&trackers).unwrap();
+    assert_eq!(
+        trackers,
+        json!([{ "tracker_key": "widgets", "locator": "acme/widgets", "role": "tracking", "since": SINCE }])
+    );
+    assert_eq!(world.seq(), 9, "four items, five documents");
+    let authors: i64 = db
+        .query_row("SELECT count(*) FROM authors", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(authors, 6);
+}
+
+// --- criterion 2 ----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_sync_rechunks_only_the_edited_document() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let (seq, before, chunks) = (world.seq(), world.document_seqs(), world.chunk_ids());
+    world.embeds.clear();
+
+    let mut items = recorded_items();
+    for item in items.as_array_mut().unwrap() {
+        if item["number"] == 180 {
+            item["body"] = json!("M1 reads issues and pull requests as the runner App.");
+        }
+    }
+    world.later_pass(&items, &recorded_comments());
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq + 1);
+
+    let after = world.document_seqs();
+    for (old, new) in before.iter().zip(&after) {
+        let edited = old.0 == 180 && old.1 == "item";
+        assert_eq!(old.2 != new.2, edited, "{old:?} {new:?}");
+    }
+    let chunks_after = world.chunk_ids();
+    let unchanged = |chunks: &[(i64, i64, String)]| -> BTreeSet<(i64, i64, String)> {
+        chunks
+            .iter()
+            .filter(|(_, number, part)| !(*number == 180 && part == "item"))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(unchanged(&chunks), unchanged(&chunks_after));
+    let old_180: BTreeSet<i64> = chunks
+        .iter()
+        .filter(|(_, number, part)| *number == 180 && part == "item")
+        .map(|(id, ..)| *id)
+        .collect();
+    assert!(chunks_after.iter().all(|(id, ..)| !old_180.contains(id)));
+    let embedded = world.embeds.texts();
+    assert!(!embedded.is_empty());
+    assert!(
+        embedded.iter().all(|text| text.starts_with("#180 ")),
+        "{embedded:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_edit_advances_meta_seq_by_one() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let seq = world.seq();
+
+    let mut comment = recorded_comments()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|comment| comment["id"] == 9001)
+        .unwrap()
+        .clone();
+    comment["body"] = json!("The listing must keep pull requests.");
+    world.later_pass(&json!([]), &json!([comment]));
+    // #180 is not listed, so its item and comments since the cursor are read.
+    world.ok(&item_of(180));
+    world.ok(&json!([]));
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq + 1);
+}
+
+// --- criterion 3 ----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edges_are_read_only_where_summaries_report_them() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let edge_reads: Vec<String> = world
+        .paths()
+        .into_iter()
+        .filter(|path| {
+            path.contains("/parent")
+                || path.contains("/sub_issues")
+                || path.contains("/dependencies/")
+        })
+        .map(|path| path.split('?').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        edge_reads,
+        [
+            format!("{REPO}/issues/180/parent"),
+            format!("{REPO}/issues/180/sub_issues"),
+            format!("{REPO}/issues/180/dependencies/blocked_by"),
+        ]
+    );
+}
+
+// --- criterion 4 ----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrelated_entry_exits_2_and_creates_no_corpus_entry() {
+    let world = World::new().await;
+    fs::write(world.dir().join("notes.txt"), "mine").unwrap();
+    let ran = world.sync(&[]).await;
+    assert_failed(&ran);
+    assert!(world.corpus_entries().is_empty());
+    assert!(world.github.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plane_fed_corpus_exits_2_and_is_left_alone() {
+    let world = World::new().await;
+    fs::write(world.dir().join("runner.yaml"), "{}\n").unwrap();
+    drop(CorpusWriter::open(world.dir(), SourceKind::Plane).unwrap());
+    let before = world.dump();
+    for extra in [&[][..], &["--rebuild"][..]] {
+        let ran = world.sync(extra).await;
+        assert_failed(&ran);
+        assert_eq!(world.dump(), before);
+    }
+    assert!(world.github.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runner_yaml_beside_the_corpus_is_accepted() {
+    let world = World::new().await;
+    fs::write(world.dir().join("runner.yaml"), "{}\n").unwrap();
+    world.first_pass(DATE);
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), 9);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_cannot_open_exits_2_and_creates_no_corpus_entry() {
+    let mut world = World::new().await;
+    world.model = false;
+    let ran = world.sync(&[]).await;
+    assert_failed(&ran);
+    assert!(world.corpus_entries().is_empty());
+    assert!(world.github.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_without_a_tracking_tracker_exits_2() {
+    let world = World::new().await;
+    let setup = SETUP.replace(
+        "- { tracker_key: widgets, repo: acme/widgets }",
+        "- { tracker_key: widgets, repo: acme/widgets, role: source }",
+    );
+    fs::write(world.session.path().join("project-setup.yaml"), setup).unwrap();
+    let ran = world.sync(&[]).await;
+    assert_failed(&ran);
+    assert!(world.corpus_entries().is_empty());
+    assert!(world.github.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_arguments_exit_2_and_send_nothing() {
+    let world = World::new().await;
+    for extra in [
+        &["--rebuild", "--rebuild"][..],
+        &["--force"][..],
+        &["--runner-dir"][..],
+    ] {
+        let ran = world.sync(extra).await;
+        assert_failed(&ran);
+    }
+    assert!(world.corpus_entries().is_empty());
+    assert!(world.github.requests().is_empty());
+}
+
+// --- criterion 5 ----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_exits_2_and_leaves_the_corpus_as_it_was() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let before = world.dump();
+
+    type Script = fn(&World);
+    let cases: [(&str, Script); 6] = [
+        ("/branches/main", |world| world.refuse()),
+        ("/issues?state=all", |world| {
+            world.config();
+            world.refuse();
+        }),
+        ("/issues/comments?", |world| {
+            world.config();
+            world.items(&recorded_items(), LATER);
+            world.refuse();
+        }),
+        ("/issues/180/parent", |world| {
+            world.config();
+            world.items(&recorded_items(), LATER);
+            world.comments(&recorded_comments(), LATER);
+            world.refuse();
+        }),
+        ("/issues/180", |world| {
+            world.config();
+            world.items(&json!([]), LATER);
+            world.comments(&recorded_comments(), LATER);
+            world.refuse();
+        }),
+        ("/collaborators/outsider/permission", |world| {
+            world.config();
+            world.items(&json!([item_of(186)]), EXPIRED);
+            world.comments(&json!([]), EXPIRED);
+            world.refuse();
+        }),
+    ];
+    for (failing, script) in cases {
+        script(&world);
+        let ran = world.sync(&[]).await;
+        assert_failed(&ran);
+        let last = world.paths().pop().unwrap();
+        assert!(
+            last.starts_with(&format!("{REPO}{failing}")),
+            "{failing}: {last}"
+        );
+        assert_eq!(world.dump(), before, "{failing}");
+    }
+}
+
+// --- criterion 6 ----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_sync_resumes_from_meta_seq() {
+    let whole = World::new().await;
+    whole.first_pass(DATE);
+    assert_eq!(whole.sync(&[]).await.code, 0);
+
+    let world = World::new().await;
+    world.embeds.fail_on(Some(3));
+    world.first_pass(DATE);
+    let ran = world.sync(&[]).await;
+    assert_failed(&ran);
+    let applied = world.seq();
+    assert!(applied > 0 && applied < whole.seq(), "{applied}");
+    let kept = world.chunk_ids();
+    let embedded = world.embeds.texts();
+
+    world.embeds.fail_on(None);
+    world.embeds.clear();
+    world.first_pass(DATE);
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), whole.seq());
+    assert_eq!(world.document_seqs(), whole.document_seqs());
+    let after = world.chunk_ids();
+    assert!(kept.iter().all(|chunk| after.contains(chunk)));
+    let again = world.embeds.texts();
+    assert!(embedded.iter().all(|text| !again.contains(text)));
+}
+
+// --- criterion 7 ----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_since_is_the_previous_listing_date() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let first = world.paths().len();
+
+    world.later_pass(&json!([]), &json!([]));
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let listings: Vec<String> = world.paths()[first..]
+        .iter()
+        .filter(|path| path.contains("/issues?") || path.contains("/issues/comments?"))
+        .map(|path| decoded(path))
+        .collect();
+    assert_eq!(listings.len(), 2, "{listings:?}");
+    for listing in &listings {
+        assert!(listing.contains(&format!("since={SINCE}")), "{listing}");
+    }
+    let trackers: String = world
+        .db()
+        .query_row("SELECT trackers FROM meta", [], |row| row.get(0))
+        .unwrap();
+    let trackers: Value = serde_json::from_str(&trackers).unwrap();
+    assert_eq!(trackers[0]["since"], json!("2001-01-01T01:00:00Z"));
+}
+
+// --- parent and sub-issue links -------------------------------------------------------------------
+
+/// The first pass, with #170 listed as a sub-issue of #180.
+async fn with_170_under_180(world: &World) {
+    world.config();
+    world.items(&recorded_items(), DATE);
+    world.comments(&recorded_comments(), DATE);
+    world.links_180(
+        &issue(100, OWN),
+        &[issue(181, OWN), issue(182, OWN), issue(170, OWN)],
+    );
+    world.blocked_180();
+    world.permissions();
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(world.edges().contains(&(170, "parent".to_owned(), 180)));
+}
+
+/// #180 alone, listed at `LATER` with `subs` sub-issues by its summary, and no comments.
+fn listing_180(world: &World, subs: u64) {
+    let mut item = item_of(180);
+    item["sub_issues_summary"]["total"] = json!(subs);
+    world.config();
+    world.items(&json!([item]), LATER);
+    world.comments(&json!([]), LATER);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn links_into_another_repository_are_skipped() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+
+    // #180's parent and a sub-issue numbered 170 are in another repository: #180 loses its
+    // parent, and the stored #170 of this tracker gains none.
+    let script = |world: &World| {
+        listing_180(world, 3);
+        world.links_180(
+            &issue(185, OTHER),
+            &[issue(181, OWN), issue(182, OWN), issue(170, OTHER)],
+        );
+        world.blocked_180();
+    };
+    world.sync_changing(1, script).await;
+    assert_eq!(world.edges(), [(180, "blocked_by".to_owned(), 175)]);
+    world.sync_unchanged(script).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_that_no_longer_lists_a_stored_child_clears_its_parent() {
+    let world = World::new().await;
+    with_170_under_180(&world).await;
+
+    let script = |world: &World| {
+        listing_180(world, 2);
+        world.links_180(&issue(100, OWN), &[issue(181, OWN), issue(182, OWN)]);
+        world.blocked_180();
+    };
+    world.sync_changing(1, script).await;
+    assert_eq!(
+        world.edges(),
+        [
+            (180, "blocked_by".to_owned(), 175),
+            (180, "parent".to_owned(), 100),
+        ]
+    );
+    world.sync_unchanged(script).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_whose_summary_reports_no_sub_issues_clears_its_stored_children() {
+    let world = World::new().await;
+    with_170_under_180(&world).await;
+
+    // No parent or sub-issue read is made; #180 keeps its own stored parent.
+    let script = |world: &World| {
+        listing_180(world, 0);
+        world.blocked_180();
+    };
+    world.sync_changing(1, script).await;
+    assert_eq!(
+        world.edges(),
+        [
+            (180, "blocked_by".to_owned(), 175),
+            (180, "parent".to_owned(), 100),
+        ]
+    );
+    world.sync_unchanged(script).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_child_newly_listed_by_a_parent_gains_its_parent() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+
+    let script = |world: &World| {
+        listing_180(world, 3);
+        world.links_180(
+            &issue(100, OWN),
+            &[issue(181, OWN), issue(182, OWN), issue(170, OWN)],
+        );
+        world.blocked_180();
+    };
+    world.sync_changing(1, script).await;
+    assert_eq!(
+        world.edges(),
+        [
+            (170, "parent".to_owned(), 180),
+            (180, "blocked_by".to_owned(), 175),
+            (180, "parent".to_owned(), 100),
+        ]
+    );
+    world.sync_unchanged(script).await;
+}
+
+// --- titles, trust and rebuilds --------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retitled_item_rereads_and_rechunks_all_its_comments() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let before = world.document_seqs();
+    world.embeds.clear();
+
+    let mut retitled = item_of(180);
+    retitled["title"] = json!("feat(runner): GitHub REST reads");
+    let mut items = recorded_items();
+    for item in items.as_array_mut().unwrap() {
+        if item["number"] == 180 {
+            *item = retitled.clone();
+        }
+    }
+    let first = world.paths().len();
+    let comments_180: Vec<Value> = recorded_comments()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|comment| comment["issue_url"].as_str().unwrap().ends_with("/180"))
+        .cloned()
+        .collect();
+    // The listing names no comment of #180, so only the re-read brings 9001 in.
+    let others: Vec<Value> = recorded_comments()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|comment| !comment["issue_url"].as_str().unwrap().ends_with("/180"))
+        .cloned()
+        .collect();
+    world
+        .sync_changing(3, |world| {
+            world.later_pass(&items, &json!(others));
+            world.ok(&retitled);
+            world.ok(&json!(comments_180));
+        })
+        .await;
+    let rereads: Vec<String> = world.paths()[first..]
+        .iter()
+        .filter(|path| path.starts_with(&format!("{REPO}/issues/180/comments")))
+        .map(|path| decoded(path))
+        .collect();
+    assert_eq!(rereads.len(), 1, "{rereads:?}");
+    assert!(!rereads[0].contains("since="), "{}", rereads[0]);
+
+    let after = world.document_seqs();
+    for (old, new) in before.iter().zip(&after) {
+        assert_eq!(old.2 != new.2, old.0 == 180, "{old:?} {new:?}");
+    }
+    let embedded = world.embeds.texts();
+    assert!(
+        embedded
+            .iter()
+            .any(|text| text.contains("keep pull requests"))
+    );
+    world
+        .sync_unchanged(|world| world.later_pass(&items, &json!(others)))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_whose_author_lost_trust_is_tombstoned() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+
+    let comment = recorded_comments()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|comment| comment["id"] == 9001)
+        .unwrap()
+        .clone();
+    // Two days on every cached permission has expired: #180's orphan read, then helper, who
+    // can no longer write, and maintainer, who still can.
+    let script = |world: &World| {
+        world.config();
+        world.items(&json!([]), EXPIRED);
+        world.comments(&json!([comment.clone()]), EXPIRED);
+        world.ok(&item_of(180));
+        world.ok(&json!([]));
+    };
+    world
+        .sync_changing(1, |world| {
+            script(world);
+            world.permission(false);
+            world.permission(true);
+        })
+        .await;
+    let deleted: bool = world
+        .db()
+        .query_row(
+            "SELECT deleted FROM documents WHERE number = 180 AND part = 'comment:9001'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(deleted);
+    world.sync_unchanged(script).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_of_a_filled_corpus_lists_everything_again() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let before = world.dump();
+    let first = world.paths().len();
+
+    world.first_pass(DATE);
+    let ran = world.sync(&["--rebuild"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.dump(), before);
+    let listings: Vec<String> = world.paths()[first..]
+        .iter()
+        .filter(|path| path.contains("/issues?") || path.contains("/issues/comments?"))
+        .map(|path| decoded(path))
+        .collect();
+    assert_eq!(listings.len(), 2, "{listings:?}");
+    assert!(listings.iter().all(|path| !path.contains("since=")));
+    // Listed again at the same `Date`, within the authors cache.
+    world
+        .sync_unchanged(|world| {
+            world.config();
+            world.items(&recorded_items(), DATE);
+            world.comments(&recorded_comments(), DATE);
+            world.edges_180();
+        })
+        .await;
+}
+
+// --- the settings location -------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_config_is_read_at_the_settings_location() {
+    let world = World::new().await;
+    let setup = SETUP.replace(
+        "settings: { repo: acme/widgets, ref: main, path: .mintswarm }",
+        "settings: { repo: acme/widgets, ref: mintswarm-settings, path: factory }",
+    );
+    fs::write(world.session.path().join("project-setup.yaml"), setup).unwrap();
+    world.first_pass(DATE);
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let paths = world.paths();
+    assert!(
+        paths[0].starts_with(&format!("{REPO}/branches/mintswarm-settings")),
+        "{}",
+        paths[0]
+    );
+    assert!(
+        paths[1].starts_with(&format!("{REPO}/contents/factory/config.yaml")),
+        "{}",
+        paths[1]
+    );
+}

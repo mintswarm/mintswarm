@@ -17,6 +17,8 @@
 //!   at its `---` lines and reads the block as its kind's, and the renderers of its data keys
 //!   for people, such as the questions as `## Questions` bullets and an assessment's envelope as
 //!   its Confidence, Hard triggers and Doubt lines.
+//! - [`related`]: the relation stop rule, the `duplicate` and `contradicts` rows of a related
+//!   list that no `must_decide` question names, which the floors and `tool related check` share.
 //! - [`plan_floor`]: the plan floor, `plan-approval/floor.py`'s rules over a sha256-bound input
 //!   bundle.
 //! - [`decomposition_floor`]: the decomposition floor, `decomposition-approval/floor.py`'s
@@ -84,6 +86,7 @@ pub mod plan_floor;
 pub mod pr_labels;
 pub mod py;
 pub mod readiness;
+pub mod related;
 pub mod render;
 pub mod run_facts;
 pub mod size;

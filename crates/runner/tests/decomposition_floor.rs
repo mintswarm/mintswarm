@@ -223,7 +223,7 @@ fn a_clean_run_reads_the_config_at_the_base() {
         "clean   children-block\nclean   unique-keys\nclean   child-component\n\
          clean   known-components\nclean   depends-on-siblings\nclean   no-cycles\n\
          clean   external-waits\nclean   child-sections\nclean   section-layout\n\
-         clean   coverage\nfloor: clean\n"
+         clean   coverage\nclean   related-questions\nfloor: clean\n"
     );
     assert!(output.stderr.is_empty());
     let record = sandbox.record();
@@ -272,6 +272,40 @@ fn a_hit_run_exits_1() {
         "{}",
         stdout(&output)
     );
+}
+
+/// The base decomposition with `existing: <existing>` on child `b`.
+fn with_existing(existing: &str) -> String {
+    let base = decomposition("agents, web");
+    let waits = "    external_waits: [859]\n";
+    assert!(base.contains(waits), "child b has its waits");
+    base.replacen(waits, &format!("{waits}    existing: {existing}\n"), 1)
+}
+
+#[test]
+fn a_child_existing_issue_passes_and_a_bad_one_is_a_block_hit() {
+    let sandbox = Sandbox::new();
+    sandbox.write("existing.md", with_existing("1299").as_bytes());
+    let output = sandbox.run(&args("cases/existing.md", "cases/issue.md", "base"));
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert!(
+        stdout(&output).ends_with("floor: clean\n"),
+        "{}",
+        stdout(&output)
+    );
+
+    let refusal = format!(
+        "hit     children-block: {}",
+        mintswarm_rules::decomposition_floor::NOT_A_DECOMPOSITION
+    );
+    for (name, existing) in [("zero", "0"), ("negative", "-1"), ("string", "\"x\"")] {
+        let file = format!("existing-{name}.md");
+        sandbox.write(&file, with_existing(existing).as_bytes());
+        let output = sandbox.run(&args(&format!("cases/{file}"), "cases/issue.md", "base"));
+        assert_eq!(output.status.code(), Some(1), "{name}: {}", stderr(&output));
+        let lines = stdout(&output);
+        assert!(lines.contains(&refusal), "{name}: {lines}");
+    }
 }
 
 #[test]

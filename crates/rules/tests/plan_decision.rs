@@ -547,3 +547,91 @@ fn human_runs_neither_the_floor_nor_the_decision() {
         assert_eq!(refused.message(), plan_decision::assessment_required(mode));
     }
 }
+
+/// `bundle` with a plan frontmatter holding a `duplicate` and a `contradicts` row before its
+/// plan, and a plan record whose `must_decide` questions name both.
+fn with_related_rows(bundle: &Bundle) -> Bundle {
+    let questions = ["Is #12 the same change?", "Does #13 still stand?"];
+    let frontmatter = format!(
+        "---\nstatus: needs_input\nartefact: plan\nquestions:\n{}reason: \"\"\nrelated:\n  - \
+         {{item: \"#12\", relation: duplicate, evidence: Both ask for it.}}\n  - {{item: \"#13\", \
+         relation: contradicts, evidence: It undoes it.}}\n---\n",
+        questions
+            .iter()
+            .enumerate()
+            .map(|(i, question)| format!(
+                "  - id: q{}\n    kind: must_decide\n    question: {question:?}\n    why: A case.\n    \
+                 shape: yes_no\n",
+                i + 1
+            ))
+            .collect::<String>()
+    );
+    let plan = format!(
+        "{frontmatter}{}",
+        std::str::from_utf8(&bundle.plan.bytes).expect("a UTF-8 plan")
+    );
+    let record = serde_json::json!({
+        "questions": questions
+            .iter()
+            .map(|question| serde_json::json!({"kind": "must_decide", "question": question}))
+            .collect::<Vec<_>>(),
+    })
+    .to_string();
+    Bundle {
+        plan: Item::new(&bundle.plan.path, plan.into_bytes()),
+        plan_record: Some(Item::new(
+            bundle.plan.path.replace(".md", ".result.json"),
+            record.into_bytes(),
+        )),
+        ..bundle.clone()
+    }
+}
+
+#[test]
+fn a_duplicate_or_contradicts_row_with_its_question_never_decides_auto() {
+    let (run, _, _, _) = floor_only_runs(Mode::Judged)
+        .into_iter()
+        .find(|(_, _, _, verdict)| *verdict == Verdict::Clean)
+        .expect("a clean floor run");
+    for mode in [Mode::Shadow, Mode::Judged, Mode::DangerouslyAuto] {
+        let bundle = with_related_rows(&in_mode(&run.bundle, mode));
+        let floor = plan_floor::floor(&bundle).expect("a usable bundle");
+        assert_eq!(floor.record().verdict, Verdict::Hit, "{}", mode.name());
+        let verdict = floor.text();
+        let inputs = Inputs {
+            bundle: &bundle,
+            issue: run.issue,
+            verdict: Input::Bytes(verdict.as_bytes()),
+            assessment: (mode != Mode::DangerouslyAuto)
+                .then(|| assessment(&run, input(run.assessment.as_ref())))
+                .flatten(),
+            glossary: Some(&run.glossary),
+        };
+        let decided = plan_decision::decide(&inputs).expect("usable input");
+        let record = decided.record();
+        assert_eq!(
+            (record.decision, record.judged_decision),
+            (Decision::Human, Decision::Human),
+            "{}",
+            mode.name()
+        );
+        assert_eq!(
+            record.layers.floor.status,
+            LayerStatus::Usable,
+            "{}",
+            mode.name()
+        );
+    }
+    let human = with_related_rows(&in_mode(&run.bundle, Mode::Human));
+    let refused = plan_floor::floor(&human).expect_err("the floor does not run");
+    assert_eq!(refused.message(), plan_floor::HUMAN_REFUSED);
+    let inputs = Inputs {
+        bundle: &human,
+        issue: run.issue,
+        verdict: Input::Missing,
+        assessment: assessment(&run, input(run.assessment.as_ref())),
+        glossary: Some(&run.glossary),
+    };
+    let refused = plan_decision::decide(&inputs).expect_err("the decision does not run");
+    assert_eq!(refused.message(), plan_floor::HUMAN_REFUSED);
+}

@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use clap::{Parser, Subcommand};
 use mintswarm_github::GITHUB_API;
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
+use mintswarm_runner::corpus::embed::{Embedder, model_dir};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::journal::{self, JOURNAL_ENV};
 use mintswarm_runner::popular_names;
@@ -23,9 +24,10 @@ use mintswarm_runner::tool::landing_facts;
 use mintswarm_runner::tool::landing_floor;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
-    address, artefact, check, commit, decomposition_floor, fact, frontmatter, gate_launch,
+    address, artefact, check, commit, corpus, decomposition_floor, fact, frontmatter, gate_launch,
     gate_paths, gate_select, glossary, guideline_pack, job_inputs, msw_vcs, plan_decision,
-    plan_floor, pr, pr_labels, push, readiness, render_agents, run_gates, save_output, ship, size,
+    plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates, save_output,
+    ship, size,
 };
 
 /// The mintswarm runner
@@ -366,6 +368,19 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
+    /// Fill the runner directory's tracker corpus from the project's GitHub tracker with
+    /// MSW_TOKEN, in one incremental pass (sync), or write an issue's tracker seed from it into
+    /// the job's inputs (seed)
+    #[command(
+        name = "corpus",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild]\n       mintswarm-runner tool corpus seed --issue N --runner-dir DIR --stage S --round R"
+    )]
+    Corpus {
+        /// `sync ...` or `seed ...`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
     /// One address round: commit the staged work as the bot, write the next review's inputs, run
     /// the local gates with --local-gates, push (with a lease only after a rebase round), publish
     /// the address document and set the state to in review, resuming after the last completed
@@ -425,6 +440,18 @@ enum Tool {
     )]
     Frontmatter {
         /// `show PATH | render PATH --key KEY`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Check a stage artefact's related list: each duplicate or contradicts row needs a
+    /// must_decide question naming its item
+    #[command(
+        name = "related",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool related check --artefact PATH"
+    )]
+    Related {
+        /// `check --artefact PATH`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -820,6 +847,28 @@ fn main() -> ExitCode {
                 &mut io::stderr().lock(),
             )
         }
+        Command::Tool(Tool::Corpus { .. }) => {
+            // the tool's own exit code: seed's set-up and unknown-issue classes pass through
+            let (argv, cwd) = operands_and_cwd();
+            let code = corpus::dispatch(
+                &argv,
+                &corpus::Context {
+                    cwd,
+                    // an unknown path is refused by seed before it writes anything
+                    runner_binary: std::env::current_exe().unwrap_or_default(),
+                    env: &|name| std::env::var_os(name),
+                    api_base: GITHUB_API,
+                    embedder: &|dir| {
+                        model_dir::open(dir)
+                            .map(|embedder| Box::new(embedder) as Box<dyn Embedder>)
+                            .map_err(|err| chain(&err))
+                    },
+                },
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            );
+            return ExitCode::from(code);
+        }
         Command::Tool(Tool::RenderAgents { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             render_agents::run(
@@ -850,6 +899,16 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Frontmatter { .. }) => {
             let (argv, cwd) = operands_and_cwd();
             frontmatter::run(
+                &argv,
+                &cwd,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Related { .. }) => {
+            // 0 clean, 1 a row no must_decide question names, 2 unusable input
+            let (argv, cwd) = operands_and_cwd();
+            related::run(
                 &argv,
                 &cwd,
                 &mut io::stdout().lock(),

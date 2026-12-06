@@ -1,10 +1,13 @@
 //! The data keys of a decomposition's frontmatter: its children, each with its key, kind, title,
-//! components, sibling edges and external waits, and its related list. The proto
+//! components, sibling edges and external waits, the existing issue it reuses if any, and its
+//! related list. The proto
 //! `DecompositionData` is the source of the generated schema; these types read the same keys, and
 //! `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
 //!
 //! A child's body is not here: it is the prose section `### <key>` under the document's
 //! `## Children`.
+
+use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +49,11 @@ pub struct DecompositionChild {
     /// The numbers of the existing issues in the same repository the child is blocked by.
     #[serde(default, deserialize_with = "null_as_default")]
     pub external_waits: Vec<u32>,
+    /// The number of the existing issue in the same repository that the child is: the child
+    /// filing step files no issue for it and writes its blocked-by links on that issue. Absent
+    /// or `null` for a child to be filed; 0 is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing: Option<NonZeroU32>,
 }
 
 /// What a decomposition child becomes when it is filed.
