@@ -25,7 +25,7 @@ use super::save_output::write_both;
 use crate::exec::git::{Documents, FreshStore, GitStore, plan_floor_bundle};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool plan-floor --plan PATH --components NAMES \
+pub const USAGE: &str = "usage: mintswarm-runner tool plan-floor --worktree DIR --plan PATH --components NAMES \
                          --base REF [--issue-document PATH] [--analysis PATH] [--screen PATH]";
 
 /// The verdict, relative to the job's worktree.

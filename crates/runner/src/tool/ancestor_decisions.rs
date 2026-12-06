@@ -106,8 +106,8 @@ use crate::exec::git::{GitError, GitStore};
 
 /// The usage lines, one per subcommand.
 pub const USAGE: &str =
-    "usage: mintswarm-runner tool ancestor-decisions fetch --repo OWNER/NAME --issue N [--out DIR]
-       mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base COMMIT";
+    "usage: mintswarm-runner tool ancestor-decisions --worktree DIR fetch --repo OWNER/NAME --issue N [--out DIR]
+       mintswarm-runner tool ancestor-decisions --worktree DIR assemble --responses DIR --issue N --base COMMIT";
 
 /// Where fetch saves the responses without `--out`, relative to the job's worktree.
 pub const RESPONSES: &str = ".mintswarm/job/ancestors/responses";

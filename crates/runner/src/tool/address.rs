@@ -101,7 +101,7 @@ use super::step_record::StepKey;
 use crate::exec::gate_slots::SLOT_ROOT;
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool address N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --address PATH [--local-gates --rounds DIR] [--force-with-lease=SHA] [--workflows-write]";
+pub const USAGE: &str = "usage: mintswarm-runner tool address --worktree DIR N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --address PATH [--local-gates --rounds DIR] [--force-with-lease=SHA] [--workflows-write]";
 
 /// The flags that take a value.
 const VALUED: [&str; 7] = [

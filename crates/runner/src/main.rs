@@ -102,7 +102,7 @@ enum Tool {
     #[command(
         name = "plan-floor",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool plan-floor --plan PATH --components NAMES --base REF [--issue-document PATH] [--analysis PATH] [--screen PATH]"
+        override_usage = "mintswarm-runner tool plan-floor --worktree DIR --plan PATH --components NAMES --base REF [--issue-document PATH] [--analysis PATH] [--screen PATH]"
     )]
     PlanFloor {
         /// The arguments of `floor.py`, checked by the tool itself
@@ -114,7 +114,7 @@ enum Tool {
     #[command(
         name = "decomposition-floor",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool decomposition-floor --decomposition PATH --issue-document PATH --base REF"
+        override_usage = "mintswarm-runner tool decomposition-floor --worktree DIR --decomposition PATH --issue-document PATH --base REF"
     )]
     DecompositionFloor {
         /// The arguments of `floor.py`, checked by the tool itself
@@ -125,7 +125,7 @@ enum Tool {
     #[command(
         name = "plan-decision",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool plan-decision --issue N --components NAMES --plan PATH --issue-document PATH --analysis PATH --assessment PATH --assessment-artifact REF --base REF --harness NAME --model NAME [--screen PATH]"
+        override_usage = "mintswarm-runner tool plan-decision --worktree DIR --issue N --components NAMES --plan PATH --issue-document PATH --analysis PATH --assessment PATH --assessment-artifact REF --base REF --harness NAME --model NAME [--screen PATH]"
     )]
     PlanDecision {
         /// The arguments of `decision.py`, checked by the tool itself
@@ -136,7 +136,7 @@ enum Tool {
     #[command(
         name = "pr-labels",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool pr-labels --base COMMIT --pr-labels PATH --repo-labels PATH [--head COMMIT] [--band BAND]"
+        override_usage = "mintswarm-runner tool pr-labels --worktree DIR --base COMMIT --pr-labels PATH --repo-labels PATH [--head COMMIT] [--band BAND]"
     )]
     PrLabels {
         /// The tool's arguments, checked by the tool itself
@@ -147,7 +147,7 @@ enum Tool {
     #[command(
         name = "gate-select",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool gate-select --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]"
+        override_usage = "mintswarm-runner tool gate-select --worktree DIR --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]"
     )]
     GateSelect {
         /// The tool's arguments, checked by the tool itself
@@ -158,7 +158,7 @@ enum Tool {
     #[command(
         name = "gate-launch",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool gate-launch --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]"
+        override_usage = "mintswarm-runner tool gate-launch --worktree DIR --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]"
     )]
     GateLaunch {
         /// The tool's arguments, checked by the tool itself
@@ -169,7 +169,7 @@ enum Tool {
     #[command(
         name = "glossary",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool glossary propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]"
+        override_usage = "mintswarm-runner tool glossary --worktree DIR propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]"
     )]
     Glossary {
         /// The tool's arguments, checked by the tool itself
@@ -185,7 +185,7 @@ enum Tool {
     #[command(
         name = "gate-paths",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool gate-paths --setup FILE --location DIR"
+        override_usage = "mintswarm-runner tool gate-paths --worktree DIR --setup FILE --location DIR"
     )]
     GatePaths {
         /// `--setup FILE --location DIR`, checked by the tool itself
@@ -197,7 +197,7 @@ enum Tool {
     #[command(
         name = "run-gates",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool run-gates [--cache DIR | --verdict | --failures]"
+        override_usage = "mintswarm-runner tool run-gates --worktree DIR [--cache DIR | --verdict | --failures]"
     )]
     RunGates {
         /// `[--cache DIR | --verdict | --failures]`, checked by the tool itself
@@ -209,7 +209,7 @@ enum Tool {
     #[command(
         name = "commit",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool commit [-m MSG]... [--config PATH] [--hook] [-- PATHS...]"
+        override_usage = "mintswarm-runner tool commit --worktree DIR [-m MSG]... [--config PATH] [--hook] [-- PATHS...]"
     )]
     Commit {
         /// The tool's arguments, checked by the tool itself
@@ -222,7 +222,7 @@ enum Tool {
     #[command(
         name = "report-gates",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool report-gates --config PATH [--check] | --clean"
+        override_usage = "mintswarm-runner tool report-gates --worktree DIR --config PATH [--check] | --clean"
     )]
     ReportGates {
         /// `--config PATH [--check] | --clean`, checked by the tool itself
@@ -234,8 +234,8 @@ enum Tool {
     #[command(
         name = "keep-round",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool keep-round gates N --head SHA --rounds DIR; \
-                          mintswarm-runner tool keep-round review N --head SHA --rounds DIR \
+        override_usage = "mintswarm-runner tool keep-round --worktree DIR gates N --head SHA --rounds DIR; \
+                          mintswarm-runner tool keep-round --worktree DIR review N --head SHA --rounds DIR \
                           [--no-address]"
     )]
     KeepRound {
@@ -247,7 +247,7 @@ enum Tool {
     #[command(
         name = "job-inputs",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool job-inputs RECORD..."
+        override_usage = "mintswarm-runner tool job-inputs --worktree DIR RECORD..."
     )]
     JobInputs {
         /// The result records, checked by the tool itself
@@ -259,7 +259,7 @@ enum Tool {
     #[command(
         name = "new-packages",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool new-packages --base REF --head REV --out DIR"
+        override_usage = "mintswarm-runner tool new-packages --worktree DIR --base REF --head REV --out DIR"
     )]
     NewPackages {
         /// The arguments of `new-packages.py`, checked by the tool itself
@@ -296,9 +296,9 @@ enum Tool {
     #[command(
         name = "landing-facts",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool landing-facts fetch --repo OWNER/NAME --pr N \
+        override_usage = "mintswarm-runner tool landing-facts --worktree DIR fetch --repo OWNER/NAME --pr N \
                           --issue N --head SHA [--out DIR]\n       \
-                          mintswarm-runner tool landing-facts assemble --responses DIR --pr N \
+                          mintswarm-runner tool landing-facts --worktree DIR assemble --responses DIR --pr N \
                           --issue N --head REF --base REF --approver LOGIN --approved-at TIME \
                           [--approval-url URL] [--approval-id ID] [--decision PATH] \
                           [--kickoff-floor PATH] [--assessment PATH] --rounds DIR"
@@ -312,7 +312,7 @@ enum Tool {
     #[command(
         name = "landing-floor",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool landing-floor --plan PATH --components NAMES --base REF --head REF --facts PATH"
+        override_usage = "mintswarm-runner tool landing-floor --worktree DIR --plan PATH --components NAMES --base REF --head REF --facts PATH"
     )]
     LandingFloor {
         /// The arguments of `floor.py`, checked by the tool itself
@@ -336,7 +336,7 @@ enum Tool {
     #[command(
         name = "pr",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool pr open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH --issue N --config-commit COMMIT [--labels NAMES]"
+        override_usage = "mintswarm-runner tool pr --worktree DIR open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH --issue N --config-commit COMMIT [--labels NAMES]"
     )]
     Pr {
         /// The tool's arguments, checked by the tool itself
@@ -347,7 +347,7 @@ enum Tool {
     #[command(
         name = "push",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool push BRANCH --repo OWNER/NAME --work-branch BRANCH [--force-with-lease=SHA] [--workflows-write]"
+        override_usage = "mintswarm-runner tool push --worktree DIR BRANCH --repo OWNER/NAME --work-branch BRANCH [--force-with-lease=SHA] [--workflows-write]"
     )]
     Push {
         /// The tool's arguments, checked by the tool itself
@@ -359,7 +359,7 @@ enum Tool {
     #[command(
         name = "field",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool field <name> set <value> --issue N --base COMMIT --repo OWNER/NAME"
+        override_usage = "mintswarm-runner tool field --worktree DIR <name> set <value> --issue N --base COMMIT --repo OWNER/NAME"
     )]
     Field {
         /// The tool's arguments, checked by the tool itself
@@ -372,7 +372,7 @@ enum Tool {
     #[command(
         name = "ship",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool ship --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]"
+        override_usage = "mintswarm-runner tool ship --worktree DIR --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]"
     )]
     Ship {
         /// The tool's arguments, checked by the tool itself
@@ -385,7 +385,7 @@ enum Tool {
     #[command(
         name = "ancestor-decisions",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool ancestor-decisions fetch --repo OWNER/NAME --issue N [--out DIR]\n       mintswarm-runner tool ancestor-decisions assemble --responses DIR --issue N --base COMMIT"
+        override_usage = "mintswarm-runner tool ancestor-decisions --worktree DIR fetch --repo OWNER/NAME --issue N [--out DIR]\n       mintswarm-runner tool ancestor-decisions --worktree DIR assemble --responses DIR --issue N --base COMMIT"
     )]
     AncestorDecisions {
         /// The tool's arguments, checked by the tool itself
@@ -412,7 +412,7 @@ enum Tool {
     #[command(
         name = "address",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool address N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --address PATH [--local-gates --rounds DIR] [--force-with-lease=SHA] [--workflows-write]"
+        override_usage = "mintswarm-runner tool address --worktree DIR N --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --address PATH [--local-gates --rounds DIR] [--force-with-lease=SHA] [--workflows-write]"
     )]
     Address {
         /// The tool's arguments, checked by the tool itself
@@ -424,7 +424,7 @@ enum Tool {
     #[command(
         name = "render-agents",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool render-agents [--check]"
+        override_usage = "mintswarm-runner tool render-agents --worktree DIR [--check]"
     )]
     RenderAgents {
         /// `[--check]`, checked by the tool itself
@@ -436,7 +436,7 @@ enum Tool {
     #[command(
         name = "readiness",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool readiness --ref REF [--json PATH] [--run-gates]"
+        override_usage = "mintswarm-runner tool readiness --worktree DIR --ref REF [--json PATH] [--run-gates]"
     )]
     Readiness {
         /// `--ref REF [--json PATH] [--run-gates]`, checked by the tool itself
@@ -473,7 +473,7 @@ enum Tool {
     #[command(
         name = "related",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool related check --artefact PATH | mintswarm-runner tool related write --artefact PATH --repo OWNER/NAME --issue N --project-setup FILE --config-commit COMMIT"
+        override_usage = "mintswarm-runner tool related check --artefact PATH | mintswarm-runner tool related --worktree DIR write --artefact PATH --repo OWNER/NAME --issue N --project-setup FILE --config-commit COMMIT"
     )]
     Related {
         /// `check --artefact PATH | write --artefact PATH --repo OWNER/NAME --issue N
@@ -486,7 +486,7 @@ enum Tool {
     #[command(
         name = "guideline-pack",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool guideline-pack check [--root DIR] [--base REF] | mintswarm-runner tool guideline-pack render PACK [--root DIR] [name=value ...]"
+        override_usage = "mintswarm-runner tool guideline-pack --worktree DIR check [--root DIR] [--base REF] | mintswarm-runner tool guideline-pack --worktree DIR render PACK [--root DIR] [name=value ...]"
     )]
     GuidelinePack {
         /// `check ...` or `render ...`, checked by the tool itself
@@ -500,11 +500,12 @@ enum Tool {
     #[command(
         name = "fact",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool fact append [--repo OWNER/NAME --issue N --base COMMIT] [--json TEXT]\n       \
-                          mintswarm-runner tool fact end --run ID --outcome PATH\n       \
+        override_usage = "mintswarm-runner tool fact append [--json TEXT]\n       \
+                          mintswarm-runner tool fact --worktree DIR append --repo OWNER/NAME --issue N --base COMMIT [--json TEXT]\n       \
+                          mintswarm-runner tool fact --worktree DIR end --run ID --outcome PATH\n       \
                           mintswarm-runner tool fact request --repo OWNER/NAME --issue N --kind K --stage S [--stage S ...] [--url U] [--time RFC3339] [--where github|session]\n       \
                           mintswarm-runner tool fact decision --repo OWNER/NAME --issue N --kind K --stage S [--stage S ...] [--url U] [--request-url R] --time RFC3339 --actor-kind A --actor LOGIN --verdict V [--where github|session]\n       \
-                          mintswarm-runner tool fact root --repo OWNER/NAME --issue N --base COMMIT --outcome merged|decomposed|closed --end RFC3339 [--landed-by PR] [--require-kind KIND]"
+                          mintswarm-runner tool fact --worktree DIR root --repo OWNER/NAME --issue N --base COMMIT --outcome merged|decomposed|closed --end RFC3339 [--landed-by PR] [--require-kind KIND]"
     )]
     Fact {
         /// `append ...`, `end ...`, `request ...`, `decision ...` or `root ...`, checked by the

@@ -69,7 +69,7 @@ pub(super) mod checkout;
 mod probe;
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool gate-select --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]";
+pub const USAGE: &str = "usage: mintswarm-runner tool gate-select --worktree DIR --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]";
 
 /// The switch that selects every gate.
 const ALL: &str = "--all";

@@ -231,7 +231,7 @@ fn check_reports_missing_differs_and_orphan() {
          line 10 differs from the rendered stage\n\
          missing: .claude/agents/msw-review.md\n\
          orphan: .claude/agents/msw-zz.md\n\
-         run mintswarm-runner tool render-agents to regenerate\n"
+         run mintswarm-runner tool render-agents --worktree . to regenerate\n"
     );
     assert_eq!(stderr(&output), "");
 }
@@ -348,7 +348,7 @@ fn bad_arguments_exit_2() {
         let output = tree.run(args);
         let line = assert_unusable(&output, "usage: ");
         assert_eq!(
-            line, "usage: mintswarm-runner tool render-agents [--check]\n",
+            line, "usage: mintswarm-runner tool render-agents --worktree DIR [--check]\n",
             "{args:?}"
         );
     }

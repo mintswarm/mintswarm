@@ -93,7 +93,7 @@ use crate::exec::git::{GitError, GitLocationReader, GitStore};
 use crate::journal::{self, JOURNAL_ENV};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool field <name> set <value> --issue N --base COMMIT --repo OWNER/NAME";
+pub const USAGE: &str = "usage: mintswarm-runner tool field --worktree DIR <name> set <value> --issue N --base COMMIT --repo OWNER/NAME";
 
 /// The variable naming the field id cache.
 pub const CACHE_VAR: &str = "MSW_FIELD_CACHE";

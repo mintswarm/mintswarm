@@ -993,7 +993,8 @@ msw_stub_save() {
     fi
     printf '{"outputs": [{"path": "%s"}]}\n' "$2" >"${2%.md}.result.json"
 }
-# msw_tool --head REF TOOL [--worktree DIR] ARGS..., the --worktree dropped but for fact:
+# msw_tool --head REF TOOL [--worktree DIR] ARGS...: a worker tool without --worktree or a
+# path-only tool with one fails the case; the --worktree is then dropped but for fact:
 # save-output ARGS...: msw_stub_save; job-inputs RECORD: logs the record's name,
 # then exits $MSW_STUB_JOB_INPUTS (0 when unset); keep-round KIND N: logs both; frontmatter show
 # PATH: $MSW_STUB/frontmatter/<the path's name without .md>.json, or exit 2 when the case has none,
@@ -1005,7 +1006,17 @@ msw_stub_save() {
 msw_tool() {
     local n
     if [ "${1:-}" = --head ]; then shift 2; fi
-    # a worker tool's --worktree goes; fact keeps its own, which the fact log records
+    # as the binary: a worker tool needs --worktree right after its name, a path-only tool refuses
+    # it; then it goes, but for fact, which keeps its own for the fact log to check
+    case "${1:-}" in
+    save-output | artefact | size | frontmatter | check | prefetch | screen)
+        [ "${2:-}" != --worktree ] || msw_fail "path-only tool $1 given --worktree: $*"
+        ;;
+    fact | corpus | related | tracker) ;;
+    *)
+        [ "${2:-}" = --worktree ] && [ -n "${3:-}" ] || msw_fail "worker tool ${1:-} without --worktree: $*"
+        ;;
+    esac
     if [ "${1:-}" != fact ] && [ "${2:-}" = --worktree ]; then set -- "$1" "${@:4}"; fi
     if [ "${1:-}" = decomposition-floor ]; then return "${MSW_STUB_FLOOR:-0}"; fi
     if [ "${1:-}" = frontmatter ] && [ "${2:-}" = render ]; then
@@ -1575,6 +1586,11 @@ case "$*" in
 esac
 """
 FAKE_RUNNER = r"""#!/usr/bin/env bash
+# as the binary: a path-only tool given --worktree exits 2
+if [ "${2:-}" = frontmatter ] && [ "${3:-}" = --worktree ]; then
+    echo "fake runner: tool frontmatter refuses --worktree" >&2
+    exit 2
+fi
 # tool frontmatter show: the real binary's answer with $MSW_STUB_REAL, else $MSW_STUB/frontmatter.json
 if [ "${2:-}" = frontmatter ]; then
     if [ -n "${MSW_STUB_REAL:-}" ]; then exec "$MSW_STUB_REAL" "$@"; fi

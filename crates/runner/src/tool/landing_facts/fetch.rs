@@ -1,8 +1,8 @@
-//! `mintswarm-runner tool landing-facts fetch`, the port of `landing/collect-facts.py fetch`: it
-//! saves a pull request's GitHub pages for `assemble`.
+//! `mintswarm-runner tool landing-facts --worktree DIR fetch`, the port of
+//! `landing/collect-facts.py fetch`: it saves a pull request's GitHub pages for `assemble`.
 //!
 //! ```text
-//! mintswarm-runner tool landing-facts fetch --repo OWNER/NAME --pr N --issue N --head SHA
+//! mintswarm-runner tool landing-facts --worktree DIR fetch --repo OWNER/NAME --pr N --issue N --head SHA
 //!     [--out DIR]
 //! ```
 //!
@@ -43,7 +43,7 @@ use crate::tool::push::Lookup;
 use crate::tool::tracker::{read_token, reads, runtime, split_repo};
 
 /// The usage line of `fetch`.
-pub const FETCH_USAGE: &str = "usage: mintswarm-runner tool landing-facts fetch --repo OWNER/NAME \
+pub const FETCH_USAGE: &str = "usage: mintswarm-runner tool landing-facts --worktree DIR fetch --repo OWNER/NAME \
                                --pr N --issue N --head SHA [--out DIR]";
 
 /// Where the pages are saved without `--out`, relative to the job's worktree.

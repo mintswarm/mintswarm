@@ -78,8 +78,7 @@ use super::project_setup::{self, LoadError, SetupError};
 use crate::exec::git::GitStore;
 
 /// The usage line.
-pub const USAGE: &str =
-    "usage: mintswarm-runner tool commit [-m MSG]... [--config PATH] [--hook] [-- PATHS...]";
+pub const USAGE: &str = "usage: mintswarm-runner tool commit --worktree DIR [-m MSG]... [--config PATH] [--hook] [-- PATHS...]";
 
 /// The environment lookup the tool reads its own variables through.
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;

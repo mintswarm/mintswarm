@@ -479,7 +479,8 @@ fn binary_without_operands_exits_2() {
         .expect("the binary runs");
     assert_eq!(output.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("usage: mintswarm-runner tool keep-round")
+        String::from_utf8_lossy(&output.stderr)
+            .contains("usage: mintswarm-runner tool keep-round --worktree DIR")
     );
 }
 

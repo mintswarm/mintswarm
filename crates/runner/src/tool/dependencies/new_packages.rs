@@ -2,7 +2,7 @@
 //! review stage's dependency verdict, the port of `dependencies/new-packages.py`.
 //!
 //! ```text
-//! mintswarm-runner tool new-packages --base REF --head REV --out DIR
+//! mintswarm-runner tool new-packages --worktree DIR --base REF --head REV --out DIR
 //! ```
 //!
 //! Run at the worktree root. The arguments follow [`plan_args`](super::super::plan_args): each
@@ -69,7 +69,8 @@ use crate::tool::plan_args::{self, Spec};
 use crate::tool::project_setup::{ConfigAt, checkout_view, config_at};
 
 /// The usage line, given with every argument refusal.
-pub const USAGE: &str = "usage: mintswarm-runner tool new-packages --base REF --head REV --out DIR";
+pub const USAGE: &str =
+    "usage: mintswarm-runner tool new-packages --worktree DIR --base REF --head REV --out DIR";
 
 const SPEC: Spec = Spec {
     required: &["--base", "--head", "--out"],

@@ -108,7 +108,7 @@ use super::tracker::{TOKEN_VAR, reads, split_repo};
 use crate::exec::gate_slots::SLOT_ROOT;
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool ship --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]";
+pub const USAGE: &str = "usage: mintswarm-runner tool ship --worktree DIR --repo OWNER/NAME --issue N --branch mintswarm/NAME --work-branch BRANCH --title TITLE --body-file PATH --handoff PATH [--round N] [--refs] [--local-gates --rounds DIR] [--workflows-write]";
 
 /// The flags that take a value.
 const VALUED: [&str; 9] = [

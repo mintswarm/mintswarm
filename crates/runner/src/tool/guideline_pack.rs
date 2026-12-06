@@ -1,8 +1,7 @@
-//! `mintswarm-runner tool guideline-pack check [--root DIR] [--base REF]` and
-//! `mintswarm-runner tool guideline-pack render PACK [--root DIR] [name=value ...]`, the port of
-//! `packs/pack.py`: it checks the guideline packs against
-//! `defaults/packs/README.md`, and renders one, over [`mintswarm_rules::guideline_pack`], whose
-//! doc lists the rules.
+//! `mintswarm-runner tool guideline-pack --worktree DIR check [--root DIR] [--base REF]` and
+//! `mintswarm-runner tool guideline-pack --worktree DIR render PACK [--root DIR] [name=value ...]`,
+//! the port of `packs/pack.py`: it checks the guideline packs against `defaults/packs/README.md`,
+//! and renders one, over [`mintswarm_rules::guideline_pack`], whose doc lists the rules.
 //!
 //! Inputs:
 //!
@@ -46,7 +45,7 @@ use mintswarm_rules::py::repr_str;
 pub const DEFAULT_ROOT: &str = "defaults/packs";
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool guideline-pack check [--root DIR] [--base REF] | mintswarm-runner tool guideline-pack render PACK [--root DIR] [name=value ...]";
+pub const USAGE: &str = "usage: mintswarm-runner tool guideline-pack --worktree DIR check [--root DIR] [--base REF] | mintswarm-runner tool guideline-pack --worktree DIR render PACK [--root DIR] [name=value ...]";
 
 /// Runs the tool on `argv`, the arguments after `tool guideline-pack` exactly as given, in the
 /// job's worktree `worktree`. Failures to write either stream are ignored.

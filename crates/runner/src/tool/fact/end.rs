@@ -1,5 +1,5 @@
-//! `mintswarm-runner tool fact end --run ID --outcome PATH`: the writer of a stage run's
-//! stage-run, phase, turn and tool-call spans, harvested from its Claude Code subagent
+//! `mintswarm-runner tool fact --worktree DIR end --run ID --outcome PATH`: the writer of a stage
+//! run's stage-run, phase, turn and tool-call spans, harvested from its Claude Code subagent
 //! transcript, `docs/architecture/metrics.md` "Run harvest".
 //!
 //! `--run` is the subagent's agent id (ASCII letters, digits, `-` and `_`), and `--outcome` the

@@ -27,7 +27,7 @@ use super::save_output::write_both;
 use crate::exec::git::{FreshStore, LandingInputs, landing_floor_bundle};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool landing-floor --plan PATH --components NAMES \
+pub const USAGE: &str = "usage: mintswarm-runner tool landing-floor --worktree DIR --plan PATH --components NAMES \
                          --base REF --head REF --facts PATH";
 
 /// The verdict, relative to the job's worktree.

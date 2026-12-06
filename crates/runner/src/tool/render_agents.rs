@@ -12,8 +12,8 @@
 //! - With `--check` it writes nothing. It prints `missing: <path>` for an agent that is not
 //!   there, `differs: <path>` and then `line <N> differs from the rendered stage` for one that
 //!   differs, and `orphan: <path>` for one with no stage; on any of them it prints
-//!   `run mintswarm-runner tool render-agents to regenerate` last and exits 1, and otherwise it
-//!   prints nothing and exits 0.
+//!   `run mintswarm-runner tool render-agents --worktree . to regenerate` last and exits 1, and
+//!   otherwise it prints nothing and exits 0.
 //!
 //! Any other argument is the usage line on stderr and exit 2. Sources it cannot use (no stage, a
 //! stage that does not parse, a fragment that cannot be read or spliced in, a fragment no stage
@@ -37,13 +37,13 @@ use crate::harness::claude::{
 use crate::harness::render::{STAGES_DIR, parse};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool render-agents [--check]";
+pub const USAGE: &str = "usage: mintswarm-runner tool render-agents --worktree DIR [--check]";
 
 /// The directory the agents are written to, relative to the job's worktree.
 pub const AGENTS_DIR: &str = ".claude/agents";
 
 /// The last line of a drift report.
-pub const REGENERATE: &str = "run mintswarm-runner tool render-agents to regenerate";
+pub const REGENERATE: &str = "run mintswarm-runner tool render-agents --worktree . to regenerate";
 
 /// Runs the tool on `argv`, the arguments after `tool render-agents` exactly as given, in the
 /// job's worktree `worktree`. Failures to write either stream are ignored.

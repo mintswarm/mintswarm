@@ -3,9 +3,9 @@
 //! from those saved pages, the kept rounds and the session's arguments.
 //!
 //! ```text
-//! mintswarm-runner tool landing-facts fetch --repo OWNER/NAME --pr N --issue N --head SHA
+//! mintswarm-runner tool landing-facts --worktree DIR fetch --repo OWNER/NAME --pr N --issue N --head SHA
 //!     [--out DIR]
-//! mintswarm-runner tool landing-facts assemble --responses DIR --pr N --issue N --head REF
+//! mintswarm-runner tool landing-facts --worktree DIR assemble --responses DIR --pr N --issue N --head REF
 //!     --base REF --approver LOGIN --approved-at TIME [--approval-url URL] [--approval-id ID]
 //!     [--decision PATH] [--kickoff-floor PATH] [--assessment PATH] --rounds DIR
 //! ```

@@ -32,7 +32,7 @@ use super::project_setup::{ConfigAt, checkout_view, config_at};
 use crate::exec::git::{GitError, GitStore};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool pr-labels --base COMMIT --pr-labels PATH \
+pub const USAGE: &str = "usage: mintswarm-runner tool pr-labels --worktree DIR --base COMMIT --pr-labels PATH \
                          --repo-labels PATH [--head COMMIT] [--band BAND]";
 
 /// The arguments.

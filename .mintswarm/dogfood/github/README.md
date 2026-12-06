@@ -476,7 +476,7 @@ For each record it copies the one document the record lists, checked against the
        ```
        msw_token="$(bash .mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo mintswarm/mintswarm \
          --permissions '{"contents":"write","pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
-         mintswarm-runner tool glossary propose --changes-from <the approved artefact file> --base "$(git rev-parse origin/master)" \
+         mintswarm-runner tool glossary --worktree . propose --changes-from <the approved artefact file> --base "$(git rev-parse origin/master)" \
          --into master --branch mintswarm-glossary/<slug> --repo mintswarm/mintswarm --source <URL of the approval record or the approving comment>
        ```
 
@@ -484,7 +484,7 @@ For each record it copies the one document the record lists, checked against the
     3. Once the PR's checks are green, run `land.py <number> --sha <head> --base origin/master --glossary`, with no approval steer. A comment or review by a person on the PR takes it out of this workflow: `land.py --glossary` then refuses it, and it lands as in step 13.
 
 19. **Facts:** the session records the facts no script records, each through `runner-at-base.sh --head origin/<work branch>`, the way `msw_fact` in `.claude/skills/msw-new-job/common.sh` runs them, and reports a failure without stopping the job (`docs/architecture/metrics.md`, "Who records what"):
-    - at each dispatch, `tool fact append` of a `stage_run_started` with the agent's id as the run id, and `tool fact end` when the agent returns;
+    - at each dispatch, `tool fact append` of a `stage_run_started` with the agent's id as the run id, and, when the agent returns, `tool fact --worktree <job worktree> end --run <agent id> --outcome <name>.result.json`, which `msw_fact` does not run;
     - `confidence_scored` from each judge's result;
     - `tool fact request --kind question_round --where session|github` when it asks a question round, which records the `decision_requested` and the `wait_started` it opens, and `tool fact decision --kind question_round --verdict answered` on the answer, which records the `decision_taken` and the `human` `wait` span from the question round to the answer;
     - any other decision given in the session, plan, design, decomposition and landing approvals and `round_cap` answers (`continue` or `accept`), with `tool fact decision`, before acting on it;

@@ -1,6 +1,6 @@
-//! `mintswarm-runner tool fact append [--json TEXT] | mintswarm-runner tool fact end --run ID
-//! --outcome PATH`: `append` appends one fact to the fact journal and prints its id; `end`, in
-//! [`end`], writes a stage run's spans from its transcript.
+//! `mintswarm-runner tool fact append [--json TEXT] | mintswarm-runner tool fact --worktree DIR end
+//! --run ID --outcome PATH`: `append` appends one fact to the fact journal and prints its id;
+//! `end`, in [`end`], writes a stage run's spans from its transcript.
 //!
 //! The rest of this page describes `append`.
 //!

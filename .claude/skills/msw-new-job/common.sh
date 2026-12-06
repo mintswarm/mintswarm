@@ -203,8 +203,10 @@ msw_mint() {
         token --role bee --repo "$MSW_REPO" --permissions "$1")"
 }
 
-# msw_tool ARGS...: a ported runner tool, built at the work branch, run from the current directory;
-# a worker tool names the job's checkout with `--worktree DIR` right after its name.
+# msw_tool [--head origin/<work branch>] ARGS...: a ported runner tool through runner-at-base.sh,
+# run from the current directory; a worker tool names the job's checkout with `--worktree DIR`
+# right after its name. A call from a job worktree passes `--head origin/<work branch>`, so the
+# binary is built at the work branch's tip, never at the job's older fork point.
 msw_tool() {
     bash "$MSW_DOGFOOD/runner-at-base.sh" "$@"
 }
@@ -255,13 +257,13 @@ msw_keeper_comment_at() {
     msw_keeper api -X POST "repos/{owner}/{repo}/issues/$1/comments" -F "body=@$2" --jq '.html_url + " " + .created_at'
 }
 
-# msw_fact SUBCOMMAND ARGS...: records a fact with `mintswarm-runner tool fact SUBCOMMAND --repo
-# <repo> ARGS`, built at the work branch (docs/architecture/metrics.md, "Who records what"). For
-# `root` and `append`, which read the issue, it adds `--worktree <main checkout>` before the
-# subcommand and `--base <origin/work branch>` after it, and mints a bee token with issues read
-# into MSW_TOKEN; `request` and `decision` read only the journal and take no `--worktree`. A failure
-# prints `fact not recorded: SUBCOMMAND ...` on stderr, sets MSW_FACT_FAILED=1 and returns 0, so
-# the calls after it still run; msw_facts_done ends the script.
+# msw_fact SUBCOMMAND ARGS...: records a fact with `mintswarm-runner tool fact [--worktree DIR]
+# SUBCOMMAND --repo <repo> ARGS`, built at the work branch (docs/architecture/metrics.md, "Who
+# records what"). For `root` and `append`, which read the issue, it adds `--worktree <main
+# checkout>` before the subcommand and `--base <origin/work branch>` after it, and mints a bee token
+# with issues read into MSW_TOKEN; `request` and `decision` read only the journal and take no
+# `--worktree`. A failure prints `fact not recorded: SUBCOMMAND ...` on stderr, sets
+# MSW_FACT_FAILED=1 and returns 0, so the calls after it still run; msw_facts_done ends the script.
 msw_fact() {
     local sub="$1" status=0
     shift
@@ -329,7 +331,7 @@ msw_ancestors() {
     msw_setup
     base="$(msw_job_base "$2/.mintswarm/job")"
     msw_mint '{"issues":"read","metadata":"read"}' && (cd "$2" && MSW_TOKEN="$msw_token" msw_tool \
-        --head "origin/$MSW_WORK_BRANCH" ancestor-decisions fetch --repo "$MSW_REPO" --issue "$1") &&
+        --head "origin/$MSW_WORK_BRANCH" ancestor-decisions --worktree . fetch --repo "$MSW_REPO" --issue "$1") &&
         (cd "$2" && msw_tool --head "origin/$MSW_WORK_BRANCH" ancestor-decisions --worktree . assemble \
             --responses .mintswarm/job/ancestors/responses --issue "$1" --base "$base")
 }

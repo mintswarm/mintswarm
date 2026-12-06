@@ -1,5 +1,5 @@
-//! `mintswarm-runner tool readiness --ref REF [--json PATH] [--run-gates]`, the port of
-//! `.mintswarm/dogfood/readiness/check.py`.
+//! `mintswarm-runner tool readiness --worktree DIR --ref REF [--json PATH] [--run-gates]`, the port
+//! of `.mintswarm/dogfood/readiness/check.py`.
 //!
 //! It reports, at the commit REF resolves to in the worktree's repository, which pipeline
 //! features the repository is missing, as the signals of [`mintswarm_rules::readiness`]. The commit
@@ -60,7 +60,7 @@ use crate::exec::git::GitStore;
 
 /// The usage line.
 pub const USAGE: &str =
-    "usage: mintswarm-runner tool readiness --ref REF [--json PATH] [--run-gates]";
+    "usage: mintswarm-runner tool readiness --worktree DIR --ref REF [--json PATH] [--run-gates]";
 
 /// The arguments the tool takes.
 const ARGS: [&str; 3] = ["--ref", "--json", "--run-gates"];

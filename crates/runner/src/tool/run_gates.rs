@@ -94,7 +94,7 @@ use crate::gate_cache::{self, Entry, Recorded};
 
 /// The usage line.
 pub const USAGE: &str =
-    "usage: mintswarm-runner tool run-gates [--cache DIR | --verdict | --failures]";
+    "usage: mintswarm-runner tool run-gates --worktree DIR [--cache DIR | --verdict | --failures]";
 
 /// The report's `generatedBy`.
 pub const GENERATED_BY: &str = "mintswarm-runner tool run-gates";

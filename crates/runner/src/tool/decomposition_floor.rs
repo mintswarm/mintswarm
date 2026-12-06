@@ -23,7 +23,7 @@ use super::save_output::write_both;
 use crate::exec::git::{FreshStore, decomposition_floor_bundle};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool decomposition-floor --decomposition PATH \
+pub const USAGE: &str = "usage: mintswarm-runner tool decomposition-floor --worktree DIR --decomposition PATH \
                          --issue-document PATH --base REF";
 
 /// The verdict, relative to the job's worktree.

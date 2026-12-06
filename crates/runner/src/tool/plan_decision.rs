@@ -32,7 +32,7 @@ use super::save_output::write_both;
 use crate::exec::git::{Documents, FreshStore, glossary_files, plan_floor_bundle};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool plan-decision --issue N --components NAMES \
+pub const USAGE: &str = "usage: mintswarm-runner tool plan-decision --worktree DIR --issue N --components NAMES \
                          --plan PATH --issue-document PATH --analysis PATH [--assessment PATH \
                          --assessment-artifact REF --harness NAME --model NAME] --base REF \
                          [--screen PATH]";

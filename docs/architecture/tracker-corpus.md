@@ -1,6 +1,6 @@
 # Tracker corpus
 
-The tracker corpus is an index of a project's issues and pull requests that the planning stages search. A runner keeps one corpus, of its one project, in its runner directory. This document describes the runner corpus: its files, its lock, its schema, how changes are applied to it, its chunk vectors, its search, the corpus sources, `tool corpus sync`, `tool corpus seed`, `msw-tracker` with its served-results log, the `tracker` and `tracker-review` stage fragments and the dogfood session's corpus step. The design is §6, §7, §10 to §12 and §14 of [#848](https://github.com/mintswarm/mintswarm/issues/848). The corpus documents and their chunks, which both corpus sources share, are the domain model in `crates/domain/src/corpus/`.
+The tracker corpus is an index of a project's issues and pull requests that the planning stages search. A runner keeps one corpus, of its one project, in its runner directory. This document describes the runner corpus: its files, its lock, its schema, how changes are applied to it, its chunk vectors, its search, the corpus sources, `tool corpus sync`, `tool corpus seed`, `tool tracker` (`msw-tracker` under the runner) with its served-results log, the `tracker` and `tracker-review` stage fragments and the dogfood session's corpus step. The design is §6, §7, §10 to §12 and §14 of [#848](https://github.com/mintswarm/mintswarm/issues/848). The corpus documents and their chunks, which both corpus sources share, are the domain model in `crates/domain/src/corpus/`.
 
 ## Where it lives
 

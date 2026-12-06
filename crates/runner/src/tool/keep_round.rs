@@ -2,8 +2,8 @@
 //! round number, the port of `landing/keep-round.py`.
 //!
 //! ```text
-//! mintswarm-runner tool keep-round gates N --head SHA --rounds DIR
-//! mintswarm-runner tool keep-round review N --head SHA --rounds DIR [--no-address]
+//! mintswarm-runner tool keep-round --worktree DIR gates N --head SHA --rounds DIR
+//! mintswarm-runner tool keep-round --worktree DIR review N --head SHA --rounds DIR [--no-address]
 //! ```
 //!
 //! The gates and review stages overwrite their documents each round, so each round is copied
@@ -93,8 +93,8 @@ use sha2::{Digest, Sha256};
 use crate::exec::git::{Checkout, GitError, GitStore};
 
 /// The usage line, given with every form refusal.
-pub const USAGE: &str = "usage: mintswarm-runner tool keep-round gates N --head SHA --rounds DIR \
-                         | mintswarm-runner tool keep-round review N --head SHA --rounds DIR \
+pub const USAGE: &str = "usage: mintswarm-runner tool keep-round --worktree DIR gates N --head SHA --rounds DIR \
+                         | mintswarm-runner tool keep-round --worktree DIR review N --head SHA --rounds DIR \
                          [--no-address]";
 
 /// The job directory, relative to the job's worktree, as a path prefix of git's output.

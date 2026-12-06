@@ -60,7 +60,7 @@ use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use crate::exec::git::{BranchPush, GitError, GitStore};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool push BRANCH --repo OWNER/NAME --work-branch BRANCH [--force-with-lease=SHA] [--workflows-write]";
+pub const USAGE: &str = "usage: mintswarm-runner tool push --worktree DIR BRANCH --repo OWNER/NAME --work-branch BRANCH [--force-with-lease=SHA] [--workflows-write]";
 
 /// The prefix of every branch the tool pushes.
 pub const BRANCH_PREFIX: &str = "mintswarm/";

@@ -8,7 +8,7 @@ The harness-neutral source of every mintswarm stage agent: capabilities, model t
 - `fragments/<name>.md` is a fragment: a section several stages share, written once and spliced into each stage that includes it.
 - `fragments/outputs.md` states the reply contract; every stage includes it.
 - `.mintswarm/stages.md`, next to this directory, is different: it holds the rules every stage follows, and the definitions refer to it.
-- `.claude/agents/msw-<stage>.md` is generated from these files by `mintswarm-runner tool render-agents`; its header still names `.mintswarm/dogfood/render-agents.py` as the generator. Never edit it by hand.
+- `.claude/agents/msw-<stage>.md` is generated from these files by `mintswarm-runner tool render-agents --worktree .`; its header still names `.mintswarm/dogfood/render-agents.py` as the generator. Never edit it by hand.
 
 ## Format
 
@@ -81,7 +81,7 @@ In `.mintswarm/config.yaml`, `pipeline.<stage>.agent` over `pipeline.agent`, key
 2. Run `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh render-agents --worktree .` from the worktree root.
 3. Commit both the source and the regenerated `.claude/agents/msw-<stage>.md`, every stage that includes the fragment.
 
-The `agents-drift` gate runs `render-agents.py --check`, which fails when the generated files differ from the sources, are missing or have no source, and on any source error. `mintswarm-runner tool render-agents --check` reports the same drift, and the `sync-check` gate keeps the committed agents equal to the Rust rendering. `.mintswarm/dogfood/render-agents-selftest.py` tests the Python renderer on fixture trees; `github/selftest.sh` runs it. The Rust tests of `tool render-agents` run under the `rust-test` gate.
+The `agents-drift` gate runs `render-agents.py --check`, which fails when the generated files differ from the sources, are missing or have no source, and on any source error. `mintswarm-runner tool render-agents --worktree . --check` reports the same drift, and the `sync-check` gate keeps the committed agents equal to the Rust rendering. `.mintswarm/dogfood/render-agents-selftest.py` tests the Python renderer on fixture trees; `github/selftest.sh` runs it. The Rust tests of `tool render-agents` run under the `rust-test` gate.
 
 The `sync-check` gate also expects one `data fence <path> <info string>` line for each `json` or `yaml` fence in a stage, fragment or agent, those inside `markdown` fences included. A change that removes or adds such a fence edits those lines in the gate's expected list in `.mintswarm/config.yaml`, for both the stage or fragment and each agent it renders into, and re-captures the plan_floor and plan_decision fixtures under `crates/rules/tests/fixtures/`, which the config edit changes.
 

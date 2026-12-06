@@ -77,7 +77,7 @@ use super::run_gates::wait_in_group;
 
 /// The usage line.
 pub const USAGE: &str =
-    "usage: mintswarm-runner tool report-gates --config PATH [--check] | --clean";
+    "usage: mintswarm-runner tool report-gates --worktree DIR --config PATH [--check] | --clean";
 
 /// The outputs directory, relative to the worktree root.
 pub const OUTPUTS: &str = ".mintswarm/job/outputs";

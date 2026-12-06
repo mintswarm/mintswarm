@@ -6,7 +6,9 @@
 # paths changed since the merge base against each gate's paths and pipeline.gates.run_all, with no
 # Rust build. Otherwise mintswarm-runner tool gate-select selects, the Rust rule reading the
 # declarations and the crate graph at the merge base, in a clean worktree of it, without the gate
-# result cache. That runner is built from the merge base's sources: it is restored from the Actions
+# result cache, given the PR's checkout as --worktree when the merge base's runner has that flag
+# (crates/runner/src/tool/worktree.rs at the merge base) and called without it otherwise, so a merge
+# base from before --worktree still selects. That runner is built from the merge base's sources: it is restored from the Actions
 # cache under the runner-key action's key, and on a miss built at the merge base, with the toolchain
 # and the build each under a step timeout. No run of this workflow saves to the cache; the
 # runner-cache workflow warms it on pushes to master and daily, with the same runner-key action, and
@@ -250,7 +252,12 @@ jobs:
                 echo "merge-base worktree status:"
                 git -C "$WORKTREE" status --porcelain --untracked-files=normal
                 status=0
-                doc=$("$GITHUB_WORKSPACE/$RUNNER_PATH" tool gate-select --worktree "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$HEAD_SHA" --tree "$GITHUB_SHA" --checkout "$WORKTREE" 2>"$RUNNER_TEMP/gate-select.err") || status=$?
+                # A runner from before --worktree refuses the flag, so it goes only to one that has it.
+                worktree=()
+                if [ -f "$WORKTREE/crates/runner/src/tool/worktree.rs" ]; then
+                  worktree=(--worktree "$GITHUB_WORKSPACE")
+                fi
+                doc=$("$GITHUB_WORKSPACE/$RUNNER_PATH" tool gate-select ${worktree[@]+"${worktree[@]}"} --base "$BASE_SHA" --head "$HEAD_SHA" --tree "$GITHUB_SHA" --checkout "$WORKTREE" 2>"$RUNNER_TEMP/gate-select.err") || status=$?
                 cat "$RUNNER_TEMP/gate-select.err" >&2
                 if [ "$status" -eq 0 ]; then
                   selected=true

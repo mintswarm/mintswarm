@@ -1,5 +1,5 @@
-//! `mintswarm-runner tool job-inputs RECORD...`: hands upstream stages' saved documents to a new
-//! job from their result records.
+//! `mintswarm-runner tool job-inputs --worktree DIR RECORD...`: hands upstream stages' saved
+//! documents to a new job from their result records.
 //!
 //! Run at the root of the new job's worktree, it copies the one document each RECORD lists into
 //! `.mintswarm/job/inputs/artefacts/`, with the record beside it, all or none. Each RECORD is a
@@ -44,7 +44,7 @@ use super::atomic_write;
 use super::save_output::{normalised, record_path};
 
 /// The usage line printed for operands the tool does not accept.
-pub const USAGE: &str = "usage: mintswarm-runner tool job-inputs RECORD...";
+pub const USAGE: &str = "usage: mintswarm-runner tool job-inputs --worktree DIR RECORD...";
 
 /// A job's directory, relative to its worktree root.
 const JOB: &str = ".mintswarm/job";

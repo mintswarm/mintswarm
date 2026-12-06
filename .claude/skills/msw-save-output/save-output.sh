@@ -50,7 +50,7 @@ plan)
     (cd "$worktree" && python3 -I "$MSW_DOGFOOD/dependencies/screen.py" plan --plan .mintswarm/job/inputs/artefacts/plan.md \
         --root . --out .mintswarm/job/outputs/screen.json | tail -1)
     floor=0
-    (cd "$worktree" && msw_tool plan-floor --worktree . --plan .mintswarm/job/inputs/artefacts/plan.md --components "$components" \
+    (cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" plan-floor --worktree . --plan .mintswarm/job/inputs/artefacts/plan.md --components "$components" \
         --base "$base" --issue-document .mintswarm/job/inputs/issue.md \
         --analysis .mintswarm/job/inputs/artefacts/analysis.md --screen .mintswarm/job/outputs/screen.json) || floor=$?
     echo "plan floor exit $floor"

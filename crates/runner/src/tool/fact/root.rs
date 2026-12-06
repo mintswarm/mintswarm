@@ -1,4 +1,4 @@
-//! `mintswarm-runner tool fact root`: the writer of an item's root span, from the issue's
+//! `mintswarm-runner tool fact --worktree DIR root`: the writer of an item's root span, from the issue's
 //! creation to its landing, and `tool fact append --repo --issue --base`, which fills a fact's
 //! `item` from the issue. Both read the issue through GitHub with the token in `MSW_TOKEN`, and
 //! the config at `--base`, through [`item`].
@@ -45,12 +45,12 @@ use crate::tool::run_gates::Env;
 use crate::tool::tracker::{read_token, reads, runtime, split_repo};
 
 /// The usage line of `root`.
-pub const ROOT_USAGE: &str = "usage: mintswarm-runner tool fact root --repo OWNER/NAME --issue N \
+pub const ROOT_USAGE: &str = "usage: mintswarm-runner tool fact --worktree DIR root --repo OWNER/NAME --issue N \
      --base COMMIT --outcome merged|decomposed|closed --end RFC3339 [--landed-by PR] \
      [--require-kind KIND]";
 
 /// The usage line of `append` with the issue.
-pub const APPEND_ISSUE_USAGE: &str = "usage: mintswarm-runner tool fact append --repo OWNER/NAME \
+pub const APPEND_ISSUE_USAGE: &str = "usage: mintswarm-runner tool fact --worktree DIR append --repo OWNER/NAME \
      --issue N --base COMMIT [--json TEXT]";
 
 /// Where the tracker tools read from: the job's worktree, the environment and the API.

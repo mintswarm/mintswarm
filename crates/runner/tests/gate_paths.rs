@@ -341,7 +341,8 @@ fn a_schema_failure_is_unusable() {
 #[test]
 fn argument_refusals_are_unusable() {
     let fixture = Fixture::new(&config(""));
-    let usage = "usage: mintswarm-runner tool gate-paths --setup FILE --location DIR";
+    let usage =
+        "usage: mintswarm-runner tool gate-paths --worktree DIR --setup FILE --location DIR";
     assert_unusable(
         &fixture.run(&[]),
         &format!("missing --setup, --location; {usage}"),
@@ -371,7 +372,8 @@ fn argument_refusals_are_unusable() {
 #[test]
 fn the_config_flag_is_refused() {
     let fixture = Fixture::new(&config(""));
-    let usage = "usage: mintswarm-runner tool gate-paths --setup FILE --location DIR";
+    let usage =
+        "usage: mintswarm-runner tool gate-paths --worktree DIR --setup FILE --location DIR";
     assert_unusable(
         &fixture.run(&["--config", ".mintswarm/config.yaml"]),
         &format!("unknown argument \"--config\"; {usage}"),

@@ -1,4 +1,4 @@
-//! `mintswarm-runner tool gate-paths --setup FILE --location DIR`: the findings of
+//! `mintswarm-runner tool gate-paths --worktree DIR --setup FILE --location DIR`: the findings of
 //! [`mintswarm_rules::gate_paths`], the paths each gate's command loads that its `paths` do not
 //! cover, the unknown package names and the crate reads that leave their crate, from the
 //! project config of the setup file `FILE`, the tree at `HEAD` and the workspace members.
@@ -42,7 +42,8 @@ use super::project_setup::{
 use crate::exec::git::{GitError, GitStore};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool gate-paths --setup FILE --location DIR";
+pub const USAGE: &str =
+    "usage: mintswarm-runner tool gate-paths --worktree DIR --setup FILE --location DIR";
 
 /// The git mode of a gitlink, which has no bytes to read.
 const GITLINK: u32 = 0o160000;

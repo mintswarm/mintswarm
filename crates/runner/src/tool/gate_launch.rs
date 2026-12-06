@@ -52,7 +52,7 @@ use super::plan_args::{self, Spec};
 use crate::exec::git::{GitError, GitStore, remove_dropped_env};
 
 /// The usage line, appended to the argument refusals.
-pub const USAGE: &str = "usage: mintswarm-runner tool gate-launch --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]";
+pub const USAGE: &str = "usage: mintswarm-runner tool gate-launch --worktree DIR --base COMMIT [--head COMMIT] [--tree COMMIT] [--all] [--checkout DIR] [--cache DIR] [--no-cache]";
 
 /// Where the merge base's helper files are, in its tree.
 const HELPERS_DIR: &str = ".mintswarm/dogfood";

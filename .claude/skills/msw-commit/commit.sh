@@ -13,5 +13,5 @@ shift 2
 msw_job_dir "$issue" "$slug" >/dev/null
 worktree="$(msw_worktree "$issue" "$slug")"
 cd "$worktree"
-msw_tool commit --worktree . "$@"
+msw_tool --head "origin/$(msw_work_branch)" commit --worktree . "$@"
 git log --format='%h %an | %cn %s' -1

@@ -55,7 +55,7 @@ use super::tracker::{read_token, reads, runtime, split_repo};
 use crate::journal::{self, JOURNAL_ENV};
 
 /// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool pr open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH --issue N --config-commit COMMIT [--labels NAMES]";
+pub const USAGE: &str = "usage: mintswarm-runner tool pr --worktree DIR open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH --issue N --config-commit COMMIT [--labels NAMES]";
 
 const SPEC: Spec = Spec {
     required: &[
