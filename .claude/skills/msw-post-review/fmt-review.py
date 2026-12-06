@@ -9,11 +9,11 @@ checklist, the findings section `tool frontmatter render --key findings` prints,
 `### <id>` notes folded) and one inline comment for each finding of the frontmatter's `findings`
 whose location is PATH:LINE. The findings are read only from the frontmatter, through `tool
 frontmatter show` and `render` ($MSW_RUST_BIN when set, else runner-at-base.sh of this
-checkout); a document the tool refuses, or that is not a review, is not posted. `post` posts the body as a COMMENT review on PR, then each inline
-comment on the PR's head commit; a comment GitHub cannot place on the diff is anchored to its
-file instead, and one it cannot place at all is listed on stdout. Every GitHub call goes
-through bot-gh.sh of the checkout this file sits in. Exits 1 when the review cannot be posted,
-2 on usage.
+checkout); a document the tool refuses, or that is not a review, is not posted. `post` posts the
+body as a COMMENT review on PR, then each inline comment on the PR's head commit; a comment
+GitHub cannot place on the diff is anchored to its file instead, and one it cannot place at all
+is listed on stdout. Every GitHub call goes through bot-gh.sh of the checkout this file sits in.
+Exits 1 when the review cannot be posted, 2 on usage.
 """
 
 import json
