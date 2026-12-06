@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # resolve-threads.sh fixed ISSUE PR SHA : for every `Address round N` artefact of the issue, replies
 #   to and resolves each unresolved bot review thread of round N whose finding that round marks
-#   `fixed`, citing SHA.
+#   `fixed` in the `responses` of its frontmatter, read with `tool frontmatter show`, citing SHA.
+#   A round whose frontmatter does not read has no responses: its threads stay open.
 # resolve-threads.sh accepted PR ROUND URL : after review round ROUND passed with no findings,
 #   replies to and resolves every unresolved bot review thread, each a dispute the round accepted.
 # The msw-land skill owns it; land and judged-land call it.
@@ -37,13 +38,21 @@ fixed)
         --jq '.[] | select(.name | test("^Address round [0-9]+$")) | "\(.number) \(.name | sub("Address round "; ""))"' >"$tmp/rounds"
     while read -r number round; do
         msw_gh api "repos/{owner}/{repo}/issues/$issue/artifacts/$number" --jq .artifact.body >"$tmp/address-$round.md"
+        if ! (cd "$MSW_ROOT" && msw_tool frontmatter show "$tmp/address-$round.md") >"$tmp/address-$round.json"; then
+            echo "address round $round: its frontmatter does not read, so it has no responses" >&2
+            printf '{}\n' >"$tmp/address-$round.json"
+        fi
     done <"$tmp/rounds"
     threads "$pr" >"$tmp/threads"
     while IFS=$'\t' read -r thread finding round; do
-        [ -n "$finding" ] && [ -n "$round" ] && [ -f "$tmp/address-$round.md" ] || continue
-        response="$(grep -E "^\| $finding \|" "$tmp/address-$round.md" | head -1 | cut -d'|' -f3 | tr -d ' ' || true)"
+        [ -n "$finding" ] && [ -n "$round" ] && [ -f "$tmp/address-$round.json" ] || continue
+        response="$(python3 -I -c 'import json, sys
+data = json.load(open(sys.argv[1]))
+answers = data.get("responses") if isinstance(data, dict) else None
+print(next((a.get("response", "") for a in answers or [] if isinstance(a, dict) and a.get("finding") == sys.argv[2]), ""))' \
+            "$tmp/address-$round.json" "$finding" || true)"
         case "$response" in
-        fixed*) echo "$finding (round $round) resolved: $(resolve "$thread" "Fixed in $sha (address round $round).")" ;;
+        fixed) echo "$finding (round $round) resolved: $(resolve "$thread" "Fixed in $sha (address round $round).")" ;;
         *) echo "$finding (round $round) left open (${response:-no response})" ;;
         esac
     done <"$tmp/threads"

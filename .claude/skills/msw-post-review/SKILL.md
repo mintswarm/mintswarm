@@ -12,9 +12,9 @@ Run:
 bash .claude/skills/msw-post-review/post-review.sh ISSUE SLUG ROUND [--no-address]
 ```
 
-Requires `outputs/review.md` to be review round ROUND, titled `# Review round ROUND:` on its first line after a leading frontmatter block, or on line 1 when it has none; publishes it as `Review round ROUND`, posts it on the PR as a bee `COMMENT` review unless a review already names the round, posts each `PATH:LINE` finding inline on the head commit (anchored to its file when the line is outside the diff), and keeps the round with `tool keep-round`. Pass `--no-address` for the last round before landing.
+Requires `outputs/review.md` to be review round ROUND, opening with its frontmatter and titled `# Review round ROUND:` on its first line after it, and its result record `outputs/review.result.json` beside it; lays both out under `inputs/artefacts/` with `tool job-inputs`, so the next address round reads the findings from `inputs/artefacts/review.md`; publishes it as `Review round ROUND`, posts it on the PR as a bee `COMMENT` review unless a review already names the round, with the findings section `tool frontmatter render --key findings` prints, posts each `PATH:LINE` finding of the frontmatter's `findings` inline on the head commit (anchored to its file when the line is outside the diff), and keeps the round with `tool keep-round`. Pass `--no-address` for the last round before landing.
 
-**Refusals:** `round-mismatch`, `no-job-dir`, `pr-not-found`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+**Refusals:** `round-mismatch`, `no-result-record`, `no-job-dir`, `pr-not-found`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
 Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.
 

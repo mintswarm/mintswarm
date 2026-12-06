@@ -1,6 +1,6 @@
 # Tracker corpus
 
-The tracker corpus is an index of a project's issues and pull requests that the planning stages search. A runner keeps one corpus, of its one project, in its runner directory. This document describes the runner corpus: its files, its lock, its schema, how changes are applied to it, its chunk vectors, its search, the corpus sources, `tool corpus sync` and `tool corpus seed`. The design is §6 and §7 of [#848](https://github.com/mintswarm/mintswarm/issues/848). The corpus documents and their chunks, which both corpus sources share, are the domain model in `crates/domain/src/corpus/`.
+The tracker corpus is an index of a project's issues and pull requests that the planning stages search. A runner keeps one corpus, of its one project, in its runner directory. This document describes the runner corpus: its files, its lock, its schema, how changes are applied to it, its chunk vectors, its search, the corpus sources, `tool corpus sync`, `tool corpus seed` and `msw-tracker` with its served-results log. The design is §6, §7, §10 and §11 of [#848](https://github.com/mintswarm/mintswarm/issues/848). The corpus documents and their chunks, which both corpus sources share, are the domain model in `crates/domain/src/corpus/`.
 
 ## Where it lives
 
@@ -13,14 +13,18 @@ The tracker corpus is an index of a project's issues and pull requests that the 
 - [`crates/runner/src/corpus/embed/model_dir.rs`](../../crates/runner/src/corpus/embed/model_dir.rs): `open`, which opens the embedder a runner directory's `runner.yaml` configures, and `ModelDirError`.
 - [`crates/runner/src/corpus/trackers.rs`](../../crates/runner/src/corpus/trackers.rs): `SyncedTracker`, the format of `meta.trackers`.
 - [`crates/runner/src/corpus/stored.rs`](../../crates/runner/src/corpus/stored.rs): the stored-state reads a source compares against, `StoredItem`, `StoredDocument` and `AuthorRow`, and the seed's reads with `StoredChunk`.
-- [`crates/runner/src/corpus/rebuild.rs`](../../crates/runner/src/corpus/rebuild.rs): `item_texts`, an item's body and comments rebuilt from its chunks.
+- [`crates/runner/src/corpus/rebuild.rs`](../../crates/runner/src/corpus/rebuild.rs): `item_texts`, an item's body and comments rebuilt from its chunks, `chunk_text`, one chunk's text, and `artefact_texts`, an item's artefact documents.
+- [`crates/runner/src/corpus/served.rs`](../../crates/runner/src/corpus/served.rs): the further reads `msw-tracker` serves from: `meta.source`, an item's `first_seq`, one chunk by id and an item's comment authors and times.
 - [`crates/runner/src/corpus/source.rs`](../../crates/runner/src/corpus/source.rs): the `CorpusSource` and `StoredView` traits, `EmptyCorpus`, `Pass`, `Head` and `SourceError`.
-- [`crates/runner/src/corpus/source/github.rs`](../../crates/runner/src/corpus/source/github.rs): `GitHubSource` and its incremental pass.
+- [`crates/runner/src/corpus/source/github.rs`](../../crates/runner/src/corpus/source/github.rs): `GitHubSource`, its incremental pass and its full pass.
 - [`crates/runner/src/tool/corpus.rs`](../../crates/runner/src/tool/corpus.rs), [`crates/runner/src/tool/corpus/sync.rs`](../../crates/runner/src/tool/corpus/sync.rs) and [`crates/runner/src/tool/corpus/seed.rs`](../../crates/runner/src/tool/corpus/seed.rs): `mintswarm-runner tool corpus`, its `sync` and its `seed`.
+- [`crates/runner/src/tool/msw_tracker.rs`](../../crates/runner/src/tool/msw_tracker.rs), with `args.rs`, `format.rs` and `log.rs` under [`crates/runner/src/tool/msw_tracker/`](../../crates/runner/src/tool/msw_tracker/): `msw-tracker`'s one pipeline, its arguments, its output and the served-results log.
+- [`crates/runner/src/bin/msw-tracker.rs`](../../crates/runner/src/bin/msw-tracker.rs): the client on a stage's `PATH`, and [`.mintswarm/dogfood/msw-tracker`](../../.mintswarm/dogfood/msw-tracker), the dogfood shim.
 - [`crates/runner/tests/corpus_store.rs`](../../crates/runner/tests/corpus_store.rs): the store's tests.
 - [`crates/runner/tests/corpus_sync.rs`](../../crates/runner/tests/corpus_sync.rs): the tests of `tool corpus sync` against a scripted GitHub, over the recorded pages in `crates/runner/tests/fixtures/corpus-sync/`.
 - [`crates/runner/tests/corpus_seed.rs`](../../crates/runner/tests/corpus_seed.rs): the tests of `tool corpus seed` over fixture corpora written in each test, and of the rebuild from chunks.
-- [`crates/runner/tests/embed_model_dir.rs`](../../crates/runner/tests/embed_model_dir.rs) and [`crates/runner/tests/embed_local.rs`](../../crates/runner/tests/embed_local.rs): the tests of opening the model, on made-up files and on the real ones.
+- [`crates/runner/tests/msw_tracker.rs`](../../crates/runner/tests/msw_tracker.rs): the tests of `msw-tracker` and its log over fixture corpora, and of the client in an attempt's tool directory.
+- [`crates/runner/tests/embed_model_dir.rs`](../../crates/runner/tests/embed_model_dir.rs) and [`crates/runner/tests/embed_local.rs`](../../crates/runner/tests/embed_local.rs): the tests of opening the model, on made-up files and on the real ones; `embed_local.rs` also runs `msw-tracker` on the real model with the network cut off.
 
 ## One project per runner directory
 
@@ -50,12 +54,12 @@ Both opens first register sqlite-vec's `vec0` module with SQLite as an auto exte
 
 ## The schema
 
-Every table but the virtual ones is `STRICT`. No table has a project key.
+The schema version, `SCHEMA_VERSION`, is 3. Every table but the virtual ones is `STRICT`. No table has a project key.
 
 - **`meta`**, one row (`id` 1): `source`, `seq` (the last applied change), `trackers` (the trackers the corpus was last synced with, as JSON, below), `full_pass_at` (the time of the last full pass), `schema_version` and `model`, the model of every vector in the file (`ModelId`'s `name@sha256:hex`), null until the first write.
 - **`items`**, keyed by `(tracker_key, number)`: `role`, `type` (null for an item with none), `state` (`open`, `closed` or `merged`), `title`, `milestone`, `labels` (a JSON array), `author_trusted`, `url`, `first_seq` (the change at which the item first appeared), `seq` (its last change) and `deleted`.
 - **`edges`**, keyed by `(tracker_key, number, kind, target_tracker, target_number)`, where `kind` is `parent` or `blocked_by`. Sub-issues and blocking are their reverses. A target need not be in the corpus.
-- **`documents`**, keyed by `(tracker_key, number, part)`, where `part` is `item`, `comment:<id>` or `artefact:<kind>`: `text_sha256`, `seq` and `deleted`.
+- **`documents`**, keyed by `(tracker_key, number, part)`, where `part` is `item`, `comment:<id>` or `artefact:<kind>`: `text_sha256`, `seq`, `deleted`, and for a comment `author` (the login) and `created_at` (as the tracker gives it), both null for any other document and for a comment whose source gave none.
 - **`chunks`**: `chunk_id`, the document key, `ordinal`, `text`, `text_sha256` and the filter columns `type`, `state` and `role`, which repeat the item's so that every filter applies to the chunk row. `chunk_id` is `INTEGER PRIMARY KEY AUTOINCREMENT`, so an id is never reused, and other tables can key a chunk by it.
 - **`chunks_fts`**: an FTS5 table with external content over `chunks.text`, keyed by `chunk_id`. The triggers `chunks_ai`, `chunks_ad` and `chunks_au` (on an update of `text`) keep it in step with `chunks`.
 - **`chunk_vectors`**: a sqlite-vec `vec0` table keyed by `chunk_id`, one row per chunk, with its 384-dimension `float` vector (`embedding`, compared by cosine distance) and the metadata columns `tracker_key`, `number`, `type`, `state` and `role`, copied from the chunk so that the vector query filters as the lexical one does. vec0 stores no null in a text metadata column, so an item with no type has `''`, which no type filter matches. As a virtual table it is not `STRICT`.
@@ -70,13 +74,13 @@ Every table but the virtual ones is `STRICT`. No table has a project key.
 [{ "tracker_key": "mintswarm--mintswarm", "locator": "mintswarm/mintswarm", "role": "tracking", "since": "2026-12-05T10:00:00Z" }]
 ```
 
-`locator` is `owner/name` on GitHub, `role` is `tracking` or `source`, and `since` is the cursor of the tracker's next incremental pass, in GitHub's form, or `null` before a pass has completed. NULL reads as no trackers; a value of another shape is `CorpusError::Value` naming `meta.trackers`. `CorpusReader::trackers()` and `CorpusWriter::trackers()` read it. The GitHub source writes it, with the `authors` rows it read, through `CorpusWriter::finish_pass` at the end of each pass, in one transaction that does not touch `meta.seq`. The seed reads it to resolve `owner/repo#N` references, and the full pass compares it with the project setup. The writer of `meta.full_pass_at` is the full pass (planned).
+`locator` is `owner/name` on GitHub, `role` is `tracking` or `source`, and `since` is the cursor of the tracker's next incremental pass, in GitHub's form, or `null` before a pass has completed. NULL reads as no trackers; a value of another shape is `CorpusError::Value` naming `meta.trackers`. `CorpusReader::trackers()` and `CorpusWriter::trackers()` read it. The GitHub source writes it, with the `authors` rows it read, through `CorpusWriter::finish_pass` at the end of each pass, in one transaction that does not touch `meta.seq`. At the end of a full pass, `finish_pass` sets `meta.full_pass_at` in the same transaction to the full pass's item listing `Date`, and an incremental pass leaves it as it was. `CorpusReader::full_pass_at()` and `CorpusWriter::full_pass_at()` read it. The seed reads `meta.trackers` to resolve `owner/repo#N` references, and `tool corpus sync` compares it with the project setup to decide on a full pass.
 
 ## Applying a change
 
 A corpus source gives a sequence of `Change`s, each with its own sequence number. `CorpusWriter::apply` applies one change in one transaction together with the advance of `meta.seq`, so a failure partway through leaves the sequence number and every row as they were. A change whose number is not above `meta.seq` is refused with `CorpusError::Stale`. `apply_in` does the work inside a transaction its caller opened and returns the chunk ids it removed and added, so further tables can follow the chunks in the same transaction.
 
-- **Upsert** of a document: its chunks, cut by the domain model, replace those it had, and the triggers replace their FTS rows. Its `documents` row records its text's hash and the change, and is live again. Its item's `seq` is set. A document whose item has no row yet, or whose item is marked `deleted`, is refused with `CorpusError::UnknownItem`: a source sends an item's fields before its documents, and an Item change brings a deleted item back before any of its documents.
+- **Upsert** of a document: its chunks, cut by the domain model, replace those it had, and the triggers replace their FTS rows. Its `documents` row records its text's hash, the change and the `CommentMeta` the change carries (a comment's author and time, null when none), and is live again. Its item's `seq` is set. A document whose item has no row yet, or whose item is marked `deleted`, is refused with `CorpusError::UnknownItem`: a source sends an item's fields before its documents, and an Item change brings a deleted item back before any of its documents.
 - **Tombstone** of a document: its chunks and their FTS rows go, and its `documents` row is kept, marked `deleted`. For the item's own document the `items` row is kept and marked `deleted` too, so the seed can still name a referenced item as gone. A tombstone of a document the corpus never held only advances `meta.seq`.
 - **Item** fields and edges: the `items` row is written, keeping its `first_seq`, and is live again. Its edges are replaced, and the filter columns of all its chunks are rewritten. The chunks' text, and so the FTS index, is untouched.
 
@@ -110,7 +114,7 @@ A model change re-embeds the whole corpus inside one write transaction. Readers 
 - **Fusion.** Each chunk scores `1/(60 + rank)` in each list it appears in, ranks counted from 1, and the sum over both lists (reciprocal rank fusion with k = 60). An item scores the best of its chunks.
 - **Order and limit.** Items are ordered by score, highest first, then by tracker key and number. The limit is 10 when none is given and is clamped to 1 to 50.
 
-Each `SearchHit` names the item's tracker and number with its fused score.
+Each `SearchHit` names the item's tracker and number with its fused score and its best chunk's id, the chunk whose score is the item's, the lowest id among equal scores.
 
 ## Corpus sources
 
@@ -119,7 +123,7 @@ A corpus source gives the changes the store applies. The trait `CorpusSource` ha
 - `changes(seq, stored)`: the changes that bring the corpus that `stored` shows in step with the source, numbered from `seq + 1`, where `seq` is the `meta.seq` they will be applied after, in a `Pass` with the `Head` to record once every change has applied. Nothing is written.
 - `snapshot()`: every current document, for a corpus too far behind to follow changes. Only the plane feed serves it; the GitHub source answers `SourceError::Unsupported`.
 
-A source reads the corpus through `StoredView`: `meta.seq`, `meta.trackers`, an item's stored record with its edges, a document's text hash and chunk hashes, a parent's stored children and a tracker's `authors` rows. `CorpusReader` and `CorpusWriter` implement it, and `EmptyCorpus` stands for a missing file, a file of another schema version or source, and `--rebuild`. A source's failures are `SourceError`s.
+A source reads the corpus through `StoredView`: `meta.seq`, `meta.trackers`, `meta.full_pass_at`, an item's stored record with its edges, a document's text hash and chunk hashes, a parent's stored children, a tracker's `authors` rows and every live document, by tracker key, number and part (the item, then the comments by id, then the artefacts). `CorpusReader` and `CorpusWriter` implement it, and `EmptyCorpus` stands for a missing file, a file of another schema version or source, and `--rebuild`. A source's failures are `SourceError`s.
 
 ## The GitHub source's incremental pass
 
@@ -136,13 +140,32 @@ Then the domain model builds each item's documents and the pass compares them wi
 
 - **Item fields.** The type is `pr` for a pull request, otherwise the kind `tracker.kinds` resolves, otherwise `idea` or `decision` from the issue type's name, otherwise none. The state is `merged` for a pull request with `merged_at`, otherwise `open` or `closed`. An author is trusted when listed in `trusted.authors` or when the permission can write.
 - **Edges.** An item's `blocked_by` comes from its own read, or none when its summary reports none, or else stays as stored. Its `parent` comes from a parent read in this pass that lists it, else from its own parent read, else from its stored edge, which is dropped when that parent was read in this pass and no longer lists it. A stored child that a parent read in this pass no longer lists, or one it newly lists that is outside the pass, gets an `Item` change built from its stored record.
-- **Change detection.** An item whose record (fields, URL, trust and edges) differs from the stored one, or is missing or deleted, gets an `Item` change. A document that is missing, deleted, or differs in its text's SHA-256 or in the ordered SHA-256 of its chunks gets an `Upsert`. A listed comment whose live document is no longer admitted gets a `Tombstone`. Anything that compares equal costs nothing, so items listed again at the inclusive cursor are skipped.
+- **Change detection.** An item whose record (fields, URL, trust and edges) differs from the stored one, or is missing or deleted, gets an `Item` change. A document that is missing, deleted, or differs in its text's SHA-256 or in the ordered SHA-256 of its chunks gets an `Upsert`; a comment's carries its author's login and its `created_at`. A listed comment whose live document is no longer admitted gets a `Tombstone`. Anything that compares equal costs nothing, so items listed again at the inclusive cursor are skipped.
 - **Numbering.** The changes go by item number: an item's `Item` change first, then its item document, then its comments by id. They are numbered from `meta.seq + 1`, one number per change. A body or comment edit therefore advances `meta.seq` by one; an edit that also changes the item's fields adds an `Item` change, and a title change re-chunks every comment document of the item.
 - **Cursor and resume.** The next `since` is the item listing's `Date`, GitHub's clock, never the local one. It is written with the `authors` rows read in the pass, by `finish_pass`, only after every change has applied. A pass that stops part-way leaves the cursor where it was, so a rerun lists the same window, finds the applied changes equal and numbers the rest from `meta.seq`.
 
+## The GitHub source's full pass
+
+`GitHubSource::full_pass` turns a source into one that makes a full pass, which finds what an incremental pass cannot: a deleted comment, a deleted or transferred issue, and the items of a tracker no longer synced. It differs from the incremental pass in these ways:
+
+- **The listings** are made without `since`, whatever `meta.trackers` holds, so they return every item and comment of the tracker.
+- **Confirming reads.** The listings page by offset, so an item or comment deleted while they page shifts the later pages and can push a live one out of them. After step 3, each item of this tracker with a live document that the item listing lacks, and each listed item with a live comment document that the comment listing lacks, is read directly with all its comments, by number. An item that reads back in this repository under its number is kept as read, with its parent, sub-issue and blocked-by reads as in step 3, and the comments that read back are kept. A 404, a 410, or a reply naming another repository or number, as a transferred issue's does, keeps nothing, so what the listings lack stays gone.
+- **No rereads.** Steps 4 and 5 are skipped, since the listings and the confirming reads already hold every item and every comment. A listed comment whose item is still missing is dropped from the pass.
+- **Parents.** A kept item's `parent` comes only from what the pass read: a listed parent that lists it, or its own parent read. It never falls back to a stored edge, because a parent the full listing lacks no longer exists.
+- **Tombstones,** found by comparing the listings with every live document the corpus holds:
+  - every live document of an item of this tracker that the item listing lacks and the confirming read did not keep, its item document first, which marks the `items` row deleted;
+  - every live comment document of a kept item that neither the comment listing nor the confirming read returned;
+  - every live document of a tracker other than the synced one, which is no longer synced, whatever `meta.trackers` names, so leftovers of an interrupted pass go too.
+
+  Artefact documents of listed items are left alone. A stored child that is gone gets no `Item` change.
+- **Numbering.** The tombstones of an item of this tracker follow that item's other changes, in the item-number order of the incremental pass. The tombstones of trackers no longer synced follow every change of the synced tracker, by tracker key, number and part.
+- **`meta.full_pass_at`.** The head records the item listing's `Date`, which `finish_pass` writes after every change has applied.
+
+A full pass compares only against live rows, so no tombstone is issued twice: a full pass that finds nothing gone writes no tombstone, and advances `meta.seq` only by the documents and items that changed. A pass that stops part-way leaves `meta.full_pass_at` and `meta.trackers` as they were, so the 24-hour and tracker-list triggers stay in place and the rerun finds the applied tombstones already deleted. `--full` is not recorded, so a `--full` run that stops part-way must be rerun with `--full`. When the synced tracker keeps its key but moves to another locator, the full pass runs under the same key: the items the new repository lacks are tombstoned, and those it shares are overwritten.
+
 ## `tool corpus sync`
 
-`mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild]` runs one incremental pass into the corpus of the runner directory DIR. DIR and FILE resolve against the working directory. Before anything is written it checks, in this order:
+`mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild] [--full]` runs one incremental or full pass into the corpus of the runner directory DIR. DIR and FILE resolve against the working directory. Before anything is written it checks, in this order:
 
 1. the arguments;
 2. that DIR is a directory whose every entry `runner_dir::is_owned` accepts: `runner.yaml`, which the dogfood session's runner directory holds, and the store's and the corpus's entries are accepted, and anything else is refused;
@@ -152,7 +175,13 @@ Then the domain model builds each item's documents and the pass compares them wi
 6. the project setup FILE, loaded with `load_project_setup`. Its first tracking tracker of kind `github` is synced; any other tracker is named on one stderr line and left out;
 7. the keeper's and the bee's logins, `<slug>[bot]`, from their App configs (`MSW_KEEPER_CONFIG` or `$HOME/.config/mintswarm/keeper-app.json`, `MSW_APP_CONFIG` or `$HOME/.config/mintswarm/bee-app.json`), which comment selection needs.
 
-It then runs the pass against the corpus as it stands, or against `EmptyCorpus` with `--rebuild` or when the file is missing or of another schema version. Only then does it open the writer, with `open_rebuilt` for `--rebuild`, and check that `meta.seq` is still the number the pass counted from, since another writer may have moved it. It applies each change in its own transaction, ends the pass with `finish_pass`, and prints one line with the tracker, the number of changes and the new `meta.seq`: exit 0.
+It then runs the pass against the corpus as it stands, or against `EmptyCorpus` with `--rebuild` or when the file is missing or of another schema version. The pass is a full one when any of these triggers holds, and incremental otherwise:
+
+- `--full` is given;
+- `meta.full_pass_at` is missing, unreadable, or more than 24 hours before the local clock, which the tool's context injects (the system clock in the binary, a fixed one in the tests) and compares with the `Date` GitHub gave the last full pass;
+- `meta.trackers`, compared by tracker key, locator (ASCII case-insensitively) and role, and ignoring `since`, is not the synced tracker list, which is the one tracking tracker synced.
+
+A first pass and a rebuild see no `meta.trackers` and no `meta.full_pass_at`, so they are full passes. Only then does it open the writer, with `open_rebuilt` for `--rebuild`, and check that `meta.seq` is still the number the pass counted from, since another writer may have moved it. It applies each change in its own transaction, ends the pass with `finish_pass`, and prints one line with the tracker, whether the pass was full or incremental, the number of changes and the new `meta.seq`: exit 0.
 
 Every refusal and failure is one `corpus sync: ` line on stderr and exit 2: the arguments, the directory, a plane-fed corpus, the model, the token, the setup, an App config, any GitHub read, the lock, a moved `meta.seq` and a failed change. A failed GitHub read leaves the corpus as it was, and creates no corpus entry in a fresh directory. A failed change leaves the changes before it applied, and a rerun resumes from `meta.seq` without applying them again. A model whose id differs from `meta.model` is re-embedded by the first change's transaction, as for any write.
 
@@ -189,11 +218,53 @@ Every read, the search and the rendering finish before anything is written. Both
 | 4 | Set-up: no `corpus.sqlite`, a file that is not a corpus or of another schema version, an unreadable stored value, no trackers or no tracking tracker in `meta.trackers`, an embedder that does not open, vectors of another model, a tracker without a readable locator, an invalid stored status. |
 | 5 | Unexpected: the query embedding fails, or a write fails. |
 
+## `msw-tracker`
+
+`msw-tracker` is the read tool through which stages search and view the corpus, design §11. `mintswarm-runner tool msw-tracker` and the per-attempt server run one pipeline, `msw_tracker::call`: the arguments, then the corpus opened with `CorpusReader::open` and one `CorpusReader::snapshot()` held for every read and the search, then the output. It reads only the corpus file and the model files and makes no network call.
+
+**Commands.**
+
+- `search QUERY [--state open|closed|all] [--type T]... [--tracker KEY] [--limit N]`: exactly one query; the state defaults to `all`, `--type` takes the corpus's type names and may repeat, `--tracker` must name a tracker in `meta.trackers`, and the limit defaults to 10 and is 1 to 50. A flag takes its value as the next argument or after `=`. The search is the fused search above, with the embedder `runner.yaml` in the corpus directory configures, opened on the first search and kept.
+- `view N [--tracker KEY]`: item N of the given tracker, or of the one tracking tracker in `meta.trackers`.
+
+**Search output.** A Markdown table `| Rank | Tracker | Number | Type | State | Score | Title | Snippet |`, one row per item in rank order, or the line `No items match.`. The type cell is the seed's: the type or `none`, then `, ungroomed` for an Idea and `, source` on a source tracker. The score has 4 decimals. The snippet is cut from the item's best chunk, its text without its `#N title` and path lines; for the title chunk it is the item's first body chunk, and empty when the item has none, as for an item indexed by title alone, so a snippet holds only trusted text. Its whitespace runs collapse into one space, it is escaped for a table cell as titles are, and it is at most 200 characters as printed, the last `…` when cut.
+
+**View output.** The header lines `Tracker: <key> (<role>)`, `Number`, `Type` (the type cell), `State`, `Author: trusted` or `not trusted`, `Milestone`, `Parent` and `Blocked by` (as `key#N`), `Labels` and `URL`, each `none` when empty; then `# <title>` and the indexed body rebuilt from the chunks as the seed rebuilds it; then each indexed comment as `## Comment <id> by <login> at <time>` (`unknown` for a null author or time) and its text; then each artefact document the corpus holds as `## Artefact <kind>` and its text. Output over 40 KB (40960 bytes) is cut at the last line boundary that leaves room for a final note line, which names the bytes kept, the total and the section the cut falls in (the header, the title and body, a comment or an artefact); stdout with the note is at most 40960 bytes.
+
+**Exits.** Every failure is one `msw-tracker: ` line on stderr and nothing on stdout.
+
+| Exit | Cases |
+| --- | --- |
+| 0 | Success. |
+| 2 | A usage error: no command, a query missing or given twice, a limit outside 1 to 50, an unknown flag, state or type, a repeated single-valued flag, an argument that is not UTF-8, N not a positive integer; a search `--tracker` that `meta.trackers` does not list; a view with no `--tracker` when `meta.trackers` names more than one tracking tracker. |
+| 3 | A view of an item the corpus does not hold, holds marked deleted, or holds on no such tracker. |
+| 4 | Set-up: no `corpus.sqlite`, a file of another schema version, an unreadable stored value, no trackers or no tracking tracker in `meta.trackers` for a view, an embedder that does not open, vectors of another model; for the CLI, no readable `.mintswarm/job/corpus.json`. |
+| 5 | Unexpected: the query embedding fails, or the served-results log cannot be written. |
+
+### The served-results log
+
+Every call is appended to `.mintswarm/job/records/tracker-<stage>-r<round>.jsonl` in the job's worktree as one JSON line, refused and failed calls included, with one write in append mode. Its keys, in order:
+
+- `v`: 1;
+- `at`: the call's time, `YYYY-MM-DDTHH:MM:SSZ`;
+- `stage` and `round`;
+- `attempt`: the attempt's id under the runner, absent in tool mode;
+- `argv`: the arguments after `msw-tracker`, as strings (lossily UTF-8);
+- `exit`;
+- `corpus`: `{source, seq}`, `meta.source` and `meta.seq` in the call's snapshot, or null when the corpus was not opened;
+- `rows`: each row served, with `tracker`, `number`, `type`, `state`, `first_seq`, `score` (null for a view) and `title`;
+- `served`, on every call that parses as a `view`: the exact stdout, gzip-compressed (`flate2`, default header, mtime 0) and base64-encoded with the standard alphabet and padding, so it decompresses to the bytes printed, the cut note included.
+
+The CLI appends the line before it writes any output, and a call whose line cannot be written exits 5 and prints nothing else. A CLI call that finds no readable `corpus.json` has no stage or round to name the file, so it is not logged; it exits 4, or 2 for a usage error.
+
+### Serving
+
+- **Under the runner:** the attempt's tool directory (`exec/tools.rs`) holds both clients of `CLIENTS`, `msw-vcs` and `msw-tracker`, copied from the directory of the runner's binaries, and one server thread answers both on its socket. A request frame's first element names the tool (`wire::Tool`). A tracker request runs `msw_tracker::call` over the `TrackerJob`'s corpus directory, and the server passes its `RequestRecord`, with the call's facts and, for a view, its stdout, to the `RequestSink`. The sink records the request before its reply is written. `TrackerLog` is the sink that writes the log, with the attempt; a write that fails there turns the reply into exit 5 with an empty stdout and one `msw-tracker:` line, as in the CLI, so a stage never sees output the log does not hold.
+- **Under the dogfood session:** the shim `.mintswarm/dogfood/msw-tracker` walks up from the working directory to the first `.mintswarm/job/corpus.json`, takes the binary's path from its `runner` value and execs `<runner> tool msw-tracker` with the arguments as given. `mintswarm-runner tool msw-tracker` walks up the same way and reads `corpus_dir`, `stage` and `round` from the file, so it serves whichever corpus directory the seed was given. A missing file, an unreadable `runner` value or a runner that is not executable is exit 4 from the shim.
+
 ## Planned
 
 - The model download at registration with the plane-held pin.
-- The full pass: `--full`, its 24-hour and tracker-list triggers, `meta.full_pass_at`, and the tombstones of what GitHub no longer returns.
 - Source trackers: more than one tracker, and the trust rows of sources.
 - The plane feed, with its snapshot resync into the store's `tmp/`.
-- `msw-tracker`, the search and view tools the planning stages read the corpus with.
 - The plane's own corpus, which the plane feed follows.

@@ -32,15 +32,18 @@ const APPROVED_AT: &str = "2026-11-22T12:00:00Z";
 const APPROVAL_URL: &str = "https://github.com/mintswarm/mintswarm/pull/52#issuecomment-9001";
 const MARKER: &str = "<!-- mintswarm: steer -->";
 
-const REVIEW: &str = "# Review round 1: x
+const REVIEW: &str = "---
+status: complete
+artefact: review
+reason: \"\"
+findings:
+  - { id: F1, severity: minor, location: a.rs, claim: A claim., evidence: A test., suggested_fix: Fix it. }
+---
+# Review round 1: x
 
 ## Findings
 
-```yaml
-findings:
-  - id: F1
-    severity: minor
-```
+One minor finding.
 
 ## Verdict
 

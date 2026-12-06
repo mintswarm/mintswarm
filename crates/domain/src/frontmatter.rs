@@ -7,7 +7,10 @@
 //! only, read here with [`NoData`]. A design reads [`RelatedData`] into
 //! [`KindFrontmatter::Related`]; an analysis reads [`AnalysisData`], its related list beside its
 //! split, size and short title, into [`KindFrontmatter::Analysis`]; a plan reads [`PlanData`], its
-//! related list beside its footprint and size, into [`KindFrontmatter::Plan`];
+//! related list beside its footprint and size, into [`KindFrontmatter::Plan`]; a review reads
+//! [`ReviewData`], its findings, into [`KindFrontmatter::Review`]; an address document reads
+//! [`AddressData`], its responses, into [`KindFrontmatter::Address`]; a handoff reads
+//! [`HandoffData`], its verification rows, into [`KindFrontmatter::Handoff`];
 //! [`KindFrontmatter::related`] gives the related list of those and of a decomposition. A kind
 //! whose [`ArtefactKind::has_frontmatter`] is false has no frontmatter.
 //! `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema per kind under
@@ -31,9 +34,11 @@ use crate::analysis::AnalysisData;
 use crate::artefact::ArtefactKind;
 use crate::assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 use crate::decomposition::DecompositionData;
+use crate::handoff::{HandoffData, VerificationRow};
 use crate::plan::PlanData;
 use crate::question::{Question, QuestionOption, Recommendation, Reference, null_as_default};
 use crate::related::{RelatedData, RelatedItem};
+use crate::review::{AddressData, Finding, FindingResponse, ReviewData};
 use crate::work::OutcomeStatus;
 
 /// The frontmatter header: the proto `StageResult`'s fields but `outputs` and `round`, with the
@@ -213,6 +218,12 @@ pub enum KindFrontmatter {
     Assessment(Frontmatter<AssessmentData>),
     /// A landing document, with its envelope.
     Landing(Frontmatter<LandingData>),
+    /// A review round, with its findings.
+    Review(Frontmatter<ReviewData>),
+    /// An address round, with its responses.
+    Address(Frontmatter<AddressData>),
+    /// A handoff, with its verification rows.
+    Handoff(Frontmatter<HandoffData>),
 }
 
 impl KindFrontmatter {
@@ -226,6 +237,9 @@ impl KindFrontmatter {
             Self::Decomposition(frontmatter) => &frontmatter.header,
             Self::Assessment(frontmatter) => &frontmatter.header,
             Self::Landing(frontmatter) => &frontmatter.header,
+            Self::Review(frontmatter) => &frontmatter.header,
+            Self::Address(frontmatter) => &frontmatter.header,
+            Self::Handoff(frontmatter) => &frontmatter.header,
         }
     }
 
@@ -238,7 +252,10 @@ impl KindFrontmatter {
             | Self::Analysis(_)
             | Self::Related(_)
             | Self::Plan(_)
-            | Self::Decomposition(_) => None,
+            | Self::Decomposition(_)
+            | Self::Review(_)
+            | Self::Address(_)
+            | Self::Handoff(_) => None,
         }
     }
 
@@ -250,7 +267,12 @@ impl KindFrontmatter {
             Self::Related(frontmatter) => Some(&frontmatter.data.related),
             Self::Plan(frontmatter) => Some(&frontmatter.data.related),
             Self::Decomposition(frontmatter) => Some(&frontmatter.data.related),
-            Self::Plain(_) | Self::Assessment(_) | Self::Landing(_) => None,
+            Self::Plain(_)
+            | Self::Assessment(_)
+            | Self::Landing(_)
+            | Self::Review(_)
+            | Self::Address(_)
+            | Self::Handoff(_) => None,
         }
     }
 
@@ -269,6 +291,37 @@ impl KindFrontmatter {
             _ => None,
         }
     }
+
+    /// The findings of a review round, empty for a failed reply without them; `None` for any
+    /// other kind.
+    pub fn findings(&self) -> Option<&[Finding]> {
+        match self {
+            Self::Review(frontmatter) => Some(frontmatter.data.findings.as_deref().unwrap_or(&[])),
+            _ => None,
+        }
+    }
+
+    /// The responses of an address round, empty for a failed reply without them; `None` for any
+    /// other kind.
+    pub fn responses(&self) -> Option<&[FindingResponse]> {
+        match self {
+            Self::Address(frontmatter) => {
+                Some(frontmatter.data.responses.as_deref().unwrap_or(&[]))
+            }
+            _ => None,
+        }
+    }
+
+    /// The verification rows of a handoff, empty for a failed reply without them; `None` for any
+    /// other kind.
+    pub fn verification(&self) -> Option<&[VerificationRow]> {
+        match self {
+            Self::Handoff(frontmatter) => {
+                Some(frontmatter.data.verification.as_deref().unwrap_or(&[]))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Reads `value` as the frontmatter of a `kind` document, with the data type the kind needs.
@@ -277,8 +330,9 @@ impl KindFrontmatter {
 ///
 /// [`FrontmatterError::NoDataType`] for a kind whose [`ArtefactKind::data_message`] is set but
 /// that no arm here reads, [`FrontmatterError::Data`] for a `complete` assessment or landing
-/// document without an envelope, for analysis data that [`AnalysisData::problem`] refuses and for
-/// plan data that [`PlanData::problem`] refuses, and
+/// document without an envelope, for analysis data that [`AnalysisData::problem`] refuses, for
+/// plan data that [`PlanData::problem`] refuses, for review, address and handoff data that
+/// [`ReviewData::problem`], [`AddressData::problem`] and [`HandoffData::problem`] refuse, and
 /// otherwise what [`Frontmatter::from_value`] refuses, such as
 /// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter.
 pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, FrontmatterError> {
@@ -294,6 +348,21 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
             let read: Frontmatter<PlanData> = Frontmatter::from_value(kind, value)?;
             plan_checks(&read)?;
             Ok(KindFrontmatter::Plan(read))
+        }
+        ArtefactKind::Review => {
+            let read: Frontmatter<ReviewData> = Frontmatter::from_value(kind, value)?;
+            data_problem(&read.header, |failed| read.data.problem(failed))?;
+            Ok(KindFrontmatter::Review(read))
+        }
+        ArtefactKind::Address => {
+            let read: Frontmatter<AddressData> = Frontmatter::from_value(kind, value)?;
+            data_problem(&read.header, |failed| read.data.problem(failed))?;
+            Ok(KindFrontmatter::Address(read))
+        }
+        ArtefactKind::Handoff => {
+            let read: Frontmatter<HandoffData> = Frontmatter::from_value(kind, value)?;
+            data_problem(&read.header, |failed| read.data.problem(failed))?;
+            Ok(KindFrontmatter::Handoff(read))
         }
         ArtefactKind::Design => Frontmatter::from_value(kind, value).map(KindFrontmatter::Related),
         ArtefactKind::Decomposition => {
@@ -331,6 +400,17 @@ fn plan_checks(read: &Frontmatter<PlanData>) -> Result<(), FrontmatterError> {
         .data
         .problem(read.header.status == OutcomeStatus::Failed)
     {
+        Some(problem) => Err(FrontmatterError::Data(problem)),
+        None => Ok(()),
+    }
+}
+
+/// Refuses the data when `problem`, given whether the reply is `failed`, names why it is unusable.
+fn data_problem(
+    header: &Header,
+    problem: impl FnOnce(bool) -> Option<String>,
+) -> Result<(), FrontmatterError> {
+    match problem(header.status == OutcomeStatus::Failed) {
         Some(problem) => Err(FrontmatterError::Data(problem)),
         None => Ok(()),
     }
@@ -471,6 +551,7 @@ mod tests {
     use crate::decomposition::ChildKind;
     use crate::records::{Band, Doubt};
     use crate::related::{RelatedItem, Relation};
+    use crate::review::{Response, Severity};
     use crate::scale::Size;
     use crate::work::OutcomeStatus;
 
@@ -704,8 +785,9 @@ mod tests {
     }
 
     /// The minimal sample for `kind`, with one child for a decomposition, an envelope for an
-    /// assessment or a landing document, a split, a size and a short title for an analysis, and a
-    /// footprint and a size for a plan.
+    /// assessment or a landing document, a split, a size and a short title for an analysis, a
+    /// footprint and a size for a plan, and an empty list for a review, an address round and a
+    /// handoff.
     fn minimal_of(kind: ArtefactKind) -> Value {
         let mut value = minimal();
         value["artefact"] = json!(kind.as_str());
@@ -734,6 +816,9 @@ mod tests {
         }
         if kind == ArtefactKind::Decomposition {
             value["children"] = json!([{ "key": "a", "kind": "implementation", "title": "A" }]);
+        }
+        if let Some(key) = list_key(kind) {
+            value[key] = json!([]);
         }
         if matches!(kind, ArtefactKind::Assessment | ArtefactKind::Landing) {
             value["envelope"] = json!({
@@ -787,6 +872,12 @@ mod tests {
                             if read.data.related.is_empty() && read.data.footprint.is_some()),
                         "{kind:?}"
                     );
+                } else if kind == ArtefactKind::Review {
+                    assert_eq!(frontmatter.findings(), Some(&[][..]), "{kind:?}");
+                } else if kind == ArtefactKind::Address {
+                    assert_eq!(frontmatter.responses(), Some(&[][..]), "{kind:?}");
+                } else if kind == ArtefactKind::Handoff {
+                    assert_eq!(frontmatter.verification(), Some(&[][..]), "{kind:?}");
                 } else if kind == ArtefactKind::Design {
                     assert!(
                         matches!(&frontmatter, KindFrontmatter::Related(read)
@@ -1419,5 +1510,180 @@ mod tests {
                 kind: ArtefactKind::Decision
             })
         );
+    }
+
+    /// The required list of the review loop's kinds: `findings`, `responses` or `verification`.
+    fn list_key(kind: ArtefactKind) -> Option<&'static str> {
+        match kind {
+            ArtefactKind::Review => Some("findings"),
+            ArtefactKind::Address => Some("responses"),
+            ArtefactKind::Handoff => Some("verification"),
+            _ => None,
+        }
+    }
+
+    const LOOP_KINDS: [ArtefactKind; 3] = [
+        ArtefactKind::Review,
+        ArtefactKind::Address,
+        ArtefactKind::Handoff,
+    ];
+
+    /// Reads the minimal `kind` sample after `change`.
+    fn looped(
+        kind: ArtefactKind,
+        change: impl FnOnce(&mut Value),
+    ) -> Result<KindFrontmatter, FrontmatterError> {
+        let mut value = minimal_of(kind);
+        change(&mut value);
+        read_kind(kind, value)
+    }
+
+    #[test]
+    fn a_review_reads_its_findings() {
+        let read = looped(ArtefactKind::Review, |value| {
+            value["findings"] = json!([{
+                "id": "F1",
+                "severity": "major",
+                "location": "crates/domain/src/review.rs:10",
+                "claim": "A claim.",
+                "evidence": "Some evidence.",
+                "suggested_fix": "A fix."
+            }]);
+        })
+        .expect("the review reads");
+        let findings = read.findings().expect("findings");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Major);
+    }
+
+    #[test]
+    fn an_address_round_reads_its_responses() {
+        let read = looped(ArtefactKind::Address, |value| {
+            value["responses"] = json!([
+                { "finding": "F1", "response": "fixed", "commit": "abc1234", "detail": "Fixed." },
+                { "finding": "F2", "response": "fixed", "detail": "Fixed." },
+                { "finding": "F3", "response": "disputed", "detail": "It holds." }
+            ]);
+        })
+        .expect("the address round reads");
+        let responses = read.responses().expect("responses");
+        assert_eq!(responses[0].commit.as_deref(), Some("abc1234"));
+        assert_eq!(responses[1].commit, None);
+        assert_eq!(responses[2].response, Response::Disputed);
+    }
+
+    #[test]
+    fn a_handoff_reads_its_verification() {
+        let read = looped(ArtefactKind::Handoff, |value| {
+            value["verification"] = json!([{ "criterion": "It reads.", "evidence": "A test." }]);
+        })
+        .expect("the handoff reads");
+        assert_eq!(read.verification().map(<[_]>::len), Some(1));
+    }
+
+    #[test]
+    fn an_absent_or_null_loop_list_is_refused_unless_failed() {
+        for kind in LOOP_KINDS {
+            let key = list_key(kind).expect("a loop kind has a list");
+            for status in ["complete", "needs_input"] {
+                let absent = looped(kind, |value| {
+                    value["status"] = json!(status);
+                    value.as_object_mut().expect("an object").remove(key);
+                });
+                assert!(
+                    matches!(absent, Err(FrontmatterError::Data(_))),
+                    "{kind:?} {status}: {absent:?}"
+                );
+                let null = looped(kind, |value| {
+                    value["status"] = json!(status);
+                    value[key] = Value::Null;
+                });
+                assert!(
+                    matches!(null, Err(FrontmatterError::Data(_))),
+                    "{kind:?} {status}: {null:?}"
+                );
+            }
+            let failed = looped(kind, |value| {
+                value["status"] = json!("failed");
+                value["reason"] = json!("An input is missing.");
+                value.as_object_mut().expect("an object").remove(key);
+            })
+            .expect("a failed reply reads without its list");
+            assert_eq!(failed.header().status, OutcomeStatus::Failed);
+        }
+    }
+
+    #[test]
+    fn malformed_loop_data_is_refused() {
+        let finding = json!({
+            "id": "F1",
+            "severity": "nit",
+            "location": "a.rs",
+            "claim": "A claim.",
+            "evidence": "Evidence.",
+            "suggested_fix": "A fix."
+        });
+        let mut critical = finding.clone();
+        critical["severity"] = json!("critical");
+        let cases = [
+            (ArtefactKind::Review, "findings", json!([critical])),
+            (
+                ArtefactKind::Review,
+                "findings",
+                json!([finding.clone(), finding]),
+            ),
+            (
+                ArtefactKind::Address,
+                "responses",
+                json!([{ "finding": "F1", "response": "maybe", "detail": "Hm." }]),
+            ),
+            (
+                ArtefactKind::Address,
+                "responses",
+                json!([{ "finding": "F1", "response": "disputed", "detail": "" }]),
+            ),
+            (
+                ArtefactKind::Handoff,
+                "verification",
+                json!([{ "criterion": "", "evidence": "A test." }]),
+            ),
+            (
+                ArtefactKind::Handoff,
+                "verification",
+                json!([{ "criterion": "It reads.", "evidence": "A test.", "extra": 1 }]),
+            ),
+        ];
+        for (kind, key, list) in cases {
+            let read = looped(kind, |value| value[key] = list.clone());
+            assert!(
+                matches!(read, Err(FrontmatterError::Data(_))),
+                "{kind:?} {list}: {read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_loop_kinds_have_loop_lists() {
+        for kind in ArtefactKind::ALL {
+            if !kind.has_frontmatter() {
+                continue;
+            }
+            let read = read_kind(kind, minimal_of(kind)).expect("a minimal sample reads");
+            assert_eq!(
+                read.findings().is_some(),
+                kind == ArtefactKind::Review,
+                "{kind:?}"
+            );
+            assert_eq!(
+                read.responses().is_some(),
+                kind == ArtefactKind::Address,
+                "{kind:?}"
+            );
+            assert_eq!(
+                read.verification().is_some(),
+                kind == ArtefactKind::Handoff,
+                "{kind:?}"
+            );
+        }
     }
 }

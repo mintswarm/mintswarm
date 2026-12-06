@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use mintswarm_domain::corpus::{Document, DocumentKey, Fields, ItemState, ItemType, Marks, Part};
 use mintswarm_domain::ids::{IssueNumber, TrackerKey};
 use mintswarm_domain::project::TrackerRole;
-use mintswarm_runner::corpus::apply::{Applied, Change, Edge, EdgeKind, ItemRecord};
+use mintswarm_runner::corpus::apply::{Applied, Change, CommentMeta, Edge, EdgeKind, ItemRecord};
 use mintswarm_runner::corpus::embed::{EmbedError, Embedder, ModelId, normalise};
 use mintswarm_runner::corpus::lexical::{
     Filters, LEXICAL_TOP, LexicalHit, StateFilter, match_expression,
@@ -20,7 +20,7 @@ use mintswarm_runner::corpus::lexical::{
 use mintswarm_runner::corpus::search::SearchHit;
 use mintswarm_runner::corpus::source::StoredView;
 use mintswarm_runner::corpus::store::{
-    CorpusError, CorpusReader, CorpusWriter, SourceKind, stored_source,
+    CorpusError, CorpusReader, CorpusWriter, SCHEMA_VERSION, SourceKind, stored_source,
 };
 use mintswarm_runner::corpus::stored::{AuthorRow, sha256_hex, sort_edges};
 use mintswarm_runner::corpus::trackers::SyncedTracker;
@@ -79,6 +79,7 @@ fn upsert(seq: i64, key: &str, number: u64, part: Part, fields: Fields, text: &s
             fields,
             marks: Marks::default(),
         },
+        comment: None,
     }
 }
 
@@ -598,13 +599,87 @@ fn other_schema_version_rebuilds_empty() {
             err,
             CorpusError::SchemaMismatch {
                 found: 0,
-                expected: 2
+                expected: SCHEMA_VERSION
             }
         ),
         "{err:?}"
     );
     let writer = CorpusWriter::open(tmp.path(), SourceKind::GitHub).unwrap();
     assert_empty(tmp.path(), &writer, "github");
+}
+
+#[test]
+fn a_schema_version_2_file_rebuilds_empty() {
+    let tmp = filled();
+    raw(tmp.path())
+        .execute("UPDATE meta SET schema_version = 2", [])
+        .unwrap();
+    assert!(matches!(
+        CorpusReader::open(tmp.path()),
+        Err(CorpusError::SchemaMismatch { found: 2, .. })
+    ));
+    let writer = CorpusWriter::open(tmp.path(), SourceKind::GitHub).unwrap();
+    assert_empty(tmp.path(), &writer, "github");
+}
+
+#[test]
+fn an_upsert_stores_a_comment_author_and_time() {
+    let (tmp, mut writer) = writer();
+    writer
+        .apply(&item(1, TRACKER, 7, open_fields("Seven")))
+        .unwrap();
+    writer
+        .apply(&upsert_item(2, TRACKER, 7, open_fields("Seven"), "apples"))
+        .unwrap();
+    let comment = match upsert(
+        3,
+        TRACKER,
+        7,
+        Part::Comment(5),
+        open_fields("Seven"),
+        "pears",
+    ) {
+        Change::Upsert { seq, document, .. } => Change::Upsert {
+            seq,
+            document,
+            comment: Some(CommentMeta {
+                author: "Maintainer".to_owned(),
+                created_at: "2026-12-02T10:00:00Z".to_owned(),
+            }),
+        },
+        _ => unreachable!(),
+    };
+    writer.apply(&comment).unwrap();
+    let meta = |part: &str| -> (Option<String>, Option<String>) {
+        raw(tmp.path())
+            .query_row(
+                "SELECT author, created_at FROM documents WHERE part = ?1",
+                [part],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        meta("comment:5"),
+        (
+            Some("Maintainer".to_owned()),
+            Some("2026-12-02T10:00:00Z".to_owned())
+        )
+    );
+    assert_eq!(meta("item"), (None, None));
+
+    // a later upsert without the meta clears it, as it replaces the whole row
+    writer
+        .apply(&upsert(
+            4,
+            TRACKER,
+            7,
+            Part::Comment(5),
+            open_fields("Seven"),
+            "plums",
+        ))
+        .unwrap();
+    assert_eq!(meta("comment:5"), (None, None));
 }
 
 #[test]
@@ -1442,6 +1517,7 @@ fn trackers_round_trip_through_finish_pass_without_touching_seq() {
                 (tracker(TRACKER), author("carol", true)),
                 (tracker(TRACKER), author("dave", false)),
             ],
+            None,
         )
         .unwrap();
     assert_eq!(writer.seq().unwrap(), 2);
@@ -1459,12 +1535,98 @@ fn trackers_round_trip_through_finish_pass_without_touching_seq() {
     );
     drop(reader);
     writer
-        .finish_pass(&trackers, &[(tracker(TRACKER), author("dave", true))])
+        .finish_pass(&trackers, &[(tracker(TRACKER), author("dave", true))], None)
         .unwrap();
     assert_eq!(
         StoredView::authors(&writer, &tracker(TRACKER)).unwrap(),
         [author("carol", true), author("dave", true)]
     );
+}
+
+#[test]
+fn finish_pass_records_full_pass_at_and_a_later_none_keeps_it() {
+    let tmp = filled();
+    let mut writer = CorpusWriter::open(tmp.path(), SourceKind::GitHub).unwrap();
+    assert_eq!(writer.full_pass_at().unwrap(), None);
+    let trackers = vec![synced(TRACKER, Some("2001-01-01T00:00:00Z"))];
+    writer
+        .finish_pass(&trackers, &[], Some("2001-01-01T00:00:00Z"))
+        .unwrap();
+    assert_eq!(
+        writer.full_pass_at().unwrap().as_deref(),
+        Some("2001-01-01T00:00:00Z")
+    );
+    assert_eq!(writer.seq().unwrap(), 2);
+    writer.finish_pass(&trackers, &[], None).unwrap();
+    assert_eq!(writer.seq().unwrap(), 2);
+    let reader = CorpusReader::open(tmp.path()).unwrap();
+    assert_eq!(
+        StoredView::full_pass_at(&reader).unwrap().as_deref(),
+        Some("2001-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        StoredView::full_pass_at(&writer).unwrap().as_deref(),
+        Some("2001-01-01T00:00:00Z")
+    );
+}
+
+#[test]
+fn live_documents_leave_out_tombstones_in_tracker_number_and_part_order() {
+    let (tmp, mut writer) = writer();
+    let changes = [
+        item(1, "other", 3, open_fields("Three")),
+        upsert_item(2, "other", 3, open_fields("Three"), ""),
+        item(3, TRACKER, 9, open_fields("Nine")),
+        upsert(
+            4,
+            TRACKER,
+            9,
+            Part::Comment(20),
+            open_fields("Nine"),
+            "late",
+        ),
+        upsert(
+            5,
+            TRACKER,
+            9,
+            Part::Comment(7),
+            open_fields("Nine"),
+            "early",
+        ),
+        upsert_item(6, TRACKER, 9, open_fields("Nine"), ""),
+        item(7, TRACKER, 7, open_fields("Seven")),
+        upsert_item(8, TRACKER, 7, open_fields("Seven"), ""),
+        upsert(
+            9,
+            TRACKER,
+            7,
+            Part::Comment(1),
+            open_fields("Seven"),
+            "gone",
+        ),
+        tombstone(10, TRACKER, 7, Part::Comment(1)),
+    ];
+    for change in &changes {
+        writer.apply(change).unwrap();
+    }
+    let key = |tracker_key: &str, number: u64, part: Part| DocumentKey {
+        tracker_key: tracker(tracker_key),
+        number: IssueNumber(number),
+        part,
+    };
+    let expected = [
+        key(TRACKER, 7, Part::Item),
+        key(TRACKER, 9, Part::Item),
+        key(TRACKER, 9, Part::Comment(7)),
+        key(TRACKER, 9, Part::Comment(20)),
+        key("other", 3, Part::Item),
+    ];
+    assert_eq!(
+        StoredView::live_documents(&writer.writer).unwrap(),
+        expected
+    );
+    let reader = CorpusReader::open(tmp.path()).unwrap();
+    assert_eq!(StoredView::live_documents(&reader).unwrap(), expected);
 }
 
 #[test]
@@ -1545,6 +1707,7 @@ fn stored_reads_give_back_what_apply_wrote() {
         .apply(&Change::Upsert {
             seq: 2,
             document: document.clone(),
+            comment: None,
         })
         .unwrap();
     writer

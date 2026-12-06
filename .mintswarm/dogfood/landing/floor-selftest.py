@@ -2293,7 +2293,8 @@ def collected_facts(
 ) -> tuple:
     """Run collect-facts.py assemble on saved responses and rounds kept at `kept_at` in runner state outside
     the repository; return (exit, facts bytes or None). The PR has a pending review request from zmij, who has
-    already requested changes only in the `hits` case. The `fronted` case's review opens with a frontmatter."""
+    already requested changes only in the `hits` case. Two review rounds are kept, review 1 (changes_required, one
+    finding) with its address round and review 2 (pass), each carrying its data in its frontmatter."""
     responses = sb.tmp / f"collected-{name}" / "responses"
     rounds = sb.tmp / "runner-state" / f"collected-{name}" / "rounds"
     write_json(responses / "request.json", {"pr": 1, "issue": 2, "head": head, "fetched_at": "2026-01-03T00:00:00Z"})
@@ -2318,10 +2319,28 @@ def collected_facts(
         {"gates.input.json": gates_input, "gates.ctrf.json": json.dumps(ctrf_report(tests)).encode("utf-8")},
         kept_at,
     )
-    review = "# Review round 1: collected\n\n## Verdict\n\npass\n\n```yaml\nfindings: []\n```\n"
-    if name == "fronted":
-        review = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\n---\n' + review
-    kept_round(rounds, "review", 1, {"review.md": review.encode("utf-8")}, kept_at)
+    header = '---\nstatus: complete\nartefact: {}\nquestions: []\nreason: ""\n{}---\n'
+    review_1 = (
+        header.format(
+            "review",
+            "findings:\n  - {id: F1, severity: minor, location: 'docs/guide.md:1', claim: A claim., "
+            "evidence: Some evidence., suggested_fix: A fix.}\n",
+        )
+        + "# Review round 1: collected\n\n## Verdict\n\nchanges_required\n"
+    )
+    address_1 = (
+        header.format("address", "responses:\n  - {finding: F1, response: fixed, detail: Fixed.}\n")
+        + "# Address round 1: collected\n\n1 fixed.\n"
+    )
+    review_2 = header.format("review", "findings: []\n") + "# Review round 2: collected\n\n## Verdict\n\npass\n"
+    kept_round(
+        rounds,
+        "review",
+        1,
+        {"review.md": review_1.encode("utf-8"), "address.md": address_1.encode("utf-8")},
+        kept_at,
+    )
+    kept_round(rounds, "review", 2, {"review.md": review_2.encode("utf-8")}, kept_at)
     facts = sb.repo / ".mintswarm" / "job" / "inputs" / "landing" / "facts.json"
     proc = subprocess.run(
         [
@@ -2362,14 +2381,13 @@ def check_collected_facts(r: Runner, sb: Sandbox) -> None:
     green = [{"id": 1, "name": "build", "status": "completed", "conclusion": "success", "app": {"slug": "ci"}}]
     cases = [
         ("clean", [{"name": "whitespace", "status": "passed"}], green, [], {}),
-        ("fronted", [{"name": "whitespace", "status": "passed"}], green, [], {}),
         (
             "stale",
             [{"name": "whitespace", "status": "passed"}],
             green,
             [],
             {
-                "review": f"the last review round, 1, judged commit {base}, not the head {{head}}",
+                "review": f"the last review round, 2, judged commit {base}, not the head {{head}}",
             },
         ),
         (
@@ -2406,6 +2424,11 @@ def check_collected_facts(r: Runner, sb: Sandbox) -> None:
             f"exit {proc.returncode}: {proc.stderr.strip()}",
         ):
             continue
+        T.check(
+            f"collected facts {name}: both review rounds are counted from their frontmatter",
+            [(x["round"], x["verdict"], x["findings"]["minor"]) for x in json.loads(data)["review_rounds"]]
+            == [(1, "changes_required", 1), (2, "pass", 0)],
+        )
         r.expect(f"collected facts {name}", fp, None, hits, head=head, facts=data)
 
 

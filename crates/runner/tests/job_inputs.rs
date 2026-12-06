@@ -20,8 +20,8 @@ const ARTEFACTS: &str = ".mintswarm/job/inputs/artefacts";
 
 const PLAN: &str =
     "---\nstatus: complete\nartefact: plan\nquestions: []\nreason: \"\"\n---\n# Plan: x\n";
-const HANDOFF: &str =
-    "---\nstatus: complete\nartefact: handoff\nquestions: []\nreason: \"\"\n---\n# Handoff: x\n";
+const HANDOFF: &str = "---\nstatus: complete\nartefact: handoff\nquestions: []\nreason: \"\"\nverification: []\n---\n\
+     # Handoff: x\n";
 
 /// What a run gave.
 #[derive(Debug)]

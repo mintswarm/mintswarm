@@ -220,10 +220,11 @@ impl Item {
                 edges,
             },
         }];
-        changes.extend(
-            docs.into_iter()
-                .map(|document| Change::Upsert { seq: 0, document }),
-        );
+        changes.extend(docs.into_iter().map(|document| Change::Upsert {
+            seq: 0,
+            document,
+            comment: None,
+        }));
         changes
     }
 }
@@ -232,7 +233,13 @@ impl Item {
 fn numbered(change: Change, seq: i64) -> Change {
     match change {
         Change::Item { item, .. } => Change::Item { seq, item },
-        Change::Upsert { document, .. } => Change::Upsert { seq, document },
+        Change::Upsert {
+            document, comment, ..
+        } => Change::Upsert {
+            seq,
+            document,
+            comment,
+        },
         Change::Tombstone { key, .. } => Change::Tombstone { seq, key },
     }
 }
@@ -276,7 +283,7 @@ fn delete(dir: &Path, number: u64) {
 /// Record `trackers` in `meta.trackers`.
 fn set_trackers(dir: &Path, trackers: &[SyncedTracker]) {
     let mut writer = CorpusWriter::open(dir, SourceKind::GitHub).unwrap();
-    writer.finish_pass(trackers, &[]).unwrap();
+    writer.finish_pass(trackers, &[], None).unwrap();
 }
 
 // --- the world ----------------------------------------------------------------------------------
@@ -334,6 +341,7 @@ impl World {
             env: &|_| None,
             api_base: "http://127.0.0.1:9",
             embedder: open,
+            now: 0,
         };
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let code = corpus::dispatch(argv, &context, &mut stdout, &mut stderr);

@@ -21,17 +21,24 @@
 //! [`Renderers`] maps a data key to the function that renders it; [`render`] uses the built-in
 //! table, and [`render_with`] any table, so a renderer added here needs no change in a caller
 //! that passes the key through. The built-in keys are `envelope`, rendered by [`envelope`],
-//! `questions`, rendered by [`questions`], and `related`, rendered by [`related`].
+//! `findings`, rendered by [`findings`], `questions`, rendered by [`questions`], `related`,
+//! rendered by [`related`], `responses`, rendered by [`responses`], and `verification`, rendered
+//! by [`verification`].
 
 pub mod envelope;
+pub mod findings;
 pub mod questions;
 pub mod related;
+pub mod responses;
+pub mod verification;
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use mintswarm_domain::{ArtefactKind, FrontmatterError, KindFrontmatter, read_kind};
 use serde_json::Value;
+
+use crate::render::inert;
 
 /// The line that opens and closes a frontmatter block.
 const FENCE: &str = "---";
@@ -155,6 +162,12 @@ pub enum RenderError {
     /// The document's kind carries no related list: it is not an analysis, a design, a plan or
     /// a decomposition.
     NoRelated,
+    /// The document is not a review, so it carries no findings.
+    NoFindings,
+    /// The document is not an address round, so it carries no responses.
+    NoResponses,
+    /// The document is not a handoff, so it carries no verification rows.
+    NoVerification,
 }
 
 impl fmt::Display for RenderError {
@@ -168,6 +181,13 @@ impl fmt::Display for RenderError {
             Self::Question { id, rule } => write!(f, "question {id:?} cannot be rendered: {rule}"),
             Self::NoEnvelope => f.write_str("the document carries no envelope"),
             Self::NoRelated => f.write_str("the document's kind carries no related list"),
+            Self::NoFindings => f.write_str("the document is not a review, so it has no findings"),
+            Self::NoResponses => {
+                f.write_str("the document is not an address round, so it has no responses")
+            }
+            Self::NoVerification => {
+                f.write_str("the document is not a handoff, so it has no verification rows")
+            }
         }
     }
 }
@@ -184,14 +204,18 @@ pub struct Renderers {
 }
 
 impl Default for Renderers {
-    /// The built-in renderers: `envelope`, `questions` and `related`.
+    /// The built-in renderers: `envelope`, `findings`, `questions`, `related`, `responses` and
+    /// `verification`.
     fn default() -> Self {
         Self {
             by_key: BTreeMap::new(),
         }
         .with("envelope", envelope::render)
+        .with("findings", findings::render)
         .with("questions", questions::render)
         .with("related", related::render)
+        .with("responses", responses::render)
+        .with("verification", verification::render)
     }
 }
 
@@ -236,4 +260,9 @@ pub fn render_with(
             known: renderers.keys().map(str::to_owned).collect(),
         })?;
     renderer(document)
+}
+
+/// `text` as a markdown table cell: [`inert`], with each `|` escaped as `\|`.
+fn cell(text: &str) -> String {
+    inert(text).replace('|', "\\|")
 }

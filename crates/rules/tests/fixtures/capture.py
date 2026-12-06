@@ -68,7 +68,7 @@ EDGES = (
     ("longer-close", "# T\n````\n## Inside\n```\n## Still\n``````\n## After\n"),
     ("trailing-text-close", "# T\n```\n## Inside\n``` x\n## Still\n```\n## After\n"),
     ("backtick-info", "# T\n```a`b\n## Outside\n```\n## Also\n"),
-    ("info-string", "# T\n```yaml extra\nfindings: []\n```\n## After\n"),
+    ("info-string", "# T\n```yaml extra\nx: 1\n```\n## After\n"),
     ("crlf", "# T\r\n\r\n## One\r\nbody\r\n```\r\n## In\r\n```\r\n## Two \r\nx\r\n"),
     ("heading-x1c", "# T\n## Title\x1c\nbody\n## Other\x1f \nx\n"),
     ("unclosed", "# T\n## Before\n```text\n## Inside\nx\n"),

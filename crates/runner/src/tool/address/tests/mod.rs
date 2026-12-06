@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 
 use super::{run_with, steps};
 use crate::tool::composite::tests::{
-    ADA, BOT, BRANCH, Job, Ran, TITLE, artefacts, assert_exit, body, issue, methods_and_paths, run,
+    ADA, BOT, BRANCH, Job, REVIEW, Ran, TITLE, artefacts, assert_exit, body, issue,
+    methods_and_paths, run, transcript,
 };
 use crate::tool::ship::tests::script_from_pr;
 
@@ -49,7 +50,10 @@ const TRIPWIRE_DONE: &str = "MSW_TEST_ADDRESS_TRIPWIRE_DONE";
 
 /// The address document of round `round`.
 fn document(round: u32) -> String {
-    format!("# Address round {round}: the job\n\nOne finding fixed.\n")
+    format!(
+        "---\nstatus: complete\nartefact: address\nreason: \"\"\nresponses: []\n---\n\
+         # Address round {round}: the job\n\nOne finding fixed.\n"
+    )
 }
 
 /// A job as ship leaves it: the staged work committed as the bot and pushed, the local
@@ -574,4 +578,53 @@ async fn tripwire_run() {
     assert_exit(&ran, 0);
     assert_eq!(ran.steps(), DOCUMENTED);
     std::fs::write(done, "done").expect("the done file");
+}
+
+/// The address document and its record a run writes.
+const OUT_ADDRESS: &str = ".mintswarm/job/outputs/address.md";
+const OUT_RECORD: &str = ".mintswarm/job/outputs/address.result.json";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_document_that_does_not_read_as_one_stops_with_nothing_written() {
+    let without_list = document(1).replace("responses: []\n", "");
+    let cases = [
+        (
+            "a copied address document without responses",
+            without_list.clone(),
+        ),
+        (
+            "a titled address document without frontmatter",
+            "# Address round 1: the job\n\nOne finding fixed.\n".to_owned(),
+        ),
+        ("a copied review document", REVIEW.to_owned()),
+        ("a transcript of a review", transcript(REVIEW)),
+        ("a transcript without responses", transcript(&without_list)),
+    ];
+    for (name, saved) in cases {
+        let job = pushed("true");
+        job.write(SAVED, &saved);
+        job.write(OUT_ADDRESS, "earlier\n");
+        job.write(OUT_RECORD, "{}\n");
+        let ran = job.address("http://127.0.0.1:9", 1, &[]).await;
+        assert_stopped(&ran, 1, "address", 2);
+        assert_eq!(job.read(OUT_ADDRESS), "earlier\n", "{name}");
+        assert_eq!(job.read(OUT_RECORD), "{}\n", "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_transcript_is_saved_with_its_record_naming_the_relative_path() {
+    let job = pushed("true");
+    let fixed = document(1).replace(
+        "responses: []",
+        "responses: [{ finding: F1, response: fixed, detail: Fixed. }]",
+    );
+    job.write(SAVED, &transcript(&fixed));
+    let responder = Responder::start().await;
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(job.read(OUT_ADDRESS), fixed);
+    let record: Value = serde_json::from_str(&job.read(OUT_RECORD)).expect("the record is JSON");
+    assert_eq!(record["outputs"][0]["path"], OUT_ADDRESS);
 }

@@ -33,7 +33,7 @@ use super::{CORPUS_FILE, LOCK_FILE};
 
 /// The version of the schema below. A file of another version is rebuilt by a writer and
 /// refused by a reader.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// The mode `corpus.lock` is created with.
 const LOCK_MODE: u32 = 0o600;
@@ -46,7 +46,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// `chunk_vectors` holds one cosine vector per chunk with the chunk's filter columns as vec0
 /// metadata, `''` for no type since vec0 stores no NULL; the writer keeps it in step.
 /// `embeddings` caches every vector made, by model and text hash; `meta.model` is NULL until the
-/// first write.
+/// first write. A comment document's `author` and `created_at` are its login and creation time,
+/// NULL for every other document.
 const SCHEMA: &str = "
 CREATE TABLE meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -91,6 +92,8 @@ CREATE TABLE documents (
     text_sha256 TEXT NOT NULL,
     seq INTEGER NOT NULL,
     deleted INTEGER NOT NULL,
+    author TEXT,
+    created_at TEXT,
     PRIMARY KEY (tracker_key, number, part)
 ) STRICT;
 
@@ -352,18 +355,25 @@ impl CorpusWriter {
         read_trackers(&self.conn)
     }
 
+    /// When the last full pass listed, `meta.full_pass_at`, by GitHub's clock; `None` when NULL.
+    pub fn full_pass_at(&self) -> Result<Option<String>, CorpusError> {
+        read_full_pass_at(&self.conn)
+    }
+
     /// The connection, for the stored-state reads.
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }
 
     /// End a source's pass in one transaction: write each of `authors`, by tracker, into the
-    /// `authors` cache, replacing a row of the same login, and set `meta.trackers` to
-    /// `trackers`. `meta.seq` is not touched.
+    /// `authors` cache, replacing a row of the same login, set `meta.trackers` to `trackers`,
+    /// and set `meta.full_pass_at` to `full_pass_at` when it is `Some`, leaving it as it was
+    /// when it is `None`. `meta.seq` is not touched.
     pub fn finish_pass(
         &mut self,
         trackers: &[SyncedTracker],
         authors: &[(TrackerKey, AuthorRow)],
+        full_pass_at: Option<&str>,
     ) -> Result<(), CorpusError> {
         let tx = self
             .conn
@@ -389,6 +399,10 @@ impl CorpusWriter {
             [trackers::to_json(trackers)],
         )
         .map_err(sql("cannot write the corpus trackers"))?;
+        if let Some(at) = full_pass_at {
+            tx.execute("UPDATE meta SET full_pass_at = ?1 WHERE id = 1", [at])
+                .map_err(sql("cannot write the corpus full pass time"))?;
+        }
         tx.commit().map_err(sql("cannot commit the end of a pass"))
     }
 
@@ -480,6 +494,11 @@ impl CorpusReader {
     /// The trackers the corpus was last synced with, `meta.trackers`; empty when NULL.
     pub fn trackers(&self) -> Result<Vec<SyncedTracker>, CorpusError> {
         read_trackers(&self.conn)
+    }
+
+    /// When the last full pass listed, `meta.full_pass_at`, by GitHub's clock; `None` when NULL.
+    pub fn full_pass_at(&self) -> Result<Option<String>, CorpusError> {
+        read_full_pass_at(&self.conn)
     }
 
     /// The connection, for the stored-state reads.
@@ -600,6 +619,14 @@ fn read_trackers(conn: &Connection) -> Result<Vec<SyncedTracker>, CorpusError> {
         })
         .map_err(sql("cannot read the corpus trackers"))?;
     trackers::parse(text.as_deref())
+}
+
+/// `meta.full_pass_at`, `None` when NULL.
+fn read_full_pass_at(conn: &Connection) -> Result<Option<String>, CorpusError> {
+    conn.query_row("SELECT full_pass_at FROM meta WHERE id = 1", [], |row| {
+        row.get(0)
+    })
+    .map_err(sql("cannot read the corpus full pass time"))
 }
 
 /// `meta.seq`.

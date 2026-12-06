@@ -77,13 +77,22 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.AssessmentData"
   ];
   // The implement stage's handoff.
-  ARTEFACT_KIND_HANDOFF = 6 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  ARTEFACT_KIND_HANDOFF = 6 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.HandoffData"
+  ];
   // The answer to a round of review findings.
-  ARTEFACT_KIND_ADDRESS = 7 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  ARTEFACT_KIND_ADDRESS = 7 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.AddressData"
+  ];
   // The results of a gate round.
   ARTEFACT_KIND_GATES = 8 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
   // A review round's findings.
-  ARTEFACT_KIND_REVIEW = 9 [(artefact_class) = ARTEFACT_CLASS_EVIDENCE];
+  ARTEFACT_KIND_REVIEW = 9 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.ReviewData"
+  ];
   // The landing stage's report.
   ARTEFACT_KIND_LANDING = 10 [
     (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
@@ -325,4 +334,99 @@ message PlanData {
   PlanFootprint footprint = 2;
   // The judged size of the change.
   SizeJudgement size = 3;
+}
+
+// How much a review finding weighs, from the heaviest down.
+enum FindingSeverity {
+  // Not set; never written.
+  FINDING_SEVERITY_UNSPECIFIED = 0;
+  // The change cannot land with it.
+  FINDING_SEVERITY_BLOCKER = 1;
+  // A real defect the change should not land with.
+  FINDING_SEVERITY_MAJOR = 2;
+  // A small defect.
+  FINDING_SEVERITY_MINOR = 3;
+  // A matter of polish.
+  FINDING_SEVERITY_NIT = 4;
+}
+
+// One problem a review round raises about a change. Every field is one line;
+// markdown a finding needs goes in the review's prose, under a `### <id>`
+// heading.
+message Finding {
+  // The finding's id, unique in the round. The domain reader alone refuses a
+  // blank id and one given twice.
+  string id = 1;
+  // How much the finding weighs.
+  FindingSeverity severity = 2;
+  // Where the problem is: a path, with a line or a symbol when it has one.
+  string location = 3;
+  // What is wrong.
+  string claim = 4;
+  // What shows it.
+  string evidence = 5;
+  // What would fix it.
+  string suggested_fix = 6;
+}
+
+// The data keys of a review round's frontmatter. The schema cannot require
+// `findings`; the domain reader refuses a reply that is not `failed` whose
+// list is absent or `null`, and an empty list says no finding is open.
+message ReviewData {
+  // The findings still open, in the order the round lists them.
+  repeated Finding findings = 1;
+}
+
+// How an address round answers a finding.
+enum ResponseKind {
+  // Not set; never written.
+  RESPONSE_KIND_UNSPECIFIED = 0;
+  // The finding is fixed.
+  RESPONSE_KIND_FIXED = 1;
+  // The finding is disputed, with the reasoning.
+  RESPONSE_KIND_DISPUTED = 2;
+  // The finding is left, with the reason.
+  RESPONSE_KIND_LEFT = 3;
+}
+
+// An address round's answer to one finding. Every field is one line; longer
+// reasoning goes in the address document's prose, under a `### <finding id>`
+// heading. The domain reader alone refuses a blank `finding`, a finding
+// answered twice, and a `disputed` or `left` response with a blank `detail`.
+message FindingResponse {
+  // The id of the finding answered.
+  string finding = 1;
+  // How it is answered.
+  ResponseKind response = 2;
+  // The commit that fixes a `fixed` response. Optional to readers only, so
+  // that a document is not refused for leaving it out.
+  optional string commit = 3;
+  // What was done, or why the finding is disputed or left.
+  string detail = 4;
+}
+
+// The data keys of an address document's frontmatter. The schema cannot
+// require `responses`; the domain reader refuses a reply that is not
+// `failed` whose list is absent or `null`.
+message AddressData {
+  // The responses, one per finding answered.
+  repeated FindingResponse responses = 1;
+}
+
+// One row of a handoff's verification: an acceptance criterion and how it is
+// met, each on one line. The domain reader alone refuses a blank criterion
+// or evidence.
+message VerificationRow {
+  // The acceptance criterion.
+  string criterion = 1;
+  // The test or check that meets it.
+  string evidence = 2;
+}
+
+// The data keys of a handoff's frontmatter. The schema cannot require
+// `verification`; the domain reader refuses a reply that is not `failed`
+// whose list is absent or `null`.
+message HandoffData {
+  // The rows, one per acceptance criterion.
+  repeated VerificationRow verification = 1;
 }

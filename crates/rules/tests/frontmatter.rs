@@ -1,7 +1,9 @@
 //! `rules::frontmatter`: the document reader and its refusals by class, the renderer table with a
 //! fixture key, the questions renderer's exact bullets over every kind and shape, with each
 //! refusal by class, the envelope renderer's exact package and landing-comment lines, and the
-//! related renderer's exact table and empty section.
+//! related renderer's exact table and empty section, and the findings, responses and verification
+//! renderers' exact sections over every severity and response value, with their empty sections
+//! and refusals by class.
 
 use mintswarm_domain::records::LayerStatus;
 use mintswarm_domain::{ArtefactKind, FrontmatterError, QuestionViolation};
@@ -48,7 +50,7 @@ fn a_valid_document_gives_its_frontmatter_and_body() {
 
 #[test]
 fn a_closing_line_at_the_end_gives_an_empty_body() {
-    let text = "---\nstatus: complete\nartefact: review\nreason: ''\n---";
+    let text = "---\nstatus: complete\nartefact: review\nreason: ''\nfindings: []\n---";
     let document = read(text).expect("the document reads");
     assert_eq!(document.body, "");
     assert_eq!(
@@ -141,7 +143,15 @@ fn a_registered_key_dispatches_to_its_renderer() {
     let renderers = Renderers::default().with("fixture", reason);
     assert_eq!(
         renderers.keys().collect::<Vec<_>>(),
-        ["envelope", "fixture", "questions", "related"]
+        [
+            "envelope",
+            "findings",
+            "fixture",
+            "questions",
+            "related",
+            "responses",
+            "verification"
+        ]
     );
     assert_eq!(
         render_with(&renderers, &document, "fixture").expect("it renders"),
@@ -149,7 +159,7 @@ fn a_registered_key_dispatches_to_its_renderer() {
     );
     assert!(matches!(
         render_with(&renderers, &document, "other"),
-        Err(RenderError::UnknownKey { key, known }) if key == "other" && known == ["envelope", "fixture", "questions", "related"]
+        Err(RenderError::UnknownKey { key, known }) if key == "other" && known == ["envelope", "findings", "fixture", "questions", "related", "responses", "verification"]
     ));
     assert!(matches!(
         render(&document, "fixture"),
@@ -781,7 +791,136 @@ fn an_empty_or_absent_related_list_renders_as_none() {
 
 #[test]
 fn a_kind_without_a_related_list_is_refused() {
-    let review = read("---\nstatus: complete\nartefact: review\nreason: ''\n---\n")
+    let review = read("---\nstatus: complete\nartefact: review\nreason: ''\nfindings: []\n---\n")
         .expect("the review reads");
     assert_eq!(render(&review, "related"), Err(RenderError::NoRelated));
+}
+
+/// A review with one finding per severity; the second's backticks become `'`.
+const REVIEW: &str = "---\n\
+status: complete\n\
+artefact: review\n\
+reason: ''\n\
+findings:\n\
+\x20 - { id: F1, severity: blocker, location: 'crates/a.rs:1', claim: It breaks., evidence: A test fails., suggested_fix: Fix it. }\n\
+\x20 - { id: F2, severity: major, location: crates/b.rs, claim: 'It reads `x`.', evidence: The read., suggested_fix: Change it. }\n\
+\x20 - { id: F3, severity: minor, location: docs/a.md, claim: It is stale., evidence: The text., suggested_fix: Update it. }\n\
+\x20 - { id: F4, severity: nit, location: docs/b.md, claim: A typo., evidence: The word., suggested_fix: Spell it. }\n\
+---\n\
+# Review\n";
+
+#[test]
+fn findings_render_one_bullet_per_finding_over_every_severity() {
+    let review = read(REVIEW).expect("the review reads");
+    assert_eq!(
+        render(&review, "findings").expect("it renders"),
+        "## Findings\n\
+         \n\
+         - **F1** · `blocker` · `crates/a.rs:1`: It breaks.\n\
+         \x20 - Evidence: A test fails.\n\
+         \x20 - Fix: Fix it.\n\
+         - **F2** · `major` · `crates/b.rs`: It reads 'x'.\n\
+         \x20 - Evidence: The read.\n\
+         \x20 - Fix: Change it.\n\
+         - **F3** · `minor` · `docs/a.md`: It is stale.\n\
+         \x20 - Evidence: The text.\n\
+         \x20 - Fix: Update it.\n\
+         - **F4** · `nit` · `docs/b.md`: A typo.\n\
+         \x20 - Evidence: The word.\n\
+         \x20 - Fix: Spell it.\n"
+    );
+}
+
+/// An address round with every response, a fixed one with and one without a commit.
+const ADDRESS: &str = "---\n\
+status: complete\n\
+artefact: address\n\
+reason: ''\n\
+responses:\n\
+\x20 - { finding: F1, response: fixed, commit: abc1234, detail: Fixed the read. }\n\
+\x20 - { finding: F2, response: fixed, detail: Fixed in the staged work. }\n\
+\x20 - { finding: F3, response: disputed, detail: 'It holds: a | b.' }\n\
+\x20 - { finding: F4, response: left, detail: Below the setting. }\n\
+---\n\
+# Address round 1\n";
+
+#[test]
+fn responses_render_as_a_table_over_every_response() {
+    let address = read(ADDRESS).expect("the address round reads");
+    assert_eq!(
+        render(&address, "responses").expect("it renders"),
+        "## Responses\n\
+         \n\
+         | Finding | Response | Commit | Detail |\n\
+         | --- | --- | --- | --- |\n\
+         | F1 | fixed | `abc1234` | Fixed the read. |\n\
+         | F2 | fixed | — | Fixed in the staged work. |\n\
+         | F3 | disputed | — | It holds: a \\| b. |\n\
+         | F4 | left | — | Below the setting. |\n"
+    );
+}
+
+#[test]
+fn verification_renders_as_a_table() {
+    let handoff = read(
+        "---\nstatus: complete\nartefact: handoff\nreason: ''\n\
+         verification:\n\
+         \x20 - { criterion: The schema holds the list., evidence: '`check` passes.' }\n\
+         \x20 - { criterion: It renders., evidence: 'A test: a | b.' }\n---\n# Handoff\n",
+    )
+    .expect("the handoff reads");
+    assert_eq!(
+        render(&handoff, "verification").expect("it renders"),
+        "## Verification\n\
+         \n\
+         | Acceptance criterion | How it is met |\n\
+         | --- | --- |\n\
+         | The schema holds the list. | 'check' passes. |\n\
+         | It renders. | A test: a \\| b. |\n"
+    );
+}
+
+#[test]
+fn empty_loop_lists_render_as_none() {
+    for (kind, key, heading) in [
+        ("review", "findings", "Findings"),
+        ("address", "responses", "Responses"),
+        ("handoff", "verification", "Verification"),
+    ] {
+        let empty = read(&format!(
+            "---\nstatus: complete\nartefact: {kind}\nreason: ''\n{key}: []\n---\n"
+        ))
+        .expect("an empty list reads");
+        let failed = read(&format!(
+            "---\nstatus: failed\nartefact: {kind}\nreason: An input is missing.\n---\n"
+        ))
+        .expect("a failed reply reads without its list");
+        for document in [empty, failed] {
+            assert_eq!(
+                render(&document, key).expect("it renders"),
+                format!("## {heading}\n\nNone.\n")
+            );
+        }
+    }
+}
+
+#[test]
+fn other_kinds_carry_no_loop_list() {
+    let plan = read(VALID).expect("the plan reads");
+    assert_eq!(render(&plan, "findings"), Err(RenderError::NoFindings));
+    assert_eq!(render(&plan, "responses"), Err(RenderError::NoResponses));
+    assert_eq!(
+        render(&plan, "verification"),
+        Err(RenderError::NoVerification)
+    );
+    let review = read(REVIEW).expect("the review reads");
+    assert_eq!(render(&review, "responses"), Err(RenderError::NoResponses));
+}
+
+#[test]
+fn a_review_without_findings_is_refused() {
+    assert!(matches!(
+        refused("---\nstatus: complete\nartefact: review\nreason: ''\n---\n# Review\n"),
+        ReadError::Schema(FrontmatterError::Data(_))
+    ));
 }

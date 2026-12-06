@@ -30,6 +30,25 @@ pub(crate) const TOKEN: &str = "ghs_sh1pFixtureT0ken";
 pub(crate) const BRANCH: &str = "mintswarm/1-job";
 /// The PR's title.
 pub(crate) const TITLE: &str = "feat(runner): the job";
+/// The saved handoff of the fixture job: its frontmatter with an empty `verification` list.
+pub(crate) const HANDOFF: &str = "---\nstatus: complete\nartefact: handoff\nreason: \"\"\n\
+                                  verification: []\n---\n# Handoff: the job\n\nDone.\n";
+
+/// A saved review document, which neither ship nor address saves.
+pub(crate) const REVIEW: &str = "---\nstatus: complete\nartefact: review\nreason: \"\"\n\
+                                 findings: []\n---\n# Review round 1: the job\n";
+
+/// A Claude Code transcript of one assistant message whose text is `document` as the stage
+/// returns it, in a `markdown` fence of four backticks.
+pub(crate) fn transcript(document: &str) -> String {
+    let reply = format!("````markdown\n{document}````\n");
+    format!(
+        "{{\"type\": \"assistant\", \"message\": {{\"id\": \"msg_1\", \"role\": \"assistant\", \
+         \"content\": [{{\"type\": \"text\", \"text\": {}}}]}}}}\n",
+        serde_json::to_string(&reply).expect("a string serialises")
+    )
+}
+
 /// The fixed clock, 2026-12-02 in UTC.
 pub(crate) const NOW: u64 = 1_796_220_000;
 
@@ -193,10 +212,7 @@ impl Job {
                 ".mintswarm/job/inputs/artefacts/plan.md",
                 "# Plan: the job\n",
             ),
-            (
-                ".mintswarm/job/saved/handoff.md",
-                "# Handoff: the job\n\nDone.\n",
-            ),
+            (".mintswarm/job/saved/handoff.md", HANDOFF),
             (".mintswarm/job/saved/body.md", "The body.\n"),
         ] {
             job.write(path, text);
@@ -501,16 +517,14 @@ fn a_rename_record_s_original_path_is_not_an_entry() {
 }
 
 #[test]
-fn a_saved_document_starts_with_a_title_or_its_frontmatter() {
-    for saved in [
-        &b"# Handoff\n"[..],
-        b"---\nstatus: complete\n---\n# Handoff\n",
-        b"#",
-    ] {
+fn only_a_frontmatter_opening_is_a_saved_document() {
+    for saved in [&b"---\nstatus: complete\n---\n# Handoff\n"[..], b"---\n"] {
         assert!(is_saved_document(saved), "{saved:?}");
     }
     for other in [
-        &b"{\"type\": \"assistant\"}\n"[..],
+        &b"# Handoff\n"[..],
+        b"#",
+        b"{\"type\": \"assistant\"}\n",
         b"---\r\nstatus: complete\n",
         b"----\n",
         b"--- \n",

@@ -2,8 +2,9 @@
 //! temporary directory, with that directory as its working directory: `show` against the YAML
 //! parsed independently, the refusals that exit 2 with one stderr line and an empty stdout,
 //! `render --key questions`, `render --key related` with rows, with each relation a package lists
-//! and with an empty list, `related` on a kind that carries none, an unknown key and the usage;
-//! and, in process, a renderer added to the table reached through the tool's arguments.
+//! and with an empty list, `related` on a kind that carries none, `render --key findings`,
+//! `responses` and `verification` on a review, an address round and a handoff, an unknown key and
+//! the usage; and, in process, a renderer added to the table reached through the tool's arguments.
 
 use std::ffi::OsString;
 use std::fs;
@@ -191,7 +192,14 @@ fn an_unknown_key_is_refused() {
     let output = dir.run(&["render", "plan.md", "--key", "nothing"]);
     assert_refused(&output, "unknown key");
     let stderr = stderr(&output);
-    for key in ["envelope", "questions", "related"] {
+    for key in [
+        "envelope",
+        "findings",
+        "questions",
+        "related",
+        "responses",
+        "verification",
+    ] {
         assert!(stderr.contains(key), "{key}: {stderr}");
     }
 }
@@ -273,12 +281,56 @@ fn related_on_a_review_is_refused() {
     let dir = Dir::new();
     dir.write(
         "review.md",
-        b"---\nstatus: complete\nartefact: review\nreason: ''\nrelated: []\n---\n",
+        b"---\nstatus: complete\nartefact: review\nreason: ''\nfindings: []\nrelated: []\n---\n",
     );
     assert_refused(&dir.run(&["show", "review.md"]), "show");
     assert_refused(
         &dir.run(&["render", "review.md", "--key", "related"]),
         "render",
+    );
+}
+
+#[test]
+fn render_prints_the_review_loop_sections() {
+    let dir = Dir::new();
+    dir.write(
+        "review.md",
+        b"---\nstatus: complete\nartefact: review\nreason: ''\nfindings:\n  \
+          - { id: F1, severity: major, location: a.rs, claim: It breaks., evidence: A test., \
+          suggested_fix: Fix it. }\n---\n# Review\n",
+    );
+    dir.write(
+        "address.md",
+        b"---\nstatus: complete\nartefact: address\nreason: ''\nresponses:\n  \
+          - { finding: F1, response: disputed, detail: It holds. }\n---\n# Address round 1\n",
+    );
+    dir.write(
+        "handoff.md",
+        b"---\nstatus: complete\nartefact: handoff\nreason: ''\nverification: []\n---\n# Handoff\n",
+    );
+    let cases = [
+        (
+            "review.md",
+            "findings",
+            "## Findings\n\n- **F1** · `major` · `a.rs`: It breaks.\n  - Evidence: A test.\n  \
+             - Fix: Fix it.\n",
+        ),
+        (
+            "address.md",
+            "responses",
+            "## Responses\n\n| Finding | Response | Commit | Detail |\n| --- | --- | --- | --- |\n\
+             | F1 | disputed | — | It holds. |\n",
+        ),
+        ("handoff.md", "verification", "## Verification\n\nNone.\n"),
+    ];
+    for (file, key, expected) in cases {
+        let output = dir.run(&["render", file, "--key", key]);
+        assert_eq!(output.status.code(), Some(0), "{key}: {}", stderr(&output));
+        assert_eq!(stdout(&output), expected, "{key}");
+    }
+    assert_refused(
+        &dir.run(&["render", "review.md", "--key", "verification"]),
+        "verification on a review",
     );
 }
 

@@ -253,6 +253,7 @@ Every refusal prints a `refused: <code>` line to stderr, then a human message, a
 | `document-invalid` | a document is neither a saved stage document, which opens with its frontmatter, nor a transcript, or `tool save-output` refuses it | `common.sh`, for save-output, plan-package, judged-plan and judged-decomposition |
 | `job-exists` | the job's worktree is there already | new-job |
 | `round-mismatch` | `outputs/review.md` is not the round given | post-review |
+| `no-result-record` | `outputs/review.result.json` is missing beside the saved review | post-review |
 | `pr-not-found` | no PR has the job's head branch | pr-ready, post-review, landing-pre, landing-post, judged-land |
 | `no-plan-approval` | the issue has no keeper `plan approved` record naming its approver | landing-pre |
 | `not-mergeable` | the PR did not become mergeable | judged-land |
@@ -302,7 +303,7 @@ msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --
   --body-file <file> --handoff <saved document or transcript> [--round N] [--refs]
 ```
 
-When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`; with external steps (step 8), add `--refs`. Then run the dependency-inputs step, which ship neither produces nor reads. Steps 1, 2 and 12 stay the forms for pushes, PRs and state writes outside ship and address. A ship that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
+The body file is written as step 2 says: the session saves the implement reply first, renders the handoff's verification rows from that saved handoff onto the PR description, and passes the same saved handoff to `--handoff`. When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`; with external steps (step 8), add `--refs`. Then run the dependency-inputs step, which ship neither produces nor reads. Steps 1, 2 and 12 stay the forms for pushes, PRs and state writes outside ship and address. A ship that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
 
 **Address round (address):** each address round's commit, review inputs, push, `Address round N` artefact and `in review` state are one `tool address N` run (`.mintswarm/dogfood/README.md`, "Address"). After `git fetch origin <work branch>`, with the job worktree as the working directory and the round's staged work in its index, run it through the work-branch checkout's runner-at-base.sh, with one token:
 
@@ -346,6 +347,15 @@ For each record it copies the one document the record lists, checked against the
 
    `<components>` is the issue's components, comma-separated in the issue's order with no spaces, for example `feat(domain,agents): …`.
 
+   `<file>` is the PR description followed by the `## Verification` section the saved handoff's frontmatter renders to. When the implement stage's reply is still a transcript, the session saves it first, with the job worktree as the working directory, N being the implement round that produced the reply, the same N ship takes as `--round`, and renders from that saved handoff:
+
+   ```
+   bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh save-output --round N <transcript> .mintswarm/job/outputs/handoff.md
+   bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render .mintswarm/job/outputs/handoff.md --key verification >><file>
+   ```
+
+   The handoff's prose holds no verification table, so the rows reach people only through this section. The same saved handoff is the file passed to `tool ship --handoff` (First push).
+
    The tool prints the PR's number. A rerun for a branch that already has an open PR opens no second one: it labels that PR and prints its number. It records `pr_opened` for the issue, its item read with the repository config at `--config-commit`, through `project-setup.yaml`; exit 2 after the number names a PR that is open with the fact not recorded, which the session reports, opening nothing again.
 3. **Request review:** `request-review.py <number> --branch mintswarm/<id>-<slug> --base <base commit>`. The reviewers are the code owners it chooses: one user code owner for each approval group of the paths the PR changes, as few as cover them all, from CODEOWNERS at the base. GitHub requests team code owners itself.
 4. **Ready for review:** this step runs when the draft step 2 opened becomes ready, after `bot-gh.sh pr ready <number>` and `request-review.py` run again. Post one comment on the PR asking for approval, stating the plan and landing modes (`pipeline.plan.approval.mode` and `pipeline.landing.mode` at the base), with the full URLs of the plan artifact, the `Plan assessment` artifact when one ran (under plan `shadow` and `judged`), the approval package comment (or the auto-approval comment), in `shadow` mode of `pipeline.plan.approval` the plan's shadow-record comment, and, in `shadow` mode of `pipeline.landing`, the landing shadow-record comment. Under landing `human` no landing floor, stage or decision runs, and this comment is the change's package record. The landing sequence that posts it once review has passed (keep the round, collect the facts and, with `tool ancestor-decisions`, the ancestor decisions, run the landing floor, the landing stage and the landing decision, post the comment) is in the docstring of `.mintswarm/dogfood/landing/decision.py`. Then assign the PR to the same code owners: `assign-approvers.py assign <number> pr --base <base commit> --branch mintswarm/<id>-<slug>`. A draft PR is not assigned until it is marked ready.
@@ -360,7 +370,7 @@ For each record it copies the one document the record lists, checked against the
     bot-gh.sh api --method POST repos/{owner}/{repo}/pulls/<number>/requested_reviewers -f 'reviewers[]=<login>'
     ```
 
-    Then post one comment on the PR with the round's summary and the full URL of the address artefact, and assign the PR with `assign-approvers.py assign <number> pr --base <base commit> --branch mintswarm/<id>-<slug>`, as in step 4. This step follows `CHANGES_REQUESTED` only, not a `COMMENTED` review. While a re-requested reviewer is still in the PR's `requested_reviewers`, their earlier approval or change request is not current: the PR is not merged, and the landing floor's `review-requests` rule is a hit. A first request, from step 3, is not a re-request and does not make it a hit.
+    Then post one comment on the PR with the round's summary and the full URL of the address artefact, ending with the `## Responses` section the saved address document's frontmatter renders to, `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <saved address document> --key responses`, and assign the PR with `assign-approvers.py assign <number> pr --base <base commit> --branch mintswarm/<id>-<slug>`, as in step 4. This step follows `CHANGES_REQUESTED` only, not a `COMMENTED` review. While a re-requested reviewer is still in the PR's `requested_reviewers`, their earlier approval or change request is not current: the PR is not merged, and the landing floor's `review-requests` rule is a hit. A first request, from step 3, is not a re-request and does not make it a hit.
 
 11. **Decomposition:** an issue is split into children in this order.
     1. When the analysis of an implementation issue is published, run `reclassify.py split <issue> --analysis <path> --analysis-url <artifact html_url> --base <base commit>`, with the analysis as published. An exit of 1 or 2 is handled as `needs_input` (step 7). `kind: implementation` means no split: the issue goes on to plan.

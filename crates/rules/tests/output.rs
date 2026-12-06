@@ -14,9 +14,11 @@ use mintswarm_rules::output::{
 
 const PATH: &str = ".mintswarm/job/outputs/review.md";
 
-/// A review document with an empty-questions frontmatter, and a nested fence in its body.
-const DOCUMENT: &str = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n---\n\
-# Review round 1: An issue\n\nPass, no findings.\n\n## Findings\n\n```yaml\nfindings: []\n```\n";
+/// A review document with an empty-questions frontmatter and no findings, and a nested fence in
+/// its body.
+const DOCUMENT: &str = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n\
+findings: []\n---\n# Review round 1: An issue\n\nPass, no findings.\n\n## Checks\n\n```text\n\
+ls crates\n```\n";
 
 /// `document` in a four-backtick document block.
 fn reply_of(document: &str) -> String {
@@ -107,7 +109,7 @@ kind: recommended\n    question: Which parser?\n    why: It decides the componen
 shape: one\n    options:\n      - {id: a, label: domain, consequence: Types and parser together.}\n      \
 - {id: b, label: runner, consequence: Only the runner parses.}\n    recommendation: {choice: [a], \
 reason: The types live in domain.}\nreason: \"\"\ncommit: \"feat(domain): add the parser\"\n\
-pr_title: \"feat(domain): a parser\"\n---\n# Handoff: a parser\n\nDone.\n";
+pr_title: \"feat(domain): a parser\"\nverification: []\n---\n# Handoff: a parser\n\nDone.\n";
     let captured = capture(&reply_of(document), 3, "out/handoff.md").expect("saved");
     let outcome = &captured.outcome;
     assert_eq!(outcome.status, OutcomeStatus::NeedsInput);

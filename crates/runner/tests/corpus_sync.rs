@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -39,6 +40,9 @@ const SINCE: &str = "2001-01-01T00:00:00Z";
 const LATER: &str = "Mon, 01 Jan 2001 01:00:00 GMT";
 /// A listing's `Date` two days on, when every cached permission has expired.
 const EXPIRED: &str = "Wed, 03 Jan 2001 00:00:00 GMT";
+/// The local clock by default, `2001-01-01T12:00:00Z`: within 24 hours of a full pass listed at
+/// `DATE` or `LATER`, so a later pass is incremental.
+const NOON: u64 = 978_350_400;
 
 const SETUP: &str = "project: acme
 repositories:
@@ -168,6 +172,8 @@ struct World {
     embeds: Embeds,
     /// Whether the embedder opens.
     model: bool,
+    /// The local clock a sync sees, in seconds since the Unix epoch.
+    clock: AtomicU64,
 }
 
 /// One run's exit code, stdout and stderr.
@@ -203,6 +209,7 @@ impl World {
             github: Responder::start().await,
             embeds: Embeds::default(),
             model: true,
+            clock: AtomicU64::new(NOON),
         }
     }
 
@@ -231,6 +238,7 @@ impl World {
             ),
         ]);
         let (api, embeds, model) = (self.github.base.clone(), self.embeds.clone(), self.model);
+        let now = self.clock.load(Ordering::SeqCst);
         let cwd = self.session.path().to_owned();
         tokio::task::spawn_blocking(move || {
             let open = move |_: &Path| -> Result<Box<dyn Embedder>, String> {
@@ -251,6 +259,7 @@ impl World {
                 env: &|name| env.get(name).cloned(),
                 api_base: &api,
                 embedder: &open,
+                now,
             };
             let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
             let code = corpus::dispatch(&argv, &context, &mut stdout, &mut stderr);
@@ -599,6 +608,31 @@ async fn sync_stores_the_recorded_items_and_prs() {
         .query_row("SELECT count(*) FROM authors", [], |row| row.get(0))
         .unwrap();
     assert_eq!(authors, 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synced_comment_stores_its_author_and_time() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let meta = |part: &str| -> (Option<String>, Option<String>) {
+        world
+            .db()
+            .query_row(
+                "SELECT author, created_at FROM documents WHERE number = 180 AND part = ?1",
+                [part],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        meta("comment:9001"),
+        (
+            Some("helper".to_owned()),
+            Some("2026-11-26T09:31:00Z".to_owned())
+        )
+    );
+    assert_eq!(meta("item"), (None, None));
 }
 
 // --- criterion 2 ----------------------------------------------------------------------------------
@@ -1164,4 +1198,415 @@ async fn the_config_is_read_at_the_settings_location() {
         "{}",
         paths[1]
     );
+}
+
+// --- the full pass ---------------------------------------------------------------------------------
+
+/// `2001-01-02T00:00:00Z`, 24 hours after the first pass's `full_pass_at`.
+const DAY_LATER: u64 = 978_393_600;
+
+impl World {
+    fn set_clock(&self, now: u64) {
+        self.clock.store(now, Ordering::SeqCst);
+    }
+
+    /// A 404, as for an item that no longer exists.
+    fn not_found(&self) {
+        self.github
+            .reply(404, json!({ "message": "Not Found" }).to_string());
+    }
+
+    /// `meta.full_pass_at`.
+    fn full_pass_at(&self) -> Option<String> {
+        self.db()
+            .query_row("SELECT full_pass_at FROM meta", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// The listing paths requested from the `from`th request on, decoded.
+    fn listings(&self, from: usize) -> Vec<String> {
+        self.paths()[from..]
+            .iter()
+            .filter(|path| path.contains("/issues?") || path.contains("/issues/comments?"))
+            .map(|path| decoded(path))
+            .collect()
+    }
+
+    /// Whether the document `number`/`part` of `tracker` is marked deleted.
+    fn document_deleted(&self, tracker: &str, number: i64, part: &str) -> bool {
+        self.db()
+            .query_row(
+                "SELECT deleted FROM documents WHERE tracker_key = ?1 AND number = ?2 AND part = ?3",
+                (tracker, number, part),
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The chunks of the document `number`/`part` of `tracker`.
+    fn chunks_of(&self, tracker: &str, number: i64, part: &str) -> i64 {
+        self.db()
+            .query_row(
+                "SELECT count(*) FROM chunks WHERE tracker_key = ?1 AND number = ?2 AND part = ?3",
+                (tracker, number, part),
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// How many `table` rows of `tracker` are marked deleted, and how many are not.
+    fn deleted_and_live(&self, table: &str, tracker: &str) -> (i64, i64) {
+        self.db()
+            .query_row(
+                &format!(
+                    "SELECT coalesce(sum(deleted), 0), coalesce(sum(1 - deleted), 0) \
+                     FROM {table} WHERE tracker_key = ?1"
+                ),
+                [tracker],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+}
+
+/// The recorded items without `number`.
+fn items_without(number: u64) -> Value {
+    let mut items = recorded_items();
+    items
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| item["number"] != number);
+    items
+}
+
+/// The recorded comments on item `number`, keeping those `keep` accepts.
+fn comments_on(number: u64, keep: impl Fn(&Value) -> bool) -> Value {
+    let suffix = format!("/issues/{number}");
+    comments_where(|comment| {
+        comment["issue_url"].as_str().unwrap().ends_with(&suffix) && keep(comment)
+    })
+}
+
+/// The recorded comments, keeping those `keep` accepts.
+fn comments_where(keep: impl Fn(&Value) -> bool) -> Value {
+    let mut comments = recorded_comments();
+    comments
+        .as_array_mut()
+        .unwrap()
+        .retain(|comment| keep(comment));
+    comments
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_tombstones_what_the_listings_no_longer_return() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let (seq, first) = (world.seq(), world.paths().len());
+
+    world.later_pass(
+        &items_without(186),
+        &comments_where(|comment| comment["id"] != 9001),
+    );
+    world.ok(&item_of(180));
+    world.ok(&comments_on(180, |comment| comment["id"] != 9001));
+    world.not_found();
+    let ran = world.sync(&["--full"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let listings = world.listings(first);
+    assert_eq!(listings.len(), 2, "{listings:?}");
+    let confirmed: Vec<String> = world.paths()[first..]
+        .iter()
+        .filter(|path| path.ends_with("/issues/180") || path.ends_with("/issues/186"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        confirmed,
+        [format!("{REPO}/issues/180"), format!("{REPO}/issues/186")]
+    );
+    assert!(listings.iter().all(|path| !path.contains("since=")));
+    assert_eq!(world.seq(), seq + 2);
+    let seqs: HashMap<(i64, String), i64> = world
+        .document_seqs()
+        .into_iter()
+        .map(|(number, part, seq, _)| ((number, part), seq))
+        .collect();
+    assert_eq!(seqs[&(180, "comment:9001".to_owned())], seq + 1);
+    assert_eq!(seqs[&(186, "item".to_owned())], seq + 2);
+    for (number, part) in [(180, "comment:9001"), (186, "item")] {
+        assert!(world.document_deleted("widgets", number, part));
+        assert_eq!(world.chunks_of("widgets", number, part), 0);
+    }
+    assert!(!world.document_deleted("widgets", 180, "item"));
+    let deleted: Vec<i64> = {
+        let db = world.db();
+        let mut statement = db
+            .prepare("SELECT number FROM items WHERE deleted = 1 ORDER BY number")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(deleted, [186]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_tombstones_every_document_of_a_gone_item_and_drops_edges_to_it() {
+    let world = World::new().await;
+    with_170_under_180(&world).await;
+    let seq = world.seq();
+
+    world.config();
+    world.items(&items_without(180), LATER);
+    world.comments(
+        &comments_where(|comment| !comment["issue_url"].as_str().unwrap().ends_with("/180")),
+        LATER,
+    );
+    world.not_found();
+    let ran = world.sync(&["--full"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq + 3);
+    assert!(
+        !world
+            .edges()
+            .iter()
+            .any(|(number, kind, _)| *number == 170 && kind == "parent")
+    );
+    let seqs: HashMap<(i64, String), i64> = world
+        .document_seqs()
+        .into_iter()
+        .map(|(number, part, seq, _)| ((number, part), seq))
+        .collect();
+    assert_eq!(seqs[&(180, "item".to_owned())], seq + 2);
+    assert_eq!(seqs[&(180, "comment:9001".to_owned())], seq + 3);
+    for part in ["item", "comment:9001"] {
+        assert!(world.document_deleted("widgets", 180, part));
+        assert_eq!(world.chunks_of("widgets", 180, part), 0);
+    }
+    let (item_seq, item_deleted): (i64, bool) = world
+        .db()
+        .query_row(
+            "SELECT seq, deleted FROM items WHERE number = 170",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((item_seq, item_deleted), (seq + 1, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_tracker_list_runs_a_full_pass_that_swaps_the_trackers() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let (seq, first) = (world.seq(), world.paths().len());
+
+    let setup = SETUP
+        .replace("tracker_key: widgets", "tracker_key: wodgets")
+        .replace("decision_tracker: widgets", "decision_tracker: wodgets");
+    fs::write(world.session.path().join("project-setup.yaml"), setup).unwrap();
+    world.config();
+    world.items(&recorded_items(), LATER);
+    world.comments(&recorded_comments(), LATER);
+    world.edges_180();
+    world.permissions();
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let listings = world.listings(first);
+    assert_eq!(listings.len(), 2, "{listings:?}");
+    assert!(listings.iter().all(|path| !path.contains("since=")));
+    assert_eq!(
+        world.seq(),
+        seq + 9 + 5,
+        "four items, five documents, five tombstones"
+    );
+    assert_eq!(world.deleted_and_live("items", "wodgets"), (0, 4));
+    assert_eq!(world.deleted_and_live("documents", "wodgets"), (0, 5));
+    assert_eq!(world.deleted_and_live("items", "widgets"), (4, 0));
+    assert_eq!(world.deleted_and_live("documents", "widgets"), (5, 0));
+    let leftover: i64 = world
+        .db()
+        .query_row(
+            "SELECT count(*) FROM chunks WHERE tracker_key = 'widgets'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(leftover, 0);
+    let tombstoned: i64 = world
+        .db()
+        .query_row(
+            "SELECT min(seq) FROM documents WHERE tracker_key = 'widgets'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        tombstoned,
+        seq + 10,
+        "the tombstones follow every change of wodgets"
+    );
+    let trackers: String = world
+        .db()
+        .query_row("SELECT trackers FROM meta", [], |row| row.get(0))
+        .unwrap();
+    let trackers: Value = serde_json::from_str(&trackers).unwrap();
+    assert_eq!(
+        trackers,
+        json!([{ "tracker_key": "wodgets", "locator": "acme/widgets", "role": "tracking", "since": "2001-01-01T01:00:00Z" }])
+    );
+    assert_eq!(
+        world.full_pass_at().as_deref(),
+        Some("2001-01-01T01:00:00Z")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_older_than_24_hours_runs_a_full_pass() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    assert_eq!(world.full_pass_at().as_deref(), Some(SINCE));
+    let first = world.paths().len();
+
+    world.set_clock(DAY_LATER + 1);
+    world.later_pass(&recorded_items(), &recorded_comments());
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let listings = world.listings(first);
+    assert_eq!(listings.len(), 2, "{listings:?}");
+    assert!(listings.iter().all(|path| !path.contains("since=")));
+    assert_eq!(
+        world.full_pass_at().as_deref(),
+        Some("2001-01-01T01:00:00Z")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_within_24_hours_runs_an_incremental_pass() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let first = world.paths().len();
+
+    world.set_clock(DAY_LATER);
+    world.later_pass(&recorded_items(), &recorded_comments());
+    let ran = world.sync(&[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let listings = world.listings(first);
+    assert_eq!(listings.len(), 2, "{listings:?}");
+    for listing in &listings {
+        assert!(listing.contains(&format!("since={SINCE}")), "{listing}");
+    }
+    assert_eq!(world.full_pass_at().as_deref(), Some(SINCE));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_that_finds_nothing_gone_changes_nothing() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    world
+        .sync_changing(0, |world| {
+            world.later_pass(&recorded_items(), &recorded_comments());
+        })
+        .await;
+    let (seq, before) = (world.seq(), world.dump());
+    assert_eq!(world.full_pass_at().as_deref(), Some(SINCE));
+
+    world.later_pass(&recorded_items(), &recorded_comments());
+    let ran = world.sync(&["--full"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq);
+    assert_eq!(world.dump(), before);
+    assert_eq!(
+        world.full_pass_at().as_deref(),
+        Some("2001-01-01T01:00:00Z")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_advances_meta_seq_only_by_the_changed_documents() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let seq = world.seq();
+
+    let mut items = recorded_items();
+    for item in items.as_array_mut().unwrap() {
+        if item["number"] == 180 {
+            item["body"] = json!("M1 reads issues and pull requests as the runner App.");
+        }
+    }
+    world.later_pass(&items, &recorded_comments());
+    let ran = world.sync(&["--full"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq + 1);
+    let deleted: i64 = world
+        .db()
+        .query_row(
+            "SELECT count(*) FROM documents WHERE deleted = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(deleted, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_keeps_an_unlisted_item_that_a_direct_read_still_returns() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let (seq, before) = (world.seq(), world.dump());
+
+    world.later_pass(&items_without(186), &recorded_comments());
+    world.ok(&item_of(186));
+    world.ok(&json!([]));
+    let ran = world.sync(&["--full"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq);
+    assert!(!world.document_deleted("widgets", 186, "item"));
+    assert_eq!(world.dump()[2..], before[2..], "only meta.trackers moves");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_keeps_an_unlisted_comment_that_a_direct_read_still_returns() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let (seq, before) = (world.seq(), world.dump());
+
+    world.later_pass(
+        &recorded_items(),
+        &comments_where(|comment| comment["id"] != 9001),
+    );
+    world.ok(&item_of(180));
+    world.ok(&comments_on(180, |_| true));
+    let ran = world.sync(&["--full"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq);
+    assert!(!world.document_deleted("widgets", 180, "comment:9001"));
+    assert_eq!(world.dump()[2..], before[2..], "only meta.trackers moves");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pass_tombstones_an_unlisted_item_that_reads_back_in_another_repository() {
+    let world = World::new().await;
+    world.first_pass(DATE);
+    assert_eq!(world.sync(&[]).await.code, 0);
+    let seq = world.seq();
+
+    world.later_pass(&items_without(186), &recorded_comments());
+    let mut moved = item_of(186);
+    moved["html_url"] = json!(format!("https://github.com/{OTHER}/pull/7"));
+    moved["number"] = json!(7);
+    world.ok(&moved);
+    world.ok(&json!([]));
+    let ran = world.sync(&["--full"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(world.seq(), seq + 1);
+    assert!(world.document_deleted("widgets", 186, "item"));
 }

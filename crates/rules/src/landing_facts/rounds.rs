@@ -6,11 +6,12 @@
 //! `keep-round`'s version 2 record of that kind and round, with its keys in order and `head` a
 //! full commit hash, and lists exactly the files present apart from itself, sorted and each once,
 //! each with a matching sha256. A gates round holds `gates.input.json` and a review round
-//! `review.md`.
+//! `review.md`, with the round's `address.md` when it was answered; both are read through their
+//! frontmatter.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mintswarm_config::parse_yaml;
+use mintswarm_domain::Severity;
 use mintswarm_domain::ctrf::{Verdict, kept_verdict};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{
@@ -22,7 +23,7 @@ use super::{Entry, as_str, entry_bytes, join, strict_json};
 use crate::binding::digest;
 use crate::exit::Unusable;
 use crate::markdown::{py_strip, scan_fences};
-use crate::py::{lower, repr, repr_str};
+use crate::py::{repr, repr_str};
 
 /// The record of a kept round.
 const ROUND_JSON: &str = "round.json";
@@ -36,8 +37,8 @@ const GATES_INPUT: &str = "gates.input.json";
 const GATES_REPORT: &str = "gates.ctrf.json";
 /// The review document.
 const REVIEW: &str = "review.md";
-/// The severities a finding may have, in the order the counts are written.
-const SEVERITIES: [&str; 4] = ["blocker", "major", "minor", "nit"];
+/// The answer to the review, kept beside it.
+const ADDRESS: &str = "address.md";
 
 /// An entry of the rounds directory as the caller read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,7 +79,7 @@ impl Kind {
     fn files(self) -> &'static [&'static str] {
         match self {
             Kind::Gates => &[GATES_REPORT, GATES_INPUT, "gates.md"],
-            Kind::Review => &["address.md", REVIEW],
+            Kind::Review => &[ADDRESS, REVIEW],
         }
     }
 
@@ -333,24 +334,30 @@ fn failed_tests(report: &[u8]) -> Vec<Option<String>> {
 }
 
 /// The facts' review round `number` of a checked round, `place` naming its review document and
-/// `head` being the facts' head. The title is the first line after a leading frontmatter block,
-/// or line 1 when there is none.
+/// `head` being the facts' head.
+///
+/// The review document is read through [`crate::frontmatter::read`] and must be a review: its
+/// title is the first line after the frontmatter, its finding counts come from the frontmatter's
+/// `findings`, and its verdict is the first non-blank line after the one `## Verdict` heading
+/// outside code fences. A fenced list in the prose is not data and is not counted. A kept
+/// `address.md` beside it must read as an address document.
 pub(crate) fn review_round(
     number: u32,
     kept: &Kept<'_>,
     place: &str,
     head: &str,
 ) -> Result<ReviewRound, Unusable> {
-    let bytes = kept.data.get(REVIEW).copied().unwrap_or_default();
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| Unusable::new(format!("{place} is not UTF-8")))?
-        .replace("\r\n", "\n");
-    let lines: Vec<&str> = text.split('\n').collect();
+    let text = utf8(kept.data.get(REVIEW).copied().unwrap_or_default(), place)?;
+    let document = crate::frontmatter::read(&text)
+        .map_err(|error| Unusable::new(format!("{place}: {error}")))?;
+    let Some(findings) = document.frontmatter.findings() else {
+        return Err(Unusable::new(format!("{place} is not a review document")));
+    };
     let title = format!("# Review round {number}:");
-    let body = crate::frontmatter::split(&text).map_or(text.as_str(), |(_, body)| body);
-    if !body.starts_with(&title) {
+    if !document.body.starts_with(&title) {
         return Err(Unusable::new(format!("{place} is not titled '{title}'")));
     }
+    let lines: Vec<&str> = text.split('\n').collect();
     let fences = scan_fences(&lines);
     let headings: Vec<usize> = fences
         .outside
@@ -378,65 +385,41 @@ pub(crate) fn review_round(
             )));
         }
     };
-    let found: Vec<&Vec<&str>> = fences
-        .blocks
-        .iter()
-        .filter(|block| {
-            lower(block.info) == "yaml"
-                && block
-                    .content
-                    .first()
-                    .is_some_and(|line| line.starts_with("findings:"))
-        })
-        .map(|block| &block.content)
-        .collect();
-    let [block] = found.as_slice() else {
-        return Err(Unusable::new(format!(
-            "{place} has {} yaml blocks starting with 'findings:', not one",
-            found.len()
-        )));
-    };
-    let parsed = parse_yaml(&(block.join("\n") + "\n")).map_err(|error| {
-        Unusable::new(format!("{place}: cannot read the findings block: {error}"))
-    })?;
-    let none = Vec::new();
-    let findings = match parsed.get("findings") {
-        Some(Value::Null) => &none,
-        Some(Value::Array(findings)) => findings,
-        _ => return Err(Unusable::new(format!("{place}: findings is not a list"))),
-    };
-    let mut counts = [0u32; 4];
-    for finding in findings {
-        let severity = finding.get("severity");
-        let index = severity
-            .and_then(Value::as_str)
-            .and_then(|name| SEVERITIES.iter().position(|known| *known == name));
-        let Some(index) = index else {
-            let shown = severity.map_or_else(
-                || "None".to_owned(),
-                |value| {
-                    serde_json::from_value::<Json>(value.clone())
-                        .map_or_else(|_| value.to_string(), |json| repr(&json))
-                },
-            );
+    if let Some(bytes) = kept.data.get(ADDRESS).copied() {
+        let address = format!("{}{ADDRESS}", place.strip_suffix(REVIEW).unwrap_or(place));
+        let document = crate::frontmatter::read(&utf8(bytes, &address)?)
+            .map_err(|error| Unusable::new(format!("{address}: {error}")))?;
+        if document.frontmatter.responses().is_none() {
             return Err(Unusable::new(format!(
-                "{place}: a finding with severity {shown}"
+                "{address} is not an address document"
             )));
-        };
-        counts[index] += 1;
+        }
     }
-    let [blocker, major, minor, nit] = counts;
+    let count = |severity: Severity| {
+        let found = findings
+            .iter()
+            .filter(|finding| finding.severity == severity)
+            .count();
+        u32::try_from(found).unwrap_or(u32::MAX)
+    };
     Ok(ReviewRound {
         round: number,
         commit: RevId(kept.head.clone()),
         current: kept.head == head,
         verdict,
         findings: FindingCounts {
-            blocker,
-            major,
-            minor,
-            nit,
+            blocker: count(Severity::Blocker),
+            major: count(Severity::Major),
+            minor: count(Severity::Minor),
+            nit: count(Severity::Nit),
         },
         files: kept.files.clone(),
     })
+}
+
+/// `bytes` as UTF-8 text with CRLF line ends made LF; `place` names the file in the refusal.
+fn utf8(bytes: &[u8], place: &str) -> Result<String, Unusable> {
+    std::str::from_utf8(bytes)
+        .map(|text| text.replace("\r\n", "\n"))
+        .map_err(|_| Unusable::new(format!("{place} is not UTF-8")))
 }

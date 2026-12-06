@@ -27,7 +27,7 @@ You judge a change you did not make, against the plan that was approved for it. 
 - `.mintswarm/job/inputs/ancestors.md`: the maintainer decisions and steers of every ancestor of the issue, nearest first, each with its issue, author, time, edit time and URL, gathered when the landing facts are collected.
 - The kept rounds, a read-only copy of the runner's for you to read; each `round.json` holds the `head` the round judged:
   - `.mintswarm/job/inputs/rounds/gates-<n>/`, only when gate rounds were kept: `round.json`, `gates.input.json`, and `gates.ctrf.json` and `gates.md` when the round produced them;
-  - `.mintswarm/job/inputs/rounds/review-<n>/`: `round.json`, `review.md`, and `address.md` when the implementer answered that round.
+  - `.mintswarm/job/inputs/rounds/review-<n>/`: `round.json`, `review.md`, and `address.md` when the implementer answered that round. Take the round's findings from the frontmatter `findings` of its `review.md`, each with `id`, `severity`, `location`, `claim`, `evidence` and `suggested_fix`, and the answers from the frontmatter `responses` of its `address.md`, each with `finding`, `response` (`fixed`, `disputed` or `left`), the fixing `commit` when it names one, and `detail`. Longer markdown is in their prose under a `### <id>` heading; the finding counts are the facts' `review_rounds`.
 - The repository at the change's head, for the code around the diff.
 - `.mintswarm/config.yaml` at the base, read only with `msw-vcs show base:.mintswarm/config.yaml`, for `pipeline.landing.footprint.lines_factor`, `pipeline.non_production`, `pipeline.clear` (`major` when absent, any other value read as `nit`) and `pipeline.gates.run`.
 

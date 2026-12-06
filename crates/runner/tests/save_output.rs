@@ -47,12 +47,13 @@ fn save_output<S: AsRef<OsStr>>(dir: &Path, operands: &[S]) -> Output {
 }
 
 /// The document of [`REPLY`], as saved.
-const DOCUMENT: &str = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n---\n\
+const DOCUMENT: &str = "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\n\
+                        findings: []\n---\n\
                         # Review\n\nAll good.\n";
 
 /// A reply that `--text` saves.
 const REPLY: &str = "````markdown\n---\nstatus: complete\nartefact: review\nquestions: []\n\
-                     reason: \"\"\n---\n# Review\n\nAll good.\n````\n";
+                     reason: \"\"\nfindings: []\n---\n# Review\n\nAll good.\n````\n";
 
 /// What a run gave: its exit code, stdout, stderr and the paths left in its directory.
 #[derive(Debug, PartialEq)]
