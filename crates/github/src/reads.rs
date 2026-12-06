@@ -763,7 +763,7 @@ impl GitHubReads {
     }
 
     /// How this client maps issue kinds.
-    pub(crate) fn kinds(&self) -> &Kinds {
+    pub fn kinds(&self) -> &Kinds {
         &self.kinds
     }
 

@@ -513,3 +513,64 @@ async fn a_probe_that_finds_two_gives_up() {
     );
     assert_eq!(methods(&responder.requests()), ["POST", "GET"]);
 }
+
+const ISSUE_PATH: &str = "/repos/mintswarm/mintswarm/issues/593";
+
+/// An issue reply holding `kind` as its `type`.
+fn typed_issue(kind: &serde_json::Value) -> String {
+    serde_json::json!({ "number": 593, "title": "Scratch", "type": kind }).to_string()
+}
+
+#[tokio::test]
+async fn set_issue_type_patches_the_name_and_returns_the_replys_type() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        typed_issue(&serde_json::json!({ "id": 1, "name": "Plan" })),
+    );
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client.set_issue_type(&token(), ISSUE, "Plan").await,
+        Ok(Some("Plan".to_owned()))
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "PATCH");
+    assert_eq!(requests[0].path, ISSUE_PATH);
+    assert_eq!(body(&requests[0]), serde_json::json!({ "type": "Plan" }));
+}
+
+#[tokio::test]
+async fn a_reply_without_a_type_names_none() {
+    let responder = Responder::start().await;
+    responder.reply(200, typed_issue(&serde_json::Value::Null));
+    responder.reply(200, r#"{"number": 593}"#);
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client.set_issue_type(&token(), ISSUE, "Plan").await,
+        Ok(None)
+    );
+    assert_eq!(
+        client.set_issue_type(&token(), ISSUE, "Plan").await,
+        Ok(None)
+    );
+}
+
+#[tokio::test]
+async fn a_refused_or_missing_type_write_is_classed_by_status() {
+    let responder = Responder::start().await;
+    responder.reply(403, REFUSED);
+    responder.reply(404, r#"{"message":"Not Found"}"#);
+    let (client, _) = client(&responder, single_attempt());
+    let endpoint = format!("PATCH {ISSUE_PATH}");
+    assert_eq!(
+        client.set_issue_type(&token(), ISSUE, "Plan").await,
+        Err(WriteError::Refused {
+            endpoint: endpoint.clone()
+        })
+    );
+    assert_eq!(
+        client.set_issue_type(&token(), ISSUE, "Plan").await,
+        Err(WriteError::NotFound { endpoint })
+    );
+}
