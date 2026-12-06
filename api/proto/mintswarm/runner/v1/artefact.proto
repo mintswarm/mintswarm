@@ -387,8 +387,8 @@ message FindingResponse {
   string finding = 1;
   // How it is answered.
   ResponseKind response = 2;
-  // The commit that fixes it, when the round made one; left out when the
-  // round's work is committed by the bee.
+  // The commit that fixes a `fixed` response. Optional to readers only, so
+  // that a document is not refused for leaving it out.
   optional string commit = 3;
   // What was done, or why the finding is disputed or left.
   string detail = 4;

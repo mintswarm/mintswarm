@@ -12,7 +12,8 @@
 //! - a response whose `finding` is blank, and two responses to one finding;
 //! - a `disputed` or `left` response whose `detail` is blank.
 //!
-//! Nothing ties `commit` to `fixed`: an address round's work is often committed by the bee.
+//! `commit` names the commit that fixes a `fixed` response. It stays optional to readers only, so
+//! that a document is not refused for leaving it out.
 
 use serde::{Deserialize, Serialize};
 
@@ -146,7 +147,8 @@ pub struct FindingResponse {
     pub finding: String,
     /// How it is answered.
     pub response: Response,
-    /// The commit that fixes it, when the round made one.
+    /// The commit that fixes a `fixed` response; optional only so that a document is not refused
+    /// for leaving it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// What was done, or why the finding is disputed or left.
