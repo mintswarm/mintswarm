@@ -113,7 +113,8 @@ components:                          # system and domain: the profile tenets' ap
     system: { lang: ["rust"] }
   console-mcp:
     description: "console MCP server used from people's own agent sessions"
-    paths: ["crates/console-mcp/**"]
+    paths: ["mcp/*", "mcp/scripts/**", "mcp/packages/console-mcp/**"]
+    system: { lang: ["typescript"] }
   cli:
     description: "the mintswarm command-line client"
     paths: ["crates/cli/**"]
@@ -345,17 +346,19 @@ pipeline:
         command: "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py"
         crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/dependencies/**", "defaults/dependencies/popular-names.json", ".mintswarm/dogfood/runner-at-base.sh"]
+      # The typescript-* gates check both pnpm workspaces: mcp/ first, from the root, then web/.
       - name: typescript-typecheck
-        command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/tsc --noEmit"
-        paths: &web ["web/**", "api/**", ".mintswarm/dogfood/web-install.sh"]
+        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && ./mcp/node_modules/.bin/tsc --noEmit -p mcp && cd ./web && ./node_modules/.bin/tsc --noEmit"
+        paths: &web ["web/**", "mcp/**", "api/**", ".mintswarm/dogfood/web-install.sh"]
       - name: typescript-lint
-        command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/eslint ."
+        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && ./mcp/node_modules/.bin/eslint --config mcp/eslint.config.mjs mcp && cd ./web && ./node_modules/.bin/eslint ."
         paths: *web
       - name: typescript-format
-        command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --check ."
+        command: "bash .mintswarm/dogfood/web-install.sh && ./mcp/node_modules/.bin/prettier --check --ignore-path mcp/.prettierignore mcp && cd ./web && ./node_modules/.bin/prettier --check ."
         paths: *web
       - name: typescript-test
-        command: "bash .mintswarm/dogfood/web-install.sh && cd ./web/apps/ui && ./node_modules/.bin/vitest run"
+        command: "bash .mintswarm/dogfood/web-install.sh && node mcp/scripts/generate.mjs && ./mcp/packages/console-mcp/node_modules/.bin/vitest run --root mcp/packages/console-mcp && cd ./web/apps/ui && ./node_modules/.bin/vitest run"
+        crates: [mintswarm-proto]
         paths: *web
       - name: commit-selftest
         command: "python3 .mintswarm/dogfood/commit-selftest.py"
@@ -432,8 +435,8 @@ pipeline:
         paths: ["**/*.py", ".mintswarm/dogfood/github/linux/yq", ".mintswarm/dogfood/msw-vcs", ".mintswarm/dogfood/hooks/pre-commit"]
         gate: python-format
       - name: typescript-format
-        command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/prettier --write ."
-        paths: ["web/**"]
+        command: "bash .mintswarm/dogfood/web-install.sh && ./mcp/node_modules/.bin/prettier --write --ignore-path mcp/.prettierignore mcp && cd ./web && ./node_modules/.bin/prettier --write ."
+        paths: ["web/**", "mcp/**"]
         gate: typescript-format
     report:                          # read by the runner (report-gates.py), never by agents
       formats: [ctrf]                # ctrf is always written; add a converter's format, e.g. junit (built in)
