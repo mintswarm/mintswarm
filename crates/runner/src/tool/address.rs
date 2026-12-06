@@ -47,8 +47,10 @@
 //!    `origin/<work branch>`.
 //! 8. `push`: `tool push` of the branch, with `--force-with-lease=SHA` when it is given and no
 //!    force otherwise.
-//! 9. `address-artefact`: publishes the address document as the issue's `Address round N`
-//!    artefact.
+//! 9. `address-artefact`: publishes the address document as the issue's `address` artefact
+//!    through `tool artefact`'s verifying publisher, from its result record when the address step
+//!    saved one and with its kind given otherwise, under its rendered name with the round counted
+//!    per issue and kind, and prints its binding line as the step's summary.
 //! 10. `review-inputs`: writes `.mintswarm/job/inputs/diff.patch` from `msw-vcs diff --job` and
 //!     copies the address document to `.mintswarm/job/inputs/address.md`.
 //! 11. `state`: `tool field state set "in review"`, with the config at `origin/<work branch>`.
@@ -309,10 +311,9 @@ impl Address<'_> {
         )
     }
 
-    /// Step 9: publishes the address document as `Address round N`.
+    /// Step 9: publishes the address document as the issue's `address` artefact.
     fn publish(&mut self) -> StepResult {
-        let name = format!("Address round {}", self.round);
-        composite::publish(&mut self.core, &name, ADDRESS)
+        composite::publish(&mut self.core, ArtefactKind::Address, ADDRESS)
     }
 
     /// Step 10: writes the job's patch and copies the address document to the inputs.

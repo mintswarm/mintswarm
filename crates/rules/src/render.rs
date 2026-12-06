@@ -32,9 +32,10 @@ use crate::markdown::is_py_space;
 use crate::py::repr;
 
 /// The hard trigger identifiers an assessment may list, in `decision.py`'s order.
-pub const HARD_TRIGGERS: [&str; 6] = [
+pub const HARD_TRIGGERS: [&str; 7] = [
     "criterion-not-met",
     "outside-scope",
+    "missed-duplicate",
     "not-revertible",
     "credentials",
     "weakens-safeguard",

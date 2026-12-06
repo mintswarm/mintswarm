@@ -18,7 +18,9 @@
 //!   for people, such as the questions as `## Questions` bullets and an assessment's envelope as
 //!   its Confidence, Hard triggers and Doubt lines.
 //! - [`related`]: the relation stop rule, the `duplicate` and `contradicts` rows of a related
-//!   list that no `must_decide` question names, which the floors and `tool related check` share.
+//!   list that no `must_decide` question names, which the floors and `tool related check` share,
+//!   and the relation write's link planner, the blocked-by and sub-issue links an approved
+//!   artefact asks for, held to the links read, which `tool related write` writes.
 //! - [`plan_floor`]: the plan floor, `plan-approval/floor.py`'s rules over a sha256-bound input
 //!   bundle.
 //! - [`decomposition_floor`]: the decomposition floor, `decomposition-approval/floor.py`'s

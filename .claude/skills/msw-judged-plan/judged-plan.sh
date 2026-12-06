@@ -7,7 +7,8 @@
 #   `plan approved` record with the plan digest, `plan approved` and `implementing`. Last, the
 #   record as the plan's decision_taken, by a delegated actor, at the record's created_at.
 # Refuses factory-branch first; on a failed check passes its refusal code through, having
-#   published only the idempotent Plan and `Plan assessment` artefacts: run msw-plan-package then;
+#   published only the plan artefact and the plan's assessment artefact, which the publish helper
+#   never publishes twice with identical bytes: run msw-plan-package then;
 #   fact-not-recorded at the end when the decision was not recorded.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh

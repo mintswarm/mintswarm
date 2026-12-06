@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # landing-post.sh ISSUE SLUG : steps 5 and 6 of the landing sequence (landing/decision.py): the
-#   landing decision from a fresh base-ref copy, the `Landing assessment` and `Landing record`
-#   artefacts, the PR comment as the bee and the PR's verdict band (Session procedure, step 16).
-#   Run after msw-landing-pre and the landing stage.
+#   landing decision from a fresh base-ref copy, the landing stage's `landing` artefact and the
+#   landing decision record as a `decision` artefact, both published with their kind given through
+#   the publish helper, the PR comment as the bee and the PR's verdict band (Session procedure,
+#   step 16). The decision record's binding line is kept in outputs/landing-record.binding, which
+#   judged-land reads. Run after msw-landing-pre and the landing stage.
 # Refuses no-job-dir; pr-not-found.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
@@ -33,10 +35,15 @@ python3 -I "$copy/.mintswarm/dogfood/landing/decision.py" --pr "$pr" --component
     --landing .mintswarm/job/outputs/landing.md >"$tmp/comment.md" || decision=$?
 echo "landing decision exit $decision"
 [ -f .mintswarm/job/outputs/landing.json ] || msw_fail "the landing decision wrote no landing.json"
-assessment="$(msw_publish "$issue" "Landing assessment" "$job/outputs/landing.md")"
-record="$(msw_publish "$issue" "Landing record" "$job/outputs/landing.json")"
-echo "Landing assessment: $assessment"
-echo "Landing record: $record"
+assessed="$(msw_publish_kind "$issue" landing "$job/outputs/landing.md")" ||
+    msw_fail "the landing artefact was not published"
+assessment="$(msw_binding_url "$assessed")" || msw_fail "the publish helper printed no binding: $assessed"
+recorded="$(msw_publish_kind "$issue" decision "$job/outputs/landing.json")" ||
+    msw_fail "the landing decision record was not published"
+record="$(msw_binding_url "$recorded")" || msw_fail "the publish helper printed no binding: $recorded"
+printf '%s\n' "$recorded" >"$job/outputs/landing-record.binding"
+echo "Landing assessment: $assessed"
+echo "Landing record: $recorded"
 if [ -s "$tmp/comment.md" ]; then
     printf '\nLanding assessment: %s · landing record: %s\n' "$assessment" "$record" >>"$tmp/comment.md"
     msw_gh pr comment "$pr" --body-file "$tmp/comment.md" | tail -1

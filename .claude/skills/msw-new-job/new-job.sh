@@ -101,7 +101,7 @@ base="$(git -C "$worktree" rev-parse HEAD)"
 printf '{"base": "%s"}\n' "$base" >"$job/inputs/vcs.json"
 python3 -I "$(msw_helper pipeline-state.py)" new "$issue" "$branch" "$base" "Unblocked; job created; analyse dispatched" \
     >"$job/outputs/pipeline-state.md"
-msw_publish "$issue" "Pipeline state" "$job/outputs/pipeline-state.md"
+msw_publish_state "$issue" "$job/outputs/pipeline-state.md"
 msw_state "$issue" analysing
 msw_ancestors "$issue" "$worktree"
 echo "#$issue parent=${parent:-none} base=${base:0:7} worktree=$worktree"

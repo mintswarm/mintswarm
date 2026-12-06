@@ -42,7 +42,9 @@
 //! [`CommentClient::post_keyed`]. [`IssueWrites`] reacts `+1` to a comment, edits a comment,
 //! creates an artifact, updates one, publishes one by name with
 //! [`IssueWrites::create_or_update_artifact`] (update the one artifact with the name, or create
-//! it), and adds and removes an issue's assignees, each attempt budgeted by the same limiter. An
+//! it), adds and removes an issue's assignees, and adds a blocker or a sub-issue to an issue,
+//! answering a link already there as [`LinkWrite::Present`] and never reparenting a sub-issue,
+//! each attempt budgeted by the same limiter. An
 //! artifact name that is blank or holds a colon or a comma is [`WriteError::InvalidName`] before
 //! any request, two artifacts with one name are [`WriteError::DuplicateName`] with nothing
 //! written, and a 403 that is not a rate limit is [`WriteError::Refused`].
@@ -124,4 +126,4 @@ pub use token::{
     Access, CONNECT_TIMEOUT, Clock, GITHUB_API, Permissions, PermissionsError, REFRESH_MARGIN_SECS,
     REQUEST_TIMEOUT, TokenClient, TokenError,
 };
-pub use writes::{IssueWrites, WriteError};
+pub use writes::{IssueWrites, LinkWrite, WriteError};

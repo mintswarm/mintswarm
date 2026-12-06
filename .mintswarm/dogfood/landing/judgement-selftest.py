@@ -15,7 +15,8 @@ or runner-at-base.sh when it is unset). The cases:
   usable; each authority trigger is usable at the lowest and highest value
   of every other band; `blocked` without a trigger, `blocked` with only
   authority triggers, an unusable trigger outside `blocked`, a repeated
-  trigger and the plan-only `outside-scope` and `undeclared-high`, and
+  trigger and the plan-only `outside-scope`, `missed-duplicate` and
+  `undeclared-high`, and
   `require-human`, are not; AUTHORITY_TRIGGERS are the landing triggers
   that are decision.py's authority triggers, in order;
 - the threshold, through judged_decision: the confidence against
@@ -48,14 +49,18 @@ or runner-at-base.sh when it is unset). The cases:
   declared gate and what a listed `weakens-safeguard` names; in assess.md
   the likely-safe revert condition excepts what a listed `not-revertible`
   names;
+- tracker agreement: in assess.md and assess-decomposition.md the
+  `missed-duplicate` line under band 1 names `first_seq`, "at or below",
+  `tracker-seed.md` and the query, and assess.md's "## Inputs" lists
+  `tracker-calls.jsonl` and `tracker-seed.md`;
 - decomposition stage agreement: the band lines under "## Bands" in
   .mintswarm/stages/assess-decomposition.md (identifier, display name and
   range) are assess.md's, in order, with both start-at-top phrases; its
   hard triggers are exactly criterion-uncovered, contradicts-design,
-  outside-scope and work-dropped; its worked example's frontmatter envelope
-  has the five envelope keys and the stage holds no json fence; "## Inputs" lists
-  exactly the four inputs and says the decomposer's reasoning is never
-  received; the template has the five dimension headings; and "## Bands"
+  outside-scope, missed-duplicate and work-dropped; its worked example's
+  frontmatter envelope has the five envelope keys and the stage holds no json
+  fence; "## Inputs" lists exactly the seven inputs and says the decomposer's
+  reasoning is never received; the template has the five dimension headings; and "## Bands"
   says require_human and floor hits do not lower the confidence.
 
 A stage's template is its worked example, the last `markdown` fence of the
@@ -250,7 +255,7 @@ def check_triggers() -> None:
         f"the {NOUN}'s hard_triggers repeats a trigger",
     )
     unknown = f"the {NOUN}'s hard_triggers lists an unknown hard trigger identifier"
-    for trigger in ("outside-scope", "undeclared-high", "require-human"):
+    for trigger in ("outside-scope", "missed-duplicate", "undeclared-high", "require-human"):
         expect_unusable(
             f"trigger {trigger} is not a landing trigger", document(envelope("blocked", 0, [trigger])), unknown
         )
@@ -577,13 +582,23 @@ def check_stage_rules() -> None:
         T.check(f"stage rules: landing says {phrase!r}", phrase in text, "")
 
 
-DECOMPOSITION_TRIGGERS = ("criterion-uncovered", "contradicts-design", "outside-scope", "work-dropped")
+DECOMPOSITION_TRIGGERS = (
+    "criterion-uncovered",
+    "contradicts-design",
+    "outside-scope",
+    "missed-duplicate",
+    "work-dropped",
+)
 DECOMPOSITION_INPUTS = [
     ".mintswarm/job/inputs/issue.md",
     ".mintswarm/job/inputs/artefacts/analysis.md",
     ".mintswarm/job/inputs/parent/design.md",
     ".mintswarm/job/inputs/artefacts/decomposition.md",
+    ".mintswarm/job/inputs/tracker.md",
+    ".mintswarm/job/inputs/tracker-seed.md",
+    ".mintswarm/job/inputs/tracker-calls.jsonl",
 ]
+TRACKER_INPUTS = (".mintswarm/job/inputs/tracker-calls.jsonl", ".mintswarm/job/inputs/tracker-seed.md")
 BAND_LINE = re.compile(r"\d\. `([a-z-]+)` \(shown as ([^)]+)\), confidence (\d+(?: to \d+)?),")
 
 
@@ -616,7 +631,7 @@ def check_decomposition_stage() -> None:
             m.group(1) for line in bands_section[starts[0] : ends[0]] if (m := re.match(r"   - `([a-z-]+)`:", line))
         )
     T.check(
-        "decomposition: hard triggers are exactly the four",
+        "decomposition: hard triggers are exactly the five",
         triggers == DECOMPOSITION_TRIGGERS,
         repr(triggers),
     )
@@ -631,7 +646,7 @@ def check_decomposition_stage() -> None:
     )
     inputs = section(lines, "## Inputs", "## Reading")
     paths = [m.group(1) for line in inputs if (m := re.match(r"- `([^`]+)`:", line))]
-    T.check("decomposition: exactly the four inputs", paths == DECOMPOSITION_INPUTS, repr(paths))
+    T.check("decomposition: exactly the seven inputs", paths == DECOMPOSITION_INPUTS, repr(paths))
     T.check(
         "decomposition: never the decomposer's reasoning",
         "decomposer's reasoning" in "\n".join(inputs),
@@ -650,6 +665,24 @@ def check_decomposition_stage() -> None:
         not any(line.startswith("Risk:") for line in lines),
         "",
     )
+
+
+def check_tracker_stage() -> None:
+    for name, path in (("assess", ASSESS), ("assess-decomposition", DECOMPOSITION)):
+        lines = path.read_text(encoding="utf-8").split("\n")
+        bands_section = section(lines, "## Bands", "## Output")
+        trigger = [line for line in bands_section if line.startswith("   - `missed-duplicate`:")]
+        T.check(f"tracker: {name} band 1 lists missed-duplicate once", len(trigger) == 1, repr(trigger))
+        for phrase in ("first_seq", "at or below", "tracker-seed.md", "query"):
+            T.check(
+                f"tracker: {name} missed-duplicate names {phrase!r}",
+                len(trigger) == 1 and phrase in trigger[0],
+                repr(trigger),
+            )
+    inputs = section(ASSESS.read_text(encoding="utf-8").split("\n"), "## Inputs", "## Reading")
+    paths = [m.group(1) for line in inputs if (m := re.match(r"- `([^`]+)`:", line))]
+    for path in TRACKER_INPUTS:
+        T.check(f"tracker: assess lists {path} among its inputs", path in paths, repr(paths))
 
 
 def check_stdlib() -> None:
@@ -675,6 +708,7 @@ def main() -> int:
     check_stage()
     check_stage_rules()
     check_decomposition_stage()
+    check_tracker_stage()
     check_stdlib()
     print(f"{T.passed} passed, {T.failed} failed")
     return 0 if T.failed == 0 else 1
