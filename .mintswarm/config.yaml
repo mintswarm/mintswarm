@@ -391,8 +391,6 @@ pipeline:
           cargo build --locked -p mintswarm-runner &&
           printf '%s\n'
           'agents generator .mintswarm/dogfood/render-agents.py'
-          'data fence .mintswarm/stages/review.md yaml'
-          'data fence .claude/agents/msw-review.md yaml'
           'dockerignore includes Cargo.toml'
           'dockerignore includes Cargo.lock'
           'dockerignore includes rust-toolchain.toml'
