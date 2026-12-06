@@ -18,6 +18,7 @@
 //! - [`a_prune_that_removes_nothing_keeps_pruned_through`]
 //! - [`emptied_store_expires_with_no_pruned_before`]
 //! - [`append_after_an_emptying_prune_follows_pruned_through`]
+//! - [`feed_leaves_out_dropped_and_opt_in_events`]
 //!
 //! Every `at` is a whole second, so a backend that keeps microseconds compares exactly.
 
@@ -26,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::watch::v1::watch_event::Body;
-use mintswarm_proto::watch::v1::{GitHubWebhook, WatchEvent, WatchFilter};
+use mintswarm_proto::watch::v1::{Forwarding, GitHubWebhook, Verdict, WatchEvent, WatchFilter};
 use uuid::Uuid;
 
 use crate::watch::{AppendOutcome, Cursor, Filter, Gap, Page, Pruned, Retention, WatchLog};
@@ -559,4 +560,56 @@ where
     let page = read_all(&store, Some(cursor(&store, through))).await;
     assert_eq!(page.gap, None);
     assert_eq!(ids(&page), [added]);
+}
+
+/// The watch feed's filter leaves out events whose verdict is `VERDICT_DROP` or `VERDICT_OPT_IN`,
+/// and keeps those that pass or have no forwarding, in id order, of its kinds only.
+pub async fn feed_leaves_out_dropped_and_opt_in_events<S, F, Fut>(make: F)
+where
+    S: WatchLog,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = S>,
+{
+    let store = make().await;
+    let with_verdict = |verdict: Verdict, opt_in: &str| WatchEvent {
+        forwarding: Some(Forwarding {
+            verdict: verdict.into(),
+            rule: "rule".to_owned(),
+            opt_in: opt_in.to_owned(),
+        }),
+        ..webhook()
+    };
+    append(
+        &store,
+        with_verdict(Verdict::Drop, ""),
+        b"{}",
+        None,
+        minutes_ago(5),
+    )
+    .await;
+    append(
+        &store,
+        with_verdict(Verdict::OptIn, "bots"),
+        b"{}",
+        None,
+        minutes_ago(4),
+    )
+    .await;
+    let passed = append(
+        &store,
+        with_verdict(Verdict::Pass, ""),
+        b"{}",
+        None,
+        minutes_ago(3),
+    )
+    .await;
+    let unset = append(&store, webhook(), b"{}", None, minutes_ago(2)).await;
+    append(&store, plane_event(), b"", None, minutes_ago(1)).await;
+
+    let page = store
+        .read_after(None, &Filter::feed(&["github.webhook"]), usize::MAX, false)
+        .await
+        .expect("read");
+    assert_eq!(page.gap, None);
+    assert_eq!(ids(&page), [passed, unset]);
 }

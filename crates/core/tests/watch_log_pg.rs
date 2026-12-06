@@ -251,6 +251,11 @@ async fn append_after_an_emptying_prune_follows_pruned_through() {
 }
 
 #[tokio::test]
+async fn feed_leaves_out_dropped_and_opt_in_events() {
+    spec::feed_leaves_out_dropped_and_opt_in_events(postgres).await;
+}
+
+#[tokio::test]
 async fn the_embedded_tree_creates_the_watch_tables_once() {
     let (db, outcome) = pg::migrated_database(migrations::embedded()).await.unwrap();
     assert!(

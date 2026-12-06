@@ -4,8 +4,9 @@ use mintswarm_proto::watch::v1::{ActorClass, Verdict, WatchEvent, WatchFilter};
 
 use super::WatchError;
 
-/// A `WatchFilter` that passed validation. Fields are ANDed and the values within a field
-/// ORed; an empty field matches everything, except `kinds`, which must not be empty.
+/// Either a client's `WatchFilter` that passed validation, or the plane's feed filter of kinds
+/// only (see [`Filter::feed`]). Fields are ANDed and the values within a field ORed; an empty
+/// field matches everything, except `kinds`, which must not be empty in a client's filter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Filter(WatchFilter);
 
@@ -16,7 +17,23 @@ impl Filter {
         Ok(Self(filter))
     }
 
-    /// The filter as the client sent it.
+    /// The watch feed's filter, served to a request without a filter: every kind in `kinds`, the
+    /// kinds the plane produces. Every other field stays at its default, so events whose verdict
+    /// is `VERDICT_DROP` or `VERDICT_OPT_IN` are left out. The plane supplies `kinds`, so they
+    /// are checked only in debug builds, never refused as a client error.
+    pub(crate) fn feed(kinds: &[&str]) -> Self {
+        let filter = WatchFilter {
+            kinds: kinds.iter().map(|k| (*k).to_owned()).collect(),
+            ..WatchFilter::default()
+        };
+        debug_assert!(
+            validate(&filter).is_ok(),
+            "the feed kinds {kinds:?} are not a valid filter"
+        );
+        Self(filter)
+    }
+
+    /// The client's filter as it sent it, or the feed's kinds-only filter.
     pub fn as_proto(&self) -> &WatchFilter {
         &self.0
     }
