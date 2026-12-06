@@ -16,7 +16,7 @@ use crate::corpus::embed::Embedder;
 
 /// The usage, listing every subcommand as `main.rs` does.
 pub const USAGE: &str =
-    "usage: mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild]
+    "usage: mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild] [--full]
        mintswarm-runner tool corpus seed --issue N --runner-dir DIR --stage S --round R";
 
 /// Opens the embedder of a runner directory, or says why it cannot.
@@ -36,6 +36,9 @@ pub struct Context<'a> {
     /// Opens the embedder of the runner directory: `corpus::embed::model_dir::open` in the
     /// binary.
     pub embedder: OpenEmbedder<'a>,
+    /// The local clock, in seconds since the Unix epoch, which `sync` compares with
+    /// `meta.full_pass_at`: the system clock in the binary.
+    pub now: u64,
 }
 
 /// Runs `tool corpus` on `argv`, the arguments after `tool corpus`, and returns the exit code:

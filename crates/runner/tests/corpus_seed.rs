@@ -276,7 +276,7 @@ fn delete(dir: &Path, number: u64) {
 /// Record `trackers` in `meta.trackers`.
 fn set_trackers(dir: &Path, trackers: &[SyncedTracker]) {
     let mut writer = CorpusWriter::open(dir, SourceKind::GitHub).unwrap();
-    writer.finish_pass(trackers, &[]).unwrap();
+    writer.finish_pass(trackers, &[], None).unwrap();
 }
 
 // --- the world ----------------------------------------------------------------------------------
@@ -334,6 +334,7 @@ impl World {
             env: &|_| None,
             api_base: "http://127.0.0.1:9",
             embedder: open,
+            now: 0,
         };
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let code = corpus::dispatch(argv, &context, &mut stdout, &mut stderr);

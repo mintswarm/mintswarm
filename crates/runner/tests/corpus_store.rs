@@ -1442,6 +1442,7 @@ fn trackers_round_trip_through_finish_pass_without_touching_seq() {
                 (tracker(TRACKER), author("carol", true)),
                 (tracker(TRACKER), author("dave", false)),
             ],
+            None,
         )
         .unwrap();
     assert_eq!(writer.seq().unwrap(), 2);
@@ -1459,12 +1460,98 @@ fn trackers_round_trip_through_finish_pass_without_touching_seq() {
     );
     drop(reader);
     writer
-        .finish_pass(&trackers, &[(tracker(TRACKER), author("dave", true))])
+        .finish_pass(&trackers, &[(tracker(TRACKER), author("dave", true))], None)
         .unwrap();
     assert_eq!(
         StoredView::authors(&writer, &tracker(TRACKER)).unwrap(),
         [author("carol", true), author("dave", true)]
     );
+}
+
+#[test]
+fn finish_pass_records_full_pass_at_and_a_later_none_keeps_it() {
+    let tmp = filled();
+    let mut writer = CorpusWriter::open(tmp.path(), SourceKind::GitHub).unwrap();
+    assert_eq!(writer.full_pass_at().unwrap(), None);
+    let trackers = vec![synced(TRACKER, Some("2001-01-01T00:00:00Z"))];
+    writer
+        .finish_pass(&trackers, &[], Some("2001-01-01T00:00:00Z"))
+        .unwrap();
+    assert_eq!(
+        writer.full_pass_at().unwrap().as_deref(),
+        Some("2001-01-01T00:00:00Z")
+    );
+    assert_eq!(writer.seq().unwrap(), 2);
+    writer.finish_pass(&trackers, &[], None).unwrap();
+    assert_eq!(writer.seq().unwrap(), 2);
+    let reader = CorpusReader::open(tmp.path()).unwrap();
+    assert_eq!(
+        StoredView::full_pass_at(&reader).unwrap().as_deref(),
+        Some("2001-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        StoredView::full_pass_at(&writer).unwrap().as_deref(),
+        Some("2001-01-01T00:00:00Z")
+    );
+}
+
+#[test]
+fn live_documents_leave_out_tombstones_in_tracker_number_and_part_order() {
+    let (tmp, mut writer) = writer();
+    let changes = [
+        item(1, "other", 3, open_fields("Three")),
+        upsert_item(2, "other", 3, open_fields("Three"), ""),
+        item(3, TRACKER, 9, open_fields("Nine")),
+        upsert(
+            4,
+            TRACKER,
+            9,
+            Part::Comment(20),
+            open_fields("Nine"),
+            "late",
+        ),
+        upsert(
+            5,
+            TRACKER,
+            9,
+            Part::Comment(7),
+            open_fields("Nine"),
+            "early",
+        ),
+        upsert_item(6, TRACKER, 9, open_fields("Nine"), ""),
+        item(7, TRACKER, 7, open_fields("Seven")),
+        upsert_item(8, TRACKER, 7, open_fields("Seven"), ""),
+        upsert(
+            9,
+            TRACKER,
+            7,
+            Part::Comment(1),
+            open_fields("Seven"),
+            "gone",
+        ),
+        tombstone(10, TRACKER, 7, Part::Comment(1)),
+    ];
+    for change in &changes {
+        writer.apply(change).unwrap();
+    }
+    let key = |tracker_key: &str, number: u64, part: Part| DocumentKey {
+        tracker_key: tracker(tracker_key),
+        number: IssueNumber(number),
+        part,
+    };
+    let expected = [
+        key(TRACKER, 7, Part::Item),
+        key(TRACKER, 9, Part::Item),
+        key(TRACKER, 9, Part::Comment(7)),
+        key(TRACKER, 9, Part::Comment(20)),
+        key("other", 3, Part::Item),
+    ];
+    assert_eq!(
+        StoredView::live_documents(&writer.writer).unwrap(),
+        expected
+    );
+    let reader = CorpusReader::open(tmp.path()).unwrap();
+    assert_eq!(StoredView::live_documents(&reader).unwrap(), expected);
 }
 
 #[test]

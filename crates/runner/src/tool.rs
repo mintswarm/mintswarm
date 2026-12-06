@@ -80,7 +80,8 @@
 //!
 //! [`corpus`] has no Python counterpart: `corpus sync` fills the runner directory's tracker corpus
 //! from one GitHub tracker with `MSW_TOKEN`, through the GitHub corpus source's incremental pass,
-//! and `corpus seed` writes an issue's tracker seed, built from that corpus alone in one read
+//! or its full pass on `--full`, after 24 hours or when the synced tracker list changes, and
+//! `corpus seed` writes an issue's tracker seed, built from that corpus alone in one read
 //! snapshot, into the job's inputs with the `corpus.json` the job's tracker tools read. It is
 //! checked by `rust-test` rather than a self-test.
 //!

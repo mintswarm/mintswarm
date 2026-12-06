@@ -6,7 +6,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::process::Stdio;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use mintswarm_github::GITHUB_API;
@@ -369,12 +369,12 @@ enum Tool {
         operands: Vec<OsString>,
     },
     /// Fill the runner directory's tracker corpus from the project's GitHub tracker with
-    /// MSW_TOKEN, in one incremental pass (sync), or write an issue's tracker seed from it into
-    /// the job's inputs (seed)
+    /// MSW_TOKEN, in one incremental or full pass (sync), or write an issue's tracker seed from it
+    /// into the job's inputs (seed)
     #[command(
         name = "corpus",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild]\n       mintswarm-runner tool corpus seed --issue N --runner-dir DIR --stage S --round R"
+        override_usage = "mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild] [--full]\n       mintswarm-runner tool corpus seed --issue N --runner-dir DIR --stage S --round R"
     )]
     Corpus {
         /// `sync ...` or `seed ...`, checked by the tool itself
@@ -863,6 +863,10 @@ fn main() -> ExitCode {
                             .map(|embedder| Box::new(embedder) as Box<dyn Embedder>)
                             .map_err(|err| chain(&err))
                     },
+                    // a clock before the epoch reads as 0, which only makes the pass a full one
+                    now: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |since| since.as_secs()),
                 },
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),

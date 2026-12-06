@@ -1,7 +1,8 @@
 //! What the corpus holds, read back for a source's change detection, design #848 §7.1: an item's
 //! record as `apply` wrote it, a document's text hash and chunk hashes, a parent's stored
-//! children and a tracker's `authors` cache. [`super::store::CorpusReader`] and
-//! [`super::store::CorpusWriter`] expose each over their connection.
+//! children, a tracker's `authors` cache and every live document, the full pass's ledger.
+//! [`super::store::CorpusReader`] and [`super::store::CorpusWriter`] expose each over their
+//! connection.
 //!
 //! The seed's reads, design #848 §10, are on [`super::store::CorpusReader`] alone: the items an
 //! item blocks, a milestone's items and an item's own chunks.
@@ -384,6 +385,37 @@ fn part(text: &str) -> Result<Part, CorpusError> {
             .ok_or_else(malformed);
     }
     Err(malformed())
+}
+
+/// Every document row not marked deleted, by tracker key, number and part: the item, then the
+/// comments by id, then the artefacts.
+pub(crate) fn live_documents(conn: &Connection) -> Result<Vec<DocumentKey>, CorpusError> {
+    let mut statement = conn
+        .prepare("SELECT tracker_key, number, part FROM documents WHERE deleted = 0")
+        .map_err(sql("cannot read the live documents"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(sql("cannot read the live documents"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql("cannot read the live documents"))?;
+    let mut keys = rows
+        .into_iter()
+        .map(|(tracker_key, value, stored)| {
+            Ok(DocumentKey {
+                tracker_key: key(tracker_key, "documents.tracker_key")?,
+                number: number(value, "documents.number")?,
+                part: part(&stored)?,
+            })
+        })
+        .collect::<Result<Vec<_>, CorpusError>>()?;
+    keys.sort();
+    Ok(keys)
 }
 
 /// Every chunk of `tracker#number`, by part (the item first, then the comments by id, then the

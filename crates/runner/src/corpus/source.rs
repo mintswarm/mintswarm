@@ -24,6 +24,13 @@ pub trait StoredView {
     /// The trackers the corpus was last synced with, `meta.trackers`.
     fn trackers(&self) -> Result<Vec<SyncedTracker>, CorpusError>;
 
+    /// When the last full pass listed, `meta.full_pass_at`, `None` when there was none.
+    fn full_pass_at(&self) -> Result<Option<String>, CorpusError>;
+
+    /// Every document not marked deleted, by tracker key, number and part: the item, then the
+    /// comments by id, then the artefacts.
+    fn live_documents(&self) -> Result<Vec<DocumentKey>, CorpusError>;
+
     /// The stored record of `tracker#number`, `None` when there is none.
     fn item(
         &self,
@@ -59,6 +66,14 @@ impl StoredView for EmptyCorpus {
         Ok(Vec::new())
     }
 
+    fn full_pass_at(&self) -> Result<Option<String>, CorpusError> {
+        Ok(None)
+    }
+
+    fn live_documents(&self) -> Result<Vec<DocumentKey>, CorpusError> {
+        Ok(Vec::new())
+    }
+
     fn item(&self, _: &TrackerKey, _: &IssueNumber) -> Result<Option<StoredItem>, CorpusError> {
         Ok(None)
     }
@@ -86,6 +101,14 @@ macro_rules! stored_view {
 
             fn trackers(&self) -> Result<Vec<SyncedTracker>, CorpusError> {
                 <$type>::trackers(self)
+            }
+
+            fn full_pass_at(&self) -> Result<Option<String>, CorpusError> {
+                <$type>::full_pass_at(self)
+            }
+
+            fn live_documents(&self) -> Result<Vec<DocumentKey>, CorpusError> {
+                stored::live_documents(self.conn())
             }
 
             fn item(
@@ -118,14 +141,17 @@ macro_rules! stored_view {
 stored_view!(CorpusReader);
 stored_view!(CorpusWriter);
 
-/// What a pass ends with: the trackers to record in `meta.trackers` and the `authors` rows to
-/// cache, written after every change has applied.
+/// What a pass ends with: the trackers to record in `meta.trackers`, the `authors` rows to
+/// cache and, after a full pass, the `meta.full_pass_at` to record, written after every change
+/// has applied.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Head {
     /// The trackers synced, each with the cursor of its next pass.
     pub trackers: Vec<SyncedTracker>,
     /// The permissions read in the pass, by tracker.
     pub authors: Vec<(TrackerKey, AuthorRow)>,
+    /// The item listing's `Date` after a full pass, `None` after an incremental one.
+    pub full_pass_at: Option<String>,
 }
 
 /// One pass of a source: its changes, numbered from `from_seq + 1`, and its head.

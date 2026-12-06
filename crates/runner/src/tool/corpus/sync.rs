@@ -1,6 +1,6 @@
-//! `mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild]`: one
-//! incremental pass of the GitHub source into the corpus of the runner directory DIR, design
-//! #848 §7.1 and §15, under the dogfood session only.
+//! `mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild] [--full]`:
+//! one incremental or full pass of the GitHub source into the corpus of the runner directory DIR,
+//! design #848 §7.1 and §15, under the dogfood session only.
 //!
 //! DIR and FILE resolve against the working directory. Before anything is written, it checks, in
 //! this order:
@@ -17,11 +17,15 @@
 //! 7. the keeper's and the bee's logins, from their App configs.
 //!
 //! It then runs the pass against the corpus as it stands, or against an empty one when there is
-//! no corpus, its schema version is another, or `--rebuild` is given. Only then does it open the
+//! no corpus, its schema version is another, or `--rebuild` is given. The pass is a full one when
+//! `--full` is given, when `meta.full_pass_at` is missing, unreadable or more than 24 hours before
+//! the local clock, or when `meta.trackers`, compared by key, locator (ASCII case-insensitively)
+//! and role, is not the synced tracker list; otherwise it is incremental. An empty corpus has
+//! neither, so its pass is a full one. Only then does it open the
 //! writer (rebuilding the file with `--rebuild`), check that `meta.seq` is still the number the
 //! pass counted from, apply each change in its own transaction and end the pass, writing the
-//! `authors` cache and `meta.trackers`. It prints one line with the tracker, the number of
-//! changes and the new `meta.seq`, exit 0. Every refusal and failure is one `corpus sync: ` line
+//! `authors` cache, `meta.trackers` and, after a full pass, `meta.full_pass_at`. It prints one
+//! line with the tracker, the pass, the number of changes and the new `meta.seq`, exit 0. Every refusal and failure is one `corpus sync: ` line
 //! on stderr and exit 2; a failed GitHub read leaves the corpus as it was, and a failed change
 //! leaves the changes before it applied, which a rerun does not apply again.
 
@@ -31,7 +35,8 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_domain::corpus::FactoryLogins;
 use mintswarm_domain::hosting::Host;
-use mintswarm_domain::project::TrackerRole;
+use mintswarm_domain::project::{Tracker, TrackerRole};
+use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::AppConfig;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
@@ -40,19 +45,23 @@ use super::Context;
 use crate::corpus::source::github::GitHubSource;
 use crate::corpus::source::{CorpusSource, EmptyCorpus, StoredView};
 use crate::corpus::store::{CorpusError, CorpusReader, CorpusWriter, SourceKind, stored_source};
+use crate::corpus::trackers::SyncedTracker;
 use crate::runner_dir;
 use crate::tool::project_setup::record_from;
 use crate::tool::tracker::{app_login, read_token};
 
 /// The usage line.
-pub const USAGE: &str =
-    "usage: mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild]";
+pub const USAGE: &str = "usage: mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild] [--full]";
+
+/// How old the last full pass may be before a sync makes another, in seconds.
+const FULL_PASS_TTL: u64 = 24 * 60 * 60;
 
 /// The arguments.
 struct Args {
     runner_dir: PathBuf,
     project_setup: PathBuf,
     rebuild: bool,
+    full: bool,
 }
 
 /// Runs `tool corpus sync` with the arguments after it.
@@ -87,7 +96,7 @@ fn chain(error: &dyn std::error::Error) -> String {
 
 /// The arguments, or the usage.
 fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, String> {
-    let (mut runner_dir, mut project_setup, mut rebuild) = (None, None, false);
+    let (mut runner_dir, mut project_setup, mut rebuild, mut full) = (None, None, false, false);
     let mut rest = argv.iter();
     while let Some(arg) = rest.next() {
         let slot = match arg.to_str() {
@@ -95,6 +104,10 @@ fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, String> {
             Some("--project-setup") => &mut project_setup,
             Some("--rebuild") if !rebuild => {
                 rebuild = true;
+                continue;
+            }
+            Some("--full") if !full => {
+                full = true;
                 continue;
             }
             _ => return Err(USAGE.to_owned()),
@@ -109,6 +122,7 @@ fn parse(argv: &[OsString], cwd: &Path) -> Result<Args, String> {
             runner_dir,
             project_setup,
             rebuild,
+            full,
         }),
         _ => Err(USAGE.to_owned()),
     }
@@ -140,6 +154,27 @@ fn check_dir(dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether a sync without `--full` makes a full pass at `now`: when `full_pass_at` is missing,
+/// unreadable or more than 24 hours before `now`, or when `stored`, the trackers `meta.trackers`
+/// holds, is not `synced` by key, locator (ASCII case-insensitively) and role.
+fn full_pass_due(
+    full_pass_at: Option<&str>,
+    now: u64,
+    stored: &[SyncedTracker],
+    synced: &[&Tracker],
+) -> bool {
+    let stale = full_pass_at
+        .and_then(parse_utc_seconds)
+        .is_none_or(|at| now.saturating_sub(at) > FULL_PASS_TTL);
+    let same = stored.len() == synced.len()
+        && stored.iter().zip(synced).all(|(stored, synced)| {
+            stored.tracker_key == synced.tracker_key
+                && stored.locator.eq_ignore_ascii_case(&synced.locator)
+                && stored.role == synced.role
+        });
+    stale || !same
 }
 
 /// The sync, returning the line to print.
@@ -200,9 +235,8 @@ fn sync(
         keeper: Some(Login(keeper)),
         bee: Some(Login(bee)),
     };
-    let mut source =
-        GitHubSource::new(context.api_base, token, tracker, record.settings(), factory)
-            .map_err(|error| chain(&error))?;
+    let source = GitHubSource::new(context.api_base, token, tracker, record.settings(), factory)
+        .map_err(|error| chain(&error))?;
     let github = source_kind.as_deref() == Some(SourceKind::GitHub.as_str());
     let view: Box<dyn StoredView> = if args.rebuild || !github {
         Box::new(EmptyCorpus)
@@ -215,6 +249,16 @@ fn sync(
             Err(error) => return Err(chain(&error)),
         }
     };
+    let full = args.full
+        || full_pass_due(
+            view.full_pass_at()
+                .map_err(|error| chain(&error))?
+                .as_deref(),
+            context.now,
+            &view.trackers().map_err(|error| chain(&error))?,
+            &[tracker],
+        );
+    let mut source = if full { source.full_pass() } else { source };
     let seq = view.seq().map_err(|error| chain(&error))?;
     let pass = source
         .changes(seq, view.as_ref())
@@ -239,13 +283,18 @@ fn sync(
             .map_err(|error| format!("change {}: {}", change.seq(), chain(&error)))?;
     }
     writer
-        .finish_pass(&pass.head.trackers, &pass.head.authors)
+        .finish_pass(
+            &pass.head.trackers,
+            &pass.head.authors,
+            pass.head.full_pass_at.as_deref(),
+        )
         .map_err(|error| chain(&error))?;
     let seq = writer.seq().map_err(|error| chain(&error))?;
     Ok(format!(
-        "synced {} ({}): {} changes, meta.seq {seq}",
+        "synced {} ({}) in a {} pass: {} changes, meta.seq {seq}",
         tracker.tracker_key,
         tracker.locator,
+        if full { "full" } else { "incremental" },
         pass.changes.len()
     ))
 }

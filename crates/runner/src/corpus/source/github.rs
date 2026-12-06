@@ -27,6 +27,17 @@
 //! change from its stored record. The changes go by item number, each item's `Item` change first,
 //! then its item document, then its comments by id, numbered from `meta.seq + 1`. The next
 //! cursor is the item listing's `Date`, never the local clock.
+//!
+//! A source made with [`GitHubSource::full_pass`] makes a full pass instead, design #848 §7.1.
+//! It lists in step 2 without `since`, whatever `meta.trackers` holds, so the listings hold every
+//! item and comment of the tracker; it skips steps 4 and 5, and drops every listed comment whose
+//! item the item listing lacks. Against [`StoredView::live_documents`] it then tombstones what is
+//! gone: every live document of an item the item listing lacks, its item document first, and
+//! every live comment document of a listed item that the comment listing lacks, each after that
+//! item's other changes. A stored child that is gone gets no `Item` change, and a listed item's
+//! parent is only what the pass read, never a stored edge. Every live document of a tracker other
+//! than this one, which is no longer synced, is tombstoned too, numbered after all of this
+//! tracker's changes. The head records the item listing's `Date` as `meta.full_pass_at`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -67,6 +78,8 @@ pub struct GitHubSource {
     name: String,
     settings: Location,
     factory: FactoryLogins,
+    /// Whether [`CorpusSource::changes`] makes a full pass.
+    full: bool,
 }
 
 impl GitHubSource {
@@ -89,7 +102,13 @@ impl GitHubSource {
             name: name.to_owned(),
             settings: settings.clone(),
             factory,
+            full: false,
         })
+    }
+
+    /// The same source, making a full pass rather than an incremental one.
+    pub fn full_pass(self) -> GitHubSource {
+        GitHubSource { full: true, ..self }
     }
 }
 
@@ -126,6 +145,9 @@ fn failed<E: std::error::Error + Send + Sync + 'static>(
     }
 }
 
+/// Values by item number.
+type ByItem<T> = BTreeMap<u64, Vec<T>>;
+
 /// What one pass read from GitHub.
 struct Reads {
     /// The items in play by number: the listed ones and those of listed comments.
@@ -156,14 +178,18 @@ impl GitHubSource {
         )
         .map_err(|error| SourceError::Unusable(error.to_string()))?;
         let key = &self.tracker.tracker_key;
-        let since = stored
-            .trackers()?
-            .into_iter()
-            .find(|synced| {
-                synced.tracker_key == *key
-                    && synced.locator.eq_ignore_ascii_case(&self.tracker.locator)
-            })
-            .and_then(|synced| synced.since);
+        let since = if self.full {
+            None
+        } else {
+            stored
+                .trackers()?
+                .into_iter()
+                .find(|synced| {
+                    synced.tracker_key == *key
+                        && synced.locator.eq_ignore_ascii_case(&self.tracker.locator)
+                })
+                .and_then(|synced| synced.since)
+        };
         let read = self.read_items(&reads, since, stored).await?;
         let now = parse_utc_seconds(&read.date)
             .ok_or_else(|| SourceError::Unusable(format!("unreadable Date {}", read.date)))?;
@@ -180,9 +206,9 @@ impl GitHubSource {
                     .then_some(RepoRole::Write),
             })
         };
-        let planned = self.compare(&read, stored, &trusted)?;
+        let (planned, dropped) = self.compare(&read, stored, &trusted)?;
         let changes = (seq + 1..)
-            .zip(planned.into_values().flatten())
+            .zip(planned.into_values().flatten().chain(dropped))
             .map(|(seq, planned)| planned.numbered(seq))
             .collect();
         Ok(Pass {
@@ -196,6 +222,7 @@ impl GitHubSource {
                     since: Some(read.date.clone()),
                 }],
                 authors: authors.into_iter().map(|row| (key.clone(), row)).collect(),
+                full_pass_at: self.full.then(|| read.date.clone()),
             },
         })
     }
@@ -231,7 +258,8 @@ impl GitHubSource {
     }
 
     /// Steps 2 to 5 of the pass: the listings, the edges, the items of orphan comments and the
-    /// comments of retitled items.
+    /// comments of retitled items. A full pass skips steps 4 and 5 and drops every comment whose
+    /// item the listing lacks.
     async fn read_items(
         &self,
         reads: &GitHubReads,
@@ -293,6 +321,19 @@ impl GitHubSource {
             .copied()
             .filter(|number| !items.contains_key(number))
             .collect();
+        if self.full {
+            for number in orphans {
+                comments.remove(&number);
+            }
+            return Ok(Reads {
+                items,
+                comments,
+                own_parent,
+                subs,
+                blocked,
+                date: listed.date,
+            });
+        }
         for number in orphans {
             match reads
                 .read_corpus_item(token, IssueNumber(number), since.clone().map(Cursor))
@@ -453,14 +494,17 @@ impl GitHubSource {
         Ok((trust, rows))
     }
 
-    /// The changes the pass's reads make against `stored`, by item number, not yet numbered.
+    /// The changes the pass's reads make against `stored`, not yet numbered: those of this
+    /// tracker by item number, then, in a full pass, the tombstones of the trackers no longer
+    /// synced.
     fn compare(
         &self,
         read: &Reads,
         stored: &dyn StoredView,
         trusted: &dyn Fn(&Login) -> bool,
-    ) -> Result<BTreeMap<u64, Vec<Planned>>, SourceError> {
+    ) -> Result<(ByItem<Planned>, Vec<Planned>), SourceError> {
         let key = &self.tracker.tracker_key;
+        let (gone, dropped) = self.gone(read, stored)?;
         let listed_by: BTreeMap<u64, u64> = read
             .subs
             .iter()
@@ -472,6 +516,9 @@ impl GitHubSource {
             }
             if let Some(&own) = read.own_parent.get(&number) {
                 return own;
+            }
+            if self.full {
+                return None;
             }
             stored_parent.filter(|parent| !read.subs.contains_key(parent))
         };
@@ -570,7 +617,7 @@ impl GitHubSource {
             );
         }
         for number in others {
-            if read.items.contains_key(&number) {
+            if read.items.contains_key(&number) || gone.contains_key(&number) {
                 continue;
             }
             let Some(stored_item) = stored.item(key, &IssueNumber(number))? else {
@@ -596,7 +643,48 @@ impl GitHubSource {
                     .push(Planned::Item(ItemRecord { edges, ..old }));
             }
         }
-        Ok(planned)
+        for (number, tombstones) in gone {
+            planned
+                .entry(number)
+                .or_default()
+                .extend(tombstones.into_iter().map(Planned::Tombstone));
+        }
+        Ok((planned, dropped))
+    }
+
+    /// In a full pass, the live documents the listings no longer return, by item number: every
+    /// one of an item the item listing lacks, and each comment of a listed item that the comment
+    /// listing lacks; and every live document of another tracker, which is no longer synced, in
+    /// [`StoredView::live_documents`] order. An incremental pass finds nothing gone.
+    fn gone(
+        &self,
+        read: &Reads,
+        stored: &dyn StoredView,
+    ) -> Result<(ByItem<DocumentKey>, Vec<Planned>), SourceError> {
+        let (mut gone, mut dropped): (ByItem<DocumentKey>, Vec<Planned>) =
+            (BTreeMap::new(), Vec::new());
+        if !self.full {
+            return Ok((gone, dropped));
+        }
+        for document in stored.live_documents()? {
+            if document.tracker_key != self.tracker.tracker_key {
+                dropped.push(Planned::Tombstone(document));
+                continue;
+            }
+            let number = document.number.0;
+            let listed = read.items.contains_key(&number);
+            let unlisted_comment = match document.part {
+                Part::Comment(id) => read
+                    .comments
+                    .get(&number)
+                    .is_none_or(|comments| !comments.contains_key(&id)),
+                _ => false,
+            };
+            if !listed || unlisted_comment {
+                gone.entry(number).or_default().push(document);
+            }
+        }
+        Ok((gone, dropped))
     }
 
     /// The domain facts of `item`.
