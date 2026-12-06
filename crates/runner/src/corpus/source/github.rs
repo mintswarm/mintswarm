@@ -1185,6 +1185,8 @@ mod tests {
         )));
     }
 
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
     const CONFIG: &str = "tracker:
   kinds:
     source: issue_types
@@ -1222,8 +1224,7 @@ pipeline:
         let date = "Mon, 01 Jan 2001 00:00:00 GMT";
         github.reply(
             200,
-            json!({ "name": "main", "commit": { "sha": "0123456789abcdef0123456789abcdef01234567" } })
-                .to_string(),
+            json!({ "name": "main", "commit": { "sha": HEAD } }).to_string(),
         );
         github.reply(
             200,
