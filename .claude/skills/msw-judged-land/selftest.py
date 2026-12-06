@@ -1430,6 +1430,51 @@ def test_file_children(tmp: Path):
     check("file-children a call failing partway still records the links made, then exits 1",
           done.returncode == 1 and got == ["github.com/example/repo#11"],
           f"exit {done.returncode}, calls {got}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    # An existing child: not filed and no sub-issue, its number mapped, its links made on it.
+    children = [
+        {"key": "a", "kind": "implementation", "title": "A", "components": ["agents"]},
+        {
+            "key": "x",
+            "kind": "implementation",
+            "title": "X",
+            "components": ["agents"],
+            "existing": 40,
+            "depends_on": ["a"],
+            "external_waits": [7],
+        },
+        {"key": "b", "kind": "implementation", "title": "B", "components": ["agents"], "depends_on": ["x"]},
+    ]
+    frontmatter = {"status": "complete", "artefact": "decomposition", "reason": "", "children": children}
+    (stub / "frontmatter.json").write_text(json.dumps(frontmatter) + "\n")
+    head = "".join(f"  - {json.dumps(child)}\n" for child in children)
+    text = '---\nstatus: complete\nartefact: decomposition\nreason: ""\nchildren:\n' + head + "---\n# Decomposition\n\n"
+    text += "## Children\n\n" + "".join(f"### {child['key']}\n\n{section}" for child in children) + "## Coverage\n"
+    decomposition = write(tmp, "existing.md", text)
+    for name in ("bot-gh.count", "bot-gh.created"):
+        (github / name).unlink(missing_ok=True)
+    mapfile = tmp / "existing-map.json"
+    mapfile.unlink(missing_ok=True)
+    (stub / "facts.jsonl").write_text("")
+    env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
+               MSW_TOKEN="stub-token", **real)  # fmt: skip
+    done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
+                          capture_output=True, text=True, env=env)  # fmt: skip
+    calls = [json.loads(line) for line in (stub / "facts.jsonl").read_text().splitlines()]
+    got = [(c["argv"][4], json.loads(c["argv"][8])["attributes"]["mintswarm.link.kind"],
+            json.loads(c["argv"][8])["attributes"]["mintswarm.link.target"]) for c in calls]  # fmt: skip
+    want = [
+        ("1", "sub_issue", "github.com/example/repo#11"),
+        ("1", "sub_issue", "github.com/example/repo#12"),
+        ("40", "blocked_by", "github.com/example/repo#11"),
+        ("40", "blocked_by", "github.com/example/repo#7"),
+        ("12", "blocked_by", "github.com/example/repo#40"),
+    ]
+    created = (github / "bot-gh.created").read_text()
+    numbers = json.loads(mapfile.read_text()) if mapfile.exists() else None
+    ok = done.returncode == 0 and got == want and numbers == {"a": "11", "x": "40", "b": "12"}
+    ok = ok and created.count("repos/{owner}/{repo}/issues -f") == 2 and "key `x`" not in created
+    check("file-children an existing child is not filed and takes its blocked-by links on its issue", ok,
+          f"exit {done.returncode}, map {numbers}, calls {got}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def real_append(journal: Path, fact: dict):

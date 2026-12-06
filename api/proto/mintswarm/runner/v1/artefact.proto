@@ -35,6 +35,13 @@ extend google.protobuf.EnumValueOptions {
   bool artefact_without_frontmatter = 50102;
 }
 
+extend google.protobuf.FieldOptions {
+  // Set on a `uint32` or `fixed32` field, singular or repeated, whose values
+  // are positive: `crates/proto/src/schema.rs` gives it `minimum: 1`, and
+  // generation fails when it is set on a field of any other kind.
+  bool positive = 50110;
+}
+
 // The closed set of documents the pipeline writes for a work item.
 //
 // This enum is the one source of the kinds: `crates/domain/build.rs`
@@ -115,6 +122,10 @@ message DecompositionChild {
   // The numbers of the existing issues in the same repository the child is
   // blocked by: its external waits.
   repeated uint32 external_waits = 6;
+  // The number of the existing issue in the same repository that the child
+  // is. The child filing step files no issue for it and writes its blocked-by
+  // links on that issue.
+  optional uint32 existing = 7 [(positive) = true];
 }
 
 // The data keys of a decomposition's frontmatter.

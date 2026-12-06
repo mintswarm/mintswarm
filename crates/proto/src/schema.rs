@@ -10,8 +10,9 @@
 //! writes only a small keyword subset: `type`, `enum`, `properties`,
 //! `additionalProperties` (always `false`), `items`, `minimum` and `maximum`,
 //! and in the [`Naming::Serde`] mode also `required` and `pattern`. A
-//! `uint32` or `fixed32` is an integer from 0 to `u32::MAX`, and enums list
-//! their value names without the zero value. Field kinds the subset cannot
+//! `uint32` or `fixed32` is an integer from 0 to `u32::MAX`, or from 1 when
+//! the field is marked with the [`POSITIVE`] option, and enums list their
+//! value names without the zero value. Field kinds the subset cannot
 //! say exactly, such as maps, real oneofs, well-known types, signed and 64-bit
 //! integers, floats and bytes, enums with negative values, and recursive
 //! messages are refused with an [`Error`], so a proto change that needs more
@@ -70,6 +71,10 @@ const ARTEFACT_DATA: &str = "mintswarm.runner.v1.artefact_data";
 /// The full name of the option marking a kind without frontmatter.
 const WITHOUT_FRONTMATTER: &str = "mintswarm.runner.v1.artefact_without_frontmatter";
 
+/// The full name of the option marking a `uint32` or `fixed32` field whose
+/// values are positive.
+const POSITIVE: &str = "mintswarm.runner.v1.positive";
+
 /// The package of the well-known types, which the subset cannot describe.
 const WELL_KNOWN_PACKAGE: &str = "google.protobuf";
 
@@ -124,6 +129,12 @@ pub enum Error {
         /// The kind's value name.
         kind: String,
     },
+    /// A field that is not a `uint32` or `fixed32` carries the [`POSITIVE`]
+    /// option.
+    PositiveKind {
+        /// The field's full name.
+        field: String,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -158,6 +169,10 @@ impl std::fmt::Display for Error {
             Self::ConflictingOptions { kind } => write!(
                 f,
                 "{kind} sets both artefact_data and artefact_without_frontmatter"
+            ),
+            Self::PositiveKind { field } => write!(
+                f,
+                "{field} is marked positive but is not a uint32 or fixed32"
             ),
         }
     }
@@ -449,6 +464,16 @@ fn nullable(field: &FieldDescriptor) -> bool {
             .is_some_and(|oneof| oneof.is_synthetic())
 }
 
+/// Whether `field` carries the [`POSITIVE`] option set to true. A pool that
+/// does not define the option has no positive fields.
+fn positive(field: &FieldDescriptor) -> bool {
+    let Some(option) = field.parent_pool().get_extension_by_name(POSITIVE) else {
+        return false;
+    };
+    let options = field.options();
+    options.has_extension(&option) && options.get_extension(&option).as_bool() == Some(true)
+}
+
 /// The schema of `field`'s value in `naming`.
 fn field_schema(
     field: &FieldDescriptor,
@@ -467,6 +492,12 @@ fn field_schema(
         .is_some_and(|oneof| !oneof.is_synthetic())
     {
         return Err(unsupported("oneof"));
+    }
+    let positive = positive(field);
+    if positive && !matches!(field.kind(), Kind::Uint32 | Kind::Fixed32) {
+        return Err(Error::PositiveKind {
+            field: field.full_name().to_owned(),
+        });
     }
     let single = match field.kind() {
         Kind::String => match naming {
@@ -496,7 +527,8 @@ fn field_schema(
         }
         Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => return Err(unsupported("int32")),
         Kind::Uint32 | Kind::Fixed32 => {
-            json!({ "type": "integer", "minimum": 0, "maximum": u32::MAX })
+            let minimum = u32::from(positive);
+            json!({ "type": "integer", "minimum": minimum, "maximum": u32::MAX })
         }
         Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => return Err(unsupported("int64")),
         Kind::Uint64 | Kind::Fixed64 => return Err(unsupported("uint64")),
