@@ -1,5 +1,5 @@
 //! The typed sections of a tracker mapping, `mappings/<mapping-name>.yaml`: [`TrackerMapping`]
-//! reads a [`MappingDocument`]'s state, short title, verdicts and fields.
+//! reads a [`MappingDocument`]'s kinds, state, short title, verdicts and fields.
 //!
 //! The state takes either form a mapping may hold, and both give one [`StateSettings`]. The flat
 //! form's `options` stay as written. The section form, `states` and `extra` beside the location
@@ -10,16 +10,18 @@
 use mintswarm_domain::field::{FieldMap, FieldSource};
 use mintswarm_domain::projection::LifecycleState;
 use mintswarm_domain::role::Role;
+use mintswarm_domain::tracker::Kinds;
 use serde_json::Value;
 
 use crate::documents::MappingDocument;
-use crate::schema::{check_location, field_spec, known, mapping};
+use crate::schema::{check_kinds, check_location, field_spec, known, mapping};
 use crate::state::{check_options, check_state_section};
 use crate::{Error, Path, StateOption, StateSettings};
 
 /// A tracker mapping's sections, typed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackerMapping {
+    kinds: Option<Kinds>,
     state: Option<StateSettings>,
     short_title: Option<FieldSource>,
     plan_verdict: Option<FieldSource>,
@@ -42,6 +44,11 @@ impl TrackerMapping {
                 .transpose()
         };
         Ok(TrackerMapping {
+            kinds: document
+                .kinds
+                .as_ref()
+                .map(|block| check_kinds(block, &root.key("kinds")))
+                .transpose()?,
             state: document
                 .state
                 .as_ref()
@@ -52,6 +59,11 @@ impl TrackerMapping {
             decomp_verdict: location(&document.decomp_verdict, "decomp_verdict")?,
             fields: document.fields.clone(),
         })
+    }
+
+    /// How an issue's kind is read, from `kinds`, `None` when the mapping has none.
+    pub fn kinds(&self) -> Option<&Kinds> {
+        self.kinds.as_ref()
     }
 
     /// `state`, in either form, `None` when the mapping has none.
@@ -128,4 +140,57 @@ fn state(block: &Value, path: &Path) -> Result<StateSettings, Error> {
         status: status.ok_or_else(|| Error::schema(&path.key("status"), "is missing"))?,
         options,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use mintswarm_domain::tracker::{IssueType, KindSource};
+    use serde_json::json;
+
+    use super::{MappingDocument, TrackerMapping};
+
+    fn typed(kinds: Option<serde_json::Value>) -> Result<TrackerMapping, crate::Error> {
+        TrackerMapping::from_document(&MappingDocument {
+            kinds,
+            ..MappingDocument::default()
+        })
+    }
+
+    #[test]
+    fn issue_type_kinds_are_typed() {
+        let mapping = typed(Some(json!({
+            "plan": { "issue_type": "Epic" },
+            "design": { "issue_type": "Blueprint" },
+        })))
+        .expect("the mapping is typed");
+        let kinds = mapping.kinds().expect("kinds");
+        assert_eq!(kinds.source(), KindSource::IssueTypes);
+        assert_eq!(kinds.name_of(IssueType::Plan), Some("Epic"));
+        assert_eq!(kinds.name_of(IssueType::Design), Some("Blueprint"));
+        assert_eq!(kinds.name_of(IssueType::Implementation), None);
+    }
+
+    #[test]
+    fn label_kinds_are_typed() {
+        let mapping = typed(Some(json!({
+            "source": "labels",
+            "plan": { "label": "kind:plan" },
+        })))
+        .expect("the mapping is typed");
+        let kinds = mapping.kinds().expect("kinds");
+        assert_eq!(kinds.source(), KindSource::Labels);
+        assert_eq!(kinds.name_of(IssueType::Plan), Some("kind:plan"));
+    }
+
+    #[test]
+    fn a_mapping_without_kinds_has_none() {
+        assert_eq!(typed(None).expect("the mapping is typed").kinds(), None);
+    }
+
+    #[test]
+    fn a_malformed_kinds_block_is_refused_at_its_path() {
+        let error = typed(Some(json!({ "plan": { "label": "Plan" } })))
+            .expect_err("issue-types mode takes no label");
+        assert_eq!(error.path(), "kinds.plan.label", "{error}");
+    }
 }
