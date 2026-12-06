@@ -387,6 +387,33 @@ async fn two_rounds_in_a_row_with_nothing_staged_each_run_every_step() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_copied_round_after_a_transcript_round_publishes_its_own_bytes() {
+    // Round 1 is saved from a transcript, with its record; round 2 is copied as given, which
+    // removes round 1's record, so round 2 publishes its own bytes by kind.
+    let job = pushed("true");
+    job.write(SAVED, &transcript(&document(1)));
+    let responder = Responder::start().await;
+    script_from_artefact(&responder, 1);
+    let ran = job.address(&responder.base, 1, &[]).await;
+    assert_exit(&ran, 0);
+    assert!(job.path(OUT_RECORD).is_file());
+
+    job.write(SAVED, &document(2));
+    script_from_artefact(&responder, 2);
+    let ran = job.address(&responder.base, 2, &[]).await;
+    assert_exit(&ran, 0);
+    assert_eq!(ran.steps(), DOCUMENTED);
+    assert_eq!(job.read(OUT_ADDRESS), document(2));
+    assert!(!job.path(OUT_RECORD).exists());
+    let requests = responder.requests();
+    let mut both = requests_from_artefact(1);
+    both.extend(requests_from_artefact(2));
+    assert_eq!(methods_and_paths(&requests), both);
+    assert_eq!(body(&requests[9])["name"], address_name(2));
+    assert_eq!(body(&requests[9])["body"], document(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_round_that_stops_early_sets_no_state() {
     let job = pushed("true");
     let responder = Responder::start().await;
