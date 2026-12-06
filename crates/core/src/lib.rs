@@ -3,7 +3,8 @@
 //! [`projects`] routes a repository to the project that names it and reconciles the projects of
 //! `mintswarm.yaml` into the database.
 //! [`keeper_client`] is the keeper's client for the tools that act as the keeper: comments posted
-//! once, and files read at a commit through the tracker. [`github_status`] stores the GitHub
+//! once, and files read at a commit through the tracker. [`reclassify`] re-types a split
+//! implementation issue as a plan, and checks a parent's type, as the keeper. [`github_status`] stores the GitHub
 //! component states the status poll reads, and the outages it finds. [`job_log`] is the job log:
 //! the append-only log of job events, sequenced across the whole log, deduplicated on the
 //! runner's outbox position, notified on `msw_job_log` and folded into summaries after 90 days.
@@ -31,6 +32,7 @@ pub mod pins;
 pub mod plane;
 pub mod projects;
 pub mod queue;
+pub mod reclassify;
 pub mod registry;
 pub mod runner_link;
 pub mod state_sync;
