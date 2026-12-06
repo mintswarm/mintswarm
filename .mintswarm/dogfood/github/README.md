@@ -346,10 +346,10 @@ For each record it copies the one document the record lists, checked against the
 
    `<components>` is the issue's components, comma-separated in the issue's order with no spaces, for example `feat(domain,agents): …`.
 
-   `<file>` is the PR description followed by the `## Verification` section the saved handoff's frontmatter renders to. When the implement stage's reply is still a transcript, the session saves it first, with the job worktree as the working directory, and renders from that saved handoff:
+   `<file>` is the PR description followed by the `## Verification` section the saved handoff's frontmatter renders to. When the implement stage's reply is still a transcript, the session saves it first, with the job worktree as the working directory, N being the implement round that produced the reply, the same N ship takes as `--round`, and renders from that saved handoff:
 
    ```
-   bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh save-output --round 1 <transcript> .mintswarm/job/outputs/handoff.md
+   bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh save-output --round N <transcript> .mintswarm/job/outputs/handoff.md
    bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render .mintswarm/job/outputs/handoff.md --key verification >><file>
    ```
 
