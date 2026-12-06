@@ -59,6 +59,16 @@ pub struct ItemRecord {
     pub edges: Vec<Edge>,
 }
 
+/// A comment document's author and creation time, as `documents.author` and
+/// `documents.created_at` hold them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentMeta {
+    /// The author's login.
+    pub author: String,
+    /// When the comment was created, as the tracker gives it.
+    pub created_at: String,
+}
+
 /// One change to the corpus, with its sequence number.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -69,6 +79,8 @@ pub enum Change {
         seq: i64,
         /// The document.
         document: Document,
+        /// A comment document's author and time; `None` for any other document.
+        comment: Option<CommentMeta>,
     },
     /// A deleted document: its chunks go, and its row, and for the item's own document the
     /// item's row, stay marked deleted.
@@ -158,7 +170,11 @@ pub(crate) fn apply_in(tx: &Transaction<'_>, change: &Change) -> Result<Applied,
     tx.execute("UPDATE meta SET seq = ?1 WHERE id = 1", [seq])
         .map_err(sql("cannot advance the corpus sequence number"))?;
     match change {
-        Change::Upsert { seq, document } => upsert(tx, *seq, document),
+        Change::Upsert {
+            seq,
+            document,
+            comment,
+        } => upsert(tx, *seq, document, comment.as_ref()),
         Change::Tombstone { seq, key } => tombstone(tx, *seq, key),
         Change::Item { seq, item } => item_change(tx, *seq, item),
     }
@@ -206,8 +222,14 @@ fn delete_chunks(tx: &Transaction<'_>, key: &DocumentKey) -> Result<Vec<i64>, Co
     Ok(removed)
 }
 
-/// Replace the chunks of `document` and record it as live at `seq`.
-fn upsert(tx: &Transaction<'_>, seq: i64, document: &Document) -> Result<Applied, CorpusError> {
+/// Replace the chunks of `document` and record it as live at `seq`, with `comment`'s author and
+/// time, NULL when `None`.
+fn upsert(
+    tx: &Transaction<'_>,
+    seq: i64,
+    document: &Document,
+    comment: Option<&CommentMeta>,
+) -> Result<Applied, CorpusError> {
     let key = &document.key;
     let removed = delete_chunks(tx, key)?;
     let part = key.part.to_string();
@@ -244,16 +266,20 @@ fn upsert(tx: &Transaction<'_>, seq: i64, document: &Document) -> Result<Applied
         }
     }
     tx.execute(
-        "INSERT INTO documents (tracker_key, number, part, text_sha256, seq, deleted) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 0) \
+        "INSERT INTO documents \
+         (tracker_key, number, part, text_sha256, seq, deleted, author, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7) \
          ON CONFLICT (tracker_key, number, part) DO UPDATE SET \
-         text_sha256 = excluded.text_sha256, seq = excluded.seq, deleted = 0",
+         text_sha256 = excluded.text_sha256, seq = excluded.seq, deleted = 0, \
+         author = excluded.author, created_at = excluded.created_at",
         (
             key.tracker_key.as_str(),
             int(&key.number)?,
             part.as_str(),
             sha256_hex(&document.text),
             seq,
+            comment.map(|meta| meta.author.as_str()),
+            comment.map(|meta| meta.created_at.as_str()),
         ),
     )
     .map_err(sql("cannot write a document"))?;

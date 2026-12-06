@@ -1,13 +1,60 @@
-//! The frames between the `msw-vcs` client and the per-attempt server, over the tool directory's
-//! Unix socket: one request, then one reply, on each connection.
+//! The frames between the read tools' clients, `msw-vcs` and `msw-tracker`, and the per-attempt
+//! server, over the tool directory's Unix socket: one request, then one reply, on each
+//! connection.
 //!
-//! A request is the argument count, then each argument as its length and its bytes. A reply is
-//! the exit code as one byte, then stdout and stderr, each as its length and its bytes. Counts
-//! and lengths are big-endian: `u32` in a request, `u64` in a reply.
+//! A request is the element count, then each element as its length and its bytes: the first
+//! element is the tool's name, the rest are its arguments. A reply is the exit code as one byte,
+//! then stdout and stderr, each as its length and its bytes. Counts and lengths are big-endian:
+//! `u32` in a request, `u64` in a reply.
+//!
+//! [`client_main`] is the whole of each client binary: it finds the socket next to its own
+//! executable, sends its arguments as given, writes the reply's stdout and stderr and exits with
+//! its code. It reads no environment variable.
 
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::process::ExitCode;
+
+use super::SOCKET;
+
+/// A read tool the server answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tool {
+    /// `msw-vcs`.
+    Vcs,
+    /// `msw-tracker`.
+    Tracker,
+}
+
+impl Tool {
+    /// Every tool, in the order of [`super::CLIENTS`].
+    pub const ALL: [Tool; 2] = [Tool::Vcs, Tool::Tracker];
+
+    /// The tool's name: its client's file name and the first element of its requests.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Tool::Vcs => "msw-vcs",
+            Tool::Tracker => "msw-tracker",
+        }
+    }
+
+    /// The tool named `name`.
+    pub fn named(name: &[u8]) -> Option<Tool> {
+        Tool::ALL
+            .into_iter()
+            .find(|tool| tool.name().as_bytes() == name)
+    }
+
+    /// The stderr line of a client that cannot reach the server.
+    fn unreachable(self) -> &'static [u8] {
+        match self {
+            Tool::Vcs => b"msw-vcs: vcs failure\n",
+            Tool::Tracker => b"msw-tracker: unexpected failure\n",
+        }
+    }
+}
 
 /// The largest request the server reads, its count and lengths included.
 pub const MAX_REQUEST: usize = 1 << 20;
@@ -27,20 +74,22 @@ fn too_large() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "the request is too large")
 }
 
-/// The size of the request frame of `argv`.
-fn request_size(argv: &[Vec<u8>]) -> usize {
-    4 + argv.iter().map(|arg| 4 + arg.len()).sum::<usize>()
+/// The size of the request frame of `tool` and `argv`.
+fn request_size(tool: Tool, argv: &[Vec<u8>]) -> usize {
+    4 + 4 + tool.name().len() + argv.iter().map(|arg| 4 + arg.len()).sum::<usize>()
 }
 
-/// Write the request frame of `argv`; a frame over [`MAX_REQUEST`] is refused unwritten.
-pub fn write_request(to: &mut impl Write, argv: &[Vec<u8>]) -> io::Result<()> {
-    if request_size(argv) > MAX_REQUEST {
+/// Write the request frame of `tool` and `argv`; a frame over [`MAX_REQUEST`] is refused
+/// unwritten.
+pub fn write_request(to: &mut impl Write, tool: Tool, argv: &[Vec<u8>]) -> io::Result<()> {
+    if request_size(tool, argv) > MAX_REQUEST {
         return Err(too_large());
     }
     let length = |n: usize| u32::try_from(n).map_err(|_| too_large());
-    let mut frame = Vec::with_capacity(request_size(argv));
-    frame.extend(length(argv.len())?.to_be_bytes());
-    for arg in argv {
+    let mut frame = Vec::with_capacity(request_size(tool, argv));
+    frame.extend(length(argv.len() + 1)?.to_be_bytes());
+    let name = tool.name().as_bytes();
+    for arg in std::iter::once(name).chain(argv.iter().map(Vec::as_slice)) {
         frame.extend(length(arg.len())?.to_be_bytes());
         frame.extend_from_slice(arg);
     }
@@ -48,8 +97,9 @@ pub fn write_request(to: &mut impl Write, argv: &[Vec<u8>]) -> io::Result<()> {
     to.flush()
 }
 
-/// Read a request frame; a truncated frame or one over [`MAX_REQUEST`] is an error.
-pub fn read_request(from: &mut impl Read) -> io::Result<Vec<Vec<u8>>> {
+/// Read a request frame, its tool and arguments; a truncated frame, one over [`MAX_REQUEST`],
+/// an empty one or one whose first element names no tool is an error.
+pub fn read_request(from: &mut impl Read) -> io::Result<(Tool, Vec<Vec<u8>>)> {
     let mut size = 4;
     let count = read_u32(from)?;
     let mut argv = Vec::new();
@@ -63,7 +113,20 @@ pub fn read_request(from: &mut impl Read) -> io::Result<Vec<Vec<u8>>> {
         from.read_exact(&mut arg)?;
         argv.push(arg);
     }
-    Ok(argv)
+    if argv.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the request names no tool",
+        ));
+    }
+    let name = argv.remove(0);
+    let tool = Tool::named(&name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the request names an unknown tool",
+        )
+    })?;
+    Ok((tool, argv))
 }
 
 fn read_u32(from: &mut impl Read) -> io::Result<usize> {
@@ -107,12 +170,40 @@ pub fn read_reply(from: &mut impl Read) -> io::Result<Reply> {
     })
 }
 
-/// Call the server at `socket` with `argv` and return its reply.
-pub fn call(socket: &Path, argv: &[Vec<u8>]) -> io::Result<Reply> {
+/// Call the server at `socket` with `tool` and `argv` and return its reply.
+pub fn call(socket: &Path, tool: Tool, argv: &[Vec<u8>]) -> io::Result<Reply> {
     let mut stream = UnixStream::connect(socket)?;
-    write_request(&mut stream, argv)?;
+    write_request(&mut stream, tool, argv)?;
     stream.shutdown(std::net::Shutdown::Write)?;
     read_reply(&mut stream)
+}
+
+/// The client of `tool`: call the server at the socket next to the running executable with the
+/// process's arguments, write the reply's stdout and stderr and exit with its code. A failure to
+/// reach the server is exit 5 with the tool's failure line, and a failed write exit 1.
+pub fn client_main(tool: Tool) -> ExitCode {
+    let argv: Vec<Vec<u8>> = std::env::args_os()
+        .skip(1)
+        .map(OsStringExt::into_vec)
+        .collect();
+    let reply = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(SOCKET)))
+        .and_then(|socket| call(&socket, tool, &argv).ok())
+        .unwrap_or_else(|| Reply {
+            exit: 5,
+            stdout: Vec::new(),
+            stderr: tool.unreachable().to_vec(),
+        });
+    let written = io::stdout()
+        .lock()
+        .write_all(&reply.stdout)
+        .and_then(|()| io::stdout().lock().flush())
+        .and_then(|()| io::stderr().lock().write_all(&reply.stderr));
+    match written {
+        Ok(()) => ExitCode::from(reply.exit),
+        Err(_) => ExitCode::from(1),
+    }
 }
 
 #[cfg(test)]
@@ -122,9 +213,20 @@ mod tests {
     #[test]
     fn frames_round_trip_any_bytes() {
         let argv = vec![b"show".to_vec(), vec![0, 0xff, b'\n', b'"'], Vec::new()];
+        for tool in Tool::ALL {
+            let mut frame = Vec::new();
+            write_request(&mut frame, tool, &argv).unwrap();
+            assert_eq!(
+                read_request(&mut frame.as_slice()).unwrap(),
+                (tool, argv.clone())
+            );
+        }
         let mut frame = Vec::new();
-        write_request(&mut frame, &argv).unwrap();
-        assert_eq!(read_request(&mut frame.as_slice()).unwrap(), argv);
+        write_request(&mut frame, Tool::Tracker, &[]).unwrap();
+        assert_eq!(
+            read_request(&mut frame.as_slice()).unwrap(),
+            (Tool::Tracker, Vec::new())
+        );
 
         let reply = Reply {
             exit: 3,
@@ -139,7 +241,7 @@ mod tests {
     #[test]
     fn truncated_and_oversized_frames_are_errors() {
         let mut frame = Vec::new();
-        write_request(&mut frame, &[b"log".to_vec()]).unwrap();
+        write_request(&mut frame, Tool::Vcs, &[b"log".to_vec()]).unwrap();
         for end in 0..frame.len() {
             assert!(read_request(&mut &frame[..end]).is_err(), "cut at {end}");
         }
@@ -150,9 +252,21 @@ mod tests {
         }
 
         let huge = vec![vec![b'a'; MAX_REQUEST]];
-        assert!(write_request(&mut Vec::new(), &huge).is_err());
+        assert!(write_request(&mut Vec::new(), Tool::Vcs, &huge).is_err());
         let mut frame = 1u32.to_be_bytes().to_vec();
         frame.extend(u32::try_from(MAX_REQUEST).unwrap().to_be_bytes());
+        let error = read_request(&mut frame.as_slice()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn an_empty_frame_or_an_unknown_tool_is_an_error() {
+        let empty = 0u32.to_be_bytes();
+        let error = read_request(&mut empty.as_slice()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let mut frame = 1u32.to_be_bytes().to_vec();
+        frame.extend(3u32.to_be_bytes());
+        frame.extend(b"git");
         let error = read_request(&mut frame.as_slice()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }

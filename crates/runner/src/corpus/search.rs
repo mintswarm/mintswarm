@@ -2,8 +2,9 @@
 //! fused by reciprocal rank fusion.
 //!
 //! Each chunk scores `1/(RRF_K + rank)` in each list it appears in, ranks counted from 1, and
-//! the sum over the two lists. An item scores the best of its chunks. Items are ordered by score,
-//! highest first, then by tracker key and number.
+//! the sum over the two lists. An item scores the best of its chunks, and keeps that chunk's id
+//! (the lowest id among equal scores) for its snippet. Items are ordered by score, highest first,
+//! then by tracker key and number.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -34,6 +35,9 @@ pub struct SearchHit {
     pub number: IssueNumber,
     /// The item's fused score, the best of its chunks': higher is a better match.
     pub score: f64,
+    /// The item's best chunk, the one whose score is the item's; of chunks with equal scores, the
+    /// lowest id.
+    pub chunk_id: i64,
 }
 
 /// Search the corpus for `query` under `filters`, at most `limit` items, [`DEFAULT_LIMIT`] when
@@ -100,19 +104,22 @@ pub(crate) fn fuse(
                 .2 += contribution;
         }
     }
-    let mut items: HashMap<(&TrackerKey, &IssueNumber), f64> = HashMap::new();
-    for (tracker_key, number, score) in chunks.into_values() {
-        let best = items.entry((tracker_key, number)).or_insert(score);
-        if score > *best {
-            *best = score;
+    let mut items: HashMap<(&TrackerKey, &IssueNumber), (f64, i64)> = HashMap::new();
+    for (chunk_id, (tracker_key, number, score)) in chunks {
+        let best = items
+            .entry((tracker_key, number))
+            .or_insert((score, chunk_id));
+        if score > best.0 || (score == best.0 && chunk_id < best.1) {
+            *best = (score, chunk_id);
         }
     }
     let mut hits: Vec<SearchHit> = items
         .into_iter()
-        .map(|((tracker_key, number), score)| SearchHit {
+        .map(|((tracker_key, number), (score, chunk_id))| SearchHit {
             tracker_key: tracker_key.clone(),
             number: number.clone(),
             score,
+            chunk_id,
         })
         .collect();
     hits.sort_by(order);
@@ -201,6 +208,25 @@ mod tests {
         );
         assert_eq!(numbers(&hits), [("a".into(), 1), ("a".into(), 2)]);
         assert_eq!(hits[0].score, rrf(3) + rrf(1));
+        assert_eq!(hits[1].score, rrf(2));
+    }
+
+    #[test]
+    fn the_best_chunk_is_kept() {
+        let hits = fuse(
+            &[
+                lexical_hit(4, "a", 1),
+                lexical_hit(2, "a", 2),
+                lexical_hit(3, "a", 1),
+            ],
+            &[semantic_hit(3, "a", 1), semantic_hit(7, "a", 2)],
+            None,
+        );
+        assert_eq!(numbers(&hits), [("a".into(), 1), ("a".into(), 2)]);
+        // chunk 3 is in both lists, so it beats chunk 4
+        assert_eq!(hits[0].chunk_id, 3);
+        // chunks 2 and 7 both rank 2 in one list: the lower id is kept
+        assert_eq!(hits[1].chunk_id, 2);
         assert_eq!(hits[1].score, rrf(2));
     }
 

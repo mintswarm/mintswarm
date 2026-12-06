@@ -33,7 +33,7 @@ use super::{CORPUS_FILE, LOCK_FILE};
 
 /// The version of the schema below. A file of another version is rebuilt by a writer and
 /// refused by a reader.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// The mode `corpus.lock` is created with.
 const LOCK_MODE: u32 = 0o600;
@@ -46,7 +46,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// `chunk_vectors` holds one cosine vector per chunk with the chunk's filter columns as vec0
 /// metadata, `''` for no type since vec0 stores no NULL; the writer keeps it in step.
 /// `embeddings` caches every vector made, by model and text hash; `meta.model` is NULL until the
-/// first write.
+/// first write. A comment document's `author` and `created_at` are its login and creation time,
+/// NULL for every other document.
 const SCHEMA: &str = "
 CREATE TABLE meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -91,6 +92,8 @@ CREATE TABLE documents (
     text_sha256 TEXT NOT NULL,
     seq INTEGER NOT NULL,
     deleted INTEGER NOT NULL,
+    author TEXT,
+    created_at TEXT,
     PRIMARY KEY (tracker_key, number, part)
 ) STRICT;
 

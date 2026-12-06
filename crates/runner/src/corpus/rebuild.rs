@@ -7,8 +7,10 @@
 //! comment chunk has a blank line and its text. The rebuild strips the `#<number> <title>` line,
 //! and of an item chunk keeps the path line, followed by a blank line, so a mention in a heading
 //! is still found. A chunk without the expected prefix, as when a sync in progress has changed
-//! the title, is used whole.
+//! the title, is used whole. `msw-tracker` rebuilds one chunk's text for a snippet, and an item's
+//! artefact documents for `view`, the same way (§11).
 
+use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::corpus::Part;
 use mintswarm_domain::ids::IssueNumber;
 
@@ -70,6 +72,43 @@ pub fn item_texts(number: &IssueNumber, title: &str, chunks: &[StoredChunk]) -> 
             .map(|(id, pieces)| (id, pieces.join("\n\n")))
             .collect(),
     }
+}
+
+/// One chunk's text without its `#<number> <title>` line and, for an item chunk, its path line:
+/// empty for the title chunk, the whole chunk when it lacks the expected prefix.
+pub(crate) fn chunk_text(number: &IssueNumber, title: &str, chunk: &StoredChunk) -> String {
+    let head = format!("#{} {title}", number.0);
+    match chunk.part {
+        Part::Item if chunk.ordinal == 0 => String::new(),
+        Part::Item => item_piece(&head, &chunk.text).1.to_owned(),
+        Part::Comment(_) | Part::Artefact(_) => comment_piece(&head, &chunk.text).to_owned(),
+    }
+}
+
+/// The artefact documents of item `number` titled `title` rebuilt from `chunks`, in the order
+/// [`super::store::CorpusReader::item_chunks`] gives them: by kind, each its chunks' texts joined
+/// by blank lines in ordinal order.
+pub fn artefact_texts(
+    number: &IssueNumber,
+    title: &str,
+    chunks: &[StoredChunk],
+) -> Vec<(ArtefactKind, String)> {
+    let head = format!("#{} {title}", number.0);
+    let mut artefacts: Vec<(ArtefactKind, Vec<&str>)> = Vec::new();
+    for chunk in chunks {
+        let Part::Artefact(kind) = chunk.part else {
+            continue;
+        };
+        let text = comment_piece(&head, &chunk.text);
+        match artefacts.last_mut() {
+            Some((last, pieces)) if *last == kind => pieces.push(text),
+            _ => artefacts.push((kind, vec![text])),
+        }
+    }
+    artefacts
+        .into_iter()
+        .map(|(kind, pieces)| (kind, pieces.join("\n\n")))
+        .collect()
 }
 
 /// An item chunk's heading path, when it has one, and its text; the whole chunk as text when it
