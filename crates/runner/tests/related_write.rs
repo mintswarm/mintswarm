@@ -194,7 +194,8 @@ fn plan(related: &str) -> String {
          files: [a.rs]\n  new_files: []\n  estimated_lines: 10\n  production_lines: 5\n  \
          new_dependencies: []\n  external_steps: []\n  gate_changes: []\n  \
          overridden_assumptions: []\nsize: {{ value: S, reasons: [One file.] }}\n\
-         related: {related}\n---\n# Plan: widgets\n\nBody.\n"
+         related: {related}\nglossary: {{terms: [], remove: []}}\n---\n\
+         # Plan: widgets\n\nBody.\n"
     )
 }
 
