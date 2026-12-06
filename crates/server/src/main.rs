@@ -16,6 +16,7 @@ use mintswarm_github::{GITHUB_API, KeyStore, KeyStoreEnv, RetryPolicy, Tools};
 use mintswarm_server::assign::{self, ReasonArg};
 use mintswarm_server::check;
 use mintswarm_server::comment;
+use mintswarm_server::reclassify;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
 use mintswarm_server::token;
@@ -69,6 +70,72 @@ enum Command {
     Release(AssignArgs),
     /// Work on a project's setup, offline
     Project(ProjectArgs),
+    /// Re-classify a split implementation issue as a plan, or check a parent's type, as the
+    /// keeper, with the types from the kinds of the tracker mapping at --base
+    Reclassify(ReclassifyArgs),
+}
+
+/// The `reclassify` options.
+#[derive(Debug, Args)]
+struct ReclassifyArgs {
+    #[command(subcommand)]
+    action: ReclassifyAction,
+}
+
+/// The `reclassify` subcommands.
+#[derive(Debug, Subcommand)]
+enum ReclassifyAction {
+    /// Set an implementation issue's type to the plan type when its analysis proposes a split,
+    /// and post one comment marked reclassified, as the keeper; print the kind, state, comment
+    /// and package lines, or `kind: implementation` when no split is proposed. Exit 0 when done
+    /// or nothing is left to do, 2 for a bad argument, analysis, setup or mapping, an issue of
+    /// another type, or a refusal before GitHub is reached, 1 for anything else
+    Split(SplitArgs),
+    /// Check that a parent is of the plan or the design type: exit 0 with a line on stdout when
+    /// it is, 1 with the refusal on stderr when it is not, 2 for a bad argument, setup or mapping
+    /// or a refusal before GitHub is reached, 1 for any other failure
+    CheckParent(ReclassifyCommon),
+}
+
+/// The options both `reclassify` subcommands take.
+#[derive(Debug, Args)]
+struct ReclassifyCommon {
+    /// The repository the issue is in, whose tracker's mapping gives the types
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The project setup file the project record is read from
+    #[arg(long, value_name = "FILE")]
+    setup: PathBuf,
+    /// The settings commit the tracker mapping is read at, a full commit id
+    #[arg(long, value_name = "COMMIT")]
+    base: String,
+    /// The issue number
+    #[arg(value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    issue: u64,
+}
+
+/// The `reclassify split` options.
+#[derive(Debug, Args)]
+struct SplitArgs {
+    #[command(flatten)]
+    common: ReclassifyCommon,
+    /// The published analysis, whose frontmatter's split is read
+    #[arg(long, value_name = "FILE")]
+    analysis: PathBuf,
+    /// The analysis artefact's URL, a https://github.com/ URL
+    #[arg(long, value_name = "URL")]
+    analysis_url: String,
+}
+
+impl From<ReclassifyCommon> for reclassify::Common {
+    fn from(args: ReclassifyCommon) -> Self {
+        Self {
+            repo: args.repo,
+            setup: args.setup,
+            base: args.base,
+            issue: args.issue,
+        }
+    }
 }
 
 /// The `project` options.
@@ -441,7 +508,40 @@ fn main() -> ExitCode {
                     action: SetupAction::Settings(args),
                 }),
         }) => run_project_setup_settings(args),
+        Command::Reclassify(ReclassifyArgs { action }) => run_reclassify(action),
     }
+}
+
+/// Runs `reclassify split` or `reclassify check-parent` against GitHub's API with the
+/// process's environment: exit 0 when done, with its lines on stdout, or one line on stderr and
+/// exit 2 or 1 as the subcommand's help says.
+fn run_reclassify(action: ReclassifyAction) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server reclassify: cannot start the runtime");
+        return ExitCode::from(reclassify::REFUSED);
+    };
+    let request = match action {
+        ReclassifyAction::Split(args) => reclassify::Request::Split {
+            common: args.common.into(),
+            analysis: args.analysis,
+            analysis_url: args.analysis_url,
+        },
+        ReclassifyAction::CheckParent(args) => reclassify::Request::CheckParent(args.into()),
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(reclassify::run(
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    ));
+    ExitCode::from(code)
 }
 
 /// Runs `project setup settings` on the files given, with no runtime and no request: exit 0
