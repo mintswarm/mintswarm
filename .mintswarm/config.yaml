@@ -201,7 +201,7 @@ pipeline:
     # Files outside a workspace crate's directory that its build script reads or its src/ embeds,
     # by crate name: a change to one affects that crate and every crate that depends on it.
     crate_inputs:
-      mintswarm-proto: ["api/proto/**"]
+      mintswarm-proto: ["api/proto/**", "api/schemas/glossary/v1/glossary.schema.yaml"]
       mintswarm-domain: ["api/proto/**"]
       mintswarm-runner: ["defaults/activity/rules.yaml", "defaults/dependencies/popular-names.json", "defaults/packs/**", "packaging/systemd/mintswarm-runner.service", "packaging/launchd/mintswarm-runner.plist"]
       mintswarm-rules: [".mintswarm/stages/landing.md"]

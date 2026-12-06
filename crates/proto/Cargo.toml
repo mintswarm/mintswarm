@@ -54,11 +54,12 @@ jsonwebtoken = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
-# Builds this crate with `fakes` for its own tests and lints; a plain
-# `cargo build -p mintswarm-proto` stays without it. Feature unification means
+# Builds this crate with `fakes` for its own tests and lints, and with `test-fixtures` for
+# the glossary schema `tests/subset` resolves references in; a plain
+# `cargo build -p mintswarm-proto` stays without them. Feature unification means
 # workspace-wide test and lint runs build every crate against proto with
 # `fakes`, so each crate that uses the fakes must declare the feature itself.
-mintswarm-proto = { path = ".", features = ["fakes"] }
+mintswarm-proto = { path = ".", features = ["fakes", "test-fixtures"] }
 # The fact id fixture, whose example facts `tests/otlp.rs` encodes.
 mintswarm-domain = { path = "../domain", features = ["test-fixtures"] }
 # Reads the YAML samples of `tests/frontmatter.rs`, the contract tests of the frontmatter

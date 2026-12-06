@@ -4,17 +4,19 @@
 //! keywords a `$ref` leads to.
 //!
 //! A `$ref` is resolved and its target applied beside the node's other keywords. A reference
-//! with a file part is loaded with `yaml-rust2`, relative to `schema::FRONTMATTER_SCHEMAS` under
-//! the workspace root, and a `#/...` reference is resolved inside the document the node belongs
-//! to, the loaded one once a reference has left the frontmatter schema. The glossary schema those
+//! with a file part, relative to `schema::FRONTMATTER_SCHEMAS`, must name the glossary schema,
+//! which is loaded with `yaml-rust2` from `test_fixtures::GLOSSARY_SCHEMA`, so that no test reads
+//! outside the crate; a `#/...` reference is resolved inside the document the node belongs to,
+//! the loaded one once a reference has left the frontmatter schema. The glossary schema those
 //! references reach adds `oneOf` (exactly one subschema matches), `const`, `minLength` and a
 //! `type` left out beside a `$ref` or a `oneOf`; `description` is ignored. Of the patterns only
 //! `schema::SINGLE_LINE` and [`LINE`], the glossary's `Line`, are known. Any other pattern, type
 //! or keyword is a problem.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use mintswarm_proto::schema::{FRONTMATTER_SCHEMAS, SINGLE_LINE};
+use mintswarm_proto::test_fixtures::{GLOSSARY_SCHEMA, GLOSSARY_SCHEMA_PATH};
 use serde_json::{Map, Number, Value};
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -39,11 +41,23 @@ const KEYWORDS: [&str; 14] = [
     "description",
 ];
 
-/// The directory the frontmatter schemas' references are relative to.
-pub fn schema_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(FRONTMATTER_SCHEMAS)
+/// The workspace-relative path a reference's file part names, resolved lexically from
+/// `FRONTMATTER_SCHEMAS`; `None` when it climbs above the workspace root.
+fn referenced_path(file: &str) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    for component in Path::new(FRONTMATTER_SCHEMAS).join(file).components() {
+        match component {
+            Component::Normal(part) => path.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !path.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(path)
 }
 
 /// A YAML node as JSON; `None` for a node a schema never holds, such as a float or an alias.
@@ -72,15 +86,16 @@ pub fn resolve(reference: &str, document: &Value) -> Result<(Value, Value), Stri
     let target = if file.is_empty() {
         document.clone()
     } else {
-        let path = schema_dir().join(file);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|error| format!("{reference}: {} does not read: {error}", path.display()))?;
-        let documents = YamlLoader::load_from_str(&text)
-            .map_err(|error| format!("{reference}: {} is not YAML: {error}", path.display()))?;
+        if referenced_path(file).as_deref() != Some(Path::new(GLOSSARY_SCHEMA_PATH)) {
+            return Err(format!(
+                "{reference}: names a file other than {GLOSSARY_SCHEMA_PATH}"
+            ));
+        }
+        let documents = YamlLoader::load_from_str(GLOSSARY_SCHEMA)
+            .map_err(|error| format!("{reference}: {GLOSSARY_SCHEMA_PATH} is not YAML: {error}"))?;
         let [loaded] = documents.as_slice() else {
             return Err(format!(
-                "{reference}: {} is not one document",
-                path.display()
+                "{reference}: {GLOSSARY_SCHEMA_PATH} is not one document"
             ));
         };
         yaml_to_json(loaded).ok_or_else(|| format!("{reference}: an unexpected YAML node"))?
