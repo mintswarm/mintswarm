@@ -46,7 +46,7 @@ pub const GRPC_KEEPALIVE: Duration = Duration::from_secs(20);
 /// The protocol's minor version within `v1`, raised by each minor change: a kind, field, enum
 /// value, attribute, party role or mark kind added, or a new meaning given to an absent message
 /// or value (watch.proto, the minor-version rule).
-pub const PROTOCOL_MINOR: u32 = 2;
+pub const PROTOCOL_MINOR: u32 = 3;
 
 /// The kinds the plane produces: `GetServerInfo` reports them, and the watch feed carries them.
 const PRODUCED_KINDS: &[&str] = &[WEBHOOK_KIND];

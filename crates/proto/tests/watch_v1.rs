@@ -389,6 +389,26 @@ fn issue_dependency_is_documented() {
 }
 
 #[test]
+fn github_webhook_facts_are_documented() {
+    let message = comment("mintswarm.watch.v1.GitHubWebhook");
+    for phrase in [
+        "`conclusion`",
+        "`head_sha`",
+        "`pull_requests`",
+        "`review_state`",
+        "validated",
+        "safe to show",
+        "at most 64",
+    ] {
+        assert_says(&message, phrase);
+    }
+    let detail = field_comment("mintswarm.watch.v1.GitHubWebhook.detail", 5);
+    for phrase in ["`head_branch`", "`ref`", "untrusted"] {
+        assert_says(&detail, phrase);
+    }
+}
+
+#[test]
 fn filter_and_server_info_carry_the_design_fields() {
     let filter = WatchFilter {
         kinds: vec!["github.*".to_owned()],

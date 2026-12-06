@@ -6,9 +6,16 @@
 //! structured fields. An `issue_dependencies` delivery is about the issue in its `repository`,
 //! and its [`v1::IssueDependency`] names the blocked and the blocking issue with their
 //! repositories. A completed `check_suite` names its pull requests by number in the `detail`
-//! key `pull_requests`, since it has no subject number. [`Senders`] says who the sender is,
-//! and [`ProjectSenders`] says it per project, resolving the event's repository to its project
-//! through the [`ProjectRoutes`].
+//! key `pull_requests`, since it has no subject number.
+//!
+//! Beside `event` and `action`, the attributes carry four facts that [`normalise`] validates
+//! against a closed set or a fixed form, each set only when its value passes: `conclusion`,
+//! `head_sha`, `pull_requests` and `review_state`. The rest of the GitHub-written text stays in
+//! `detail` as untrusted text, the branch names `head_branch` and `ref` included, which are only
+//! form-checked.
+//!
+//! [`Senders`] says who the sender is, and [`ProjectSenders`] says it per project, resolving the
+//! event's repository to its project through the [`ProjectRoutes`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -227,10 +234,13 @@ pub fn normalise(
     let event = v1::WatchEvent {
         kind: WEBHOOK_KIND.to_owned(),
         parties: item.object.map(parties).unwrap_or_default(),
-        attributes: HashMap::from([
-            ("event".to_owned(), event.to_owned()),
-            ("action".to_owned(), action),
-        ]),
+        attributes: facts(event, &action, payload)
+            .into_iter()
+            .chain([
+                ("event".to_owned(), event.to_owned()),
+                ("action".to_owned(), action),
+            ])
+            .collect(),
         subject: Some(subject),
         actor: Some(actor),
         summary,
@@ -420,9 +430,14 @@ fn body_source<'a>(
     }
 }
 
-/// The five detail values, each set only when the payload has it: `review_state`, `merged`,
-/// `label`, `check_conclusion` and, for a completed `check_suite`, `pull_requests`: the decimal
-/// numbers of `check_suite.pull_requests[].number` joined by `,`, set only when there is one.
+/// The seven detail values, each set only when the payload has it: `review_state`, for a
+/// `pull_request_review`; `merged`, for a closed `pull_request`; `label`, for a `labeled` or
+/// `unlabeled` action; `check_conclusion`, for a completed `check_suite` or `check_run`;
+/// `pull_requests`, for a completed `check_suite`: the decimal numbers of
+/// `check_suite.pull_requests[].number` joined by `,`, set only when there is one;
+/// `head_branch`, for any `check_suite`: `check_suite.head_branch` when it passes
+/// [`branch_form`]; and `ref`, for a `push` whose `ref` is `refs/heads/<name>`: `<name>` when it
+/// passes [`branch_form`]. The branch names are form-checked only and stay untrusted text.
 fn detail(
     event: &str,
     action: &str,
@@ -461,19 +476,152 @@ fn detail(
         );
     }
     if event == "check_suite" && action == "completed" {
-        let numbers: Vec<String> = payload
-            .get("check_suite")
-            .and_then(|suite| suite.get("pull_requests")?.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|pr| pr.get("number")?.as_u64())
-            .map(|number| number.to_string())
-            .collect();
-        if !numbers.is_empty() {
-            set("pull_requests", Some(&numbers.join(",")));
-        }
+        set(
+            "pull_requests",
+            pull_request_numbers(payload)
+                .as_ref()
+                .map(|(joined, _)| joined.as_str()),
+        );
+    }
+    if event == "check_suite" {
+        set(
+            "head_branch",
+            payload
+                .get("check_suite")
+                .and_then(|suite| text_at(suite.get("head_branch")))
+                .and_then(branch_form),
+        );
+    }
+    if event == "push" {
+        set(
+            "ref",
+            text_at(payload.get("ref"))
+                .and_then(|name| name.strip_prefix("refs/heads/"))
+                .and_then(branch_form),
+        );
     }
     detail
+}
+
+/// The most pull request numbers the `pull_requests` attribute carries; with more, the attribute
+/// is left out.
+const PULL_REQUESTS_LIMIT: usize = 64;
+
+/// The decimal numbers of `check_suite.pull_requests[].number` that are unsigned integers,
+/// joined by `,`, with how many there are; `None` when there is none.
+fn pull_request_numbers(payload: &Map<String, Value>) -> Option<(String, usize)> {
+    let numbers: Vec<String> = payload
+        .get("check_suite")
+        .and_then(|suite| suite.get("pull_requests")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|pr| pr.get("number")?.as_u64())
+        .map(|number| number.to_string())
+        .collect();
+    (!numbers.is_empty()).then(|| (numbers.join(","), numbers.len()))
+}
+
+/// GitHub's closed set of check conclusions.
+const CONCLUSIONS: &[&str] = &[
+    "success",
+    "failure",
+    "neutral",
+    "cancelled",
+    "skipped",
+    "timed_out",
+    "action_required",
+    "stale",
+    "startup_failure",
+];
+
+/// The review states a submitted review can carry.
+const REVIEW_STATES: &[&str] = &["approved", "changes_requested", "commented", "dismissed"];
+
+/// `value` when it is exactly one of `set`, and `other` otherwise; matched exactly, with no case
+/// folding.
+fn closed_set<'a>(value: &'a str, set: &[&str]) -> &'a str {
+    if set.contains(&value) { value } else { "other" }
+}
+
+/// `value` when it is exactly 40 characters, each `0`-`9` or `a`-`f`.
+fn sha40(value: &str) -> Option<&str> {
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    (value.len() == 40 && value.bytes().all(hex)).then_some(value)
+}
+
+/// `name` when it is 1 to 255 bytes, each ASCII `[A-Za-z0-9._/-]`, starts with neither `-` nor
+/// `/`, and holds no `..`.
+fn branch_form(name: &str) -> Option<&str> {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._/-".contains(&b);
+    let valid = (1..=255).contains(&name.len())
+        && name.bytes().all(allowed)
+        && !name.starts_with(['-', '/'])
+        && !name.contains("..");
+    valid.then_some(name)
+}
+
+/// The validated attributes beside `event` and `action`, each set only when its value passes
+/// its check:
+///
+/// - `conclusion`, for a completed `check_suite` or `check_run`: its `conclusion` through
+///   [`closed_set`] with [`CONCLUSIONS`], when it is a string;
+/// - `head_sha`, for a `push` that deletes nothing (neither `deleted: true` nor an all-zero
+///   `after`): its `after`, and for any `check_suite`: its `head_sha`, both through [`sha40`];
+/// - `pull_requests`, for a completed `check_suite`: the decimal numbers of
+///   `check_suite.pull_requests[].number` that are unsigned integers, joined by `,`, when there
+///   are from one to [`PULL_REQUESTS_LIMIT`] of them;
+/// - `review_state`, for a submitted `pull_request_review`: its `review.state` through
+///   [`closed_set`] with [`REVIEW_STATES`], when it is a string.
+fn facts(event: &str, action: &str, payload: &Map<String, Value>) -> HashMap<String, String> {
+    let mut facts = HashMap::new();
+    let mut set = |key: &str, value: Option<&str>| {
+        if let Some(value) = value {
+            facts.insert(key.to_owned(), value.to_owned());
+        }
+    };
+    let completed = action == "completed";
+    if matches!(event, "check_suite" | "check_run") && completed {
+        set(
+            "conclusion",
+            payload
+                .get(event)
+                .and_then(|c| text_at(c.get("conclusion")))
+                .map(|value| closed_set(value, CONCLUSIONS)),
+        );
+    }
+    if event == "push" {
+        let deleted = payload.get("deleted").and_then(Value::as_bool) == Some(true);
+        let after = text_at(payload.get("after")).filter(|after| after.bytes().any(|b| b != b'0'));
+        set("head_sha", after.filter(|_| !deleted).and_then(sha40));
+    }
+    if event == "check_suite" {
+        let suite = payload.get("check_suite");
+        set(
+            "head_sha",
+            suite
+                .and_then(|s| text_at(s.get("head_sha")))
+                .and_then(sha40),
+        );
+        if completed {
+            set(
+                "pull_requests",
+                pull_request_numbers(payload)
+                    .as_ref()
+                    .filter(|(_, count)| *count <= PULL_REQUESTS_LIMIT)
+                    .map(|(joined, _)| joined.as_str()),
+            );
+        }
+    }
+    if event == "pull_request_review" && action == "submitted" {
+        set(
+            "review_state",
+            payload
+                .get("review")
+                .and_then(|r| text_at(r.get("state")))
+                .map(|value| closed_set(value, REVIEW_STATES)),
+        );
+    }
+    facts
 }
 
 /// `github.webhook <event>[.<action>] <repository>[#<number>] by <login>`, from structured
