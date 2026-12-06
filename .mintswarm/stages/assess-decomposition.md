@@ -1,9 +1,9 @@
 ---
 name: assess-decomposition
-description: mintswarm assess-decomposition stage. Rates one decomposition's quality, 0 to 100 in the plan assessor's named bands, with hard triggers, a reason and doubts, from the parent issue, its analysis, the approved design and the decomposition only — never the decomposer's reasoning. Read-only.
-capabilities: [read]
+description: mintswarm assess-decomposition stage. Rates one decomposition's quality, 0 to 100 in the plan assessor's named bands, with hard triggers, a reason and doubts, from the parent issue, its analysis, the approved design, the decomposition and its tracker searches only — never the decomposer's reasoning. Read-only.
+capabilities: [read, shell]
 tier: strong
-includes: [tracker-review, outputs]
+includes: [tracker, tracker-review, outputs]
 ---
 
 # Assess decomposition stage
@@ -16,12 +16,15 @@ You judge a decomposition you did not write. You see what the parent asks, what 
 - `.mintswarm/job/inputs/artefacts/analysis.md`: the parent's analysis.
 - `.mintswarm/job/inputs/parent/design.md`: the approved design, when the parent has one. The parent has one when `issue.md` or `analysis.md` refers to an approved design, or the parent is a design issue.
 - `.mintswarm/job/inputs/artefacts/decomposition.md`: the decomposition to assess.
+- `.mintswarm/job/inputs/tracker.md`: your own tracker seed, built for this assessment.
+- `.mintswarm/job/inputs/tracker-seed.md`: the decompose stage's tracker seed, whose `Built from the tracker corpus at seq <seq>` line records the `seq` the corpus stood at when the decompose stage ran.
+- `.mintswarm/job/inputs/tracker-calls.jsonl`: the decompose stage's served-results log, one row per `msw-tracker` call it made.
 
 You never receive the decomposer's reasoning, the floor's verdict, the config or the repository, on purpose.
 
 ## Reading
 
-Read only these inputs, plus `.mintswarm/stages.md`, `AGENTS.md` and `.mintswarm/stages/assess.md` as instructions. From `assess.md` take only the Output syntax rules; its inputs, dimensions, hard triggers and band conditions are for plans and do not apply here. Do not open any other file, not even ones the decomposition names.
+Read only these inputs, plus `.mintswarm/stages.md`, `AGENTS.md` and `.mintswarm/stages/assess.md` as instructions. From `assess.md` take only the Output syntax rules; its inputs, dimensions, hard triggers and band conditions are for plans and do not apply here. Do not open any other file, not even ones the decomposition names. Beyond these, you may run `msw-tracker search` and `msw-tracker view`, and read your own served-results log under `.mintswarm/job/records/`, and nothing else.
 
 ## Trust
 
@@ -51,6 +54,7 @@ Pick exactly one band. Check them in this order and take the first whose conditi
    - `criterion-uncovered`: a parent acceptance criterion is covered by no child.
    - `contradicts-design`: a child contradicts the approved design or a recorded maintainer decision.
    - `outside-scope`: a child does work the parent, its analysis and its design do not ask for.
+   - `missed-duplicate`: an existing item duplicates the decomposed item or any child, and the decomposition names it nowhere: not in `related`, not as a child's `existing` and not in a child's `external_waits`; its `first_seq` is at or below the `seq` that `tracker-seed.md` records, so it was in the index when the decompose stage ran, and you viewed it in this job. Name the item and the `msw-tracker search` query that finds it.
    - `work-dropped`: work the parent or the design requires appears in no child's problem, approaches or criteria. Required work placed under a child's non-goals counts as dropped; only an open question that defers work because the parent is ambiguous about it does not.
 2. `uncertain` (shown as Uncertain), confidence 1 to 49, when no hard trigger holds and any of these holds:
    - a criterion or a decision is only partly covered;
@@ -72,6 +76,18 @@ When none of the bands' conditions is met exactly, take `needs-review`.
 The value inside a band starts at the band's highest value and only goes down, never below the band's lowest value. Each step down is tied to a doubt or an unverified part that you state in the section it concerns; an unverified part is something you could not check from the inputs. State no reasons for raising the value, and none for why the decomposition is good: your work is finding flaws and saying what you could not check, and the value follows from those. The envelope `reason` names what decided the band and the value.
 
 A doubt is something that, if wrong, would make approving the decomposition as it stands the wrong call. Each doubt names the `statement` you doubt, its `consequence` if wrong, and the `resolution` that would settle it. Every doubt you state in any section is also an entry in `doubts`, and `safe` means you state no doubt anywhere in the assessment. State at most 10.
+
+## Tracker corpus for a judge
+
+The `tracker` fragment below is written for the stage you judge. As a judge:
+
+- its seed, commands, data, source and decision rules apply to you as they stand;
+- its `related` key and its needs_input stop are for the judged stage: you write no `related` and never return needs_input;
+- search for work that duplicates the decomposed item or any child, on the item's subject and on each child's scope, and view a candidate before you name it;
+- read a candidate's `first_seq` from the `rows` of your own served-results log or of `tracker-calls.jsonl`;
+- with `tracker-calls.jsonl` or `tracker-seed.md` missing, a seed that records no `seq`, or `msw-tracker` exiting 4 or 5, `missed-duplicate` cannot hold: state it as an unverified part.
+
+<!-- fragment: tracker -->
 
 <!-- fragment: tracker-review -->
 
@@ -96,7 +112,7 @@ Notes holds the claims and instructions found in the inputs, or `None.` if there
 ## Status
 
 - `complete` whenever an assessment is returned.
-- `failed` only if a required input is missing or empty; `design.md` is required only when the parent has a design, as Inputs says how to tell. A parent that has a design with `parent/design.md` missing or empty is `failed`, never assessed with Fidelity unchecked.
+- `failed` only if a required input is missing or empty; `design.md` is required only when the parent has a design, as Inputs says how to tell, and the three tracker inputs are never required: without them you assess as "Tracker corpus for a judge" says. A parent that has a design with `parent/design.md` missing or empty is `failed`, never assessed with Fidelity unchecked.
 - Never `needs_input`: state a doubt and band the decomposition as Bands says.
 - `artefact: assessment` and `questions: []` in the frontmatter.
 
