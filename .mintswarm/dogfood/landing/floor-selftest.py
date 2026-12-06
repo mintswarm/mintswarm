@@ -2293,7 +2293,7 @@ def collected_facts(
 ) -> tuple:
     """Run collect-facts.py assemble on saved responses and rounds kept at `kept_at` in runner state outside
     the repository; return (exit, facts bytes or None). The PR has a pending review request from zmij, who has
-    already requested changes only in the `hits` case. The `fronted` case's review opens with a frontmatter."""
+    already requested changes only in the `hits` case. The kept review carries its findings in its frontmatter."""
     responses = sb.tmp / f"collected-{name}" / "responses"
     rounds = sb.tmp / "runner-state" / f"collected-{name}" / "rounds"
     write_json(responses / "request.json", {"pr": 1, "issue": 2, "head": head, "fetched_at": "2026-01-03T00:00:00Z"})
@@ -2318,9 +2318,10 @@ def collected_facts(
         {"gates.input.json": gates_input, "gates.ctrf.json": json.dumps(ctrf_report(tests)).encode("utf-8")},
         kept_at,
     )
-    review = "# Review round 1: collected\n\n## Verdict\n\npass\n\n```yaml\nfindings: []\n```\n"
-    if name == "fronted":
-        review = '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\n---\n' + review
+    review = (
+        '---\nstatus: complete\nartefact: review\nquestions: []\nreason: ""\nfindings: []\n---\n'
+        "# Review round 1: collected\n\n## Verdict\n\npass\n"
+    )
     kept_round(rounds, "review", 1, {"review.md": review.encode("utf-8")}, kept_at)
     facts = sb.repo / ".mintswarm" / "job" / "inputs" / "landing" / "facts.json"
     proc = subprocess.run(
@@ -2362,7 +2363,6 @@ def check_collected_facts(r: Runner, sb: Sandbox) -> None:
     green = [{"id": 1, "name": "build", "status": "completed", "conclusion": "success", "app": {"slug": "ci"}}]
     cases = [
         ("clean", [{"name": "whitespace", "status": "passed"}], green, [], {}),
-        ("fronted", [{"name": "whitespace", "status": "passed"}], green, [], {}),
         (
             "stale",
             [{"name": "whitespace", "status": "passed"}],
