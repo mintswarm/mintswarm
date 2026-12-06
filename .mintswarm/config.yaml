@@ -258,7 +258,8 @@ pipeline:
         crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/decomposition-approval/**", ".mintswarm/dogfood/plan-approval/**", ".mintswarm/dogfood/errors.py"]
       - name: landing-floor-selftest
-        command: "python3 .mintswarm/dogfood/landing/floor-selftest.py"
+        command: "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/landing/floor-selftest.py"
+        crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml"]
       - name: landing-facts-selftest
         command: "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/landing/facts-selftest.py"
@@ -337,8 +338,9 @@ pipeline:
         crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/dependencies/**", ".mintswarm/config.yaml"]
       - name: dependencies-prefetch-selftest
-        command: "python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py"
-        paths: [".mintswarm/dogfood/dependencies/**", "defaults/dependencies/popular-names.json"]
+        command: "cargo build --locked -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner python3 .mintswarm/dogfood/dependencies/prefetch-selftest.py"
+        crates: [mintswarm-runner]
+        paths: [".mintswarm/dogfood/dependencies/**", "defaults/dependencies/popular-names.json", ".mintswarm/dogfood/runner-at-base.sh"]
       - name: typescript-typecheck
         command: "bash .mintswarm/dogfood/web-install.sh && cd ./web && ./node_modules/.bin/tsc --noEmit"
         paths: &web ["web/**", "api/**", ".mintswarm/dogfood/web-install.sh"]
@@ -389,9 +391,7 @@ pipeline:
           cargo build --locked -p mintswarm-runner &&
           printf '%s\n'
           'agents generator .mintswarm/dogfood/render-agents.py'
-          'data fence .mintswarm/stages/plan.md json'
           'data fence .mintswarm/stages/review.md yaml'
-          'data fence .claude/agents/msw-plan.md json'
           'data fence .claude/agents/msw-review.md yaml'
           'dockerignore includes Cargo.toml'
           'dockerignore includes Cargo.lock'

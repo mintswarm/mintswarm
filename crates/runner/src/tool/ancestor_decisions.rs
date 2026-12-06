@@ -101,7 +101,7 @@ use super::msw_vcs::checked_base;
 use super::plan_args::{self, Spec};
 use super::project_setup::{ConfigAt, config_at};
 use super::run_gates::Env;
-use super::tracker::{read_token, reads, runtime, split_repo};
+use super::tracker::{app_login, read_token, reads, runtime, split_repo};
 use crate::exec::git::{GitError, GitStore};
 
 /// The usage lines, one per subcommand.
@@ -745,65 +745,28 @@ struct Apps<'a> {
 impl Apps<'_> {
     fn keeper(&mut self) -> Result<&str> {
         if self.keeper.is_none() {
-            self.keeper = Some(app_login(
-                self.env,
-                "keeper",
-                "MSW_KEEPER_CONFIG",
-                AppConfig::keeper_path,
-            )?);
+            self.keeper = Some(
+                app_login(
+                    self.env,
+                    "keeper",
+                    "MSW_KEEPER_CONFIG",
+                    AppConfig::keeper_path,
+                )
+                .map_err(unusable)?,
+            );
         }
         Ok(self.keeper.as_deref().unwrap_or_default())
     }
 
     fn bee(&mut self) -> Result<&str> {
         if self.bee.is_none() {
-            self.bee = Some(app_login(
-                self.env,
-                "bee",
-                "MSW_APP_CONFIG",
-                AppConfig::default_path,
-            )?);
+            self.bee = Some(
+                app_login(self.env, "bee", "MSW_APP_CONFIG", AppConfig::default_path)
+                    .map_err(unusable)?,
+            );
         }
         Ok(self.bee.as_deref().unwrap_or_default())
     }
-}
-
-/// The `role`'s bot login, `<slug>[bot]`, from its config at `$variable` when set and non-empty,
-/// else at `under_home` of `$HOME`.
-fn app_login(
-    env: Env<'_>,
-    role: &str,
-    variable: &str,
-    under_home: fn(&Path) -> PathBuf,
-) -> Result<String> {
-    let set = |name: &str| env(name).filter(|value| !value.is_empty());
-    let path = match (set(variable), set("HOME")) {
-        (Some(path), _) => PathBuf::from(path),
-        (None, Some(home)) => under_home(Path::new(&home)),
-        (None, None) => {
-            return Err(unusable(format!(
-                "cannot find the {role}'s config: neither {variable} nor HOME is set"
-            )));
-        }
-    };
-    let config = AppConfig::load(&path).map_err(|error| {
-        unusable(format!(
-            "the {role}'s config: {error} (see README.md, Roles)"
-        ))
-    })?;
-    let usable = !config.slug.is_empty()
-        && config
-            .slug
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
-    if !usable {
-        return Err(unusable(format!(
-            "the {role}'s config {} has no usable slug ({}; see README.md, Roles)",
-            path.display(),
-            repr_str(&config.slug)
-        )));
-    }
-    Ok(config.bot_login().0)
 }
 
 /// Whether `created`, a time in GitHub's form, is before [`BEE_CUTOVER`].

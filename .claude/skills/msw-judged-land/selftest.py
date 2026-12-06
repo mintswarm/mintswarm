@@ -46,8 +46,8 @@ then reads each line's eventName and attribute keys; `root` and `append --issue`
 tracker, stay logged only. `file-children.py` reads the frontmatter through that binary's
 `tool frontmatter show`; without MSW_IMPL=rust, the fake runner answers it from a JSON file, and a
 fake `frontmatter show` answers the band, plan-precondition and decomposition-precondition cases
-from the document's JSON frontmatter, refusing one without an envelope on a complete assessment
-or with an unknown band.
+from the document's JSON frontmatter, refusing one without an envelope on a complete assessment or
+landing, with an unknown band, or a complete plan without a footprint.
 
 Prints one `ok` or `FAIL` line per check, and exits 1 when any check fails.
 """
@@ -270,14 +270,21 @@ def related_rows(*rows) -> list:
     return [{"item": item, "relation": relation, "evidence": "A case."} for item, relation in rows]
 
 
-def plan_text(questions=(), related=None) -> str:
-    """A plan whose frontmatter, one JSON object, holds questions and, when given, the related rows."""
-    footprint = {"footprint": {"files": ["crates/runner/src/lib.rs"], "new_files": []}}
-    head = {"status": "needs_input" if questions else "complete", "artefact": "plan", "questions": list(questions)}
-    head["reason"] = ""
+def plan_text(files=("crates/runner/src/lib.rs",), questions=(), related=None) -> str:
+    """A plan whose frontmatter, written as one JSON object, which is YAML, holds its questions, a footprint of
+    `files`, a size and, when given, the related rows."""
+    footprint = {"files": list(files), "new_files": [], "estimated_lines": 1, "production_lines": 1}
+    frontmatter = {
+        "status": "needs_input" if questions else "complete",
+        "artefact": "plan",
+        "questions": list(questions),
+        "reason": "",
+        "footprint": footprint,
+        "size": {"value": "XS", "reasons": ["A generated case."]},
+    }
     if related is not None:
-        head["related"] = related
-    return f"---\n{json.dumps(head)}\n---\n# Plan: x\n\n## Footprint\n\n```json\n{json.dumps(footprint)}\n```\n"
+        frontmatter["related"] = related
+    return f"---\n{json.dumps(frontmatter)}\n---\n# Plan: x\n"
 
 
 @contextlib.contextmanager
@@ -411,7 +418,9 @@ def plan_cases(tmp: Path):
         reasons={"blocking-questions": ["plan: blocking question (recommended): Which store keeps the keys?"]},
         comments=[qa(keeper, record)],
     )
-    fronted = plan_text([{"id": "q1", "kind": "must_decide", "question": question, "why": "x", "shape": "open"}])
+    fronted = plan_text(
+        questions=[{"id": "q1", "kind": "must_decide", "question": question, "why": "x", "shape": "open"}]
+    )
     case(
         "without a record the question comes from the frontmatter",
         hits=blocking,
@@ -431,8 +440,9 @@ def plan_cases(tmp: Path):
     case("another plan's digest refuses", "digest-mismatch", sha="0" * 64)
     case("another base refuses", "base-mismatch", base="c" * 40)
     case("confidence 79 refuses", "low-confidence", confidence=79)
-    protected_plan = plan_text().replace("crates/runner/src/lib.rs", ".claude/skills/msw-land/land.sh")
-    case("a protected footprint file refuses", "protected-path", text=protected_plan)
+    case("a protected footprint file refuses", "protected-path", text=plan_text([".claude/skills/msw-land/land.sh"]))
+    no_footprint = plan_text().replace('"footprint"', '"unused"')
+    case("a plan the tool refuses", "unreadable-input", text=no_footprint)
     # A duplicate or contradicts row goes to a person, whether or not its question is answered.
     named = {"id": "q1", "kind": "must_decide", "question": "Is #12 the same change?", "why": "x", "shape": "open"}
     named_asked = {"blocking-questions": ["plan: blocking question (must_decide): Is #12 the same change?"]}
@@ -451,7 +461,7 @@ def plan_cases(tmp: Path):
             f"a {relation} row with its answered question refuses",
             "related-stop",
             hits=blocking,
-            text=plan_text([named], rows),
+            text=plan_text(questions=[named], related=rows),
             reasons=named_asked,
             comments=[qa(keeper, named_record)],
             records=None,
@@ -535,7 +545,8 @@ def test_approval(tmp: Path):
 
 FAKE_SHOW = r"""#!/usr/bin/env bash
 # tool frontmatter show PATH: the document's frontmatter, written as one JSON object, refused (exit 2)
-# when it is not one, when a complete assessment has no envelope, or when the envelope's band is unknown.
+# when it is not one, when a complete assessment or landing has no envelope, when the envelope's band is
+# unknown, or when a complete plan has no footprint.
 exec python3 -I -c '
 import json, sys
 lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
@@ -546,9 +557,12 @@ try:
 except ValueError:
     sys.exit(2)
 envelope = shown.get("envelope") if isinstance(shown, dict) else None
-if not isinstance(shown, dict) or (
-    shown.get("artefact") == "assessment" and shown.get("status") == "complete" and envelope is None
-):
+if not isinstance(shown, dict):
+    sys.exit(2)
+complete = shown.get("status") == "complete"
+if complete and shown.get("artefact") in ("assessment", "landing") and envelope is None:
+    sys.exit(2)
+if complete and shown.get("artefact") == "plan" and not isinstance(shown.get("footprint"), dict):
     sys.exit(2)
 bands = ("blocked", "uncertain", "needs-review", "likely-safe", "safe")
 if envelope is not None and envelope.get("band") not in bands:
@@ -1505,6 +1519,51 @@ def test_file_children(tmp: Path):
     check("file-children a call failing partway still records the links made, then exits 1",
           done.returncode == 1 and got == ["github.com/example/repo#11"],
           f"exit {done.returncode}, calls {got}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    # An existing child: not filed and no sub-issue, its number mapped, its links made on it.
+    children = [
+        {"key": "a", "kind": "implementation", "title": "A", "components": ["agents"]},
+        {
+            "key": "x",
+            "kind": "implementation",
+            "title": "X",
+            "components": ["agents"],
+            "existing": 40,
+            "depends_on": ["a"],
+            "external_waits": [7],
+        },
+        {"key": "b", "kind": "implementation", "title": "B", "components": ["agents"], "depends_on": ["x"]},
+    ]
+    frontmatter = {"status": "complete", "artefact": "decomposition", "reason": "", "children": children}
+    (stub / "frontmatter.json").write_text(json.dumps(frontmatter) + "\n")
+    head = "".join(f"  - {json.dumps(child)}\n" for child in children)
+    text = '---\nstatus: complete\nartefact: decomposition\nreason: ""\nchildren:\n' + head + "---\n# Decomposition\n\n"
+    text += "## Children\n\n" + "".join(f"### {child['key']}\n\n{section}" for child in children) + "## Coverage\n"
+    decomposition = write(tmp, "existing.md", text)
+    for name in ("bot-gh.count", "bot-gh.created"):
+        (github / name).unlink(missing_ok=True)
+    mapfile = tmp / "existing-map.json"
+    mapfile.unlink(missing_ok=True)
+    (stub / "facts.jsonl").write_text("")
+    env = dict(HERMETIC, MSW_STUB=str(stub), MSW_RUST_BIN=str(runner), MSW_REPO="Example/Repo",
+               MSW_TOKEN="stub-token", **real)  # fmt: skip
+    done = subprocess.run([sys.executable, "-I", str(script), "1", decomposition, str(mapfile), "L", "A", base],
+                          capture_output=True, text=True, env=env)  # fmt: skip
+    calls = [json.loads(line) for line in (stub / "facts.jsonl").read_text().splitlines()]
+    got = [(c["argv"][4], json.loads(c["argv"][8])["attributes"]["mintswarm.link.kind"],
+            json.loads(c["argv"][8])["attributes"]["mintswarm.link.target"]) for c in calls]  # fmt: skip
+    want = [
+        ("1", "sub_issue", "github.com/example/repo#11"),
+        ("1", "sub_issue", "github.com/example/repo#12"),
+        ("40", "blocked_by", "github.com/example/repo#11"),
+        ("40", "blocked_by", "github.com/example/repo#7"),
+        ("12", "blocked_by", "github.com/example/repo#40"),
+    ]
+    created = (github / "bot-gh.created").read_text()
+    numbers = json.loads(mapfile.read_text()) if mapfile.exists() else None
+    ok = done.returncode == 0 and got == want and numbers == {"a": "11", "x": "40", "b": "12"}
+    ok = ok and created.count("repos/{owner}/{repo}/issues -f") == 2 and "key `x`" not in created
+    check("file-children an existing child is not filed and takes its blocked-by links on its issue", ok,
+          f"exit {done.returncode}, map {numbers}, calls {got}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def real_append(journal: Path, fact: dict):

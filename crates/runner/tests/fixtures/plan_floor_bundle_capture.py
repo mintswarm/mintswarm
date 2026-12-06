@@ -3,8 +3,8 @@
 
 Usage: plan_floor_bundle_capture.py OUT
 
-MSW_RUST_BIN must name a built mintswarm-runner: floor.py reads frontmatter through its
-`tool frontmatter show`.
+MSW_RUST_BIN must name a built mintswarm-runner: floor.py reads frontmatter, the plan's footprint
+included, through its `tool frontmatter show`, and gets the path made absolute.
 
 Builds the repository RECIPE declares in a temporary directory outside the repository, with git plumbing
 only (`hash-object`, `update-index --cacheinfo` into a temporary index, `write-tree` and `commit-tree`) under
@@ -129,24 +129,25 @@ def analysis_text() -> str:
 
 
 def plan_text(files: list, new_files: list, lines: int) -> str:
+    """A plan whose frontmatter holds its footprint, as one JSON line, which YAML reads as written, and its size."""
     footprint = {
-        "footprint": {
-            "files": files,
-            "new_files": new_files,
-            "estimated_lines": lines,
-            "production_lines": lines,
-            "new_dependencies": [],
-            "external_steps": [],
-            "gate_changes": [],
-            "overridden_assumptions": [],
-        }
+        "files": files,
+        "new_files": new_files,
+        "estimated_lines": lines,
+        "production_lines": lines,
+        "new_dependencies": [],
+        "external_steps": [],
+        "gate_changes": [],
+        "overridden_assumptions": [],
     }
     rows = "".join(f"| {c.replace('|', chr(92) + '|')} | a widget test |\n" for c in CRITERIA)
     return (
+        '---\nstatus: complete\nartefact: plan\nquestions: []\nreason: ""\n'
+        f"footprint: {json.dumps(footprint)}\n"
+        "size: {value: S, reasons: [One widget.]}\n---\n"
         "# Plan: a second widget\n\nAdd a widget.\n\n"
         "## Approach\n\nWrite it.\n\n"
         "## Steps\n\n1. **Widget** — files: as declared.\n\n"
-        f"## Footprint\n\n```json\n{json.dumps(footprint, indent=2)}\n```\n\n"
         "## Verification\n\n| Acceptance criterion | Test or check |\n| --- | --- |\n"
         f"{rows}\n## Questions\n\n"
     )
@@ -256,6 +257,8 @@ def blob(data: bytes) -> dict:
 def environment(tmp: Path) -> dict:
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp / "home"), "TMPDIR": str(tmp / "tmp"), "LC_ALL": "C"}
     env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+    if os.environ.get("MSW_RUST_BIN"):
+        env["MSW_RUST_BIN"] = str(Path(os.environ["MSW_RUST_BIN"]).resolve())
     return env
 
 

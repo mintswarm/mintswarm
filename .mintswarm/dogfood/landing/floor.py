@@ -14,7 +14,7 @@ missing value or a REF starting with `-` is unusable input. The first action is 
 stale .mintswarm/job/outputs/landing-floor.json; when that fails, the input
 is unusable.
 
-The footprint parser, the glob matching, the configuration checks and the
+The footprint reader, the glob matching, the configuration checks and the
 gate words come from ../plan-approval/floor.py, the plan floor, found next
 to this script through its own path and loaded by file path, never through
 the working directory. Its own verdict, .mintswarm/job/outputs/floor.json,
@@ -25,8 +25,10 @@ landing decision's job, not this script's).
 
 Inputs:
 
-- PATH after --plan, the approved plan, read as UTF-8. Its footprint is parsed exactly
-  as the plan floor parses it (see plan-approval/floor.py).
+- PATH after --plan, the approved plan, read as UTF-8. Its footprint is the
+  `footprint` key of its frontmatter, read exactly as the plan floor reads it
+  (see plan-approval/floor.py), through `mintswarm-runner tool frontmatter
+  show`: $MSW_RUST_BIN when it is set, runner-at-base.sh otherwise.
 - NAMES, the issue's components, comma-separated in the issue's order.
 - REF after --base, the base ref. The configuration is .mintswarm/config.yaml
   at the commit it resolves to, read with `git show` and converted with
@@ -144,8 +146,8 @@ Rules, evaluated in this order. The changed paths are every path in the
 diff, deletions and mode-only changes included; the declared paths are the
 footprint's `files` plus each new dependency's `manifest`.
 
-  footprint                  the plan's footprint is unusable, by the plan
-                             floor's definition
+  footprint                  the plan's frontmatter is not usable or holds
+                             no footprint, by the plan floor's definition
   undeclared-files           a changed path is not a declared path, compared
                              exactly
   undeclared-new-files       an added path is not in `new_files`, compared
@@ -206,8 +208,7 @@ plus deleted lines of the diff are over floor(estimated_lines ×
 lines_factor), or those of the paths that match no
 pipeline.non_production glob (the plan floor's globs, its
 defaults when absent) are over floor(production_lines × lines_factor),
-production_lines being estimated_lines in a footprint without it, each
-computed exactly, the overrun is recorded as a reason in the verdict's
+each computed exactly, the overrun is recorded as a reason in the verdict's
 `evidence`. Evidence never makes a hit, changes the verdict or the exit
 code; it is there for the landing decision and the judge to weigh as a
 doubt. It is empty when `footprint` is a hit.
@@ -910,7 +911,7 @@ def footprint_rules(footprint: dict, entries: list, new: list, gitlinks: set, la
         )
     limit = line_limit(footprint["production_lines"], landing["lines_factor"])
     production = sum(a + d for path, a, d in entries if a is not None and not P.matching(cfg["non_production"], path))
-    # With production_lines equal to estimated_lines (a seven-key footprint too) the total check covers it.
+    # With production_lines equal to estimated_lines the total check covers it.
     if footprint["production_lines"] < footprint["estimated_lines"] and production > limit:
         evidence.append(
             f"the diff counts {production} production lines, over the limit of {limit} "
@@ -1163,7 +1164,7 @@ def judge(args: dict, store: str, base: str, head: str) -> int:
     entries, new, gitlinks = read_diff(base, head, store)
 
     try:
-        footprint = P.parse_footprint(data.decode("utf-8"))
+        footprint = P.plan_footprint(data.decode("utf-8"))
     except P.FootprintError as exc:
         footprint = None
         results = [{"rule": "footprint", "result": "hit", "reasons": [str(exc)]}]

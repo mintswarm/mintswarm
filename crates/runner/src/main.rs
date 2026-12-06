@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use clap::{Parser, Subcommand};
 use mintswarm_github::GITHUB_API;
 use mintswarm_rules::exit::{self, Outcome, Unusable, Verdict};
+use mintswarm_runner::corpus::embed::{Embedder, model_dir};
 use mintswarm_runner::exec::gate_slots::SLOT_ROOT;
 use mintswarm_runner::journal::{self, JOURNAL_ENV};
 use mintswarm_runner::popular_names;
@@ -23,7 +24,7 @@ use mintswarm_runner::tool::landing_facts;
 use mintswarm_runner::tool::landing_floor;
 use mintswarm_runner::tool::report_gates;
 use mintswarm_runner::tool::{
-    address, artefact, check, commit, decomposition_floor, fact, frontmatter, gate_launch,
+    address, artefact, check, commit, corpus, decomposition_floor, fact, frontmatter, gate_launch,
     gate_paths, gate_select, glossary, guideline_pack, job_inputs, msw_vcs, plan_decision,
     plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates, save_output,
     ship, size,
@@ -364,6 +365,18 @@ enum Tool {
     )]
     AncestorDecisions {
         /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Fill the runner directory's tracker corpus from the project's GitHub tracker with
+    /// MSW_TOKEN, in one incremental pass (sync)
+    #[command(
+        name = "corpus",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool corpus sync --runner-dir DIR --project-setup FILE [--rebuild]"
+    )]
+    Corpus {
+        /// `sync ...`, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -829,6 +842,24 @@ fn main() -> ExitCode {
                 &cwd,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            )
+        }
+        Command::Tool(Tool::Corpus { .. }) => {
+            let (argv, cwd) = operands_and_cwd();
+            corpus::dispatch(
+                &argv,
+                &corpus::Context {
+                    cwd,
+                    env: &|name| std::env::var_os(name),
+                    api_base: GITHUB_API,
+                    embedder: &|dir| {
+                        model_dir::open(dir)
+                            .map(|embedder| Box::new(embedder) as Box<dyn Embedder>)
+                            .map_err(|err| chain(&err))
+                    },
+                },
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             )

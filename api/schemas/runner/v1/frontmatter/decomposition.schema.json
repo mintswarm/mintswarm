@@ -31,6 +31,14 @@
               "null"
             ]
           },
+          "existing": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "external_waits": {
             "items": {
               "maximum": 4294967295,

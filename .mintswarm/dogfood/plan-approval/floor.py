@@ -18,13 +18,11 @@ input is unusable.
 
 Inputs:
 
-- PATH, the plan, read as UTF-8. Its footprint is the `## Footprint` section
-  (see the plan stage): a single "```json" block holding
-  {"footprint": {"files", "new_files", "estimated_lines", "new_dependencies",
-  "external_steps", "gate_changes", "overridden_assumptions"}}, keys in that
-  order, or the same with "production_lines" right after "estimated_lines".
-  A footprint without it reads as one whose production_lines is
-  estimated_lines.
+- PATH, the plan, read as UTF-8. Its footprint is the `footprint` key of its
+  frontmatter (see the plan stage), read through `mintswarm-runner tool
+  frontmatter show` (below), whose domain reader has checked it; prose is
+  never read. A list the frontmatter leaves out or sets to null reads as
+  empty.
 - NAMES, the issue's components, comma-separated in the issue's order.
 - REF, the base ref. The configuration is .mintswarm/config.yaml at the
   commit REF resolves to, read with `git show` and converted with
@@ -123,20 +121,11 @@ character other than `/`; everything else is literal.
 Rules, evaluated in this order. The declared paths are `files` plus each
 new dependency's `manifest`.
 
-  footprint                  the footprint is missing, misplaced, not strict
-                             JSON (no duplicate keys, NaN or Infinity, no
-                             integer outside i64 and u64, no nesting deeper
-                             than 512), not
-                             of the shape above (lists without null or
-                             repeated values, `estimated_lines` an integer
-                             of 0 or more, `production_lines` an integer
-                             from 0 to `estimated_lines`, never a boolean,
-                             `files` not empty, every
-                             `new_files` path in `files`)
-                             or declares a path that is empty, absolute,
-                             starts with `./`, ends with `/`, has an empty,
-                             `.` or `..` segment, a control character, `\\`,
-                             `*`, `?`, `[` or `]`, or is under .mintswarm/job/
+  footprint                  the plan's frontmatter is not usable (it does
+                             not read, by the domain reader's rules on the
+                             footprint and the size too, or is not a
+                             plan's), or it holds no footprint, as a failed
+                             plan may; one fixed reason each
   require-human-paths        a declared path matches require_human.paths,
                              compared case-insensitively
   require-human-components   one of NAMES is in require_human.components, or
@@ -190,10 +179,7 @@ new dependency's `manifest`.
                              frontmatter's `related` list that no
                              `must_decide` question (from the same
                              source) names (below), as `plan: <relation>
-                             <item>: no must_decide question names it`,
-                             or, with a result record, `plan: the
-                             frontmatter is not usable` when it opens a
-                             frontmatter that does not read
+                             <item>: no must_decide question names it`
   acceptance-criteria        the criteria the first cells of the plan's
                              `## Verification` table quote are not the
                              issue's `## Acceptance criteria`, compared as
@@ -218,11 +204,12 @@ of objects, each with a string `question` and a `kind` of `must_decide`,
 frontmatter when its first line is exactly `---`; it is usable when
 `mintswarm-runner tool frontmatter show` reads it as its kind's, by the one
 strict schema the savers use, and whose questions are then read as a
-record's. The tool is $MSW_RUST_BIN when that is set, an executable path,
-and otherwise `runner-at-base.sh frontmatter` beside this directory. A
-question names a related item when the item occurs in its text with no
-ASCII letter, digit, `_`, `-`, `.` or `/` just before it and no ASCII
-letter, digit or `_` just after it; an empty item is never named.
+record's. The plan's footprint is read the same way. The tool is
+$MSW_RUST_BIN when that is set, an executable path, and otherwise
+`runner-at-base.sh frontmatter` beside this directory. A question names a
+related item when the item occurs in its text with no ASCII letter, digit,
+`_`, `-`, `.` or `/` just before it and no ASCII letter, digit or `_` just
+after it; an empty item is never named.
 
 The limits of the limit-* rules are NAMES': per key, the largest
 limits_by_component override among NAMES, and the flat limit where none
@@ -301,7 +288,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import unicodedata
 import urllib.parse
 from pathlib import Path
 
@@ -347,17 +333,11 @@ MODE_KEYS = (
 )
 LIMITS = ("files", "lines", "new_files")
 MIN_CONFIDENCE = 90  # the default and lowest pipeline.plan.approval.min_confidence
-FOOTPRINT_KEYS = (
-    "files",
-    "new_files",
-    "estimated_lines",
-    "new_dependencies",
-    "external_steps",
-    "gate_changes",
-    "overridden_assumptions",
-)
-# The eight-key footprint: production_lines right after estimated_lines.
-FOOTPRINT_KEYS_V2 = FOOTPRINT_KEYS[:3] + ("production_lines",) + FOOTPRINT_KEYS[3:]
+# The footprint's lists, which read as empty when the frontmatter leaves them out or sets them to null.
+FOOTPRINT_LISTS = ("files", "new_files", "new_dependencies", "external_steps", "gate_changes", "overridden_assumptions")
+# The footprint rule's two fixed reasons, as rules::plan_floor::footprint words them.
+NOT_USABLE = "the plan's frontmatter is not usable"
+NO_FOOTPRINT = "the plan's frontmatter holds no footprint"
 # pipeline.non_production when absent: paths whose lines are not production lines.
 NON_PRODUCTION = (
     "**/tests/**",
@@ -402,7 +382,6 @@ USAGE = (
     "usage: floor.py --plan PATH --components NAMES --base REF "
     "[--issue-document PATH] [--analysis PATH] [--screen PATH]"
 )
-FENCE = re.compile(r"^[ \t]*(?:`{3,}|~{3,})json", re.IGNORECASE)
 REASON_LIMIT = 200
 QUESTION_KINDS = ("must_decide", "recommended", "assumption")
 KIND = "- **Kind:**"
@@ -413,13 +392,10 @@ CHECKBOX = re.compile(r"\[[ x]\](?:[ \t]+|$)(.*)", re.DOTALL)
 SEPARATOR_CELL = re.compile(r"[ \t]*:?-{3,}:?[ \t]*")
 CELL_BAR = re.compile(r"(?<!\\)\|")
 HASH = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-MAX_DEPTH = 512  # the deepest nesting of arrays and objects a footprint may have, as rules::json reads it
 # Every YAML failure, whether yq rejects the config or its JSON is not strict (a duplicate key, for one): no key
 # path, as rules::plan_floor words it.
 NOT_YAML = f"config: {CONFIG} at the base is not valid YAML"
 NOT_UTF8_CONFIG = f"config: {CONFIG} at the base is not UTF-8"
-# The integers rules::json reads: those that fit in i64 or u64.
-INT_RANGE = (-(2**63), 2**64 - 1)
 STORE_PREFIX = "msw-floor-objects-"
 # Dropped by neutral_git_env(): config and diff settings passed through the environment, and the
 # repository-local variables (readiness/check.py's GIT_LOCAL_ENV), so no variable points git elsewhere.
@@ -464,7 +440,7 @@ class InputError(errors.DomainError):
 
 
 class FootprintError(errors.DomainError):
-    """The footprint rule is a hit."""
+    """The footprint rule is a hit; the message is NOT_USABLE or NO_FOOTPRINT."""
 
 
 class DocumentError(errors.DomainError):
@@ -532,10 +508,6 @@ def _no_constant(name: str):
 
 def strict_json(text: str):
     return json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
-
-
-def canonical(value) -> str:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
 
 # --- arguments -----------------------------------------------------------
@@ -965,7 +937,7 @@ def prepare(commit: str, components: list, plan: bytes, git_dir=None) -> tuple:
     return config, validate_config(config, components)
 
 
-# --- footprint -----------------------------------------------------------
+# --- plan ----------------------------------------------------------------
 
 
 def read_failure(what: str, path, exc: BaseException) -> InputError:
@@ -980,217 +952,6 @@ def read_failure(what: str, path, exc: BaseException) -> InputError:
 
 def read_plan(path: str) -> bytes:
     return read_document(path, "plan")
-
-
-def is_heading(line: str) -> bool:
-    return line.startswith("## ")
-
-
-def locate_footprint(lines: list) -> str:
-    sections = [i for i, line in enumerate(lines) if line == "## Footprint"]
-    if not sections:
-        raise FootprintError("no '## Footprint' section")
-    if len(sections) > 1:
-        raise FootprintError(f"{len(sections)} '## Footprint' sections")
-    section = sections[0]
-    before = [lines[i] for i in range(section) if is_heading(lines[i])]
-    if not before or before[-1] != "## Steps":
-        found = repr(before[-1]) if before else "nothing"
-        raise FootprintError(f"'## Footprint' must follow '## Steps', it follows {found}")
-    fences = [i for i, line in enumerate(lines) if FENCE.match(line)]
-    if len(fences) != 1:
-        raise FootprintError(f"{len(fences)} json fences in the plan, expected 1")
-    start = fences[0]
-    if lines[start] != "```json":
-        raise FootprintError(f"line {start + 1}: the json fence must be exactly '```json'")
-    previous = next((lines[i] for i in range(start - 1, -1, -1) if lines[i].strip()), None)
-    if previous != "## Footprint":
-        raise FootprintError("the json fence must come right after '## Footprint'")
-    end = next((i for i in range(start + 1, len(lines)) if lines[i] == "```"), None)
-    if end is None:
-        raise FootprintError("the json fence is not closed")
-    for i in range(end + 1, len(lines)):
-        if is_heading(lines[i]):
-            break
-        if lines[i].strip():
-            raise FootprintError(f"line {i + 1}: text after the footprint block")
-    return "\n".join(lines[start + 1 : end])
-
-
-def check_path(path: str, where: str) -> None:
-    def bad(why: str):
-        raise FootprintError(f"{where}: {path!r} {why}")
-
-    if path == "":
-        bad("is empty")
-    if any(unicodedata.category(c) == "Cc" for c in path):
-        bad("has a control character")
-    for c in "\\*?[]":
-        if c in path:
-            bad(f"has {c!r}")
-    if path.startswith("/"):
-        bad("is absolute")
-    if path.startswith("./"):
-        bad("starts with './'")
-    if path.endswith("/"):
-        bad("ends with '/'")
-    if any(segment in ("", ".", "..") for segment in path.split("/")):
-        bad("has an empty, '.' or '..' segment")
-    lower = path.lower()
-    if lower == ".mintswarm/job" or lower.startswith(".mintswarm/job/"):
-        bad("is under .mintswarm/job/")
-
-
-def check_list(value, key: str) -> list:
-    if not isinstance(value, list):
-        raise FootprintError(f"{key} must be a list")
-    seen = set()
-    for item in value:
-        if item is None:
-            raise FootprintError(f"{key} holds null")
-        form = canonical(item)
-        if form in seen:
-            raise FootprintError(f"{key} holds {form} twice")
-        seen.add(form)
-    return value
-
-
-def check_entries(value: list, key: str, fields: tuple) -> None:
-    for item in value:
-        if not isinstance(item, dict) or set(item) != set(fields) or len(item) != len(fields):
-            raise FootprintError(f"each {key} entry must have exactly {', '.join(fields)}")
-        for field in fields:
-            if not isinstance(item[field], str):
-                raise FootprintError(f"{key}.{field} must be a string")
-
-
-def too_deep(text: str):
-    """The offset of the first `[` or `{` outside strings nested deeper than MAX_DEPTH, where rules::json stops if
-    nothing before it is wrong, or None when there is none."""
-    depth = 0
-    in_string = False
-    i = 0
-    while i < len(text):
-        c = text[i]
-        if in_string:
-            if c == "\\":
-                i += 1
-            elif c == '"':
-                in_string = False
-        elif c == '"':
-            in_string = True
-        elif c in "[{":
-            depth += 1
-            if depth > MAX_DEPTH:
-                return i
-        elif c in "]}":
-            depth -= 1
-        i += 1
-    return None
-
-
-def decode_failure(exc: json.JSONDecodeError) -> str:
-    """Where decoding stopped, as rules::json reports it: at a closing `]` or `}` right after a comma, the comma,
-    as Python 3.13 and later report it."""
-    pos = exc.pos
-    if exc.doc[pos : pos + 1] in ("]", "}"):
-        before = exc.doc[:pos].rstrip(" \t\n\r")
-        if before.endswith(","):
-            pos = len(before) - 1
-    line, column = errors.text_position(exc.doc, pos)
-    return f"not valid JSON: line {line} column {column}"
-
-
-def _bounded_int(digits: str) -> int:
-    """An integer of the footprint, which rules::json reads only in i64 or u64; checked before int(), so no digit
-    limit of Python's is ever reached."""
-    if len(digits.lstrip("-")) <= 20:
-        value = int(digits)
-        if INT_RANGE[0] <= value <= INT_RANGE[1]:
-            return value
-    raise JsonError("an integer is out of range")
-
-
-def strict_footprint(text: str):
-    """text read as strict JSON with the footprint's hooks: no duplicate key, constant or integer outside i64 and
-    u64."""
-    return json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_no_constant, parse_int=_bounded_int)
-
-
-def footprint_json(block: str):
-    """The footprint block read as strict JSON; a FootprintError with a fixed cause when it is not.
-
-    The first error in the text is the one reported, as rules::json reads it in one pass. Past a container nested
-    deeper than MAX_DEPTH, only the text before it is decoded: an error of the decoder or a hook there comes first;
-    an error at the cut, where the deep container stands as a value, is the depth error; and a cut where no value
-    may stand, or after a whole document, is a syntax error there, as rules::json reports it."""
-    prefix = "the footprint is not strict JSON: "
-    deep = too_deep(block)
-    try:
-        if deep is None:
-            return strict_footprint(block)
-        strict_footprint(block[:deep])
-    except JsonError as error:
-        raise FootprintError(prefix + str(error)) from error
-    except json.JSONDecodeError as exc:
-        if deep is None or exc.pos < deep:
-            raise FootprintError(prefix + decode_failure(exc)) from exc
-        # At the cut: the deep container is the error when a value may stand there, as with `[]` in its place,
-        # which no token before the cut can run on into, as a number would run on into `0`.
-        try:
-            strict_footprint(block[:deep] + "[]")
-        except json.JSONDecodeError as cut:
-            if cut.pos > deep:
-                line, column = errors.text_position(block, deep)
-                raise FootprintError(prefix + f"nested deeper than {MAX_DEPTH}: line {line} column {column}") from exc
-        except JsonError:
-            pass
-    line, column = errors.text_position(block, deep)
-    raise FootprintError(prefix + f"not valid JSON: line {line} column {column}")
-
-
-def parse_footprint(text: str) -> dict:
-    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
-    block = locate_footprint(lines)
-    document = footprint_json(block)
-    if not isinstance(document, dict) or list(document) != ["footprint"]:
-        raise FootprintError("the top level must be an object with the single key 'footprint'")
-    footprint = document["footprint"]
-    if not isinstance(footprint, dict):
-        raise FootprintError("footprint must be an object")
-    if tuple(footprint) not in (FOOTPRINT_KEYS, FOOTPRINT_KEYS_V2):
-        raise FootprintError(
-            f"footprint keys must be exactly {', '.join(FOOTPRINT_KEYS)}, in that order, "
-            "optionally with production_lines right after estimated_lines"
-        )
-    lines_ = footprint["estimated_lines"]
-    if not isinstance(lines_, int) or isinstance(lines_, bool) or lines_ < 0:
-        raise FootprintError(f"estimated_lines must be an integer of 0 or more, not {lines_!r}")
-    production = footprint.get("production_lines", lines_)
-    if not isinstance(production, int) or isinstance(production, bool) or not 0 <= production <= lines_:
-        raise FootprintError(f"production_lines must be an integer from 0 to estimated_lines, not {production!r}")
-    for key in FOOTPRINT_KEYS:
-        if key != "estimated_lines":
-            check_list(footprint[key], key)
-    for key in ("files", "new_files", "external_steps", "gate_changes"):
-        if not all(isinstance(item, str) for item in footprint[key]):
-            raise FootprintError(f"{key} must hold strings")
-    check_entries(footprint["new_dependencies"], "new_dependencies", ("name", "manifest"))
-    check_entries(footprint["overridden_assumptions"], "overridden_assumptions", ("assumption", "reason"))
-    if not footprint["files"]:
-        raise FootprintError("files is empty: a plan changes at least one file")
-    for path in footprint["new_files"]:
-        if path not in footprint["files"]:
-            raise FootprintError(f"new_files: {path!r} is not in files")
-    for path in footprint["files"]:
-        check_path(path, "files")
-    for path in footprint["new_files"]:
-        check_path(path, "new_files")
-    for dep in footprint["new_dependencies"]:
-        check_path(dep["manifest"], "new_dependencies.manifest")
-    if "production_lines" not in footprint:  # a seven-key footprint: every line is a production line
-        footprint = {key: production if key == "production_lines" else footprint[key] for key in FOOTPRINT_KEYS_V2}
-    return footprint
 
 
 # --- rules ---------------------------------------------------------------
@@ -1481,8 +1242,9 @@ def frontmatter_command(path: str) -> list:
     return ["bash", str(here / "runner-at-base.sh"), "frontmatter", "show", path]
 
 
-def frontmatter_shown(text: str) -> dict:
-    """A document's frontmatter as `tool frontmatter show` prints it; raises RecordError when the tool refuses it."""
+def shown_frontmatter(text: str):
+    """A document's frontmatter as `tool frontmatter show` prints it, a dict, or None when the tool refuses it or
+    prints no JSON object."""
     with tempfile.TemporaryDirectory(prefix="msw-floor-frontmatter-") as tmp:
         path = os.path.join(tmp, "document.md")
         with open(path, "w", encoding="utf-8", newline="") as handle:
@@ -1492,14 +1254,12 @@ def frontmatter_shown(text: str) -> dict:
         except OSError as exc:
             raise cannot_run("mintswarm-runner", exc) from exc
     if shown.returncode != 0:
-        raise RecordError("the frontmatter is not usable")
+        return None
     try:
         frontmatter = strict_json(shown.stdout.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-        raise RecordError("the frontmatter is not usable") from exc
-    if not isinstance(frontmatter, dict):
-        raise RecordError("the frontmatter is not usable")
-    return frontmatter
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return frontmatter if isinstance(frontmatter, dict) else None
 
 
 def frontmatter_questions(frontmatter: dict) -> list:
@@ -1519,14 +1279,28 @@ UNREAD = object()
 
 
 def read_frontmatter(text: str):
-    """What frontmatter_shown gives for a document that opens a frontmatter block, or None when it has none or
+    """What shown_frontmatter gives for a document that opens a frontmatter block, or None when it has none or
     the tool refuses it."""
     if not has_frontmatter(text):
         return None
-    try:
-        return frontmatter_shown(text)
-    except RecordError:
-        return None
+    return shown_frontmatter(text)
+
+
+def plan_footprint(text: str) -> dict:
+    """The footprint of the plan text, from its frontmatter, every list absent or null read as empty; a failed
+    plan's too, when it has one. Raises FootprintError with NOT_USABLE when the frontmatter does not read or is not
+    a plan's, and with NO_FOOTPRINT when it holds no footprint."""
+    if text.split("\n", 1)[0] != "---":
+        raise FootprintError(NOT_USABLE)
+    frontmatter = shown_frontmatter(text)
+    if frontmatter is None or frontmatter.get("artefact") != "plan":
+        raise FootprintError(NOT_USABLE)
+    footprint = frontmatter.get("footprint")
+    if footprint is None:
+        raise FootprintError(NO_FOOTPRINT)
+    if not isinstance(footprint, dict):
+        raise FootprintError(NOT_USABLE)
+    return dict(footprint, **{key: footprint.get(key) or [] for key in FOOTPRINT_LISTS})
 
 
 def question_reasons(text: str, what: str, record=None, frontmatter=UNREAD) -> list:
@@ -1545,7 +1319,7 @@ def question_reasons(text: str, what: str, record=None, frontmatter=UNREAD) -> l
             if not has_frontmatter(text):
                 return [f"{what}: no result record and no frontmatter"]
             if frontmatter is UNREAD:
-                frontmatter = frontmatter_shown(text)
+                frontmatter = shown_frontmatter(text)
             if frontmatter is None:
                 raise RecordError("the frontmatter is not usable")
             questions = frontmatter_questions(frontmatter)
@@ -1582,13 +1356,10 @@ def plan_related_reasons(text: str, record=None, frontmatter=None) -> list:
     """The plan's related reasons under blocking-questions; frontmatter is what read_frontmatter gave for it.
 
     The related list comes only from the plan's own frontmatter; a plan without one has none. The
-    must_decide questions come from the record when there is one, and otherwise from the frontmatter. With
-    a record, a frontmatter that does not read is `plan: the frontmatter is not usable`; without one,
-    question_reasons already says so."""
-    if not has_frontmatter(text):
+    must_decide questions come from the record when there is one, and otherwise from the frontmatter. A
+    frontmatter that does not read gives none: the footprint rule already says so."""
+    if not has_frontmatter(text) or frontmatter is None:
         return []
-    if frontmatter is None:
-        return [] if record is None else ["plan: the frontmatter is not usable"]
     rows = frontmatter.get("related")
     try:
         questions = record_questions(record) if record is not None else frontmatter_questions(frontmatter)
@@ -1760,7 +1531,7 @@ def conclude(
     or None when none is given, and the records the result records' texts beside the analysis and the plan, or
     None when there is none."""
     try:
-        footprint = parse_footprint(plan_text)
+        footprint = plan_footprint(plan_text)
     except FootprintError as error:
         footprint = None
         rules = [{"rule": "footprint", "result": "hit", "reasons": [str(error)]}]

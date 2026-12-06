@@ -1,3 +1,35 @@
+---
+status: "complete"
+artefact: "plan"
+questions: []
+reason: ""
+footprint:
+  files:
+    - ".mintswarm/dogfood/run-gates.py"
+    - ".mintswarm/dogfood/reporters/ctrf-to-junit.py"
+    - ".mintswarm/dogfood/report-gates.py"
+    - ".mintswarm/config.yaml"
+    - ".mintswarm/stages/gates.md"
+    - ".claude/agents/msw-gates.md"
+    - ".mintswarm/stages.md"
+    - ".mintswarm/dogfood/save-output.py"
+    - ".mintswarm/dogfood/render-agents.py"
+    - ".mintswarm/stages/README.md"
+  new_files:
+    - ".mintswarm/dogfood/reporters/ctrf-to-junit.py"
+    - ".mintswarm/dogfood/report-gates.py"
+  estimated_lines: 920
+  production_lines: 920
+  new_dependencies: []
+  external_steps: []
+  gate_changes:
+    - "agents-drift: its script render-agents.py changes"
+  overridden_assumptions: []
+size:
+  value: "XL"
+  reasons:
+    - "Historic plan, sized at its lines floor."
+---
 # Plan: Gate results in CTRF, with pluggable report converters
 
 Fixture modelled on the plan of #12 (component `agents`), for selftest.py.
@@ -16,35 +48,3 @@ Derived from the approved plan of #12, merged as a19e259, component `agents`. `f
 6. **Stage conventions** — files: `.mintswarm/stages.md`.
 7. **Text after the result block** — files: `.mintswarm/dogfood/save-output.py`.
 8. **Line separators in frontmatter** — files: `.mintswarm/dogfood/render-agents.py`, `.mintswarm/stages/README.md`.
-
-## Footprint
-
-```json
-{
-  "footprint": {
-    "files": [
-      ".mintswarm/dogfood/run-gates.py",
-      ".mintswarm/dogfood/reporters/ctrf-to-junit.py",
-      ".mintswarm/dogfood/report-gates.py",
-      ".mintswarm/config.yaml",
-      ".mintswarm/stages/gates.md",
-      ".claude/agents/msw-gates.md",
-      ".mintswarm/stages.md",
-      ".mintswarm/dogfood/save-output.py",
-      ".mintswarm/dogfood/render-agents.py",
-      ".mintswarm/stages/README.md"
-    ],
-    "new_files": [
-      ".mintswarm/dogfood/reporters/ctrf-to-junit.py",
-      ".mintswarm/dogfood/report-gates.py"
-    ],
-    "estimated_lines": 920,
-    "new_dependencies": [],
-    "external_steps": [],
-    "gate_changes": [
-      "agents-drift: its script render-agents.py changes"
-    ],
-    "overridden_assumptions": []
-  }
-}
-```

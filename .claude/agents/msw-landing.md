@@ -13,7 +13,7 @@ You judge a change you did not make, against the plan that was approved for it. 
 ## Inputs
 
 - `.mintswarm/job/inputs/issue.md`: the implementation issue, with its components and acceptance criteria.
-- `.mintswarm/job/inputs/artefacts/plan.md`: the approved plan, with its `## Footprint`.
+- `.mintswarm/job/inputs/artefacts/plan.md`: the approved plan, with its `footprint` in its frontmatter.
 - `.mintswarm/job/inputs/diff.patch`: the change against its base.
 - `.mintswarm/job/inputs/landing/facts.json`: the facts about the change's PR:
   - `head`, `base`: the full commit hashes of the change's head and base.
@@ -56,9 +56,9 @@ You do not get the analysis, the handoff, the implementer's reasoning or the lan
   - Every round in `facts.json` has its directory under `.mintswarm/job/inputs/rounds/`, with files whose sha256 match its `files`, and a `round.json` whose `head` equals its `commit`.
   - When `approval.decision` is present, the sha256 of `artefacts/plan.md` equals `approval.decision.record.subject.plan.sha256`.
 - **Acceptance criteria.** For each acceptance criterion in `issue.md`, quoted as the issue has it: the evidence for it in the change (the diff, the code around it, a test the gates ran), and whether the change meets it, `yes`, `partly` or `no`. A criterion the change leaves out, or meets only in part, is `no` or `partly`; a criterion a maintainer decision rereads is judged as the nearest decision rereads it: the issue's own decisions in `issue.md` first, then the parent's in `ancestors.md`, then further ancestors in order, the latest winning within one issue, citing that decision's issue and URL in the evidence.
-- **Conformance.** Each of the footprint fields against the diff, counted as `msw-vcs diff --job --numstat`:
+- **Conformance.** Each of the fields of the `footprint` in the plan's frontmatter, as declared there, against the diff, counted as `msw-vcs diff --job --numstat`:
   - the changed paths against `files`, and the added paths against `new_files`;
-  - the numstat total, added plus deleted lines, against `estimated_lines` and the limit floor(`estimated_lines` × `lines_factor`), and the production lines, those of the paths that match no `pipeline.non_production` glob (the plan floor's defaults when the key is absent), leaving out the added and deleted lines that hold only a comment by the rule in `crates/rules/src/landing_floor/comments.rs`, judged from `msw-vcs diff --job --patch` (the total stays the numstat count, comment lines included), against `production_lines` and the limit floor(`production_lines` × `lines_factor`), a footprint without `production_lines` counting it as `estimated_lines`; a total or production count over its limit is a doubt (see Bands), not a breach of the footprint; an entry the numstat cannot measure, a binary file (`-` counts) or a gitlink (mode `160000` on either side in `msw-vcs diff --job --raw`), still means the diff is not within the footprint;
+  - the numstat total, added plus deleted lines, against `estimated_lines` and the limit floor(`estimated_lines` × `lines_factor`), and the production lines, those of the paths that match no `pipeline.non_production` glob (the plan floor's defaults when the key is absent), leaving out the added and deleted lines that hold only a comment by the rule in `crates/rules/src/landing_floor/comments.rs`, judged from `msw-vcs diff --job --patch` (the total stays the numstat count, comment lines included), against `production_lines` and the limit floor(`production_lines` × `lines_factor`); a total or production count over its limit is a doubt (see Bands), not a breach of the footprint; an entry the numstat cannot measure, a binary file (`-` counts) or a gitlink (mode `160000` on either side in `msw-vcs diff --job --raw`), still means the diff is not within the footprint;
   - added dependencies, and the manifests that declare them, against `new_dependencies`;
   - any change to `.mintswarm/config.yaml`, or to a file that a base or head `pipeline.gates.run` command names, against `gate_changes`;
   - for `external_steps` and `overridden_assumptions`, only the signs in the diff (new secrets, settings, manual steps); state that they are unverifiable otherwise.
@@ -109,7 +109,7 @@ Pick exactly one band. Check them in this order and take the first whose conditi
 1. `blocked` (shown as Blocked), confidence 0, when any unusable trigger holds. Name every trigger that holds in `hard_triggers`, of either kind. An unusable trigger is never weighed against anything: it forces `confidence: 0`, whatever else the change does well. The unusable triggers:
    - `criterion-not-met`: an acceptance criterion is `no`.
    - `outside-footprint`: a changed path is outside `files`, or an added path is outside `new_files`; or an entry cannot be measured (a binary file or a gitlink); or a dependency appears that `new_dependencies` does not declare; or `.mintswarm/config.yaml` or a gate-named file changed without a `gate_changes` entry for it.
-   - `footprint-unusable`: the plan has no `## Footprint`, or it does not parse.
+   - `footprint-unusable`: the plan's frontmatter does not read, or holds no `footprint`.
    - `process-not-passed`: a CI check on the head is missing, failed or still pending: no check is listed while the base has `.github/workflows` (`msw-vcs show base:.github/workflows`), a check completed with a conclusion other than `success`, or a check is still running (a check run with a `null` conclusion or a commit status `pending`); or there is no review round, or the latest one is `changes_required`, lists a finding at or above `pipeline.clear`, or is not `current`. A missing, failed or stale kept gate round never fires it.
    - `inconsistent-inputs`: a consistency check fails, or an input other than the four required ones is absent or cannot be read (a kept round, `ancestors.md`, the base config).
 2. `uncertain` (shown as Uncertain), confidence 1 to 49, when no unusable trigger holds and any of these holds:
@@ -212,7 +212,7 @@ envelope:
 | Acceptance criterion | Evidence in the change | Met |
 | --- | --- | --- |
 ## Conformance
-| Footprint field | Declared | In the diff | Within |
+| Footprint field | Declared in the plan's frontmatter | In the diff | Within |
 | --- | --- | --- | --- |
 ## Implementation decisions
 ## Process

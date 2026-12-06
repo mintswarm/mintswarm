@@ -1,3 +1,25 @@
+---
+status: "complete"
+artefact: "plan"
+questions: []
+reason: ""
+footprint:
+  files:
+    - ".github/CODEOWNERS"
+  new_files:
+    - ".github/CODEOWNERS"
+  estimated_lines: 2
+  production_lines: 2
+  new_dependencies: []
+  external_steps:
+    - "After merge, the maintainer turns on Code Owner review (require_code_owner_review) in the master ruleset under their own admin login."
+  gate_changes: []
+  overridden_assumptions: []
+size:
+  value: "XS"
+  reasons:
+    - "Historic plan, sized at its lines floor."
+---
 # Plan: CODEOWNERS for the maintainer
 
 Fixture modelled on the plan of #19 (component `tooling`), for selftest.py.
@@ -10,25 +32,3 @@ Derived from the approved plan of #19, merged as 4e7ba0a, component `tooling`. `
 
 1. **Add the file** — files: `.github/CODEOWNERS` (new).
 2. **Maintainer: turn on Code Owner review** — files: none.
-
-## Footprint
-
-```json
-{
-  "footprint": {
-    "files": [
-      ".github/CODEOWNERS"
-    ],
-    "new_files": [
-      ".github/CODEOWNERS"
-    ],
-    "estimated_lines": 2,
-    "new_dependencies": [],
-    "external_steps": [
-      "After merge, the maintainer turns on Code Owner review (require_code_owner_review) in the master ruleset under their own admin login."
-    ],
-    "gate_changes": [],
-    "overridden_assumptions": []
-  }
-}
-```

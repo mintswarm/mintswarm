@@ -751,6 +751,33 @@ fn a_zero_wait() {
     );
 }
 
+// --- existing -------------------------------------------------------------------------
+
+#[test]
+fn a_child_naming_an_existing_issue_is_clean() {
+    clean(&decomposition(&[with(
+        child("a"),
+        "existing",
+        Some(json!(1299)),
+    )]));
+}
+
+#[test]
+fn an_existing_that_is_not_a_positive_number_is_a_block_hit() {
+    for existing in [json!(0), json!(-1), json!("x"), json!(1.5)] {
+        let run = block_hit(&decomposition(&[with(
+            child("a"),
+            "existing",
+            Some(existing.clone()),
+        )]));
+        assert_eq!(
+            run.reasons("children-block"),
+            [NOT_A_DECOMPOSITION],
+            "{existing}"
+        );
+    }
+}
+
 // --- child-sections ---------------------------------------------------------------
 
 #[test]

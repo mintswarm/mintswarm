@@ -446,3 +446,86 @@ fn unsupported_kinds_are_refused() {
     let optional = generate("WithOptional").expect("a proto3 optional field maps");
     assert_eq!(optional["properties"]["a"]["type"], "string");
 }
+
+/// The number of the `mintswarm.runner.v1.positive` field option.
+const POSITIVE_OPTION: u32 = 50110;
+
+/// `field` encoded with its options holding `positive = true`, appended by
+/// hand because `prost_types` options drop extensions.
+fn positive_field(field: &FieldDescriptorProto) -> Vec<u8> {
+    use prost::encoding::{WireType, encode_key, encode_varint};
+    let mut options = Vec::new();
+    encode_key(POSITIVE_OPTION, WireType::Varint, &mut options);
+    encode_varint(1, &mut options);
+    let mut bytes = prost::Message::encode_to_vec(field);
+    encode_key(8, WireType::LengthDelimited, &mut bytes);
+    encode_varint(options.len() as u64, &mut bytes);
+    bytes.extend(options);
+    bytes
+}
+
+/// `value` appended to `bytes` as the length-delimited field `tag`.
+fn append_message(bytes: &mut Vec<u8>, tag: u32, value: &[u8]) {
+    use prost::encoding::{WireType, encode_key, encode_varint};
+    encode_key(tag, WireType::LengthDelimited, bytes);
+    encode_varint(value.len() as u64, bytes);
+    bytes.extend_from_slice(value);
+}
+
+/// The generator's result for the message `name` of a test file added to the
+/// crate's own pool, where each message has one field `a` marked positive:
+/// `Single` a `uint32`, `Repeated` a repeated `uint32` and `Text` a `string`.
+fn generate_positive(name: &str) -> Result<Value, Error> {
+    let mut repeated = field("a", Type::Uint32, None, None);
+    repeated.label = Some(Label::Repeated.into());
+    let messages = [
+        ("Single", field("a", Type::Uint32, None, None)),
+        ("Repeated", repeated),
+        ("Text", field("a", Type::String, None, None)),
+    ];
+    let file = FileDescriptorProto {
+        name: Some("test/v1/positive.proto".to_owned()),
+        package: Some("test.v1".to_owned()),
+        syntax: Some("proto3".to_owned()),
+        dependency: vec!["mintswarm/runner/v1/artefact.proto".to_owned()],
+        ..FileDescriptorProto::default()
+    };
+    let mut bytes = prost::Message::encode_to_vec(&file);
+    for (message_name, message_field) in &messages {
+        let mut message_bytes = prost::Message::encode_to_vec(&message(message_name, vec![], &[]));
+        append_message(&mut message_bytes, 2, &positive_field(message_field));
+        append_message(&mut bytes, 4, &message_bytes);
+    }
+    let mut pool = mintswarm_proto::descriptor_pool()
+        .expect("the crate's pool decodes")
+        .clone();
+    pool.decode_file_descriptor_proto(bytes.as_slice())
+        .expect("the test file builds");
+    let descriptor = pool
+        .get_message_by_name(&format!("test.v1.{name}"))
+        .expect("the message exists");
+    schema::message_schema(&descriptor)
+}
+
+#[test]
+fn a_positive_field_has_minimum_one() {
+    let single = generate_positive("Single").expect("a positive uint32 field maps");
+    assert_eq!(
+        single["properties"]["a"],
+        serde_json::json!({ "type": "integer", "minimum": 1, "maximum": u32::MAX })
+    );
+    let repeated = generate_positive("Repeated").expect("a positive repeated uint32 field maps");
+    assert_eq!(repeated["properties"]["a"]["type"], "array");
+    assert_eq!(
+        repeated["properties"]["a"]["items"],
+        serde_json::json!({ "type": "integer", "minimum": 1, "maximum": u32::MAX })
+    );
+}
+
+#[test]
+fn a_positive_field_of_another_kind_is_refused() {
+    assert!(matches!(
+        generate_positive("Text"),
+        Err(Error::PositiveKind { .. })
+    ));
+}

@@ -62,8 +62,8 @@ pipeline:
     )
 }
 
-/// A plan whose footprint is `changes`' fields over the defaults, written in the footprint's
-/// key order.
+/// A plan whose frontmatter footprint is `changes`' fields over the defaults, written in the
+/// footprint's key order as one JSON line, which YAML reads as written.
 fn plan(changes: Value) -> String {
     let mut fields = vec![
         ("files", json!([LIB])),
@@ -86,11 +86,13 @@ fn plan(changes: Value) -> String {
     }
     let body: Vec<String> = fields
         .iter()
-        .map(|(key, value)| format!("    \"{key}\": {value}"))
+        .map(|(key, value)| format!("\"{key}\": {value}"))
         .collect();
     format!(
-        "# Plan\n\n## Steps\n1. Change it.\n\n## Footprint\n\n```json\n{{\n  \"footprint\": {{\n{}\n  }}\n}}\n```\n",
-        body.join(",\n")
+        "---\nstatus: complete\nartefact: plan\nquestions: []\nreason: \"\"\n\
+         footprint: {{{}}}\nsize: {{value: M, reasons: [One file.]}}\n---\n\
+         # Plan\n\n## Steps\n1. Change it.\n",
+        body.join(", ")
     )
 }
 
@@ -395,7 +397,10 @@ fn a_footprint_hit_skips_exactly_the_diff_rules() {
     case.diff.push(entry("undeclared.txt", None));
     let floor = case.run();
     assert_hit(&floor, "footprint");
-    assert_eq!(reasons(&floor, "footprint"), ["no '## Footprint' section"]);
+    assert_eq!(
+        reasons(&floor, "footprint"),
+        ["the plan's frontmatter is not usable"]
+    );
     assert_eq!(floor.record().not_evaluated, DIFF_RULES);
     assert!(floor.record().evidence.is_empty());
     let names: Vec<&str> = floor

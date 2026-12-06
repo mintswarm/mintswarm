@@ -1,10 +1,14 @@
 //! The helpers the tracker tools share: the token from [`TOKEN_VAR`], the `OWNER/NAME` split,
 //! the runtime of one tool run and the reads a tracker tool needs, whether it writes or only
-//! reads. [`super::artefact`], [`super::pr`], [`super::field`], [`super::glossary`] and
-//! [`super::ancestor_decisions`] use them.
+//! reads, and the keeper's and the bee's logins from their App configs. [`super::artefact`],
+//! [`super::pr`], [`super::field`], [`super::glossary`], [`super::ancestor_decisions`] and
+//! [`super::corpus`] use them.
+
+use std::path::{Path, PathBuf};
 
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{GitHubReads, Kinds, Token};
+use mintswarm_github::{AppConfig, GitHubReads, Kinds, Token};
+use mintswarm_rules::py::repr_str;
 
 use super::run_gates::Env;
 
@@ -54,6 +58,42 @@ pub(crate) fn reads(api_base: &str, owner: &str, name: &str) -> Result<GitHubRea
         Login(UNUSED_BOT.to_owned()),
     )
     .map_err(|e| e.to_string())
+}
+
+/// The `role`'s bot login, `<slug>[bot]`, from its App config at `$variable` when set and
+/// non-empty, else at `under_home` of `$HOME`; [`super::ancestor_decisions`] and `tool corpus
+/// sync` read the keeper's and the bee's this way.
+pub(crate) fn app_login(
+    env: Env<'_>,
+    role: &str,
+    variable: &str,
+    under_home: fn(&Path) -> PathBuf,
+) -> Result<String, String> {
+    let set = |name: &str| env(name).filter(|value| !value.is_empty());
+    let path = match (set(variable), set("HOME")) {
+        (Some(path), _) => PathBuf::from(path),
+        (None, Some(home)) => under_home(Path::new(&home)),
+        (None, None) => {
+            return Err(format!(
+                "cannot find the {role}'s config: neither {variable} nor HOME is set"
+            ));
+        }
+    };
+    let config = AppConfig::load(&path)
+        .map_err(|error| format!("the {role}'s config: {error} (see README.md, Roles)"))?;
+    let usable = !config.slug.is_empty()
+        && config
+            .slug
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    if !usable {
+        return Err(format!(
+            "the {role}'s config {} has no usable slug ({}; see README.md, Roles)",
+            path.display(),
+            repr_str(&config.slug)
+        ));
+    }
+    Ok(config.bot_login().0)
 }
 
 #[cfg(test)]

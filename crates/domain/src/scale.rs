@@ -2,7 +2,7 @@
 //!
 //! A scale is a fixed, ordered list of values. A tracker field maps onto one through a
 //! [`FieldMap`](crate::field::FieldMap). [`SizeJudgement`] is a stage's judged size with its
-//! reasons, as an analysis's frontmatter holds it under `size`.
+//! reasons, as an analysis's and a plan's frontmatter hold it under `size`.
 
 use std::fmt;
 

@@ -35,6 +35,13 @@ extend google.protobuf.EnumValueOptions {
   bool artefact_without_frontmatter = 50102;
 }
 
+extend google.protobuf.FieldOptions {
+  // Set on a `uint32` or `fixed32` field, singular or repeated, whose values
+  // are positive: `crates/proto/src/schema.rs` gives it `minimum: 1`, and
+  // generation fails when it is set on a field of any other kind.
+  bool positive = 50110;
+}
+
 // The closed set of documents the pipeline writes for a work item.
 //
 // This enum is the one source of the kinds: `crates/domain/build.rs`
@@ -57,7 +64,7 @@ enum ArtefactKind {
   // An implementation plan.
   ARTEFACT_KIND_PLAN = 3 [
     (artefact_class) = ARTEFACT_CLASS_APPROVABLE,
-    (artefact_data) = "mintswarm.runner.v1.RelatedData"
+    (artefact_data) = "mintswarm.runner.v1.PlanData"
   ];
   // The decomposition of a plan into child issues.
   ARTEFACT_KIND_DECOMPOSITION = 4 [
@@ -115,6 +122,10 @@ message DecompositionChild {
   // The numbers of the existing issues in the same repository the child is
   // blocked by: its external waits.
   repeated uint32 external_waits = 6;
+  // The number of the existing issue in the same repository that the child
+  // is. The child filing step files no issue for it and writes its blocked-by
+  // links on that issue.
+  optional uint32 existing = 7 [(positive) = true];
 }
 
 // The data keys of a decomposition's frontmatter.
@@ -154,7 +165,8 @@ message RelatedItem {
   string evidence = 3;
 }
 
-// The data keys of a design or a plan's frontmatter: the related list.
+// The data keys of a design's frontmatter: the related list. The analysis,
+// the plan and the decomposition embed the same field beside their own keys.
 message RelatedData {
   // The tracker items the work relates to, in the order it lists them.
   repeated RelatedItem related = 1;
@@ -258,4 +270,59 @@ message LandingData {
   // `complete` reply without it, and a `failed` or `needs_input` reply may
   // leave it out.
   AssessmentEnvelope envelope = 1;
+}
+
+// A package a plan adds, named with the manifest that declares it.
+message FootprintDependency {
+  // The package's name.
+  string name = 1;
+  // The manifest that declares it: a declared path.
+  string manifest = 2;
+}
+
+// An assumption of the analysis that a plan overrides.
+message FootprintAssumption {
+  // The assumption, on one line.
+  string assumption = 1;
+  // Why the plan overrides it, on one line.
+  string reason = 2;
+}
+
+// A plan's footprint: what its change will touch. The schema cannot require
+// a list; an absent or `null` list reads as empty. The domain reader alone
+// refuses an empty `files`, a path that is empty, absolute, starts with `./`,
+// ends with `/`, has an empty, `.` or `..` segment, a control character, `\`,
+// `*`, `?`, `[` or `]`, or is under `.mintswarm/job/`, a list that holds a
+// value twice, a new file outside `files`, and `production_lines` above
+// `estimated_lines`.
+message PlanFootprint {
+  // The paths the change touches, never empty.
+  repeated string files = 1;
+  // The paths the change adds, each also in `files`.
+  repeated string new_files = 2;
+  // The lines the change adds and deletes, tests and docs included.
+  uint32 estimated_lines = 3;
+  // The production lines among them, at most `estimated_lines`.
+  uint32 production_lines = 4;
+  // The packages the change adds.
+  repeated FootprintDependency new_dependencies = 5;
+  // The steps outside the repository the change needs.
+  repeated string external_steps = 6;
+  // The changes to gates the change makes.
+  repeated string gate_changes = 7;
+  // The assumptions of the analysis the plan overrides.
+  repeated FootprintAssumption overridden_assumptions = 8;
+}
+
+// The data keys of a plan's frontmatter. The schema cannot require
+// `footprint` or `size`; the domain reader refuses a reply that is not
+// `failed` without either, and checks each whenever it is present.
+message PlanData {
+  // The tracker items the work relates to: `RelatedData`'s field, embedded
+  // beside the plan's own keys.
+  repeated RelatedItem related = 1;
+  // What the change will touch.
+  PlanFootprint footprint = 2;
+  // The judged size of the change.
+  SizeJudgement size = 3;
 }

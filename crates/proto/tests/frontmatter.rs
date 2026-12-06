@@ -1,6 +1,7 @@
 //! The frontmatter schemas `schema::frontmatter_schemas` generates and the domain `Frontmatter`
 //! agree: for every kind with frontmatter, both accept the same YAML samples and refuse the same
-//! mutations, unknown keys inside a question and its options included, the schema holds the
+//! mutations, unknown keys inside a question and its options included, and a decomposition
+//! child's `existing` that is 0, negative, a string or a fraction among them, the schema holds the
 //! header keys with their serde names and the kind's data keys, and the domain `Header` has the
 //! fields of `StageResult` but the saver-filled ones. The related list of an analysis, a design,
 //! a plan and a decomposition reads the same way in both, every relation included, and both
@@ -8,7 +9,9 @@
 //! are pinned here: a decomposition without `children`, a complete assessment or landing document
 //! without `envelope`, an envelope band that is none of the five band identifiers, and an
 //! analysis that is not failed without `split`, `size` or `short_title`, or whose size value, size
-//! reasons, proposed split or short title break the rules the schema cannot express.
+//! reasons, proposed split or short title break the rules the schema cannot express, and a plan
+//! that is not failed without `footprint` or `size`, or whose footprint or size breaks the rules
+//! the schema cannot express, a failed plan's footprint included.
 
 #![cfg(test)]
 
@@ -109,9 +112,23 @@ const ANALYSIS: &str = "split: { proposed: false, reason: none, components: [dom
     \x20 reasons: [One reader moves.]\n\
     short_title: Command line\n";
 
+/// The footprint and size of the minimal plan sample.
+const PLAN: &str = "footprint:\n\
+    \x20 files: [crates/domain/src/plan.rs, crates/domain/src/lib.rs]\n\
+    \x20 new_files: [crates/domain/src/plan.rs]\n\
+    \x20 estimated_lines: 300\n\
+    \x20 production_lines: 200\n\
+    \x20 new_dependencies: [{ name: serde, manifest: crates/domain/Cargo.toml }]\n\
+    \x20 external_steps: []\n\
+    \x20 gate_changes: []\n\
+    \x20 overridden_assumptions: [{ assumption: Which reader?, reason: The domain owns it. }]\n\
+    size:\n\
+    \x20 value: M\n\
+    \x20 reasons: [One reader moves.]\n";
+
 /// The minimal sample for `kind`: no `questions` key, `commit` null, one child for a
-/// decomposition, an envelope for an assessment or a landing document, and a split, a size and a
-/// short title for an analysis.
+/// decomposition, an envelope for an assessment or a landing document, a split, a size and a
+/// short title for an analysis, and a footprint and a size for a plan.
 fn minimal(kind: ArtefactKind) -> String {
     let sample = format!(
         "status: complete\nartefact: {}\nreason: \"\"\npr_title: \"feat(api): a title\"\ncommit: null\n",
@@ -126,13 +143,15 @@ fn minimal(kind: ArtefactKind) -> String {
         sample + ENVELOPE
     } else if kind == ArtefactKind::Analysis {
         sample + ANALYSIS
+    } else if kind == ArtefactKind::Plan {
+        sample + PLAN
     } else {
         sample
     }
 }
 
-/// The minimal sample for `kind`, failed and without an envelope, or for an analysis without a
-/// split, a size or a short title.
+/// The minimal sample for `kind`, failed and without an envelope, for an analysis without a
+/// split, a size or a short title, or for a plan without a footprint or a size.
 fn failed_without_envelope(kind: ArtefactKind) -> String {
     format!(
         "status: failed\nartefact: {}\nreason: An input is missing.\n",
@@ -291,7 +310,7 @@ fn both_readers_accept_the_samples() {
             assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
             domain(kind, &value).unwrap_or_else(|error| panic!("{sample}: {error}"));
         }
-        if judged(kind) || kind == ArtefactKind::Analysis {
+        if judged(kind) || matches!(kind, ArtefactKind::Analysis | ArtefactKind::Plan) {
             let sample = failed_without_envelope(kind);
             let value = yaml(&sample);
             assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
@@ -451,7 +470,7 @@ fn both_readers_refuse_the_decomposition_mutations() {
         .into_iter()
         .find(|(kind, _)| *kind == ArtefactKind::Decomposition)
         .expect("the decomposition has a schema");
-    let mutations: [ChildMutation; 4] = [
+    let mutations: [ChildMutation; 8] = [
         ("a body field", |child| {
             child["problem"] = Value::from("A body")
         }),
@@ -462,6 +481,18 @@ fn both_readers_refuse_the_decomposition_mutations() {
             child["external_waits"] = serde_json::json!([-1]);
         }),
         ("kind design", |child| child["kind"] = Value::from("design")),
+        ("a zero existing", |child| {
+            child["existing"] = Value::from(0)
+        }),
+        ("a negative existing", |child| {
+            child["existing"] = Value::from(-1)
+        }),
+        ("a string existing", |child| {
+            child["existing"] = Value::from("x")
+        }),
+        ("a fractional existing", |child| {
+            child["existing"] = Value::from(1.5);
+        }),
     ];
     for (name, mutate) in mutations {
         let mut value = yaml(&minimal(ArtefactKind::Decomposition));
@@ -475,6 +506,32 @@ fn both_readers_refuse_the_decomposition_mutations() {
             matches!(error, FrontmatterError::Data(_)),
             "{name} gave {error:?}"
         );
+    }
+}
+
+#[test]
+fn both_readers_accept_a_child_existing_issue() {
+    let (_, schema) = kinds()
+        .into_iter()
+        .find(|(kind, _)| *kind == ArtefactKind::Decomposition)
+        .expect("the decomposition has a schema");
+    assert_eq!(
+        schema["properties"]["children"]["items"]["properties"]["existing"]["minimum"],
+        1
+    );
+    for (name, existing, read) in [
+        ("1299", Value::from(1299), std::num::NonZeroU32::new(1299)),
+        ("null", Value::Null, None),
+    ] {
+        let mut value = yaml(&minimal(ArtefactKind::Decomposition));
+        value["children"][0]["existing"] = existing;
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        let frontmatter = domain(ArtefactKind::Decomposition, &value)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let KindFrontmatter::Decomposition(decomposition) = frontmatter else {
+            panic!("{name}: not a decomposition");
+        };
+        assert_eq!(decomposition.data.children[0].existing, read, "{name}");
     }
 }
 
@@ -824,6 +881,167 @@ fn only_the_domain_refuses_the_analysis_divergences() {
         assert!(
             matches!(
                 domain(ArtefactKind::Analysis, &value),
+                Err(FrontmatterError::Data(_))
+            ),
+            "{name}"
+        );
+    }
+}
+
+/// The minimal plan sample, with its parsed schema.
+fn plan() -> (Value, Value) {
+    let (_, schema) = kinds()
+        .into_iter()
+        .find(|(kind, _)| *kind == ArtefactKind::Plan)
+        .expect("the plan has a schema");
+    (yaml(&minimal(ArtefactKind::Plan)), schema)
+}
+
+#[test]
+fn both_readers_accept_a_footprint_without_lists() {
+    let (sample, schema) = plan();
+    for null in [false, true] {
+        let mut value = sample.clone();
+        let footprint = value["footprint"].as_object_mut().expect("a footprint");
+        for key in [
+            "new_files",
+            "new_dependencies",
+            "external_steps",
+            "gate_changes",
+            "overridden_assumptions",
+        ] {
+            if null {
+                footprint.insert(key.to_owned(), Value::Null);
+            } else {
+                footprint.remove(key);
+            }
+        }
+        assert_eq!(
+            problems(&value, &schema),
+            Vec::<String>::new(),
+            "null={null}"
+        );
+        let read = domain(ArtefactKind::Plan, &value)
+            .unwrap_or_else(|error| panic!("null={null}: {error}"));
+        let footprint = read
+            .plan()
+            .and_then(|data| data.footprint.as_ref())
+            .expect("a footprint");
+        assert!(footprint.new_files.is_empty() && footprint.new_dependencies.is_empty());
+    }
+}
+
+#[test]
+fn both_readers_refuse_the_plan_mutations() {
+    let (sample, schema) = plan();
+    let mutations: [AnalysisMutation; 6] = [
+        ("an unknown footprint key", |value| {
+            value["footprint"]["extra"] = Value::Bool(true);
+        }),
+        ("a string line count", |value| {
+            value["footprint"]["estimated_lines"] = Value::from("300");
+        }),
+        ("a negative line count", |value| {
+            value["footprint"]["production_lines"] = Value::from(-1);
+        }),
+        ("a footprint without estimated_lines", |value| {
+            value["footprint"]
+                .as_object_mut()
+                .expect("a footprint")
+                .remove("estimated_lines");
+        }),
+        ("an unknown dependency key", |value| {
+            value["footprint"]["new_dependencies"][0]["version"] = Value::from("1");
+        }),
+        ("a size without value", |value| {
+            value["size"]
+                .as_object_mut()
+                .expect("a size")
+                .remove("value");
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let mut value = sample.clone();
+        mutate(&mut value);
+        assert!(
+            !problems(&value, &schema).is_empty(),
+            "the schema accepts {name}"
+        );
+        assert!(
+            matches!(
+                domain(ArtefactKind::Plan, &value),
+                Err(FrontmatterError::Data(_))
+            ),
+            "{name}"
+        );
+    }
+}
+
+/// The divergences of the plan: the generated schema cannot require a singular message, reads
+/// the size value as a string, and cannot count the size reasons, check a path, find a value
+/// listed twice, tie `new_files` to `files` or compare the line counts; the domain alone refuses
+/// each of these, a failed plan's footprint included.
+#[test]
+fn only_the_domain_refuses_the_plan_divergences() {
+    let (sample, schema) = plan();
+    let mutations: [AnalysisMutation; 13] = [
+        ("a complete plan without footprint", |value| {
+            value
+                .as_object_mut()
+                .expect("a mapping")
+                .remove("footprint");
+        }),
+        ("a complete plan without size", |value| {
+            value.as_object_mut().expect("a mapping").remove("size");
+        }),
+        ("a needs_input plan without footprint", |value| {
+            value["status"] = Value::from("needs_input");
+            value
+                .as_object_mut()
+                .expect("a mapping")
+                .remove("footprint");
+        }),
+        ("an empty files", |value| {
+            value["footprint"]["files"] = serde_json::json!([]);
+            value["footprint"]["new_files"] = serde_json::json!([]);
+        }),
+        ("an absolute path", |value| {
+            value["footprint"]["files"][1] = Value::from("/etc/passwd");
+        }),
+        ("a path under the job directory", |value| {
+            value["footprint"]["files"][1] = Value::from(".mintswarm/job/outputs/plan.md");
+        }),
+        ("a failed plan with a bad path", |value| {
+            value["status"] = Value::from("failed");
+            value["reason"] = Value::from("An input is missing.");
+            value["footprint"]["files"][1] = Value::from("src/*.rs");
+        }),
+        ("a duplicate file", |value| {
+            value["footprint"]["files"][1] = Value::from("crates/domain/src/plan.rs");
+        }),
+        ("a new file outside files", |value| {
+            value["footprint"]["new_files"] = serde_json::json!(["README.md"]);
+        }),
+        ("production_lines above estimated_lines", |value| {
+            value["footprint"]["production_lines"] = Value::from(301);
+        }),
+        ("a lower-case size value", |value| {
+            value["size"]["value"] = Value::from("m");
+        }),
+        ("a size with no reasons", |value| {
+            value["size"]["reasons"] = serde_json::json!([]);
+        }),
+        ("four size reasons", |value| {
+            value["size"]["reasons"] = serde_json::json!(["a", "b", "c", "d"]);
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let mut value = sample.clone();
+        mutate(&mut value);
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        assert!(
+            matches!(
+                domain(ArtefactKind::Plan, &value),
                 Err(FrontmatterError::Data(_))
             ),
             "{name}"

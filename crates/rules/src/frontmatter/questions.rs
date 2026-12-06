@@ -97,7 +97,7 @@
 //!
 //! let text = "---
 //! status: needs_input
-//! artefact: plan
+//! artefact: design
 //! reason: ''
 //! questions:
 //!   - id: q1
@@ -112,7 +112,7 @@
 //!     references:
 //!       - { kind: file, target: crates/domain/src/frontmatter.rs, lines: 40-72 }
 //! ---
-//! # Plan
+//! # Design
 //! ";
 //! let document = read(text).expect("the document reads");
 //! assert_eq!(

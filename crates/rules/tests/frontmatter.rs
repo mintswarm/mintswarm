@@ -17,6 +17,8 @@ status: complete\n\
 artefact: plan\n\
 reason: ''\n\
 pr_title: 'feat(rules): a reader'\n\
+footprint: { files: [crates/rules/src/frontmatter.rs], estimated_lines: 40, production_lines: 30 }\n\
+size: { value: S, reasons: [One reader.] }\n\
 ---\n\
 # Plan\n\
 \n\
@@ -32,6 +34,12 @@ fn a_valid_document_gives_its_frontmatter_and_body() {
             "artefact": "plan",
             "reason": "",
             "pr_title": "feat(rules): a reader",
+            "footprint": {
+                "files": ["crates/rules/src/frontmatter.rs"],
+                "estimated_lines": 40,
+                "production_lines": 30,
+            },
+            "size": { "value": "S", "reasons": ["One reader."] },
         })
     );
     assert_eq!(document.body, "# Plan\n\nBody text.\n");
@@ -108,15 +116,15 @@ fn each_refusal_has_its_class() {
         })
     );
     assert!(matches!(
-        refused("---\nstatus: complete\nartefact: plan\nreason: ''\nsize: L\n---\n"),
+        refused("---\nstatus: complete\nartefact: design\nreason: ''\nsize: L\n---\n"),
         ReadError::Schema(FrontmatterError::UnknownKey { .. })
     ));
     assert!(matches!(
-        refused("---\nstatus: done\nartefact: plan\nreason: ''\n---\n"),
+        refused("---\nstatus: done\nartefact: design\nreason: ''\n---\n"),
         ReadError::Schema(FrontmatterError::Header(_))
     ));
     assert!(matches!(
-        refused("---\nstatus: complete\nartefact: plan\nreason: |\n  one\n  two\n---\n"),
+        refused("---\nstatus: complete\nartefact: design\nreason: |\n  one\n  two\n---\n"),
         ReadError::Schema(FrontmatterError::LineBreak { .. })
     ));
 }
@@ -150,15 +158,15 @@ fn a_registered_key_dispatches_to_its_renderer() {
     assert_eq!(render(&document, "questions").expect("no questions"), "");
 }
 
-/// A plan document holding `questions`, written as JSON, which is YAML.
+/// A design document holding `questions`, written as JSON, which is YAML.
 fn with_questions(questions: &Value) -> Document {
     let frontmatter = json!({
         "status": "needs_input",
-        "artefact": "plan",
+        "artefact": "design",
         "reason": "",
         "questions": questions,
     });
-    read(&format!("---\n{frontmatter}\n---\n# Plan\n")).expect("the document reads")
+    read(&format!("---\n{frontmatter}\n---\n# Design\n")).expect("the document reads")
 }
 
 /// The questions of `questions` rendered.
@@ -726,10 +734,15 @@ const RELATED_ROWS: &str = "related:\n\
 \x20 - { item: \"#12\", relation: depends_on, evidence: It needs the store. }\n\
 \x20 - { item: \"acme/tools#3\", relation: overlaps, evidence: \"Reads `a | b` the same way.\" }\n";
 
+/// A plan's footprint and size, as YAML lines.
+const PLAN_DATA: &str = "footprint: { files: [crates/rules/src/lib.rs], estimated_lines: 10, \
+    production_lines: 10 }\n\
+    size: { value: XS, reasons: [One file.] }\n";
+
 #[test]
 fn the_related_list_of_a_plan_renders_as_a_table() {
     let plan = read(&format!(
-        "---\nstatus: complete\nartefact: plan\nreason: ''\n{RELATED_ROWS}---\n# Plan\n"
+        "---\nstatus: complete\nartefact: plan\nreason: ''\n{RELATED_ROWS}{PLAN_DATA}---\n# Plan\n"
     ))
     .expect("the plan reads");
     assert_eq!(render(&plan, "related").expect("it renders"), RELATED_TABLE);

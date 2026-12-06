@@ -1,7 +1,8 @@
 //! `mintswarm-runner tool size`, run as the built binary on documents written inline to a
 //! temporary directory, with that directory as its working directory: the size an analysis's
-//! frontmatter holds, the frontmatters that hold no usable size, a plan's size against its lines
-//! floor, and the refusals that exit 2 with one stderr line and an empty stdout.
+//! frontmatter holds, the frontmatters that hold no usable size, a plan's frontmatter size against
+//! the lines floor of its footprint, and the refusals that exit 2 with one stderr line and an
+//! empty stdout.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -30,24 +31,38 @@ fn analysis(value: &str) -> String {
     )
 }
 
-/// A plan with an eight-key footprint of `production` production lines, and `size` after it.
-fn plan(production: u64, size: &str) -> String {
+/// A complete plan whose footprint has `production` production lines and whose frontmatter size
+/// is `value` with one reason.
+fn plan(production: u64, value: &str) -> String {
     plan_with(
+        "complete",
         &format!(
-            "\"estimated_lines\": {}, \"production_lines\": {production}",
-            production + 10
+            "{}size: {{ value: \"{value}\", reasons: [One reason.] }}\n",
+            footprint(production + 10, production)
         ),
-        size,
     )
 }
 
-/// A plan whose footprint's line counts are `lines`, and `size` after it.
-fn plan_with(lines: &str, size: &str) -> String {
+/// The YAML of a footprint with these line counts.
+fn footprint(estimated: u64, production: u64) -> String {
     format!(
-        "# Plan: a change\n\n## Steps\n1. Change it.\n\n## Footprint\n\n```json\n\
-         {{\"footprint\": {{\"files\": [\"a.rs\"], \"new_files\": [], {lines}, \
-         \"new_dependencies\": [], \"external_steps\": [], \"gate_changes\": [], \
-         \"overridden_assumptions\": []}}}}\n```\n\n## Size\n{size}\n## Verification\nIt works.\n"
+        "footprint: {{ files: [a.rs], new_files: [], estimated_lines: {estimated}, \
+         production_lines: {production}, new_dependencies: [], external_steps: [], \
+         gate_changes: [], overridden_assumptions: [] }}\n"
+    )
+}
+
+/// A plan whose frontmatter has `status` and the data keys `data`, the YAML of its `footprint` and
+/// `size` keys or less, and whose prose holds no data section.
+fn plan_with(status: &str, data: &str) -> String {
+    let reason = if status == "failed" {
+        "An input is missing."
+    } else {
+        ""
+    };
+    format!(
+        "---\nstatus: {status}\nartefact: plan\nreason: \"{reason}\"\n{data}---\n\
+         # Plan: a change\n\n## Steps\n1. Change it.\n\n## Verification\nIt works.\n"
     )
 }
 
@@ -177,14 +192,7 @@ fn analysis_without_a_usable_frontmatter_size_exits_1() {
 #[test]
 fn a_plan_given_as_an_analysis_is_named() {
     let dir = Dir::new();
-    let text = analysis("L").replace("artefact: analysis", "artefact: plan");
-    let text = text.replace(
-        "split: { proposed: false, reason: none, components: [], finding: \"\" }\n",
-        "",
-    );
-    let text = text
-        .replace("size:\n  value: \"L\"\n  reasons: [One reason.]\n", "")
-        .replace("short_title: Command line\n", "");
+    let text = plan(10, "L");
     assert_prints(
         &dir.size("analysis", &text),
         1,
@@ -197,7 +205,7 @@ fn plan_prints_judged_size_at_or_above_floor() {
     let dir = Dir::new();
     for (production, size) in [(200, "M"), (201, "L"), (0, "XS"), (30, "4XL")] {
         assert_prints(
-            &dir.size("plan", &plan(production, &format!("size: {size}\n- One."))),
+            &dir.size("plan", &plan(production, size)),
             0,
             &format!("size: {size}\n"),
         );
@@ -209,10 +217,7 @@ fn plan_raises_size_below_floor() {
     let dir = Dir::new();
     for (production, judged, floor) in [(201, "M", "L"), (7001, "XS", "4XL"), (26, "XS", "S")] {
         assert_prints(
-            &dir.size(
-                "plan",
-                &plan(production, &format!("size: {judged}\n- One.")),
-            ),
+            &dir.size("plan", &plan(production, judged)),
             0,
             &format!("size: {floor}\nsize raised from {judged} to {floor} by planned lines\n"),
         );
@@ -220,51 +225,46 @@ fn plan_raises_size_below_floor() {
 }
 
 #[test]
-fn plan_without_usable_size_prints_floor() {
+fn plan_without_a_usable_frontmatter_exits_2() {
     let dir = Dir::new();
-    let no_size = "the plan states no usable size; the size shown is the lines floor";
-    for size in ["size: L", "size: huge\n- One.", "- One."] {
-        assert_prints(
-            &dir.size("plan", &plan(820, size)),
-            0,
-            &format!("size: XL\n{no_size}\n"),
-        );
-    }
-    let missing = plan(10, "size: L\n- One.").replace("## Size\n", "## Sizing\n");
-    assert_prints(
-        &dir.size("plan", &missing),
-        0,
-        &format!("size: XS\n{no_size}\n"),
-    );
-}
-
-#[test]
-fn plan_seven_key_footprint_uses_estimated_lines() {
-    let dir = Dir::new();
-    let text = plan_with("\"estimated_lines\": 600", "size: M\n- One.");
-    assert_prints(
-        &dir.size("plan", &text),
-        0,
-        "size: XL\nsize raised from M to XL by planned lines\n",
-    );
-}
-
-#[test]
-fn plan_unusable_footprint_exits_2() {
-    let dir = Dir::new();
-    for text in [
-        plan(10, "size: L\n- One.").replace("## Footprint", "## Footprints"),
-        plan_with(
-            "\"estimated_lines\": 5, \"production_lines\": 6",
-            "size: L\n- One.",
+    let size = "size: { value: L, reasons: [One.] }\n";
+    let cases = [
+        (
+            "# Plan: a change\n\n## Size\nsize: L\n- One.\n".to_owned(),
+            "size: the plan's frontmatter is not usable: ",
         ),
-        plan(10, "size: L\n- One.").replace("```json", "```"),
-    ] {
+        (
+            plan_with("complete", &footprint(10, 10)),
+            "size: the plan's frontmatter is not usable: ",
+        ),
+        (
+            plan_with("complete", size),
+            "size: the plan's frontmatter is not usable: ",
+        ),
+        (
+            plan(10, "huge"),
+            "size: the plan's frontmatter is not usable: ",
+        ),
+        (
+            plan_with("complete", &format!("{}{size}", footprint(5, 6))),
+            "size: the plan's frontmatter is not usable: ",
+        ),
+        (
+            plan_with("failed", size),
+            "size: the plan's frontmatter holds no footprint\n",
+        ),
+        (
+            plan_with("failed", &footprint(10, 10)),
+            "size: the plan's frontmatter holds no size\n",
+        ),
+        (
+            analysis("L"),
+            "size: the document's artefact is analysis, not plan\n",
+        ),
+    ];
+    for (text, start) in cases {
         let line = assert_unusable(&dir.size("plan", &text));
-        assert!(
-            line.starts_with("size: the plan's footprint is unusable: "),
-            "{line}"
-        );
+        assert!(line.starts_with(start), "{text}: {line}");
     }
 }
 
@@ -327,7 +327,7 @@ fn runs_no_script() {
     let bin = dir.dir.path().join("bin");
     fs::create_dir(&bin).expect("an empty PATH directory");
     dir.write("analysis.md", analysis("L").as_bytes());
-    dir.write("plan.md", plan(300, "size: S\n- One.").as_bytes());
+    dir.write("plan.md", plan(300, "S").as_bytes());
     for (args, out) in [
         (["analysis", "analysis.md"], "size: L\n"),
         (

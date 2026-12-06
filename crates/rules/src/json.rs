@@ -8,14 +8,11 @@
 //! - a number too large for a finite `f64` (Python reads `1e400` as infinity) is
 //!   [`ReadErrorKind::NonFinite`];
 //! - an integer outside `i64` and `u64` (Python's integers are unbounded) is
-//!   [`ReadErrorKind::IntegerOutOfRange`], which `floor.py` checks for the footprint with a
-//!   `parse_int` hook;
+//!   [`ReadErrorKind::IntegerOutOfRange`];
 //! - a `\u` escape of a lone surrogate, which a Rust string cannot hold, is
 //!   [`ReadErrorKind::LoneSurrogate`];
 //! - nesting deeper than [`MAX_DEPTH`] containers is [`ReadErrorKind::TooDeep`], at the first
-//!   container past it, where reading stops. For the footprint, `floor.py` scans for that
-//!   container and decodes only the text before it, so an earlier error comes first and nothing
-//!   after the container is read, and the first error is the one reported on both sides.
+//!   container past it, where reading stops.
 //!
 //! The kinds are only those Python can tell apart without reading its decoder's message: every
 //! `JSONDecodeError` is [`ReadErrorKind::Syntax`], at the position Python gives it. A comma

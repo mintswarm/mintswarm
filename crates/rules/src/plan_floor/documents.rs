@@ -92,19 +92,15 @@ fn header_questions(document: &frontmatter::Document) -> Vec<(Kind, String)> {
 /// `contradicts` row of the plan's own frontmatter that no `must_decide` question names, by
 /// [`crate::related::unquestioned`].
 ///
-/// A plan whose first line is not exactly `---` has no related list. The questions come from
-/// the record when there is one, none when it is not usable, and otherwise from the frontmatter.
-/// With a record, a frontmatter that does not read is `plan: the frontmatter is not usable`;
-/// without one, [`question_reasons`] already says so.
+/// A plan whose first line is not exactly `---`, or whose frontmatter does not read, has no
+/// related list: the footprint rule already says so. The questions come from the record when
+/// there is one, none when it is not usable, and otherwise from the frontmatter.
 fn plan_related_reasons(text: &str, record: Option<&str>) -> Vec<String> {
     if text.split('\n').next() != Some("---") {
         return Vec::new();
     }
     let Ok(document) = frontmatter::read(text) else {
-        return match record {
-            Some(_) => vec!["plan: the frontmatter is not usable".to_owned()],
-            None => Vec::new(),
-        };
+        return Vec::new();
     };
     let Some(rows) = document.frontmatter.related() else {
         return Vec::new();

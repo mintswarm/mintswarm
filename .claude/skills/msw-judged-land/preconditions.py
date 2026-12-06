@@ -366,11 +366,18 @@ def qa_records(items: list, keeper: str, bee: str, cutover: str) -> list:
     return bodies
 
 
-def footprint_files(plan: str) -> list:
-    block = re.search(r"^## Footprint\s*\n+```json\n(.*?)\n```", plan, re.M | re.S)
-    if not block:
-        raise ValueError("the plan has no footprint block")
-    footprint = json.loads(block.group(1))["footprint"]
+def footprint_files(path: str) -> list:
+    """`files` and `new_files` of the plan's frontmatter footprint, read through `tool frontmatter show`."""
+    try:
+        shown = subprocess.run(frontmatter_command(path), capture_output=True)
+    except OSError as exc:
+        raise ValueError(f"cannot read the frontmatter of {path}") from exc
+    if shown.returncode != 0:
+        raise ValueError(f"the frontmatter of {path} is not usable")
+    frontmatter = json.loads(shown.stdout.decode("utf-8"))
+    footprint = frontmatter.get("footprint") if isinstance(frontmatter, dict) else None
+    if not isinstance(footprint, dict):
+        raise ValueError("the plan has no footprint")
     return list(footprint.get("files") or []) + list(footprint.get("new_files") or [])
 
 
@@ -384,7 +391,6 @@ def plan(args: dict) -> str:
             "base-mismatch", f"the decision record read the base {rec['subject']['base']['commit']}, not the job base"
         )
     check_related(args["--plan"], "plan")
-    text = data.decode("utf-8")
     for hit in floor_hits(rec["layers"]["floor"]):
         if hit in WAIVED_FLOOR_RULES:
             continue
@@ -396,7 +402,7 @@ def plan(args: dict) -> str:
         if not questions or open_:
             refuse("unanswered-question", f"no Q&A record answers: {open_ or 'the blocking questions'}")
     check_judgement(rec["layers"]["judgement"])
-    check_protected(footprint_files(text), "the plan's footprint")
+    check_protected(footprint_files(args["--plan"]), "the plan's footprint")
     return ""
 
 

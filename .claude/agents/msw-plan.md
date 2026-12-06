@@ -22,14 +22,14 @@ You plan one implementation issue so that the implement stage can carry it out w
 ## Rules
 
 1. Choose one approach and say why in two or three sentences; mention the rejected ones in one line each.
-2. Steps are ordered, each small enough to verify on its own, each naming the files it touches. A step names them after `files:` as paths in backticks, separated by `, `, up to the first `;`; a step that changes no file writes `files: none;`. Only the backticked paths there count, and together over all steps they are exactly the paths in the footprint's `files`.
+2. Steps are ordered, each small enough to verify on its own, each naming the files it touches. A step names them after `files:` as paths in backticks, separated by `, `, up to the first `;`; a step that changes no file writes `files: none;`. Only the backticked paths there count, and together over all steps they are exactly the paths in the frontmatter `footprint`'s `files`.
 3. Every acceptance criterion maps to a test or, where no test is possible, to a stated manual check. If the project has no tests (`pipeline.gates.tests: none`), say how each criterion will be verified instead.
 4. Stay inside the union of the paths of the issue's components and the config's `shared` paths. If the work cannot be done without touching a component the issue lacks, stop with `needs_input` and ask a `recommended` question whose options are to add that component's label to the issue or to leave that part of the work to another issue.
 5. Name the gates from the config that the change must pass.
 6. The Verification table has one row per acceptance criterion of the issue, in the issue's order, and no other rows. Its first cell is the criterion verbatim: without its list marker (a number, `-` or `- [ ]`), with no added emphasis, quotes or rewording. Write any `|` in either cell as `\|`, and join a criterion that spans several lines with single spaces. The first cell stays verbatim; when an ancestor decision rereads the criterion, the second cell verifies it as the nearest decision rereads it (the issue's own decisions first, then the parent's, then further ancestors, the latest winning within one issue), citing that decision's issue and URL.
 7. List questions in the frontmatter's `questions`, as "Questions" in `.mintswarm/stages.md` describes. A question the implement stage cannot proceed sensibly without is `must_decide`, or `recommended` when you have a recommendation; a decision the plan went ahead with and works on is an `assumption`. The status is `needs_input` exactly when a `must_decide` or `recommended` question is present, and otherwise `complete` (or `failed`).
-8. Where the plan departs from an `assumption` question of the analysis, it declares this in the footprint's `overridden_assumptions`; the analysis's other assumptions stand.
-9. Before returning, check the footprint: if `files` contains `.mintswarm/config.yaml` or a file a `pipeline.gates.run` command names, `gate_changes` is not empty and has an entry for each such file that starts with the file's path, exactly as in `files`, followed by `:`.
+8. Where the plan departs from an `assumption` question of the analysis, it declares this in the frontmatter `footprint`'s `overridden_assumptions`; the analysis's other assumptions stand.
+9. Before returning, check the frontmatter `footprint`: if `files` contains `.mintswarm/config.yaml` or a file a `pipeline.gates.run` command names, `gate_changes` is not empty and has an entry for each such file that starts with the file's path, exactly as in `files`, followed by `:`.
 10. When every change is the output of a named tool or transformation (a formatter, a renderer, a rename), add a `## Mechanical check` section after `## Verification` and before `## Gates`, and have a step run its check. The section holds:
     - the tool or transformation, with its exact version where the output depends on it;
     - the configuration file that drives it, if the change touches one, with that file's whole change; the change touches only that tool's configuration (for example only the `[tool.black]` table of `pyproject.toml`);
@@ -43,28 +43,25 @@ You plan one implementation issue so that the implement stage can carry it out w
     - It holds three to six `- ` bullets and nothing else. Together they name what changes (files or areas), the approach in one line, what the plan deliberately leaves out, and what the maintainer must do or decide. The maintainer bullet is always there; when nothing but approval is needed, it says approval only.
     - It restates the plan: it adds no step, file or decision that the rest of the plan does not hold.
     - The session posts it unchanged as a comment on the issue, and posts only a link to the plan instead if the section breaks this rule. Each bullet is one line, with no continuation lines. Outside inline code spans it holds no `@`, `<` or `>` (so no HTML and no arrows), Markdown link or bare GitHub reference (`#N`, `owner/repo#N`, `GH-N`, a full commit SHA); nowhere, not even in a code span, does it hold a URL. Write names, paths, issue and PR numbers and commits in backticks.
-12. Add a `## Size` section right after `## Footprint`, before `## Verification`. It opens no fence. It refines the `size` in the analysis's frontmatter and gives the expected cost of the issue's phase 2: implement, the gates, review and address rounds, and landing; it states no wall-clock time.
-    - **Format:** ignoring blank lines, the first line is exactly `size: <value>`, the value one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case, no leading or trailing text; trailing spaces and tabs on any line of the section are ignored). Then come one to three reasons, each one line starting with `- `, and nothing else: no prose, continuation line, nested bullet or fence.
-    - **Lines floor:** the footprint's `production_lines` (`estimated_lines` in a footprint without it) gives the smallest size the plan can have: `XS` up to 25 lines, `S` up to 75, `M` up to 200, `L` up to 500, `XL` up to 1200, `2XL` up to 3000, `3XL` up to 7000 and `4XL` above. A judged size below that floor is raised to it in the approval package, which says so.
-    - **Assessment:** a missing or malformed section is an assessment finding.
+12. Give the size under `size` in the frontmatter, as "Frontmatter data" below describes. It refines the `size` in the analysis's frontmatter and gives the expected cost of the issue's phase 2: implement, the gates, review and address rounds, and landing; it states no wall-clock time.
+    - **Lines floor:** the footprint's `production_lines` gives the smallest size the plan can have: `XS` up to 25 lines, `S` up to 75, `M` up to 200, `L` up to 500, `XL` up to 1200, `2XL` up to 3000, `3XL` up to 7000 and `4XL` above. A judged size below that floor is raised to it in the approval package, which says so.
+    - **Savers:** both savers refuse a plan that is not `failed` and has no `size`.
 13. Add a `## Glossary` section as the plan's last section, as "Glossary section" below describes. It carries forward the changes the analysis's `## Glossary` proposes, refined against the plan and the glossary, plus any term the plan itself coins; a proposed change the plan drops is left out, and `## Risks` says why. It is the issue's final word on its terms: the plan approval approves it, the session then proposes it as a glossary PR, and implement changes no term.
 
-## Footprint
+## Frontmatter data
 
-The footprint declares what the change will touch, for the plan-approval floor and the conformance check, which read it without a model.
+The frontmatter carries two data keys beside the header, as the worked example below shows. The plan-approval floor and the conformance check read them without a model. The prose holds no footprint or size section.
 
-- **Location:**
-  - The plan has exactly one `## Footprint` section, right after `## Steps`.
-  - The section holds only a fenced block. Its opening line is exactly ` ```json ` and its closing line exactly ` ``` `.
-  - No other line of the plan opens a `json` fence. Do not quote the footprint, or this template's example of it, anywhere else in the plan; describe it in prose instead.
-  - A reader finds the single line equal to ` ```json `; the previous non-blank line must be `## Footprint`.
-- **Syntax:** strict JSON as `json.loads` reads it, with no comments and no trailing commas. One object with the single key `"footprint"`, whose value has exactly the eight keys below, in this order, and no others.
-- **Structure:** each object in `new_dependencies` and `overridden_assumptions` has exactly the two keys shown in the table, with string values, and no others. No key appears twice in any object. No list holds the same value twice, and every path in `new_files` is also in `files`.
-- **Empty values:** a field with nothing to declare is written `[]`, or `0` for `estimated_lines` and `production_lines`. It is never omitted and never `null`.
-- **Paths:**
-  - Literal and relative to the repository root, with `/` separators.
-  - No leading `./`, no globs, no directories.
-  - Generated files count. Nothing under `.mintswarm/job/` is ever listed.
+- `footprint` declares what the change will touch: an object with the eight keys in the table below and no others.
+  - **Structure:** each object in `new_dependencies` and `overridden_assumptions` has exactly the two keys shown in the table, with string values, and no others. No list holds the same value twice, and every path in `new_files` is also in `files`, which is never empty.
+  - **Empty values:** a field with nothing to declare is written `[]`, or `0` for `estimated_lines` and `production_lines`.
+  - **Paths:**
+    - Literal and relative to the repository root, with `/` separators.
+    - No leading `./`, no globs, no directories.
+    - Generated files count. Nothing under `.mintswarm/job/` is ever listed.
+- `size`: `value` is one of `XS`, `S`, `M`, `L`, `XL`, `2XL`, `3XL` or `4XL`, as written (no other case), and `reasons` lists one to three reasons, each one non-blank line.
+
+Both savers refuse a plan that is not `failed` and lacks either key. A `failed` plan may leave them out, but either key it holds is checked by these rules, as in any other plan.
 
 | Key | Type | Holds |
 | --- | --- | --- |
@@ -119,6 +116,18 @@ status: complete
 artefact: plan
 questions: []
 reason: ""
+footprint:
+  files: [crates/cli/src/main.rs]
+  new_files: []
+  estimated_lines: 40
+  production_lines: 30
+  new_dependencies: []
+  external_steps: []
+  gate_changes: []
+  overridden_assumptions: []
+size:
+  value: S
+  reasons: [One command line flag and its tests.]
 ---
 # Plan: <issue title>
 
@@ -132,26 +141,6 @@ reason: ""
 ## Approach
 ## Steps
 1. **<goal>** — files: `<path>`, `<path>`; done when: …
-## Footprint
-
-```json
-{
-  "footprint": {
-    "files": [],
-    "new_files": [],
-    "estimated_lines": 0,
-    "production_lines": 0,
-    "new_dependencies": [],
-    "external_steps": [],
-    "gate_changes": [],
-    "overridden_assumptions": []
-  }
-}
-```
-
-## Size
-size: M
-- <reason>
 ## Verification
 | Acceptance criterion | Test or check |
 | --- | --- |

@@ -4,12 +4,12 @@
 //! The header is the proto `StageResult` without the two fields the saver fills, `outputs` and
 //! `round`: [`Header`]. A kind's data keys are the fields of the message its `artefact_data`
 //! option names, [`ArtefactKind::data_message`]; a kind without that option has the header keys
-//! only, read here with [`NoData`]. A design and a plan share one data type, [`RelatedData`], read
-//! into [`KindFrontmatter::Related`]; an analysis reads [`AnalysisData`], its related list beside
-//! its split, size and short title, into [`KindFrontmatter::Analysis`];
+//! only, read here with [`NoData`]. A design reads [`RelatedData`] into
+//! [`KindFrontmatter::Related`]; an analysis reads [`AnalysisData`], its related list beside its
+//! split, size and short title, into [`KindFrontmatter::Analysis`]; a plan reads [`PlanData`], its
+//! related list beside its footprint and size, into [`KindFrontmatter::Plan`];
 //! [`KindFrontmatter::related`] gives the related list of those and of a decomposition. A kind
-//! whose
-//! [`ArtefactKind::has_frontmatter`] is false has no frontmatter.
+//! whose [`ArtefactKind::has_frontmatter`] is false has no frontmatter.
 //! `mintswarm-server check --frontmatter-schemas` keeps one generated JSON Schema per kind under
 //! `api/schemas/runner/v1/frontmatter/`, and [`Frontmatter::from_value`] reads a kind's
 //! frontmatter by the same rules: snake_case keys, lower-case enum values, no other key at any
@@ -31,6 +31,7 @@ use crate::analysis::AnalysisData;
 use crate::artefact::ArtefactKind;
 use crate::assessment::{AssessmentData, AssessmentEnvelope, LandingData};
 use crate::decomposition::DecompositionData;
+use crate::plan::PlanData;
 use crate::question::{Question, QuestionOption, Recommendation, Reference, null_as_default};
 use crate::related::{RelatedData, RelatedItem};
 use crate::work::OutcomeStatus;
@@ -202,8 +203,10 @@ pub enum KindFrontmatter {
     Plain(Frontmatter<NoData>),
     /// An analysis, with its related list, split, size and short title.
     Analysis(Frontmatter<AnalysisData>),
-    /// A design or a plan, with its related list.
+    /// A design, with its related list.
     Related(Frontmatter<RelatedData>),
+    /// A plan, with its related list, footprint and size.
+    Plan(Frontmatter<PlanData>),
     /// A decomposition, with its children and its related list.
     Decomposition(Frontmatter<DecompositionData>),
     /// An assessment, with its envelope.
@@ -219,6 +222,7 @@ impl KindFrontmatter {
             Self::Plain(frontmatter) => &frontmatter.header,
             Self::Analysis(frontmatter) => &frontmatter.header,
             Self::Related(frontmatter) => &frontmatter.header,
+            Self::Plan(frontmatter) => &frontmatter.header,
             Self::Decomposition(frontmatter) => &frontmatter.header,
             Self::Assessment(frontmatter) => &frontmatter.header,
             Self::Landing(frontmatter) => &frontmatter.header,
@@ -230,7 +234,11 @@ impl KindFrontmatter {
         match self {
             Self::Assessment(frontmatter) => frontmatter.data.envelope.as_ref(),
             Self::Landing(frontmatter) => frontmatter.data.envelope.as_ref(),
-            Self::Plain(_) | Self::Analysis(_) | Self::Related(_) | Self::Decomposition(_) => None,
+            Self::Plain(_)
+            | Self::Analysis(_)
+            | Self::Related(_)
+            | Self::Plan(_)
+            | Self::Decomposition(_) => None,
         }
     }
 
@@ -240,6 +248,7 @@ impl KindFrontmatter {
         match self {
             Self::Analysis(frontmatter) => Some(&frontmatter.data.related),
             Self::Related(frontmatter) => Some(&frontmatter.data.related),
+            Self::Plan(frontmatter) => Some(&frontmatter.data.related),
             Self::Decomposition(frontmatter) => Some(&frontmatter.data.related),
             Self::Plain(_) | Self::Assessment(_) | Self::Landing(_) => None,
         }
@@ -252,6 +261,14 @@ impl KindFrontmatter {
             _ => None,
         }
     }
+
+    /// The data of a plan; `None` for any other kind.
+    pub fn plan(&self) -> Option<&PlanData> {
+        match self {
+            Self::Plan(frontmatter) => Some(&frontmatter.data),
+            _ => None,
+        }
+    }
 }
 
 /// Reads `value` as the frontmatter of a `kind` document, with the data type the kind needs.
@@ -260,7 +277,8 @@ impl KindFrontmatter {
 ///
 /// [`FrontmatterError::NoDataType`] for a kind whose [`ArtefactKind::data_message`] is set but
 /// that no arm here reads, [`FrontmatterError::Data`] for a `complete` assessment or landing
-/// document without an envelope and for analysis data that [`AnalysisData::problem`] refuses, and
+/// document without an envelope, for analysis data that [`AnalysisData::problem`] refuses and for
+/// plan data that [`PlanData::problem`] refuses, and
 /// otherwise what [`Frontmatter::from_value`] refuses, such as
 /// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter.
 pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, FrontmatterError> {
@@ -272,9 +290,12 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
             analysis_checks(&read)?;
             Ok(KindFrontmatter::Analysis(read))
         }
-        ArtefactKind::Design | ArtefactKind::Plan => {
-            Frontmatter::from_value(kind, value).map(KindFrontmatter::Related)
+        ArtefactKind::Plan => {
+            let read: Frontmatter<PlanData> = Frontmatter::from_value(kind, value)?;
+            plan_checks(&read)?;
+            Ok(KindFrontmatter::Plan(read))
         }
+        ArtefactKind::Design => Frontmatter::from_value(kind, value).map(KindFrontmatter::Related),
         ArtefactKind::Decomposition => {
             Frontmatter::from_value(kind, value).map(KindFrontmatter::Decomposition)
         }
@@ -295,6 +316,17 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
 
 /// Refuses what the analysis schema cannot: [`AnalysisData::problem`] for the reply's status.
 fn analysis_checks(read: &Frontmatter<AnalysisData>) -> Result<(), FrontmatterError> {
+    match read
+        .data
+        .problem(read.header.status == OutcomeStatus::Failed)
+    {
+        Some(problem) => Err(FrontmatterError::Data(problem)),
+        None => Ok(()),
+    }
+}
+
+/// Refuses what the plan schema cannot: [`PlanData::problem`] for the reply's status.
+fn plan_checks(read: &Frontmatter<PlanData>) -> Result<(), FrontmatterError> {
     match read
         .data
         .problem(read.header.status == OutcomeStatus::Failed)
@@ -672,7 +704,8 @@ mod tests {
     }
 
     /// The minimal sample for `kind`, with one child for a decomposition, an envelope for an
-    /// assessment or a landing document, and a split, a size and a short title for an analysis.
+    /// assessment or a landing document, a split, a size and a short title for an analysis, and a
+    /// footprint and a size for a plan.
     fn minimal_of(kind: ArtefactKind) -> Value {
         let mut value = minimal();
         value["artefact"] = json!(kind.as_str());
@@ -685,6 +718,19 @@ mod tests {
             });
             value["size"] = json!({ "value": "M", "reasons": ["One reader moves."] });
             value["short_title"] = json!("Command line");
+        }
+        if kind == ArtefactKind::Plan {
+            value["footprint"] = json!({
+                "files": ["crates/domain/src/plan.rs"],
+                "new_files": ["crates/domain/src/plan.rs"],
+                "estimated_lines": 120,
+                "production_lines": 80,
+                "new_dependencies": [],
+                "external_steps": [],
+                "gate_changes": [],
+                "overridden_assumptions": []
+            });
+            value["size"] = json!({ "value": "S", "reasons": ["One module."] });
         }
         if kind == ArtefactKind::Decomposition {
             value["children"] = json!([{ "key": "a", "kind": "implementation", "title": "A" }]);
@@ -735,7 +781,13 @@ mod tests {
                                 && read.data.short_title.as_deref() == Some("Command line")),
                         "{kind:?}"
                     );
-                } else if RELATED[1..3].contains(&kind) {
+                } else if kind == ArtefactKind::Plan {
+                    assert!(
+                        matches!(&frontmatter, KindFrontmatter::Plan(read)
+                            if read.data.related.is_empty() && read.data.footprint.is_some()),
+                        "{kind:?}"
+                    );
+                } else if kind == ArtefactKind::Design {
                     assert!(
                         matches!(&frontmatter, KindFrontmatter::Related(read)
                             if read.data.related.is_empty()),
@@ -775,6 +827,7 @@ mod tests {
             value["children"][0]["components"] = json!(["domain"]);
             value["children"][0]["depends_on"] = Value::Null;
             value["children"][0]["external_waits"] = json!([859, 0]);
+            value["children"][0]["existing"] = json!(1299);
         })
         .expect("the decomposition reads");
         let KindFrontmatter::Decomposition(read) = read else {
@@ -788,6 +841,17 @@ mod tests {
         assert_eq!(child.components, ["domain"]);
         assert!(child.depends_on.is_empty());
         assert_eq!(child.external_waits, [859, 0]);
+        assert_eq!(child.existing, std::num::NonZeroU32::new(1299));
+    }
+
+    #[test]
+    fn a_child_with_a_null_existing_reads_as_none() {
+        let read = decomposition(|value| value["children"][0]["existing"] = Value::Null)
+            .expect("the decomposition reads");
+        let KindFrontmatter::Decomposition(read) = read else {
+            panic!("not a decomposition: {read:?}");
+        };
+        assert_eq!(read.data.children[0].existing, None);
     }
 
     #[test]
@@ -817,7 +881,7 @@ mod tests {
 
     #[test]
     fn a_child_with_a_body_field_or_a_bad_wait_is_refused() {
-        let cases: [(&str, Mutation); 5] = [
+        let cases: [(&str, Mutation); 9] = [
             ("problem", |value| {
                 value["children"][0]["problem"] = json!("A body");
             }),
@@ -832,6 +896,18 @@ mod tests {
             }),
             ("kind design", |value| {
                 value["children"][0]["kind"] = json!("design");
+            }),
+            ("a zero existing", |value| {
+                value["children"][0]["existing"] = json!(0);
+            }),
+            ("a negative existing", |value| {
+                value["children"][0]["existing"] = json!(-1);
+            }),
+            ("a string existing", |value| {
+                value["children"][0]["existing"] = json!("x");
+            }),
+            ("a fractional existing", |value| {
+                value["children"][0]["existing"] = json!(1.5);
             }),
         ];
         for (name, mutate) in cases {
@@ -1222,6 +1298,114 @@ mod tests {
             }
             let read = read_kind(kind, minimal_of(kind)).expect("a minimal sample reads");
             assert_eq!(read.analysis(), None, "{kind:?}");
+        }
+    }
+
+    /// Reads the minimal plan after `change`.
+    fn plan(change: impl FnOnce(&mut Value)) -> Result<KindFrontmatter, FrontmatterError> {
+        let mut value = minimal_of(ArtefactKind::Plan);
+        change(&mut value);
+        read_kind(ArtefactKind::Plan, value)
+    }
+
+    #[test]
+    fn a_plan_reads_its_footprint_and_size() {
+        let read = plan(|_| {}).expect("the plan reads");
+        let data = read.plan().expect("plan data");
+        let footprint = data.footprint.as_ref().expect("a footprint");
+        assert_eq!(footprint.files, ["crates/domain/src/plan.rs"]);
+        assert_eq!(footprint.new_files, ["crates/domain/src/plan.rs"]);
+        assert_eq!(
+            (footprint.estimated_lines, footprint.production_lines),
+            (120, 80)
+        );
+        assert_eq!(data.size.as_ref().map(|size| size.value), Some(Size::S));
+        assert_eq!(read.related(), Some(&[][..]));
+    }
+
+    #[test]
+    fn a_complete_or_needs_input_plan_without_a_key_is_refused() {
+        for status in ["complete", "needs_input"] {
+            for key in ["footprint", "size"] {
+                let missing = plan(|value| {
+                    value["status"] = json!(status);
+                    value.as_object_mut().expect("an object").remove(key);
+                });
+                assert!(
+                    matches!(missing, Err(FrontmatterError::Data(_))),
+                    "{status} {key}: {missing:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_plan_without_both_keys_reads() {
+        let read = plan(|value| {
+            value["status"] = json!("failed");
+            value["reason"] = json!("An input is missing.");
+            let object = value.as_object_mut().expect("an object");
+            object.remove("footprint");
+            object.remove("size");
+        })
+        .expect("a failed plan reads without the keys");
+        let data = read.plan().expect("plan data");
+        assert!(data.footprint.is_none() && data.size.is_none());
+    }
+
+    #[test]
+    fn a_failed_plan_with_a_bad_footprint_is_refused() {
+        let read = plan(|value| {
+            value["status"] = json!("failed");
+            value["reason"] = json!("An input is missing.");
+            value["footprint"]["files"] = json!([".mintswarm/job/outputs/plan.md"]);
+            value["footprint"]["new_files"] = json!([]);
+        });
+        assert!(matches!(read, Err(FrontmatterError::Data(_))), "{read:?}");
+    }
+
+    #[test]
+    fn a_malformed_plan_is_refused() {
+        let cases: [(&str, Mutation); 7] = [
+            ("empty files", |value| {
+                value["footprint"]["files"] = json!([]);
+            }),
+            ("a new file outside files", |value| {
+                value["footprint"]["new_files"] = json!(["README.md"]);
+            }),
+            ("production over estimated", |value| {
+                value["footprint"]["production_lines"] = json!(200);
+            }),
+            ("an unknown footprint key", |value| {
+                value["footprint"]["extra"] = json!(1);
+            }),
+            ("a string line count", |value| {
+                value["footprint"]["estimated_lines"] = json!("120");
+            }),
+            ("a lower-case size", |value| {
+                value["size"]["value"] = json!("s");
+            }),
+            ("four size reasons", |value| {
+                value["size"]["reasons"] = json!(["a", "b", "c", "d"]);
+            }),
+        ];
+        for (name, mutate) in cases {
+            let read = plan(mutate);
+            assert!(
+                matches!(read, Err(FrontmatterError::Data(_))),
+                "{name}: {read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_plan_has_plan_data() {
+        for kind in ArtefactKind::ALL {
+            if kind == ArtefactKind::Plan || !kind.has_frontmatter() {
+                continue;
+            }
+            let read = read_kind(kind, minimal_of(kind)).expect("a minimal sample reads");
+            assert_eq!(read.plan(), None, "{kind:?}");
         }
     }
 
