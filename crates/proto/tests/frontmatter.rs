@@ -15,7 +15,11 @@
 //! address round's responses and a handoff's verification rows read the same way in both, every
 //! severity and response included; the domain alone refuses such a list absent or `null` on a
 //! reply that is not failed, a finding id given twice, a blank `detail` on a `disputed` or `left`
-//! response and a blank verification criterion.
+//! response and a blank verification criterion. The glossary changes of an analysis, a design
+//! and a plan read the same way in both, their entries and terms through the `$ref`s into the
+//! glossary schema; the domain alone refuses the key absent or `null` on a reply that is not
+//! failed, a line break inside an entry's `definition`, `refs` or `symbols`, and a carriage return
+//! in a `term`, an alias or a `remove` item, which the glossary `Line` pattern allows.
 
 #![cfg(test)]
 
@@ -29,7 +33,7 @@ use mintswarm_proto::prost_types::{DescriptorProto, FieldDescriptorProto, FileDe
 use mintswarm_proto::schema::{self, Error, FrontmatterSchema, SAVER_FIELDS, SINGLE_LINE};
 use prost_reflect::DescriptorPool;
 use serde_json::{Map, Number, Value};
-use subset::problems;
+use subset::{problems, resolve};
 use yaml_rust2::{Yaml, YamlLoader};
 
 /// The header keys, as the criteria name them.
@@ -114,7 +118,8 @@ const ANALYSIS: &str = "split: { proposed: false, reason: none, components: [dom
     size:\n\
     \x20 value: M\n\
     \x20 reasons: [One reader moves.]\n\
-    short_title: Command line\n";
+    short_title: Command line\n\
+    glossary: { terms: [], remove: [] }\n";
 
 /// The footprint and size of the minimal plan sample.
 const PLAN: &str = "footprint:\n\
@@ -128,7 +133,11 @@ const PLAN: &str = "footprint:\n\
     \x20 overridden_assumptions: [{ assumption: Which reader?, reason: The domain owns it. }]\n\
     size:\n\
     \x20 value: M\n\
-    \x20 reasons: [One reader moves.]\n";
+    \x20 reasons: [One reader moves.]\n\
+    glossary: { terms: [], remove: [] }\n";
+
+/// The empty glossary changes of the minimal design sample.
+const DESIGN: &str = "glossary: { terms: [], remove: [] }\n";
 
 /// The required list of the review loop's kinds: `findings`, `responses` or `verification`.
 fn loop_list(kind: ArtefactKind) -> Option<&'static str> {
@@ -142,8 +151,8 @@ fn loop_list(kind: ArtefactKind) -> Option<&'static str> {
 
 /// The minimal sample for `kind`: no `questions` key, `commit` null, one child for a
 /// decomposition, an envelope for an assessment or a landing document, a split, a size and a
-/// short title for an analysis, a footprint and a size for a plan, and an empty list for a
-/// review, an address round and a handoff.
+/// short title for an analysis, a footprint and a size for a plan, empty glossary changes for an
+/// analysis, a design and a plan, and an empty list for a review, an address round and a handoff.
 fn minimal(kind: ArtefactKind) -> String {
     let sample = format!(
         "status: complete\nartefact: {}\nreason: \"\"\npr_title: \"feat(api): a title\"\ncommit: null\n",
@@ -160,6 +169,8 @@ fn minimal(kind: ArtefactKind) -> String {
         sample + ANALYSIS
     } else if kind == ArtefactKind::Plan {
         sample + PLAN
+    } else if kind == ArtefactKind::Design {
+        sample + DESIGN
     } else if let Some(key) = loop_list(kind) {
         format!("{sample}{key}: []\n")
     } else {
@@ -168,8 +179,9 @@ fn minimal(kind: ArtefactKind) -> String {
 }
 
 /// The minimal sample for `kind`, failed and without an envelope, for an analysis without a
-/// split, a size or a short title, for a plan without a footprint or a size, or for a review, an
-/// address round or a handoff without its list.
+/// split, a size, a short title or glossary changes, for a design without glossary changes, for
+/// a plan without a footprint, a size or glossary changes, or for a review, an address round or a
+/// handoff without its list.
 fn failed_without_envelope(kind: ArtefactKind) -> String {
     format!(
         "status: failed\nartefact: {}\nreason: An input is missing.\n",
@@ -257,6 +269,9 @@ fn each_kind_with_frontmatter_has_one_schema() {
 /// Every string schema under `schema` that lists no enum carries [`SINGLE_LINE`], and every
 /// enum value is lower case.
 fn check_strings(schema: &Value, at: &str) {
+    if schema.get("$ref").is_some() {
+        return;
+    }
     let is_string = match &schema["type"] {
         Value::String(name) => name == "string",
         Value::Array(names) => names.contains(&Value::from("string")),
@@ -328,10 +343,7 @@ fn both_readers_accept_the_samples() {
             assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
             domain(kind, &value).unwrap_or_else(|error| panic!("{sample}: {error}"));
         }
-        if judged(kind)
-            || loop_list(kind).is_some()
-            || matches!(kind, ArtefactKind::Analysis | ArtefactKind::Plan)
-        {
+        if judged(kind) || loop_list(kind).is_some() || glossary(kind) {
             let sample = failed_without_envelope(kind);
             let value = yaml(&sample);
             assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{sample}");
@@ -1275,5 +1287,239 @@ fn only_the_domain_refuses_the_loop_divergences() {
             matches!(domain(kind, &value), Err(FrontmatterError::Data(_))),
             "{name}"
         );
+    }
+}
+
+/// Whether `kind` carries glossary changes.
+fn glossary(kind: ArtefactKind) -> bool {
+    matches!(
+        kind,
+        ArtefactKind::Analysis | ArtefactKind::Design | ArtefactKind::Plan
+    )
+}
+
+/// The kinds that carry glossary changes, each with its parsed schema.
+fn glossary_kinds() -> Vec<(ArtefactKind, Value)> {
+    let kinds: Vec<(ArtefactKind, Value)> = kinds()
+        .into_iter()
+        .filter(|(kind, _)| glossary(*kind))
+        .collect();
+    assert_eq!(kinds.len(), 3, "the analysis, design and plan schemas");
+    kinds
+}
+
+/// The minimal sample for `kind` with one full entry, every optional field included, and one
+/// term to remove.
+fn with_changes(kind: ArtefactKind) -> Value {
+    let mut value = yaml(&minimal(kind));
+    value["glossary"] = yaml(
+        "terms:\n\
+         \x20 - term: bee\n\
+         \x20   aliases: [the bee]\n\
+         \x20   definition: >-\n\
+         \x20     The App that writes a project's\n\
+         \x20     branches and PRs.\n\
+         \x20   kind: project\n\
+         \x20   see: [keeper]\n\
+         \x20   not: [runner]\n\
+         \x20   refs: [\"docs/architecture/runner-protocol.md#frontmatter\"]\n\
+         \x20   symbols: [Bee]\n\
+         \x20   replaces: [worker]\n\
+         remove: [steward]\n",
+    );
+    value
+}
+
+#[test]
+fn both_readers_accept_the_glossary_samples() {
+    for (kind, schema) in glossary_kinds() {
+        let full = with_changes(kind);
+        assert_eq!(problems(&full, &schema), Vec::<String>::new(), "{kind:?}");
+        let read = domain(kind, &full).unwrap_or_else(|error| panic!("{kind:?}: {error}"));
+        let changes = read.glossary().expect("glossary changes");
+        assert_eq!(
+            changes.terms[0].definition, "The App that writes a project's branches and PRs.",
+            "{kind:?}"
+        );
+        assert_eq!(changes.remove[0].as_str(), "steward", "{kind:?}");
+        for empty in ["{ terms: null }", "{}", "{ terms: [], remove: null }"] {
+            let mut value = yaml(&minimal(kind));
+            value["glossary"] = yaml(empty);
+            assert_eq!(
+                problems(&value, &schema),
+                Vec::<String>::new(),
+                "{kind:?} {empty}"
+            );
+            let read =
+                domain(kind, &value).unwrap_or_else(|error| panic!("{kind:?} {empty}: {error}"));
+            assert!(
+                read.glossary().is_some_and(|changes| changes.is_empty()),
+                "{kind:?} {empty}"
+            );
+        }
+    }
+}
+
+/// A named change to the glossary changes of a sample with one full entry.
+type GlossaryMutation = (&'static str, fn(&mut Value));
+
+#[test]
+fn both_readers_refuse_the_glossary_mutations() {
+    let mutations: [GlossaryMutation; 8] = [
+        ("an unknown glossary key", |glossary| {
+            glossary["add"] = serde_json::json!([]);
+        }),
+        ("an unknown entry key", |glossary| {
+            glossary["terms"][0]["note"] = Value::from("x");
+        }),
+        ("a missing definition", |glossary| {
+            glossary["terms"][0]
+                .as_object_mut()
+                .expect("an entry")
+                .remove("definition");
+        }),
+        ("an unknown term kind", |glossary| {
+            glossary["terms"][0]["kind"] = Value::from("system");
+        }),
+        ("an empty term", |glossary| {
+            glossary["terms"][0]["term"] = Value::from("");
+        }),
+        ("an empty remove item", |glossary| {
+            glossary["remove"][0] = Value::from("");
+        }),
+        ("an empty definition", |glossary| {
+            glossary["terms"][0]["definition"] = Value::from("");
+        }),
+        ("a term that is not a string", |glossary| {
+            glossary["terms"][0]["term"] = Value::from(3);
+        }),
+    ];
+    for (kind, schema) in glossary_kinds() {
+        for (name, mutate) in mutations {
+            let mut value = with_changes(kind);
+            mutate(&mut value["glossary"]);
+            assert!(
+                !problems(&value, &schema).is_empty(),
+                "the schema accepts {name} on {kind:?}"
+            );
+            assert!(
+                matches!(domain(kind, &value), Err(FrontmatterError::Data(_))),
+                "{kind:?} {name}"
+            );
+        }
+    }
+}
+
+/// The divergences of the glossary changes: the generated schema cannot require a singular
+/// message field, and the glossary schema allows a line break in an entry's `definition`, `refs`
+/// and `symbols` and a carriage return in a `term`, an alias and a `remove` item; the domain
+/// alone refuses each of these.
+#[test]
+fn only_the_domain_refuses_the_glossary_divergences() {
+    let mutations: [GlossaryMutation; 8] = [
+        ("a missing glossary", |value| {
+            value.as_object_mut().expect("a mapping").remove("glossary");
+        }),
+        ("a null glossary", |value| {
+            value["glossary"] = Value::Null;
+        }),
+        ("a line break in a definition", |value| {
+            value["glossary"]["terms"][0]["definition"] = Value::from("One.\nTwo.");
+        }),
+        ("a line break in a ref", |value| {
+            value["glossary"]["terms"][0]["refs"][0] = Value::from("docs/a.md\ndocs/b.md");
+        }),
+        ("a line break in a symbol", |value| {
+            value["glossary"]["terms"][0]["symbols"][0] = Value::from("Bee\nKeeper");
+        }),
+        ("a carriage return in a term", |value| {
+            value["glossary"]["terms"][0]["term"] = Value::from("bee\r");
+        }),
+        ("a carriage return in an alias", |value| {
+            value["glossary"]["terms"][0]["aliases"][0] = Value::from("the\rbee");
+        }),
+        ("a carriage return in a remove item", |value| {
+            value["glossary"]["remove"][0] = Value::from("steward\r");
+        }),
+    ];
+    for (kind, schema) in glossary_kinds() {
+        for (name, mutate) in mutations {
+            let mut value = with_changes(kind);
+            mutate(&mut value);
+            assert_eq!(
+                problems(&value, &schema),
+                Vec::<String>::new(),
+                "{kind:?} {name}"
+            );
+            let error = domain(kind, &value).expect_err(name);
+            let expected = if name.contains("glossary") {
+                matches!(error, FrontmatterError::Data(_))
+            } else {
+                matches!(error, FrontmatterError::LineBreak { .. })
+            };
+            assert!(expected, "{kind:?} {name} gave {error:?}");
+        }
+    }
+}
+
+#[test]
+fn the_glossary_references_resolve_into_the_glossary_schema() {
+    for (kind, schema) in glossary_kinds() {
+        let changes = &schema["properties"]["glossary"]["properties"];
+        for (list, definition) in [("terms", "Entry"), ("remove", "Line")] {
+            let reference = changes[list]["items"]["$ref"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{kind:?} {list} items are a $ref"));
+            assert_eq!(
+                reference,
+                format!("../../../glossary/v1/glossary.schema.yaml#/$defs/{definition}"),
+                "{kind:?} {list}"
+            );
+            let (target, _) =
+                resolve(reference, &schema).unwrap_or_else(|error| panic!("{kind:?}: {error}"));
+            assert!(target.is_object(), "{kind:?} {list}");
+        }
+    }
+}
+
+#[test]
+fn a_reference_to_a_missing_file_or_fragment_fails() {
+    let schema = serde_json::json!({});
+    for reference in [
+        "../../../glossary/v1/missing.schema.yaml#/$defs/Entry",
+        "../../../glossary/v1/glossary.schema.yaml#/$defs/Missing",
+        "#/$defs/Entry",
+    ] {
+        assert!(resolve(reference, &schema).is_err(), "{reference}");
+    }
+    let value = serde_json::json!(["x"]);
+    let missing = serde_json::json!({
+        "type": "array",
+        "items": { "$ref": "../../../glossary/v1/glossary.schema.yaml#/$defs/Missing" }
+    });
+    assert!(!problems(&value, &missing).is_empty());
+}
+
+/// Whether `schema` defines an object property named `term` or `definition` anywhere.
+fn defines_an_entry(schema: &Value) -> bool {
+    match schema {
+        Value::Object(object) => {
+            object
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|properties| {
+                    properties.contains_key("term") || properties.contains_key("definition")
+                })
+                || object.values().any(defines_an_entry)
+        }
+        Value::Array(items) => items.iter().any(defines_an_entry),
+        _ => false,
+    }
+}
+
+#[test]
+fn no_frontmatter_schema_defines_a_glossary_entry_itself() {
+    for (kind, schema) in kinds() {
+        assert!(!defines_an_entry(&schema), "{kind:?}");
     }
 }

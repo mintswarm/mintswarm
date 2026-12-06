@@ -62,7 +62,8 @@ mintswarm-proto = { path = ".", features = ["fakes"] }
 # The fact id fixture, whose example facts `tests/otlp.rs` encodes.
 mintswarm-domain = { path = "../domain", features = ["test-fixtures"] }
 # Reads the YAML samples of `tests/frontmatter.rs`, the contract tests of the frontmatter
-# schemas against the domain `Frontmatter`.
+# schemas against the domain `Frontmatter`, and, in the shared `tests/subset` validator, the
+# glossary schema the frontmatter schemas reference.
 yaml-rust2 = { workspace = true }
 # The runtime of the fake plane's tests in `tests/fake_plane.rs`, whose stream tests
 # guard each read with a timeout, and of the conformance suite's tests in
