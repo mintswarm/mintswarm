@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use mintswarm_github::test_fixtures::responder::Responder;
-use mintswarm_rules::exit;
 use mintswarm_runner::corpus::embed::{EmbedError, Embedder, ModelId, normalise};
 use mintswarm_runner::corpus::store::{CorpusWriter, SourceKind};
 use mintswarm_runner::corpus::vectors::DIMS;
@@ -248,14 +247,15 @@ impl World {
             };
             let context = corpus::Context {
                 cwd,
+                runner_binary: "/usr/local/bin/mintswarm-runner".into(),
                 env: &|name| env.get(name).cloned(),
                 api_base: &api,
                 embedder: &open,
             };
             let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-            let outcome = corpus::dispatch(&argv, &context, &mut stdout, &mut stderr);
+            let code = corpus::dispatch(&argv, &context, &mut stdout, &mut stderr);
             Ran {
-                code: exit::code(&outcome),
+                code,
                 stdout: String::from_utf8(stdout).unwrap(),
                 stderr: String::from_utf8(stderr).unwrap(),
             }

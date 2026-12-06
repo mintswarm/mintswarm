@@ -79,8 +79,10 @@
 //! record. It is checked by `rust-test` rather than a self-test.
 //!
 //! [`corpus`] has no Python counterpart: `corpus sync` fills the runner directory's tracker corpus
-//! from one GitHub tracker with `MSW_TOKEN`, through the GitHub corpus source's incremental pass.
-//! It is checked by `rust-test` rather than a self-test.
+//! from one GitHub tracker with `MSW_TOKEN`, through the GitHub corpus source's incremental pass,
+//! and `corpus seed` writes an issue's tracker seed, built from that corpus alone in one read
+//! snapshot, into the job's inputs with the `corpus.json` the job's tracker tools read. It is
+//! checked by `rust-test` rather than a self-test.
 //!
 //! [`render_agents`] is the port of `render-agents.py`: it writes the Claude agents from the
 //! stages, or reports their drift, in the format `check sync` checks. [`size`] is the port of

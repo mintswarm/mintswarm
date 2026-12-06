@@ -2,15 +2,19 @@
 //! record as `apply` wrote it, a document's text hash and chunk hashes, a parent's stored
 //! children and a tracker's `authors` cache. [`super::store::CorpusReader`] and
 //! [`super::store::CorpusWriter`] expose each over their connection.
+//!
+//! The seed's reads, design #848 §10, are on [`super::store::CorpusReader`] alone: the items an
+//! item blocks, a milestone's items and an item's own chunks.
 
-use mintswarm_domain::corpus::{DocumentKey, Fields, ItemState, ItemType};
+use mintswarm_domain::ArtefactKind;
+use mintswarm_domain::corpus::{DocumentKey, Fields, ItemKey, ItemState, ItemType, Part};
 use mintswarm_domain::ids::{IssueNumber, TrackerKey};
 use mintswarm_domain::project::TrackerRole;
 use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use super::apply::{Edge, EdgeKind, ItemRecord};
-use super::store::{CorpusError, sql};
+use super::store::{CorpusError, CorpusReader, sql};
 
 /// An item's stored record, with whether its row is marked deleted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +46,17 @@ pub struct AuthorRow {
     pub trusted: bool,
     /// When it was read, as `YYYY-MM-DDTHH:MM:SSZ`.
     pub read_at: String,
+}
+
+/// One chunk of an item's document, as stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredChunk {
+    /// The part of the item the chunk's document holds.
+    pub part: Part,
+    /// The chunk's place in its document, from 0.
+    pub ordinal: i64,
+    /// The chunk's text, its prefix included.
+    pub text: String,
 }
 
 /// The SHA-256 of `text`, in lowercase hexadecimal, as the store records it.
@@ -296,4 +311,142 @@ pub(crate) fn authors(
         .map_err(sql("cannot read the authors cache"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sql("cannot read the authors cache"))
+}
+
+/// The items with a stored `blocked_by` edge to `tracker#number`, by tracker and number.
+pub(crate) fn blocking(
+    conn: &Connection,
+    tracker: &TrackerKey,
+    issue: &IssueNumber,
+) -> Result<Vec<ItemKey>, CorpusError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT tracker_key, number FROM edges WHERE kind = 'blocked_by' \
+             AND target_tracker = ?1 AND target_number = ?2 ORDER BY tracker_key, number",
+        )
+        .map_err(sql("cannot read the items an item blocks"))?;
+    let rows = statement
+        .query_map((tracker.as_str(), int(issue)?), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(sql("cannot read the items an item blocks"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql("cannot read the items an item blocks"))?;
+    rows.into_iter()
+        .map(|(tracker_key, value)| {
+            Ok(ItemKey {
+                tracker_key: key(tracker_key, "edges.tracker_key")?,
+                number: number(value, "edges.number")?,
+            })
+        })
+        .collect()
+}
+
+/// The items of `tracker` whose milestone is `milestone`, deleted rows included, ascending.
+pub(crate) fn milestone_items(
+    conn: &Connection,
+    tracker: &TrackerKey,
+    milestone: &str,
+) -> Result<Vec<IssueNumber>, CorpusError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT number FROM items WHERE tracker_key = ?1 AND milestone = ?2 ORDER BY number",
+        )
+        .map_err(sql("cannot read a milestone's items"))?;
+    let rows = statement
+        .query_map((tracker.as_str(), milestone), |row| row.get::<_, i64>(0))
+        .map_err(sql("cannot read a milestone's items"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql("cannot read a milestone's items"))?;
+    rows.into_iter()
+        .map(|value| number(value, "items.number"))
+        .collect()
+}
+
+/// A stored `part`, or [`CorpusError::Value`].
+fn part(text: &str) -> Result<Part, CorpusError> {
+    let malformed = || CorpusError::Value {
+        column: "chunks.part",
+        value: text.to_owned(),
+    };
+    if text == "item" {
+        return Ok(Part::Item);
+    }
+    if let Some(id) = text.strip_prefix("comment:") {
+        return id.parse().map(Part::Comment).map_err(|_| malformed());
+    }
+    if let Some(kind) = text.strip_prefix("artefact:") {
+        return ArtefactKind::ALL
+            .iter()
+            .copied()
+            .find(|known| known.as_str() == kind)
+            .map(Part::Artefact)
+            .ok_or_else(malformed);
+    }
+    Err(malformed())
+}
+
+/// Every chunk of `tracker#number`, by part (the item first, then the comments by id, then the
+/// artefacts) and ordinal. A deleted document has no chunks.
+pub(crate) fn item_chunks(
+    conn: &Connection,
+    tracker: &TrackerKey,
+    issue: &IssueNumber,
+) -> Result<Vec<StoredChunk>, CorpusError> {
+    let mut statement = conn
+        .prepare("SELECT part, ordinal, text FROM chunks WHERE tracker_key = ?1 AND number = ?2")
+        .map_err(sql("cannot read an item's chunks"))?;
+    let rows = statement
+        .query_map((tracker.as_str(), int(issue)?), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(sql("cannot read an item's chunks"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql("cannot read an item's chunks"))?;
+    let mut chunks = rows
+        .into_iter()
+        .map(|(stored, ordinal, text)| {
+            Ok(StoredChunk {
+                part: part(&stored)?,
+                ordinal,
+                text,
+            })
+        })
+        .collect::<Result<Vec<_>, CorpusError>>()?;
+    chunks.sort_by(|a, b| (a.part, a.ordinal).cmp(&(b.part, b.ordinal)));
+    Ok(chunks)
+}
+
+impl CorpusReader {
+    /// The items with a stored `blocked_by` edge to `tracker#number`, by tracker and number.
+    pub fn blocking(
+        &self,
+        tracker: &TrackerKey,
+        number: &IssueNumber,
+    ) -> Result<Vec<ItemKey>, CorpusError> {
+        blocking(self.conn(), tracker, number)
+    }
+
+    /// The items of `tracker` whose milestone is `milestone`, deleted rows included, ascending.
+    pub fn milestone_items(
+        &self,
+        tracker: &TrackerKey,
+        milestone: &str,
+    ) -> Result<Vec<IssueNumber>, CorpusError> {
+        milestone_items(self.conn(), tracker, milestone)
+    }
+
+    /// Every chunk of `tracker#number`, by part (the item first, then the comments by id, then
+    /// the artefacts) and ordinal.
+    pub fn item_chunks(
+        &self,
+        tracker: &TrackerKey,
+        number: &IssueNumber,
+    ) -> Result<Vec<StoredChunk>, CorpusError> {
+        item_chunks(self.conn(), tracker, number)
+    }
 }
